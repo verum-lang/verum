@@ -196,12 +196,12 @@ pub(in super::super) fn handle_band(
         let result = va.as_i128_raw() & vb.as_i128_raw();
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, i128_result_signed(va, vb)),
+            Value::try_from_i128_raw_signed(result, i128_result_signed(va, vb))?,
         );
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() & vb.as_integer_compatible();
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -213,7 +213,7 @@ pub(in super::super) fn handle_bor(
     let raw_b = state.get_reg(b);
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let result = inline_int_i64(raw_a) | inline_int_i64(raw_b);
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -222,12 +222,12 @@ pub(in super::super) fn handle_bor(
         let result = va.as_i128_raw() | vb.as_i128_raw();
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, i128_result_signed(va, vb)),
+            Value::try_from_i128_raw_signed(result, i128_result_signed(va, vb))?,
         );
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() | vb.as_integer_compatible();
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -239,7 +239,7 @@ pub(in super::super) fn handle_bxor(
     let raw_b = state.get_reg(b);
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let result = inline_int_i64(raw_a) ^ inline_int_i64(raw_b);
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -248,12 +248,12 @@ pub(in super::super) fn handle_bxor(
         let result = va.as_i128_raw() ^ vb.as_i128_raw();
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, i128_result_signed(va, vb)),
+            Value::try_from_i128_raw_signed(result, i128_result_signed(va, vb))?,
         );
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() ^ vb.as_integer_compatible();
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -266,7 +266,7 @@ pub(in super::super) fn handle_shl(
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let shift = (inline_int_i64(raw_b) & 63) as u32;
         let result = inline_int_i64(raw_a).wrapping_shl(shift);
-        state.set_word(dst, result);
+        state.set_word(dst, result)?;
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -278,13 +278,13 @@ pub(in super::super) fn handle_shl(
         let result = va.as_i128_raw().wrapping_shl(shift);
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, va.boxed_i128_is_signed()),
+            Value::try_from_i128_raw_signed(result, va.boxed_i128_is_signed())?,
         );
         return Ok(DispatchResult::Continue);
     }
     let shift = (vb.as_integer_compatible() & 63) as u32;
     let result = va.as_integer_compatible().wrapping_shl(shift);
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -299,7 +299,7 @@ pub(in super::super) fn handle_shr(
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let shift = (inline_int_i64(raw_b) & 63) as u32;
         let result = inline_int_i64(raw_a).wrapping_shr(shift);
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -311,14 +311,14 @@ pub(in super::super) fn handle_shr(
         let result = (va.as_i128_raw() as i128).wrapping_shr(shift) as u128;
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, va.boxed_i128_is_signed()),
+            Value::try_from_i128_raw_signed(result, va.boxed_i128_is_signed())?,
         );
         return Ok(DispatchResult::Continue);
     }
     let shift = (vb.as_integer_compatible() & 63) as u32;
     // Arithmetic shift: shift i64 directly to preserve sign bit
     let result = va.as_integer_compatible().wrapping_shr(shift);
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -332,7 +332,7 @@ pub(in super::super) fn handle_ushr(
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let shift = (inline_int_i64(raw_b) & 63) as u32;
         let result = (inline_int_i64(raw_a) as u64).wrapping_shr(shift) as i64;
-        state.set_word(dst, result);
+        state.set_word(dst, result)?;
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -342,12 +342,12 @@ pub(in super::super) fn handle_ushr(
     if va.is_boxed_i128() {
         let shift = (vb.as_integer_compatible() & 127) as u32;
         let result = va.as_i128_raw().wrapping_shr(shift);
-        state.set_reg(dst, Value::from_i128_raw_signed(result, false));
+        state.set_reg(dst, Value::try_from_i128_raw_signed(result, false)?);
         return Ok(DispatchResult::Continue);
     }
     let shift = (vb.as_integer_compatible() & 63) as u32;
     let result = (va.as_integer_compatible() as u64).wrapping_shr(shift) as i64;
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
@@ -359,7 +359,7 @@ pub(in super::super) fn handle_bnot(
     let (dst, src, _ignored) = read_reg3(state)?;
     let raw = state.get_reg(src);
     if raw.is_inline_int() {
-        state.set_reg(dst, Value::from_i64(!inline_int_i64(raw)));
+        state.set_reg(dst, Value::try_from_i64(!inline_int_i64(raw))?);
         return Ok(DispatchResult::Continue);
     }
     let sv = resolve_arith_value(state, raw)?;
@@ -368,11 +368,11 @@ pub(in super::super) fn handle_bnot(
         let result = !sv.as_i128_raw();
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, sv.boxed_i128_is_signed()),
+            Value::try_from_i128_raw_signed(result, sv.boxed_i128_is_signed())?,
         );
         return Ok(DispatchResult::Continue);
     }
     let result = !sv.as_integer_compatible();
-    state.set_word(dst, result);
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }

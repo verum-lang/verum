@@ -677,6 +677,15 @@ impl fmt::Display for InterpreterError {
 
 impl std::error::Error for InterpreterError {}
 
+impl From<crate::value::BoxedIntegerTableOverflow> for InterpreterError {
+    fn from(err: crate::value::BoxedIntegerTableOverflow) -> Self {
+        Self::OutOfMemory {
+            requested: err.requested_bytes(),
+            available: 0,
+        }
+    }
+}
+
 impl InterpreterError {
     /// Construct a null-pointer error with diagnostic context. Use this
     /// at any site where a null deref is detected instead of bare

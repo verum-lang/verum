@@ -232,7 +232,8 @@ const GENERATOR_ID_MASK: u64 = (1u64 << 45) - 1;
 /// the existing `BOXED_INTS: Vec<i64>` (bit 44 = 0) and the new
 /// `BOXED_I128S: Vec<u128>` (bit 44 = 1). Bit 45 stays the FatRef sub-marker.
 /// 44 bits still index ~1.76e13 entries, far beyond any real program.
-const BOXED_INT_INDEX_MASK: u64 = (1u64 << 44) - 1;
+/// Maximum representable index in `BOXED_INTS` and `BOXED_I128S` (44-bit index field).
+pub const BOXED_INT_INDEX_MASK: u64 = (1u64 << 44) - 1;
 
 /// Width discriminator bit (bit 44) inside the boxed-int family (T0272).
 ///
@@ -339,11 +340,125 @@ const CBGR_REGREF_GEN_SHIFT: u32 = CBGR_REGREF_ABS_BITS;
 // sibling thread (previously a live cross-thread UAF / heap corruption under
 // `vtest --parallel`), and removes process-global Mutex contention from every
 // CBGR reference and wide-integer operation.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use verum_common::List;
+
+/// Resource error returned when a thread-local boxed integer side table has
+/// reached its maximum representable index capacity (T6749).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxedIntegerTableOverflow {
+    /// Integer bit width (`64` for `BOXED_INTS`, `128` for `BOXED_I128S`).
+    pub width_bits: u8,
+    /// Maximum number of entries allowed by the active table capacity bound.
+    pub capacity: usize,
+}
+
+impl BoxedIntegerTableOverflow {
+    /// Minimum bytes required for one additional table slot.
+    #[inline]
+    pub const fn requested_bytes(self) -> usize {
+        if self.width_bits == 128 {
+            size_of::<(u128, bool)>()
+        } else {
+            size_of::<i64>()
+        }
+    }
+}
+
+impl std::fmt::Display for BoxedIntegerTableOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "boxed i{} integer side table exhausted (capacity {} entries)",
+            self.width_bits, self.capacity
+        )
+    }
+}
+
+impl std::error::Error for BoxedIntegerTableOverflow {}
+
+/// Pure admission routine for boxed integer side-table indices (T6749).
+///
+/// Validates that `current_len` is strictly within `0..=min(max_index, BOXED_INT_INDEX_MASK)`
+/// without mutating any table state. Returns the admitted index on success or
+/// [`BoxedIntegerTableOverflow`] on exhaustion.
+#[inline]
+pub fn admit_boxed_integer_index(
+    current_len: usize,
+    max_index: u64,
+    width_bits: u8,
+) -> Result<u64, BoxedIntegerTableOverflow> {
+    let ceiling = max_index.min(BOXED_INT_INDEX_MASK);
+    let index = current_len as u64;
+    if index > ceiling {
+        return Err(BoxedIntegerTableOverflow {
+            width_bits,
+            capacity: usize::try_from(ceiling.saturating_add(1)).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(index)
+}
+
+/// Scoped thread-local capacity bound for deterministic boundary testing of
+/// `BOXED_INTS` and `BOXED_I128S` without large allocations (T6749).
+///
+/// Restores the previous thread-local limits automatically on drop.
+pub struct BoxedIntegerCapacityGuard {
+    prev_i64_max_index: u64,
+    prev_i128_max_index: u64,
+}
+
+impl BoxedIntegerCapacityGuard {
+    /// Temporarily cap both boxed integer tables on the current thread to at
+    /// most `max_entries` entries (valid indices `0..max_entries`).
+    ///
+    /// Pass `0` to reject the very first boxed allocation, or `n` so index
+    /// `n - 1` is the last representable slot and index `n` fails closed.
+    pub fn with_max_entries(max_entries_i64: u64, max_entries_i128: u64) -> Self {
+        let to_ceiling = |entries: u64| -> u64 {
+            if entries == 0 {
+                // Represented via separate zero-capacity check in admission:
+                // encode sentinel `u64::MAX` meaning "zero entries admitted".
+                u64::MAX
+            } else {
+                entries.saturating_sub(1).min(BOXED_INT_INDEX_MASK)
+            }
+        };
+        let prev_i64_max_index = BOXED_I64_MAX_INDEX.with(|c| c.replace(to_ceiling(max_entries_i64)));
+        let prev_i128_max_index = BOXED_I128_MAX_INDEX.with(|c| c.replace(to_ceiling(max_entries_i128)));
+        Self {
+            prev_i64_max_index,
+            prev_i128_max_index,
+        }
+    }
+}
+
+impl Drop for BoxedIntegerCapacityGuard {
+    fn drop(&mut self) {
+        let _ = BOXED_I64_MAX_INDEX.try_with(|c| c.set(self.prev_i64_max_index));
+        let _ = BOXED_I128_MAX_INDEX.try_with(|c| c.set(self.prev_i128_max_index));
+    }
+}
+
+#[inline]
+fn admit_thread_boxed_index(
+    current_len: usize,
+    limit_cell: &Cell<u64>,
+    width_bits: u8,
+) -> Result<u64, BoxedIntegerTableOverflow> {
+    let raw = limit_cell.get();
+    if raw == u64::MAX {
+        return Err(BoxedIntegerTableOverflow {
+            width_bits,
+            capacity: 0,
+        });
+    }
+    admit_boxed_integer_index(current_len, raw, width_bits)
+}
 
 thread_local! {
     static BOXED_INTS: RefCell<List<i64>> = RefCell::new(List::new());
+    static BOXED_I64_MAX_INDEX: Cell<u64> = const { Cell::new(BOXED_INT_INDEX_MASK) };
 
     /// Thread-local storage for boxed 128-bit integers (T0272, T0829).
     ///
@@ -360,6 +475,7 @@ thread_local! {
     /// spurious negative i128. The one extra byte per entry is negligible and it
     /// leaves the NaN-box bit layout (and its encoding tests) untouched.
     static BOXED_I128S: RefCell<List<(u128, bool)>> = RefCell::new(List::new());
+    static BOXED_I128_MAX_INDEX: Cell<u64> = const { Cell::new(BOXED_INT_INDEX_MASK) };
 
     // Thread-local storage for CBGR references
     static THIN_REFS: RefCell<List<ThinRef>> = RefCell::new(List::new());
@@ -852,57 +968,88 @@ impl Value {
         }
     }
 
-    /// Creates a boxed integer value (stored in global table).
-    ///
-    /// This is used for integers outside the 48-bit inline range.
-    /// The integer is stored in a global table and the index is encoded.
-    ///
-    /// # Note
-    ///
-    /// Uses a global table for storage. In production, this should
-    /// integrate with the runtime's garbage collector for cleanup.
+    /// Fallibly creates an integer value, boxing only when outside the 48-bit
+    /// inline range. Fails closed with [`BoxedIntegerTableOverflow`] without
+    /// mutating `BOXED_INTS` if the side table is full (T6749).
     #[inline]
-    fn from_i64_boxed(i: i64) -> Self {
+    pub fn try_from_i64(i: i64) -> Result<Self, BoxedIntegerTableOverflow> {
+        if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&i) {
+            let masked = (i as u64) & PAYLOAD_MASK;
+            Ok(Value(NAN_BITS | (TAG_INTEGER << TAG_SHIFT) | masked))
+        } else {
+            Self::try_from_i64_boxed(i)
+        }
+    }
+
+    /// Fallibly creates a boxed 64-bit integer value without ever wrapping an
+    /// overflowing index into a corrupted inline integer or stale slot (T6749).
+    #[inline]
+    pub fn try_from_i64_boxed(i: i64) -> Result<Self, BoxedIntegerTableOverflow> {
         BOXED_INTS.with(|t| {
             let mut table = t.borrow_mut();
-            let index = table.len() as u64;
-            if index > BOXED_INT_INDEX_MASK {
-                // Prevent OOM: wrap index to stay within table bounds (lossy but safe)
-                let wrapped_index = index & BOXED_INT_INDEX_MASK;
-                return Value(NAN_BITS | (TAG_INTEGER << TAG_SHIFT) | wrapped_index);
-            }
+            let index = BOXED_I64_MAX_INDEX
+                .with(|limit| admit_thread_boxed_index(table.len(), limit, 64))?;
             table.push(i);
-            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | index)
+            Ok(Value(
+                NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | index,
+            ))
         })
+    }
+
+    /// Creates a boxed integer value (stored in thread-local table).
+    ///
+    /// Fails closed (panics with an explicit capacity diagnostic) rather than
+    /// returning a silently corrupted value if `BOXED_INTS` is exhausted.
+    /// Fallible VM paths should prefer [`Self::try_from_i64`].
+    #[inline]
+    fn from_i64_boxed(i: i64) -> Self {
+        Self::try_from_i64_boxed(i).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Fallibly creates a boxed 128-bit integer value from its raw bit pattern
+    /// plus signedness flag. Fails closed with [`BoxedIntegerTableOverflow`]
+    /// without mutating `BOXED_I128S` or aliasing an existing slot (T6749).
+    #[inline]
+    pub fn try_from_i128_raw_signed(
+        raw: u128,
+        signed: bool,
+    ) -> Result<Self, BoxedIntegerTableOverflow> {
+        BOXED_I128S.with(|t| {
+            let mut table = t.borrow_mut();
+            let index = BOXED_I128_MAX_INDEX
+                .with(|limit| admit_thread_boxed_index(table.len(), limit, 128))?;
+            table.push((raw, signed));
+            Ok(Value(
+                NAN_BITS
+                    | (TAG_POINTER << TAG_SHIFT)
+                    | BOXED_INT_MARKER
+                    | BOXED_I128_WIDTH_BIT
+                    | index,
+            ))
+        })
+    }
+
+    /// Fallibly creates a signed 128-bit integer value (`Int128`).
+    #[inline]
+    pub fn try_from_i128(i: i128) -> Result<Self, BoxedIntegerTableOverflow> {
+        Self::try_from_i128_raw_signed(i as u128, true)
+    }
+
+    /// Fallibly creates an unsigned 128-bit integer value (`UInt128`).
+    #[inline]
+    pub fn try_from_u128(u: u128) -> Result<Self, BoxedIntegerTableOverflow> {
+        Self::try_from_i128_raw_signed(u, false)
     }
 
     /// Creates a boxed 128-bit integer value from its raw bit pattern plus a
     /// signedness flag (T0272).
     ///
-    /// A 128-bit value cannot inline into a 64-bit NaN box, so it ALWAYS boxes
-    /// into `BOXED_I128S` and tags with the boxed-int-family marker plus the
-    /// width bit. `raw` is the raw 128 bits; `signed` records `Int128` (`true`)
-    /// vs `UInt128` (`false`) so a value-only consumer can render it correctly.
+    /// Fails closed (panics with an explicit capacity diagnostic) rather than
+    /// wrapping and aliasing slot 0 if `BOXED_I128S` is exhausted (T6749).
+    /// Fallible VM paths should prefer [`Self::try_from_i128_raw_signed`].
     #[inline]
     pub fn from_i128_raw_signed(raw: u128, signed: bool) -> Self {
-        BOXED_I128S.with(|t| {
-            let mut table = t.borrow_mut();
-            let index = table.len() as u64;
-            if index > BOXED_INT_INDEX_MASK {
-                // Prevent OOM: wrap index to stay within table bounds (lossy but safe),
-                // mirroring the boxed-i64 overflow guard.
-                let wrapped = index & BOXED_INT_INDEX_MASK;
-                return Value(
-                    NAN_BITS
-                        | (TAG_POINTER << TAG_SHIFT)
-                        | BOXED_INT_MARKER
-                        | BOXED_I128_WIDTH_BIT
-                        | wrapped,
-                );
-            }
-            table.push((raw, signed));
-            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | BOXED_I128_WIDTH_BIT | index)
-        })
+        Self::try_from_i128_raw_signed(raw, signed).unwrap_or_else(|err| panic!("{err}"))
     }
 
     /// Creates a boxed 128-bit integer from its raw bits, tagged as signed.

@@ -88,7 +88,7 @@ pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
         Opcode::LeI => Value::from_bool(a <= b),
         Opcode::GtI => Value::from_bool(a > b),
         Opcode::GeI => Value::from_bool(a >= b),
-        _ => Value::from_i64(arithmetic(op, a, b)?),
+        _ => Value::try_from_i64(arithmetic(op, a, b)?).ok()?,
     })
 }
 

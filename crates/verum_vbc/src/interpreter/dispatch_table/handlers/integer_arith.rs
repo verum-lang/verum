@@ -77,7 +77,7 @@ pub(in super::super) fn handle_addi(
     // Post-resolve fast path (e.g. `&Int + Int` after deref):
     if val_a.is_inline_int() && val_b.is_inline_int() {
         let result = inline_int_i64(val_a).wrapping_add(inline_int_i64(val_b));
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
         return Ok(DispatchResult::Continue);
     }
 
@@ -112,7 +112,7 @@ pub(in super::super) fn handle_addi(
         let result = val_a.as_i128_raw().wrapping_add(val_b.as_i128_raw());
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, i128_result_signed(val_a, val_b)),
+            Value::try_from_i128_raw_signed(result, i128_result_signed(val_a, val_b))?,
         );
         return Ok(DispatchResult::Continue);
     }
@@ -157,7 +157,7 @@ pub(in super::super) fn handle_addi(
         let result = val_a
             .as_integer_compatible()
             .wrapping_add(val_b.as_integer_compatible());
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
     }
     Ok(DispatchResult::Continue)
 }
@@ -176,7 +176,7 @@ pub(in super::super) fn handle_subi(
     let vb = resolve_arith_value(state, raw_b)?;
     if va.is_inline_int() && vb.is_inline_int() {
         let result = inline_int_i64(va).wrapping_sub(inline_int_i64(vb));
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_reg(dst, Value::try_from_i64(result)?);
         return Ok(DispatchResult::Continue);
     }
     // FLOAT arm (T0497): generic `a - b` on `Float` type-params erases to
@@ -192,7 +192,7 @@ pub(in super::super) fn handle_subi(
         let result = va.as_i128_raw().wrapping_sub(vb.as_i128_raw());
         state.set_reg(
             dst,
-            Value::from_i128_raw_signed(result, i128_result_signed(va, vb)),
+            Value::try_from_i128_raw_signed(result, i128_result_signed(va, vb))?,
         );
         return Ok(DispatchResult::Continue);
     }

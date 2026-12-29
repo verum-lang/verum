@@ -744,13 +744,13 @@ pub(crate) fn load_constant(
     })?;
     let literal = match constant {
         Constant::Int(i) => {
-            let word = Value::from_i64(*i);
+            let word = Value::try_from_i64(*i)?;
             if word.is_inline_int() {
                 return Ok(word);
             }
             word
         }
-        Constant::Int128 { raw, signed } => return Ok(Value::from_i128_raw_signed(*raw, *signed)),
+        Constant::Int128 { raw, signed } => return Ok(Value::try_from_i128_raw_signed(*raw, *signed)?),
         Constant::Float(f) => return exact_f64(f.to_bits(), "LoadConst"),
         Constant::String(id) => {
             let text = state.module.get_string(*id).ok_or_else(|| {
