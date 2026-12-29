@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/security/aws_credentials/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.security.aws_credentials`:
+//   * AwsCredentials.new, with_session_token, access_key_id, Eq, Clone
+//   * Debug redaction never leaks secret_access_key
+// =============================================================================
+
+mount core.prelude.*;
+mount core.security.aws_credentials.AwsCredentials;
+
+@test
+fn test_aws_credentials_builders_eq_clone_and_debug_redaction() {
+    let base = AwsCredentials.new("AKIAIOSFODNN7EXAMPLE".to_text(), "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_text());
+    assert_eq(*base.access_key_id(), "AKIAIOSFODNN7EXAMPLE");
+
+    let cloned = base.clone();
+    assert_eq(base, cloned);
+
+    let sts = base.with_session_token("IQoJb3JpZ2luX2Vj".to_text());
+    assert_eq(*sts.access_key_id(), "AKIAIOSFODNN7EXAMPLE");
+    assert(sts != cloned);
+
+    let dbg = f"{sts:?}";
+    assert_eq(dbg, "AwsCredentials([redacted])");
+    assert(!dbg.contains("wJalrXUtnFEMI"));
+}

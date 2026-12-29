@@ -1193,18 +1193,22 @@ unexpected HEAD move.
 | `security/oidc` | 96 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 16 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/otp` | 155 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 19 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/password_hash` | 84 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 9 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
+| `security/token` | 53 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6758); native AOT parity separate. |
 | `security/permission` | 157 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 23 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/pq/ml_dsa` | 109 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 13 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/pq/ml_kem` | 115 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 14 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
+| `security/pq/sphincs_plus` | 71 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6758); native AOT parity separate. |
 | `security/provenance` | 79 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 11 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/regions` | 74 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 7 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/secrets/core_protocol` | 112 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 12 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
+| `security/aws_credentials` | 27 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 1 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6758); native AOT parity separate. |
 | `security/sig/rsa`       |  86 |   0 |   0 |   0 | **partial** — 0 @ignore annotations. Restored 4 cases in both interpreter and native runs. |
 | `security/sigstore/fulcio` | 49 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 8 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/sigstore/rekor` | 56 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
 | `security/sigstore/types` | 127 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 14 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/sigstore/verify` | 90 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 21 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/spiffe/id` | 136 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 14 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
+| `security/spiffe/svid` | 63 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6758); native AOT parity separate. |
 | `security/tuf/client` | 52 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 5 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/tuf/types` | 150 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 18 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/util/constant_time` | 142 |   0 |   0 |   0 | **partial** — 0 @ignore annotations. Restored 1 case in both interpreter and native runs. |

@@ -1,0 +1,63 @@
+// =============================================================================
+// core-tests/security/spiffe/svid/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.security.spiffe.svid`:
+//   * JwtSvid construction, accessors, and is_expired
+//   * X509Bundle / X509BundleSet & JwtBundle / JwtBundleSet insert/upsert/get
+//   * JwtSvidResponse & JwtBundlesResponse wrappers
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.instant.Instant;
+mount core.security.spiffe.id.SpiffeId;
+mount core.security.spiffe.svid.{
+    JwtSvid, X509Bundle, X509BundleSet, JwtBundle, JwtBundleSet,
+    JwtSvidResponse, JwtBundlesResponse,
+};
+
+@test
+fn test_jwt_svid_accessors_and_bundle_sets() {
+    let id = SpiffeId.parse(&"spiffe://prod.example.org/ns/api/sa/gateway").unwrap();
+    let now = Instant.now();
+    let svid = JwtSvid.new(
+        id,
+        List.from(["spiffe://prod.example.org/ns/db".to_text()]),
+        "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJzcGlmZmU6Ly9wcm9kIn0.sig".to_text(),
+        now,
+        Maybe.Some(now),
+        "{}".to_text(),
+    );
+    assert_eq(svid.id().trust_domain().as_str(), "prod.example.org");
+    assert_eq(svid.audiences().len(), 1);
+    assert(svid.issued_at().is_some());
+    assert(svid.is_expired(now));
+
+    let resp = JwtSvidResponse.new(List.from([svid]));
+    assert_eq(resp.svids.len(), 1);
+}
+
+@test
+fn test_x509_and_jwt_bundle_set_upsert_and_lookup() {
+    let mut jset = JwtBundleSet.empty();
+    let b1 = JwtBundle.new("prod.example.org".to_text(), "{\"keys\":[]}".to_text());
+    let b1_clone = b1.clone();
+    assert_eq(*b1_clone.trust_domain(), "prod.example.org");
+    jset.insert(b1);
+    assert_eq(jset.all().len(), 1);
+    assert(jset.get(&"prod.example.org".to_text()).is_some());
+    assert(jset.get(&"staging.example.org".to_text()).is_none());
+
+    // Upsert replaces existing trust-domain entry without growing length
+    let b1_v2 = JwtBundle.new("prod.example.org".to_text(), "{\"keys\":[{\"kid\":\"v2\"}]}".to_text());
+    jset.insert(b1_v2);
+    assert_eq(jset.all().len(), 1);
+    assert(jset.get(&"prod.example.org".to_text()).unwrap().jwks().contains("v2"));
+
+    let bresp = JwtBundlesResponse.new(jset);
+    assert_eq(bresp.bundles.all().len(), 1);
+
+    let mut xset = X509BundleSet.empty();
+    xset.insert(X509Bundle.new("prod.example.org".to_text(), []));
+    assert_eq(xset.all().len(), 1);
+    assert(xset.get(&"prod.example.org".to_text()).is_some());
+}

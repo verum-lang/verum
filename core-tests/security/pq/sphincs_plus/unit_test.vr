@@ -1,0 +1,71 @@
+// =============================================================================
+// core-tests/security/pq/sphincs_plus/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.security.pq.sphincs_plus` (FIPS 205 SLH-DSA):
+//   * All 12 FIPS 205 parameter sets (pk/sk/sig lengths, NIST category, is_fast)
+//   * Deterministic slh_dsa_keygen_internal for SlhDsaSha2_128f + invalid key rejections
+// =============================================================================
+
+mount core.prelude.*;
+mount core.security.pq.sphincs_plus.{
+    SphincsPlusVariant,
+    slh_dsa_keygen_internal, slh_dsa_sign_deterministic, slh_dsa_verify,
+};
+
+@test
+fn test_slh_dsa_parameter_sets_and_error_guards() {
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_128s.public_key_len(), 32);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_128s.secret_key_len(), 64);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_128s.signature_len(), 7856);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_128s.nist_category(), 1);
+    assert(!SphincsPlusVariant.SlhDsaSha2_128s.is_fast());
+
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_128f.signature_len(), 17088);
+    assert(SphincsPlusVariant.SlhDsaSha2_128f.is_fast());
+
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_192s.public_key_len(), 48);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_192s.nist_category(), 3);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_256f.public_key_len(), 64);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_256f.secret_key_len(), 128);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_256f.signature_len(), 49856);
+    assert_eq(SphincsPlusVariant.SlhDsaSha2_256f.nist_category(), 5);
+    assert(SphincsPlusVariant.SlhDsaSha2_256f.is_fast());
+
+    assert_eq(SphincsPlusVariant.SlhDsaShake_128s.signature_len(), 7856);
+    assert_eq(SphincsPlusVariant.SlhDsaShake_192f.signature_len(), 35664);
+    assert_eq(SphincsPlusVariant.SlhDsaShake_256s.signature_len(), 29792);
+
+    // Invalid seed length rejected
+    let short: [Byte; 4] = [0_u8; 4];
+    let ok16: [Byte; 16] = [1_u8; 16];
+    assert(slh_dsa_keygen_internal(SphincsPlusVariant.SlhDsaSha2_128f, &short, &ok16, &ok16).is_err());
+    assert(slh_dsa_sign_deterministic(SphincsPlusVariant.SlhDsaSha2_128f, &short, b"msg").is_err());
+    assert(slh_dsa_verify(SphincsPlusVariant.SlhDsaSha2_128f, &short, b"msg", &short).is_err());
+}
+
+@test
+fn test_slh_dsa_sha2_128f_deterministic_keygen() {
+    let sk_seed: [Byte; 16] = [0x11_u8; 16];
+    let sk_prf: [Byte; 16] = [0x22_u8; 16];
+    let pk_seed: [Byte; 16] = [0x33_u8; 16];
+
+    let kp1 = slh_dsa_keygen_internal(SphincsPlusVariant.SlhDsaSha2_128f, &sk_seed, &sk_prf, &pk_seed).unwrap();
+    let kp2 = slh_dsa_keygen_internal(SphincsPlusVariant.SlhDsaSha2_128f, &sk_seed, &sk_prf, &pk_seed).unwrap();
+    assert_eq(kp1.public_key.len(), 32);
+    assert_eq(kp1.secret_key.len(), 64);
+    let mut i = 0;
+    while i < 32 {
+        assert_eq(kp1.public_key[i], kp2.public_key[i]);
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < 64 {
+        assert_eq(kp1.secret_key[j], kp2.secret_key[j]);
+        j = j + 1;
+    }
+
+    // Wrong signature length returns Ok(false) cleanly
+    let bad_sig: [Byte; 32] = [0_u8; 32];
+    let valid = slh_dsa_verify(SphincsPlusVariant.SlhDsaSha2_128f, kp1.public_key.as_slice(), b"hello", &bad_sig).unwrap();
+    assert(!valid);
+}

@@ -1,0 +1,53 @@
+// =============================================================================
+// core-tests/security/token/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.security.token`:
+//   * MIN_TOKEN_BYTES clamping on generate_bytes / generate_hex / generate_urlsafe
+//   * generate_numeric digit-only output and minimum length clamping
+//   * compare_tokens / compare_token_bytes constant-time equality
+// =============================================================================
+
+mount core.prelude.*;
+mount core.security.token.{
+    MIN_TOKEN_BYTES, DEFAULT_TOKEN_BYTES,
+    generate_bytes, generate_urlsafe, generate_hex, generate_numeric,
+    compare_tokens, compare_token_bytes,
+};
+
+@test
+fn test_generate_bytes_and_min_entropy_clamp() {
+    assert_eq(MIN_TOKEN_BYTES, 16);
+    assert_eq(DEFAULT_TOKEN_BYTES, 32);
+
+    let clamped = generate_bytes(4);
+    assert_eq(clamped.len(), MIN_TOKEN_BYTES);
+
+    let exact = generate_bytes(DEFAULT_TOKEN_BYTES);
+    assert_eq(exact.len(), 32);
+    assert(compare_token_bytes(exact.as_slice(), exact.as_slice()));
+    assert(!compare_token_bytes(clamped.as_slice(), exact.as_slice()));
+}
+
+@test
+fn test_generate_hex_urlsafe_numeric_and_compare() {
+    let hex_tok = generate_hex(16);
+    assert_eq(hex_tok.len(), 32);
+    assert(compare_tokens(&hex_tok, &hex_tok));
+
+    let b64_tok = generate_urlsafe(24);
+    assert_eq(b64_tok.len(), 32);
+    assert(!compare_tokens(&hex_tok, &b64_tok));
+
+    let otp = generate_numeric(6);
+    assert_eq(otp.len(), 6);
+    let otp_bytes = otp.as_bytes();
+    let mut i = 0;
+    while i < otp_bytes.len() {
+        let b = otp_bytes[i];
+        assert(b >= ('0' as Byte) && b <= ('9' as Byte));
+        i = i + 1;
+    }
+
+    let min_otp = generate_numeric(0);
+    assert_eq(min_otp.len(), 1);
+}
