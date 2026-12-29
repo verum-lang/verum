@@ -1,0 +1,99 @@
+// =============================================================================
+// core-tests/verify/attempt/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.verify.attempt`:
+//   * ProofAttempt / VerificationOutcome ADTs
+//   * evaluate_attempt across all 12 VerificationLevel variants x 3 attempts
+//   * requires_runtime_check, is_hard_failure, is_warning predicates
+//   * Clone, PartialEq/Eq, and Debug protocol implementations
+// =============================================================================
+
+mount core.prelude.*;
+mount core.verify.level.VerificationLevel;
+mount core.verify.attempt.{
+    ProofAttempt, VerificationOutcome,
+    evaluate_attempt, requires_runtime_check, is_hard_failure, is_warning,
+};
+
+@test
+fn test_runtime_always_emits_runtime_check() {
+    let o1 = evaluate_attempt(VerificationLevel.Runtime, ProofAttempt.Proven);
+    let o2 = evaluate_attempt(VerificationLevel.Runtime, ProofAttempt.Failed("timeout".to_text()));
+    let o3 = evaluate_attempt(VerificationLevel.Runtime, ProofAttempt.Unattempted);
+
+    assert_eq(o1, VerificationOutcome.EmitRuntimeCheck);
+    assert_eq(o2, VerificationOutcome.EmitRuntimeCheck);
+    assert_eq(o3, VerificationOutcome.EmitRuntimeCheck);
+    assert(requires_runtime_check(o1));
+    assert(!is_hard_failure(o2));
+    assert(!is_warning(o3));
+}
+
+@test
+fn test_static_elides_on_proven_and_warns_otherwise() {
+    let proven = evaluate_attempt(VerificationLevel.Static, ProofAttempt.Proven);
+    assert_eq(proven, VerificationOutcome.ElideCheck);
+    assert(!requires_runtime_check(proven));
+    assert(!is_hard_failure(proven));
+    assert(!is_warning(proven));
+
+    let failed = evaluate_attempt(VerificationLevel.Static, ProofAttempt.Failed("unknown".to_text()));
+    assert_eq(failed, VerificationOutcome.FallbackWithWarning("unknown".to_text()));
+    assert(requires_runtime_check(failed.clone()));
+    assert(is_warning(failed.clone()));
+    assert(!is_hard_failure(failed));
+
+    let unattempted = evaluate_attempt(VerificationLevel.Static, ProofAttempt.Unattempted);
+    assert(unattempted is VerificationOutcome.FallbackWithWarning(_));
+    assert(requires_runtime_check(unattempted.clone()));
+    assert(is_warning(unattempted));
+}
+
+@test
+fn test_strict_levels_elide_on_proven_and_hard_fail_otherwise() {
+    let strict_levels = [
+        VerificationLevel.Fast,
+        VerificationLevel.Formal,
+        VerificationLevel.Proof,
+        VerificationLevel.Thorough,
+        VerificationLevel.Reliable,
+        VerificationLevel.Certified,
+        VerificationLevel.CoherentStatic,
+        VerificationLevel.CoherentRuntime,
+        VerificationLevel.Coherent,
+        VerificationLevel.Synthesize,
+    ];
+
+    let mut i: Int = 0;
+    while i < strict_levels.len() {
+        let lvl = strict_levels[i];
+        let ok = evaluate_attempt(lvl, ProofAttempt.Proven);
+        assert_eq(ok, VerificationOutcome.ElideCheck);
+        assert(!requires_runtime_check(ok));
+
+        let fail = evaluate_attempt(lvl, ProofAttempt.Failed("counterexample".to_text()));
+        assert_eq(fail, VerificationOutcome.HardFail("counterexample".to_text()));
+        assert(is_hard_failure(fail.clone()));
+        assert(!requires_runtime_check(fail.clone()));
+        assert(!is_warning(fail));
+
+        let unatt = evaluate_attempt(lvl, ProofAttempt.Unattempted);
+        assert(unatt is VerificationOutcome.HardFail(_));
+        assert(is_hard_failure(unatt));
+        i = i + 1;
+    }
+}
+
+@test
+fn test_attempt_and_outcome_clone_and_eq() {
+    let a = ProofAttempt.Failed("z3 timeout".to_text());
+    let b = a.clone();
+    assert_eq(a, b);
+    assert(ProofAttempt.Proven != ProofAttempt.Unattempted);
+    assert(a != ProofAttempt.Proven);
+
+    let o = VerificationOutcome.HardFail("bad".to_text());
+    assert_eq(o.clone(), o);
+    assert(VerificationOutcome.ElideCheck != VerificationOutcome.EmitRuntimeCheck);
+    assert(o != VerificationOutcome.FallbackWithWarning("bad".to_text()));
+}

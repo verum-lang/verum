@@ -83,3 +83,69 @@ public fn get_metadata(cert: CertificateSummary, key: Text) -> Maybe<Text> {
 public fn metadata_count(cert: CertificateSummary) -> Int {
     cert.metadata.len()
 }
+
+// Check whether a metadata key is present without taking ownership.
+public fn has_metadata(cert: &CertificateSummary, key: &Text) -> Bool {
+    for (k, _) in &cert.metadata {
+        if k == key {
+            return true;
+        }
+    }
+    false
+}
+
+implement Clone for CertificateSummary {
+    fn clone(@noescape &self) -> CertificateSummary {
+        let mut meta: List<(Text, Text)> = List.with_capacity(self.metadata.len());
+        let mut i: Int = 0;
+        while i < self.metadata.len() {
+            let entry = &self.metadata[i];
+            meta.push((entry.0.clone(), entry.1.clone()));
+            i = i + 1;
+        }
+        CertificateSummary {
+            schema_version: self.schema_version,
+            backend: self.backend.clone(),
+            backend_version: self.backend_version.clone(),
+            obligation_hash: self.obligation_hash.clone(),
+            verum_version: self.verum_version.clone(),
+            created_at: self.created_at.clone(),
+            metadata: meta,
+        }
+    }
+}
+
+implement PartialEq for CertificateSummary {
+    fn eq(&self, other: &CertificateSummary) -> Bool {
+        if self.schema_version != other.schema_version
+            || self.backend != other.backend
+            || self.backend_version != other.backend_version
+            || self.obligation_hash != other.obligation_hash
+            || self.verum_version != other.verum_version
+            || self.created_at != other.created_at
+            || self.metadata.len() != other.metadata.len()
+        {
+            return false;
+        }
+        let mut i: Int = 0;
+        while i < self.metadata.len() {
+            let a = &self.metadata[i];
+            let b = &other.metadata[i];
+            if a.0 != b.0 || a.1 != b.1 {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+implement Eq for CertificateSummary {}
+
+implement Debug for CertificateSummary {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(
+            f"CertificateSummary(v{self.schema_version}, backend={self.backend}/{self.backend_version}, hash={self.obligation_hash}, metadata={self.metadata.len()})".as_str()
+        )
+    }
+}

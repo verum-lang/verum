@@ -80,6 +80,23 @@ public type CogSignature is {
     signed_at: Rfc3339Time,
 };
 
+implement CogSignature {
+    /// Hex-encoded 32-byte Ed25519 publisher public key (64 chars).
+    public fn public_key(&self) -> &Text { &self.public_key }
+
+    /// Hex-encoded 64-byte Ed25519 signature (128 chars).
+    public fn signature(&self) -> &Text { &self.signature }
+
+    /// Hex-encoded SHA-256 digest of the canonical manifest JSON (64 chars).
+    public fn manifest_sha256(&self) -> &Text { &self.manifest_sha256 }
+
+    /// Hex-encoded SHA-256 digest of the source archive bytes (64 chars).
+    public fn source_sha256(&self) -> &Text { &self.source_sha256 }
+
+    /// Wall-clock UTC timestamp recorded at signing time.
+    public fn signed_at(&self) -> &Rfc3339Time { &self.signed_at }
+}
+
 implement Clone for CogSignature {
     fn clone(@noescape &self) -> Self {
         CogSignature {
@@ -106,15 +123,15 @@ public type CogSignatureError is
 implement Display for CogSignatureError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            InvalidPublicKey(reason)    => f.write_str(f"cog-signature: invalid public_key ({reason})".as_str()),
-            InvalidSignature(reason)    => f.write_str(f"cog-signature: invalid signature ({reason})".as_str()),
-            InvalidManifestHash(reason) => f.write_str(f"cog-signature: invalid manifest_sha256 ({reason})".as_str()),
-            InvalidSourceHash(reason)   => f.write_str(f"cog-signature: invalid source_sha256 ({reason})".as_str()),
-            HashMismatch { expected, computed }
+            CogSignatureError.InvalidPublicKey(reason)    => f.write_str(f"cog-signature: invalid public_key ({reason})".as_str()),
+            CogSignatureError.InvalidSignature(reason)    => f.write_str(f"cog-signature: invalid signature ({reason})".as_str()),
+            CogSignatureError.InvalidManifestHash(reason) => f.write_str(f"cog-signature: invalid manifest_sha256 ({reason})".as_str()),
+            CogSignatureError.InvalidSourceHash(reason)   => f.write_str(f"cog-signature: invalid source_sha256 ({reason})".as_str()),
+            CogSignatureError.HashMismatch { expected, computed }
                 => f.write_str(f"cog-signature: hash mismatch (expected {expected}, computed {computed})".as_str()),
-            SignatureFailed(e)          => e.fmt(f),
-            VerificationFailed          => f.write_str("cog-signature: verification failed"),
-            EncodingError(reason)       => f.write_str(f"cog-signature: encoding error ({reason})".as_str()),
+            CogSignatureError.SignatureFailed(e)          => e.fmt(f),
+            CogSignatureError.VerificationFailed          => f.write_str("cog-signature: verification failed"),
+            CogSignatureError.EncodingError(reason)       => f.write_str(f"cog-signature: encoding error ({reason})".as_str()),
         }
     }
 }

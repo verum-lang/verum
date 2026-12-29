@@ -49,6 +49,7 @@
 )
 module core.concurrency.process;
 
+mount core.base.protocols.{PartialEq, Eq, Clone, Display, Debug};
 mount core.collections.set.{Set};
 mount core.collections.map.{Map};
 
@@ -423,25 +424,54 @@ implement PartialEq for Process {
             (Process.Zero, Process.Zero) => true,
             (Process.Par { left: la, right: ra },
              Process.Par { left: lb, right: rb }) =>
-                la.as_ref().eq(lb.as_ref()) && ra.as_ref().eq(rb.as_ref()),
+                (**la).eq(&**lb) && (**ra).eq(&**rb),
             (Process.Restrict { name: na, body: ba },
              Process.Restrict { name: nb, body: bb }) =>
-                na == nb && ba.as_ref().eq(bb.as_ref()),
+                na == nb && (**ba).eq(&**bb),
             (Process.Send { channel: ca, message: ma, cont: ka },
              Process.Send { channel: cb, message: mb, cont: kb }) =>
-                ca == cb && ma == mb && ka.as_ref().eq(kb.as_ref()),
+                ca == cb && ma == mb && (**ka).eq(&**kb),
             (Process.Recv { channel: ca, binder: ba, cont: ka },
              Process.Recv { channel: cb, binder: bb, cont: kb }) =>
-                ca == cb && ba == bb && ka.as_ref().eq(kb.as_ref()),
+                ca == cb && ba == bb && (**ka).eq(&**kb),
             (Process.Replicate { inner: ia },
              Process.Replicate { inner: ib }) =>
-                ia.as_ref().eq(ib.as_ref()),
+                (**ia).eq(&**ib),
             _ => false,
         }
     }
 }
 
 implement Eq for Process {}
+
+implement Clone for Process {
+    fn clone(@noescape &self) -> Process {
+        match self {
+            Process.Zero => Process.Zero,
+            Process.Par { left, right } => Process.Par {
+                left: Heap.new((**left).clone()),
+                right: Heap.new((**right).clone()),
+            },
+            Process.Restrict { name, body } => Process.Restrict {
+                name: name.clone(),
+                body: Heap.new((**body).clone()),
+            },
+            Process.Send { channel, message, cont } => Process.Send {
+                channel: channel.clone(),
+                message: message.clone(),
+                cont: Heap.new((**cont).clone()),
+            },
+            Process.Recv { channel, binder, cont } => Process.Recv {
+                channel: channel.clone(),
+                binder: binder.clone(),
+                cont: Heap.new((**cont).clone()),
+            },
+            Process.Replicate { inner } => Process.Replicate {
+                inner: Heap.new((**inner).clone()),
+            },
+        }
+    }
+}
 
 implement Display for Process {
     /// Renders a process in standard π-calculus notation:

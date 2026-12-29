@@ -215,19 +215,34 @@ fn test_compatible_different_payload_not_compatible() {
 fn test_protocol_eq_protocol_send_same() {
     let a = send(Text.from("Int"), end());
     let b = send(Text.from("Int"), end());
-    assert(a == b);
+    assert(a.eq(&b));
 }
 
 @test
 fn test_protocol_eq_protocol_send_different() {
     let a = send(Text.from("Int"), end());
     let b = send(Text.from("Text"), end());
-    assert(!(a == b));
+    assert(!a.eq(&b));
 }
 
 @test
 fn test_protocol_eq_protocol_different_variant() {
     let a = send(Text.from("Int"), end());
     let b = recv(Text.from("Int"), end());
-    assert(!(a == b));
+    assert(!a.eq(&b));
+}
+
+@test
+fn test_protocol_deep_clone_and_structural_eq() {
+    let client = send(
+        Text.from("Credentials"),
+        offer(
+            recv(Text.from("UserData"), end()),
+            recv(Text.from("ErrorCode"), end()),
+        ),
+    );
+    let cloned = client.clone();
+    assert(client.eq(&cloned));
+    let server = dual(cloned);
+    assert(compatible(client, server));
 }

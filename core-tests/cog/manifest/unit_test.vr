@@ -24,7 +24,9 @@ fn manifest_toml_round_trip() {
     assert(rendered.contains(&"dep:io"));
     assert(rendered.contains(&"λ"));
     let second = parse_text(&rendered).unwrap();
-    assert(format_value(&first) == format_value(&second));
+    let v1 = format_value(&first);
+    let v2 = format_value(&second);
+    assert(v1.eq(&v2));
 }
 
 @test

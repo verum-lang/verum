@@ -26,7 +26,7 @@ mount core.collections.{List, Map};
 mount core.hash.crypto.sha256.{digest};
 mount core.encoding.hex.{encode as hex_encode};
 mount core.io.path.{Path};
-mount core.io.protocols.{StreamError};
+mount core.io.protocols.{StreamError, IoErrorKind};
 mount core.io.file.{read_async};
 
 // =============================================================================
@@ -34,8 +34,8 @@ mount core.io.file.{read_async};
 // =============================================================================
 
 public const ARCHIVE_MAGIC: [Byte; 4] = [0x56, 0x42, 0x43, 0x41]; // "VBCA"
-public const ARCHIVE_VERSION_MAJOR: Int { >= 0, <= 65535 } = 1;
-public const ARCHIVE_VERSION_MINOR: Int { >= 0, <= 65535 } = 0;
+public const ARCHIVE_VERSION_MAJOR: Int = 1;
+public const ARCHIVE_VERSION_MINOR: Int = 0;
 public const ARCHIVE_HEADER_SIZE: Int = 32;
 
 public const FLAG_IS_STDLIB: Int = 0x01;
@@ -121,21 +121,31 @@ public type ArchiveError is
     | InvalidIndexEncoding(Text)
     | IoFailure(StreamError);
 
+implement ArchiveError {
+    /// Extract the underlying `IoErrorKind` when this error is `IoFailure`.
+    public fn io_error_kind(&self) -> Maybe<IoErrorKind> {
+        match self {
+            ArchiveError.IoFailure(err) => Maybe.Some(err.kind()),
+            _ => Maybe.None,
+        }
+    }
+}
+
 implement Display for ArchiveError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            InvalidMagic { expected, found } => f.write_str(
+            ArchiveError.InvalidMagic { expected, found } => f.write_str(
                 f"vbca: invalid magic (expected {hex_encode(&expected[..])}, found {hex_encode(&found[..])})".as_str()),
-            UnsupportedVersion { major, minor } => f.write_str(
+            ArchiveError.UnsupportedVersion { major, minor } => f.write_str(
                 f"vbca: unsupported version {major}.{minor} (this verum supports {ARCHIVE_VERSION_MAJOR}.{ARCHIVE_VERSION_MINOR})".as_str()),
-            TruncatedHeader { expected, found } => f.write_str(
+            ArchiveError.TruncatedHeader { expected, found } => f.write_str(
                 f"vbca: truncated header (expected {expected} bytes, got {found})".as_str()),
-            TruncatedIndex { offset, size, total } => f.write_str(
+            ArchiveError.TruncatedIndex { offset, size, total } => f.write_str(
                 f"vbca: truncated index (offset={offset} size={size} total={total})".as_str()),
-            TruncatedModule { module: m, offset, size, total } => f.write_str(
+            ArchiveError.TruncatedModule { module: m, offset, size, total } => f.write_str(
                 f"vbca: truncated module {m} (offset={offset} size={size} total={total})".as_str()),
-            InvalidIndexEncoding(reason) => f.write_str(f"vbca: invalid index encoding ({reason})".as_str()),
-            IoFailure(reason)            => f.write_str(f"vbca: io error: {reason}".as_str()),
+            ArchiveError.InvalidIndexEncoding(reason) => f.write_str(f"vbca: invalid index encoding ({reason})".as_str()),
+            ArchiveError.IoFailure(reason)            => f.write_str(f"vbca: io error: {reason}".as_str()),
         }
     }
 }

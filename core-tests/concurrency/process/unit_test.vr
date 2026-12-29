@@ -223,3 +223,17 @@ fn test_structural_equality_reuses_recursive_children() {
     assert(!first.eq(&plain));
     assert(first.eq(&other));
 }
+
+@test
+fn test_process_clone_preserves_structure() {
+    let original = proc_restrict(
+        Text.from("ch"),
+        proc_par(
+            proc_send(Text.from("ch"), Text.from("ping"), proc_zero()),
+            proc_recv(Text.from("ch"), Text.from("v"), proc_replicate(proc_zero())),
+        ),
+    );
+    let cloned = original.clone();
+    assert(original.eq(&cloned));
+    assert(alpha_eq(&original, &cloned));
+}

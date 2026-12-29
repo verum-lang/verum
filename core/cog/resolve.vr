@@ -724,10 +724,17 @@ public fn partial_solution_has_decision(sol: &PartialSolution, pkg: &PackageName
 //   - `LocalProvider`    (for offline `verum vendor`): reads `.vbca`
 //     archives from the local cache.
 
+@derive(Clone, Eq, Debug)
 public type Dependency is {
-    package:    PackageName,
-    constraint: VersionRange,
+    public package:    PackageName,
+    public constraint: VersionRange,
 };
+
+implement Dependency {
+    public fn new(package: PackageName, constraint: VersionRange) -> Dependency {
+        Dependency { package, constraint }
+    }
+}
 
 public type Dependencies is
     | Available(List<Dependency>)
@@ -745,9 +752,9 @@ public type ProviderError is
 implement Display for ProviderError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            NetworkError(reason) => f.write_str(f"provider: network error: {reason}".as_str()),
-            NotFound { package } => f.write_str(f"provider: package not found: {package}".as_str()),
-            Internal(reason)     => f.write_str(f"provider: internal error: {reason}".as_str()),
+            ProviderError.NetworkError(reason) => f.write_str(f"provider: network error: {reason}".as_str()),
+            ProviderError.NotFound { package } => f.write_str(f"provider: package not found: {package}".as_str()),
+            ProviderError.Internal(reason)     => f.write_str(f"provider: internal error: {reason}".as_str()),
         }
     }
 }
@@ -790,6 +797,25 @@ public type Lockfile is {
     packages: Map<PackageName, SemVer>,
 };
 
+implement Lockfile {
+    /// Borrow the resolved package-to-version map (excluding the synthetic root).
+    public fn packages(&self) -> &Map<PackageName, SemVer> { &self.packages }
+
+    /// Look up the resolved version of a package by name.
+    public fn version_of(&self, package: &PackageName) -> Maybe<SemVer> {
+        match self.packages.get_key_value(package) {
+            Maybe.Some(pair) => Maybe.Some(pair.1.clone()),
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    /// Number of resolved transitive packages in the lockfile.
+    public fn len(&self) -> Int { self.packages.len() }
+
+    /// Returns `true` when no transitive dependencies were required.
+    public fn is_empty(&self) -> Bool { self.packages.is_empty() }
+}
+
 public type ResolveError is
     | NoSolution { explanation: List<Text> }
     | Provider(ProviderError);
@@ -797,7 +823,7 @@ public type ResolveError is
 implement Display for ResolveError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            NoSolution { explanation } => {
+            ResolveError.NoSolution { explanation } => {
                 f.write_str("dependency resolution failed:\n")?;
                 let mut i: Int = 0;
                 while i < explanation.len() {
@@ -806,7 +832,7 @@ implement Display for ResolveError {
                 }
                 Result.Ok(())
             }
-            Provider(e) => e.fmt(f),
+            ResolveError.Provider(e) => e.fmt(f),
         }
     }
 }

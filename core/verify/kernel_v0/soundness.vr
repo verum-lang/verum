@@ -106,22 +106,22 @@ mount super.rules.k_sub.{k_sub_sound};
 ///  no external trust extension.
 public type LemmaStatus is
     | Proved
-    | Admitted { iou: Text }
+    | Admitted { public iou: Text }
     | DischargedByFramework {
         /// Path to the discharge stub in `kernel_v0/lemmas/`.
-        lemma_path: Text,
+        public lemma_path: Text,
         /// Upstream framework name (mathlib4, coq_stdlib, zfc, ...).
-        framework: Text,
+        public framework: Text,
         /// Concrete citation string (e.g. mathlib4 module path).
-        citation: Text,
+        public citation: Text,
     };
 
 /// **Per-rule audit record** — what `kernel_soundness` emits per rule.
 public type RuleSoundnessRecord is {
-    rule_name:    Text,
-    lemma_name:   Text,
-    bridge:       Text,
-    status:       LemmaStatus,
+    public rule_name:    Text,
+    public lemma_name:   Text,
+    public bridge:       Text,
+    public status:       LemmaStatus,
 };
 
 /// **Master soundness theorem (the kernel_v0 verdict).**

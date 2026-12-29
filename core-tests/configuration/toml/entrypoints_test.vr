@@ -1,5 +1,7 @@
+mount core.prelude.*;
+mount core.collections.map.Map;
 mount core.configuration.toml.{TomlValue, parse, parse_table, stringify_pretty, toml_format};
-mount core.configuration.value.ConfigValue;
+mount core.configuration.value.{ConfigValue, as_table};
 mount core.configuration.error.ConfigErrorKind;
 mount core.configuration.format.ConfigFormat;
 
@@ -8,15 +10,30 @@ fn test_toml_document_and_table_entry_points() {
     let empty = parse_table(&"").unwrap();
     assert_eq(empty.len(), 0);
     let source = "enabled = true\nanswer = 42\n";
+    let k_enabled = "enabled".to_text();
+    let k_answer = "answer".to_text();
     let fields = parse_table(&source).unwrap();
     assert_eq(fields.len(), 2);
-    assert(fields.get("enabled").unwrap() is TomlValue.TomlBool(true));
-    assert(fields.get("answer").unwrap() is TomlValue.TomlInt(42));
+    match fields.get_key_value(&k_enabled) {
+        Maybe.Some((_, val)) => assert(val is TomlValue.TomlBool(true)),
+        Maybe.None => panic("missing enabled"),
+    }
+    match fields.get_key_value(&k_answer) {
+        Maybe.Some((_, val)) => assert(val is TomlValue.TomlInt(42)),
+        Maybe.None => panic("missing answer"),
+    }
     match parse(&source).unwrap() {
-        TomlValue.TomlTable(table) => {
+        TomlValue.TomlTable(raw_table) => {
+            let table: Map<Text, TomlValue> = raw_table;
             assert_eq(table.len(), 2);
-            assert(table.get("enabled").unwrap() is TomlValue.TomlBool(true));
-            assert(table.get("answer").unwrap() is TomlValue.TomlInt(42));
+            match table.get_key_value(&k_enabled) {
+                Maybe.Some((_, val)) => assert(val is TomlValue.TomlBool(true)),
+                Maybe.None => panic("missing table enabled"),
+            }
+            match table.get_key_value(&k_answer) {
+                Maybe.Some((_, val)) => assert(val is TomlValue.TomlInt(42)),
+                Maybe.None => panic("missing table answer"),
+            }
         }
         _ => panic("the TOML document root must be a table"),
     };
@@ -28,19 +45,26 @@ fn test_toml_document_and_table_entry_points() {
 @test
 fn test_toml_token_slices_keep_utf8_byte_boundaries() {
     let table = parse_table(&"bare-key = 'café λ🙂'\n'二' = '''\nβ\nγ'''\nempty = ''\nnumber = -17\n").unwrap();
-    match table.get("bare-key").unwrap() {
-        TomlValue.TomlString(text) => assert_eq(*text, "café λ🙂"),
+    let k_bare = "bare-key".to_text();
+    let k_cjk = "二".to_text();
+    let k_empty = "empty".to_text();
+    let k_num = "number".to_text();
+    match table.get_key_value(&k_bare) {
+        Maybe.Some((_, TomlValue.TomlString(text))) => assert_eq(*text, "café λ🙂"),
         _ => panic("expected a literal string"),
     };
-    match table.get("二").unwrap() {
-        TomlValue.TomlString(text) => assert_eq(*text, "β\nγ"),
+    match table.get_key_value(&k_cjk) {
+        Maybe.Some((_, TomlValue.TomlString(text))) => assert_eq(*text, "β\nγ"),
         _ => panic("expected a multiline literal string"),
     };
-    match table.get("empty").unwrap() {
-        TomlValue.TomlString(text) => assert_eq(*text, ""),
+    match table.get_key_value(&k_empty) {
+        Maybe.Some((_, TomlValue.TomlString(text))) => assert_eq(*text, ""),
         _ => panic("expected an empty literal"),
     };
-    assert(table.get("number").unwrap() is TomlValue.TomlInt(-17));
+    match table.get_key_value(&k_num) {
+        Maybe.Some((_, val)) => assert(val is TomlValue.TomlInt(-17)),
+        Maybe.None => panic("missing number"),
+    }
     assert(parse_table(&"broken = 'λ").is_err());
 }
 
@@ -58,16 +82,14 @@ fn test_toml_adapter_round_trips_table_values_and_preserves_typed_errors() {
     let codec = toml_format();
     let source = "[server]\nport = 4321\n";
     let parsed = codec.parse(&source).unwrap();
-    match parsed {
-        ConfigValue.ConfigTable(top) => {
-            match top.get("server").unwrap() {
-                ConfigValue.ConfigTable(server) => {
-                    assert(server.get("port").unwrap() is ConfigValue.ConfigInt(4321));
-                }
-                _ => panic("server must be a table"),
-            }
-        }
-        _ => panic("document must be a table"),
+    let k_server = "server".to_text();
+    let k_port = "port".to_text();
+    let top: &Map<Text, ConfigValue> = as_table(&parsed).unwrap();
+    let srv_val = top.get_key_value(&k_server).unwrap().1;
+    let server: &Map<Text, ConfigValue> = as_table(srv_val).unwrap();
+    match server.get_key_value(&k_port) {
+        Maybe.Some((_, val)) => assert(val is ConfigValue.ConfigInt(4321)),
+        Maybe.None => panic("missing port"),
     }
     let rendered = codec.stringify(&parsed).unwrap();
     assert_eq(rendered, "\n[server]\nport = 4321\n");

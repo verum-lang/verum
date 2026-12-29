@@ -29,7 +29,7 @@ public fn json_to_config_value(value: &JsonValue) -> ConfigValue {
             let mut converted: List<ConfigValue> = List.new();
             let mut i = 0;
             while i < values.len() {
-                converted.push(json_to_config_value(&values.get(i).unwrap()));
+                converted.push(json_to_config_value(&values[i]));
                 i = i + 1;
             }
             ConfigValue.ConfigArray(converted)
@@ -63,7 +63,7 @@ public fn json_from_config_value(value: &ConfigValue) -> Result<JsonValue, Confi
             let mut converted: List<JsonValue> = List.new();
             let mut i = 0;
             while i < values.len() {
-                converted.push(json_from_config_value(&values.get(i).unwrap())?);
+                converted.push(json_from_config_value(&values[i])?);
                 i = i + 1;
             }
             Result.Ok(JsonValue.JsonArray(converted))

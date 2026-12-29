@@ -1,5 +1,7 @@
+mount core.prelude.*;
+mount core.collections.map.Map;
 mount core.configuration.json.json_format;
-mount core.configuration.value.ConfigValue;
+mount core.configuration.value.{ConfigValue, as_table};
 mount core.configuration.error.{ConfigErrorKind, format_id_json};
 mount core.configuration.format.{ConfigFormat, ConfigFormatOptions};
 
@@ -12,28 +14,32 @@ fn test_json_adapter_exposes_its_canonical_identifier() {
 fn test_json_adapter_round_trips_a_nested_object() {
     let codec = json_format();
     let document = codec.parse(&"{\"answer\":42,\"items\":[true,null]}").unwrap();
-    match document {
-        ConfigValue.ConfigTable(table) => {
-            assert(table.get("answer").unwrap() is ConfigValue.ConfigInt(42));
-            match table.get("items").unwrap() {
-                ConfigValue.ConfigArray(items) => {
-                    assert_eq(items.len(), 2);
-                    assert(items.get(0).unwrap() is ConfigValue.ConfigBool(true));
-                    assert(items.get(1).unwrap() is ConfigValue.ConfigNull);
-                }
-                _ => panic("expected an array"),
-            }
+    let k_answer = "answer".to_text();
+    let k_items = "items".to_text();
+    let table: &Map<Text, ConfigValue> = as_table(&document).unwrap();
+    match table.get_key_value(&k_answer) {
+        Maybe.Some((_, val)) => assert(val is ConfigValue.ConfigInt(42)),
+        Maybe.None => panic("missing answer"),
+    }
+    match table.get_key_value(&k_items) {
+        Maybe.Some((_, ConfigValue.ConfigArray(items))) => {
+            assert_eq(items.len(), 2);
+            assert(&items[0] is ConfigValue.ConfigBool(true));
+            assert(&items[1] is ConfigValue.ConfigNull);
         }
-        _ => panic("expected an object"),
+        _ => panic("expected an array"),
     }
     let encoded = codec.stringify(&document).unwrap();
-    match codec.parse(&encoded).unwrap() {
-        ConfigValue.ConfigTable(table) => {
-            assert_eq(table.len(), 2);
-            assert(table.get("answer").unwrap() is ConfigValue.ConfigInt(42));
-            assert(table.get("items").unwrap() is ConfigValue.ConfigArray(_));
-        }
-        _ => panic("round trip lost the object"),
+    let reparsed = codec.parse(&encoded).unwrap();
+    let table2: &Map<Text, ConfigValue> = as_table(&reparsed).unwrap();
+    assert_eq(table2.len(), 2);
+    match table2.get_key_value(&k_answer) {
+        Maybe.Some((_, val)) => assert(val is ConfigValue.ConfigInt(42)),
+        Maybe.None => panic("missing reparsed answer"),
+    }
+    match table2.get_key_value(&k_items) {
+        Maybe.Some((_, val)) => assert(val is ConfigValue.ConfigArray(_)),
+        Maybe.None => panic("missing reparsed items"),
     }
 }
 

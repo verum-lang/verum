@@ -115,3 +115,72 @@ public fn is_warning(outcome: VerificationOutcome) -> Bool {
         _ => false,
     }
 }
+
+implement Clone for ProofAttempt {
+    fn clone(@noescape &self) -> ProofAttempt {
+        match self {
+            ProofAttempt.Proven => ProofAttempt.Proven,
+            ProofAttempt.Failed(reason) => ProofAttempt.Failed(reason.clone()),
+            ProofAttempt.Unattempted => ProofAttempt.Unattempted,
+        }
+    }
+}
+
+implement PartialEq for ProofAttempt {
+    fn eq(&self, other: &ProofAttempt) -> Bool {
+        match (self, other) {
+            (ProofAttempt.Proven, ProofAttempt.Proven) => true,
+            (ProofAttempt.Failed(a), ProofAttempt.Failed(b)) => a == b,
+            (ProofAttempt.Unattempted, ProofAttempt.Unattempted) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ProofAttempt {}
+
+implement Debug for ProofAttempt {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ProofAttempt.Proven => f.write_str("Proven"),
+            ProofAttempt.Failed(reason) => f.write_str(f"Failed({reason})".as_str()),
+            ProofAttempt.Unattempted => f.write_str("Unattempted"),
+        }
+    }
+}
+
+implement Clone for VerificationOutcome {
+    fn clone(@noescape &self) -> VerificationOutcome {
+        match self {
+            VerificationOutcome.ElideCheck => VerificationOutcome.ElideCheck,
+            VerificationOutcome.EmitRuntimeCheck => VerificationOutcome.EmitRuntimeCheck,
+            VerificationOutcome.FallbackWithWarning(reason) => VerificationOutcome.FallbackWithWarning(reason.clone()),
+            VerificationOutcome.HardFail(reason) => VerificationOutcome.HardFail(reason.clone()),
+        }
+    }
+}
+
+implement PartialEq for VerificationOutcome {
+    fn eq(&self, other: &VerificationOutcome) -> Bool {
+        match (self, other) {
+            (VerificationOutcome.ElideCheck, VerificationOutcome.ElideCheck) => true,
+            (VerificationOutcome.EmitRuntimeCheck, VerificationOutcome.EmitRuntimeCheck) => true,
+            (VerificationOutcome.FallbackWithWarning(a), VerificationOutcome.FallbackWithWarning(b)) => a == b,
+            (VerificationOutcome.HardFail(a), VerificationOutcome.HardFail(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for VerificationOutcome {}
+
+implement Debug for VerificationOutcome {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            VerificationOutcome.ElideCheck => f.write_str("ElideCheck"),
+            VerificationOutcome.EmitRuntimeCheck => f.write_str("EmitRuntimeCheck"),
+            VerificationOutcome.FallbackWithWarning(reason) => f.write_str(f"FallbackWithWarning({reason})".as_str()),
+            VerificationOutcome.HardFail(reason) => f.write_str(f"HardFail({reason})".as_str()),
+        }
+    }
+}

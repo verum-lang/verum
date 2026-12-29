@@ -2,7 +2,7 @@ mount core.cog.archive.{
     ARCHIVE_VERSION_MAJOR, ARCHIVE_VERSION_MINOR, ARCHIVE_HEADER_SIZE,
     FLAG_IS_STDLIB, FLAG_COMPRESSED, FLAG_HAS_DEBUG_INFO, FLAG_HAS_SOURCE_MAP,
     FLAG_STRIP_FIELD_NAMES, FLAG_STRIP_VARIANT_NAMES, FLAG_STRIP_CONSTRAINTS,
-    FLAG_STRIP_PROTOCOL_DETAILS, ArchiveError, read_header, read_archive_bytes,
+    FLAG_STRIP_PROTOCOL_DETAILS, ArchiveError as CogArchiveError, read_header, read_archive_bytes,
     is_stdlib, is_compressed, has_debug_info, has_source_map, is_stripped,
     find_module, module_bytes, total_payload_size, topological_order,
 };
@@ -72,20 +72,20 @@ fn accepts_genuine_legacy_index_size_and_refuses_mismatched_extents() {
     bytes[24] = 0_u8;
     assert(read_archive_bytes(&bytes).is_ok());
     bytes[24] = 69_u8;
-    assert(read_archive_bytes(&bytes) is Result.Err(ArchiveError.TruncatedIndex { offset: _, size: _, total: _ }));
+    assert(read_archive_bytes(&bytes) is Result.Err(CogArchiveError.TruncatedIndex { offset: _, size: _, total: _ }));
 }
 
 @test
 fn rejects_malformed_names_and_dependencies() {
     let mut duplicate = compact_archive();
     duplicate[72] = 0x61_u8;
-    assert(read_archive_bytes(&duplicate) is Result.Err(ArchiveError.InvalidIndexEncoding(_)));
+    assert(read_archive_bytes(&duplicate) is Result.Err(CogArchiveError.InvalidIndexEncoding(_)));
     let mut invalid_name = compact_archive();
     invalid_name[39] = 0xff_u8;
-    assert(read_archive_bytes(&invalid_name) is Result.Err(ArchiveError.InvalidIndexEncoding(_)));
+    assert(read_archive_bytes(&invalid_name) is Result.Err(CogArchiveError.InvalidIndexEncoding(_)));
     let mut foreign_dep = compact_archive();
     foreign_dep[101] = 2_u8;
-    assert(read_archive_bytes(&foreign_dep) is Result.Err(ArchiveError.InvalidIndexEncoding(_)));
+    assert(read_archive_bytes(&foreign_dep) is Result.Err(CogArchiveError.InvalidIndexEncoding(_)));
 }
 
 @test

@@ -1,7 +1,9 @@
 mount core.configuration.{builtin_registry, register_format, get_format, registered_ids, load_text, format_id_toml, format_id_json};
 mount core.configuration.format.{registry_new, detect_by_path, detect_by_mime, ConfigFormat, ConfigFormatOptions, FormatCapabilities, default_capabilities};
 mount core.configuration.error.{ConfigError, ConfigErrorKind, FormatId, config_err};
-mount core.configuration.value.ConfigValue;
+mount core.configuration.value.{ConfigValue, as_table};
+mount core.prelude.*;
+mount core.collections.map.Map;
 mount core.base.memory.Shared;
 mount core.base.protocols.{Send, Sync};
 mount core.collections.List;
@@ -85,15 +87,12 @@ fn test_registry_preserves_adapter_identity_and_user_registration() {
 fn test_registry_executes_toml_and_json_codecs() {
     let toml = load_text(&"answer = 42\n".to_text(), &format_id_toml()).unwrap();
     let json = load_text(&"{\"answer\":42,\"enabled\":true}".to_text(), &format_id_json()).unwrap();
+    let k_answer = "answer".to_text();
     for document in [toml, json] {
-        match document {
-            ConfigValue.ConfigTable(table) => {
-                match table.get(&"answer".to_text()).unwrap() {
-                    ConfigValue.ConfigInt(value) => assert_eq(*value, 42),
-                    _ => panic("integer payload changed in configuration adapter"),
-                }
-            }
-            _ => panic("configuration parser did not return a table"),
+        let table: &Map<Text, ConfigValue> = as_table(&document).unwrap();
+        match table.get_key_value(&k_answer) {
+            Maybe.Some((_, ConfigValue.ConfigInt(value))) => assert_eq(*value, 42),
+            _ => panic("integer payload changed in configuration adapter"),
         }
     }
     let error = match load_text(&"{".to_text(), &format_id_json()) {

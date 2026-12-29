@@ -1,0 +1,75 @@
+// =============================================================================
+// core-tests/verify/certificate/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.verify.certificate`:
+//   * CERTIFICATE_SCHEMA_VERSION_MAX constant
+//   * CertificateSummary envelope validation (`validate_schema`)
+//   * Metadata inspection (`get_metadata`, `metadata_count`, `has_metadata`)
+//   * Clone, PartialEq/Eq, and Debug protocol implementations
+// =============================================================================
+
+mount core.prelude.*;
+mount core.verify.certificate.{
+    CERTIFICATE_SCHEMA_VERSION_MAX,
+    CertificateSummary,
+    validate_schema,
+    get_metadata,
+    metadata_count,
+    has_metadata,
+};
+
+fn sample_cert(schema_version: Int) -> CertificateSummary {
+    CertificateSummary {
+        schema_version,
+        backend: "verum-native".to_text(),
+        backend_version: "1.0".to_text(),
+        obligation_hash: "sha256:abc123".to_text(),
+        verum_version: "0.1.0".to_text(),
+        created_at: "2026-01-15T12:00:00Z".to_text(),
+        metadata: [
+            ("strategy".to_text(), "certified".to_text()),
+            ("timeout_ms".to_text(), "30000".to_text()),
+            ("strategy".to_text(), "fallback-ignored".to_text()),
+        ],
+    }
+}
+
+@test
+fn test_validate_schema_boundaries() {
+    assert_eq(CERTIFICATE_SCHEMA_VERSION_MAX, 1);
+
+    // Legacy version 0 and current max version are valid
+    assert(validate_schema(sample_cert(0)));
+    assert(validate_schema(sample_cert(CERTIFICATE_SCHEMA_VERSION_MAX)));
+
+    // Negative and future schema versions are rejected
+    assert(!validate_schema(sample_cert(-1)));
+    assert(!validate_schema(sample_cert(CERTIFICATE_SCHEMA_VERSION_MAX + 1)));
+}
+
+@test
+fn test_metadata_lookup_first_wins_and_counts() {
+    let cert = sample_cert(1);
+    assert(has_metadata(&cert, &"strategy".to_text()));
+    assert(has_metadata(&cert, &"timeout_ms".to_text()));
+    assert(!has_metadata(&cert, &"missing".to_text()));
+
+    assert_eq(get_metadata(cert.clone(), "strategy".to_text()), Maybe.Some("certified".to_text()));
+    assert_eq(get_metadata(cert.clone(), "timeout_ms".to_text()), Maybe.Some("30000".to_text()));
+    assert_eq(get_metadata(cert.clone(), "nonexistent".to_text()), Maybe.None);
+    assert_eq(metadata_count(cert), 3);
+}
+
+@test
+fn test_certificate_summary_clone_and_eq() {
+    let a = sample_cert(1);
+    let b = a.clone();
+    assert_eq(a, b);
+
+    let mut c = sample_cert(1);
+    c.obligation_hash = "sha256:different".to_text();
+    assert(a != c);
+
+    let d = sample_cert(0);
+    assert(a != d);
+}

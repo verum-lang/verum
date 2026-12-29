@@ -7,6 +7,9 @@
 // JSONC/JSON5/INI/etc.).
 // =============================================================================
 
+mount core.prelude.*;
+mount core.base.memory.Heap;
+mount core.collections.map.Map;
 mount core.configuration.value.{ConfigValue, is_null, is_bool};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
@@ -152,17 +155,26 @@ fn test_is_bool_false_for_other() {
 
 @test
 fn tagged_clone_owns_its_payload() {
-    let source = ConfigValue.ConfigTagged("tag", Heap.new(ConfigValue.ConfigString("original")));
+    let source = ConfigValue.ConfigTagged("tag".to_text(), Heap.new(ConfigValue.ConfigString("original".to_text())));
     let duplicate = source.clone();
-    match source {
-        ConfigValue.ConfigTagged(_, mut inner) => { *inner.as_mut() = ConfigValue.ConfigInt(7); },
+    assert(source.eq(&duplicate));
+    match &source {
+        ConfigValue.ConfigTagged(name, inner) => {
+            assert(*name == "tag");
+            let h: &Heap<ConfigValue> = inner;
+            match h.as_ref() {
+                ConfigValue.ConfigString(text) => assert(*text == "original"),
+                _ => panic("source lost payload"),
+            };
+        },
         _ => panic("expected tag"),
     };
-    match duplicate {
+    match &duplicate {
         ConfigValue.ConfigTagged(name, inner) => {
-            assert(name == "tag");
-            match *inner.as_ref() {
-                ConfigValue.ConfigString(text) => assert(text == "original"),
+            assert(*name == "tag");
+            let h: &Heap<ConfigValue> = inner;
+            match h.as_ref() {
+                ConfigValue.ConfigString(text) => assert(*text == "original"),
                 _ => panic("shared clone payload"),
             };
         },

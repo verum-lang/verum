@@ -5,7 +5,16 @@
 // `core/cog/resolve.vr` — Cog dependency-solver Bound + VersionRange.
 // =============================================================================
 
-mount core.cog.resolve.{Bound, VersionRange, range_empty, range_full, range_is_empty, range_is_full};
+mount core.cog.resolve.{
+    Bound, VersionRange, PackageName, Dependency, Dependencies,
+    DependencyProvider, Lockfile, ProviderError, ResolveError,
+    range_empty, range_full, range_is_empty, range_is_full,
+    range_exact, range_higher_than, range_between, range_contains,
+    range_intersect, range_union, range_subtract,
+    term_positive, term_negative, term_satisfies, term_intersect, term_allowed,
+    incompat_dependency, partial_solution_empty, partial_solution_decide,
+    partial_solution_has_decision, partial_solution_satisfies,
+};
 mount core.base.semver.SemVer;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
@@ -93,6 +102,117 @@ fn test_range_full_is_full_predicate() {
 fn test_range_empty_is_not_full() {
     let r: VersionRange = range_empty();
     assert_eq(range_is_full(&r), false);
+}
+
+// =============================================================================
+// Section 4: End-to-end external DependencyProvider + Lockfile inspection
+// =============================================================================
+
+fn v(major: Int, minor: Int, patch: Int) -> SemVer {
+    SemVer {
+        major: major as UInt64,
+        minor: minor as UInt64,
+        patch: patch as UInt64,
+        pre_release: List.new(),
+        build_meta: List.new(),
+    }
+}
+
+type DiamondProvider is {
+    fail_conflict: Bool,
+};
+
+implement DependencyProvider for DiamondProvider {
+    async fn list_versions(&self, package: &PackageName) -> Result<List<SemVer>, ProviderError> {
+        if package.0 == "app" {
+            Result.Ok(List.from([v(1, 0, 0)]))
+        } else if package.0 == "a" || package.0 == "b" {
+            Result.Ok(List.from([v(1, 0, 0)]))
+        } else if package.0 == "shared" {
+            Result.Ok(List.from([v(2, 0, 0), v(1, 2, 0), v(1, 0, 0)]))
+        } else {
+            Result.Err(ProviderError.Internal("unknown package".to_text()))
+        }
+    }
+
+    async fn get_dependencies(
+        &self,
+        package: &PackageName,
+        _version: &SemVer,
+    ) -> Result<Dependencies, ProviderError> {
+        if package.0 == "app" {
+            Result.Ok(Dependencies.Available(List.from([
+                Dependency.new(PackageName("a".to_text()), range_exact(v(1, 0, 0))),
+                Dependency.new(PackageName("b".to_text()), range_exact(v(1, 0, 0))),
+            ])))
+        } else if package.0 == "a" {
+            Result.Ok(Dependencies.Available(List.from([
+                Dependency.new(PackageName("shared".to_text()), range_between(v(1, 0, 0), v(2, 0, 0))),
+            ])))
+        } else if package.0 == "b" {
+            let range = if self.fail_conflict {
+                range_higher_than(v(2, 0, 0))
+            } else {
+                range_higher_than(v(1, 0, 0))
+            };
+            Result.Ok(Dependencies.Available(List.from([
+                Dependency.new(PackageName("shared".to_text()), range),
+            ])))
+        } else {
+            Result.Ok(Dependencies.Available(List.new()))
+        }
+    }
+}
+
+@test
+fn test_dependency_version_range_and_partial_solution_algebra() {
+    // Public Dependency construction + field access + Clone/Eq
+    let pkg_shared = PackageName("shared".to_text());
+    let dep_a = Dependency.new(pkg_shared.clone(), range_between(v(1, 0, 0), v(2, 0, 0)));
+    let dep_b = Dependency.new(pkg_shared.clone(), range_higher_than(v(1, 2, 0)));
+    let dep_a_copy = dep_a.clone();
+    assert(dep_a_copy == dep_a);
+    assert(dep_a.package == pkg_shared);
+
+    // Canonical VersionRange set algebra: [1.0, 2.0) ∩ [1.2, ∞) contains 1.2, excludes 1.0 & 2.0
+    let inter = range_intersect(&dep_a.constraint, &dep_b.constraint);
+    assert(range_contains(&inter, &v(1, 2, 0)));
+    assert(!range_contains(&inter, &v(1, 0, 0)));
+    assert(!range_contains(&inter, &v(2, 0, 0)));
+
+    let un = range_union(&range_exact(v(1, 0, 0)), &range_exact(v(2, 0, 0)));
+    assert(range_contains(&un, &v(1, 0, 0)));
+    assert(range_contains(&un, &v(2, 0, 0)));
+    assert(!range_contains(&un, &v(1, 5, 0)));
+
+    let diff = range_subtract(&dep_a.constraint, &range_exact(v(1, 2, 0)));
+    assert(range_contains(&diff, &v(1, 0, 0)));
+    assert(!range_contains(&diff, &v(1, 2, 0)));
+
+    // Term satisfaction & intersection
+    let t_narrow = term_positive(pkg_shared.clone(), range_exact(v(1, 2, 0)));
+    let t_broad = term_positive(pkg_shared.clone(), dep_a.constraint.clone());
+    assert(term_satisfies(&t_narrow, &t_broad));
+    assert(!term_satisfies(&t_broad, &t_narrow));
+    assert(term_intersect(&t_narrow, &t_broad) is Maybe.Some(_));
+    match term_intersect(&t_narrow, &term_negative(pkg_shared.clone(), range_exact(v(1, 2, 0)))) {
+        Maybe.Some(disjoint) => assert(range_is_empty(&term_allowed(&disjoint))),
+        Maybe.None => panic("same-package term_intersect returns Maybe.Some with empty range"),
+    }
+    assert(term_intersect(&t_narrow, &term_positive(PackageName("other".to_text()), range_full())) is Maybe.None);
+
+    // Incompatibility + PartialSolution decision tracking
+    let _incompat = incompat_dependency(
+        PackageName("a".to_text()),
+        v(1, 0, 0),
+        term_positive(PackageName("a".to_text()), range_exact(v(1, 0, 0))),
+        term_negative(pkg_shared.clone(), dep_a.constraint.clone()),
+    );
+    let mut sol = partial_solution_empty();
+    assert(!partial_solution_has_decision(&sol, &pkg_shared));
+    partial_solution_decide(&mut sol, pkg_shared.clone(), v(1, 2, 0));
+    assert(partial_solution_has_decision(&sol, &pkg_shared));
+    assert(partial_solution_satisfies(&sol, &t_broad));
 }
 
 fn main() {}

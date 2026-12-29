@@ -1,23 +1,49 @@
+mount core.prelude.*;
+mount core.collections.map.Map;
 mount core.configuration.toml.{TomlValue, parse_table};
 
 @test
 fn test_dotted_keys_and_nested_headers_retain_their_fields() {
     let source = "[cog]\nname = 'codec'\npackage.version = '1.2'\n[cog.metadata]\nauthors = ['Ada']\n[cog.package.details]\nlicense = 'MIT'\n";
     let root = parse_table(&source).unwrap();
-    match root.get("cog").unwrap() {
-        TomlValue.TomlTable(cog_table) => {
-            assert(cog_table.get("name").unwrap() is TomlValue.TomlString("codec"));
-            match cog_table.get("package").unwrap() {
-                TomlValue.TomlTable(package) => {
-                    assert(package.get("version").unwrap() is TomlValue.TomlString("1.2"));
-                    match package.get("details").unwrap() {
-                        TomlValue.TomlTable(details) => assert(details.get("license").unwrap() is TomlValue.TomlString("MIT")),
+    let k_cog = "cog".to_text();
+    let k_name = "name".to_text();
+    let k_package = "package".to_text();
+    let k_version = "version".to_text();
+    let k_details = "details".to_text();
+    let k_license = "license".to_text();
+    let k_metadata = "metadata".to_text();
+    match root.get_key_value(&k_cog) {
+        Maybe.Some((_, TomlValue.TomlTable(raw_cog))) => {
+            let cog_table: &Map<Text, TomlValue> = raw_cog;
+            match cog_table.get_key_value(&k_name) {
+                Maybe.Some((_, val)) => assert(val is TomlValue.TomlString("codec")),
+                Maybe.None => panic("missing name"),
+            }
+            match cog_table.get_key_value(&k_package) {
+                Maybe.Some((_, TomlValue.TomlTable(raw_pkg))) => {
+                    let package: &Map<Text, TomlValue> = raw_pkg;
+                    match package.get_key_value(&k_version) {
+                        Maybe.Some((_, val)) => assert(val is TomlValue.TomlString("1.2")),
+                        Maybe.None => panic("missing version"),
+                    }
+                    match package.get_key_value(&k_details) {
+                        Maybe.Some((_, TomlValue.TomlTable(raw_det))) => {
+                            let details: &Map<Text, TomlValue> = raw_det;
+                            match details.get_key_value(&k_license) {
+                                Maybe.Some((_, val)) => assert(val is TomlValue.TomlString("MIT")),
+                                Maybe.None => panic("missing license"),
+                            }
+                        }
                         _ => panic("details must be a nested table"),
                     }
                 }
                 _ => panic("package must be a nested table"),
             }
-            assert(cog_table.get("metadata").unwrap() is TomlValue.TomlTable(_));
+            match cog_table.get_key_value(&k_metadata) {
+                Maybe.Some((_, val)) => assert(val is TomlValue.TomlTable(_)),
+                Maybe.None => panic("missing metadata"),
+            }
         }
         _ => panic("cog must be a table"),
     }
@@ -26,21 +52,39 @@ fn test_dotted_keys_and_nested_headers_retain_their_fields() {
 @test
 fn test_array_headers_populate_the_last_table() {
     let root = parse_table(&"[[rows]]\nid = 4\n[[rows]]\nid = 5\n[rows.extra]\nenabled = true\n").unwrap();
-    match root.get("rows").unwrap() {
-        TomlValue.TomlArray(rows) => {
+    let k_rows = "rows".to_text();
+    let k_id = "id".to_text();
+    let k_extra = "extra".to_text();
+    let k_enabled = "enabled".to_text();
+    match root.get_key_value(&k_rows) {
+        Maybe.Some((_, TomlValue.TomlArray(rows))) => {
             assert_eq(rows.len(), 2);
-            match rows.get(0).unwrap() {
-                TomlValue.TomlTable(first) => {
-                    assert(first.get("id").unwrap() is TomlValue.TomlInt(4));
+            match &rows[0] {
+                TomlValue.TomlTable(raw_first) => {
+                    let first: &Map<Text, TomlValue> = raw_first;
+                    match first.get_key_value(&k_id) {
+                        Maybe.Some((_, val)) => assert(val is TomlValue.TomlInt(4)),
+                        Maybe.None => panic("missing first id"),
+                    }
                     assert(!first.contains_key("extra"));
                 }
                 _ => panic("first array element must be a table"),
             }
-            match rows.get(1).unwrap() {
-                TomlValue.TomlTable(second) => {
-                    assert(second.get("id").unwrap() is TomlValue.TomlInt(5));
-                    match second.get("extra").unwrap() {
-                        TomlValue.TomlTable(extra) => assert(extra.get("enabled").unwrap() is TomlValue.TomlBool(true)),
+            match &rows[1] {
+                TomlValue.TomlTable(raw_second) => {
+                    let second: &Map<Text, TomlValue> = raw_second;
+                    match second.get_key_value(&k_id) {
+                        Maybe.Some((_, val)) => assert(val is TomlValue.TomlInt(5)),
+                        Maybe.None => panic("missing second id"),
+                    }
+                    match second.get_key_value(&k_extra) {
+                        Maybe.Some((_, TomlValue.TomlTable(raw_extra))) => {
+                            let extra: &Map<Text, TomlValue> = raw_extra;
+                            match extra.get_key_value(&k_enabled) {
+                                Maybe.Some((_, val)) => assert(val is TomlValue.TomlBool(true)),
+                                Maybe.None => panic("missing enabled"),
+                            }
+                        }
                         _ => panic("missing nested array table"),
                     }
                 }

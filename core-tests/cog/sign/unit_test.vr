@@ -10,7 +10,12 @@
 // codegen layout regressions.
 // =============================================================================
 
-mount core.cog.sign.CogSignatureError;
+mount core.cog.sign.{
+    CogSignature, CogSignatureError,
+    sign_cog, verify_cog, verify_cog_precomputed_hashes, signing_message,
+};
+mount core.hash.crypto.sha256.{digest as sha256_digest};
+mount core.security.ecc.ed25519.{Ed25519Seed};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -117,6 +122,42 @@ fn test_cog_sig_error_hash_mismatch_disjoint() {
     assert(!(e is CogSignatureError.InvalidPublicKey));
     assert(!(e is CogSignatureError.VerificationFailed));
     assert(!(e is CogSignatureError.EncodingError));
+}
+
+// =============================================================================
+// Section 4: Ed25519 sign_cog / verify_cog / CogSignature getters
+// =============================================================================
+
+@test
+fn test_sign_verify_roundtrip_getters_and_tamper_detection() {
+    let seed: Ed25519Seed = [0x42_u8; 32];
+    let manifest: List<Byte> = [0x7B_u8, 0x22_u8, 0x6E_u8, 0x22_u8, 0x3A_u8, 0x31_u8, 0x7D_u8];
+    let archive: List<Byte> = [0x56_u8, 0x42_u8, 0x43_u8, 0x41_u8, 0x01_u8, 0x00_u8];
+
+    let msg = signing_message(&manifest, &archive);
+    assert_eq(msg.len(), 64);
+
+    let sig: CogSignature = sign_cog(&seed, &manifest, &archive).unwrap();
+    assert_eq(sig.public_key().len(), 64);
+    assert_eq(sig.signature().len(), 128);
+    assert_eq(sig.manifest_sha256().len(), 64);
+    assert_eq(sig.source_sha256().len(), 64);
+    let _ts = sig.signed_at();
+
+    // Valid verification against raw bytes and precomputed digests
+    assert(verify_cog(&sig, &manifest, &archive).is_ok());
+    let mh = sha256_digest(manifest.as_slice());
+    let sh = sha256_digest(archive.as_slice());
+    assert(verify_cog_precomputed_hashes(&sig, &mh, &sh).is_ok());
+
+    // Tampering either manifest or archive is rejected with HashMismatch
+    let mut bad_archive = archive.clone();
+    bad_archive[0] = 0x00_u8;
+    assert(verify_cog(&sig, &manifest, &bad_archive) is Result.Err(CogSignatureError.HashMismatch { .. }));
+
+    let mut bad_manifest = manifest.clone();
+    bad_manifest[0] = 0x5B_u8;
+    assert(verify_cog(&sig, &bad_manifest, &archive) is Result.Err(CogSignatureError.HashMismatch { .. }));
 }
 
 fn main() {}

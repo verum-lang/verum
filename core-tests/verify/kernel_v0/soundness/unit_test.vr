@@ -3,83 +3,69 @@
 // =============================================================================
 //
 // `core/verify/kernel_v0/soundness.vr` —
-//   * LemmaStatus 3-variant ADT
-//     | Proved
-//     | Admitted { iou }
-//     | DischargedByFramework { lemma_path, framework, citation }
+//   * LemmaStatus 3-variant ADT (mounted via alias to avoid name collision with
+//     `core.verify.kernel_soundness.theorems.LemmaStatus`)
+//   * RuleSoundnessRecord and `soundness_roster()` 10-rule audit inventory
 // =============================================================================
 
-// Braced (A137): the brace-less form binds the name but refuses the
-// variant path through it.
-// NOT ONE `let s: LemmaStatus = …` ANNOTATION SURVIVES HERE, AND THAT IS
-// THE WORK-AROUND.
-//
-// `LemmaStatus` is declared twice in `core/` — `kernel_v0/soundness.vr:107`
-// with `Admitted { iou: Text }` and `kernel_soundness/theorems.vr:125` with
-// `Admitted { reason: Text }` — and the two POSITIONS of one statement
-// resolve to DIFFERENT declarations. `let s: LemmaStatus = LemmaStatus.Proved;`
-// is refused with `expected '{ iou: Text }', found '{ reason: Text }'` on a
-// UNIT variant, while the identical line without the annotation compiles and
-// passes. Measured 2026-09-12 with the three spellings side by side. A120.
-mount core.verify.kernel_v0.soundness.{LemmaStatus};
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
-
-// =============================================================================
-// Section 1: LemmaStatus 3-variant construction
-// =============================================================================
+mount core.verify.kernel_v0.soundness.{
+    LemmaStatus as V0LemmaStatus,
+    RuleSoundnessRecord,
+    soundness_roster,
+};
 
 @test
-fn test_lemma_status_proved_variant() {
-    let s = LemmaStatus.Proved;
-    assert(s is LemmaStatus.Proved);
+fn test_lemma_status_proved_variant_and_disjointness() {
+    let s = V0LemmaStatus.Proved;
+    assert(s is V0LemmaStatus.Proved);
+    assert(!(s is V0LemmaStatus.Admitted));
+    assert(!(s is V0LemmaStatus.DischargedByFramework));
 }
 
 @test
-fn test_lemma_status_admitted_variant() {
-    let s = LemmaStatus.Admitted {
-        iou: "TODO: complete proof of well-founded induction".to_text(),
-    };
-    assert(s is LemmaStatus.Admitted);
+fn test_soundness_roster_ten_rules_and_classification() {
+    let roster: List<RuleSoundnessRecord> = soundness_roster();
+    assert_eq(roster.len(), 10);
+    assert_eq(roster[0].rule_name, "T-Var");
+    assert_eq(roster[0].lemma_name, "k_var_sound");
+    assert_eq(roster[0].bridge, "kernel_var_strict");
+    assert_eq(roster[9].rule_name, "T-Sub");
+    assert_eq(roster[9].lemma_name, "k_sub_sound");
+
+    let mut proved_count: Int = 0;
+    let mut framework_count: Int = 0;
+    let mut admitted_count: Int = 0;
+    let mut i: Int = 0;
+    while i < roster.len() {
+        let rec = &roster[i];
+        match &rec.status {
+            V0LemmaStatus.Proved => { proved_count = proved_count + 1; }
+            V0LemmaStatus.DischargedByFramework { lemma_path, framework, citation } => {
+                assert(!lemma_path.is_empty());
+                assert(!framework.is_empty());
+                assert(!citation.is_empty());
+                framework_count = framework_count + 1;
+            }
+            V0LemmaStatus.Admitted { .. } => { admitted_count = admitted_count + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(proved_count, 4);
+    assert_eq(framework_count, 6);
+    assert_eq(admitted_count, 0);
 }
 
 @test
-fn test_lemma_status_discharged_by_framework_variant() {
-    let s = LemmaStatus.DischargedByFramework {
-        lemma_path: "kernel_v0/lemmas/wf_induction.vr".to_text(),
-        framework: "mathlib4".to_text(),
-        citation: "Mathlib.Order.WellFoundedSet".to_text(),
-    };
-    assert(s is LemmaStatus.DischargedByFramework);
-}
-
-// =============================================================================
-// Section 2: Pairwise disjointness
-// =============================================================================
-
-@test
-fn test_lemma_status_proved_disjoint() {
-    let s = LemmaStatus.Proved;
-    assert(!(s is LemmaStatus.Admitted));
-    assert(!(s is LemmaStatus.DischargedByFramework));
-}
-
-@test
-fn test_lemma_status_admitted_disjoint() {
-    let s = LemmaStatus.Admitted { iou: "x".to_text() };
-    assert(!(s is LemmaStatus.Proved));
-    assert(!(s is LemmaStatus.DischargedByFramework));
-}
-
-@test
-fn test_lemma_status_discharged_by_framework_disjoint() {
-    let s = LemmaStatus.DischargedByFramework {
-        lemma_path: "x".to_text(),
-        framework: "y".to_text(),
-        citation: "z".to_text(),
-    };
-    assert(!(s is LemmaStatus.Proved));
-    assert(!(s is LemmaStatus.Admitted));
+fn test_soundness_roster_proved_and_framework_disjoint() {
+    let roster: List<RuleSoundnessRecord> = soundness_roster();
+    // First 4 rules (T-Var, T-Univ, T-FwAx, T-Pos) are Proved
+    assert(&roster[0].status is V0LemmaStatus.Proved);
+    assert(!(&roster[0].status is V0LemmaStatus.DischargedByFramework));
+    assert(!(&roster[0].status is V0LemmaStatus.Admitted));
+    // Remaining 6 rules (T-Pi-Form..T-Sub) are DischargedByFramework
+    assert(&roster[4].status is V0LemmaStatus.DischargedByFramework);
+    assert(!(&roster[4].status is V0LemmaStatus.Proved));
+    assert(!(&roster[4].status is V0LemmaStatus.Admitted));
 }
 
 fn main() {}

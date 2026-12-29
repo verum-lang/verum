@@ -1,3 +1,5 @@
+mount core.prelude.*;
+mount core.collections.map.Map;
 mount core.base.protocols.{Send, Sync};
 mount core.configuration.format.ConfigFormat;
 mount core.configuration.toml.{TomlValue, parse_table, toml_format};
@@ -20,12 +22,13 @@ fn test_toml_format_capabilities() {
 @test
 fn test_toml_parser_preserves_mixed_array_elements() {
     let fields = parse_table(&"items = [1, true, \"two\"]\n").unwrap();
-    match fields.get("items").unwrap() {
-        TomlValue.TomlArray(items) => {
+    let k_items = "items".to_text();
+    match fields.get_key_value(&k_items) {
+        Maybe.Some((_, TomlValue.TomlArray(items))) => {
             assert_eq(items.len(), 3);
-            assert(items.get(0).unwrap() is TomlValue.TomlInt(1));
-            assert(items.get(1).unwrap() is TomlValue.TomlBool(true));
-            match items.get(2).unwrap() {
+            assert(&items[0] is TomlValue.TomlInt(1));
+            assert(&items[1] is TomlValue.TomlBool(true));
+            match &items[2] {
                 TomlValue.TomlString(text) => assert_eq(*text, "two"),
                 _ => panic("the third TOML element must be text"),
             };
