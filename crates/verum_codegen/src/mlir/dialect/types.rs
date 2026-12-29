@@ -8,6 +8,8 @@
 //! ```text
 //! VerumType
 //! ├── RefType<T, tier> - CBGR three-tier reference
+//! ├── ArrayType<T, N> - Fixed-size array
+//! ├── SliceType<T> - Dynamically sized view
 //! ├── ListType<T> - Semantic list (Vec equivalent)
 //! ├── MapType<K, V> - Semantic map (HashMap equivalent)
 //! ├── SetType<T> - Semantic set (HashSet equivalent)
@@ -19,11 +21,10 @@
 //! ```
 
 use crate::mlir::error::{MlirError, Result};
-use verum_common::Text;
-use verum_mlir::{
-    Context,
-    ir::Type,
-};
+use verum_ast::{Type as AstType, TypeKind, checked_const, ty::GenericArg};
+use verum_common::{Heap, List, Text};
+use verum_mlir::{Context, ir::Type};
+use verum_vbc::types::{MAX_TYPE_REF_DEPTH, MAX_TYPE_REF_NODES};
 
 /// Reference tier for CBGR three-tier system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +99,12 @@ pub enum VerumType {
     /// Reference type with CBGR tier.
     Ref(RefType),
 
+    /// Fixed-size array, including the empty array.
+    Array(ArrayType),
+
+    /// Slice with a runtime extent.
+    Slice(SliceType),
+
     /// List collection type.
     List(ListType),
 
@@ -154,6 +161,8 @@ impl VerumType {
             Self::Unit => Text::from("()"),
             Self::Char => Text::from("i32"), // Unicode code point
             Self::Ref(r) => r.to_mlir_type_string(),
+            Self::Array(a) => a.to_mlir_type_string(),
+            Self::Slice(s) => s.to_mlir_type_string(),
             Self::List(l) => l.to_mlir_type_string(),
             Self::Map(m) => m.to_mlir_type_string(),
             Self::Set(s) => s.to_mlir_type_string(),
@@ -266,6 +275,48 @@ impl RefType {
                 Text::from("!llvm.ptr")
             }
         }
+    }
+}
+
+/// A fixed array value. LLVM dialect assembly carries a 64-bit element count.
+#[derive(Debug, Clone)]
+pub struct ArrayType {
+    pub element: Heap<VerumType>,
+    pub length: u64,
+}
+
+impl ArrayType {
+    pub fn to_mlir_type_string(&self) -> Text {
+        let element = self.element.to_mlir_type_string();
+        // LLVM prints nested types without repeating the dialect prefix.
+        let inner = element
+            .as_str()
+            .strip_prefix("!llvm.")
+            .unwrap_or(element.as_str());
+        Text::from(format!("!llvm.array<{} x {inner}>", self.length))
+    }
+}
+
+/// A borrowed, dynamically sized sequence in the AST dialect. A memref
+/// describes the view here, without authorizing a native or GPU call ABI.
+#[derive(Debug, Clone)]
+pub struct SliceType {
+    pub element: Heap<VerumType>,
+}
+
+impl SliceType {
+    pub fn to_mlir_type_string(&self) -> Text {
+        // A slice of fixed rows retains each static dimension in order.
+        // An LLVM array cannot itself be a memref element.
+        let mut result = Text::from("memref<?x");
+        let mut element = self.element.as_ref();
+        while let VerumType::Array(array) = element {
+            result.push_str(&format!("{}x", array.length));
+            element = array.element.as_ref();
+        }
+        result.push_str(element.to_mlir_type_string().as_str());
+        result.push('>');
+        result
     }
 }
 
@@ -600,96 +651,118 @@ impl<'c> TypeTranslator<'c> {
         Self { context }
     }
 
-    /// Translate a Verum AST type to VerumType.
-    pub fn translate(&self, ast_type: &verum_ast::Type) -> Result<VerumType> {
-        use verum_ast::TypeKind;
+    /// Translate one AST type within the same depth and component bounds
+    /// used by VBC. Siblings share the budget, including generic arguments.
+    pub fn translate(&self, ast_type: &AstType) -> Result<VerumType> {
+        let mut remaining = MAX_TYPE_REF_NODES;
+        self.translate_bounded(ast_type, 0, &mut remaining)
+    }
 
+    fn translate_bounded(
+        &self,
+        ast_type: &AstType,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<VerumType> {
+        if depth >= MAX_TYPE_REF_DEPTH || *remaining == 0 {
+            let reason = if depth >= MAX_TYPE_REF_DEPTH {
+                format!("type depth limit {MAX_TYPE_REF_DEPTH} exceeded")
+            } else {
+                format!("type component limit {MAX_TYPE_REF_NODES} exceeded")
+            };
+            return Err(MlirError::type_translation("AST", reason));
+        }
+        *remaining -= 1;
+        let mut child = |ty: &AstType| self.translate_bounded(ty, depth + 1, remaining);
         match &ast_type.kind {
-            TypeKind::Path(path) => {
-                let name = path.to_string();
-                self.translate_named_type(&name)
+            // The parser gives bare primitives their own nodes. A path is
+            // still possible for an alias or a projected type argument.
+            TypeKind::Int => Ok(VerumType::i64()),
+            TypeKind::Float => Ok(VerumType::f64()),
+            TypeKind::Bool => Ok(VerumType::Bool),
+            TypeKind::Char => Ok(VerumType::Char),
+            TypeKind::Text => Ok(VerumType::Text(TextType::new())),
+            TypeKind::Path(path) => self.translate_named_type(&path.to_string()),
+            TypeKind::Reference { mutable, inner } => {
+                Ok(VerumType::Ref(RefType::managed(child(inner)?, *mutable)))
             }
-
-            TypeKind::Reference { mutable, inner, .. } => {
-                let inner_type = self.translate(inner)?;
-                Ok(VerumType::Ref(RefType::managed(inner_type, *mutable)))
-            }
-
             TypeKind::Tuple(elements) => {
-                let element_types: Result<Vec<_>> =
-                    elements.iter().map(|e| self.translate(e)).collect();
-                Ok(VerumType::Tuple(TupleType::new(element_types?)))
+                let mut types = List::new();
+                for element in elements {
+                    types.push(child(element)?);
+                }
+                Ok(VerumType::Tuple(TupleType::new(types.into())))
             }
-
-            TypeKind::Array { element, .. } => {
-                let elem_type = self.translate(element)?;
-                Ok(VerumType::List(ListType::new(elem_type)))
+            TypeKind::Array { element, size } => {
+                let length = Self::array_length(size.as_deref())?;
+                Ok(VerumType::Array(ArrayType {
+                    element: Heap::new(child(element)?),
+                    length,
+                }))
             }
-
-            TypeKind::Slice(element) => {
-                let elem_type = self.translate(element)?;
-                Ok(VerumType::List(ListType::new(elem_type)))
-            }
-
+            TypeKind::Slice(element) => Ok(VerumType::Slice(SliceType {
+                element: Heap::new(child(element)?),
+            })),
             TypeKind::Function {
                 params,
                 return_type,
                 ..
             } => {
-                let param_types: Result<Vec<_>> =
-                    params.iter().map(|p| self.translate(p)).collect();
-
-                let result_type = self.translate(return_type)?;
-
+                let mut types = List::new();
+                for param in params {
+                    types.push(child(param)?);
+                }
                 Ok(VerumType::Function(FunctionType::new(
-                    param_types?,
-                    result_type,
+                    types.into(),
+                    child(return_type)?,
                 )))
             }
-
             TypeKind::Generic { base, args } => {
-                // Extract the base type name from the type kind
-                let base_name = match &base.kind {
-                    TypeKind::Path(path) => {
-                        // Get the last segment's name from the path
-                        path.as_ident()
-                            .map(|ident| ident.name.as_str())
-                            .unwrap_or_else(|| {
-                                // For multi-segment paths, try to extract from last segment
-                                path.segments
-                                    .last()
-                                    .and_then(|seg| match seg {
-                                        verum_ast::ty::PathSegment::Name(ident) => {
-                                            Some(ident.name.as_str())
-                                        }
-                                        _ => None,
-                                    })
-                                    .unwrap_or("unknown")
-                            })
-                    }
-                    _ => "unknown",
+                let TypeKind::Path(path) = &base.kind else {
+                    return Err(MlirError::type_translation(
+                        "generic",
+                        "expected a type path",
+                    ));
                 };
-                self.translate_generic_type(base_name, args)
+                self.translate_generic_type(path.last_segment_name(), args, child)
             }
-
-            TypeKind::Inferred => {
-                // Placeholder for inferred types
-                Ok(VerumType::Opaque {
-                    name: Text::from("inferred"),
-                })
-            }
-
+            TypeKind::Inferred => Ok(VerumType::Opaque {
+                name: Text::from("inferred"),
+            }),
             TypeKind::Never => Ok(VerumType::Opaque {
                 name: Text::from("never"),
             }),
-
             TypeKind::Unit => Ok(VerumType::Unit),
-
+            // The rejected subtree may itself exceed the depth limit.
+            // Do not recursively debug-print it in the diagnostic.
             _ => Err(MlirError::type_translation(
-                format!("{:?}", ast_type.kind),
+                format!("type at {:?}", ast_type.span),
                 "unsupported type kind",
             )),
         }
+    }
+
+    fn array_length(size: Option<&verum_ast::Expr>) -> Result<u64> {
+        let size =
+            size.ok_or_else(|| MlirError::type_translation("array", "missing array extent"))?;
+        let count = checked_const::evaluate_closed_integer(size).map_err(|error| {
+            use checked_const::EvalError;
+            let reason = match error {
+                EvalError::InvalidArithmetic(_) => "invalid or overflowing arithmetic",
+                EvalError::Limit(_) => "constant evaluation limit exceeded",
+                _ => "expected a closed Int expression",
+            };
+            MlirError::type_translation(
+                "array",
+                format!("invalid array extent at {:?}: {reason}", size.span),
+            )
+        })?;
+        u64::try_from(count).map_err(|_| {
+            MlirError::type_translation(
+                "array",
+                format!("array extent must be nonnegative, got {count}"),
+            )
+        })
     }
 
     /// Translate a named type (Int, Float, Bool, Text, etc.).
@@ -749,80 +822,51 @@ impl<'c> TypeTranslator<'c> {
         }
     }
 
-    /// Translate a generic type (List<T>, Map<K,V>, etc.).
+    /// Translate the type slots of the generic constructors known here.
     fn translate_generic_type(
         &self,
         base: &str,
-        args: &[verum_ast::ty::GenericArg],
+        args: &[GenericArg],
+        mut child: impl FnMut(&AstType) -> Result<VerumType>,
     ) -> Result<VerumType> {
-        match base {
-            "List" => {
-                if let Some(verum_ast::ty::GenericArg::Type(elem)) = args.first() {
-                    let elem_type = self.translate(elem)?;
-                    Ok(VerumType::List(ListType::new(elem_type)))
-                } else {
-                    Err(MlirError::type_translation("List", "missing element type"))
-                }
+        let mut argument = |arg: &GenericArg| {
+            if let GenericArg::Type(ty) = arg {
+                return child(ty);
             }
-
-            "Map" => {
-                if args.len() >= 2 {
-                    if let (
-                        Some(verum_ast::ty::GenericArg::Type(key)),
-                        Some(verum_ast::ty::GenericArg::Type(val)),
-                    ) = (args.first(), args.get(1))
-                    {
-                        let key_type = self.translate(key)?;
-                        let val_type = self.translate(val)?;
-                        Ok(VerumType::Map(MapType::new(key_type, val_type)))
-                    } else {
-                        Err(MlirError::type_translation("Map", "invalid type arguments"))
-                    }
-                } else {
-                    Err(MlirError::type_translation("Map", "missing type arguments"))
-                }
+            // Brackets in generic arguments parse as expressions even in
+            // List<[T; N]>. Check the extent syntax before the shared type
+            // projection clones it, then charge the projected type as usual.
+            if let GenericArg::Const(expr) = arg
+                && matches!(expr.kind, verum_ast::ExprKind::Array(_))
+                && checked_const::validate_i64_expression(expr).is_ok()
+                && let Some(ty) = arg.type_for_declared_slot()
+            {
+                return child(&ty);
             }
+            Err(MlirError::type_translation(
+                base,
+                "expected a type argument",
+            ))
+        };
 
-            "Set" => {
-                if let Some(verum_ast::ty::GenericArg::Type(elem)) = args.first() {
-                    let elem_type = self.translate(elem)?;
-                    Ok(VerumType::Set(SetType::new(elem_type)))
-                } else {
-                    Err(MlirError::type_translation("Set", "missing element type"))
-                }
+        Ok(match (base, args) {
+            ("List", [element]) => VerumType::List(ListType::new(argument(element)?)),
+            ("Map", [key, value]) => VerumType::Map(MapType::new(argument(key)?, argument(value)?)),
+            ("Set", [element]) => VerumType::Set(SetType::new(argument(element)?)),
+            ("Maybe", [inner]) => VerumType::Maybe(MaybeType::new(argument(inner)?)),
+            ("Heap", [inner]) => VerumType::Heap(HeapType::new(argument(inner)?)),
+            ("Future", [result]) => VerumType::Future(FutureType::new(argument(result)?)),
+            ("Future", []) => VerumType::Future(FutureType::new(VerumType::Unit)),
+            ("List" | "Map" | "Set" | "Maybe" | "Heap" | "Future", _) => {
+                return Err(MlirError::type_translation(
+                    base,
+                    "incorrect type argument count",
+                ));
             }
-
-            "Maybe" => {
-                if let Some(verum_ast::ty::GenericArg::Type(inner)) = args.first() {
-                    let inner_type = self.translate(inner)?;
-                    Ok(VerumType::Maybe(MaybeType::new(inner_type)))
-                } else {
-                    Err(MlirError::type_translation("Maybe", "missing inner type"))
-                }
-            }
-
-            "Heap" => {
-                if let Some(verum_ast::ty::GenericArg::Type(inner)) = args.first() {
-                    let inner_type = self.translate(inner)?;
-                    Ok(VerumType::Heap(HeapType::new(inner_type)))
-                } else {
-                    Err(MlirError::type_translation("Heap", "missing inner type"))
-                }
-            }
-
-            "Future" => {
-                if let Some(verum_ast::ty::GenericArg::Type(result)) = args.first() {
-                    let result_type = self.translate(result)?;
-                    Ok(VerumType::Future(FutureType::new(result_type)))
-                } else {
-                    Ok(VerumType::Future(FutureType::new(VerumType::Unit)))
-                }
-            }
-
-            _ => Ok(VerumType::Opaque {
+            _ => VerumType::Opaque {
                 name: Text::from(base),
-            }),
-        }
+            },
+        })
     }
 
     /// Convert VerumType to MLIR Type.

@@ -116,8 +116,8 @@ pub use dialect::{
         ListGetOp, ListNewOp, ListPushOp, RefinementCheckOp, SelectOp, SpawnOp,
     },
     types::{
-        ContextType, FutureType, ListType, MapType, MaybeType, RefTier, RefType, SetType, TextType,
-        VerumType,
+        ArrayType, ContextType, FutureType, ListType, MapType, MaybeType, RefTier, RefType,
+        SetType, SliceType, TextType, VerumType,
     },
 };
 

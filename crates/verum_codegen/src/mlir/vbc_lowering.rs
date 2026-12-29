@@ -639,6 +639,20 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             TypeRef::Concrete(TypeId::FLOAT) => Some(self.f64_type()),
             _ => None,
         };
+        // A scalar ABI slot cannot erase a declared aggregate or reference.
+        // Synthetic VBC may carry only ABI types. When a declaration exists,
+        // require complete evidence and follow the module's actual aliases.
+        let declared_params = func_desc.semantic_parameter_types();
+        if declared_params.is_none()
+            && (func_desc.semantic_params.is_some()
+                || (func_desc.source_signature.is_some() && !func_desc.params.is_empty()))
+        {
+            return Err(invalid("incomplete GPU parameter declarations".into()));
+        }
+        let matches_slot = |declared: &TypeRef, slot: &TypeRef| {
+            verum_vbc::type_identity::canonical_type(module, declared)
+                .is_ok_and(|canonical| &canonical == slot)
+        };
         let mut inputs = List::with_capacity(func_desc.params.len());
         let mut arguments = List::with_capacity(func_desc.params.len());
         for (slot, param) in func_desc.params.iter().enumerate() {
@@ -647,6 +661,15 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     "unsupported parameter type at r{slot}, expected Int or Float"
                 ))
             })?;
+            if let Some(declared) = declared_params
+                && !declared[slot]
+                    .as_ref()
+                    .is_some_and(|ty| matches_slot(ty, &param.type_ref))
+            {
+                return Err(invalid(format!(
+                    "unsupported parameter type at r{slot}, declaration does not establish the scalar ABI"
+                )));
+            }
             inputs.push(ty);
             arguments.push((ty, location));
         }
@@ -656,6 +679,18 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 invalid("unsupported return type, expected Unit, Int or Float".into())
             })?),
         };
+        let result_matches = match &func_desc.semantic_return {
+            Some(ty) => matches_slot(ty, &func_desc.return_type),
+            None => func_desc
+                .source_signature
+                .as_ref()
+                .is_none_or(|signature| signature.return_type.is_none()),
+        };
+        if !result_matches {
+            return Err(invalid(
+                "unsupported return type, declaration does not establish the scalar ABI".into(),
+            ));
+        }
         let func_type = FunctionType::new(self.context, inputs.as_slice(), result_type.as_slice());
         let entry_block = Block::new(arguments.as_slice());
 
