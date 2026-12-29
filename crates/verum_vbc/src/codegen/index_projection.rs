@@ -775,7 +775,6 @@ impl VbcCodegen {
                 TypeRef::Concrete(TypeId::BYTE_LIST) => Some(Some(TypeRef::Concrete(TypeId::U8))),
                 _ => match nominal {
                     Some(WKT::List) => Some(args.first().cloned()),
-                    Some(WKT::Map) if !range => Some(args.get(1).cloned()),
                     Some(WKT::Text) if !range => Some(Some(TypeRef::Concrete(TypeId::CHAR))),
                     _ => None,
                 },
@@ -787,11 +786,18 @@ impl VbcCodegen {
                     method: None,
                 });
             }
-            if let Some(method) = self.projection_method(
+            // A Map key is never a physical slot. A missing Index application
+            // (in particular IndexMut) cannot be supplied by an unrelated
+            // method of the same name or by dereferencing the backing store.
+            let method = self.projection_method(
                 &owner,
                 if mutable { "index_mut" } else { "index" },
                 Some(index),
-            ) && let TypeRef::Reference {
+            );
+            if nominal == Some(WKT::Map) && method.as_ref()?.index_implementation.is_none() {
+                return None;
+            }
+            if let Some(method) = method && let TypeRef::Reference {
                 inner, mutability, ..
             } = &method.result
                 && (!mutable || *mutability == Mutability::Mutable)

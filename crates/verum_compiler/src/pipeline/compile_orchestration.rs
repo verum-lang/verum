@@ -31,7 +31,7 @@ use verum_fast_parser::VerumParser;
 use verum_lexer::Lexer;
 use verum_types::TypeChecker;
 
-use crate::archive_ctx_loader::CheckedFormatting;
+use crate::archive_ctx_loader::CheckedOperations;
 use crate::hash::compute_item_hashes_from_module;
 use crate::phases::type_error_to_diagnostic;
 
@@ -46,7 +46,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct CheckedSiblings {
     bodies: Map<Text, (Arc<Module>, Module)>,
-    formatting: CheckedFormatting,
+    operations: CheckedOperations,
 }
 
 impl CheckedSiblings {
@@ -61,9 +61,9 @@ impl CheckedSiblings {
         Ok(checked)
     }
 
-    pub(super) fn finish(self) -> Result<CheckedFormatting> {
+    pub(super) fn finish(self) -> Result<CheckedOperations> {
         anyhow::ensure!(self.bodies.is_empty(), "checked sibling missing from codegen inputs");
-        Ok(self.formatting)
+        Ok(self.operations)
     }
 }
 
@@ -1597,8 +1597,8 @@ impl<'s> CompilationPipeline<'s> {
         if !self.session.has_errors() {
             self.apply_resolved_call_targets(module);
             if let Some(types) = &self.type_registry {
-                siblings.formatting.record(module, |span| {
-                    types.lookup_expr(span).is_some_and(CheckedFormatting::direct_type)
+                siblings.operations.record(module, |span, test| {
+                    types.lookup_expr(span).is_some_and(test)
                 });
             }
         }
@@ -1928,11 +1928,8 @@ impl<'s> CompilationPipeline<'s> {
                 // Keep the copy local until every sibling has succeeded.
                 let mut body = module.as_ref().clone();
                 checker.commit_resolved_call_targets(&mut body);
-                checked.formatting.record(&body, |span| {
-                    checker
-                        .checked_expression_type(span)
-                        .as_ref()
-                        .is_some_and(CheckedFormatting::direct_type)
+                checked.operations.record(&body, |span, test| {
+                    checker.checked_expression_type(span).as_ref().is_some_and(test)
                 });
                 checked.bodies.insert(path.clone(), (Arc::clone(module), body));
             }

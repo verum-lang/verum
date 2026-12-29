@@ -43,7 +43,7 @@ struct CodegenSources {
     entry: Module,
     siblings: List<Arc<Module>>,
     owners: Map<verum_ast::FileId, Text>,
-    formatting: crate::archive_ctx_loader::CheckedFormatting,
+    operations: crate::archive_ctx_loader::CheckedOperations,
 }
 
 impl<'s> CompilationPipeline<'s> {
@@ -133,7 +133,7 @@ impl<'s> CompilationPipeline<'s> {
             units.push((owner.to_string(), self.session.get_source(module.file_id)
                 .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), body));
         }
-        let (original_entry, mut formatting) = match inputs {
+        let (original_entry, mut operations) = match inputs {
             CodegenInputs::Project(checked) => (None, checked.finish()?),
             CodegenInputs::TestUnit(parsed) => (Some(parsed), Default::default()),
         };
@@ -145,7 +145,7 @@ impl<'s> CompilationPipeline<'s> {
         if staged || (original_entry.is_some() && units.len() > 1) {
             // Re-admission and constant lowering replace these checked trees.
             // Never transfer an operand decision to a generated replacement.
-            formatting = Default::default();
+            operations = Default::default();
             // The parsed cache is the original source, before the typechecker
             // stamps resolved call targets. Never weaken the registry's exact
             // source comparison to authorize an annotated replacement.
@@ -195,7 +195,7 @@ impl<'s> CompilationPipeline<'s> {
             inactive
         };
         let siblings = units.into_iter().map(|(_, _, module)| Arc::new(module)).collect();
-        Ok(CodegenSources { entry: materialized, siblings, owners, formatting })
+        Ok(CodegenSources { entry: materialized, siblings, owners, operations })
     }
 
     /// Check and lower a compilation unit whose items may originate in
@@ -253,7 +253,7 @@ impl<'s> CompilationPipeline<'s> {
     ) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
-        let CodegenSources { entry: materialized, siblings: sibling_modules, owners, formatting } =
+        let CodegenSources { entry: materialized, siblings: sibling_modules, owners, operations } =
             self.materialize_codegen_sources(module, CodegenInputs::Project(siblings))?;
         let module = &materialized;
         // Phase 4.4: Dependent-type verification at module boundary.
@@ -621,11 +621,11 @@ impl<'s> CompilationPipeline<'s> {
         // explicitly — the name harvest that decides what is registered
         // from the archive is otherwise blind to every mount that lives
         // in a sibling file.
-        let (fn_modules, type_modules) = cache.apply_with_formatting(
+        let (fn_modules, type_modules) = cache.apply_with_operations(
             &mut codegen,
             module,
             &sibling_modules,
-            &formatting,
+            &operations,
         )?;
         tracing::debug!(
             target: "compile_ast_to_vbc",

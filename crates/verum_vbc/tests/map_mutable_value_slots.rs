@@ -473,7 +473,7 @@ fn source() -> Arc<VbcModule> {
             // also need the executable Int.clone and List.drop bodies.
             codegen
                 .compile_unit_items(&[&primitives, &list], ItemFailurePolicy::Strict)
-                .expect("complete primitive and List bodies");
+                .expect("complete primitive and List implementations");
             codegen
                 .collect_unit_declarations(&[&caller])
                 .expect("caller declarations");
@@ -603,6 +603,121 @@ fn check(name: &str, expected: i64) {
 #[test]
 fn existing_owned_lookup_control() {
     check("read_control", 719);
+}
+
+#[test]
+fn sparse_and_signed_map_keys_project_through_the_declared_index() {
+    let caller = r#"
+        module mutable_map_values;
+        mount core.collections.map.Map;
+        fn read_signed_key(values: &Map<Int, Int>, key: Int) -> Int {
+            values[key]
+        }
+        fn signed_key_projection() -> Int {
+            let mut scores: Map<Int, Int> = Map.new();
+            scores.insert(73, 123);
+            scores.insert(0, 13);
+            scores.insert(-1, 27);
+            assert_eq(scores[73], 123);
+            assert_eq(scores[0], 13);
+            assert_eq(scores[-1], 27);
+            scores.insert(73, 89);
+            read_signed_key(&scores, 73)
+        }
+    "#;
+    for module in map_images(&[caller], true) {
+        assert!(module.functions.iter().any(|f| {
+            matches!(module.get_string(f.name), Some("core.collections.map.Map.index" | "Map.index"))
+                && f.has_source_body && f.bytecode_length > 1
+        }), "must retain the actual Index<K> implementation");
+        for (name, expected) in [("read_signed_key", 1), ("signed_key_projection", 3)] {
+            let entry = module.find_function_by_name(&format!("mutable_map_values.{name}")).unwrap();
+            let caller = module.get_function(entry).unwrap();
+            let start = caller.bytecode_offset as usize;
+            let end = start + caller.bytecode_length as usize;
+            let code = decode_instructions(&module.bytecode[start..end]).unwrap();
+            let mut calls = 0;
+            for op in &code {
+                match op {
+                    Instruction::CallM { method_id, .. } => {
+                        let method = module.get_string(verum_vbc::types::StringId(*method_id)).unwrap();
+                        if method == "index" || method.ends_with(".index") {
+                            calls += 1;
+                        }
+                    }
+                    Instruction::GetE { .. } | Instruction::MapGet { .. } =>
+                        panic!("{name}: a key must never bypass Index via {op:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(calls, expected, "{name}: {code:?}");
+        }
+        let entry = module.find_function_by_name("mutable_map_values.signed_key_projection").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(89));
+    }
+}
+
+#[test]
+fn missing_index_body_is_not_a_forward_or_a_flat_collection_access() {
+    let protocols = selected_stdlib::nominal_declaration("base/protocols.vr", "Index IndexMut", 0);
+    let owner = Parser::new(r#"
+        module score_store;
+        mount core.base.protocols.Index;
+        public type Map is { measurement: Int };
+        implement Index<Int> for Map {
+            type Output = Int;
+            fn index(&self, key: Int) -> &Int { &self.measurement }
+        }
+    "#).parse_module().unwrap();
+    let consumer = Parser::new(r#"
+        module score_reader;
+        mount score_store.Map;
+        fn probe(table: &Map) -> Int { table[73] }
+    "#).parse_module().unwrap();
+    let mut cg = VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new(""));
+    cg.initialize();
+    cg.collect_unit_declarations(&[&protocols, &owner, &consumer]).unwrap();
+    cg.resolve_pending_imports();
+    // The declaration is linked, but the providing module's body is absent.
+    cg.compile_unit_items(&[&consumer], ItemFailurePolicy::Strict).unwrap();
+    let error = cg.finalize_module().expect_err("the real Index body is required");
+    let message = error.to_string();
+    assert!(message.contains("index") && message.contains("no loaded implementation"), "{message}");
+}
+
+#[test]
+fn foreign_map_name_uses_its_own_index_and_cannot_write_without_index_mut() {
+    let protocols = selected_stdlib::nominal_declaration("base/protocols.vr", "Index IndexMut", 0);
+    let compile = |operation: &str| {
+        let source = format!(r#"
+            module local_scores;
+            mount core.base.protocols.Index;
+            type Map is {{ stamp: Int, measurement: Int }};
+            implement Index<Int> for Map {{
+                type Output = Int;
+                fn index(&self, idx: Int) -> &Int {{ &self.measurement }}
+            }}
+            fn read() -> Int {{
+                let mut table = Map {{ stamp: 17, measurement: 53 }};
+                {operation}
+            }}
+        "#);
+        let caller = Parser::new(&source).parse_module().expect("local Map grammar");
+        let mut cg = VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new(""));
+        cg.initialize();
+        cg.collect_unit_declarations(&[&protocols, &caller])?;
+        cg.resolve_pending_imports();
+        cg.compile_unit_items(&[&caller], ItemFailurePolicy::Strict)?;
+        cg.finalize_module()
+    };
+    let module = compile("table[-1]").expect("local Index implementation");
+    let entry = module.find_function_by_name("local_scores.read").unwrap();
+    let value = Interpreter::new(Arc::new(module)).execute_function(entry).unwrap();
+    assert_eq!(value.try_as_i64(), Some(53));
+    let error = compile("table[0] = 11; table[0]").expect_err("no IndexMut implementation");
+    assert!(error.to_string().contains("mutable"), "{error}");
 }
 
 #[test]
@@ -1101,22 +1216,22 @@ fn wrong_size() -> Int {
     }
 }
 
-#[test]
-fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
+fn map_images(callers: &[&str], with_index: bool) -> [VbcModule; 2] {
     let mut units: List<_> = include_str!("fixtures/map_mutable_cursor.symbols")
         .lines()
         .enumerate()
         .map(|(i, line)| {
             let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
-            selected_stdlib::source_unit(path, symbols, i)
+            let extra = match (path, with_index) {
+                ("base/protocols.vr", true) => " Index IndexMut",
+                ("collections/map.vr", true) => " Index@Map<K,V>.index Map<K,V>.occupied_pair_at Map<K,V>.get_ref_by_owned_key",
+                _ => "",
+            };
+            selected_stdlib::source_unit(path, &format!("{symbols}{extra}"), i)
         })
         .collect();
-    let public = format!(
-        "module public_map_storage;\n{}",
-        include_str!("../../../vcs/specs/L2-standard/collections/map_empty_storage.vr")
-    );
     let parser = verum_fast_parser::FastParser::new();
-    for source in [public.as_str(), include_str!("fixtures/map_mutable_cursor.vr")] {
+    for source in callers {
         units.push(parser.parse_module_str(source, verum_ast::FileId::new(units.len() as u32 + 1)).unwrap());
     }
     checked_stdlib::check_pure_declarations(&mut units);
@@ -1130,7 +1245,16 @@ fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
     module.resolve_protocol_dispatch();
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-    for image in [module, wire] {
+    [module, wire]
+}
+
+#[test]
+fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
+    let public = format!(
+        "module public_map_storage;\n{}",
+        include_str!("../../../vcs/specs/L2-standard/collections/map_empty_storage.vr")
+    );
+    for image in map_images(&[public.as_str(), include_str!("fixtures/map_mutable_cursor.vr")], false) {
         let source = image.find_function_by_name("public_map_storage.write_first_entry").unwrap();
         let values = image.find_function_by_name("public_map_storage.update_entries").unwrap();
         let literal = image.find_function_by_name("mutable_map_cursor.main").unwrap();

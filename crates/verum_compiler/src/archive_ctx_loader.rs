@@ -51,7 +51,7 @@ use verum_vbc::module::VbcModule;
 use verum_vbc::types::{StringId, TypeId, TypeRef, VariantKind};
 
 mod formatting;
-pub(crate) use formatting::CheckedFormatting;
+pub(crate) use formatting::CheckedOperations;
 mod mounted_calls;
 mod retention;
 mod retention_index;
@@ -3173,15 +3173,15 @@ impl<'a> ArchiveCtxCache<'a> {
         sibling_modules: &[std::sync::Arc<verum_ast::Module>],
     ) -> Result<(usize, usize), CtxLoadError> {
         // Callers providing only a parsed AST have no proof of a direct conversion.
-        self.apply_with_formatting(codegen, user_module, sibling_modules, &CheckedFormatting::default())
+        self.apply_with_operations(codegen, user_module, sibling_modules, &CheckedOperations::default())
     }
 
-    pub(crate) fn apply_with_formatting(
+    pub(crate) fn apply_with_operations(
         &self,
         codegen: &mut verum_vbc::codegen::VbcCodegen,
         user_module: &verum_ast::Module,
         sibling_modules: &[std::sync::Arc<verum_ast::Module>],
-        formatting: &CheckedFormatting,
+        checked: &CheckedOperations,
     ) -> Result<(usize, usize), CtxLoadError> {
         let archive = self.archive();
         let t_load = std::time::Instant::now();
@@ -3197,7 +3197,7 @@ impl<'a> ArchiveCtxCache<'a> {
         // names. Seed before the empty-harvest return. Each pass walks
         // every nominal re-export and alias in the index, so the pipeline
         // leaves embedded seeding here and supplies only explicit overrides.
-        let mut harvest = Harvest::default();
+        let mut harvest = Harvest { checked: Some(checked), ..Harvest::default() };
         harvest.collect_scope(&user_module.items);
         if crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive)
             && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
@@ -3251,9 +3251,9 @@ impl<'a> ArchiveCtxCache<'a> {
         }
         // A sibling can be the sole consumer of Display. Resolve local
         // variables separately per file and reuse the results below.
-        let (mut formatted, mut needs_fmt) = formatted_calls(user_module, formatting);
+        let (mut formatted, mut needs_fmt) = formatted_calls(user_module, checked);
         for sibling in sibling_modules {
-            let (names, flag) = formatted_calls(sibling, formatting);
+            let (names, flag) = formatted_calls(sibling, checked);
             formatted.extend(names);
             needs_fmt |= flag;
         }
@@ -5475,7 +5475,7 @@ fn collect_cross_module_callee_names(module: &VbcModule, out: &mut HashSet<Strin
 /// tag-as-index fallback typed `v` with the WRONG generic arg.
 fn harvest_names_in_pattern(
     pat: &verum_ast::pattern::Pattern,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::pattern::{PatternKind, VariantPatternData};
     match &pat.kind {
@@ -5550,7 +5550,8 @@ fn harvest_names_in_pattern(
 /// redundant for correctness"), and the seed expansion is where that
 /// reasoning was never applied.
 #[derive(Default)]
-pub(crate) struct Harvest {
+pub(crate) struct Harvest<'a> {
+    checked: Option<&'a CheckedOperations>,
     /// Only free function calls in this lexical module are shadowed. A
     /// sibling module, selector or qualified call has independent ownership.
     local_functions: Option<verum_common::Shared<verum_common::Set<verum_common::Text>>>,
@@ -5576,7 +5577,7 @@ pub(crate) struct Harvest {
     glob_modules: verum_common::Set<verum_common::Text>,
 }
 
-impl Harvest {
+impl Harvest<'_> {
     fn collect_scope(&mut self, items: &[verum_ast::Item]) {
         let mut defined = verum_common::Set::new();
         for item in items {
@@ -5674,7 +5675,7 @@ impl Harvest {
 
 fn collect_referenced_function_names(
     item: &verum_ast::Item,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::ItemKind;
     match &item.kind {
@@ -5776,7 +5777,7 @@ fn collect_referenced_function_names(
 /// here AND whose parent type is not here gets skipped.
 fn harvest_names_in_function(
     func: &verum_ast::decl::FunctionDecl,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_common::Maybe;
     use verum_ast::decl::{FunctionBody, FunctionParamKind};
@@ -5802,6 +5803,7 @@ fn harvest_names_in_function(
     // genuinely referring to a stdlib symbol elsewhere in the same body. It
     // fails LOUDLY (an undefined-name diagnostic), never silently.
     let mut local = Harvest {
+        checked: out.checked,
         local_functions: out.local_functions.clone(),
         ..Harvest::default()
     };
@@ -6251,7 +6253,7 @@ fn collect_bound_names_worklist<'a>(
 
 fn harvest_names_in_impl(
     impl_decl: &verum_ast::decl::ImplDecl,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::decl::{ImplItemKind, ImplKind};
     match &impl_decl.kind {
@@ -6272,7 +6274,7 @@ fn harvest_names_in_impl(
 
 fn harvest_names_in_block(
     block: &verum_ast::expr::Block,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_common::Maybe;
     for stmt in block.stmts.iter() {
@@ -6285,7 +6287,7 @@ fn harvest_names_in_block(
 
 fn harvest_names_in_stmt(
     stmt: &verum_ast::Stmt,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_common::Maybe;
     use verum_ast::stmt::StmtKind;
@@ -6346,7 +6348,7 @@ fn harvest_names_in_stmt(
 /// build with `no method named X found for type Y`.
 fn harvest_names_in_expr(
     expr: &verum_ast::Expr,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_common::Maybe;
     use verum_ast::expr::ExprKind;
@@ -6530,8 +6532,15 @@ fn harvest_names_in_expr(
         }
         ExprKind::OptionalChain { expr, .. }
         | ExprKind::TupleIndex { expr, .. } => harvest_names_in_expr(expr, out),
-        ExprKind::Index { expr, index } => {
-            harvest_names_in_expr(expr, out);
+        ExprKind::Index { expr: base, index } => {
+            // Subscripts can lower to these method calls even without an
+            // explicit selector in the source. Retain their implementations
+            // under the same reachability policy as explicit method calls.
+            if !out.checked.is_some_and(|checked| checked.is_direct(expr, base)) {
+                out.insert_bare_method("index".to_string());
+                out.insert_bare_method("index_mut".to_string());
+            }
+            harvest_names_in_expr(base, out);
             harvest_names_in_expr(index, out);
         }
         ExprKind::Pipeline { left, right } | ExprKind::NullCoalesce { left, right } => {
@@ -6688,7 +6697,7 @@ fn harvest_names_in_expr(
 
 fn harvest_names_in_path(
     path: &verum_ast::ty::Path,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     let segs: Vec<String> = path
         .segments
@@ -6804,7 +6813,7 @@ fn last_path_name(path: &verum_ast::ty::Path) -> Option<String> {
 
 fn harvest_names_in_type(
     ty: &verum_ast::ty::Type,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::ty::TypeKind;
     match &ty.kind {
@@ -6861,7 +6870,7 @@ fn harvest_names_in_type(
 
 fn harvest_names_in_generic_arg(
     ga: &verum_ast::ty::GenericArg,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::ty::GenericArg;
     match ga {
@@ -7037,7 +7046,7 @@ fn collect_mount_names(
     tree: &verum_ast::decl::MountTree,
     prefix: &[String],
     eager_reexport: bool,
-    out: &mut Harvest,
+    out: &mut Harvest<'_>,
 ) {
     use verum_ast::decl::MountTreeKind;
     match &tree.kind {
@@ -8166,7 +8175,7 @@ fn register_module_filtered(
 /// all 73 expression forms: a hand-rolled recursion would silently
 /// miss the interpolation nested in a closure in a match arm.
 struct FormattedCallHarvest<'a> {
-    checked: &'a CheckedFormatting,
+    checked: &'a CheckedOperations,
     /// Depth of enclosing format positions.  A counter, not a flag —
     /// `f"{f"{x.cmp(y)}"}"` nests, and a flag would clear on the way
     /// out of the inner one while still inside the outer.
@@ -8485,12 +8494,12 @@ fn seed_targeted_fmt_methods(wanted: &mut HashSet<String>) {
 fn formatted_call_names_and_flag(
     user_module: &verum_ast::Module,
 ) -> (HashSet<String>, bool) {
-    formatted_calls(user_module, &CheckedFormatting::default())
+    formatted_calls(user_module, &CheckedOperations::default())
 }
 
 fn formatted_calls(
     user_module: &verum_ast::Module,
-    checked: &CheckedFormatting,
+    checked: &CheckedOperations,
 ) -> (HashSet<String>, bool) {
     use verum_ast::visitor::Visitor;
     let mut harvest = FormattedCallHarvest {

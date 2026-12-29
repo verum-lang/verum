@@ -49,13 +49,13 @@ impl TypeChecker {
             return Err(TypeError::InvalidIndex { message: "index receiver exceeds the alias resolution limit".into(), span });
         }
         if let Some(output) = self.declared_list_element(&receiver) {
-            return Ok(Some(IndexResolution { key: Type::Int, output }));
+            return Ok(Some(IndexResolution::positional(output)));
         }
         let Type::Var(variable) = receiver else {
             return Ok(self.protocol_checker.read().resolve_index_direct(&receiver, Some(key)));
         };
         if !self.unifier.is_rigid(variable) {
-            return Ok(Some(IndexResolution { key: Type::Int, output: Type::Var(TypeVar::fresh()) }));
+            return Ok(Some(IndexResolution::positional(Type::Var(TypeVar::fresh()))));
         }
 
         let role = WellKnownProtocol::Index;
@@ -65,7 +65,7 @@ impl TypeChecker {
             message: format!("indexing {receiver} requires {name}<{key}>: {cause}").into(), span,
         };
         let output = self.abstract_operator_output(&receiver, application, span, refusal)?;
-        Ok(Some(IndexResolution { key: key.clone(), output }))
+        Ok(Some(IndexResolution { key: key.clone(), output, declared_key: false }))
     }
 
     /// Index and IndexMut may map different keys to the very same slot.

@@ -5,7 +5,7 @@ use super::{CodegenContext, FormattedCallHarvest, Harvest, SymbolGraph};
 use verum_common::{Map, Maybe, Text};
 use verum_types::CoreMetadataIndex;
 
-impl Harvest {
+impl Harvest<'_> {
     pub(super) fn qualify_mounted_calls(
         &mut self,
         entry: &verum_ast::Module,

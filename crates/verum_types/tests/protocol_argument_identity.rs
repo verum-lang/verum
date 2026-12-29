@@ -614,6 +614,74 @@ fn subscript_selects_its_protocol_application_by_key() {
 }
 
 #[test]
+fn concrete_index_owns_its_key_domain_and_output_but_not_mutable_access() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
+    "#);
+    let provider = ("core.collections.map", r#"
+        mount core.base.protocols.Index;
+        public type Map<K, V> is { key: K, value: V };
+        implement<K, V> Index<K> for Map<K, V> {
+            type Output = V;
+            fn index(&self, k: K) -> &V { &self.value }
+        }
+    "#);
+    for (body, accepted) in [
+        ("fn read(scores: Map<Int, Int>) -> Int { scores[-1] }", true),
+        ("fn read(scores: &Map<Int, Bool>) -> Bool { scores[-1] }", true),
+        ("fn read(scores: &Map<Int, Bool>) -> &Bool { &scores[-1] }", true),
+        ("fn read(scores: &Map<Int, Bool>) -> Int { scores[-1] }", false),
+        ("fn read(scores: &Map<Text, Int>) -> Int { scores[-1] }", false),
+        ("fn write(scores: &mut Map<Int, Int>) { scores[73] = 9; }", false),
+        ("fn write(scores: &mut Map<Int, Int>) { scores[-1] = 9; }", false),
+        ("fn write(scores: &mut Map<Int, Int>) -> &mut Int { &mut scores[0] }", false),
+    ] {
+        let source = format!("mount core.collections.map.Map; {body}");
+        let found = errors(&source, &[protocols, provider]);
+        assert_eq!(found.is_empty(), accepted, "{source}: {found:#?}");
+    }
+
+    // Neither the key nor the result of an unrelated Map<A, B> is
+    // prescribed by the order of its type parameters.
+    let other = ("demo.other", r#"
+        mount core.base.protocols.Index;
+        public type Map<A, B> is { first: A, second: B };
+        implement<A, B> Index<B> for Map<A, B> {
+            type Output = A;
+            fn index(&self, k: B) -> &A { &self.first }
+        }
+    "#);
+    for (body, accepted) in [
+        ("fn read(m: &Map<Bool, Int>) -> Bool { m[-1] }", true),
+        ("fn wrong(m: &Map<Bool, Int>) -> Int { m[0] }", false),
+        ("fn wrong(m: &Map<Bool, Int>) -> Int { m[true] }", false),
+    ] {
+        let source = format!("mount demo.other.Map; {body}");
+        let found = errors(&source, &[protocols, other]);
+        assert_eq!(found.is_empty(), accepted, "{source}: {found:#?}");
+    }
+}
+
+#[test]
+fn positional_and_unresolved_indices_still_reject_negative_literals() {
+    let providers = [
+        ("core.collections.list", "public type List<T> is { item: T };"),
+        ("demo.unindexed", "public type Map<K, V> is { key: K, value: V };"),
+    ];
+    for receiver in ["[Int; 2]", "&[Int]", "List<Int>", "Text", "Map<Int, Int>"] {
+        let source = format!(
+            "mount core.collections.list.List; mount demo.unindexed.Map; fn read(xs: {receiver}) {{ let x = xs[-1]; }}"
+        );
+        let found = errors(&source, &providers);
+        assert!(
+            found.iter().any(|e| e.contains("negative index") || e.contains("negative indices")),
+            "{source}: {found:#?}",
+        );
+    }
+}
+
+#[test]
 fn exclusive_index_uses_the_key_of_each_projected_place() {
     let protocols = ("core.base.protocols", r#"
         public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };

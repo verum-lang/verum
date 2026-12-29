@@ -1,4 +1,4 @@
-//! Formatting operands that have a direct VBC conversion in this checked unit.
+//! Operations that need no implicit method in this checked unit.
 //! A lexical name is not evidence: shadowed locals can have different receivers.
 
 use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
@@ -8,14 +8,14 @@ use verum_types::Type;
 use verum_vbc::{codegen::VbcCodegen, types::TypeId};
 
 #[derive(Default)]
-pub(crate) struct CheckedFormatting {
+pub(crate) struct CheckedOperations {
     direct: Set<(Span, Span)>,
 }
 
-impl CheckedFormatting {
+impl CheckedOperations {
     /// Only distinct checker variants have a guaranteed scalar identity. Never
     /// infer it from a Named type's leaf, a pointer ABI or a wrapper's payload.
-    pub(crate) fn direct_type(ty: &Type) -> bool {
+    fn direct_type(ty: &Type) -> bool {
         // Refinements preserve the represented value (e.g. Int{>= 0}).
         // Type::base peels only these predicates, never a nominal newtype.
         VbcCodegen::has_direct_text_conversion(match ty.base() {
@@ -28,28 +28,50 @@ impl CheckedFormatting {
         })
     }
 
-    /// Capture only the operands of actual formatting sites. Resolve each
+    /// Use only built-in storage or the declared owner of List. In particular,
+    /// a nominal type's last component cannot authorize dropping an Index call.
+    fn direct_index(mut ty: &Type) -> bool {
+        use verum_common::well_known_types::WellKnownType;
+        for _ in 0..64 {
+            match ty.base() {
+                Type::Array { .. } | Type::Slice { .. } | Type::Text | Type::Tuple(_) => return true,
+                Type::Reference { inner, .. } | Type::CheckedReference { inner, .. }
+                | Type::UnsafeReference { inner, .. } => ty = inner,
+                Type::Generic { name, args } if args.len() == 1 => {
+                    return name.rsplit_once('.').is_some_and(|(owner, leaf)|
+                        WellKnownType::from_declaration(leaf, owner) == Some(WellKnownType::List)
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Capture only the operands of actual operator sites. Resolve each
     /// file against its own checker before the sibling checker is discarded.
-    pub(crate) fn record(&mut self, module: &Module, direct: impl Fn(Span) -> bool) {
+    pub(crate) fn record(&mut self, module: &Module, direct: impl Fn(Span, fn(&Type) -> bool) -> bool) {
         struct Sites<F> {
             direct: F,
             file: verum_ast::FileId,
             pairs: Set<(Span, Span)>,
         }
-        impl<F: Fn(Span) -> bool> IterativeCallbacks for Sites<F> {
+        impl<F: Fn(Span, fn(&Type) -> bool) -> bool> IterativeCallbacks for Sites<F> {
             fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
-                let operands = match &expr.kind {
+                let (operands, test): (&[Expr], fn(&Type) -> bool) = match &expr.kind {
+                    ExprKind::Index { expr: base, index } if !matches!(index.kind, ExprKind::Range { .. }) =>
+                        (std::slice::from_ref(base.as_ref()), CheckedOperations::direct_index),
                     ExprKind::InterpolatedString { handler, exprs, .. }
                         if handler.as_str() == "f" =>
                     {
-                        exprs.as_slice()
+                        (exprs.as_slice(), CheckedOperations::direct_type)
                     }
                     ExprKind::Call { func, args, .. }
                         if args.len() == 1
                             && matches!(&func.kind, ExprKind::Path(p)
                             if p.is_single() && VbcCodegen::is_direct_output_builtin(p.last_segment_name())) =>
                     {
-                        args.as_slice()
+                        (args.as_slice(), CheckedOperations::direct_type)
                     }
                     _ => return VisitControl::Descend,
                 };
@@ -62,7 +84,7 @@ impl CheckedFormatting {
                             operand.kind,
                             ExprKind::Literal(_) | ExprKind::InterpolatedString { .. }
                         )
-                        && (self.direct)(operand.span)
+                        && (self.direct)(operand.span, test)
                     {
                         self.pairs.insert((expr.span, operand.span));
                     }

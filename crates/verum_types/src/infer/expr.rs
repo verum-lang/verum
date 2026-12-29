@@ -10304,37 +10304,26 @@ impl TypeChecker {
             return Err(TypeError::UnknownRecordOrigin { span: index.span });
         }
 
-        // Check for negative literal index (compile-time error)
-        // Spec: L0-critical/memory-safety/buffer_overflow/negative_index.vr
-        if let ExprKind::Literal(lit) = &index.kind {
-            if let verum_ast::literal::LiteralKind::Int(int_lit) = &lit.kind {
-                if int_lit.value < 0 {
-                    return Err(TypeError::InvalidIndex {
-                        message: verum_common::Text::from(format!(
-                            "Invalid index: negative indices not allowed (found {})",
-                            int_lit.value
-                        )),
-                        span: index.span,
-                    });
-                }
-            }
-        }
-        // Also check for unary negation of a literal: -1, -2, etc.
-        if let ExprKind::Unary {
-            op: verum_ast::expr::UnOp::Neg,
-            expr: inner,
-        } = &index.kind
-        {
-            if let ExprKind::Literal(lit) = &inner.kind {
-                if let verum_ast::literal::LiteralKind::Int(int_lit) = &lit.kind {
-                    return Err(TypeError::InvalidIndex {
-                        message: verum_common::Text::from(format!(
-                            "Array index out of bounds: negative index -{}",
-                            int_lit.value
-                        )),
-                        span: index.span,
-                    });
-                }
+        // Resolve the receiver before diagnosing an offset. An implementation
+        // of Index<Int> owns its entire key domain, including negative keys.
+        // A positional store, unresolved receiver or generic bound does not.
+        let selected = self.place_index_application(&resolved_main, &index_ty, false, expr.span)?;
+        if !selected.as_ref().is_some_and(|(contract, _)| {
+            contract.declared_key && contract.key == Type::Int
+        }) {
+            use verum_ast::literal::Literal as Lit;
+            let message = match &index.kind {
+                Literal(Lit { kind: LiteralKind::Int(i), .. }) if i.value < 0 =>
+                    Some(format!("Invalid index: negative indices not allowed (found {})", i.value)),
+                Unary { op: UnOp::Neg, expr } => match &expr.kind {
+                    Literal(Lit { kind: LiteralKind::Int(i), .. }) =>
+                        Some(format!("Array index out of bounds: negative index -{}", i.value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(message) = message {
+                return Err(TypeError::InvalidIndex { message: message.into(), span: index.span });
             }
         }
 
@@ -10396,7 +10385,6 @@ impl TypeChecker {
         // typechecker is the only layer that knows a `Deref` was
         // consulted; recording it here is what keeps `guard[i]` from
         // type-checking against `T` while codegen indexes the guard.
-        let selected = self.place_index_application(&resolved_main, &index_ty, false, expr.span)?;
         self.observe_array_element(expr.span, &resolved_main, index, selected.as_ref().map(|(_, hops)| *hops));
         let index_contract = selected.map(|(contract, hops)| {
             self.record_deref_adjustment(arr.span, hops);

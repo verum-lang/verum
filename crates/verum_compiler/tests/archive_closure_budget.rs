@@ -168,6 +168,48 @@ fn checked_script_output_keeps_only_the_entry_for_direct_operands() {
 }
 
 #[test]
+fn checked_subscript_keeps_implicit_index_for_maps_only_when_demanded() {
+    use verum_compiler::api::compile_script_to_vbc;
+    use verum_vbc::interpreter::Interpreter;
+
+    // No explicit .index call or wildcard mount may supply the missing root.
+    for (source, keyed, expected) in [
+        (
+            "fn main() -> Int { let offsets: [Int; 2] = [13, 89]; offsets[1] }",
+            false,
+            89,
+        ),
+        (
+            r#"
+            mount core.collections.map.Map;
+            fn main() -> Int {
+                let mut scores: Map<Int, Int> = Map.new();
+                scores.insert(73, 123);
+                scores.insert(-1, 27);
+                scores.insert(0, 13);
+                scores[73] + scores[-1] + scores[0]
+            }
+            "#,
+            true,
+            163,
+        ),
+    ] {
+        let module = compile_script_to_vbc(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let kept = module.functions.iter().any(|function| {
+            function.has_source_body && function.bytecode_length > 1
+                && module.get_string(function.name).is_some_and(|name|
+                    name == "Map.index" || name.ends_with(".Map.index"))
+        });
+        assert_eq!(kept, keyed, "{source}: unexpected Map.index retention");
+        let entry = module.find_function_by_name("main")
+            .or_else(|| module.find_function_by_unique_bare_suffix("main")).unwrap();
+        let mut vm = Interpreter::new(module.into());
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected));
+    }
+}
+
+#[test]
 fn checked_formatting_preserves_scalar_calls_shadowing_and_text_ownership() {
     use verum_compiler::api::compile_script_to_vbc;
     use verum_vbc::{

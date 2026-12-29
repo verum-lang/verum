@@ -2086,6 +2086,15 @@ pub struct IndexResolution {
     pub key: Type,
     /// The output type returned by indexing
     pub output: Type,
+    /// The receiver has a concrete Index implementation. Positional
+    /// storage and an abstract or unknown receiver cannot establish this.
+    pub(crate) declared_key: bool,
+}
+
+impl IndexResolution {
+    pub(crate) fn positional(output: Type) -> Self {
+        Self { key: Type::Int, output, declared_key: false }
+    }
 }
 
 /// Result of resolving the Maybe protocol for a type
@@ -10498,41 +10507,28 @@ impl ProtocolChecker {
 
         // Handle Array
         if let Type::Array { element, .. } = ty {
-            return Some(IndexResolution {
-                key: Type::Int,
-                output: *element.clone(),
-            });
+            return Some(IndexResolution::positional(*element.clone()));
         }
 
         // Handle Slice
         if let Type::Slice { element } = ty {
-            return Some(IndexResolution {
-                key: Type::Int,
-                output: *element.clone(),
-            });
+            return Some(IndexResolution::positional(*element.clone()));
         }
 
         // Handle Tuple (indexed by compile-time Int)
         if let Type::Tuple(types) = ty {
             if !types.is_empty() {
                 // For tuples, return the first type (actual indexing uses compile-time index)
-                return Some(IndexResolution {
-                    key: Type::Int,
-                    output: types[0].clone(),
-                });
+                return Some(IndexResolution::positional(types[0].clone()));
             }
         }
 
         // Handle Text
         if matches!(ty, Type::Text) {
-            return Some(IndexResolution {
-                key: Type::Int,
-                output: Type::Char,
-            });
+            return Some(IndexResolution::positional(Type::Char));
         }
 
         // Handle List<T> — indexed by Int, returns T
-        // Handle Map<K, V> — indexed by K, returns V
         {
             let (type_name, args) = match ty {
                 Type::Generic { name, args } => (Some(name.as_str()), args.as_slice()),
@@ -10544,16 +10540,7 @@ impl ProtocolChecker {
             };
             if let Some(name) = type_name {
                 if WKT::List.matches(name) && args.len() == 1 {
-                    return Some(IndexResolution {
-                        key: Type::Int,
-                        output: args[0].clone(),
-                    });
-                }
-                if WKT::Map.matches(name) && args.len() == 2 {
-                    return Some(IndexResolution {
-                        key: args[0].clone(),
-                        output: args[1].clone(),
-                    });
+                    return Some(IndexResolution::positional(args[0].clone()));
                 }
             }
         }
@@ -10578,7 +10565,7 @@ impl ProtocolChecker {
                 .map(|ty| ty.try_apply_subst(&substitution)).transpose().ok()?.unwrap_or(Type::Int);
             let output = implementation.ordinary_associated_type(&"Output".into()).ok()??
                 .try_apply_subst(&substitution).ok()?;
-            return Some(IndexResolution { key, output });
+            return Some(IndexResolution { key, output, declared_key: true });
         }
 
         // No Index implementation found
