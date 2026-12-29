@@ -322,6 +322,7 @@ fn comparisons_distinguish_a_write_from_a_new_register_lifetime() {
         ("eq", TypeId::INT, [5, 2, 0].map(Value::from_i64)),
         ("UInt64.eq", TypeId::INT, [-1, 2, 0].map(Value::from_i64)),
         ("eq", TypeId::FLOAT, [5.5, 2.0, 0.0].map(Value::from_f64)),
+        ("eq", TypeId::BOOL, [true, false, true].map(Value::from_bool)),
     ] {
         let borrow = || I::Ref {
             dst: Reg(2),
@@ -582,5 +583,179 @@ fn socket_receiver_checks_the_inner_reference_after_a_register_call() {
                 && failure.target == CbgrTarget::Register(1)),
             "{result:?}"
         );
+    }
+}
+
+// T6704. A one-argument select can be structurally valid VBC. The word
+// adjacent to the declared range is live, but does not belong to the call.
+#[test]
+fn bool_select_cannot_read_an_undeclared_second_argument() {
+    let m = module("select", RegRange::new(Reg(1), 1), TypeId::BOOL);
+    for counted in [false, true] {
+        for receiver in [false, true] {
+            rejected(
+                warmed(&m, counted),
+                [receiver, false, true].map(Value::from_bool),
+                "select expects 2",
+            );
+        }
+    }
+}
+
+#[test]
+fn bool_methods_require_the_whole_declared_window() {
+    let input = [false, true, false].map(Value::from_bool);
+    for (arity, methods) in [
+        (0, &["to_int", "not", "hash_value", "clone", "to_text"][..]),
+        (
+            1,
+            &[
+                "and_then", "or_else", "xor", "eq", "ne", "lt", "le", "gt", "ge", "cmp",
+            ][..],
+        ),
+        (2, &["select", "Bool.select"][..]),
+    ] {
+        for &method in methods {
+            for count in [0, 1, 2, 3] {
+                if count == arity {
+                    continue;
+                }
+                let start = if count == 0 { WIDTH } else { 1 };
+                let m = module(method, RegRange::new(Reg(start), count), TypeId::BOOL);
+                for receiver in [false, true] {
+                    let mut values = input;
+                    values[0] = Value::from_bool(receiver);
+                    rejected(
+                        warmed(&m, false),
+                        values,
+                        &format!("expects {arity} arguments"),
+                    );
+                }
+            }
+        }
+    }
+    for (method, start, count) in [
+        ("select", WIDTH - 1, 2),
+        ("select", u16::MAX, 2),
+        ("xor", WIDTH, 1),
+    ] {
+        let m = module(method, RegRange::new(Reg(start), count), TypeId::BOOL);
+        assert!(InterpreterImage::decode(&serialize_module(&m).unwrap()).is_err());
+        rejected(Interpreter::new(m.into()), input, "live frame");
+    }
+}
+
+#[test]
+fn bool_methods_preserve_selected_words_and_eager_boolean_semantics() {
+    for counted in [false, true] {
+        for receiver in [false, true] {
+            let mut m = module("select", RegRange::new(Reg(1), 2), TypeId::BOOL);
+            let f = m.get_function_mut(CALLER).unwrap();
+            f.params[1].type_ref = TypeRef::Concrete(TypeId::INT);
+            f.params[2].type_ref = TypeRef::Concrete(TypeId::INT);
+            f.return_type = TypeRef::Concrete(TypeId::INT);
+            let values = [
+                Value::from_bool(receiver),
+                Value::from_i64(-23),
+                Value::from_i64(81),
+            ];
+            let selected = warmed(&m, counted)
+                .execute_function_with_args(CALLER, &values)
+                .unwrap();
+            assert_eq!(selected.bits(), values[if receiver { 1 } else { 2 }].bits());
+            for other in [false, true] {
+                let values = [receiver, other, false].map(Value::from_bool);
+                for (name, expected) in [
+                    ("and_then", receiver && other),
+                    ("or_else", receiver || other),
+                    ("xor", receiver ^ other),
+                    ("eq", receiver == other),
+                    ("ne", receiver != other),
+                    ("lt", !receiver && other),
+                    ("le", !receiver || other),
+                    ("gt", receiver && !other),
+                    ("ge", receiver || !other),
+                ] {
+                    let m = module(name, RegRange::new(Reg(1), 1), TypeId::BOOL);
+                    let answer = warmed(&m, counted)
+                        .execute_function_with_args(CALLER, &values)
+                        .unwrap();
+                    assert_eq!(answer.try_as_bool(), Some(expected), "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bool_typed_operands_reject_non_boolean_words() {
+    for name in [
+        "and_then", "or_else", "xor", "eq", "ne", "lt", "le", "gt", "ge", "cmp",
+    ] {
+        let m = module(name, RegRange::new(Reg(1), 1), TypeId::BOOL);
+        for receiver in [false, true] {
+            let values = [
+                Value::from_bool(receiver),
+                Value::from_i64(1),
+                Value::from_bool(true),
+            ];
+            rejected(warmed(&m, false), values, "invalid operand");
+        }
+    }
+}
+
+#[test]
+fn bool_select_arity_does_not_constrain_an_unrelated_method() {
+    use verum_vbc::types::{TypeDescriptor, TypeKind};
+    let id = TypeId(TypeId::FIRST_USER);
+    let mut m = method_entry(
+        "Choice.select",
+        RegRange::new(Reg(1), 1),
+        TypeId::INT,
+        [I::New {
+            dst: Reg(0),
+            type_id: id.0,
+            field_count: 0,
+        }],
+    );
+    let choice = TypeDescriptor {
+        id,
+        name: m.intern_string("Choice"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    m.types.push(choice);
+    m.header.type_table_count = m.types.len() as u32;
+    let mut method = FunctionDescriptor::new(m.intern_string("Choice.select"));
+    method.id = FunctionId(m.functions.len() as u32);
+    method.has_source_body = true;
+    method.parent_type = Some(id);
+    for (name, ty) in [("self", id), ("fallback", TypeId::INT)] {
+        method.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+    }
+    method.return_type = TypeRef::Concrete(TypeId::INT);
+    method.semantic_return = Some(method.return_type.clone());
+    method.semantic_params = Some(
+        method
+            .params
+            .iter()
+            .map(|p| Some(p.type_ref.clone()))
+            .collect(),
+    );
+    method.register_count = 2;
+    method.bytecode_offset = m.bytecode.len() as u32;
+    method.bytecode_length =
+        encode_instructions_with_fixup(&[I::Ret { value: Reg(1) }], &mut m.bytecode) as u32;
+    m.add_function(method);
+    m.header.function_table_count = m.functions.len() as u32;
+    for counted in [false, true] {
+        let answer = warmed(&m, counted)
+            .execute_function_with_args(CALLER, &[0, 73, 97].map(Value::from_i64))
+            .unwrap();
+        assert_eq!(answer.try_as_i64(), Some(73));
     }
 }

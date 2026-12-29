@@ -5518,14 +5518,15 @@ pub(super) fn realtime_nanos_shared() -> i64 {
 /// A zero-length wire range imposes no bound on its start, which may point
 /// into a retired frame. No operand can be read before checking the full
 /// range, even if it happens to be physically accessible.
-struct NumericArgs<'a> {
+struct PrimitiveArgs<'a> {
+    family: &'static str,
     method: &'a str,
     range: &'a RegRange,
 }
 
-impl NumericArgs<'_> {
+impl PrimitiveArgs<'_> {
     #[inline]
-    fn checked_numeric_args<const N: usize>(
+    fn checked_args<const N: usize>(
         &self,
         state: &InterpreterState,
     ) -> InterpreterResult<[Value; N]> {
@@ -5533,8 +5534,8 @@ impl NumericArgs<'_> {
         if usize::from(args.count) != N {
             return Err(InterpreterError::InvalidOperand {
                 message: format!(
-                    "numeric {} expects {N} arguments, received {}",
-                    self.method, args.count
+                    "{} {} expects {N} arguments, received {}",
+                    self.family, self.method, args.count
                 ),
             });
         }
@@ -5542,8 +5543,8 @@ impl NumericArgs<'_> {
         if !state.contains_arguments(frame.reg_base, args.start.0, args.count) {
             return Err(InterpreterError::InvalidOperand {
                 message: format!(
-                    "numeric {} argument range exceeds the live frame",
-                    self.method
+                    "{} {} argument range exceeds the live frame",
+                    self.family, self.method
                 ),
             });
         }
@@ -5556,21 +5557,27 @@ impl NumericArgs<'_> {
     fn invalid(&self, index: usize) -> InterpreterError {
         InterpreterError::InvalidOperand {
             message: format!(
-                "numeric {} has an invalid operand at argument {index}",
-                self.method
+                "{} {} has an invalid operand at argument {index}",
+                self.family, self.method
             ),
         }
     }
 
     #[inline]
+    fn boolean(&self, state: &InterpreterState) -> InterpreterResult<bool> {
+        let [value] = self.checked_args::<1>(state)?;
+        value.try_as_bool().ok_or_else(|| self.invalid(1))
+    }
+
+    #[inline]
     fn int(&self, state: &InterpreterState) -> InterpreterResult<i64> {
-        let [value] = self.checked_numeric_args::<1>(state)?;
+        let [value] = self.checked_args::<1>(state)?;
         value.try_as_i64().ok_or_else(|| self.invalid(1))
     }
 
     #[inline]
     fn float(&self, state: &InterpreterState) -> InterpreterResult<f64> {
-        let [value] = self.checked_numeric_args::<1>(state)?;
+        let [value] = self.checked_args::<1>(state)?;
         widened_float(&value).ok_or_else(|| self.invalid(1))
     }
 
@@ -5579,7 +5586,7 @@ impl NumericArgs<'_> {
         state: &InterpreterState,
         convert: impl Fn(&Value) -> verum_common::Maybe<T>,
     ) -> InterpreterResult<[T; 2]> {
-        let [a, b] = self.checked_numeric_args::<2>(state)?;
+        let [a, b] = self.checked_args::<2>(state)?;
         Ok([
             convert(&a).ok_or_else(|| self.invalid(1))?,
             convert(&b).ok_or_else(|| self.invalid(2))?,
@@ -5592,13 +5599,13 @@ impl NumericArgs<'_> {
         state: &InterpreterState,
         convert: impl Fn(&Value) -> verum_common::Maybe<T>,
     ) -> InterpreterResult<T> {
-        let [raw] = self.checked_numeric_args::<1>(state)?;
+        let [raw] = self.checked_args::<1>(state)?;
         convert(&super::cbgr_helpers::read_live_reference(state, raw)?)
             .ok_or_else(|| self.invalid(1))
     }
 
     fn byte_container(&self, state: &InterpreterState) -> InterpreterResult<*mut u8> {
-        let [value] = self.checked_numeric_args::<1>(state)?;
+        let [value] = self.checked_args::<1>(state)?;
         if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
             return Err(self.invalid(1));
         }
@@ -6114,6 +6121,17 @@ fn dispatch_primitive_method(
         }
     }
 
+    let operands = PrimitiveArgs {
+        family: if receiver.is_bool() { "Bool" } else { "numeric" },
+        method,
+        range: args,
+    };
+    // Bool also uses the shared clone and text implementations below.
+    // Check their arity only after receiver and declaration selection.
+    if receiver.is_bool() && matches!(method, "clone" | "to_text") {
+        operands.checked_args::<0>(state)?;
+    }
+
     // Universal methods available on all primitive types
     if method == "clone" {
         // Check if this is a variant data pointer (from ref pattern in match)
@@ -6191,7 +6209,6 @@ fn dispatch_primitive_method(
         state.transient.local_lists.selected_numeric(state.call_stack.depth());
         value
     };
-    let operands = NumericArgs { method, range: args };
     // Int methods
     if receiver.is_int() {
         let v = receiver.as_i64();
@@ -6949,7 +6966,7 @@ fn dispatch_primitive_method(
                 Value::from_f64(v.max(lo).min(hi))
             }
             "pow" | "powi" => {
-                let [exp] = operands.checked_numeric_args::<1>(state)?;
+                let [exp] = operands.checked_args::<1>(state)?;
                 if let Some(integer) = exp.try_as_i64() {
                     Value::from_f64(v.powi(integer as i32))
                 } else {
@@ -10514,96 +10531,44 @@ fn dispatch_primitive_method(
         }
     }
 
-    // Bool methods
-    if receiver.is_bool() {
-        let v = receiver.as_bool();
+    // Bool methods. The verifier only checks the encoded range. Validate
+    // the actual primitive's arity before choosing either result or reading
+    // any operand, even when the receiver alone determines the answer.
+    if let Some(v) = receiver.try_as_bool() {
         let result = match method {
-            // Hash protocol — mirror `implement Hash for Bool`
-            // (write_byte(0/1)) composed with the default
-            // `Hash.hash_value` body.  See `hash_value_i64` for the
-            // architectural rationale; the analogous defect existed
-            // for every primitive that the precompiler failed to
-            // monomorphise.
-            "hash_value" => Value::from_i64(fxhash_bytes(0, &[if v { 1u8 } else { 0u8 }])),
-            "and_then" => {
-                // Eager AND: true.and_then(x) = x, false.and_then(x) = false
-                if v {
-                    state.get_reg(Reg(args.start.0))
-                } else {
-                    Value::from_bool(false)
-                }
+            "hash_value" => {
+                operands.checked_args::<0>(state)?;
+                Value::from_i64(fxhash_bytes(0, &[u8::from(v)]))
             }
-            "or_else" => {
-                // Eager OR: true.or_else(x) = true, false.or_else(x) = x
-                if v {
-                    Value::from_bool(true)
-                } else {
-                    state.get_reg(Reg(args.start.0))
-                }
+            "to_int" => {
+                operands.checked_args::<0>(state)?;
+                Value::from_i64(i64::from(v))
+            }
+            "not" => {
+                operands.checked_args::<0>(state)?;
+                Value::from_bool(!v)
             }
             "select" => {
-                // select(a, b): true => a, false => b
-                if v {
-                    state.get_reg(Reg(args.start.0))
-                } else {
-                    state.get_reg(Reg(args.start.0 + 1))
+                // The payload is generic. Preserve its word without any
+                // conversion, dereference or change of ownership.
+                let [yes, no] = operands.checked_args::<2>(state)?;
+                if v { yes } else { no }
+            }
+            "and_then" => Value::from_bool(v & operands.boolean(state)?),
+            "or_else" => Value::from_bool(v | operands.boolean(state)?),
+            "xor" => Value::from_bool(v ^ operands.boolean(state)?),
+            "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" => {
+                let other = operands.comparison(state, Value::try_as_bool)?;
+                let order = v.cmp(&other);
+                match method {
+                    "eq" => Value::from_bool(order.is_eq()),
+                    "ne" => Value::from_bool(!order.is_eq()),
+                    "lt" => Value::from_bool(order.is_lt()),
+                    "le" => Value::from_bool(order.is_le()),
+                    "gt" => Value::from_bool(order.is_gt()),
+                    "ge" => Value::from_bool(order.is_ge()),
+                    _ => return Ok(Some(make_ordering(state, order)?)),
                 }
-            }
-            "xor" => {
-                let other = state.get_reg(Reg(args.start.0)).as_bool();
-                Value::from_bool(v ^ other)
-            }
-            "to_int" => Value::from_i64(if v { 1 } else { 0 }),
-            // Eq protocol methods - handle eq/ne directly for Bool primitives
-            "eq" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Bool, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(v == other)
-            }
-            "ne" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Bool, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(v != other)
-            }
-            // Ord protocol comparison methods — convention: false < true.
-            // Mirrors `core/base/primitives.vr::implement Ord for Bool`.
-            "lt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(!v && other)
-            }
-            "le" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(!v || other)
-            }
-            "gt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(v && !other)
-            }
-            "ge" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                Value::from_bool(v || !other)
-            }
-            "cmp" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_bool();
-                let ord = match (v, other) {
-                    (false, true) => std::cmp::Ordering::Less,
-                    (true, false) => std::cmp::Ordering::Greater,
-                    _ => std::cmp::Ordering::Equal,
-                };
-                return Ok(Some(make_ordering(state, ord)?));
-            }
-            "not" => Value::from_bool(!v),
-            "clone" => Value::from_bool(v),
-            "to_text" => {
-                let s = if v { "true" } else { "false" };
-                return Ok(Some(alloc_string_value(state, s)?));
             }
             _ => return Ok(None),
         };
