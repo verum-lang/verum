@@ -2,6 +2,8 @@
 //! The proof supplies a guarded initialized prefix, never a packed layout
 //! or a contract for a caller's argument. Recovery gets no successful exit.
 use super::super::Edges;
+#[path = "word_loans.rs"]
+mod word_loans;
 use super::FlowState;
 use crate::llvm::Result;
 use verum_common::{List, Map, Maybe};

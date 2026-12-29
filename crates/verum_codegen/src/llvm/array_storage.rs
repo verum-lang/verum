@@ -521,6 +521,8 @@ pub(crate) enum ReadStorage {
     Cell(u8),
     /// A selected, fresh List of byte values stored in native word slots.
     ListWords,
+    /// A fully initialized word list. Never a packed array or a byte-copy source.
+    Repeated(verum_vbc::TypeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,6 +530,8 @@ pub(crate) enum ViewStorage {
     Cell(u8),
     /// A direct object word, never a pointer to a local spill.
     List { arguments: u8 },
+    /// Each word was initialized before borrowing the entire local list.
+    Repeated { element: verum_vbc::TypeId, allocation: Reg },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +540,8 @@ pub(crate) enum ByteReaderKind {
     Cell,
     /// Verified read-only `RefSlice` (`stride == 0, Shared`) parameter (`slice_readers`).
     Slice,
+    /// Whole-object loan to a selected, read-only fixed-array argument.
+    Repeated(verum_vbc::TypeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

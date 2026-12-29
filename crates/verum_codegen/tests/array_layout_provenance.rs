@@ -486,3 +486,410 @@ fn native_list_indexing_stops_at_length_even_with_spare_capacity() {
         }
     }
 }
+
+// The VBC producer selects a repeated List only without an explicit packed
+// annotation. Use a word from that array as the reader's dynamic index.
+fn word_loan_image(index: i64) -> VbcModule {
+    source_image::module(&format!(
+        r#"
+        fn shared_read(samples: &[Float; 5]) -> Float {{
+            let at = samples[0] as Int;
+            samples[at]
+        }}
+        fn probe() -> Float {{
+            let mut samples = [0.0; 5];
+            let mut i = 1;
+            while i < 5 {{
+                samples[i] = 3.5;
+                i = i + 1;
+            }}
+            samples[0] = {index}.0;
+            shared_read(&samples)
+        }}
+        fn main() -> Int {{
+            assert_eq(probe(), 3.5);
+            73
+        }}
+    "#
+    ))
+}
+
+#[test]
+fn repeated_word_loan_requires_a_proven_int_word_before_the_store() {
+    use verum_vbc::{
+        Reg,
+        instruction::{BinaryFloatOp, BinaryIntOp, UnaryFloatOp},
+        module::Constant,
+    };
+
+    let module = source_image::specialize(source_image::module(
+        r#"
+        fn shared_words(samples: &[Int; 5]) -> Int {
+            let at = samples[0];
+            samples[at]
+        }
+        fn probe() -> Int {
+            let mut samples = [0; 5];
+            samples[0] = 4;
+            shared_words(&samples)
+        }
+        fn main() -> Int { probe() }
+        "#,
+    ));
+    let id = module.find_function_by_name("probe").unwrap();
+    let caller = module.get_function(id).unwrap();
+    let body = caller.instructions.as_deref().unwrap();
+    let (store, dst) = body
+        .iter()
+        .enumerate()
+        .find_map(|(pc, op)| match op {
+            I::SetE { value, .. } => Some((pc, *value)),
+            _ => None,
+        })
+        .unwrap();
+    let producer = body[..store]
+        .iter()
+        .rposition(|op| {
+            matches!(op, I::LoadI { dst: d, value: 4 } | I::LoadSmallI { dst: d, value: 4 } if *d == dst)
+        })
+        .unwrap();
+    let operand = Reg(caller.register_count);
+    let with_input = |input: Constant, rhs: Option<I>| {
+        let mut image = module.clone();
+        let const_id = image.add_constant(input).0;
+        let f = image.get_function_mut(id).unwrap();
+        f.register_count += 1;
+        let ops = f.instructions.as_mut().unwrap();
+        ops[producer] = rhs.unwrap_or(I::LoadK { dst, const_id });
+        // The leading definition dominates every use. No pre-existing
+        // branch changes its relative offset or its target instruction.
+        ops.insert(
+            0,
+            I::LoadK {
+                dst: operand,
+                const_id,
+            },
+        );
+        image
+    };
+    lower(&with_input(
+        Constant::Float(2.5),
+        Some(body[producer].clone()),
+    ))
+    .expect("a disjoint floating operand does not change the Int literal");
+    lower(&with_input(Constant::Int(4), None)).expect("a direct Int pool constant");
+    let add = I::BinaryI {
+        op: BinaryIntOp::Add,
+        dst,
+        a: operand,
+        b: operand,
+    };
+    let wide = Constant::Int128 {
+        raw: 1 << 80,
+        signed: true,
+    };
+    for (input, rhs) in [
+        (Constant::Float(2.5), Some(add.clone())),
+        (wide.clone(), Some(add)),
+        (wide, None),
+        (
+            Constant::Float(2.5),
+            Some(I::BinaryF {
+                op: BinaryFloatOp::Add,
+                dst,
+                a: operand,
+                b: operand,
+            }),
+        ),
+        (
+            Constant::Float(2.5),
+            Some(I::UnaryF {
+                op: UnaryFloatOp::Neg,
+                dst,
+                src: operand,
+            }),
+        ),
+    ] {
+        let error = lower(&with_input(input, rhs)).expect_err("a Float or i128 cannot certify Int");
+        assert!(
+            matches!(&error, LlvmLoweringError::UnprovenArrayStorage(reason)
+                if reason.contains("shared_words") && reason.contains("selected argument storage")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_word_loan_cannot_be_promoted_to_a_jit_root() {
+    use verum_codegen::llvm::jit;
+    use verum_llvm::module::Linkage;
+
+    let module = source_image::specialize(word_loan_image(4));
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("sealed_input").with_debug_info(false),
+    );
+    lower.lower_module(&module).unwrap();
+    lower.prepare_for_optimization(true).unwrap();
+    let image = lower.into_module();
+    let reader = image.get_function("shared_read").unwrap();
+    assert!(matches!(
+        reader.get_linkage(),
+        Linkage::Internal | Linkage::Private
+    ));
+    let signature = reader.get_type();
+    // Match the actual physical ABI. Only the caller's storage evidence is missing.
+    let error = jit::prepare(image, &[("shared_read", signature)]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("JIT entry shared_read requires a closed set of native callers"),
+        "{error}"
+    );
+}
+
+#[test]
+fn repeated_word_loan_requires_the_actual_complete_producer_and_read_only_callee() {
+    use verum_vbc::Reg;
+    let module = source_image::specialize(word_loan_image(4));
+    let caller = module.find_function_by_name("probe").unwrap();
+    let reader = module.find_function_by_name("shared_read").unwrap();
+    let body = module
+        .get_function(caller)
+        .unwrap()
+        .instructions
+        .as_deref()
+        .unwrap();
+    let init = body
+        .iter()
+        .position(|op| matches!(op, I::NewList { .. }))
+        .unwrap();
+    let update = body
+        .iter()
+        .position(|op| matches!(op, I::SetE { .. }))
+        .unwrap();
+    let I::SetE { arr: owner, .. } = body[update] else {
+        unreachable!()
+    };
+    let loan = body
+        .iter()
+        .position(|op| matches!(op, I::Ref { src, .. } if *src == owner))
+        .unwrap();
+    let I::Ref { dst, src } = body[loan] else {
+        unreachable!()
+    };
+    assert!(
+        body[init..update]
+            .iter()
+            .any(|op| matches!(op, I::ListPush { .. }))
+    );
+    assert!(
+        body[loan + 1..]
+            .iter()
+            .any(|op| matches!(op, I::Call { .. }))
+    );
+    let reject = |m: &VbcModule| {
+        let err = lower(m).expect_err("every incoming object must be established");
+        assert!(
+            matches!(&err, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{err:?}"
+        );
+    };
+    lower(&module).expect("completed repeat, bounded update loop and shared read");
+    let mut short = module.clone();
+    let ops = short
+        .get_function_mut(caller)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap();
+    let count = match ops[init - 1] {
+        I::LoadI { dst, value: 5 } | I::LoadSmallI { dst, value: 5 } => dst,
+        ref op => panic!("missing extent: {op:?}"),
+    };
+    ops[init - 1] = I::LoadI {
+        dst: count,
+        value: 4,
+    };
+    reject(&short);
+    // The array assignment evaluates its RHS, then materializes index 0.
+    // Keep the independent index load but replace the Float producer
+    // with a word of the same width and a different scalar type.
+    let final_store = body
+        .iter()
+        .rposition(|op| matches!(op, I::SetE { arr, .. } if *arr == owner))
+        .unwrap();
+    let I::SetE { idx, value, .. } = body[final_store] else {
+        unreachable!()
+    };
+    assert!(matches!(body[final_store - 1],
+        I::LoadI { dst, value: 0 } | I::LoadSmallI { dst, value: 0 } if dst == idx && dst != value));
+    assert!(matches!(body[final_store - 2], I::LoadK { dst, .. } if dst == value));
+    let mut clobbered = module.clone();
+    clobbered
+        .get_function_mut(caller)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap()[final_store - 2] = I::LoadI {
+        dst: value,
+        value: 4,
+    };
+    reject(&clobbered);
+    for (pc, changed) in [
+        (loan, I::RefMut { dst, src }),
+        (update, I::LoadUnit { dst: owner }),
+    ] {
+        let mut invalid = module.clone();
+        invalid
+            .get_function_mut(caller)
+            .unwrap()
+            .instructions
+            .as_mut()
+            .unwrap()[pc] = changed;
+        reject(&invalid);
+    }
+    let mut write = module.clone();
+    let ops = write
+        .get_function_mut(reader)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap();
+    let read = ops
+        .iter_mut()
+        .find(|op| matches!(op, I::GetE { arr: Reg(0), .. }))
+        .unwrap();
+    let I::GetE { idx, .. } = *read else {
+        unreachable!()
+    };
+    *read = I::SetE {
+        arr: Reg(0),
+        idx,
+        value: idx,
+    };
+    reject(&write);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn repeated_word_loan_carries_float_bits_and_checks_the_dynamic_index() {
+    use verum_llvm::values::AnyValue;
+    use verum_vbc::interpreter::{Interpreter, InterpreterError};
+    for index in [4, 5, -1] {
+        let wire = word_loan_image(index);
+        let entry = wire.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+        let result = vm.execute_function(entry);
+        let out = source_image::execute_module(wire, |native| {
+            let ir = native
+                .get_function("shared_read")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(ir.contains("fixed_list_value"), "{ir}");
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains("array_storage_in_bounds")
+                        && line.contains("icmp ult i64")
+                        && line.trim_end().ends_with(", 5")),
+                "{ir}"
+            );
+        });
+        if index == 4 {
+            assert_eq!(result.unwrap().try_as_i64(), Some(73));
+            assert_eq!(out.status.code(), Some(73), "{out:?}");
+        } else {
+            assert!(
+                matches!(&result, Err(InterpreterError::IndexOutOfBounds { index: actual, length: 5 }) if *actual == index),
+                "{result:?}"
+            );
+            assert!(!out.status.success());
+            assert!(
+                verum_common::Text::from_utf8_lossy(&out.stderr)
+                    .contains("Array index out of bounds"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_word_loan_rejects_a_second_unproved_call_and_a_stale_formal() {
+    use verum_vbc::{Reg, types::Mutability};
+    let input = source_image::module(
+        r#"
+        fn inspect(samples: &[Float; 5]) -> Float { samples[4] }
+        fn first() -> Float { let a = [1.0; 5]; inspect(&a) }
+        fn second() -> Float { let b = [2.0; 5]; inspect(&b) }
+        fn main() -> Int {
+            assert_eq(first(), 1.0);
+            assert_eq(second(), 2.0);
+            73
+        }
+    "#,
+    );
+    let good = source_image::specialize(input);
+    let reader = good.find_function_by_name("inspect").unwrap();
+    let supplier = good.find_function_by_name("second").unwrap();
+    let reject = |m: &VbcModule| {
+        let error = lower(m).expect_err("both callers and the declared ABI must agree");
+        assert!(
+            matches!(&error, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{error:?}"
+        );
+    };
+    lower(&good).expect("two independent, complete incoming lists");
+
+    // Leave the first caller and its observed physical owner intact.
+    let mut no_loan = good.clone();
+    let ops = no_loan
+        .get_function_mut(supplier)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap();
+    let site = ops
+        .iter()
+        .position(|op| matches!(op, I::Ref { .. }))
+        .unwrap();
+    let I::Ref { dst, src } = ops[site] else {
+        unreachable!()
+    };
+    ops[site] = I::RefLocal { dst, src };
+    reject(&no_loan);
+
+    let mut missing = good.clone();
+    missing.get_function_mut(reader).unwrap().semantic_params = None;
+    reject(&missing);
+    let mut wrong = good.clone();
+    let formal = wrong.get_function_mut(reader).unwrap();
+    let Some(TypeRef::Reference { mutability, .. }) =
+        &mut formal.semantic_params.as_mut().unwrap()[0]
+    else {
+        unreachable!()
+    };
+    *mutability = Mutability::Mutable;
+    reject(&wrong);
+
+    // The loan must also fail if the final LLVM alloca can escape after
+    // the use. This is outside the local live range used by the VBC proof.
+    let mut late = good.clone();
+    let f = late.get_function_mut(supplier).unwrap();
+    let local = Reg(f.register_count);
+    f.register_count += 1;
+    let ops = f.instructions.as_mut().unwrap();
+    let exit = ops
+        .iter()
+        .position(|op| matches!(op, I::Ret { .. }))
+        .unwrap();
+    assert!(exit > site);
+    ops.insert(exit, I::RefLocal { dst: local, src });
+    let error = lower(&late).expect_err("owner cell address must stay private");
+    assert!(
+        matches!(&error, LlvmLoweringError::UnprovenArrayStorage(why)
+        if why.contains("call input slot address exposed") && why.contains(&format!("slot r{} ", src.0))),
+        "{error:?}"
+    );
+}

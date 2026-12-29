@@ -40,6 +40,11 @@ fn require_entry(module: &Module<'_>, name: &str, signature: FunctionType<'_>) -
     let f = module
         .get_function(name)
         .ok_or_else(|| Error::MissingFunction(name.into()))?;
+    if super::native_call::requires_closed_callers(f) {
+        return Err(Error::type_lowering(format!(
+            "JIT entry {name} requires a closed set of native callers"
+        )));
+    }
     let unsupported = ["naked", "noreturn"].iter().any(|attr| {
         let kind = Attribute::get_named_enum_kind_id(attr);
         (kind != 0 && f.get_enum_attribute(AttributeLoc::Function, kind).is_some())

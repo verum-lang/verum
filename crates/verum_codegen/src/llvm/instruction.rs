@@ -37252,7 +37252,7 @@ fn lower_get_element<'ctx>(
         let index = as_i64(ctx, ctx.get_register(idx.0)?, "fixed_index")?;
         let mode = ctx.array_storage.read_storage.get(&arr).copied().unwrap_or(ReadStorage::Cell(1));
         let result = match mode {
-            ReadStorage::ListWords => {
+            ReadStorage::ListWords | ReadStorage::Repeated(_) => {
                 // NewList owns an array of native word slots. The exact
                 // producer and all pushes are sealed. No header probe, spill
                 // adaptation or element-width dispatch is required.
@@ -37284,6 +37284,9 @@ fn lower_get_element<'ctx>(
             }
         };
         ctx.set_register(dst.0, result.into());
+        if let ReadStorage::Repeated(element) = mode {
+            mark_register_from_return_type(ctx, dst.0, &verum_vbc::TypeRef::Concrete(element));
+        }
         return Ok(());
     }
     match ctx.array_storage_fact(arr) {
@@ -44162,6 +44165,21 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
         && base == src && ctx.addressed_scalar(src).is_none()
     {
         match view.storage {
+            super::array_storage::ViewStorage::Repeated { allocation, .. } => {
+                // The final ABI audit must see the cells of the allocation
+                // and its owner, not just the type of the incoming parameter.
+                observe_call_input(ctx, allocation);
+                observe_call_input(ctx, src);
+                let object = as_ptr(ctx, ctx.get_register(src.0)?, "fixed_word_list")?;
+                ctx.set_register(dst.0, object.into());
+                ctx.set_register_tier(dst.0, tier);
+                ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
+                    register: dst.0,
+                    source: src.0,
+                });
+                ctx.array_storage.byte_views.insert(dst, view);
+                return Ok(());
+            }
             super::array_storage::ViewStorage::List { .. } => {
                 let object = as_ptr(ctx, ctx.get_register(src.0)?, "fixed_list")?;
                 ctx.set_register(dst.0, object.into());

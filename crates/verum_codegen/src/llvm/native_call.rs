@@ -5,6 +5,7 @@
 //! unchanged; runtime replacement and missing evidence remain opaque.
 use verum_common::{List, Map, Text};
 use verum_llvm::{
+    attributes::AttributeLoc,
     module::Module,
     values::{
         AnyValue, AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue,
@@ -16,6 +17,22 @@ mod byte_arguments;
 mod field_arguments;
 mod byte_copies;
 mod list_arguments;
+
+// A restriction, never evidence of a valid call. Attach this before capturing
+// the source body so its original seal covers the complete entry contract.
+const CLOSED_CALLERS: &str = "verum.closed-callers";
+
+pub(super) fn requires_closed_callers(function: FunctionValue<'_>) -> bool {
+    function
+        .get_string_attribute(AttributeLoc::Function, CLOSED_CALLERS)
+        .is_some()
+}
+
+fn restrict_to_closed_callers(function: FunctionValue<'_>) {
+    let context = function.get_type().get_context();
+    let marker = context.create_string_attribute(CLOSED_CALLERS, "");
+    function.add_attribute(AttributeLoc::Function, marker);
+}
 
 #[cfg(test)]
 #[path = "../../tests/llvm/native_body_seal.rs"]

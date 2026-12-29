@@ -3400,6 +3400,13 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     &returns.sealed_record_fields,
                 );
         }
+        if let Some(module) = self.vbc_module()
+            && let Some(f) = self.vbc_function_id.and_then(|id| module.get_function(id))
+        {
+            storage.plan_word_loans(module, flow, f, body, inputs, |id| {
+                self.resolve_call_declaration(id).ok()
+            })?;
+        }
         let report = storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
         self.array_returns = returns;
         self.array_storage = storage;

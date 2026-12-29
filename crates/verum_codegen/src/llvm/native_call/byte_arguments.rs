@@ -15,6 +15,9 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         modes: &Map<Reg, ReadStorage>,
     ) {
         if !reads.is_empty() {
+            // Every deferred element representation depends on the complete
+            // set of selected callers, including through a bitcode round-trip.
+            super::restrict_to_closed_callers(function);
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
             let requirements = reads
                 .into_iter()
@@ -165,6 +168,8 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         {
                             usize::from(arguments)
                         }
+                        (ReadStorage::Repeated(expected), ViewStorage::Repeated { element, .. })
+                            if expected == element && view.initializer.is_none() => 0,
                         _ => return Err(fail()),
                     };
                     if let Some(producer) = view.initializer {
@@ -186,7 +191,9 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     }
                 }
             }
-            if !all_uses_are_calls(body.function, &users) {
+            if !super::requires_closed_callers(body.function)
+                || !all_uses_are_calls(body.function, &users)
+            {
                 return Err(fail());
             }
         }
@@ -248,6 +255,12 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     }
                     let param = u16::try_from(arg_index).map(Reg).map_err(|_| fail())?;
                     match expected_kind {
+                        ByteReaderKind::Repeated(element) => {
+                            let reads = read_specs.get(callee_instance).ok_or_else(fail)?;
+                            if reads.get(&param) != Some(&(expected_count, ReadStorage::Repeated(element))) {
+                                return Err(fail());
+                            }
+                        }
                         ByteReaderKind::Cell => {
                             let reads = read_specs.get(callee_instance).ok_or_else(fail)?;
                             if reads.get(&param) != Some(&(expected_count, ReadStorage::Cell(1))) {
