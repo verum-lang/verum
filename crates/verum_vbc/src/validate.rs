@@ -2333,6 +2333,15 @@ impl<'a> Validator<'a> {
                 for r in type_args {
                     self.check_reg(*r, max_reg, &func_name);
                 }
+                if let Err(reason) = self
+                    .module
+                    .resolve_new_generic_layout(crate::types::TypeId(*type_id), type_args.len())
+                {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: reason.into(),
+                    });
+                }
             }
 
             // -----------------------------------------------------------

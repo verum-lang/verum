@@ -4491,63 +4491,57 @@ fn lower_instruction_impl<'ctx>(
         Instruction::NewG {
             dst,
             type_id,
-            type_args: _,
+            type_args,
         } => {
-            // After monomorphization, generic types are resolved to concrete types.
-            // Allocate with enough space for fields. Since VBC NewG doesn't carry
-            // field_count, look up the type's field count from the VBC module.
-            // Fallback: allocate for 8 fields (64 bytes) to avoid buffer overflow
-            // from subsequent SetF instructions writing past the header.
+            // T6748: Resolve field layout from the authoritative VBC descriptor
+            // contract — never guess 8 fields on a missing descriptor and never
+            // infer field count from `type_args.len()`.
             let tid_g = TypeId(*type_id);
-            let field_count = ctx.vbc_module()
-                .and_then(|module| module.get_type_field_count(tid_g))
-                .unwrap_or(8);
-            if tid_g == TypeId::TEXT {
-                return Err(LlvmLoweringError::unsupported(
-                    "Text storage must be constructed by its owning intrinsic"));
-            } else {
-                let runtime = RuntimeLowering::new(ctx.llvm_context());
-                let obj_ptr =
-                    runtime.lower_new_object(ctx.builder(), ctx.get_module(), field_count)?;
-                // AOT-XMODULE-VALUESEM-1 / AOT-ITERDEREF-SLOT-1: stamp the
-                // header UNCONDITIONALLY — same discipline as `New` and
-                // `MakeVariantTyped` (d720e502f). NewG was the remaining
-                // record producer with a fully zeroed header, which (a) kept
-                // NewG'd records out of `verum_generic_eq`'s structural path
-                // and (b) would make the Deref slot-vs-object probe
-                // misclassify a real NewG object as an element slot.
-                {
-                    let i32_type = ctx.types().context().i32_type();
-                    let i8_type = ctx.types().i8_type();
-                    let i64_type = ctx.types().i64_type();
+            let module = ctx.vbc_module().ok_or_else(|| {
+                LlvmLoweringError::unsupported("NewG requires VBC module type descriptors")
+            })?;
+            let field_count = module
+                .resolve_new_generic_layout(tid_g, type_args.len())
+                .map_err(LlvmLoweringError::unsupported)?;
+            let alloc_slots = field_count.max(1) as u32;
+            let runtime = RuntimeLowering::new(ctx.llvm_context());
+            let obj_ptr =
+                runtime.lower_new_object(ctx.builder(), ctx.get_module(), alloc_slots)?;
+            // Stamp the header UNCONDITIONALLY — same discipline as `New` and
+            // `MakeVariantTyped` (d720e502f).
+            {
+                let i32_type = ctx.types().context().i32_type();
+                let i8_type = ctx.types().i8_type();
+                let i64_type = ctx.types().i64_type();
+                ctx.builder()
+                    .build_store(obj_ptr, i32_type.const_int(*type_id as u64, false))
+                    .or_llvm_err()?;
+                // SAFETY: in-bounds GEP within the 24-byte header.
+                let size_slot = unsafe {
                     ctx.builder()
-                        .build_store(obj_ptr, i32_type.const_int(*type_id as u64, false))
-                        .or_llvm_err()?;
-                    // SAFETY: in-bounds GEP within the 24-byte header.
-                    let size_slot = unsafe {
-                        ctx.builder()
-                            .build_in_bounds_gep(
-                                i8_type,
-                                obj_ptr,
-                                &[i64_type.const_int(12, false)],
-                                "hdr_size_slot",
-                            )
-                            .or_llvm_err()?
-                    };
-                    let total =
-                        RuntimeLowering::OBJECT_HEADER_SIZE + (field_count as u64) * 8;
-                    ctx.builder()
-                        .build_store(size_slot, i32_type.const_int(total, false))
-                        .or_llvm_err()?;
-                }
-                ctx.set_register(dst.0, obj_ptr.into());
-                ctx.record_reference_site_at(
-                    super::native_call::ReferenceSiteKind::RecordAllocation { fields: field_count },
-                    obj_ptr.as_instruction_value(),
-                );
-                // Track heap allocation for drop protocol cleanup on return
-                ctx.mark_heap_alloc_register(dst.0);
+                        .build_in_bounds_gep(
+                            i8_type,
+                            obj_ptr,
+                            &[i64_type.const_int(12, false)],
+                            "hdr_size_slot",
+                        )
+                        .or_llvm_err()?
+                };
+                let total =
+                    RuntimeLowering::OBJECT_HEADER_SIZE + (alloc_slots as u64) * 8;
+                ctx.builder()
+                    .build_store(size_slot, i32_type.const_int(total, false))
+                    .or_llvm_err()?;
             }
+            ctx.set_register(dst.0, obj_ptr.into());
+            ctx.record_reference_site_at(
+                super::native_call::ReferenceSiteKind::RecordAllocation {
+                    fields: field_count as u32,
+                },
+                obj_ptr.as_instruction_value(),
+            );
+            // Track heap allocation for drop protocol cleanup on return
+            ctx.mark_heap_alloc_register(dst.0);
             Ok(())
         }
 

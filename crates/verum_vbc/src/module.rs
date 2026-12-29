@@ -1536,6 +1536,38 @@ impl VbcModule {
         self.get_type(id).map(|desc| desc.fields.len() as u32)
     }
 
+    /// Authoritative field-layout contract for `Opcode::NewG` (`0x61`) shared
+    /// across validation, Tier-0 interpretation, and Tier-1 LLVM lowering (T6748).
+    ///
+    /// Rejects `TypeId::TEXT`, undeclared types, non-record/newtype/unit kinds,
+    /// and any mismatch between operand `type_arg_count` and declared
+    /// `type_params.len()`. Never guesses a field count and never derives field
+    /// layout from `type_arg_count`.
+    pub fn resolve_new_generic_layout(
+        &self,
+        id: TypeId,
+        type_arg_count: usize,
+    ) -> Result<usize, &'static str> {
+        if id == TypeId::TEXT {
+            return Err("Text storage must be constructed by its owning intrinsic");
+        }
+        let Some(desc) = self.get_type(id) else {
+            return Err("NewG requires a declared type descriptor");
+        };
+        if !matches!(
+            desc.kind,
+            crate::types::TypeKind::Record
+                | crate::types::TypeKind::Newtype
+                | crate::types::TypeKind::Unit
+        ) {
+            return Err("NewG requires a constructible record, newtype, or unit descriptor");
+        }
+        if desc.type_params.len() != type_arg_count {
+            return Err("NewG type-argument count does not match declared type parameters");
+        }
+        Ok(desc.fields.len())
+    }
+
     /// Adds a function descriptor.
     pub fn add_function(&mut self, desc: FunctionDescriptor) -> FunctionId {
         self.functions.receiver_method_families.take();

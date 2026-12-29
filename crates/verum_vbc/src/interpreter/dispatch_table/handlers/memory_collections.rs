@@ -2447,31 +2447,52 @@ pub(in super::super) fn handle_array_len(
     Ok(DispatchResult::Continue)
 }
 
-/// NewG (0x61) - Allocate generic type
-/// Same as New but reads additional type parameter count.
-/// In the interpreter, generic types are erased — all values are NaN-boxed —
-/// so type parameters are read and discarded, and allocation proceeds like New.
+/// NewG (0x61) - Allocate generic type (T6748).
+/// Wire format (authoritative in `bytecode.rs`):
+///   `[0x61, dst: reg, type_id: varint(u32), type_arg_count: varint, type_args: reg * count]`
+/// Field layout is resolved exclusively from `module.resolve_new_generic_layout`
+/// (never read from the stream and never guessed from `type_arg_count`).
 pub(in super::super) fn handle_new_generic(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    let type_id_val = read_varint(state)? as u32;
-    let type_id = TypeId(type_id_val);
-    let field_count = read_varint(state)? as usize;
-    let type_param_count = read_varint(state)? as usize;
+    let type_id_raw = read_varint(state)?;
+    let type_id = u32::try_from(type_id_raw)
+        .map(TypeId)
+        .map_err(|_| InterpreterError::InvalidOperand {
+            message: "NewG type_id exceeds u32 range".into(),
+        })?;
+    let type_arg_count_raw = read_varint(state)?;
+    let type_arg_count = usize::try_from(type_arg_count_raw).map_err(|_| {
+        InterpreterError::InvalidOperand {
+            message: "NewG type_arg_count exceeds usize".into(),
+        }
+    })?;
 
-    if type_id == TypeId::TEXT {
-        return Err(InterpreterError::InvalidOperand {
-            message: "Text storage must be constructed by its owning intrinsic".into(),
-        });
+    // Consume every encoded type-argument register so PC advances to the exact
+    // boundary of the following instruction (including wide 2-byte registers).
+    let reg_count = state
+        .call_stack
+        .current()
+        .map(|f| f.reg_count)
+        .unwrap_or(0);
+    for _ in 0..type_arg_count {
+        let arg_reg = read_reg(state)?;
+        if arg_reg.0 >= reg_count {
+            return Err(InterpreterError::InvalidRegister {
+                reg: arg_reg,
+                frame_size: reg_count,
+            });
+        }
     }
 
-    // Skip type parameter registers (type erasure in interpreter)
-    for _ in 0..type_param_count {
-        let _type_param = read_reg(state)?;
-    }
+    let field_count = state
+        .module
+        .resolve_new_generic_layout(type_id, type_arg_count)
+        .map_err(|message| InterpreterError::InvalidOperand {
+            message: message.into(),
+        })?;
 
-    // Allocate like a regular New
     let size = field_count.max(1) * std::mem::size_of::<Value>();
     let obj = state.heap.alloc(type_id, size)?;
     state.record_allocation();
