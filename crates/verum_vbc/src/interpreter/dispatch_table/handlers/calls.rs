@@ -1110,54 +1110,116 @@ pub(in super::super) fn handle_call_virtual(
     enter_method_body(state, resolved_func_id, reg_count, dst, args, Some(recv_val), None)
 }
 
+/// Resolves a live heap pointer (either header base or payload+24) to its
+/// verified `ObjectHeader.type_id` without unchecked pointer subtraction (T6238).
+fn checked_heap_object_type_id(
+    state: &InterpreterState,
+    ptr: *mut u8,
+) -> InterpreterResult<TypeId> {
+    use super::super::super::heap::OBJECT_HEADER_SIZE;
+
+    if ptr.is_null() {
+        return Err(InterpreterError::NullPointer);
+    }
+    // Regular VBC heap `Value::from_ptr` points to `ObjectHeader` at offset 0,
+    // while `Heap::get_object` takes `data_ptr = header_base + OBJECT_HEADER_SIZE`.
+    // Some raw/ThinRef carriers point directly to the data payload. Check both
+    // through exact live-object membership before reading any header word.
+    let obj = state
+        .heap
+        .get_object(ptr.wrapping_add(OBJECT_HEADER_SIZE))
+        .or_else(|| state.heap.get_object(ptr))
+        .ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "CallV receiver does not reference a live managed heap object".into(),
+        })?;
+    Ok(obj.header().type_id)
+}
+
+/// Resolves the runtime `TypeId` of a `CallV` receiver carrier with full
+/// generation, capability, and live-heap checks (T6238).
+fn resolve_virtual_receiver_type_id(
+    state: &InterpreterState,
+    recv_val: Value,
+    depth: u8,
+) -> InterpreterResult<TypeId> {
+    if depth >= 4 {
+        return Err(InterpreterError::InvalidOperand {
+            message: "CallV receiver indirection depth exceeded".into(),
+        });
+    }
+    if recv_val.is_type_ref() {
+        return Ok(recv_val.as_type_id());
+    }
+    if recv_val.is_nil() {
+        return Err(InterpreterError::NullPointer);
+    }
+    if recv_val.is_cbgr_regref() {
+        let Some(slot) = super::cbgr_helpers::live_register_slot(state, recv_val)? else {
+            return Err(InterpreterError::InvalidOperand {
+                message: "CallV register reference is not live".into(),
+            });
+        };
+        let target = state.registers.get_absolute(slot);
+        return resolve_virtual_receiver_type_id(state, target, depth + 1);
+    }
+    // IMPORTANT: `is_thin_ref()` and `is_fat_ref()` MUST precede `is_ptr()`
+    // because `Value::is_ptr()` matches the shared `TAG_POINTER` family.
+    if recv_val.is_thin_ref() {
+        let thin_ref = state.heap.thin_ref(recv_val)?;
+        if thin_ref.ptr.is_null() {
+            return Err(InterpreterError::NullPointer);
+        }
+        use super::super::super::heap::OBJECT_HEADER_SIZE;
+        let obj = state
+            .heap
+            .get_object(thin_ref.ptr.wrapping_add(OBJECT_HEADER_SIZE))
+            .or_else(|| state.heap.get_object(thin_ref.ptr))
+            .ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "CallV ThinRef receiver does not reference a live managed object".into(),
+            })?;
+        obj.validate(thin_ref.generation, thin_ref.epoch())?;
+        return Ok(obj.header().type_id);
+    }
+    if recv_val.is_fat_ref() {
+        let fat_ref = recv_val.try_as_fat_ref().ok_or_else(|| {
+            InterpreterError::InvalidOperand {
+                message: "CallV FatRef handle is invalid".into(),
+            }
+        })?;
+        let ptr = fat_ref.thin.ptr;
+        if ptr.is_null() {
+            return Err(InterpreterError::NullPointer);
+        }
+        use super::super::super::heap::OBJECT_HEADER_SIZE;
+        let obj = state
+            .heap
+            .get_object(ptr.wrapping_add(OBJECT_HEADER_SIZE))
+            .or_else(|| state.heap.get_object(ptr))
+            .ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "CallV FatRef receiver does not reference a live managed object".into(),
+            })?;
+        obj.validate(fat_ref.thin.generation, fat_ref.thin.epoch())?;
+        return Ok(obj.header().type_id);
+    }
+    if recv_val.is_generator() {
+        return Err(InterpreterError::InvalidOperand {
+            message: "CallV receiver cannot be a raw generator handle".into(),
+        });
+    }
+    if recv_val.is_regular_ptr() {
+        return checked_heap_object_type_id(state, recv_val.as_ptr::<u8>());
+    }
+    Ok(get_builtin_type_id(recv_val))
+}
+
 /// Resolves a vtable slot to a concrete FunctionId based on the receiver's runtime type.
 fn resolve_vtable_method(
     state: &mut InterpreterState,
     recv_val: Value,
     vtable_slot: u32,
 ) -> InterpreterResult<FunctionId> {
-    use super::super::super::heap::OBJECT_HEADER_SIZE;
-
     let (protocol_index, method_index) = crate::instruction::virtual_dispatch_indices(vtable_slot);
-
-    // Get receiver's runtime type
-    let type_id = if recv_val.is_ptr() && !recv_val.is_nil() {
-        let data_ptr = recv_val.as_ptr::<u8>();
-        unsafe {
-            let header_ptr =
-                data_ptr.sub(OBJECT_HEADER_SIZE) as *const super::super::super::heap::ObjectHeader;
-            if header_ptr.is_null() {
-                return Err(InterpreterError::NullPointer);
-            }
-            (*header_ptr).type_id
-        }
-    } else if recv_val.is_type_ref() {
-        recv_val.as_type_id()
-    } else if recv_val.is_thin_ref() {
-        let thin_ref = state.heap.thin_ref(recv_val)?;
-        let data_ptr = thin_ref.ptr;
-        if data_ptr.is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
-        unsafe {
-            let header_ptr =
-                data_ptr.sub(OBJECT_HEADER_SIZE) as *const super::super::super::heap::ObjectHeader;
-            (*header_ptr).type_id
-        }
-    } else if recv_val.is_fat_ref() {
-        let fat_ref = recv_val.as_fat_ref();
-        let data_ptr = fat_ref.thin.ptr;
-        if data_ptr.is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
-        unsafe {
-            let header_ptr =
-                data_ptr.sub(OBJECT_HEADER_SIZE) as *const super::super::super::heap::ObjectHeader;
-            (*header_ptr).type_id
-        }
-    } else {
-        get_builtin_type_id(recv_val)
-    };
+    let type_id = resolve_virtual_receiver_type_id(state, recv_val, 0)?;
 
     // Look up type descriptor
     let type_desc = state
@@ -1174,7 +1236,7 @@ fn resolve_vtable_method(
         }
     })?;
 
-    // Get the method from the protocol
+    // Get the method from the protocol; `u32::MAX` is the empty-slot sentinel.
     let func_id_raw =
         *protocol_impl
             .methods
@@ -1184,6 +1246,13 @@ fn resolve_vtable_method(
                 field: method_index as u16,
                 num_fields: protocol_impl.methods.len() as u16,
             })?;
+    if func_id_raw == u32::MAX {
+        return Err(InterpreterError::InvalidFieldIndex {
+            type_id,
+            field: method_index as u16,
+            num_fields: protocol_impl.methods.len() as u16,
+        });
+    }
 
     Ok(state.module.resolved_function_id(func_id_raw))
 }

@@ -7273,79 +7273,210 @@ fn lower_instruction_impl<'ctx>(
             vtable_slot,
             args,
         } => {
+            // T6238: `vtable_slot` packs `(protocol_index << 16) | method_index`
+            // (matching `virtual_dispatch_indices` in Tier 0 and reachability).
+            // Heap receivers carry `ObjectHeader.type_id: u32` at offset 0 —
+            // NOT a native vtable pointer. Resolve all matching protocol slots
+            // from `VbcModule::types`, validate every candidate's ABI, and emit
+            // a null-checked `type_id` switch dispatching directly to the exact
+            // resolved native targets (failing closed on missing slots, ABI
+            // mismatches, or invalid receiver representations).
             ctx.require_indirect_parameter_convention("CallV", *receiver)?;
-            // Virtual dispatch via vtable
-            // #24 witness invariant: clear-only (dynamic dispatch, no
-            // static generic-arg application point).
             let _ = ctx.take_pending_call_witness();
-            let recv_val = ctx.get_register(receiver.0)?;
-            let i64_type = ctx.types().i64_type();
-            let ptr_type = ctx.types().ptr_type();
+            let (protocol_index, method_index) =
+                verum_vbc::instruction::virtual_dispatch_indices(*vtable_slot);
+            let vbc_mod = ctx.vbc_module().ok_or_else(|| {
+                LlvmLoweringError::unsupported("CallV requires VBC module type descriptors")
+            })?;
 
-            let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
-            // First arg is always the receiver
-            arg_vals.push(recv_val.into());
+            let recv_val = ctx.get_register(receiver.0)?;
+            let mut raw_args: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(1 + usize::from(args.count));
+            raw_args.push(recv_val);
             for r in args.iter() {
-                let val = ctx.get_register(r.0)?;
-                arg_vals.push(val.into());
+                raw_args.push(ctx.get_register(r.0)?);
             }
 
-            // For AOT, virtual dispatch loads function pointer from vtable
-            let recv_ptr = if recv_val.is_pointer_value() {
-                recv_val.into_pointer_value()
+            // Collect and validate every declared candidate for `(protocol_index, method_index)`.
+            let mut candidates: Vec<(u32, verum_llvm::values::FunctionValue<'ctx>)> = Vec::new();
+            for ty in &vbc_mod.types {
+                let Some(proto) = ty.protocols.get(protocol_index) else {
+                    continue;
+                };
+                let Some(&raw_func_id) = proto.methods.get(method_index) else {
+                    continue;
+                };
+                if raw_func_id == u32::MAX {
+                    continue;
+                }
+                let resolved_id = vbc_mod.resolved_function_id(raw_func_id);
+                let decl = vbc_mod.get_function(resolved_id).ok_or_else(|| {
+                    LlvmLoweringError::unsupported(format!(
+                        "CallV slot ({protocol_index}, {method_index}) on type {} references unknown function {}",
+                        ty.id.0, resolved_id.0
+                    ))
+                })?;
+                let llvm_fn = ctx.resolve_declared_function(decl)?;
+                if llvm_fn.count_params() as usize != raw_args.len() {
+                    return Err(LlvmLoweringError::unsupported(format!(
+                        "CallV ABI mismatch for slot ({protocol_index}, {method_index}) on type {}: target expects {} params, call supplies {}",
+                        ty.id.0,
+                        llvm_fn.count_params(),
+                        raw_args.len()
+                    )));
+                }
+                candidates.push((ty.id.0, llvm_fn));
+            }
+            if candidates.is_empty() {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "CallV slot ({protocol_index}, {method_index}) has no valid protocol implementation in module"
+                )));
+            }
+
+            // Extract receiver pointer; Verum's native ABI carries managed object
+            // addresses in either `ptr` or `i64` registers (or field 0 of a fat
+            // receiver struct). Reject floats and empty/non-pointer structs explicitly.
+            let recv_ptr = if recv_val.is_pointer_value() || recv_val.is_int_value() {
+                as_ptr(ctx, recv_val, "callv_recv_ptr")?
             } else if recv_val.is_struct_value() {
                 let sv = recv_val.into_struct_value();
                 if sv.get_type().count_fields() > 0 {
-                    ctx.builder()
-                        .build_extract_value(sv, 0, "vtable_ptr")
-                        .or_llvm_err()?
-                        .into_pointer_value()
+                    let first = ctx
+                        .builder()
+                        .build_extract_value(sv, 0, "callv_recv_field0")
+                        .or_llvm_err()?;
+                    if !(first.is_pointer_value() || first.is_int_value()) {
+                        return Err(LlvmLoweringError::unsupported(
+                            "CallV struct receiver field 0 is not a managed object pointer",
+                        ));
+                    }
+                    as_ptr(ctx, first, "callv_recv_field0_ptr")?
                 } else {
-                    ctx.types().ptr_type().const_null()
+                    return Err(LlvmLoweringError::unsupported(
+                        "CallV cannot dispatch on an empty struct receiver",
+                    ));
                 }
             } else {
-                // Fallback: return 0 for non-dispatchable types
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
-                return Ok(());
+                return Err(LlvmLoweringError::unsupported(
+                    "CallV native lowering requires a managed object pointer receiver",
+                ));
             };
 
-            // Load vtable pointer
-            let vtable_ptr = ctx
+            let llvm = ctx.llvm_context();
+            let i32_type = llvm.i32_type();
+            let i64_type = ctx.types().i64_type();
+            let function = ctx.function();
+            let check_bb = llvm.append_basic_block(function, "callv_header");
+            let trap_bb = llvm.append_basic_block(function, "callv_trap");
+            let done_bb = llvm.append_basic_block(function, "callv_done");
+
+            let non_null = ctx
                 .builder()
-                .build_load(ptr_type, recv_ptr, "vtable")
-                .or_llvm_err()?
-                .into_pointer_value();
-
-            // GEP into vtable at method index
-            let method_idx = i64_type.const_int(*vtable_slot as u64, false);
-            // SAFETY: GEP into the vtable (array of function pointers) at the method slot index to load the dispatch target
-            let method_ptr_ptr = unsafe {
-                ctx.builder()
-                    .build_in_bounds_gep(ptr_type, vtable_ptr, &[method_idx], "method_slot")
-                    .or_llvm_err()?
-            };
-
-            let method_ptr = ctx
-                .builder()
-                .build_load(ptr_type, method_ptr_ptr, "method_fn")
-                .or_llvm_err()?
-                .into_pointer_value();
-
-            // Build function type
-            let param_types: Vec<BasicMetadataTypeEnum> =
-                arg_vals.iter().map(|_| i64_type.into()).collect();
-            let fn_type = i64_type.fn_type(&param_types, false);
-
-            let call_site = ctx
-                .builder()
-                .build_indirect_call(fn_type, method_ptr, &arg_vals, "callv_result")
+                .build_is_not_null(recv_ptr, "callv_nonnull")
+                .or_llvm_err()?;
+            ctx.builder()
+                .build_conditional_branch(non_null, check_bb, trap_bb)
                 .or_llvm_err()?;
 
-            if let Some(ret_val) = call_site.try_as_basic_value().basic() {
-                ctx.set_register(dst.0, ret_val);
-            } else {
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
+            ctx.builder().position_at_end(trap_bb);
+            control_hint::trap(ctx, false)?;
+
+            ctx.builder().position_at_end(check_bb);
+            // Offset 0 of `ObjectHeader` holds `type_id: u32` across all targets.
+            let runtime_type_id = ctx
+                .builder()
+                .build_load(i32_type, recv_ptr, "callv_type_id")
+                .or_llvm_err()?
+                .into_int_value();
+
+            let mut switch_cases = Vec::with_capacity(candidates.len());
+            let mut case_blocks = Vec::with_capacity(candidates.len());
+            for (tid, llvm_fn) in candidates {
+                let arm_bb = llvm.append_basic_block(function, &format!("callv_ty_{tid}"));
+                switch_cases.push((i32_type.const_int(u64::from(tid), false), arm_bb));
+                case_blocks.push((arm_bb, llvm_fn));
             }
+            ctx.builder()
+                .build_switch(runtime_type_id, trap_bb, &switch_cases)
+                .or_llvm_err()?;
+
+            let mut incoming: Vec<(BasicValueEnum<'ctx>, verum_llvm::basic_block::BasicBlock<'ctx>)> =
+                Vec::with_capacity(case_blocks.len());
+            for (arm_bb, llvm_fn) in case_blocks {
+                ctx.builder().position_at_end(arm_bb);
+                let param_types = llvm_fn.get_type().get_param_types();
+                let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                    Vec::with_capacity(raw_args.len());
+                for (val, expected_ty) in raw_args.iter().zip(param_types.iter()) {
+                    let adapted: BasicValueEnum<'ctx> = match expected_ty {
+                        verum_llvm::types::BasicMetadataTypeEnum::PointerType(_) => {
+                            as_ptr(ctx, *val, "callv_arg_ptr")?.into()
+                        }
+                        verum_llvm::types::BasicMetadataTypeEnum::IntType(int_ty) => {
+                            let as64 = as_i64(ctx, *val, "callv_arg_i64")?;
+                            if int_ty.get_bit_width() == 64 {
+                                as64.into()
+                            } else if int_ty.get_bit_width() < 64 {
+                                ctx.builder()
+                                    .build_int_truncate(as64, *int_ty, "callv_arg_trunc")
+                                    .or_llvm_err()?
+                                    .into()
+                            } else {
+                                ctx.builder()
+                                    .build_int_s_extend(as64, *int_ty, "callv_arg_sext")
+                                    .or_llvm_err()?
+                                    .into()
+                            }
+                        }
+                        verum_llvm::types::BasicMetadataTypeEnum::FloatType(flt_ty) => {
+                            if val.is_float_value() {
+                                *val
+                            } else {
+                                let as64 = as_i64(ctx, *val, "callv_arg_fbits")?;
+                                ctx.builder()
+                                    .build_bit_cast(as64, *flt_ty, "callv_arg_fcast")
+                                    .or_llvm_err()?
+                            }
+                        }
+                        _ => *val,
+                    };
+                    call_args.push(adapted.into());
+                }
+                let call_site = ctx
+                    .builder()
+                    .build_call(llvm_fn, &call_args, "callv_res")
+                    .or_llvm_err()?;
+                let arm_ret: BasicValueEnum<'ctx> = match call_site.try_as_basic_value().basic() {
+                    Some(v) if v.is_int_value() => as_i64(ctx, v, "callv_ret_i64")?.into(),
+                    Some(v) if v.is_pointer_value() => ctx
+                        .builder()
+                        .build_ptr_to_int(v.into_pointer_value(), i64_type, "callv_ret_p2i")
+                        .or_llvm_err()?
+                        .into(),
+                    Some(v) if v.is_float_value() => ctx
+                        .builder()
+                        .build_bit_cast(v, i64_type, "callv_ret_f2i")
+                        .or_llvm_err()?,
+                    Some(_) | None => i64_type.const_zero().into(),
+                };
+                let exit_bb = ctx
+                    .builder()
+                    .get_insert_block()
+                    .or_internal("missing CallV arm exit block")?;
+                ctx.builder()
+                    .build_unconditional_branch(done_bb)
+                    .or_llvm_err()?;
+                incoming.push((arm_ret, exit_bb));
+            }
+
+            ctx.builder().position_at_end(done_bb);
+            let phi = ctx
+                .builder()
+                .build_phi(i64_type, "callv_result")
+                .or_llvm_err()?;
+            for (val, bb) in &incoming {
+                phi.add_incoming(&[(val, *bb)]);
+            }
+            ctx.set_register(dst.0, phi.as_basic_value());
             Ok(())
         }
 
