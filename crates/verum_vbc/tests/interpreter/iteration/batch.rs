@@ -344,6 +344,62 @@ fn recycled_banks_recompute_invariants_on_each_new_loan() {
 }
 
 #[test]
+fn recycled_banks_recheck_the_live_length_of_the_same_list() {
+    use super::super::memory_collections::{RecordUpdate, direct_record, set_field};
+    use super::super::tests::cycle::invariant_fixture;
+    use crate::interpreter::{InterpreterError, dispatch_table::dispatch_loop_table};
+
+    let mut vm = invariant_fixture(2);
+    let s = &mut vm.state;
+    let owner = s.get_reg(Reg(0));
+    let list = s.get_reg(Reg(5));
+    let (edge, slot) = first_turn(s);
+    let sentinel = Value::from_f64(-17.5);
+
+    // Two turns populate both banks. Change only the List length. Its
+    // header, capacity, backing, index (2 * r3) and initialized data stay put.
+    for len in [6, 4, 6, 4] {
+        s.set_pc(0);
+        assert!(
+            RecordUpdate::borrow(s, owner)
+                .unwrap()
+                .try_store_scalar(0, Value::from_i64(2))
+        );
+        s.set_reg(Reg(4), Value::from_i64(len));
+        set_field(s, Reg(5), 0, Reg(4)).unwrap();
+        s.set_reg(Reg(4), sentinel);
+        let before = s.global_instruction_count;
+        batch::run(s, &edge, slot, 2, ROUND, false)
+            .unwrap()
+            .expect("private projection");
+        assert_eq!(s.get_reg(Reg(5)).bits(), list.bits());
+        let cursor = direct_record(s, owner).unwrap();
+        if len == 6 {
+            assert_eq!(s.global_instruction_count - before, 2 * ROUND);
+            assert_eq!(s.pc(), 0);
+            assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(6));
+            assert_eq!(s.get_reg(Reg(2)).bits(), Value::from_f64(25.).bits());
+            assert_eq!(s.get_reg(Reg(4)).bits(), Value::from_f64(40.).bits());
+        } else {
+            assert_eq!(s.global_instruction_count - before, ROUND - 9);
+            assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(4));
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(2));
+            assert_eq!(s.get_reg(Reg(4)).bits(), sentinel.bits());
+        }
+    }
+    let before = s.global_instruction_count;
+    s.transient.leave(false);
+    assert!(matches!(
+        dispatch_loop_table(s),
+        Err(InterpreterError::IndexOutOfBounds {
+            index: 4,
+            length: 4
+        })
+    ));
+    assert_eq!(s.global_instruction_count - before, 3);
+}
+
+#[test]
 fn invariant_product_keeps_payload_reads_live_across_batch_exits_and_fuel() {
     use super::super::tests::cycle::invariant_fixture;
     use crate::interpreter::{InterpreterError, dispatch_table::dispatch_loop_table};
