@@ -30,6 +30,13 @@ enum Frame {
     },
 }
 
+fn transport_limit() -> Error {
+    Error::Inconclusive {
+        code: "structural_limit",
+        message: "dependent transport exceeds the proof structure budget".into(),
+    }
+}
+
 impl Elab {
     fn ascribe_local_witness(&mut self, domain: &Ir, value: Ir) -> Ir {
         let mut result = domain;
@@ -70,7 +77,16 @@ impl Elab {
 
     fn tactics_inner(&mut self, mut pending: List<Action<'_>>, mut goal: Ir) -> Result<Ir> {
         let mut frames = List::new();
+        let prefix = self.stack.len();
+        let mut generalized_depth = 0usize;
+        let mut transport_span = None;
         while let Some(action) = pending.pop() {
+            if let Some(span) = transport_span {
+                // One wrapper per frame, plus a Lam and an App for each
+                // generalized local. Count intervening ordinary tactics too.
+                check_depth(prefix.saturating_add(generalized_depth), frames.len())
+                    .map_err(|error| self.locate(error, span))?;
+            }
             let tactic = match action {
                 Action::Tactic(tactic) => tactic,
                 Action::Step(step) => match &step.kind {
@@ -130,14 +146,13 @@ impl Elab {
                     at_target,
                     rev,
                 } => {
-                    if at_target.is_some() {
-                        return Err(unsupported(
-                            "rewriting a hypothesis requires dependent context transport",
-                        ));
-                    }
                     let (next, frame) = self
-                        .rewrite(hypothesis, *rev, &goal)
+                        .rewrite(hypothesis, *rev, &goal, at_target.as_ref())
                         .map_err(|error| self.locate(error, hypothesis.span))?;
+                    if let Frame::IdentityInduction { locals, .. } = &frame {
+                        transport_span = Some(hypothesis.span);
+                        generalized_depth = generalized_depth.saturating_add(2 * locals.len());
+                    }
                     goal = next;
                     frames.push(frame);
                     continue;
@@ -146,6 +161,9 @@ impl Elab {
                     let (next, frame) = self
                         .identity_induction(name.as_str(), &goal)
                         .map_err(|error| self.locate(error, name.span))?;
+                    if let Frame::IdentityInduction { locals, .. } = &frame {
+                        generalized_depth = generalized_depth.saturating_add(2 * locals.len());
+                    }
                     goal = next;
                     frames.push(frame);
                     continue;
@@ -199,7 +217,7 @@ impl Elab {
                     "tactic follows an already completed proof".into(),
                 ));
             }
-            return Ok(frames
+            let result = frames
                 .into_iter()
                 .rev()
                 .fold(proof, |proof, frame| match frame {
@@ -241,7 +259,12 @@ impl Elab {
                             |function, argument| Ir::App(Box::new(function), Box::new(argument)),
                         )
                     }
-                }));
+                });
+            if let Some(span) = transport_span {
+                imports::bounded_ir(&result, prefix, |_| None)
+                    .ok_or_else(|| self.locate(transport_limit(), span))?;
+            }
+            return Ok(result);
         }
         Err(Error::Rejected(
             "tactic sequence leaves an unsolved goal".into(),
@@ -261,6 +284,21 @@ impl Elab {
                 "cases/induction in this profile requires an identity proof",
             ));
         };
+        self.eliminate_identity(path, carrier, left, right, goal, None)
+    }
+
+    // Ordinary induction abstracts the endpoint throughout the context.
+    // A targeted rewrite transports only the requested local and the
+    // transitive dependents of that local, including a dependent goal.
+    fn eliminate_identity(
+        &mut self,
+        path: Ir,
+        carrier: Box<Ir>,
+        left: Box<Ir>,
+        right: Box<Ir>,
+        goal: &Ir,
+        target: Maybe<BinderId>,
+    ) -> Result<(Ir, Frame)> {
         let endpoint = self.fresh();
         let evidence = self.fresh();
         // Keep the path's fixed parameters and their dependencies in scope.
@@ -276,6 +314,17 @@ impl Elab {
                 free_binders(&binding.domain, &mut fixed);
             }
         }
+        if target.is_some_and(|id| fixed.contains(&id)) {
+            return Err(unsupported("rewrite target is needed by the equality or its endpoints"));
+        }
+        let dependent = |term: &Ir, renamed: &BTreeMap<BinderId, Ir>| {
+            if target.is_none() {
+                return true;
+            }
+            let mut free = BTreeSet::new();
+            free_binders(term, &mut free);
+            free.iter().any(|id| renamed.contains_key(id))
+        };
         let mut renamed = BTreeMap::new();
         let mut generalized = Vec::new();
         let mut arguments = Vec::new();
@@ -290,8 +339,19 @@ impl Elab {
             if fixed.contains(&binding.id) {
                 continue;
             }
-            let (domain, changed) =
-                abstract_identity(&binding.domain, &path, &right, endpoint, evidence, &renamed);
+            let (domain, changed) = if target == Some(binding.id) {
+                let result = replace(&binding.domain, &right, &Ir::Var(endpoint));
+                if !result.1 {
+                    return Err(Error::Rejected(
+                        "rewrite endpoint does not occur in the selected hypothesis".into(),
+                    ));
+                }
+                result
+            } else if dependent(&binding.domain, &renamed) {
+                abstract_identity(&binding.domain, &path, &right, endpoint, evidence, &renamed)
+            } else {
+                continue;
+            };
             if changed {
                 let id = self.fresh();
                 renamed.insert(binding.id, Ir::Var(id));
@@ -311,7 +371,17 @@ impl Elab {
                 arguments.push(Ir::Var(binding.id));
             }
         }
-        let (body, _) = abstract_identity(goal, &path, &right, endpoint, evidence, &renamed);
+        if let Some(id) = target {
+            if !renamed.contains_key(&id) {
+                return Err(Error::Scope("rewrite target is out of scope".into()));
+            }
+            check_depth(generalized.len(), 2)?;
+        }
+        let body = if dependent(goal, &renamed) {
+            abstract_identity(goal, &path, &right, endpoint, evidence, &renamed).0
+        } else {
+            goal.clone()
+        };
         let family = generalized
             .iter()
             .rev()
@@ -320,6 +390,17 @@ impl Elab {
                 domain: Box::new(binding.domain.clone()),
                 body: Box::new(body),
             });
+        let at_base = BTreeMap::from([
+            (endpoint, (*left).clone()),
+            (evidence, Ir::Refl { value: left.clone() }),
+        ]);
+        if target.is_some() {
+            // A small motive can expand exponentially across repeated
+            // rewrites such as x = f(x,x). Budget the instantiated telescope
+            // by reference before constructing a single substituted domain.
+            imports::bounded_ir(&family, 0, |id| at_base.get(&id))
+                .ok_or_else(transport_limit)?;
+        }
         let motive = Ir::Lam {
             id: endpoint,
             domain: carrier.clone(),
@@ -327,7 +408,7 @@ impl Elab {
                 id: evidence,
                 domain: Box::new(Ir::Id {
                     carrier,
-                    left: left.clone(),
+                    left,
                     right: Box::new(Ir::Var(endpoint)),
                 }),
                 body: Box::new(family),
@@ -336,10 +417,6 @@ impl Elab {
         // In particular, generalizing locals must not turn fixed-loop
         // elimination into K or identify two arbitrary equality proofs.
         self.infer(&motive)?;
-        let at_base = BTreeMap::from([
-            (endpoint, (*left).clone()),
-            (evidence, Ir::Refl { value: left }),
-        ]);
         let instantiate = |term: &Ir| {
             rewrite_ir(term, &|node| match node {
                 Ir::Var(id) => at_base.get(id).cloned(),
@@ -385,7 +462,31 @@ impl Elab {
         ))
     }
 
-    fn rewrite(&mut self, hypothesis: &Expr, reverse: bool, goal: &Ir) -> Result<(Ir, Frame)> {
+    // Derive symmetry by identity elimination, without a symmetry axiom.
+    fn inverse_path(&mut self, path: Ir, carrier: Box<Ir>, left: Box<Ir>) -> Ir {
+        let id = self.fresh();
+        Ir::J {
+            motive: Box::new(Ir::Lam {
+                id,
+                domain: carrier.clone(),
+                body: Box::new(Ir::Id {
+                    carrier,
+                    left: Box::new(Ir::Var(id)),
+                    right: left.clone(),
+                }),
+            }),
+            base: Box::new(Ir::Refl { value: left }),
+            scrutinee: Box::new(path),
+        }
+    }
+
+    fn rewrite(
+        &mut self,
+        hypothesis: &Expr,
+        reverse: bool,
+        goal: &Ir,
+        target: Maybe<&verum_ast::ty::Ident>,
+    ) -> Result<(Ir, Frame)> {
         let path = self.expr(hypothesis)?;
         let path_type = self.infer(&path)?;
         let Ir::Id {
@@ -396,6 +497,25 @@ impl Elab {
         else {
             return Err(Error::Rejected("rewrite expects an identity proof".into()));
         };
+        // Transport a continuation backwards: given p : a = b and q : A(a),
+        // prove F(b) = (q' : A(b)) -> G(q'), then apply transport along
+        // p^-1 to recover F(a) and supply the original q. Never retype q.
+        if let Some(name) = target {
+            let local = self.lookup(name.as_str()).map_err(|e| self.locate(e, name.span))?;
+            let Ir::Var(id) = local else {
+                return Err(self.locate(unsupported("rewrite requires a local binder, not a projection"), name.span));
+            };
+            if self.imported.contains(name.as_str()) {
+                return Err(self.locate(unsupported("rewrite requires a local hypothesis"), name.span));
+            }
+            let (transport, base, original) = if reverse {
+                (path, left, right)
+            } else {
+                (self.inverse_path(path, carrier.clone(), left.clone()), right, left)
+            };
+            return self.eliminate_identity(transport, carrier, base, original, goal, Some(id))
+                .map_err(|error| self.locate(error, name.span));
+        }
         let (from, to) = if reverse {
             (&right, &left)
         } else {
@@ -419,31 +539,12 @@ impl Elab {
         let (next, _) = replace(goal, from, to);
         self.require_type(&next)?;
 
-        // Rewriting C(a) to C(b) requires C(b) -> C(a). Obtain the
-        // reverse path by transport as well, without a symmetry axiom.
-        let path = if reverse {
-            path
-        } else {
-            let reverse_id = self.fresh();
-            Ir::J {
-                motive: Box::new(Ir::Lam {
-                    id: reverse_id,
-                    domain: carrier.clone(),
-                    body: Box::new(Ir::Id {
-                        carrier,
-                        left: Box::new(Ir::Var(reverse_id)),
-                        right: left.clone(),
-                    }),
-                }),
-                base: Box::new(Ir::Refl { value: left }),
-                scrutinee: Box::new(path),
-            }
-        };
+        let transport = if reverse { path } else { self.inverse_path(path, carrier, left) };
         Ok((
             next,
             Frame::Transport {
                 motive: Box::new(motive),
-                path: Box::new(path),
+                path: Box::new(transport),
             },
         ))
     }

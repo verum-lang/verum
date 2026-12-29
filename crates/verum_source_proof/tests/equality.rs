@@ -355,11 +355,116 @@ fn a_rewrite_cannot_retype_existing_dependent_values() {
     assert_eq!(&source[span.start as usize..span.end as usize], "(h)");
 }
 
+const AT_JOINT: &str = "public theorem path_joint(V:Type,z:V,u:V,v:V,p:Path<V>(z,u),q:Path<V>(z,v)):u==v proof by rewrite(p) at q; exact(q);";
+const AT_DEPENDENT: &str = "theorem t(a:Type,p:fn(a)->Type,x:a,y:a,h:Path<a>(x,y),q:p(x),w:Path<p(x)>(q,q)):q==q proof by rewrite(h) at q; exact(w);";
+const AT_REVERSE: &str = "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(y)):p(x) proof by rewrite < (h) at q; exact(q);";
+
 #[test]
-fn unsupported_context_rewriting_is_explicit_and_tactic_error_spans_are_exact() {
+fn rewriting_a_hypothesis_preserves_the_original_closed_judgment() {
+    let mut cert = accepts(AT_JOINT, "path_joint");
+    let domains = [
+        Term::universe(0),
+        Term::var(0),
+        Term::var(1),
+        Term::var(2),
+        Term::id_ty(Term::var(3), Term::var(2), Term::var(1)),
+        Term::id_ty(Term::var(4), Term::var(3), Term::var(1)),
+    ];
+    let expected = domains.into_iter().rev().fold(
+        Term::id_ty(Term::var(5), Term::var(3), Term::var(2)),
+        |body, domain| Term::pi(domain, body),
+    );
+    assert_eq!(cert.claimed_type, expected);
+    let equivalent = AT_JOINT.replace(
+        "by rewrite(p) at q; exact(q);",
+        "{ have rev: u == z by rewrite(p), refl; rewrite(rev); exact(q); };",
+    );
+    assert_eq!(accepts(&equivalent, "path_joint").claimed_type, expected);
+    assert_eq!(cert.term, accepts(&AT_JOINT.replace('q', "local"), "path_joint").term);
+    let Term::App(elim, arg) = proof_body(&mut cert.term) else { panic!("missing original argument") };
+    assert_eq!(**arg, Term::var(0));
+    assert!(matches!(elim.as_ref(), Term::IdElim { .. }));
+    for mutation in 0..3 {
+        let mut forged = cert.clone();
+        let Term::App(elim, arg) = proof_body(&mut forged.term) else { unreachable!() };
+        let Term::IdElim { base, scrutinee, .. } = elim.as_mut() else { unreachable!() };
+        let Term::Lam(_, branch) = base.as_mut() else { panic!("missing transported hypothesis") };
+        match mutation {
+            0 => **arg = Term::var(1), // p instead of q
+            1 => **branch = Term::var(1), // stale outer q instead of the branch variable
+            _ => **scrutinee = Term::var(1), // original path instead of its inverse
+        }
+        assert!(forged.verify().is_err());
+        assert!(verum_proof::proof_checker_nbe::verify_certificate(&forged).is_err());
+    }
+}
+
+#[test]
+fn rewriting_a_hypothesis_transports_only_its_dependent_telescope() {
+    for source in [
+        AT_DEPENDENT,
+        AT_REVERSE,
+        // The target can be introduced locally and shadow an earlier value.
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:a):forall q:p(x). p(y) proof by intro(q); rewrite(h) at q; exact(q);",
+        // r and the goal share x with q but are independent of q.
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(x),r:p(x)):p(x) proof by rewrite(h) at q; exact(r);",
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(x)):p(y) proof { have local: p(x) by exact(q); rewrite(h) at local; exact(local); };",
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(x),w:Path<p(x)>(q,q),f:fn(Path<p(x)>(q,q))->p(x)):p(y) proof by rewrite(h) at q; exact(f(w));",
+    ] {
+        accepts(source, "t");
+    }
+    for source in [
+        AT_JOINT.replace("exact(q)", "exact(p)"),
+        AT_JOINT.replace("rewrite(p)", "rewrite < (p)"),
+        AT_JOINT.replace("rewrite(p)", "rewrite(z)"),
+    ] {
+        let report = check(&source, "path_joint");
+        assert_eq!(report.status, "rejected", "{source} {report:?}");
+        assert!(report.judgment.is_none());
+    }
+    for source in [
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(x),r:p(x)):p(y) proof by rewrite(h) at q; exact(r);",
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),q:p(x)):forall q:a. p(y) proof by intro(q); rewrite(h) at q; assumption;",
+        // A fixed value cannot silently acquire type p(endpoint).
+        "theorem t(a:Type,x:a,y:a,p:fn(a)->Type,h:Path<a>(x,y),z:p(x),q:Path<p(x)>(z,z)):x==x proof by rewrite(h) at q; reflexivity;",
+        "theorem t(a:Type,x:a,y:a,h:Path<a>(x,y),q:Path<a>(x,x)):q==@builtin_refl(x) proof by rewrite(h) at q; reflexivity;",
+    ] {
+        let report = check(source, "t");
+        assert_eq!(report.status, "rejected", "{source} {report:?}");
+        assert!(report.judgment.is_none());
+    }
+}
+
+#[test]
+fn local_transport_limits_cover_both_the_family_and_the_continuation() {
+    let mixed = |n| AT_JOINT.replace(
+        "exact(q)", &format!("{}exact(q)", "rewrite < (p); rewrite(p); ".repeat(n)),
+    );
+    accepts(&mixed(2), "path_joint");
+    // The family grows by eight applications per rewrite. Its depth can
+    // exceed the budget even when the continuation still fits.
+    let expanding = |n| format!(
+        "theorem t(a:Type,f:fn(a)->a,p:fn(a)->Type,x:a,h:Path<a>(x,f(f(f(f(f(f(f(f(x))))))))),q:p(x)):x==x proof by {}reflexivity;",
+        "rewrite(h) at q; ".repeat(n),
+    );
+    accepts(&expanding(2), "t");
+    let limit = verum_proof::admission::MAX_DEPTH;
+    for (source, name) in [(mixed(limit / 2 + 1), "path_joint"), (expanding(limit / 8 + 1), "t")] {
+        let report = check(&source, name);
+        assert_eq!(report.status, "inconclusive", "{report:?}");
+        assert_eq!(report.diagnostic.unwrap().code, "structural_limit");
+        assert!(report.judgment.is_none());
+    }
+}
+
+#[test]
+fn rewriting_the_evidence_itself_is_unsupported_and_spans_are_exact() {
     let source =
         "theorem t(a:Type,x:a,y:a,h:Path<a>(x,y)):x==y proof by rewrite(h) at h; reflexivity;";
-    assert_eq!(check(source, "t").status, "unsupported");
+    let report = check(source, "t");
+    assert_eq!(report.status, "unsupported");
+    let span = report.diagnostic_span.unwrap();
+    assert_eq!(&source[span.start as usize..span.end as usize], "h");
     let wrong = TRANSPORT.replace("exact(value)", "exact(x)");
     let report = check(&wrong, "transport");
     assert_eq!(report.status, "rejected");
@@ -374,6 +479,9 @@ fn independently_replay_source_transports_and_corrupted_certificates() {
     let mut cases = List::new();
     for (source, name) in [
         (TRANSPORT, "transport"),
+        (AT_JOINT, "path_joint"),
+        (AT_DEPENDENT, "t"),
+        (AT_REVERSE, "t"),
         (QUANTIFIED, "symmetry"),
         (IDENTITY_INDUCTION, "identity_induction"),
         (DEPENDENT_LOCAL, "transport_local"),

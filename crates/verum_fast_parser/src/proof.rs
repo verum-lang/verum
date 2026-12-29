@@ -2727,10 +2727,8 @@ impl<'a> RecursiveParser<'a> {
                 let at_target =
                     if self.stream.peek_kind() == Some(&TokenKind::Ident(Text::from("at"))) {
                         self.stream.advance();
-                        Maybe::Some(Ident::new(
-                            self.consume_ident()?,
-                            self.stream.current_span(),
-                        ))
+                        let span = self.stream.current_span();
+                        Maybe::Some(Ident::new(self.consume_ident()?, span))
                     } else {
                         Maybe::None
                     };

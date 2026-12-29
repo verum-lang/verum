@@ -128,18 +128,36 @@ impl Elab {
 // an unused projection can disappear during elaboration. Binder identities are
 // fresh within this declaration, so no inner Var can impersonate an import.
 fn proof_variables(proof: &Ir, prefix: usize) -> Result<BTreeSet<BinderId>> {
-    let mut pending = List::from_iter([(proof, prefix)]);
     let mut used = BTreeSet::new();
+    bounded_ir(proof, prefix, |id| {
+        used.insert(id);
+        None
+    })
+    .ok_or_else(limit)?;
+    Ok(used)
+}
+
+/// Inspect the logical tree without cloning it. An optional simultaneous
+/// substitution charges each occurrence of its replacement before expansion.
+/// Replacements may not mention any of the fresh variables being eliminated.
+pub(super) fn bounded_ir<'a>(
+    proof: &'a Ir,
+    prefix: usize,
+    mut variable: impl FnMut(BinderId) -> Maybe<&'a Ir>,
+) -> Maybe<()> {
+    let mut pending = List::from_iter([(proof, prefix)]);
     let mut remaining = AdmissionLimits::DEFAULT.max_nodes;
     while let Some((term, depth)) = pending.pop() {
         if depth > MAX_DEPTH || remaining == 0 {
-            return Err(limit());
+            return None;
         }
         remaining -= 1;
+        let term = match term {
+            Ir::Var(id) => variable(*id).unwrap_or(term),
+            _ => term,
+        };
         match term {
-            Ir::Var(id) => {
-                used.insert(*id);
-            }
+            Ir::Var(_) => {}
             Ir::Universe(_) => {}
             Ir::Fst(a) | Ir::Snd(a) | Ir::Refl { value: a } => pending.push((a, depth + 1)),
             Ir::App(a, b)
@@ -180,5 +198,5 @@ fn proof_variables(proof: &Ir, prefix: usize) -> Result<BTreeSet<BinderId>> {
             }
         }
     }
-    Ok(used)
+    Some(())
 }
