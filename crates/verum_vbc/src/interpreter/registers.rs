@@ -521,12 +521,37 @@ impl RegisterFile {
     pub fn set(&mut self, base: u32, reg: Reg, value: Value) {
         let logical = base + u32::from(reg.0);
         if self.direct_access() {
-            if let Some(slot) = self.registers.get_mut(logical as usize) {
-                *slot = value;
-            }
+            self.set_direct(logical, value);
             return;
         }
         self.set_mapped(logical, base, reg, value);
+    }
+
+    #[inline(always)]
+    fn set_direct(&mut self, logical: u32, value: Value) {
+        if let Some(slot) = self.registers.get_mut(logical as usize) {
+            *slot = value;
+        }
+    }
+
+    /// Publish an ordered list of register writes from a private value file.
+    /// Direct stores cannot change the mapping, expose cells or run observers.
+    /// A mapped store can retire a cell and change the mode mid-list.
+    #[inline]
+    pub(super) fn publish_values(&mut self, base: u32, outputs: &[(Reg, u8)], values: &[Value]) {
+        if !self.direct_access() {
+            return self.publish_mapped_values(base, outputs, values);
+        }
+        for &(reg, lane) in outputs {
+            self.set_direct(base + u32::from(reg.0), values[usize::from(lane)]);
+        }
+    }
+
+    #[inline(never)]
+    fn publish_mapped_values(&mut self, base: u32, outputs: &[(Reg, u8)], values: &[Value]) {
+        for &(reg, lane) in outputs {
+            self.set(base, reg, values[usize::from(lane)]);
+        }
     }
 
     #[inline(never)]

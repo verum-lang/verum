@@ -1404,3 +1404,179 @@ fn read_and_float_publication_observe_only_their_own_crossing() {
     compare_joined(s, &mut reference.state, 233, 264, input, 24);
     compare_joined(s, &mut reference.state, 233, 265, input, 33);
 }
+
+#[test]
+fn a_wide_read_exit_preserves_every_version_across_commit_fuel_and_unlink() {
+    use crate::instruction::BinaryFloatOp::*;
+    let mut sequence = code();
+    sequence.pop();
+    // Fourteen distinct prefix outputs. The suffix replaces one destination,
+    // retires another twice and publishes five values. The successful map
+    // therefore needs seventeen entries, beyond the inline float capacity.
+    for dst in [7, 8, 9, 14, 15, 16, 18, 19] {
+        sequence.push(I::Mov {
+            dst: Reg(dst),
+            src: Reg(5),
+        });
+    }
+    let expr = |op, dst, a, b| I::BinaryF {
+        op,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    let retire = || I::DropTyped {
+        src: Reg(13),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    sequence.extend([
+        expr(Mul, 10, 10, 11),
+        expr(Sub, 2, 10, 12),
+        expr(Add, 3, 13, 17),
+        expr(Div, 4, 3, 2),
+        I::Mov {
+            dst: Reg(17),
+            src: Reg(4),
+        },
+        retire(),
+        retire(),
+        I::Ret { value: Reg(17) },
+    ]);
+    let mut vm = frame(&sequence);
+    let mut reference = frame(&sequence);
+    let good = Value::from_f64(0.5);
+    for (limit, input, steps) in [
+        (39, good, 39),
+        (38, good, 32),
+        (39, good, 39),
+        (0, Value::from_bool(false), 32),
+        (0, good, 32),
+    ] {
+        for state in [&mut vm.state, &mut reference.state] {
+            for (reg, n) in [(2, 1), (3, 0), (4, 0)] {
+                state.set_reg(Reg(reg), Value::from_i64(n));
+            }
+        }
+        compare_joined(&mut vm.state, &mut reference.state, 1, limit, input, steps);
+        if steps == 39 {
+            assert_eq!(vm.state.get_reg(Reg(17)).as_f64(), 20.5 / 254.);
+        } else {
+            assert_eq!(vm.state.get_reg(Reg(10)).as_f64(), 12.);
+            assert_eq!(vm.state.get_reg(Reg(13)).as_f64(), 20.);
+        }
+    }
+}
+
+#[test]
+fn an_empty_success_map_still_retires_each_slot_and_keeps_the_prefix_on_a_miss() {
+    use crate::instruction::BinaryFloatOp::Add;
+    let mut sequence = List::new();
+    sequence.extend([
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Mul,
+            dst: Reg(5),
+            a: Reg(2),
+            b: Reg(5),
+        },
+        I::GetE {
+            dst: Reg(6),
+            arr: Reg(0),
+            idx: Reg(5),
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(0),
+            idx: Reg(5),
+        },
+    ]);
+    for (dst, a, b) in [(5, 6, 7), (6, 5, 17), (7, 5, 6), (5, 7, 6)] {
+        sequence.push(I::BinaryF {
+            op: Add,
+            dst: Reg(dst),
+            a: Reg(a),
+            b: Reg(b),
+        });
+    }
+    for src in [5, 6, 7, 5] {
+        sequence.push(I::DropTyped {
+            src: Reg(src),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        });
+    }
+    sequence.push(I::Ret { value: Reg(17) });
+    let mut vm = frame(&sequence);
+    let mut reference = frame(&sequence);
+    for (input, steps) in [(Value::from_f64(0.25), 12), (Value::from_i64(2), 4)] {
+        compare_joined(&mut vm.state, &mut reference.state, 1, 0, input, steps);
+    }
+    assert_eq!(vm.state.get_reg(Reg(6)).as_f64(), 10.);
+    assert_eq!(vm.state.get_reg(Reg(7)).as_f64(), 10.);
+}
+
+#[test]
+fn ordered_value_writes_match_set_for_flat_paged_and_exposed_registers() {
+    use crate::interpreter::{RegisterFile, registers::TaskRegisters};
+    use crate::module::CType;
+    let values = [
+        Value::from_f64(-0.),
+        Value::from_i64(74),
+        Value::unit(),
+        Value::from_f64(0.5),
+    ];
+    let writes = [
+        (Reg(1), 0_u8),
+        (Reg(u16::MAX), 3),
+        (Reg(0), 1),
+        (Reg(2), 0),
+        (Reg(1), 2),
+        (Reg(3), 3),
+    ];
+    for (paged, exposed) in [(false, false), (true, false), (false, true)] {
+        let setup = || {
+            let mut file = RegisterFile::new();
+            let mut root = TaskRegisters::default();
+            file.push_frame(9);
+            file.set(0, Reg(6), Value::from_i64(77));
+            if paged {
+                file.switch_task(&mut root);
+            }
+            file.push_frame(3);
+            let base = file.push_frame(4);
+            file.set(base, Reg(1), Value::from_f64(2.));
+            if exposed {
+                file.expose_scalar(base + 1, CType::F64, 8).unwrap();
+            }
+            assert_eq!(file.direct_access(), !paged && !exposed);
+            (file, root, base)
+        };
+        let (mut actual, mut root, base) = setup();
+        let (mut reference, _, _) = setup();
+        // The first native-cell update keeps the cell alive. A subsequent
+        // non-numeric store retires it and may enable direct stores again.
+        for part in [&writes[..3], &writes[3..]] {
+            actual.publish_values(base, part, &values);
+            for &(reg, lane) in part {
+                reference.set(base, reg, values[usize::from(lane)]);
+            }
+            for reg in (0..4).map(Reg) {
+                assert_eq!(
+                    actual.get(base, reg).bits(),
+                    reference.get(base, reg).bits()
+                );
+            }
+            assert_eq!(actual.direct_access(), reference.direct_access());
+            assert_eq!(
+                actual.exposed_scalar(base + 1).is_some(),
+                reference.exposed_scalar(base + 1).is_some()
+            );
+        }
+        if paged {
+            actual.switch_task(&mut root);
+            assert_eq!(actual.get(0, Reg(6)).as_i64(), 77);
+        }
+    }
+}
