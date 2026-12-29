@@ -1,0 +1,19 @@
+mount core.collections.list.List;
+
+@test
+fn join_keeps_inputs_and_completed_outputs_independent() {
+    let mut parts: List<Text> = List.new();
+    assert(parts.join("|") == "");
+    parts.push("");
+    parts.push("λ");
+    parts.push("");
+    parts.push("0123456789abcdef0123456789abcdef界");
+    parts.push("");
+    let mut first = parts.join("|");
+    let second = parts.join("");
+    first.push_str(&"!");
+    assert(first == "|λ||0123456789abcdef0123456789abcdef界|!");
+    assert(second == "λ0123456789abcdef0123456789abcdef界");
+    assert(parts.len() == 5 && parts[1] == "λ");
+    assert(parts.join("::") == "::λ::::0123456789abcdef0123456789abcdef界::");
+}

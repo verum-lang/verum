@@ -2590,7 +2590,10 @@ implement<T> List<T> {
         let mut result = Text.new();
         for i in range(0, self.len) {
             if i > 0 { result.push_str(&separator); }
-            result.push_str(&format_display(&self[i]));
+            // Give the formatted Text an iteration-local owner so cleanup
+            // can release its buffer after the append, including on unwind.
+            let rendered: Text = format_display(&self[i]);
+            result.push_str(&rendered);
         }
         result
     }
