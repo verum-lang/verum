@@ -1,4 +1,7 @@
 //! Receiver isolation shared by cursor cleanup and private result slots.
+#[cfg(feature = "heap_census")]
+pub(crate) mod ownership;
+
 use crate::{
     instruction::{Instruction, Reg},
     types::{TypeId, TypeRef},

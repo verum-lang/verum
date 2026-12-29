@@ -3174,6 +3174,8 @@ impl InterpreterState {
         self.rebuild_names();
         self.clear_resolution();
         self.bc_cache.invalidate();
+        #[cfg(feature = "heap_census")]
+        self.heap.census_image_replaced();
         self.literal_cache.clear();
         self.ctx_dense_slot_map = None;
         self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);

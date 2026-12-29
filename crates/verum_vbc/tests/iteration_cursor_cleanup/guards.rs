@@ -5,6 +5,10 @@ use crate::codegen::ItemFailurePolicy;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
+#[cfg(feature = "heap_census")]
+#[path = "step_ownership.rs"]
+mod step_ownership;
+
 fn compile_walk(source_map: bool) -> (VbcCodegen, VbcModule) {
     // The consumer sorts before its callees in the canonical writer.
     let source = r#"module caller;

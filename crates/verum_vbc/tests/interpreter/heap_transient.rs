@@ -171,14 +171,14 @@ fn variant_census_bounds_distinct_publications_and_marks_missing_evidence() {
     heap.variant_begin();
     heap.variant_guard(census::VariantRefusal::Poll);
     for pc in 0..4096 {
-        heap.variant_published(pc, TypeId::U64, 1, 1);
+        heap.variant_published(None, pc, TypeId::U64, 1, 1);
     }
     let full = heap.census();
     assert!(full.complete);
     assert_eq!(full.variant_declines.len(), 4096);
-    heap.variant_published(4096, TypeId::U64, 1, 1);
+    heap.variant_published(None, 4096, TypeId::U64, 1, 1);
     // Existing keys can still be counted after reaching the key limit.
-    heap.variant_published(0, TypeId::U64, 1, 1);
+    heap.variant_published(None, 0, TypeId::U64, 1, 1);
     let lost = heap.census();
     assert!(!lost.complete);
     assert_eq!(lost.variant_losses, 1);
@@ -190,7 +190,7 @@ fn variant_census_bounds_distinct_publications_and_marks_missing_evidence() {
     let cleared = heap.census();
     assert!(cleared.complete && cleared.variant_declines.is_empty());
     heap.variant_begin();
-    heap.variant_published(0, TypeId::U64, 1, 1);
+    heap.variant_published(None, 0, TypeId::U64, 1, 1);
     let unknown = heap.census();
     assert!(!unknown.complete);
     assert_eq!(unknown.variant_losses, 1);

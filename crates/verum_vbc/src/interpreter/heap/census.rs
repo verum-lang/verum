@@ -2,6 +2,7 @@
 //! never changes VM allocation, ownership, or the outcome of a dispatch.
 //! Page slots own compact issue records. No pointer escapes the report.
 use super::{Heap, OBJECT_HEADER_SIZE, Object, TypeId, pages::Objects};
+use crate::iteration_step::ownership::{self, FreshStep};
 use crate::{FunctionId, interpreter::CallStack};
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
@@ -206,6 +207,10 @@ pub struct VariantDecline {
     pub arity: u32,
     /// Recorded guard or static proof constraint for this publication.
     pub decision: VariantDecision,
+    /// Static producer and projection evidence for a single image. This
+    /// does not establish actual receiver binding, aliases or lifetime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fresh_step: Maybe<FreshStep>,
 }
 
 /// One nonempty batch in a single verified image. The last private return
@@ -321,7 +326,8 @@ struct Producer {
 
 pub(super) struct Ledger {
     decision: VariantDecision,
-    variants: IndexMap<VariantDecline, u64>,
+    variants: IndexMap<VariantDecline, (u64, Maybe<FreshStep>)>,
+    mixed_variant_images: bool,
     variant_losses: u64,
     sites: IndexMap<Producer, HeapTrafficRow>,
     baseline: Totals,
@@ -344,6 +350,7 @@ impl Default for Ledger {
             sites: IndexMap::new(),
             decision: VariantDecision::default(),
             variants: IndexMap::new(),
+            mixed_variant_images: false,
             variant_losses: 0,
             baseline: Totals::default(),
             limit: MAX_LIVE,
@@ -495,6 +502,19 @@ fn source_file(file: &'static str) -> &'static str {
 }
 
 impl Heap {
+    /// IDs and PCs may be reused by a replacement image. Preserve counts
+    /// and live allocations, but withhold static evidence until heap reset.
+    pub(in crate::interpreter) fn census_image_replaced(&mut self) {
+        let ledger = &mut self.census;
+        if ledger.mixed_variant_images || ledger.variants.is_empty() {
+            return;
+        }
+        ledger.mixed_variant_images = true;
+        for (_, evidence) in ledger.variants.values_mut() {
+            *evidence = None;
+        }
+    }
+
     pub(in crate::interpreter) fn variant_begin(&mut self) {
         self.census.decision = VariantDecision::default();
     }
@@ -523,6 +543,7 @@ impl Heap {
 
     pub(in crate::interpreter) fn variant_published(
         &mut self,
+        module: Maybe<&crate::VbcModule>,
         after_make: u32,
         type_id: TypeId,
         tag: u32,
@@ -536,18 +557,31 @@ impl Heap {
             tag,
             arity,
             decision: l.decision,
+            fresh_step: None,
         };
         if k.decision.reason == VariantRefusal::Unclassified {
             l.variant_losses = l.variant_losses.saturating_add(1);
             return;
         }
-        if let Some(n) = l.variants.get_mut(&k) {
+        if let Some((n, _)) = l.variants.get_mut(&k) {
             if let Some(next) = n.checked_add(1) {
                 *n = next;
                 return;
             }
         } else if l.variants.len() < MAX_VARIANTS && l.variants.try_reserve(1).is_ok() {
-            l.variants.insert(k, 1);
+            // Analyse each observed site only once. Evidence annotates the
+            // report without affecting the grouping key or dispatch policy.
+            let evidence = k.origin.filter(|_| !l.mixed_variant_images).and_then(|o| {
+                ownership::inspect(
+                    module?,
+                    o.caller?,
+                    o.return_pc?,
+                    o.function_id,
+                    after_make,
+                    (type_id, tag, arity),
+                )
+            });
+            l.variants.insert(k, (1, evidence));
             return;
         }
         l.variant_losses = l.variant_losses.saturating_add(1);
@@ -684,7 +718,9 @@ impl Heap {
         {
             report
                 .variant_declines
-                .extend(ledger.variants.iter().map(|(k, n)| (*k, *n)));
+                .extend(ledger.variants.iter().map(|(k, (n, evidence))| {
+                    (VariantDecline { fresh_step: *evidence, ..*k }, *n)
+                }));
         } else {
             report.variant_losses = u64::MAX;
         }

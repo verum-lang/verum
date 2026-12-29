@@ -140,7 +140,7 @@ pub(super) fn make_variant_with(
     #[cfg(feature = "heap_census")]
     {
         let after_make = state.pc();
-        state.heap.variant_published(after_make, type_id, tag, field_count);
+        state.heap.variant_published(Some(&state.module), after_make, type_id, tag, field_count);
     }
     transient::produced(state, &object, candidate);
     Ok(DispatchResult::Continue)
