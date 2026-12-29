@@ -1613,6 +1613,11 @@ fn dispatch_until_return_inner(
     loop {
         let pinned_module = std::sync::Arc::clone(&state.module);
         let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
+        let pinned_links = state.linked_bodies.clone();
+        let links_ptr = pinned_links
+            .as_ref()
+            .map(std::sync::Arc::as_ptr)
+            .unwrap_or(std::ptr::null());
         let module_bytecode: &[u8] = &pinned_module.bytecode;
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
@@ -1657,8 +1662,15 @@ fn dispatch_until_return_inner(
                 });
             }
 
-            // Refresh outer pinned module if a handler swapped `state.module`.
-            if std::sync::Arc::as_ptr(&state.module) != module_ptr {
+            // Refresh outer pinned module or archive links if a handler swapped them.
+            if std::sync::Arc::as_ptr(&state.module) != module_ptr
+                || state
+                    .linked_bodies
+                    .as_ref()
+                    .map(std::sync::Arc::as_ptr)
+                    .unwrap_or(std::ptr::null())
+                    != links_ptr
+            {
                 // Undo the speculative increment for this iteration before re-entering.
                 state.global_instruction_count -= 1;
                 break;
@@ -1710,20 +1722,43 @@ fn dispatch_until_return_inner(
                         sample.complete(state, "invalid_body", "early_exit");
                         return Ok(DispatchExit::Returned(Value::unit()));
                     };
-                    let start = func.bytecode_offset as usize;
-                    let Some(end) = start.checked_add(func.bytecode_length as usize) else {
-                        #[cfg(feature = "dispatch_samples")]
-                        sample.complete(state, "invalid_body", "early_exit");
-                        return Ok(DispatchExit::Returned(Value::unit()));
-                    };
-                    let Some(slice) = module_bytecode.get(start..end) else {
-                        #[cfg(feature = "dispatch_samples")]
-                        sample.complete(state, "invalid_body", "early_exit");
-                        return Ok(DispatchExit::Returned(Value::unit()));
+                    let slice: &[u8] = if func.bytecode_length == 0
+                        && let Some(resolved) = pinned_links.as_ref().and_then(|l| l.get(func_id))
+                    {
+                        if func.register_count != resolved.register_count
+                            || func.params.len() != usize::from(resolved.param_count)
+                        {
+                            return Err(InterpreterError::InvalidBytecode {
+                                pc: 0,
+                                message: format!(
+                                    "linked archive body for FunctionId({}) disagrees with descriptor frame signature",
+                                    func_id.0
+                                ),
+                            });
+                        }
+                        state.bc_cache.set_from_linked(
+                            &pinned_module,
+                            &resolved.bytecode,
+                            func_id,
+                        );
+                        resolved.bytecode.as_ref()
+                    } else {
+                        let start = func.bytecode_offset as usize;
+                        let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                            #[cfg(feature = "dispatch_samples")]
+                            sample.complete(state, "invalid_body", "early_exit");
+                            return Ok(DispatchExit::Returned(Value::unit()));
+                        };
+                        let Some(slice) = module_bytecode.get(start..end) else {
+                            #[cfg(feature = "dispatch_samples")]
+                            sample.complete(state, "invalid_body", "early_exit");
+                            return Ok(DispatchExit::Returned(Value::unit()));
+                        };
+                        state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+                        slice
                     };
                     cached_func_id = Some(func_id);
                     cached_bc = slice;
-                    state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
                 }
 
                 // End of function check - handle implicit return unit
@@ -1963,12 +1998,24 @@ where
     loop {
         let pinned_module = std::sync::Arc::clone(&state.module);
         let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
+        let pinned_links = state.linked_bodies.clone();
+        let links_ptr = pinned_links
+            .as_ref()
+            .map(std::sync::Arc::as_ptr)
+            .unwrap_or(std::ptr::null());
         let module_bytecode: &[u8] = &pinned_module.bytecode;
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
 
         loop {
-            if std::sync::Arc::as_ptr(&state.module) != module_ptr {
+            if std::sync::Arc::as_ptr(&state.module) != module_ptr
+                || state
+                    .linked_bodies
+                    .as_ref()
+                    .map(std::sync::Arc::as_ptr)
+                    .unwrap_or(std::ptr::null())
+                    != links_ptr
+            {
                 break;
             }
 
@@ -1990,16 +2037,39 @@ where
                 let Some(func) = pinned_module.get_function(func_id) else {
                     return Ok(DebugRunOutcome::Terminated(Value::unit()));
                 };
-                let start = func.bytecode_offset as usize;
-                let Some(end) = start.checked_add(func.bytecode_length as usize) else {
-                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
-                };
-                let Some(slice) = module_bytecode.get(start..end) else {
-                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                let slice: &[u8] = if func.bytecode_length == 0
+                    && let Some(resolved) = pinned_links.as_ref().and_then(|l| l.get(func_id))
+                {
+                    if func.register_count != resolved.register_count
+                        || func.params.len() != usize::from(resolved.param_count)
+                    {
+                        return Err(InterpreterError::InvalidBytecode {
+                            pc: 0,
+                            message: format!(
+                                "linked archive body for FunctionId({}) disagrees with descriptor frame signature",
+                                func_id.0
+                            ),
+                        });
+                    }
+                    state.bc_cache.set_from_linked(
+                        &pinned_module,
+                        &resolved.bytecode,
+                        func_id,
+                    );
+                    resolved.bytecode.as_ref()
+                } else {
+                    let start = func.bytecode_offset as usize;
+                    let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                        return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                    };
+                    let Some(slice) = module_bytecode.get(start..end) else {
+                        return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                    };
+                    state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+                    slice
                 };
                 cached_func_id = Some(func_id);
                 cached_bc = slice;
-                state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
             }
 
             if pc >= cached_bc.len() {

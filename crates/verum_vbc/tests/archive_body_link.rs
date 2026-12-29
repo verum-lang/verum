@@ -209,3 +209,123 @@ fn swapped_archive_version_offset_hash_and_signature_mismatches_fail_closed() {
         Err(BodyLinkError::MalformedTable(_))
     ));
 }
+
+#[test]
+fn execute_archive_linked_function_without_copying_bytecode_into_project_module() {
+    use std::sync::Arc;
+    use verum_vbc::{
+        RegRange,
+        instruction::BinaryIntOp,
+        interpreter::{Interpreter, InterpreterError},
+    };
+
+    // 1. Build a stdlib `.vbca` archive containing `core.math.add_twice(a, b) = (a + b) + b`.
+    let mut stdlib_mod = VbcModule::new("core.math".to_string());
+    let fn_name = stdlib_mod.intern_string("core.math.add_twice");
+    let s_start = stdlib_mod.bytecode.len();
+    encode_instruction(
+        &Instruction::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        &mut stdlib_mod.bytecode,
+    );
+    encode_instruction(
+        &Instruction::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(2),
+            a: Reg(2),
+            b: Reg(1),
+        },
+        &mut stdlib_mod.bytecode,
+    );
+    encode_instruction(&Instruction::Ret { value: Reg(2) }, &mut stdlib_mod.bytecode);
+    let s_len = stdlib_mod.bytecode.len() - s_start;
+    stdlib_mod.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: fn_name,
+        params: vec![ParamDescriptor::default(), ParamDescriptor::default()].into(),
+        register_count: 3,
+        bytecode_offset: s_start as u32,
+        bytecode_length: s_len as u32,
+        ..Default::default()
+    });
+
+    let mut builder = ArchiveBuilder::stdlib();
+    builder.add_module("core.math", &stdlib_mod, &[]).unwrap();
+    let archive_obj = builder.finish();
+    let mut archive_bytes = Vec::new();
+    write_archive(&archive_obj, &mut archive_bytes).unwrap();
+    let archive = read_archive(&mut Cursor::new(&archive_bytes)).unwrap();
+
+    // 2. Build a project module with ONLY `main()`'s bytecode; FunctionId(1)
+    //    is a 0-byte external stub linked by identity against `core.math::fn(0)`.
+    let mut project = VbcModule::new("user.app".to_string());
+    let main_name = project.intern_string("main");
+    let ext_name = project.intern_string("core.math.add_twice");
+    let m_start = project.bytecode.len();
+    encode_instruction(&Instruction::LoadSmallI { dst: Reg(0), value: 10 }, &mut project.bytecode);
+    encode_instruction(&Instruction::LoadSmallI { dst: Reg(1), value: 16 }, &mut project.bytecode);
+    encode_instruction(
+        &Instruction::Call {
+            dst: Reg(2),
+            func_id: 1,
+            args: RegRange::new(Reg(0), 2),
+        },
+        &mut project.bytecode,
+    );
+    encode_instruction(&Instruction::Ret { value: Reg(2) }, &mut project.bytecode);
+    let m_len = project.bytecode.len() - m_start;
+    let main_id = project.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: main_name,
+        params: Default::default(),
+        register_count: 4,
+        bytecode_offset: m_start as u32,
+        bytecode_length: m_len as u32,
+        ..Default::default()
+    });
+    // Zero bytes copied into `project.bytecode` for the linked stdlib function!
+    project.add_function(FunctionDescriptor {
+        id: FunctionId(1),
+        name: ext_name,
+        params: vec![ParamDescriptor::default(), ParamDescriptor::default()].into(),
+        register_count: 3,
+        bytecode_offset: 0,
+        bytecode_length: 0,
+        ..Default::default()
+    });
+
+    // 3. Build, serialize, decode, verify, and attach the body-link table.
+    let table = ArchiveBodyLinkTable::build(
+        &archive_bytes,
+        &archive,
+        &[(FunctionId(1), "core.math", FunctionId(0))],
+    )
+    .unwrap();
+    let decoded = ArchiveBodyLinkTable::from_bytes(&table.to_bytes()).unwrap();
+    let resolved = Arc::new(decoded.verify_and_resolve(&archive_bytes, &archive).unwrap());
+
+    let mut vm = Interpreter::new(Arc::new(project.clone()));
+    // Without attached links, the 0-byte stub returns Unit (never fabricates 42).
+    assert!(vm.execute_function(main_id).unwrap().is_unit());
+
+    // With verified archive links attached, `main()` executes the immutable archive
+    // body directly and returns (10 + 16) + 16 = 42.
+    vm.reset();
+    vm.state.attach_linked_bodies(Arc::clone(&resolved));
+    assert_eq!(vm.execute_function(main_id).unwrap().try_as_i64(), Some(42));
+
+    // Negative control: if the project stub's register_count disagrees with the
+    // verified archive body, execution fails closed with InvalidBytecode!
+    let mut bad_project = project;
+    bad_project.functions[1].register_count = 99;
+    let mut bad_vm = Interpreter::new(Arc::new(bad_project));
+    bad_vm.state.attach_linked_bodies(resolved);
+    assert!(matches!(
+        bad_vm.execute_function(main_id),
+        Err(InterpreterError::InvalidBytecode { .. })
+    ));
+}

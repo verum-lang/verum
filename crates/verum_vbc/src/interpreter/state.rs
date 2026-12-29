@@ -400,6 +400,7 @@ pub struct HostCallContext {
 /// generator switch, or task switch automatically misses and refreshes.
 pub(super) struct ActiveBytecodeCache {
     pinned_module: Option<Arc<VbcModule>>,
+    pinned_linked: Option<Arc<[u8]>>,
     module_ptr: *const VbcModule,
     func_id: crate::module::FunctionId,
     ptr: *const u8,
@@ -415,6 +416,7 @@ impl Default for ActiveBytecodeCache {
     fn default() -> Self {
         Self {
             pinned_module: None,
+            pinned_linked: None,
             module_ptr: std::ptr::null(),
             func_id: crate::module::FunctionId(u32::MAX),
             ptr: std::ptr::null(),
@@ -437,6 +439,7 @@ impl ActiveBytecodeCache {
     #[inline]
     pub(super) fn invalidate(&mut self) {
         self.pinned_module = None;
+        self.pinned_linked = None;
         self.module_ptr = std::ptr::null();
         self.func_id = crate::module::FunctionId(u32::MAX);
         self.ptr = std::ptr::null();
@@ -456,9 +459,29 @@ impl ActiveBytecodeCache {
             self.pinned_module = Some(Arc::clone(module));
             self.module_ptr = mod_ptr;
         }
+        self.pinned_linked = None;
         self.func_id = func_id;
         self.ptr = slice.as_ptr();
         self.len = slice.len();
+    }
+
+    /// Populate the cache from a verified immutable archive body slice (T6605).
+    #[inline]
+    pub(super) fn set_from_linked(
+        &mut self,
+        module: &Arc<VbcModule>,
+        linked: &Arc<[u8]>,
+        func_id: crate::module::FunctionId,
+    ) {
+        let mod_ptr = Arc::as_ptr(module);
+        if self.module_ptr != mod_ptr {
+            self.pinned_module = Some(Arc::clone(module));
+            self.module_ptr = mod_ptr;
+        }
+        self.pinned_linked = Some(Arc::clone(linked));
+        self.func_id = func_id;
+        self.ptr = linked.as_ptr();
+        self.len = linked.len();
     }
 }
 
@@ -510,6 +533,9 @@ pub struct InterpreterState {
     pub(super) blocking_pools: super::task_pool::TaskPools,
     /// Current module being executed.
     pub module: Arc<VbcModule>,
+
+    /// Verified immutable stdlib archive body references resolved by identity (T6605).
+    pub(super) linked_bodies: Option<Arc<crate::archive::ResolvedBodyLinks>>,
 
     /// Cached bytecode slice for the active function frame (Track D4).
     pub(super) bc_cache: ActiveBytecodeCache,
@@ -3056,6 +3082,7 @@ impl InterpreterState {
         Self {
             cache_image: Arc::downgrade(&module),
             module,
+            linked_bodies: None,
             bc_cache: ActiveBytecodeCache::default(),
             dispatch_return: Default::default(),
             conventions: Default::default(),
@@ -3737,6 +3764,25 @@ impl InterpreterState {
         self.call_stack.advance_pc(delta);
     }
 
+    /// Attach verified immutable archive body links so external stub functions
+    /// (`bytecode_length == 0`) execute directly from shared archive bytecode
+    /// without copying stdlib bodies into `self.module.bytecode` (T6605).
+    pub fn attach_linked_bodies(&mut self, links: Arc<crate::archive::ResolvedBodyLinks>) {
+        self.linked_bodies = Some(links);
+        self.bc_cache.invalidate();
+    }
+
+    /// Detach any attached archive body links.
+    pub fn clear_linked_bodies(&mut self) {
+        self.linked_bodies = None;
+        self.bc_cache.invalidate();
+    }
+
+    /// Inspect currently attached archive body links, if any.
+    pub fn linked_bodies(&self) -> Option<&crate::archive::ResolvedBodyLinks> {
+        self.linked_bodies.as_deref()
+    }
+
     /// Gets the bytecode for the current function.
     #[inline]
     pub fn current_bytecode(&self) -> Option<&[u8]> {
@@ -3745,14 +3791,24 @@ impl InterpreterState {
             && self.bc_cache.module_ptr == Arc::as_ptr(&self.module)
             && self.bc_cache.func_id == frame.function
         {
-            // SAFETY: `bc_cache.pinned_module` holds a strong Arc reference to
-            // the same VbcModule as `self.module`, so `(ptr, len)` remains a
-            // valid immutable subslice of `module.bytecode` for `&self`.
+            // SAFETY: `bc_cache.pinned_module` (and `pinned_linked` for linked
+            // archive bodies) hold strong Arc references so `(ptr, len)` stays
+            // valid for `&self`.
             return Some(unsafe {
                 std::slice::from_raw_parts(self.bc_cache.ptr, self.bc_cache.len)
             });
         }
         let func = self.module.get_function(frame.function)?;
+        if func.bytecode_length == 0
+            && let Some(resolved) = self
+                .linked_bodies
+                .as_ref()
+                .and_then(|l| l.get(frame.function))
+            && func.register_count == resolved.register_count
+            && func.params.len() == usize::from(resolved.param_count)
+        {
+            return Some(resolved.bytecode.as_ref());
+        }
         let start = func.bytecode_offset as usize;
         let end = start.checked_add(func.bytecode_length as usize)?;
         self.module.bytecode.get(start..end)
@@ -3762,6 +3818,21 @@ impl InterpreterState {
     #[cold]
     #[inline(never)]
     fn refresh_bc_cache(&mut self, func_id: crate::module::FunctionId) -> bool {
+        if let Some(func) = self.module.get_function(func_id)
+            && func.bytecode_length == 0
+            && let Some(resolved) = self
+                .linked_bodies
+                .as_ref()
+                .and_then(|l| l.get(func_id))
+                .cloned()
+            && func.register_count == resolved.register_count
+            && func.params.len() == usize::from(resolved.param_count)
+        {
+            let module = Arc::clone(&self.module);
+            self.bc_cache
+                .set_from_linked(&module, &resolved.bytecode, func_id);
+            return true;
+        }
         let slice_bounds = self.module.get_function(func_id).and_then(|func| {
             let start = func.bytecode_offset as usize;
             let end = start.checked_add(func.bytecode_length as usize)?;
@@ -3775,6 +3846,7 @@ impl InterpreterState {
                     self.bc_cache.pinned_module = Some(Arc::clone(&self.module));
                     self.bc_cache.module_ptr = mod_ptr;
                 }
+                self.bc_cache.pinned_linked = None;
                 self.bc_cache.func_id = func_id;
                 self.bc_cache.ptr = ptr;
                 self.bc_cache.len = len;
