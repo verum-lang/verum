@@ -6668,6 +6668,17 @@ fn harvest_names_in_expr(
             harvest_names_in_expr(data, out);
         }
         ExprKind::MapLiteral { entries } => {
+            if out.checked.is_some_and(|checked| checked.has_checked_map(expr.span)) {
+                // Syntax has no lexical call sites. Keep the exact factory and
+                // insertion bodies, without fanning out to every new or insert.
+                let map = verum_common::well_known_types::WellKnownType::Map;
+                let owner = format!("{}.{}", map.canonical_archive_modules()[0], map.as_str());
+                out.insert(owner.clone());
+                out.insert(format!("{owner}.new"));
+                if !entries.is_empty() {
+                    out.insert(format!("{owner}.insert"));
+                }
+            }
             for entry in entries.iter() {
                 harvest_names_in_expr(&entry.0, out);
                 harvest_names_in_expr(&entry.1, out);

@@ -3,13 +3,15 @@
 
 use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
 use verum_ast::{Expr, ExprKind, Module, Span};
-use verum_common::Set;
+use std::borrow::Borrow;
+use verum_common::{Map, Set};
 use verum_types::Type;
 use verum_vbc::{codegen::VbcCodegen, types::TypeId};
 
 #[derive(Default)]
 pub(crate) struct CheckedOperations {
     direct: Set<(Span, Span)>,
+    map_literals: Map<Span, verum_ast::Type>,
 }
 
 impl CheckedOperations {
@@ -50,14 +52,23 @@ impl CheckedOperations {
 
     /// Capture only the operands of actual operator sites. Resolve each
     /// file against its own checker before the sibling checker is discarded.
-    pub(crate) fn record(&mut self, module: &Module, direct: impl Fn(Span, fn(&Type) -> bool) -> bool) {
+    pub(crate) fn record<T: Borrow<Type>>(&mut self, module: &Module, lookup: impl Fn(Span) -> Option<T>) {
         struct Sites<F> {
-            direct: F,
+            lookup: F,
             file: verum_ast::FileId,
             pairs: Set<(Span, Span)>,
+            maps: Map<Span, verum_ast::Type>,
         }
-        impl<F: Fn(Span, fn(&Type) -> bool) -> bool> IterativeCallbacks for Sites<F> {
+        impl<T: Borrow<Type>, F: Fn(Span) -> Option<T>> IterativeCallbacks for Sites<F> {
             fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+                if matches!(expr.kind, ExprKind::MapLiteral { .. })
+                    && expr.span.file_id == self.file
+                    && !expr.span.is_empty()
+                    && let Some(ty) = (self.lookup)(expr.span)
+                    && let Some(application) = ty.borrow().checked_map_literal_application(expr.span)
+                {
+                    self.maps.insert(expr.span, application);
+                }
                 let (operands, test): (&[Expr], fn(&Type) -> bool) = match &expr.kind {
                     ExprKind::Index { expr: base, index } if !matches!(index.kind, ExprKind::Range { .. }) =>
                         (std::slice::from_ref(base.as_ref()), CheckedOperations::direct_index),
@@ -84,7 +95,7 @@ impl CheckedOperations {
                             operand.kind,
                             ExprKind::Literal(_) | ExprKind::InterpolatedString { .. }
                         )
-                        && (self.direct)(operand.span, test)
+                        && (self.lookup)(operand.span).is_some_and(|ty| test(ty.borrow()))
                     {
                         self.pairs.insert((expr.span, operand.span));
                     }
@@ -93,17 +104,18 @@ impl CheckedOperations {
             }
         }
         let mut sites = IterativeVisitor::new(Sites {
-            direct,
+            lookup,
             file: module.file_id,
             pairs: Set::new(),
+            maps: Map::new(),
         });
         for item in &module.items {
             if sites.traverse_item(item).is_err() {
                 return;
             }
         }
-        let candidates = sites.into_inner().pairs;
-        if candidates.is_empty() {
+        let Sites { pairs: candidates, maps, .. } = sites.into_inner();
+        if candidates.is_empty() && maps.is_empty() {
             return;
         }
 
@@ -128,6 +140,7 @@ impl CheckedOperations {
             pending: candidates
                 .iter()
                 .flat_map(|&(site, operand)| [site, operand])
+                .chain(maps.keys().copied())
                 .collect(),
             unique: Set::new(),
         });
@@ -137,11 +150,24 @@ impl CheckedOperations {
             }
         }
         let unique = spans.into_inner().unique;
+        for (span, ty) in maps {
+            if unique.contains(&span) {
+                self.map_literals.insert(span, ty);
+            }
+        }
         self.direct.extend(
             candidates
                 .into_iter()
                 .filter(|(site, operand)| unique.contains(site) && unique.contains(operand)),
         );
+    }
+
+    pub(super) fn has_checked_map(&self, span: Span) -> bool {
+        self.map_literals.contains_key(&span)
+    }
+
+    pub(crate) fn into_map_literals(self) -> Map<Span, verum_ast::Type> {
+        self.map_literals
     }
 
     pub(super) fn is_direct(&self, site: &Expr, operand: &Expr) -> bool {

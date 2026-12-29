@@ -1597,9 +1597,7 @@ impl<'s> CompilationPipeline<'s> {
         if !self.session.has_errors() {
             self.apply_resolved_call_targets(module);
             if let Some(types) = &self.type_registry {
-                siblings.operations.record(module, |span, test| {
-                    types.lookup_expr(span).is_some_and(test)
-                });
+                siblings.operations.record(module, |span| types.lookup_operation_type(span));
             }
         }
         Ok(siblings)
@@ -1928,9 +1926,7 @@ impl<'s> CompilationPipeline<'s> {
                 // Keep the copy local until every sibling has succeeded.
                 let mut body = module.as_ref().clone();
                 checker.commit_resolved_call_targets(&mut body);
-                checked.operations.record(&body, |span, test| {
-                    checker.checked_expression_type(span).as_ref().is_some_and(test)
-                });
+                checked.operations.record(&body, |span| checker.checked_operation_type(span));
                 checked.bodies.insert(path.clone(), (Arc::clone(module), body));
             }
         }

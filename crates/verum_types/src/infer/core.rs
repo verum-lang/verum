@@ -819,8 +819,25 @@ impl crate::TypeRegistry {
 
 #[derive(Clone, Copy)]
 enum InferredSite {
+    CheckedMap,
     FactoryResult,
     LocalInput,
+}
+
+impl Type {
+    /// Publish only a closed, checker-selected map application. A missing
+    /// type or a partially inferred argument has no representation witness.
+    pub fn checked_map_literal_application(&self, span: Span) -> Option<verum_ast::Type> {
+        use verum_common::well_known_types::WellKnownType;
+
+        let Type::Named { path, args } = self else { return None };
+        let name = crate::ty::nominal_path_name(path)?;
+        let (module, leaf) = name.rsplit_once('.')?;
+        if args.len() != 2 || WellKnownType::from_declaration(leaf, module) != Some(WellKnownType::Map) {
+            return None;
+        }
+        CommitTables::closed_source_type(self, span, InferredSite::CheckedMap)
+    }
 }
 
 impl CommitTables<'_> {
@@ -865,6 +882,17 @@ impl CommitTables<'_> {
                 // loans. Knowing its name after inference does not prove
                 // that its uses were checked under those obligations. Only
                 // the already checked factory result can carry that owner.
+                // The checker represents a canonical owner as a single dotted
+                // identifier. Only the checked map site can authorize that form.
+                Type::Named { path, args } if matches!(site, InferredSite::CheckedMap) => {
+                    let name = crate::ty::nominal_path_name(path)?;
+                    if !(name.contains('.') && name.split('.').all(|part| !part.is_empty()))
+                        && !verum_common::well_known_types::type_names::is_primitive_value_type(name.as_ref())
+                    {
+                        return None;
+                    }
+                    args
+                }
                 Type::Named { path, args } if matches!(site, InferredSite::FactoryResult) => {
                     if path.segments.len() < 2
                         && !verum_common::well_known_types::type_names::is_primitive_value_type(path.last_segment_name()) {

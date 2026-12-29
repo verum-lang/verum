@@ -1640,47 +1640,71 @@ impl TypeChecker {
         self.synth_and_check(expr, expected)
     }
 
+    /// Map syntax is owned by the actual language declaration. A renamed
+    /// mount can select that declaration, a local record of the same name
+    /// cannot. Do not use a namespace alias or a legacy bare-name bridge
+    /// when resolving a constructor introduced by syntax.
+    fn map_literal_result(&mut self, span: Span, key: Type, value: Type) -> Result<InferResult> {
+        let map = WKT::Map;
+        let module = map.canonical_archive_modules()[0];
+        let owner = Self::source_type_declaration_key(module, map.as_str());
+        let selected = match self.resolve_qualified_source_type_with_parameter_key(&owner, span)? {
+            Some(declaration) => Some(declaration),
+            None => self.load_mounted_type_checked(map.as_str(), module, true, span)?,
+        };
+        let Some((_, selected)) = selected else {
+            return Err(TypeError::TypeNotFound { name: owner, span });
+        };
+        if selected != owner || self.declared_runtime_storage_carrier(&owner) != Some(map) {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: format!("map literal requires the declared two-parameter record {owner}").into(),
+                span,
+            });
+        }
+        let args = List::from_iter([key, value]);
+        self.check_nominal_application_bounds(&owner, &args, span)?;
+        let ty = Type::Named { path: Self::text_to_path(&owner), args };
+        self.type_registry.register_map_literal(span, ty.clone());
+        Ok(InferResult::new(ty))
+    }
+
     fn check_map_literal_expr(
         &mut self,
         expr: &Expr,
         expected: &Type,
         entries: &List<(Expr, Expr)>,
     ) -> Result<InferResult> {
-        use ExprKind::*;
-        // Extract expected key/value types from Map<K, V> or similar generic
-        let (exp_key, exp_val) = match expected {
-            Type::Generic { name, args } if name.as_str() == "Map" && args.len() == 2 => {
-                (Some(&args[0]), Some(&args[1]))
-            }
-            Type::Named { path, args } if args.len() == 2 => {
-                let is_map = path
-                    .segments
-                    .last()
-                    .map(|s| match s {
-                        verum_ast::ty::PathSegment::Name(id) => id.name.as_str() == "Map",
-                        _ => false,
-                    })
-                    .unwrap_or(false);
-                if is_map {
-                    (Some(&args[0]), Some(&args[1]))
-                } else {
-                    (None, None)
-                }
-            }
-            _ => (None, None),
+        let normalized = self.unifier.normalize_aliases(&self.unifier.apply(expected));
+        let Some((owner, arguments)) = self.conversion_nominal_head(&normalized) else {
+            return self.synth_and_check(expr, expected);
         };
-
-        if let (Some(key_ty), Some(val_ty)) = (exp_key, exp_val) {
-            // Check each entry against expected types
-            for (key, val) in entries.iter() {
+        if let [key_ty, value_ty] = arguments
+            && let Some((module, leaf)) = owner.rsplit_once('.')
+            && WKT::from_declaration(leaf, module) == Some(WKT::Map)
+        {
+            let result = self.map_literal_result(expr.span, key_ty.clone(), value_ty.clone())?;
+            for (key, value) in entries {
                 self.check_expr(key, key_ty)?;
-                self.check_expr(val, val_ty)?;
+                self.check_expr(value, value_ty)?;
             }
-            return Ok(InferResult::new(expected.clone()));
+            return Ok(result);
         }
 
-        // No expected Map type - fall back to synthesis
-        self.synth_and_check(expr, expected)
+        // A protocol offers a conversion, never constructor authority.
+        // Keep the canonical literal as the operand of that conversion.
+        if self.protocol_checker.read().object_protocol_bounds(&normalized).is_some() {
+            return self.synth_and_check(expr, expected);
+        }
+
+        // A different nominal destination has no map constructor. Do not
+        // coerce our qualified result into a same-spelled bare declaration.
+        let actual = self.synth_expr(expr)?;
+        Err(TypeError::Mismatch {
+            expected: expected.diagnostic_text(),
+            actual: actual.ty.diagnostic_text(),
+            span: expr.span,
+        })
     }
 
     fn closure_callable_properties(
@@ -12122,7 +12146,7 @@ impl TypeChecker {
             }
             (first_key.ty, first_val.ty)
         };
-        Ok(InferResult::new(Type::map(key_ty, val_ty)))
+        self.map_literal_result(expr.span, key_ty, val_ty)
     }
 
     fn infer_expr_set_literal(&mut self, expr: &Expr) -> Result<InferResult> {

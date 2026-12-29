@@ -1292,6 +1292,14 @@ fn wrong_size() -> Int {
 }
 
 fn map_images(callers: &[&str], with_index: bool) -> [VbcModule; 2] {
+    map_images_with_sites(callers, with_index, |_, _| {})
+}
+
+fn map_images_with_sites(
+    callers: &[&str],
+    with_index: bool,
+    setup: impl FnOnce(&mut VbcCodegen, &verum_ast::Module),
+) -> [VbcModule; 2] {
     let mut units: List<_> = include_str!("fixtures/map_mutable_cursor.symbols")
         .lines()
         .enumerate()
@@ -1315,6 +1323,7 @@ fn map_images(callers: &[&str], with_index: bool) -> [VbcModule; 2] {
     codegen.initialize();
     codegen.collect_unit_declarations(&units).unwrap();
     codegen.resolve_pending_imports();
+    setup(&mut codegen, units.last().unwrap());
     codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
     let mut module = codegen.finalize_module().unwrap();
     module.resolve_protocol_dispatch();
@@ -1347,4 +1356,62 @@ fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn checked_literal_uses_the_same_storage_and_index_as_the_declared_factory() {
+    use verum_ast::{ItemKind, StmtKind, decl::FunctionBody};
+    use verum_common::Map;
+
+    let source = r#"
+        module mutable_map_values;
+        mount core.collections.map.Map;
+        fn project_literal() -> Int {
+            let first: core.collections.map.Map<Int, Int> = { 73: 123, 0: 17, 73: 91 };
+            let second = { -1: 9, 0: 41 };
+            first[73] + second[-1]
+        }
+    "#;
+    let images = map_images_with_sites(&[source], true, |cg, unit| {
+        let ItemKind::Function(function) = &unit.items.last().unwrap().kind else { panic!() };
+        let Some(FunctionBody::Block(body)) = &function.body else { panic!() };
+        let StmtKind::Let { ty: Some(application), .. } = &body.stmts[0].kind else { panic!() };
+        let mut sites = Map::new();
+        for stmt in body.stmts.iter().take(2) {
+            let StmtKind::Let { value: Some(init), .. } = &stmt.kind else { panic!() };
+            let mut witness = application.clone();
+            witness.span = init.span;
+            sites.insert(init.span, witness);
+        }
+        cg.set_checked_map_literals(sites);
+    });
+    for image in images {
+        let entry = image.find_function_by_name("mutable_map_values.project_literal").unwrap();
+        let function = image.get_function(entry).unwrap();
+        let start = function.bytecode_offset as usize;
+        let end = start + function.bytecode_length as usize;
+        let ops = decode_instructions(&image.bytecode[start..end]).unwrap();
+        assert!(!ops.iter().any(|op| matches!(op,
+            Instruction::NewMap { .. } | Instruction::MapGet { .. } | Instruction::GetE { .. }
+        )));
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(100));
+    }
+}
+
+#[test]
+fn checked_literal_without_evidence_does_not_drop_to_raw_storage() {
+    let source = "module receiver; fn read() -> Int { let scores = { 73: 123 }; 7 }";
+    let unit = verum_fast_parser::FastParser::new()
+        .parse_module_str(source, verum_ast::FileId::new(1))
+        .unwrap();
+    let units = List::from_iter([&unit]);
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
+    codegen.collect_unit_declarations(&units).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.set_checked_map_literals(verum_common::Map::new());
+    let error = codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).err().unwrap();
+    assert!(format!("{error:?}").contains("map literal requires a checked application"));
 }

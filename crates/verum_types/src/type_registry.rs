@@ -116,6 +116,9 @@ pub struct TypeRegistry {
     /// expression-level type information including literals, variables,
     /// function calls, and compound expressions.
     expr_types: Map<Span, Type>,
+    /// The constructed collection precedes any contextual conversion of
+    /// the expression. For example a call may borrow its literal argument.
+    map_literal_types: Map<Span, Type>,
     /// Callable selected for an executed call, distinct from its result type.
     call_targets: Map<Span, CallTarget>,
     /// Conflicting resolutions at a shared expansion span cannot establish a provider.
@@ -926,6 +929,18 @@ impl TypeRegistry {
         self.call_targets.get(&span)?.returned_value.as_ref()
     }
 
+    pub(crate) fn register_map_literal(&mut self, span: Span, owner: Type) {
+        if !span.is_empty() {
+            self.map_literal_types.insert(span, owner);
+        }
+    }
+
+    /// Materialization uses the type of the value before an implicit borrow
+    /// or protocol conversion. Other expressions have their usual type.
+    pub fn lookup_operation_type(&self, span: Span) -> Maybe<&Type> {
+        self.map_literal_types.get(&span).or_else(|| self.lookup_expr(span))
+    }
+
     /// Register the type of an expression
     ///
     /// # Arguments
@@ -1074,6 +1089,7 @@ impl TypeRegistry {
     pub fn clear(&mut self) {
         self.integer_dispatch_inputs.clear();
         self.expr_types.clear();
+        self.map_literal_types.clear();
         self.call_targets.clear();
         self.context_providers.clear();
         self.consuming_receivers.clear();
@@ -1109,7 +1125,7 @@ impl TypeRegistry {
             }
         }
         // Apply substitution to all expression types
-        for ty in self.expr_types.values_mut() {
+        for ty in self.expr_types.values_mut().chain(self.map_literal_types.values_mut()) {
             *ty = unifier.apply(ty);
         }
 

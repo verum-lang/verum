@@ -2093,6 +2093,9 @@ impl VbcCodegen {
                 data,
             } => self.compile_tensor_literal(shape, elem_type, data, expr.span),
 
+            ExprKind::MapLiteral { entries } if self.checked_map_literals.is_some() => {
+                self.compile_checked_map_literal(entries, expr.span)
+            }
             ExprKind::MapLiteral { entries } => self.compile_map_literal(entries),
 
             ExprKind::SetLiteral { elements } => self.compile_set_literal(elements),

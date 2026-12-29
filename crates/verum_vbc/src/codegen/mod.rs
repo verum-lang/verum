@@ -951,6 +951,9 @@ pub struct VbcCodegen {
     /// supplemental wanted set from 7 seeds to 7,156 names on
     /// hello-world (measured: +5.4s cold start).
     pub archive_merged_fn_watermark: usize,
+    /// None only for low-level producers without a checked source unit.
+    /// Reset with the compilation's declarations, never serialized.
+    checked_map_literals: Option<Map<verum_ast::Span, verum_ast::Type>>,
     /// Codegen context with registers, labels, etc.
     ctx: CodegenContext,
 
@@ -2589,6 +2592,7 @@ impl VbcCodegen {
         ctx.debug_assertions = config.target_config.debug_assertions;
         Self {
             archive_merged_fn_watermark: 0,
+            checked_map_literals: None,
             ctx,
             config,
             functions: Vec::new(),

@@ -25,7 +25,7 @@ fn a_refinement_preserves_scalar_identity_but_an_outer_constructor_does_not() {
     let parsed = module(r#"fn main() { let n = 6; println(n); }"#, 1);
     let direct = |ty: &Type| {
         let mut checked = CheckedOperations::default();
-        checked.record(&parsed, |_, accepts| accepts(ty));
+        checked.record(&parsed, |_| Some(ty));
         !formatted_calls(&parsed, &checked).1
     };
     assert!(direct(&refined));
@@ -40,10 +40,10 @@ fn the_same_spans_in_a_sibling_need_independent_evidence() {
     let second = module(source, 2);
     let mut checked = CheckedOperations::default();
     assert!(formatted_calls(&first, &checked).1);
-    checked.record(&first, |_, accepts| accepts(&Type::Int));
+    checked.record(&first, |_| Some(Type::Int));
     assert!(!formatted_calls(&first, &checked).1);
     assert!(formatted_calls(&second, &checked).1);
-    checked.record(&second, |_, accepts| accepts(&Type::Int));
+    checked.record(&second, |_| Some(Type::Int));
     assert!(!formatted_calls(&second, &checked).1);
 }
 
@@ -53,7 +53,7 @@ fn an_ambiguous_format_spec_span_cannot_authorize_pruning() {
     // registry entry for that span cannot distinguish the two receivers.
     let parsed = module(r#"fn main() { let n = 6; println(f"{n:x}"); }"#, 1);
     let mut checked = CheckedOperations::default();
-    checked.record(&parsed, |_, accepts| accepts(&Type::Int));
+    checked.record(&parsed, |_| Some(Type::Int));
     let (names, needs_display) = formatted_calls(&parsed, &checked);
     assert!(needs_display);
     assert!(names.contains("to_hex"));
@@ -69,8 +69,8 @@ fn scalar_result_does_not_hide_a_nested_display_or_its_transitive_provider() {
     }"#;
     let parsed = module(source, 1);
     let mut checked = CheckedOperations::default();
-    checked.record(&parsed, |span, accepts| {
-        source[span.start as usize..].starts_with('{') && accepts(&Type::Int)
+    checked.record(&parsed, |span| {
+        source[span.start as usize..].starts_with('{').then_some(Type::Int)
     });
     let (names, needs_display) = formatted_calls(&parsed, &checked);
     assert!(needs_display);
@@ -86,7 +86,46 @@ fn stderr_and_panics_keep_their_separate_dispatch_paths() {
     ] {
         let parsed = module(source, 1);
         let mut checked = CheckedOperations::default();
-        checked.record(&parsed, |_, accepts| accepts(&Type::Int));
+        checked.record(&parsed, |_| Some(Type::Int));
         assert!(formatted_calls(&parsed, &checked).1, "{source}");
     }
+}
+
+#[test]
+fn map_sites_require_a_unique_closed_canonical_application() {
+    use verum_ast::{Ident, Path, Span};
+    use verum_common::List;
+
+    let source = "fn read() { let scores = { 73: 123, 0: 17 }; }";
+    let parsed = module(source, 1);
+    for (name, value, accepted) in [
+        ("core.collections.map.Map", Type::Int, true),
+        ("core.collections.map.Map", Type::Unknown, false),
+        ("Map", Type::Int, false),
+        ("user.shadow.Map", Type::Int, false),
+    ] {
+        let ty = Type::Named {
+            path: Path::single(Ident::new(name, Span::dummy())),
+            args: List::from_iter([Type::Int, value]),
+        };
+        let mut checked = CheckedOperations::default();
+        checked.record(&parsed, |_| Some(&ty));
+        let maps = checked.into_map_literals();
+        assert_eq!(maps.len(), usize::from(accepted), "{name}");
+        for (span, witness) in maps {
+            assert_eq!(span.file_id, parsed.file_id);
+            assert_eq!(witness.span, span);
+            assert_eq!(&source[span.start as usize..span.end as usize], "{ 73: 123, 0: 17 }");
+        }
+    }
+    let mut duplicated = module(source, 1);
+    let copy = duplicated.items[0].clone();
+    duplicated.items.push(copy);
+    let ty = Type::Named {
+        path: Path::single(Ident::new("core.collections.map.Map", Span::dummy())),
+        args: List::from_iter([Type::Int, Type::Int]),
+    };
+    let mut checked = CheckedOperations::default();
+    checked.record(&duplicated, |_| Some(&ty));
+    assert!(checked.into_map_literals().is_empty());
 }

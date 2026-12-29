@@ -7,6 +7,14 @@ use verum_modules::{
 use verum_types::TypeChecker;
 
 fn errors(consumer: &str, providers: &[(&str, &str)]) -> List<Text> {
+    inspect(consumer, providers, |_, _| {})
+}
+
+fn inspect(
+    consumer: &str,
+    providers: &[(&str, &str)],
+    observe: impl FnOnce(&TypeChecker, &verum_ast::Module),
+) -> List<Text> {
     let mut checker = TypeChecker::new();
     checker.register_primitives();
     checker.set_current_cog("demo");
@@ -69,6 +77,7 @@ fn errors(consumer: &str, providers: &[(&str, &str)]) -> List<Text> {
             .filter(|e| e.is_error())
             .map(|e| Text::from(format!("{e:?}"))),
     );
+    observe(&checker, &ast);
     errors
 }
 
@@ -904,5 +913,122 @@ fn declared_list_writes_check_the_integral_key_and_concrete_element() {
         let source = format!("mount core.collections.list.List; {body}");
         let found = errors(&source, &[list]);
         assert_eq!(found.is_empty(), accepted, "{body}: {found:#?}");
+    }
+}
+
+#[test]
+fn map_literal_retains_the_declared_owner_key_and_value() {
+    use verum_ast::{ExprKind, StmtKind, decl::FunctionBody};
+    use verum_types::ty::Type;
+
+    let map = ("core.collections.map", "public type Map<K, V> is { key: K, value: V };");
+    let prelude = ("core.prelude", "public mount core.collections.map.Map;");
+    for (mount, annotation) in [
+        ("mount core.prelude.*;", ""),
+        ("mount core.prelude.*;", ": Map<Text, Int>"),
+        ("mount core.collections.map.Map;", ""),
+        ("mount core.collections.map.Map;", ": Map<Text, Int>"),
+        ("mount core.collections.map.Map as Scores;", ": Scores<Text, Int>"),
+        ("type Map<K, V> is { key: K, value: V };", ""),
+    ] {
+        let source = format!(
+            r#"{mount} fn read() {{ let scores{annotation} = {{ "Ada": 7, "Lin": 11 }}; }}"#
+        );
+        let found = inspect(&source, &[map, prelude], |checker, ast| {
+            let ItemKind::Function(function) = &ast.items.last().unwrap().kind else {
+                panic!("expected the consumer");
+            };
+            let Some(FunctionBody::Block(body)) = &function.body else {
+                panic!("expected a function block");
+            };
+            let StmtKind::Let { value: Some(value), .. } = &body.stmts[0].kind else {
+                panic!("expected a binding");
+            };
+            assert!(matches!(value.kind, ExprKind::MapLiteral { .. }));
+            let ty = checker.checked_expression_type(value.span);
+            let Some(Type::Named { path, args }) = &ty else {
+                panic!("{source}: expected a declaration, got {ty:?}");
+            };
+            assert_eq!(path.to_string(), "core.collections.map.Map", "{source}");
+            assert_eq!(args.as_slice(), &[Type::Text, Type::Int], "{source}");
+        });
+        assert!(found.is_empty(), "{source}: {found:#?}");
+    }
+}
+
+#[test]
+fn map_literal_rejects_foreign_destinations_and_bad_entries() {
+    let record = "public type Map<K, V> is { key: K, value: V };";
+    let modules = [("core.collections.map", record), ("demo.other", record)];
+    for consumer in [
+        "type Map<K, V> is { key: K, value: V };",
+        "mount demo.other.Map;",
+        "mount demo.other.Map as Other;",
+    ] {
+        let head = if consumer.contains(" as Other") { "Other" } else { "Map" };
+        let source = format!("{consumer} fn read() {{ let table: {head}<Int, Int> = {{ 73: 123 }}; }}");
+        let found = errors(&source, &modules);
+        let owner = if consumer.starts_with("type ") { "demo.main.Map" } else { "demo.other.Map" };
+        assert!(
+            found.iter().any(|e| e.contains("E400")
+                && e.contains(owner) && e.contains("core.collections.map.Map")),
+            "{source}: {found:#?}",
+        );
+    }
+    for binding in [
+        r#"let table: Map<Text, Int> = { 73: 123 };"#,
+        r#"let table: Map<Text, Int> = { "Ada": false };"#,
+        r#"let table = { "Ada": 1, 73: 123 };"#,
+        r#"let table = { "Ada": 1, "Lin": false };"#,
+    ] {
+        let source = format!("mount core.collections.map.Map; fn read() {{ {binding} }}");
+        let found = errors(&source, &modules);
+        assert!(!found.is_empty(), "{source} unexpectedly accepted");
+    }
+}
+
+#[test]
+fn map_literal_requires_the_visible_canonical_declaration() {
+    let source = "fn read() { let table = { 73: 123 }; }";
+    let record = "public type Map<K, V> is { key: K, value: V };";
+    let private = "type Map<K, V> is { key: K, value: V };";
+    let variant = "public type Map<K, V> is Empty | Entry(K, V);";
+    for provider in [
+        ("demo.other", record),
+        ("core.collections", record),
+        ("core.collections.map", private),
+        ("core.collections.map", variant),
+    ] {
+        let found = errors(source, &[provider]);
+        assert!(!found.is_empty(), "{provider:?} supplied map literal authority");
+    }
+}
+
+#[test]
+fn checked_map_literal_retains_its_construction_before_a_call_conversion() {
+    use verum_ast::Span;
+    use verum_types::Type;
+
+    let map = ("core.collections.map", "public type Map<K,V> is { key: K, value: V };");
+    let literal = r#"{ "Ada": 73 }"#;
+    for parameter in ["Map<Text, Int>", "&Map<Text, Int>"] {
+        let source = format!(
+            "mount core.collections.map.Map; fn size(x: {parameter}) -> Int {{ 1 }}
+             fn probe() -> Int {{ size({literal}) }}"
+        );
+        let found = inspect(&source, &[map], |checker, ast| {
+            let start = source.find(literal).unwrap() as u32;
+            let span = Span::new(start, start + literal.len() as u32, ast.file_id);
+            let operation = checker.checked_operation_type(span).expect("checked literal");
+            let exported = checker.take_type_registry();
+            assert_eq!(exported.lookup_operation_type(span), Some(&operation));
+            assert!(operation.checked_map_literal_application(span).is_some());
+            let Type::Named { path, args } = operation else {
+                panic!("expected the selected record before auto-borrow");
+            };
+            assert_eq!(path.to_string(), "core.collections.map.Map");
+            assert_eq!(args.as_slice(), &[Type::Text, Type::Int]);
+        });
+        assert!(found.is_empty(), "{source}: {found:?}");
     }
 }

@@ -981,6 +981,9 @@ impl VbcCodegen {
             return None;
         }
         let expr = Self::normalized_place(expr);
+        if matches!(expr.kind, ExprKind::MapLiteral { .. }) && self.checked_map_literals.is_some() {
+            return self.checked_map_owner(expr.span).ok();
+        }
         if let Some(function) = self.selected_function_value(expr).ok()? {
             return self.function_value_signature(function, expected);
         }

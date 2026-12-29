@@ -646,6 +646,10 @@ impl<'s> CompilationPipeline<'s> {
             );
         }
 
+        // Even an empty table selects checked lowering. A lost, ambiguous
+        // or replaced site must never fall back to the untyped VM layout.
+        codegen.set_checked_map_literals(operations.into_map_literals());
+
         // User module: protocols + declarations + bodies.  Stdlib
         // walking is gone entirely.
         let trace_path = std::env::var("VERUM_TRACE_CODEGEN_PATH").is_ok();
