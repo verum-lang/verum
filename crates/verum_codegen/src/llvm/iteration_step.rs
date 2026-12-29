@@ -559,8 +559,13 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     return plans;
                 };
                 budget = left;
-                let Some(proof) = private_scalar_step(vbc, body.id, pc, callee.id) else {
-                    continue;
+                let proof = match private_scalar_step(vbc, body.id, pc, callee.id) {
+                    Ok(proof) => proof,
+                    Err(reason) => {
+                        tracing::trace!(caller = ?body.id, call_ordinal = pc, producer = ?callee.id,
+                            ?reason, "iterator result remains owned by its ordinary path");
+                        continue;
+                    }
                 };
                 let Some(owner) = *checked
                     .entry(*target)

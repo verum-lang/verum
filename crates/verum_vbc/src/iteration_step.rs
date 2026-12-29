@@ -2,7 +2,7 @@
 pub(crate) mod flow;
 pub(crate) mod ownership;
 mod private;
-pub use private::{PrivateScalarStep, private_scalar_step};
+pub use private::{PrivateScalarStep, StepRefusal, StepSite, private_scalar_step};
 
 use crate::{
     instruction::{Instruction, Reg},

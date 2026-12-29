@@ -5,7 +5,7 @@ use crate::{
     bytecode::{decode_relocatable, encode_instruction, encode_instructions_with_fixup},
     deserialize::deserialize_module_validated,
     instruction::{Instruction as I, Reg},
-    iteration_step::private_scalar_step,
+    iteration_step::{StepRefusal, private_scalar_step},
     module::{FunctionId, VbcModule},
     serialize::serialize_module,
 };
@@ -22,6 +22,7 @@ struct Site {
 impl Site {
     fn check(self, m: &VbcModule) -> Maybe<(usize, usize, Reg)> {
         private_scalar_step(m, self.caller, self.call, self.producer)
+            .ok()
             .map(|p| (p.none_branch, p.projection, p.result))
     }
 
@@ -427,5 +428,52 @@ fn malformed_binding_projection_tag_and_registers_do_not_authorize_reuse() {
             variant,
             field: 0,
         },
+    );
+}
+
+#[test]
+fn refusal_identifies_the_observer_in_linked_and_wire_only_bodies() {
+    let mut f = Loop::new();
+    let s = f.site;
+    let at = s.call + 11;
+    for op in [
+        I::Ret { value: s.result },
+        I::Ref {
+            dst: f.scratch,
+            src: s.result,
+        },
+        I::Jmp { offset: -11 },
+    ] {
+        f.code[at] = op.clone();
+        replace(&mut f.module, s.caller, &f.code);
+        // Mutation fixtures append a replacement body and deliberately leave
+        // the old function bytes unreferenced. Remove cached ordinals in
+        // place. The unmodified image roundtrip is tested separately.
+        let mut wire = f.module.clone();
+        for id in [s.caller, s.producer] {
+            wire.get_function_mut(id).unwrap().instructions = None;
+        }
+        for m in [&f.module, &wire] {
+            let refusal = private_scalar_step(m, s.caller, s.call, s.producer).unwrap_err();
+            let pos = match (&op, refusal) {
+                (I::Ret { .. }, StepRefusal::ReadAfterTransfer(p))
+                | (I::Ref { .. }, StepRefusal::SlotAlias(p))
+                | (I::Jmp { .. }, StepRefusal::ExtraEntry(p)) => p,
+                _ => panic!("wrong refusal for {op:?}: {refusal:?}"),
+            };
+            assert_eq!(pos.ordinal, at);
+            let body = m.get_function(s.caller).unwrap();
+            let data =
+                &m.bytecode[body.bytecode_offset as usize..][..body.bytecode_length as usize];
+            let mut pc = 0;
+            for _ in 0..at {
+                crate::bytecode::decode_instruction(data, &mut pc).unwrap();
+            }
+            assert_eq!(pos.byte_offset, pc);
+        }
+    }
+    assert_eq!(
+        private_scalar_step(&f.module, s.caller, usize::MAX, s.producer),
+        Err(StepRefusal::ExpectedMethod)
     );
 }
