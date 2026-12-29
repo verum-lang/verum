@@ -1,0 +1,98 @@
+// =============================================================================
+// core-tests/cli/types/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.types`:
+//   * ArgKind placeholder() and tag() across all 15 variants
+//   * FromArg and ValueEnum protocol implementations on user types
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.types.{ArgKind, FromArg, ValueEnum};
+mount core.cli.error.ParseError;
+
+type OutputFmt is Json | Toml | TextFmt;
+
+implement ValueEnum for OutputFmt {
+    fn variants() -> List<Text> {
+        List.from(["json".to_text(), "toml".to_text(), "text".to_text()])
+    }
+
+    fn from_variant(s: &Text) -> Result<OutputFmt, ParseError> {
+        if *s == "json" {
+            Result.Ok(OutputFmt.Json)
+        } else if *s == "toml" {
+            Result.Ok(OutputFmt.Toml)
+        } else if *s == "text" {
+            Result.Ok(OutputFmt.TextFmt)
+        } else {
+            Result.Err(ParseError.invalid_value(s.clone(), "json | toml | text".to_text()))
+        }
+    }
+
+    fn to_variant(&self) -> Text {
+        match self {
+            OutputFmt.Json => "json".to_text(),
+            OutputFmt.Toml => "toml".to_text(),
+            OutputFmt.TextFmt => "text".to_text(),
+        }
+    }
+}
+
+implement FromArg for OutputFmt {
+    fn from_arg(s: &Text) -> Result<OutputFmt, ParseError> {
+        OutputFmt.from_variant(s)
+    }
+
+    fn arg_kind() -> ArgKind {
+        ArgKind.EnumKind(OutputFmt.variants())
+    }
+}
+
+@test
+fn test_arg_kind_placeholders_and_tags() {
+    assert_eq(ArgKind.Generic.placeholder(), "VALUE");
+    assert_eq(ArgKind.TextKind.placeholder(), "TEXT");
+    assert_eq(ArgKind.IntKind.placeholder(), "N");
+    assert_eq(ArgKind.FloatKind.placeholder(), "X");
+    assert_eq(ArgKind.BoolKind.placeholder(), "BOOL");
+    assert_eq(ArgKind.PathKind.placeholder(), "PATH");
+    assert_eq(ArgKind.DirectoryKind.placeholder(), "DIR");
+    assert_eq(ArgKind.FileKind.placeholder(), "FILE");
+    assert_eq(ArgKind.HostnameKind.placeholder(), "HOST");
+    assert_eq(ArgKind.UrlKind.placeholder(), "URL");
+    assert_eq(ArgKind.EmailKind.placeholder(), "EMAIL");
+    assert_eq(ArgKind.PortKind.placeholder(), "PORT");
+    assert_eq(ArgKind.DurationKind.placeholder(), "DURATION");
+    assert_eq(ArgKind.DateTimeKind.placeholder(), "DATETIME");
+    assert_eq(ArgKind.EnumKind(List.from(["a".to_text()])).placeholder(), "VALUE");
+
+    assert_eq(ArgKind.Generic.tag(), "Generic");
+    assert_eq(ArgKind.TextKind.tag(), "Text");
+    assert_eq(ArgKind.IntKind.tag(), "Int");
+    assert_eq(ArgKind.FloatKind.tag(), "Float");
+    assert_eq(ArgKind.BoolKind.tag(), "Bool");
+    assert_eq(ArgKind.PathKind.tag(), "Path");
+    assert_eq(ArgKind.DirectoryKind.tag(), "Directory");
+    assert_eq(ArgKind.FileKind.tag(), "File");
+    assert_eq(ArgKind.HostnameKind.tag(), "Hostname");
+    assert_eq(ArgKind.UrlKind.tag(), "Url");
+    assert_eq(ArgKind.EmailKind.tag(), "Email");
+    assert_eq(ArgKind.PortKind.tag(), "Port");
+    assert_eq(ArgKind.DurationKind.tag(), "Duration");
+    assert_eq(ArgKind.DateTimeKind.tag(), "DateTime");
+    assert_eq(ArgKind.EnumKind(List.new()).tag(), "Enum");
+}
+
+@test
+fn test_from_arg_and_value_enum_protocol() {
+    let vars = OutputFmt.variants();
+    assert_eq(vars.len(), 3);
+    let parsed = OutputFmt.from_variant(&"toml".to_text()).unwrap();
+    assert(parsed is OutputFmt.Toml);
+    assert_eq(parsed.to_variant(), "toml");
+    assert(OutputFmt.from_variant(&"xml".to_text()).is_err());
+
+    let parsed2 = OutputFmt.from_arg(&"json".to_text()).unwrap();
+    assert(parsed2 is OutputFmt.Json);
+    assert(OutputFmt.arg_kind() is ArgKind.EnumKind(_));
+}

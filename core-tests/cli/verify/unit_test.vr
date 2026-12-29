@@ -1,0 +1,64 @@
+// =============================================================================
+// core-tests/cli/verify/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.verify`:
+//   * Clean command tree passes structural verification
+//   * Duplicate long names, duplicate short letters, dangling ArgGroup members,
+//     and conflicting required flags produce Error findings with tree paths
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.builder.{AppBuilder, FlagBuilder};
+mount core.cli.spec.{ArgGroup, Arity, FlagSpec};
+mount core.cli.verify.{Severity, verify};
+
+@test
+fn test_clean_command_tree_verifies_cleanly() {
+    let sub = AppBuilder.new("build".to_text(), "Build project".to_text())
+        .flag(FlagBuilder.switch("release".to_text(), "Release mode".to_text()).short('r').build())
+        .build();
+    let root = AppBuilder.new("tool".to_text(), "Root tool".to_text())
+        .flag(FlagBuilder.switch("verbose".to_text(), "Verbose".to_text()).short('v').build())
+        .flag(FlagBuilder.switch("quiet".to_text(), "Quiet".to_text()).short('q').build())
+        .group(ArgGroup.exclusive("verbosity".to_text(), List.from(["verbose".to_text(), "quiet".to_text()])))
+        .subcommand(sub)
+        .build();
+
+    let report = verify(&root);
+    assert(report.is_clean());
+    assert(report.is_empty());
+    assert_eq(report.len(), 0);
+}
+
+@test
+fn test_detects_duplicates_dangling_groups_and_required_conflicts() {
+    let bad_sub = AppBuilder.new("stage".to_text(), "Stage command".to_text())
+        .flag(FlagBuilder.switch("alpha".to_text(), "First".to_text()).short('a').build())
+        .flag(FlagBuilder.switch("alpha".to_text(), "Duplicate long".to_text()).short('a').build())
+        .group(ArgGroup.exclusive("one".to_text(), List.from(["alpha".to_text(), "missing".to_text()])))
+        .build();
+
+    let root = AppBuilder.new("tool".to_text(), "Root tool".to_text())
+        .flag(
+            FlagBuilder.value("token".to_text(), "API token".to_text())
+                .arity(Arity.Exactly(1))
+                .conflicts_with("cert".to_text())
+                .build()
+        )
+        .flag(
+            FlagBuilder.value("cert".to_text(), "Client cert".to_text())
+                .arity(Arity.Exactly(1))
+                .build()
+        )
+        .subcommand(bad_sub)
+        .build();
+
+    let report = verify(&root);
+    assert(!report.is_clean());
+    assert(report.len() >= 3);
+    assert(report.findings()[0].severity() is Severity.Error);
+    let rendered = report.to_text();
+    assert(rendered.contains(&"error ["));
+    assert(rendered.contains(&"tool > stage"));
+    assert(rendered.contains(&"missing"));
+}

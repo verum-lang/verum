@@ -1,0 +1,52 @@
+// =============================================================================
+// core-tests/cli/testing/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.testing`:
+//   * argv_of, try_parse, fuzz_one (SimResult ok / failed)
+//   * snapshot_help and snapshot_text (match and mismatch diff)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.builder.{AppBuilder, FlagBuilder};
+mount core.cli.spec.ArgSpec;
+mount core.cli.help.{render_help, HelpStyle};
+mount core.cli.testing.{argv_of, try_parse, fuzz_one, snapshot_help, snapshot_text};
+
+@test
+fn test_argv_of_try_parse_and_fuzz_one() {
+    let spec = AppBuilder.new("wave".to_text(), "Greet target".to_text())
+        .arg(ArgSpec.required("name".to_text(), "Target".to_text()))
+        .flag(FlagBuilder.value("count".to_text(), "Count".to_text()).short('n').build())
+        .build();
+
+    let argv = argv_of(List.from(["Verum".to_text(), "-n".to_text(), "2".to_text()]));
+    assert_eq(argv.len(), 4);
+    assert_eq(argv[0], "test");
+    assert(try_parse(&spec, argv.clone()).is_ok());
+
+    let ok_sim = fuzz_one(&spec, argv);
+    assert(ok_sim.ok());
+    assert(!ok_sim.failed());
+
+    let bad_sim = fuzz_one(&spec, argv_of(List.from(["--bogus".to_text()])));
+    assert(!bad_sim.ok());
+    assert(bad_sim.failed());
+}
+
+@test
+fn test_snapshot_help_and_snapshot_text() {
+    let spec = AppBuilder.new("snap".to_text(), "Snapshot demo".to_text()).build();
+    let expected = render_help(&spec, &HelpStyle.plain());
+    assert(snapshot_help(&spec, &expected) is Maybe.None);
+    match snapshot_help(&spec, &"wrong help".to_text()) {
+        Maybe.Some(diff) => assert(diff.contains(&"snapshot mismatch")),
+        Maybe.None => panic("expected help snapshot mismatch"),
+    }
+
+    let label = "manpage".to_text();
+    assert(snapshot_text(&"abc".to_text(), &"abc".to_text(), &label) is Maybe.None);
+    match snapshot_text(&"abc".to_text(), &"xyz".to_text(), &label) {
+        Maybe.Some(diff) => assert(diff.contains(&"manpage")),
+        Maybe.None => panic("expected text snapshot mismatch"),
+    }
+}

@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/cli/tainted/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.tainted`:
+//   * Tainted.new, origin, into_unchecked
+//   * sanitize_shell, quote_shell, sanitize_filename
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.tainted.Tainted;
+
+@test
+fn test_tainted_origin_and_into_unchecked() {
+    let t = Tainted.new(42, "flag:--port".to_text());
+    assert_eq(*t.origin(), "flag:--port");
+    assert_eq(t.into_unchecked(), 42);
+}
+
+@test
+fn test_sanitize_shell_allows_safe_and_rejects_metacharacters() {
+    let safe = Tainted.new("build/app-1.2.3_x86=ok:1".to_text(), "arg:target".to_text());
+    assert_eq(safe.sanitize_shell().unwrap(), "build/app-1.2.3_x86=ok:1");
+
+    let injected = Tainted.new("foo; rm -rf /".to_text(), "flag:--script".to_text());
+    match injected.sanitize_shell() {
+        Result.Err(msg) => assert(msg.contains(&"flag:--script")),
+        Result.Ok(_) => panic("expected shell injection rejection"),
+    }
+
+    let subshell = Tainted.new("$(whoami)".to_text(), "arg:cmd".to_text());
+    assert(subshell.sanitize_shell().is_err());
+}
+
+@test
+fn test_quote_shell_and_sanitize_filename() {
+    let quoted = Tainted.new("it's a file".to_text(), "flag:--note".to_text()).quote_shell();
+    assert_eq(quoted, "'it'\\''s a file'");
+
+    let plain_q = Tainted.new("hello world".to_text(), "arg:msg".to_text()).quote_shell();
+    assert_eq(plain_q, "'hello world'");
+
+    let ok_file = Tainted.new("reports/2026-01_audit.log".to_text(), "arg:file".to_text());
+    assert_eq(ok_file.sanitize_filename().unwrap(), "reports/2026-01_audit.log");
+
+    let bad_file = Tainted.new("bad file;name".to_text(), "arg:file".to_text());
+    assert(bad_file.sanitize_filename().is_err());
+}

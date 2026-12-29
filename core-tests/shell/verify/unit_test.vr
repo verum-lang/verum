@@ -1,0 +1,90 @@
+// =============================================================================
+// core-tests/shell/verify/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.verify`:
+//   * NonEmpty<T>, BoundedText (ShellEscape), EnvName, EnvValue
+//   * SemVerRef, PortNumber, HostName, S3Bucket, DeployConfig
+// =============================================================================
+
+mount core.prelude.*;
+mount core.shell.escape.{ShellEscape, ShellFlavour};
+mount core.shell.verify.{
+    NonEmpty, BoundedText, EnvName, EnvValue,
+    SemVerRef, PortNumber, HostName, S3Bucket, DeployConfig,
+};
+
+@test
+fn test_non_empty_and_bounded_text_and_port() {
+    let ne = NonEmpty.new("first".to_text());
+    assert_eq(ne.len(), 1);
+    assert_eq(*ne.first(), "first");
+    assert_eq(ne.into_list().len(), 1);
+
+    let empty_list: List<Text> = List.new();
+    assert(NonEmpty.from_list(empty_list).is_err());
+    let ok_ne = NonEmpty.from_list(List.from(["a".to_text(), "b".to_text()])).unwrap();
+    assert_eq(ok_ne.len(), 2);
+
+    let bt = BoundedText.parse("hello world".to_text(), 3, 20).unwrap();
+    assert_eq(*bt.as_text(), "hello world");
+    let quoted = bt.shell_quote(ShellFlavour.Posix);
+    assert(quoted.contains(&"hello world"));
+    assert(BoundedText.parse("hi".to_text(), 3, 20).is_err());
+    assert(BoundedText.parse("too-long-text-exceeds".to_text(), 1, 5).is_err());
+
+    let p = PortNumber.parse(8443).unwrap();
+    assert_eq(p.as_int(), 8443);
+    assert(PortNumber.parse(0).is_err());
+    assert(PortNumber.parse(65536).is_err());
+}
+
+@test
+fn test_env_semver_host_s3_and_deploy_config_validators() {
+    let en = EnvName.parse("APP_PORT_1".to_text()).unwrap();
+    assert_eq(*en.as_text(), "APP_PORT_1");
+    assert(EnvName.parse("1BAD".to_text()).is_err());
+    assert(EnvName.parse("BAD-NAME".to_text()).is_err());
+
+    let ev = EnvValue.parse("line1\nline2".to_text()).unwrap();
+    assert_eq(*ev.as_text(), "line1\nline2");
+
+    let sv = SemVerRef.parse("1.2.3-rc.1+build.9".to_text()).unwrap();
+    assert_eq(*sv.as_text(), "1.2.3-rc.1+build.9");
+    assert(SemVerRef.parse("not-a-semver".to_text()).is_err());
+
+    let hn = HostName.parse("api.verum-lang.org".to_text()).unwrap();
+    assert_eq(*hn.as_text(), "api.verum-lang.org");
+    assert(HostName.parse("-bad.host".to_text()).is_err());
+
+    let b = S3Bucket.parse("verum-assets-prod-1".to_text()).unwrap();
+    assert_eq(*b.as_text(), "verum-assets-prod-1");
+    assert(S3Bucket.parse("ab".to_text()).is_err());
+    assert(S3Bucket.parse("bad..dots".to_text()).is_err());
+    assert(S3Bucket.parse("UPPERCASE".to_text()).is_err());
+
+    let cfg = DeployConfig.parse(
+        "orders-api".to_text(),
+        "2.0.1".to_text(),
+        "prod".to_text(),
+        "k8s/orders.yaml".to_text(),
+        120,
+    ).unwrap();
+    assert_eq(cfg.timeout.as_int(), 120);
+    assert_eq(*cfg.version.as_text(), "2.0.1");
+
+    // Rejects non-YAML manifest path and out-of-range timeout
+    assert(DeployConfig.parse(
+        "orders-api".to_text(),
+        "2.0.1".to_text(),
+        "prod".to_text(),
+        "k8s/orders.json".to_text(),
+        120,
+    ).is_err());
+    assert(DeployConfig.parse(
+        "orders-api".to_text(),
+        "2.0.1".to_text(),
+        "prod".to_text(),
+        "k8s/orders.yaml".to_text(),
+        0,
+    ).is_err());
+}

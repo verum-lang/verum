@@ -1,0 +1,116 @@
+// =============================================================================
+// core-tests/cli/builder/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.builder`:
+//   * AppBuilder, ArgBuilder, FlagBuilder fluent construction
+//   * Subcommands, groups, examples, aliases, hidden, after_help, handlers
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.builder.{AppBuilder, ArgBuilder, FlagBuilder};
+mount core.cli.spec.{
+    CommandSpec, ArgGroup, Arity, Example, HandlerRef,
+    CompletionSource, InteractivePolicy,
+};
+mount core.cli.help.{render_help, HelpStyle};
+
+@test
+fn test_app_builder_root_and_subcommands() {
+    let deploy = AppBuilder.new("deploy".to_text(), "Deploy service".to_text())
+        .alias("d".to_text())
+        .arg(
+            ArgBuilder.new("env".to_text(), "Target environment".to_text())
+                .placeholder("ENV".to_text())
+                .default("staging".to_text())
+                .env("DEPLOY_ENV".to_text())
+                .completion(CompletionSource.Static(List.from(["dev".to_text(), "staging".to_text(), "prod".to_text()])))
+                .build()
+        )
+        .flag(
+            FlagBuilder.switch("dry-run".to_text(), "Preview without applying".to_text())
+                .short('n')
+                .negatable()
+                .build()
+        )
+        .handler(HandlerRef.NamedHandler("deploy_fn".to_text()))
+        .build();
+
+    let spec: CommandSpec = AppBuilder.new("ops".to_text(), "Operations CLI".to_text())
+        .version("2.1.0".to_text())
+        .long_about("Manage deployments and clusters.".to_text())
+        .author("Verum Team".to_text())
+        .flag(
+            FlagBuilder.switch("verbose".to_text(), "Verbose logging".to_text())
+                .short('v')
+                .persistent()
+                .counter()
+                .build()
+        )
+        .flag(
+            FlagBuilder.value("format".to_text(), "Output format".to_text())
+                .short('f')
+                .default("text".to_text())
+                .env("OPS_FORMAT".to_text())
+                .config("output.format".to_text())
+                .build()
+        )
+        .flag(
+            FlagBuilder.switch("json".to_text(), "JSON shorthand".to_text())
+                .conflicts_with("format".to_text())
+                .build()
+        )
+        .group(ArgGroup.exclusive("fmt".to_text(), List.from(["format".to_text(), "json".to_text()])))
+        .example(Example.new("ops deploy prod".to_text(), "Deploy to production".to_text()))
+        .after_help("See docs for details.".to_text())
+        .require_subcommand()
+        .subcommand(deploy)
+        .build();
+
+    let names = spec.long_names();
+    assert_eq(names.len(), 3);
+    assert(spec.find_flag_long(&"verbose".to_text()) is Maybe.Some(_));
+    assert(spec.find_flag_short('v') is Maybe.Some(_));
+    assert(spec.find_flag_short('f') is Maybe.Some(_));
+    assert(spec.find_flag_short('z') is Maybe.None);
+
+    let sub_names = spec.subcommand_names();
+    assert(sub_names.len() >= 1);
+    assert_eq(sub_names[0], "deploy");
+    let k_deploy = "deploy".to_text();
+    let sc = spec.find_subcommand(&k_deploy).unwrap();
+    assert(sc.find_flag_long(&"dry-run".to_text()) is Maybe.Some(_));
+    assert(sc.find_flag_short('n') is Maybe.Some(_));
+
+    let help = render_help(&spec, &HelpStyle.plain());
+    assert(help.contains(&"ops"));
+    assert(help.contains(&"deploy"));
+    assert(help.contains(&"--verbose"));
+    assert(help.contains(&"See docs for details."));
+}
+
+@test
+fn test_arg_and_flag_builder_arities_and_modifiers() {
+    let opt_arg = ArgBuilder.new("file".to_text(), "Input file".to_text())
+        .optional()
+        .hidden()
+        .interactive(InteractivePolicy.Never)
+        .build();
+    let var_arg = ArgBuilder.new("paths".to_text(), "Multiple paths".to_text())
+        .variadic()
+        .build();
+    let rep_flag = FlagBuilder.value("tag".to_text(), "Repeatable tag".to_text())
+        .short('t')
+        .repeated()
+        .requires("verbose".to_text())
+        .build();
+
+    let spec = AppBuilder.new("tool".to_text(), "Modifier check".to_text())
+        .arg(opt_arg)
+        .arg(var_arg)
+        .flag(rep_flag)
+        .build();
+    assert(spec.find_flag_long(&"tag".to_text()) is Maybe.Some(_));
+    assert(spec.find_flag_short('t') is Maybe.Some(_));
+    assert(Arity.AtLeast(1).is_required());
+    assert(!Arity.optional().is_required());
+}

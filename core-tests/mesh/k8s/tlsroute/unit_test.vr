@@ -1,0 +1,105 @@
+// =============================================================================
+// core-tests/mesh/k8s/tlsroute/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.mesh.k8s.tlsroute`:
+//   * TLSRoute, TlsRouteRule, TlsBackendRef construction and field preservation
+//   * Multi-rule / multi-backend weighting, SNI hostnames, and Maybe fields
+//   * ParentReference attachment to Gateway listeners
+// =============================================================================
+
+mount core.prelude.*;
+mount core.mesh.k8s.tlsroute.{TLSRoute, TlsRouteRule, TlsBackendRef};
+mount core.mesh.k8s.httproute.ParentReference;
+
+@test
+fn test_tlsroute_construction_and_fields() {
+    let parent = ParentReference {
+        group: "gateway.networking.k8s.io".to_text(),
+        kind: "Gateway".to_text(),
+        namespace: Maybe.Some("edge".to_text()),
+        name: "ingress-gw".to_text(),
+        section_name: Maybe.Some("tls-443".to_text()),
+        port: Maybe.Some(443_u16),
+    };
+    let backend_primary = TlsBackendRef {
+        group: "".to_text(),
+        kind: "Service".to_text(),
+        name: "payments-tls".to_text(),
+        namespace: Maybe.Some("payments".to_text()),
+        port: Maybe.Some(8443_u16),
+        weight: 90_u32,
+    };
+    let backend_canary = TlsBackendRef {
+        group: "".to_text(),
+        kind: "Service".to_text(),
+        name: "payments-tls-canary".to_text(),
+        namespace: Maybe.None,
+        port: Maybe.Some(8443_u16),
+        weight: 10_u32,
+    };
+    let rule = TlsRouteRule {
+        name: Maybe.Some("primary".to_text()),
+        backend_refs: List.from([backend_primary, backend_canary]),
+    };
+    let route = TLSRoute {
+        name: "payments-sni".to_text(),
+        namespace: "payments".to_text(),
+        parent_refs: List.from([parent]),
+        hostnames: List.from(["pay.example.com".to_text(), "checkout.example.com".to_text()]),
+        rules: List.from([rule]),
+    };
+
+    assert_eq(route.name, "payments-sni");
+    assert_eq(route.namespace, "payments");
+    assert_eq(route.parent_refs.len(), 1);
+    assert_eq(route.parent_refs[0].name, "ingress-gw");
+    assert_eq(route.hostnames.len(), 2);
+    assert_eq(route.hostnames[0], "pay.example.com");
+    assert_eq(route.hostnames[1], "checkout.example.com");
+    assert_eq(route.rules.len(), 1);
+    assert_eq(route.rules[0].backend_refs.len(), 2);
+    assert_eq(route.rules[0].backend_refs[0].name, "payments-tls");
+    assert_eq(route.rules[0].backend_refs[0].weight, 90_u32);
+    assert_eq(route.rules[0].backend_refs[1].name, "payments-tls-canary");
+    assert_eq(route.rules[0].backend_refs[1].weight, 10_u32);
+}
+
+@test
+fn test_tlsroute_optional_fields_and_multiple_rules() {
+    let backend = TlsBackendRef {
+        group: "mesh.example.io".to_text(),
+        kind: "Backend".to_text(),
+        name: "vault-tls".to_text(),
+        namespace: Maybe.None,
+        port: Maybe.None,
+        weight: 1_u32,
+    };
+    let unnamed_rule = TlsRouteRule {
+        name: Maybe.None,
+        backend_refs: List.from([backend]),
+    };
+    let empty_rule = TlsRouteRule {
+        name: Maybe.Some("fallback".to_text()),
+        backend_refs: List.new(),
+    };
+    let route = TLSRoute {
+        name: "vault-passthrough".to_text(),
+        namespace: "security".to_text(),
+        parent_refs: List.new(),
+        hostnames: List.from(["*.vault.internal".to_text()]),
+        rules: List.from([unnamed_rule, empty_rule]),
+    };
+
+    assert_eq(route.parent_refs.len(), 0);
+    assert_eq(route.rules.len(), 2);
+    assert(route.rules[0].name is Maybe.None);
+    assert(route.rules[0].backend_refs[0].namespace is Maybe.None);
+    assert(route.rules[0].backend_refs[0].port is Maybe.None);
+    assert_eq(route.rules[0].backend_refs[0].group, "mesh.example.io");
+    assert_eq(route.rules[0].backend_refs[0].kind, "Backend");
+    match &route.rules[1].name {
+        Maybe.Some(n) => assert_eq(*n, "fallback"),
+        Maybe.None => panic("expected rule name"),
+    }
+    assert_eq(route.rules[1].backend_refs.len(), 0);
+}

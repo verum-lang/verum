@@ -1,0 +1,53 @@
+// =============================================================================
+// core-tests/cli/runtime/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.runtime`, `core.cli.prelude`, and `core.cli.example`:
+//   * App.from_spec, .register, .with_help_style, .try_run
+//   * HandlerContext (.flag, .switch_set, .flag_value, .arg_value)
+//   * Subcommand dispatch, --help/--version short-circuit, core.cli.example.build_demo_app
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.prelude.*;
+mount core.cli.example.{build_demo_app, build_handler, deploy_handler};
+
+@test
+fn test_app_try_run_dispatches_handlers_and_short_circuits() {
+    // 1. Canonical worked example app from core.cli.example dispatches real handlers
+    let demo = build_demo_app().with_help_style(HelpStyle.plain());
+
+    let r_build = demo.try_run(List.from([
+        "mytool".to_text(),
+        "build".to_text(),
+        "app".to_text(),
+        "--release".to_text(),
+    ])).unwrap();
+    assert_eq(r_build.code(), 0);
+
+    let r_deploy = demo.try_run(List.from([
+        "mytool".to_text(),
+        "deploy".to_text(),
+        "--env=staging".to_text(),
+        "--dry-run".to_text(),
+    ])).unwrap();
+    assert_eq(r_deploy.code(), 0);
+
+    // 2. --help and --version short-circuit cleanly with ExitCode.Ok
+    let h = demo.try_run(List.from(["mytool".to_text(), "--help".to_text()])).unwrap();
+    assert_eq(h.code(), 0);
+    let v = demo.try_run(List.from(["mytool".to_text(), "--version".to_text()])).unwrap();
+    assert_eq(v.code(), 0);
+
+    // 3. Unknown flag surfaces Result.Err(ParseError)
+    assert(demo.try_run(List.from(["mytool".to_text(), "--does-not-exist".to_text()])).is_err());
+
+    // 4. Custom App via AppBuilder + core.cli.prelude parses & short-circuits cleanly
+    let spec = AppBuilder.new("wave".to_text(), "Wave tool".to_text())
+        .version("0.2.0".to_text())
+        .arg(ArgSpec.optional("target".to_text(), "Target name".to_text()))
+        .flag(FlagSpec.switch("release".to_text(), "Release".to_text()))
+        .build();
+    let app = App.from_spec(spec).with_help_style(HelpStyle.plain());
+    let r = app.try_run(List.from(["wave".to_text(), "core".to_text(), "--release".to_text()])).unwrap();
+    assert_eq(r.code(), 0);
+}

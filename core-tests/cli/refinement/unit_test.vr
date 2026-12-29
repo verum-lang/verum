@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/cli/refinement/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.refinement`:
+//   * PredicateRegistry, validate_value
+//   * validate_int_range, validate_float_range, validate_text_length, validate_one_of
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.refinement.{
+    PredicateRegistry, validate_value,
+    validate_int_range, validate_float_range, validate_text_length, validate_one_of,
+};
+
+@test
+fn test_builtin_range_length_and_enum_validators() {
+    assert(validate_int_range(&"8080".to_text(), 1, 65535).is_ok());
+    assert(validate_int_range(&"0".to_text(), 1, 65535).is_err());
+    assert(validate_int_range(&"70000".to_text(), 1, 65535).is_err());
+    assert(validate_int_range(&"abc".to_text(), 1, 65535).is_err());
+
+    assert(validate_float_range(&"0.5".to_text(), 0.0, 1.0).is_ok());
+    assert(validate_float_range(&"-0.1".to_text(), 0.0, 1.0).is_err());
+    assert(validate_float_range(&"1.5".to_text(), 0.0, 1.0).is_err());
+    assert(validate_float_range(&"nan?".to_text(), 0.0, 1.0).is_err());
+
+    assert(validate_text_length(&"verum".to_text(), 3, 10).is_ok());
+    assert(validate_text_length(&"hi".to_text(), 3, 10).is_err());
+    assert(validate_text_length(&"way-too-long-string".to_text(), 3, 10).is_err());
+
+    let allowed = List.from(["json".to_text(), "toml".to_text(), "yaml".to_text()]);
+    assert(validate_one_of(&"toml".to_text(), &allowed).is_ok());
+    assert(validate_one_of(&"xml".to_text(), &allowed).is_err());
+}
+
+@test
+fn test_predicate_registry_and_validate_value() {
+    let reg = PredicateRegistry.new();
+    assert(reg.lookup(&"unknown".to_text()) is Maybe.None);
+
+    // No refinement passes through cleanly
+    assert(validate_value(&"port".to_text(), &"anything".to_text(), &Maybe.None, &reg).is_ok());
+}

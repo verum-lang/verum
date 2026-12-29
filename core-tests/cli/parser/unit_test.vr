@@ -1,0 +1,117 @@
+// =============================================================================
+// core-tests/cli/parser/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.parser`:
+//   * parse_argv GNU-getopt rules (--flag=val, -fval, -abc bundling, --no-flag,
+//     -- trailing sentinel, --help/-h, --version/-V, Levenshtein did-you-mean)
+//   * Combinator API (arg, flag, Parser.parse, Parser.describe, ParseStep)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.builder.{AppBuilder, FlagBuilder};
+mount core.cli.spec.{ArgSpec, FlagSpec};
+mount core.cli.parser.{
+    parse_argv, ParseStep, arg, flag, Parser,
+};
+mount core.cli.error.ExitCode;
+
+@test
+fn test_parse_argv_long_short_bundled_negated_and_trailing() {
+    let spec = AppBuilder.new("tool".to_text(), "Test CLI".to_text())
+        .version("1.0.0".to_text())
+        .arg(ArgSpec.required("input".to_text(), "Input path".to_text()))
+        .flag(FlagBuilder.value("mode".to_text(), "Mode".to_text()).short('m').build())
+        .flag(FlagBuilder.switch("alpha".to_text(), "Alpha".to_text()).short('a').build())
+        .flag(FlagBuilder.switch("beta".to_text(), "Beta".to_text()).short('b').build())
+        .flag(FlagBuilder.switch("color".to_text(), "Color".to_text()).negatable().build())
+        .build();
+
+    let argv = List.from([
+        "tool".to_text(),
+        "-ab".to_text(),
+        "--mode=λ=x".to_text(),
+        "--no-color".to_text(),
+        "data.vr".to_text(),
+        "--".to_text(),
+        "--raw-arg".to_text(),
+        "-z".to_text(),
+    ]);
+    let outcome = parse_argv(&spec, argv).unwrap();
+    assert(!outcome.help_requested());
+    assert(!outcome.version_requested());
+    assert_eq(outcome.command_path().len(), 1);
+    assert_eq(outcome.command_path()[0], "tool");
+    assert_eq(outcome.trailing().len(), 2);
+    assert_eq(outcome.trailing()[0], "--raw-arg");
+    assert_eq(outcome.trailing()[1], "-z");
+}
+
+@test
+fn test_parse_argv_help_version_and_unknown_flag_diagnostics() {
+    let spec = AppBuilder.new("tool".to_text(), "Test CLI".to_text())
+        .version("1.0.0".to_text())
+        .arg(ArgSpec.optional("name".to_text(), "Name".to_text()))
+        .flag(FlagSpec.switch("color".to_text(), "Color".to_text()))
+        .build();
+
+    let h = parse_argv(&spec, List.from(["tool".to_text(), "--help".to_text()])).unwrap();
+    assert(h.help_requested());
+
+    let v = parse_argv(&spec, List.from(["tool".to_text(), "-V".to_text()])).unwrap();
+    assert(v.version_requested());
+
+    match parse_argv(&spec, List.from(["tool".to_text(), "--colour".to_text(), "x".to_text()])) {
+        Result.Err(err) => {
+            assert_eq(err.exit_code().code(), ExitCode.Usage.code());
+            assert(err.diagnostics().len() >= 1);
+        }
+        Result.Ok(_) => panic("expected UnknownFlag for --colour"),
+    }
+
+    // Missing required argument produces Usage exit code
+    let strict_spec = AppBuilder.new("req".to_text(), "Requires arg".to_text())
+        .arg(ArgSpec.required("file".to_text(), "File".to_text()))
+        .build();
+    match parse_argv(&strict_spec, List.from(["req".to_text()])) {
+        Result.Err(err) => assert_eq(err.exit_code().code(), ExitCode.Usage.code()),
+        Result.Ok(_) => panic("expected MissingRequired error"),
+    }
+}
+
+@test
+fn test_combinator_parsers_arg_and_flag() {
+    let tokens = List.from(["--count".to_text(), "3".to_text(), "a".to_text(), "--mode=fast".to_text()]);
+    let p_flag = flag(FlagBuilder.value("count".to_text(), "Count".to_text()).build());
+    let p_mode = flag(FlagBuilder.value("mode".to_text(), "Mode".to_text()).build());
+    let p_arg = arg(ArgSpec.required("item".to_text(), "Item".to_text()));
+
+    match p_flag.parse(tokens.as_slice(), 0) {
+        ParseStep.Matched { value, next } => {
+            assert_eq(value, "3");
+            assert_eq(next, 2);
+
+            // Mismatch when looking for --mode at positional token "a"
+            assert(p_mode.parse(tokens.as_slice(), next) is ParseStep.Mismatch(_));
+
+            match p_arg.parse(tokens.as_slice(), next) {
+                ParseStep.Matched { value: item, next: next2 } => {
+                    assert_eq(item, "a");
+                    assert_eq(next2, 3);
+                    match p_mode.parse(tokens.as_slice(), next2) {
+                        ParseStep.Matched { value: m, next: end_idx } => {
+                            assert_eq(m, "fast");
+                            assert_eq(end_idx, 4);
+                        }
+                        _ => panic("expected --mode=fast to match"),
+                    }
+                }
+                _ => panic("expected positional arg 'a' to match"),
+            }
+        }
+        _ => panic("expected --count 3 to match"),
+    }
+
+    // Missing value at end of tokens commits as Failed
+    let dangling = List.from(["--count".to_text()]);
+    assert(p_flag.parse(dangling.as_slice(), 0) is ParseStep.Failed(_));
+}

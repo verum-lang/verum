@@ -1,0 +1,77 @@
+// =============================================================================
+// core-tests/action/enactments/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.action.enactments`:
+//   * primitive_enact, identity_enact, compose, enact_then, enact_par
+//   * activation, activation_iterate, AUTOPOIETIC_THRESHOLD, is_autopoietic
+//   * alpha ⊣ epsilon adjunction (epsilon, alpha_of, is_adjoint, round-trip witnesses)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.primitives.Primitive;
+mount core.action.articulation.{primitive_articulation, raw_actic_articulation, is_raw_actic, articulation_eq};
+mount core.action.enactments.{
+    Enactment, primitive_enact, identity_enact,
+    compose, enact_then, enact_par,
+    activation, activation_iterate, AUTOPOIETIC_THRESHOLD, is_autopoietic,
+    epsilon, alpha_of, is_adjoint,
+    alpha_epsilon_alpha_roundtrip, epsilon_alpha_epsilon_roundtrip_for_auto_induced,
+};
+
+@test
+fn test_identity_primitive_and_composition() {
+    let id = identity_enact();
+    assert_eq(id.step_count(), 0);
+    assert_eq(id.activation_rank(), 0);
+    assert(id.step(0) is Maybe.None);
+    assert(is_raw_actic(alpha_of(id.clone())));
+
+    let e_obs = primitive_enact(Primitive.EpsilonObserve);
+    let e_prv = primitive_enact(Primitive.EpsilonProve);
+    assert_eq(e_obs.step_count(), 1);
+    assert(e_obs.step(0) is Maybe.Some(Primitive.EpsilonObserve));
+
+    // Actic identity absorbs into articulated enactment
+    let left_id = compose(id.clone(), e_obs.clone());
+    assert_eq(left_id.step_count(), 1);
+    assert(articulation_eq(alpha_of(left_id), primitive_articulation(Primitive.EpsilonObserve)));
+
+    let seq = enact_then(e_obs.clone(), e_prv.clone());
+    assert_eq(seq.step_count(), 2);
+    assert(seq.step(0) is Maybe.Some(Primitive.EpsilonObserve));
+    assert(seq.step(1) is Maybe.Some(Primitive.EpsilonProve));
+
+    let par = enact_par(e_obs, e_prv);
+    assert_eq(par.step_count(), 2);
+}
+
+@test
+fn test_activation_rank_and_autopoietic_threshold() {
+    let base = primitive_enact(Primitive.EpsilonConstruct);
+    assert_eq(base.activation_rank(), 0);
+    assert(!is_autopoietic(base.clone()));
+
+    let once = activation(base.clone());
+    assert_eq(once.activation_rank(), 1);
+
+    let unchanged = activation_iterate(base.clone(), 0);
+    assert_eq(unchanged.activation_rank(), 0);
+
+    let just_below = activation_iterate(base.clone(), AUTOPOIETIC_THRESHOLD - 1);
+    assert(!is_autopoietic(just_below));
+
+    let at_threshold = activation_iterate(base, AUTOPOIETIC_THRESHOLD);
+    assert(is_autopoietic(at_threshold));
+}
+
+@test
+fn test_alpha_epsilon_adjunction_roundtrips() {
+    let art = primitive_articulation(Primitive.EpsilonProve);
+    let self_en = epsilon(art.clone());
+    assert_eq(self_en.step_count(), 0);
+    assert_eq(self_en.activation_rank(), 0);
+    assert(is_adjoint(art.clone(), self_en.clone()));
+    assert(alpha_epsilon_alpha_roundtrip(art));
+    assert(epsilon_alpha_epsilon_roundtrip_for_auto_induced(self_en));
+    assert(alpha_epsilon_alpha_roundtrip(raw_actic_articulation()));
+}

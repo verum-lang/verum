@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/cli/json_schema/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.json_schema`:
+//   * render (pretty JSON) and render_compact (single-line JSON)
+//   * Both outputs parse cleanly via `core.encoding.json.parse`
+// =============================================================================
+
+mount core.prelude.*;
+mount core.cli.builder.{AppBuilder, ArgBuilder, FlagBuilder};
+mount core.cli.spec.ArgGroup;
+mount core.cli.json_schema.{render, render_compact};
+mount core.encoding.json.{parse as json_parse, JsonValue};
+
+@test
+fn test_json_schema_render_and_compact_emit_valid_json() {
+    let sub = AppBuilder.new("run".to_text(), "Execute script".to_text())
+        .alias("r".to_text())
+        .arg(
+            ArgBuilder.new("script".to_text(), "Script file".to_text())
+                .placeholder("PATH".to_text())
+                .build()
+        )
+        .build();
+
+    let spec = AppBuilder.new("vtool".to_text(), "Verum CLI tool".to_text())
+        .version("1.2.3".to_text())
+        .author("Verum".to_text())
+        .long_about("Extended tool description.".to_text())
+        .flag(
+            FlagBuilder.value("port".to_text(), "Listen port".to_text())
+                .short('p')
+                .env("VTOOL_PORT".to_text())
+                .refinement("1 <= port <= 65535".to_text())
+                .build()
+        )
+        .flag(FlagBuilder.switch("quiet".to_text(), "Quiet output".to_text()).short('q').build())
+        .group(ArgGroup.exclusive("mode".to_text(), List.from(["port".to_text(), "quiet".to_text()])))
+        .subcommand(sub)
+        .build();
+
+    let pretty = render(&spec);
+    assert(pretty.contains(&"\"name\": \"vtool\""));
+    assert(pretty.contains(&"\"version\": \"1.2.3\""));
+    assert(pretty.contains(&"\"VTOOL_PORT\""));
+    assert(pretty.contains(&"\"run\""));
+
+    // Pretty output is valid JSON
+    let parsed_pretty = json_parse(&pretty).unwrap();
+    assert(parsed_pretty is JsonValue.JsonObject(_));
+
+    // Compact output is single-line valid JSON
+    let compact = render_compact(&spec);
+    assert(!compact.contains(&"\n"));
+    assert(compact.contains(&"\"vtool\""));
+    let parsed_compact = json_parse(&compact).unwrap();
+    assert(parsed_compact is JsonValue.JsonObject(_));
+}
