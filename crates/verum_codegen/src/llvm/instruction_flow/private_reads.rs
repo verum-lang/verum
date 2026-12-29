@@ -262,6 +262,9 @@ impl State {
             | I::TryBegin { .. }
             | I::TryEnd
             | I::DropTyped { .. } => {}
+            // Operand roles below invalidate any referenced owner and kill
+            // the destination. The conversion proves no new index fact.
+            _ if Operands::scalar_conversion(op).is_some() => {}
             // A decoded unrelated instruction may still be a barrier. Preserve
             // the address history only, so later fresh allocations can start.
             _ => {

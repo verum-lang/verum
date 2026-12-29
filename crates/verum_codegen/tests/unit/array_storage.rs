@@ -2161,6 +2161,52 @@ fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
 }
 
 #[test]
+fn signed_float_conversion_preserves_only_disjoint_loop_storage() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{bytecode, instruction::{Instruction as I, RegRange}};
+
+    let module = VbcModule::new("float_loop_storage".into());
+    let table = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
+    // A separate call clears straight-line facts. The local List must still
+    // reach Len through the backedge, even when the conversion is in-place.
+    for (dst, src, admitted) in [(10, 7, true), (7, 7, true), (10, 4, false), (4, 7, false)] {
+        let body = [
+            I::Call { dst: Reg(1), func_id: 42, args: RegRange::new(Reg(0), 0) },
+            I::Mov { dst: Reg(2), src: Reg(1) },
+            I::LoadI { dst: Reg(0), value: 4 },
+            I::LoadI { dst: Reg(8), value: 0 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![9, 0, 8] },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: vec![3, 0] },
+            I::Mov { dst: Reg(4), src: Reg(3) },
+            I::Call { dst: Reg(6), func_id: 8, args: RegRange::new(Reg(0), 0) },
+            I::Len { dst: Reg(7), arr: Reg(4), type_hint: 1 },
+            I::CvtIF { dst: Reg(dst), src: Reg(src) },
+            I::JmpIf { cond: Reg(6), offset: -2 },
+            I::RetV,
+        ];
+        let mut wire = Default::default();
+        bytecode::encode_instructions_with_fixup(&body, &mut wire);
+        let decoded = bytecode::decode_relocatable(&wire).unwrap();
+        for ops in [body.as_slice(), decoded.as_slice()] {
+            let flow = InstructionFlow::build(&module, ops).unwrap();
+            let mut storage = ArrayStorage::for_body(ops, &[]);
+            let mut inputs = ContainerInputs::new();
+            storage.classify_inputs(&flow, ops, &[], &mut inputs, None, |id, arity| {
+                (id == 42 && arity == 0).then_some(SelectedContainer::FreshPacked(table))
+            }).unwrap();
+            assert_eq!(inputs.get(&8).copied(),
+                admitted.then_some((Reg(4), Some(ArrayResultFact::List))), "{ops:?}");
+            let result = storage.call_result(Reg(1), Some(table));
+            if admitted {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(LlvmLoweringError::UnprovenArrayStorage(_))), "{ops:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::{

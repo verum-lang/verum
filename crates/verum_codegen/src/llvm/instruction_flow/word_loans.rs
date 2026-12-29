@@ -30,7 +30,6 @@ fn disjoint(op: &I, protected: &Set<Reg>) -> bool {
             !protected.contains(cond)
         }
         I::JmpCmp { a, b, .. } => !protected.contains(a) && !protected.contains(b),
-        I::CvtFI { dst, src, .. } => !protected.contains(dst) && !protected.contains(src),
         I::SetE { arr, .. } | I::GetE { arr, .. } if protected.contains(arr) => false,
         I::LoadI { .. }
         | I::LoadSmallI { .. }
@@ -62,7 +61,8 @@ fn disjoint(op: &I, protected: &Set<Reg>) -> bool {
         | I::Ref { .. } => {
             Operands::decode(op).is_some_and(|roles| roles.preserves_slice_parameters(protected))
         }
-        _ => false,
+        _ => Operands::scalar_conversion(op)
+            .is_some_and(|(dst, src)| !protected.contains(&dst) && !protected.contains(&src)),
     }
 }
 

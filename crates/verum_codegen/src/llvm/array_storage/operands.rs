@@ -28,6 +28,21 @@ pub(in crate::llvm) struct Operands {
 }
 
 impl Operands {
+    /// The source is consumed before the destination is overwritten, even
+    /// in place. No scalar conversion forwards a storage identity.
+    pub(in crate::llvm) fn scalar_conversion(op: &I) -> Maybe<(Reg, Reg)> {
+        match *op {
+            I::CvtIF { dst, src }
+            | I::CvtFI { dst, src, .. }
+            | I::CvtIC { dst, src }
+            | I::CvtCI { dst, src }
+            | I::CvtBI { dst, src }
+            | I::CvtToF { dst, src }
+            | I::CvtToI { dst, src } => Some((dst, src)),
+            _ => None,
+        }
+    }
+
     pub(in crate::llvm) fn float_truncation(op: &I) -> Maybe<(Reg, Reg)> {
         let I::ArithExtended { sub_op, operands } = op else { return None };
         if *sub_op != ArithSubOpcode::FptruncF.to_byte() {
@@ -191,14 +206,13 @@ impl Operands {
                 escapes.push(*task);
                 Overwrite(*dst)
             }
-            I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
-            I::CloneTyped { dst, src, .. }
+            I::Exp10 { dst, src, .. }
+            | I::ScalarBitcast { dst, src, .. }
+            | I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
             | I::UnaryF { dst, src, .. }
             | I::Not { dst, src }
-            | I::CvtBI { dst, src }
-            | I::IterNew { dst, iterable: src }
-            | I::CvtToI { dst, src } => {
+            | I::IterNew { dst, iterable: src } => {
                 escapes.push(*src);
                 Overwrite(*dst)
             }
@@ -398,7 +412,11 @@ impl Operands {
             | I::Ret { .. }
             | I::RetV
             | I::Nop => None,
-            _ => return Option::None,
+            _ => {
+                let (dst, src) = Self::scalar_conversion(op)?;
+                escapes.push(src);
+                Overwrite(dst)
+            }
         };
         result.escapes = escapes;
         Some(result)

@@ -4051,6 +4051,67 @@ fn immutable_slice_moves_keep_their_abi_only_when_all_origins_agree() {
 }
 
 #[test]
+fn returned_repetition_requires_both_conversion_operands_to_be_disjoint() {
+    use verum_vbc::{
+        TypeId, TypeRef,
+        instruction::{FloatToIntMode, UnaryIntOp},
+    };
+
+    let module = VbcModule::new("conversion_loan".into());
+    let list = Reg(2);
+    let owner = Reg(6);
+    // r0 is the incoming scalar and r1 selects the branch. Both the builder
+    // and the handed-off owner remain protected on either arm of the join.
+    let inspect = |conversion| {
+        let body = [
+            I::LoadI { dst: Reg(7), value: 3 },
+            I::NewList { dst: list, capacity_hint: 3 },
+            I::LoadI { dst: Reg(3), value: 7 },
+            I::Mov { dst: Reg(4), src: Reg(3) },
+            I::LoadI { dst: Reg(3), value: 0 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(7) },
+            I::JmpNot { cond: Reg(5), offset: 5 },
+            I::CloneTyped {
+                dst: Reg(5),
+                src: Reg(4),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+            I::ListPush { list, val: Reg(5) },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+            I::Jmp { offset: -5 },
+            I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::INT) },
+            I::Mov { dst: owner, src: list },
+            I::JmpIf { cond: Reg(1), offset: 2 },
+            conversion,
+            I::Ret { value: owner },
+        ];
+        InstructionFlow::build(&module, &body)
+            .unwrap()
+            .returned_repeated_list(&module, &body, TypeId::INT, 3)
+    };
+    let conversions = |dst, src| [
+        I::CvtIF { dst, src },
+        I::CvtFI { dst, src, mode: FloatToIntMode::Trunc },
+        I::CvtIC { dst, src },
+        I::CvtCI { dst, src },
+        I::CvtBI { dst, src },
+        I::CvtToI { dst, src },
+        I::CvtToF { dst, src },
+    ];
+    for op in conversions(Reg(8), Reg(0)) {
+        assert_eq!(inspect(op.clone()), Some(Default::default()), "{op:?}");
+    }
+    for protected in [list, owner] {
+        for op in conversions(Reg(8), protected)
+            .into_iter()
+            .chain(conversions(protected, Reg(0)))
+        {
+            assert_eq!(inspect(op.clone()), None, "{op:?}");
+        }
+    }
+}
+
+#[test]
 fn float_arithmetic_preserves_only_independent_array_carriers_at_a_join() {
     use verum_vbc::{
         TypeId, TypeRef, array_storage::ArrayResultFact as Fact, instruction::BinaryFloatOp,
