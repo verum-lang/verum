@@ -607,11 +607,23 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
+        InlineSequenceId::BytesFindByte if args.len() == 4 => {
+            e.emit(Instruction::MemExtended {
+                sub_op: crate::instruction::MemSubOpcode::BytesFindByte.to_byte(),
+                operands: extended_operands(dest, args),
+            });
+        }
+        InlineSequenceId::BytesCmp if args.len() == 6 => {
+            e.emit(Instruction::MemExtended {
+                sub_op: crate::instruction::MemSubOpcode::BytesCmp.to_byte(),
+                operands: extended_operands(dest, args),
+            });
+        }
         InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset => {
             let Some(operations) = byte_span_instructions(seq, dest, args) else { return false };
             for operation in operations { e.emit(operation); }
         }
-        InlineSequenceId::Memcmp if args.len() >= 3 => {
+        InlineSequenceId::Memcmp | InlineSequenceId::MemcmpBytes if args.len() >= 3 => {
             let mut operands = Vec::<u8>::new();
             crate::encoding::encode_reg(dest, &mut operands);
             crate::encoding::encode_reg(args[0], &mut operands);

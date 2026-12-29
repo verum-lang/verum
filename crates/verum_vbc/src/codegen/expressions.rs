@@ -41296,6 +41296,38 @@ impl VbcCodegen {
                 }
                 self.ctx.emit(Instruction::LoadUnit { dst: dest });
             }
+            InlineSequenceId::BytesFindByte => {
+                if args.len() != 4 {
+                    return Err(CodegenError::internal(
+                        "bytes_find_byte requires (haystack, start, len, needle)",
+                    ));
+                }
+                let mut operands = Vec::<u8>::new();
+                Self::write_reg(&mut operands, dest.0);
+                for arg in args {
+                    Self::write_reg(&mut operands, arg.0);
+                }
+                self.ctx.emit(Instruction::MemExtended {
+                    sub_op: crate::instruction::MemSubOpcode::BytesFindByte.to_byte(),
+                    operands,
+                });
+            }
+            InlineSequenceId::BytesCmp => {
+                if args.len() != 6 {
+                    return Err(CodegenError::internal(
+                        "bytes_cmp requires (lhs, lhs_start, lhs_len, rhs, rhs_start, rhs_len)",
+                    ));
+                }
+                let mut operands = Vec::<u8>::new();
+                Self::write_reg(&mut operands, dest.0);
+                for arg in args {
+                    Self::write_reg(&mut operands, arg.0);
+                }
+                self.ctx.emit(Instruction::MemExtended {
+                    sub_op: crate::instruction::MemSubOpcode::BytesCmp.to_byte(),
+                    operands,
+                });
+            }
             InlineSequenceId::Memcmp => {
                 // Format: dst:reg, ptr1:reg, ptr2:reg, size:reg
                 // Returns: i64 comparison result

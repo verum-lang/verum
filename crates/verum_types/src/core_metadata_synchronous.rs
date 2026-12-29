@@ -667,6 +667,68 @@ fn local_register_query(register_count: u16, instruction: &Instruction) -> bool 
             ) => (operands, 2),
         Instruction::MemExtended { sub_op, operands }
             if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::PtrIsNull) => (operands, 2),
+        Instruction::MemExtended { sub_op, operands }
+            if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::BytesFindByte) =>
+        {
+            use verum_vbc::intrinsics::registry::{
+                CodegenStrategy, INTRINSIC_REGISTRY, InlineSequenceId, IntrinsicCallBound,
+                OpcodeType,
+            };
+            use verum_vbc::TypeId;
+            let Some(op) = INTRINSIC_REGISTRY.lookup("bytes_find_byte") else {
+                return false;
+            };
+            if !matches!(op.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte))
+                || op.call_bound() != IntrinsicCallBound::Synchronous
+                || !matches!(
+                    op.opcode_signature(),
+                    Some((
+                        [
+                            OpcodeType::ByteSlice,
+                            OpcodeType::Scalar(TypeId::INT),
+                            OpcodeType::Scalar(TypeId::INT),
+                            OpcodeType::Scalar(TypeId::BYTE),
+                        ],
+                        OpcodeType::Scalar(TypeId::INT),
+                    ))
+                )
+            {
+                return false;
+            }
+            (operands, 5)
+        }
+        Instruction::MemExtended { sub_op, operands }
+            if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::BytesCmp) =>
+        {
+            use verum_vbc::intrinsics::registry::{
+                CodegenStrategy, INTRINSIC_REGISTRY, InlineSequenceId, IntrinsicCallBound,
+                OpcodeType,
+            };
+            use verum_vbc::TypeId;
+            let Some(op) = INTRINSIC_REGISTRY.lookup("bytes_cmp") else {
+                return false;
+            };
+            if !matches!(op.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp))
+                || op.call_bound() != IntrinsicCallBound::Synchronous
+                || !matches!(
+                    op.opcode_signature(),
+                    Some((
+                        [
+                            OpcodeType::ByteSlice,
+                            OpcodeType::Scalar(TypeId::INT),
+                            OpcodeType::Scalar(TypeId::INT),
+                            OpcodeType::ByteSlice,
+                            OpcodeType::Scalar(TypeId::INT),
+                            OpcodeType::Scalar(TypeId::INT),
+                        ],
+                        OpcodeType::Scalar(TypeId::INT),
+                    ))
+                )
+            {
+                return false;
+            }
+            (operands, 7)
+        }
         Instruction::SysExtended { sub_op, operands }
             if matches!(
                 SysSubOpcode::from_byte(*sub_op),

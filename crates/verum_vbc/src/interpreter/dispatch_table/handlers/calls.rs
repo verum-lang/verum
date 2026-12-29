@@ -1781,6 +1781,30 @@ fn try_dispatch_intrinsic_function(
                 return Ok(Some(Value::unit()));
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::BytesFindByte))
+            {
+                let haystack = state.registers.get(caller_base, args_start);
+                let start = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                let len = state.registers.get(caller_base, Reg(args_start.0 + 2));
+                let needle = state.registers.get(caller_base, Reg(args_start.0 + 3));
+                let index = super::byte_ops::eval_find_byte(state, haystack, start, len, needle)?;
+                return Ok(Some(Value::try_from_i64(index)?));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::BytesCmp))
+            {
+                let lhs = state.registers.get(caller_base, args_start);
+                let lhs_start = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                let lhs_len = state.registers.get(caller_base, Reg(args_start.0 + 2));
+                let rhs = state.registers.get(caller_base, Reg(args_start.0 + 3));
+                let rhs_start = state.registers.get(caller_base, Reg(args_start.0 + 4));
+                let rhs_len = state.registers.get(caller_base, Reg(args_start.0 + 5));
+                let ord = super::byte_ops::eval_cmp(
+                    state, lhs, lhs_start, lhs_len, rhs, rhs_start, rhs_len,
+                )?;
+                return Ok(Some(Value::try_from_i64(ord)?));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::TextTryZeroOwned))
             {
                 let receiver = state.registers.get(caller_base, args_start);

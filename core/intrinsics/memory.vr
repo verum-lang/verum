@@ -96,6 +96,31 @@ public fn memset(dst: &mut Byte, val: Byte, count: USize) { @intrinsic("memset",
 ///  instead.
 public fn memcmp(a: &Byte, b: &Byte, count: USize) -> Int { @intrinsic("memcmp", a, b, count) }
 
+/// Search the checked byte subrange `haystack[start .. start + len]` for the
+/// first byte equal to `needle`. Returns its absolute byte index in
+/// `start .. start + len`, or `-1` if absent.
+///
+/// Fails closed if `start < 0`, `len < 0`, `start + len > haystack.len()`,
+/// or the slice backing is unavailable.
+@intrinsic("bytes_find_byte")
+public fn bytes_find_byte(haystack: &[Byte], start: Int, len: Int, needle: Byte) -> Int;
+
+/// Lexicographically compare two checked unsigned byte subranges
+/// `lhs[lhs_start .. lhs_start + lhs_len]` and
+/// `rhs[rhs_start .. rhs_start + rhs_len]`. Returns `-1`, `0`, or `1`.
+///
+/// Overlapping slices are permitted. Fails closed if either subrange is out
+/// of bounds or its backing storage is unavailable.
+@intrinsic("bytes_cmp")
+public fn bytes_cmp(
+    lhs: &[Byte],
+    lhs_start: Int,
+    lhs_len: Int,
+    rhs: &[Byte],
+    rhs_start: Int,
+    rhs_len: Int,
+) -> Int;
+
 // =============================================================================
 // SECTION 2: Typed Memory Operations
 // =============================================================================

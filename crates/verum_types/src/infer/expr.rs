@@ -12874,6 +12874,35 @@ impl TypeChecker {
                     self.check_expr(source, &Type::reference(false, Type::text()))?;
                     return Ok(Type::Unit);
                 }
+                CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte) => {
+                    let [_, haystack, start, len, needle] = args.as_slice() else {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), 4, args.len() - 1, expr.span,
+                        ));
+                    };
+                    let byte_ty = Type::u8_refined(0);
+                    let byte_slice = Type::reference(false, Type::slice(byte_ty.clone()));
+                    self.check_expr(haystack, &byte_slice)?;
+                    self.check_expr(start, &Type::Int)?;
+                    self.check_expr(len, &Type::Int)?;
+                    self.check_expr(needle, &byte_ty)?;
+                    return Ok(Type::Int);
+                }
+                CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp) => {
+                    let [_, lhs, lhs_start, lhs_len, rhs, rhs_start, rhs_len] = args.as_slice() else {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), 6, args.len() - 1, expr.span,
+                        ));
+                    };
+                    let byte_slice = Type::reference(false, Type::slice(Type::u8_refined(0)));
+                    self.check_expr(lhs, &byte_slice)?;
+                    self.check_expr(lhs_start, &Type::Int)?;
+                    self.check_expr(lhs_len, &Type::Int)?;
+                    self.check_expr(rhs, &byte_slice)?;
+                    self.check_expr(rhs_start, &Type::Int)?;
+                    self.check_expr(rhs_len, &Type::Int)?;
+                    return Ok(Type::Int);
+                }
                 CodegenStrategy::DirectOpcode(opcode @ (Opcode::GradBegin | Opcode::GradEnd)) => {
                     let [_, value] = args.as_slice() else {
                         return Err(TypeError::wrong_arg_count(

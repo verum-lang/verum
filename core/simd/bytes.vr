@@ -70,6 +70,7 @@ mount core.collections.slice.*;
 mount core.encoding.base64;
 mount core.encoding.hex;
 mount core.hash.checksum.crc32c as checksum;
+mount core.intrinsics.memory.{bytes_find_byte};
 
 // =============================================================================
 // SINGLE-BYTE SEARCH
@@ -106,16 +107,12 @@ mount core.hash.checksum.crc32c as checksum;
 /// whole function rather than its tail.
 @multiversion
 public fn find_byte(haystack: &[Byte], needle: Byte) -> Maybe<Int> {
-    let n = haystack.len();
-    let mut i = 0;
-    while i < n {
-        if haystack[i] == needle {
-            return Maybe.Some(i);
-        }
-        i = i + 1;
+    let idx = bytes_find_byte(haystack, 0, haystack.len(), needle);
+    if idx < 0 {
+        Maybe.None
+    } else {
+        Maybe.Some(idx)
     }
-
-    Maybe.None
 }
 
 /// Find the first occurrence of ANY of the given needles. Returns (byte_index,

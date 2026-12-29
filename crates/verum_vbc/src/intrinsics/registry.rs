@@ -796,6 +796,10 @@ pub enum InlineSequenceId {
     TextTryZeroOwned,
     /// Copy a borrowed Text into pre-reserved exclusive storage.
     TextAppendReserved,
+    /// Search a checked byte subrange for a needle byte (T6609).
+    BytesFindByte,
+    /// Lexicographically compare two checked unsigned byte subranges (T6609).
+    BytesCmp,
     /// utf8_decode_char: decode UTF-8 character
     Utf8DecodeChar,
     /// text_parse_int: parse integer from text
@@ -1925,6 +1929,10 @@ impl Intrinsic {
                 Some((&[OpcodeType::MutableText], Scalar(TypeId::BOOL))),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved) =>
                 Some((&[OpcodeType::MutableText, OpcodeType::BorrowedText], UNIT)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte) =>
+                Some((&[ByteSlice, INT, INT, Scalar(TypeId::BYTE)], INT)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp) =>
+                Some((&[ByteSlice, INT, INT, ByteSlice, INT, INT], INT)),
             _ => None,
         }
     }
@@ -1990,6 +1998,15 @@ impl Intrinsic {
             && module.header.version_minor < crate::format::TEXT_APPEND_RESERVED_VERSION
         {
             return Some("reserved Text append requires VBC 2.159".into());
+        }
+        if matches!(
+            self.strategy,
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::BytesFindByte | InlineSequenceId::BytesCmp
+            )
+        ) && module.header.version_minor < crate::format::BYTES_SPAN_OPS_VERSION
+        {
+            return Some("checked byte-span search/compare requires VBC 2.160".into());
         }
         let abi = || declaration.params.iter().map(|p| Some(&p.type_ref));
         let result = Some(&declaration.return_type);
@@ -2231,7 +2248,11 @@ impl Intrinsic {
             // Byte transfers finish or report a fault in this instruction.
             // They mutate storage but cannot suspend or invoke a callback.
             | CodegenStrategy::InlineSequence(
-                InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset,
+                InlineSequenceId::Memcpy
+                | InlineSequenceId::Memmove
+                | InlineSequenceId::Memset
+                | InlineSequenceId::BytesFindByte
+                | InlineSequenceId::BytesCmp,
             )
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
@@ -3401,6 +3422,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved),
         mlir_op: Some("verum.text.append_reserved"),
         doc: "Append a borrowed Text to disjoint, exclusively owned reserved storage",
+    },
+    Intrinsic {
+        name: "bytes_find_byte",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 4,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte),
+        mlir_op: Some("verum.bytes.find_byte"),
+        doc: "Search a checked byte subrange [start .. start + len] for needle, returning absolute index or -1",
+    },
+    Intrinsic {
+        name: "bytes_cmp",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 6,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp),
+        mlir_op: Some("verum.bytes.cmp"),
+        doc: "Lexicographically compare two checked unsigned byte subranges, returning -1, 0, or 1",
     },
     Intrinsic {
         name: "text_copy",

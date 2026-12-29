@@ -10185,6 +10185,19 @@ impl TypeChecker {
         {
             use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
             let synchronous = !func.is_async && !func.is_generator && func.contexts.is_empty();
+            let is_byte = |ty: &Type| match ty {
+                Type::Named { path, args } if args.is_empty() => path
+                    .as_ident()
+                    .is_some_and(|id| matches!(id.name.as_str(), "Byte" | "UInt8" | "u8")),
+                _ => false,
+            };
+            let is_byte_slice_ref = |ty: &Type| match ty {
+                Type::Reference { mutable: false, inner } => match inner.as_ref() {
+                    Type::Slice { element } => is_byte(element),
+                    _ => false,
+                },
+                _ => false,
+            };
             let error = match entry.intrinsic.strategy {
                 CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned)
                     if !synchronous || param_types.as_slice() != [Type::reference(true, Type::text())]
@@ -10195,6 +10208,26 @@ impl TypeChecker {
                         Type::reference(true, Type::text()), Type::reference(false, Type::text()),
                     ] || explicit_return_type.as_ref() != Some(&Type::Unit) =>
                     Some("Text append requires the synchronous intrinsic signature fn(&mut Text, &Text) -> Unit"),
+                CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte)
+                    if !synchronous
+                        || param_types.len() != 4
+                        || !is_byte_slice_ref(&param_types[0])
+                        || param_types[1] != Type::Int
+                        || param_types[2] != Type::Int
+                        || !is_byte(&param_types[3])
+                        || explicit_return_type.as_ref() != Some(&Type::Int) =>
+                    Some("bytes_find_byte requires the synchronous intrinsic signature fn(&[Byte], Int, Int, Byte) -> Int"),
+                CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp)
+                    if !synchronous
+                        || param_types.len() != 6
+                        || !is_byte_slice_ref(&param_types[0])
+                        || param_types[1] != Type::Int
+                        || param_types[2] != Type::Int
+                        || !is_byte_slice_ref(&param_types[3])
+                        || param_types[4] != Type::Int
+                        || param_types[5] != Type::Int
+                        || explicit_return_type.as_ref() != Some(&Type::Int) =>
+                    Some("bytes_cmp requires the synchronous intrinsic signature fn(&[Byte], Int, Int, &[Byte], Int, Int) -> Int"),
                 _ => None,
             };
             if let Some(message) = error {

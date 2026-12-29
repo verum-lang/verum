@@ -1761,6 +1761,10 @@ impl<'a> Validator<'a> {
                         Some(("ListStorageEmptyLike", crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION, 2)),
                     Some(MemSubOpcode::DequeStorageResize) =>
                         Some(("DequeStorageResize", crate::format::DEQUE_STORAGE_RESIZE_VERSION, 3)),
+                    Some(MemSubOpcode::BytesFindByte) =>
+                        Some(("BytesFindByte", crate::format::BYTES_SPAN_OPS_VERSION, 5)),
+                    Some(MemSubOpcode::BytesCmp) =>
+                        Some(("BytesCmp", crate::format::BYTES_SPAN_OPS_VERSION, 7)),
                     Some(_) => None,
                     None => {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

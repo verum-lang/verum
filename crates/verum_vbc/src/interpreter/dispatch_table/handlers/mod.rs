@@ -5,6 +5,7 @@
 
 // Shared helpers (used by multiple handler modules)
 pub(super) mod arith_helpers;
+pub(super) mod byte_ops;
 pub(super) mod bytecode_io;
 // Visibility is `pub(in crate::interpreter)` (was `pub(super)`) so the
 // collection normaliser in `interpreter::state` can route through this SOLE

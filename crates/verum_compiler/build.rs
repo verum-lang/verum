@@ -2012,7 +2012,8 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v122: VBC 2.157 stores bounded binary implementation declarations.
     // v123: the standard hasher now emits ArithExtended.FxHashBytes.
     // v124: Text.push_str uses TextExtended.AppendReserved in VBC 2.159.
-    "v124-reserved-text-append-vbc2.159-vrmeta2-v51";
+    // v125: bytes_find_byte and bytes_cmp use MemExtended 0x38/0x39 in VBC 2.160.
+    "v125-bytes-span-ops-vbc2.160-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

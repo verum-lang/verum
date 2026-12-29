@@ -46,7 +46,7 @@ mount core.text.binary64.extended_decimal_magnitude;
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 
 // Import intrinsics as functions
-mount core.intrinsics.memory.{ptr_offset};
+mount core.intrinsics.memory.{ptr_offset, bytes_find_byte, bytes_cmp};
 mount core.intrinsics.runtime.text.{
     text_copy, utf8_decode_char as intrinsic_utf8_decode_char,
     text_parse_int, int_to_text,
@@ -809,16 +809,7 @@ implement Text {
         if plen > self.len() { return false; }
         let self_bytes = self.as_bytes();
         let prefix_bytes = prefix.as_bytes();
-        if plen == 1 { return self_bytes[0] == prefix_bytes[0]; }
-
-        let mut i = 0;
-        while i < plen {
-            if self_bytes[i] != prefix_bytes[i] {
-                return false;
-            }
-            i = i + 1;
-        }
-        true
+        bytes_cmp(self_bytes, 0, plen, prefix_bytes, 0, plen) == 0
     }
 
     /// Check if ends with suffix.
@@ -830,15 +821,7 @@ implement Text {
         let self_bytes = self.as_bytes();
         let suffix_bytes = suffix.as_bytes();
         let offset = len - slen;
-        if slen == 1 { return self_bytes[offset] == suffix_bytes[0]; }
-        let mut i = 0;
-        while i < slen {
-            if self_bytes[offset + i] != suffix_bytes[i] {
-                return false;
-            }
-            i = i + 1;
-        }
-        true
+        bytes_cmp(self_bytes, offset, slen, suffix_bytes, 0, slen) == 0
     }
 
     /// Check if the text ends with the given character.
@@ -886,40 +869,51 @@ implement Text {
     }
 
     /// Check if contains substring.
-    /// Linear-time substring containment via KMP. Pre-fix: nested
-    /// O(n·m) byte search.
+    /// Uses checked byte-range search/compare with bounded linear-time KMP
+    /// fallback on adversarial periodic inputs.
     public fn contains(&self, needle: &Text) -> Bool {
-        let self_bytes = self.as_bytes();
-        let needle_bytes = needle.as_bytes();
-        let nlen = needle_bytes.len();
-        if nlen == 0 {
-            return true;
-        }
-        if nlen > self_bytes.len() {
-            return false;
-        }
-        let table = kmp_failure_table(needle_bytes);
-        kmp_find(self_bytes, needle_bytes, &table, 0) >= 0
+        self.find(needle).is_some()
     }
 
-    /// Find first occurrence of substring. Linear-time via KMP.
+    /// Find first occurrence of substring.
+    /// Uses checked byte-range search (`bytes_find_byte`) + comparison (`bytes_cmp`)
+    /// with a bounded fallback to linear-time KMP after 8 false candidate anchors.
     public fn find(&self, needle: &Text) -> Maybe<Int> {
         let self_bytes = self.as_bytes();
         let needle_bytes = needle.as_bytes();
         let nlen = needle_bytes.len();
+        let hlen = self_bytes.len();
         if nlen == 0 {
             return Maybe.Some(0);
         }
-        if nlen > self_bytes.len() {
+        if nlen > hlen {
             return Maybe.None;
         }
-        let table = kmp_failure_table(needle_bytes);
-        let idx = kmp_find(self_bytes, needle_bytes, &table, 0);
-        if idx < 0 {
-            Maybe.None
-        } else {
-            Maybe.Some(idx)
+        let first = needle_bytes[0];
+        if nlen == 1 {
+            let idx = bytes_find_byte(self_bytes, 0, hlen, first);
+            return if idx < 0 { Maybe.None } else { Maybe.Some(idx) };
         }
+        let limit = hlen - nlen + 1;
+        let mut pos = 0;
+        let mut misses = 0;
+        while pos < limit {
+            let hit = bytes_find_byte(self_bytes, pos, limit - pos, first);
+            if hit < 0 {
+                return Maybe.None;
+            }
+            if bytes_cmp(self_bytes, hit, nlen, needle_bytes, 0, nlen) == 0 {
+                return Maybe.Some(hit);
+            }
+            misses = misses + 1;
+            pos = hit + 1;
+            if misses >= 8 {
+                let table = kmp_failure_table(needle_bytes);
+                let idx = kmp_find(self_bytes, needle_bytes, &table, pos);
+                return if idx < 0 { Maybe.None } else { Maybe.Some(idx) };
+            }
+        }
+        Maybe.None
     }
 
     /// Find last occurrence of substring. Returns the byte start of
@@ -1006,14 +1000,12 @@ implement Text {
     fn find_byte_from(&self, byte: Byte, start: Int) -> Maybe<Int> {
         let bytes = self.as_bytes();
         let len = bytes.len();
-        let mut i = start;
-        while i < len {
-            if bytes[i] == byte {
-                return Maybe.Some(i);
-            }
-            i = i + 1;
+        if start >= len {
+            return Maybe.None;
         }
-        Maybe.None
+        let from = if start < 0 { 0 } else { start };
+        let idx = bytes_find_byte(bytes, from, len - from, byte);
+        if idx < 0 { Maybe.None } else { Maybe.Some(idx) }
     }
 
     public fn find_char(&self, ch: Char) -> Maybe<Int> {
@@ -1269,15 +1261,15 @@ implement Text {
         let mut start = 0;
         if slen == 1 {
             let delimiter = sep_bytes[0];
-            let mut i = 0;
-            while i < blen {
-                if bytes[i] == delimiter {
-                    res.push(self.slice(start, i));
-                    start = i + 1;
+            while start <= blen {
+                let found = bytes_find_byte(bytes, start, blen - start, delimiter);
+                if found < 0 {
+                    res.push(self.slice(start, blen));
+                    break;
                 }
-                i = i + 1;
+                res.push(self.slice(start, found));
+                start = found + 1;
             }
-            res.push(self.slice(start, blen));
             return res;
         }
         if slen > blen {
@@ -3579,14 +3571,7 @@ implement PartialEq for Text {
         // The intrinsic length bounds both views, including embedded NULs.
         let self_bytes = text_as_bytes(self);
         let other_bytes = text_as_bytes(other);
-        let mut i = 0;
-        while i < n {
-            if self_bytes[i] != other_bytes[i] {
-                return false;
-            }
-            i = i + 1;
-        }
-        true
+        bytes_cmp(self_bytes, 0, n, other_bytes, 0, n) == 0
     }
 }
 
@@ -3596,27 +3581,12 @@ implement Ord for Text {
     fn cmp(&self, other: &Text) -> Ordering {
         let n = text_byte_len(self);
         let m = text_byte_len(other);
-        let common = if n < m { n } else { m };
-        if common > 0 {
-            let self_bytes = text_as_bytes(self);
-            let other_bytes = text_as_bytes(other);
-            let mut i = 0;
-            while i < common {
-                let a = self_bytes[i];
-                let b = other_bytes[i];
-                if a < b {
-                    return Ordering.Less;
-                }
-                if a > b {
-                    return Ordering.Greater;
-                }
-                i = i + 1;
-            }
-        }
-
-        if n < m {
+        let self_bytes = text_as_bytes(self);
+        let other_bytes = text_as_bytes(other);
+        let ord = bytes_cmp(self_bytes, 0, n, other_bytes, 0, m);
+        if ord < 0 {
             Ordering.Less
-        } else if n > m {
+        } else if ord > 0 {
             Ordering.Greater
         } else {
             Ordering.Equal

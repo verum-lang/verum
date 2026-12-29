@@ -10,6 +10,7 @@ mod x25519;
 mod structural_context;
 mod control_hint;
 mod byte_span;
+mod byte_ops;
 mod fxhash;
 mod io_readiness;
 mod ranked_closure;
@@ -27116,6 +27117,8 @@ fn lower_mem_extended<'ctx>(
         // discarding it while accepting it at the `.vr` surface is the
         // exact defect class T0844 closed for `cbgr_alloc`.
         op if op == MemSubOpcode::X25519ScalarMult.to_byte() => x25519::lower(ctx, operands),
+        op if op == MemSubOpcode::BytesFindByte.to_byte() => byte_ops::lower_find_byte(ctx, operands),
+        op if op == MemSubOpcode::BytesCmp.to_byte() => byte_ops::lower_cmp(ctx, operands),
         0x00 => {
             // Alloc: operands = [dst, size, align]
             let dst = read_reg_varlen(operands, &mut pos)?;
@@ -34077,35 +34080,7 @@ fn lower_ffi_extended<'ctx>(
         // ================================================================
         Some(op @ (SystemSubOpcode::CMemcpy | SystemSubOpcode::CMemmove | SystemSubOpcode::CMemset)) =>
             byte_span::lower(ctx, op, operands),
-        Some(SystemSubOpcode::CMemcmp) => {
-            // Format: dst:reg, ptr1:reg, ptr2:reg, size:reg
-            if operands.len() < 4 {
-                return Err(LlvmLoweringError::internal(
-                    "CMemcmp: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let ptr1_reg = op_reg(operands, 1);
-            let ptr2_reg = op_reg(operands, 2);
-            let size_reg = op_reg(operands, 3);
-
-            let ptr1 = as_ptr(ctx, ctx.get_register(ptr1_reg)?, "ptr1")?;
-            let ptr2 = as_ptr(ctx, ctx.get_register(ptr2_reg)?, "ptr2")?;
-            let size = as_i64(ctx, ctx.get_register(size_reg)?, "size")?;
-
-            let module = ctx.get_module();
-            let result = ffi.lower_memcmp(ctx.builder(), &module, ptr1, ptr2, size)?;
-
-            // Sign-extend i32 result to i64 if needed
-            let i64_type = ctx.types().i64_type();
-            let result_i64 = ctx
-                .builder()
-                .build_int_s_extend(result, i64_type, "memcmp_sext")
-                .or_llvm_err()?;
-
-            ctx.set_register(dst_reg, result_i64.into());
-            Ok(())
-        }
+        Some(SystemSubOpcode::CMemcmp) => byte_ops::lower_raw_memcmp(ctx, operands),
 
         Some(SystemSubOpcode::CAlloc) => {
             // Format: dst:reg, size:reg

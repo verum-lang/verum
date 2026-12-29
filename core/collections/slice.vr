@@ -49,6 +49,7 @@ mount core.intrinsics.memory.{
     slice_len, slice_as_ptr, slice_as_mut_ptr, slice_get_unchecked,
     slice_subslice, slice_subslice_mut, slice_split_at_mut,
     slice_from_raw_parts, slice_from_raw_parts_mut,
+    bytes_cmp,
 };
 
 // =============================================================================
@@ -1938,17 +1939,16 @@ implement<T, P: fn(&T) -> Bool> FusedIterator for RSplitN<T, P> {}
 // =============================================================================
 
 implement [Byte] {
-    /// Compare byte slices using memcmp.
+    /// Compare byte slices using checked cross-tier byte-range comparison.
     public fn eq_bytes(&self, other: &[Byte]) -> Bool {
-        if self.len() != other.len() {
+        let len = self.len();
+        if len != other.len() {
             return false;
         }
-        if self.len() == 0 {
+        if len == 0 {
             return true;
         }
-        unsafe {
-            memcmp_bytes(self.as_ptr(), other.as_ptr(), self.len()) == 0
-        }
+        bytes_cmp(self, 0, len, other, 0, len) == 0
     }
 
     /// Fill with byte value.

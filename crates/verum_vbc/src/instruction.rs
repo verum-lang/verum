@@ -5332,6 +5332,12 @@ pub enum MemSubOpcode {
     TypedArrayLoad = 0x36,
     /// Store a typed-array element (arr, idx, value, width-imm).
     TypedArrayStore = 0x37,
+    /// Search a checked byte subrange for the first occurrence of a byte
+    /// (dst, haystack, start, len, needle) -> absolute index or -1 (T6609).
+    BytesFindByte = 0x38,
+    /// Lexicographically compare two checked unsigned byte subranges
+    /// (dst, lhs, lhs_start, lhs_len, rhs, rhs_start, rhs_len) -> -1 | 0 | 1 (T6609).
+    BytesCmp = 0x39,
     // -- Static-mut cells (0x40-0x4F), carried over from
     //    SystemSubOpcode 0x52 / 0x6A.
     /// Address of a static-mut cell (dst, static-id operands).
@@ -5409,6 +5415,8 @@ impl MemSubOpcode {
             0x35 => Some(Self::TypedArrayElementAddr),
             0x36 => Some(Self::TypedArrayLoad),
             0x37 => Some(Self::TypedArrayStore),
+            0x38 => Some(Self::BytesFindByte),
+            0x39 => Some(Self::BytesCmp),
             0x40 => Some(Self::StaticMutAddr),
             0x41 => Some(Self::StaticMutAddrSized),
             _ => None,
@@ -18320,11 +18328,13 @@ mod tests {
         assert_eq!(MemSubOpcode::from_byte(0x57), Some(MemSubOpcode::SharedSlotInit));
         assert_eq!(MemSubOpcode::from_byte(0x58), Some(MemSubOpcode::SharedSlotTake));
         assert_eq!(MemSubOpcode::from_byte(0x59), Some(MemSubOpcode::SharedSlotDrop));
+        assert_eq!(MemSubOpcode::from_byte(0x38), Some(MemSubOpcode::BytesFindByte));
+        assert_eq!(MemSubOpcode::from_byte(0x39), Some(MemSubOpcode::BytesCmp));
         assert_wire_layout(
             MemSubOpcode::from_byte,
             MemSubOpcode::to_byte,
-            |byte| matches!(byte, 0x00..=0x2E | 0x30..=0x37 | 0x40..=0x41 | 0x50..=0x59),
-            67,
+            |byte| matches!(byte, 0x00..=0x2E | 0x30..=0x39 | 0x40..=0x41 | 0x50..=0x59),
+            69,
         );
     }
 
