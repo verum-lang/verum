@@ -65,6 +65,28 @@ impl TaskContinuation {
             waiting_for
         );
     }
+
+    /// Visit all non-register VM `Value` roots held by a suspended task
+    /// continuation (its live register pages are visited via `RegisterFile`) (T6606).
+    pub(in crate::interpreter) fn visit_roots(&self, mut f: impl FnMut(Value)) {
+        self.context_stack.visit_present_values(&mut f);
+        if let Some(exc) = &self.current_exception {
+            exc.visit_roots(&mut f);
+        }
+        if let Some(v) = self.pending_deref_receiver {
+            f(v);
+        }
+        if let Some((_, lhs, rhs, _)) = self.last_generic_eq {
+            f(lhs);
+            f(rhs);
+        }
+        for &v in &self.arg_stack {
+            f(v);
+        }
+        for &v in &self.pending_drops {
+            f(v);
+        }
+    }
 }
 
 fn begin_task(

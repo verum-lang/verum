@@ -95,4 +95,13 @@ impl StaticScalars {
             .and_then(|slot| self.slots.get(slot))
             .map(|entry| &entry.cell)
     }
+
+    /// Visit the raw 64-bit word stored in every static scalar cell (T6606).
+    pub(super) fn visit_raw_words(&self, mut f: impl FnMut(u64)) {
+        for slot in self.slots.values() {
+            // SAFETY: native scalar storage is an initialized, 8-aligned u64 cell.
+            let raw = unsafe { slot.cell.address().cast::<u64>().read() };
+            f(raw);
+        }
+    }
 }

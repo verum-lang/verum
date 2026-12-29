@@ -244,6 +244,11 @@ struct HostCallableOrigin {
 }
 
 impl HostCallable {
+    #[inline]
+    pub(in crate::interpreter) fn raw_value(&self) -> Value {
+        self.value
+    }
+
     fn invalid(message: &str) -> InterpreterError {
         InterpreterError::Panic { message: message.into() }
     }

@@ -97,4 +97,17 @@ impl RegisterPages {
             Some(physical..physical + len)
         })
     }
+
+    /// Visit every live physical register range across the active task and
+    /// all suspended task continuations without touching free pages or dead
+    /// slots past each page's active watermark.
+    pub(super) fn visit_all_live_ranges(&self, mut f: impl FnMut(Range<usize>)) {
+        for (page_idx, &live) in self.live_slots.iter().enumerate() {
+            let count = usize::from(live);
+            if count > 0 {
+                let base = page_idx * PAGE_SIZE;
+                f(base..base + count);
+            }
+        }
+    }
 }

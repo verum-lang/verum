@@ -793,7 +793,7 @@ pub struct InterpreterState {
 
     // Pure word results can share an immutable scalar carrier. No guest
     // address, intermediate hasher state or witness is a cache key.
-    word_results: verum_common::Map<i64, Value>,
+    pub(super) word_results: verum_common::Map<i64, Value>,
 
     /// Captured stdout output (for test execution).
     pub stdout_buffer: String,
@@ -842,10 +842,10 @@ pub struct InterpreterState {
     /// Thread-local storage for VBC interpreter. Provides per-interpreter TLS
     /// accessed via TlsGet/TlsSet opcodes, indexed by integer keys. Used by
     /// the context system and other thread-local state.
-    tls_slots: HashMap<usize, verum_common::Heap<Cell<Value>>>,
+    pub(super) tls_slots: HashMap<usize, verum_common::Heap<Cell<Value>>>,
     pub(super) static_scalars: super::static_scalars::StaticScalars,
     /// Persistent guest values owned by this running program and its scheduled tasks.
-    program_slots: verum_common::Map<u16, verum_common::Heap<Cell<Value>>>,
+    pub(super) program_slots: verum_common::Map<u16, verum_common::Heap<Cell<Value>>>,
     /// Constructors that completed in this interpreter's current program instance.
     pub(super) initialized_statics: verum_common::Set<FunctionId>,
 
@@ -1117,6 +1117,16 @@ pub enum PendingException {
     RuntimePanic(PendingPanic),
 }
 
+impl PendingException {
+    /// Visit the root `Value` carried by this pending exception (T6606).
+    pub(in crate::interpreter) fn visit_roots(&self, mut f: impl FnMut(Value)) {
+        match self {
+            Self::Thrown(v) => f(*v),
+            Self::RuntimePanic(owner) => f(owner.ticket),
+        }
+    }
+}
+
 /// Only the runtime panic producer can publish this handle.
 #[derive(Debug)]
 pub struct PendingPanic {
@@ -1286,6 +1296,15 @@ impl ContextStack {
     /// Look up the newest binding of this type. A cleared slot masks earlier values.
     pub fn get(&self, ctx_type: u32) -> Option<Value> {
         self.entry(ctx_type).map(|entry| entry.value)
+    }
+
+    /// Visit every present context binding value (T6606).
+    pub(in crate::interpreter) fn visit_present_values(&self, mut f: impl FnMut(Value)) {
+        for entry in &self.entries {
+            if !entry.is_frame() && entry.present {
+                f(entry.value);
+            }
+        }
     }
 
     fn entry(&self, ctx_type: u32) -> Option<&ContextEntry> {
@@ -1954,6 +1973,11 @@ impl TaskQueue {
         self.tasks.get(&id)
     }
 
+    /// Iterate all tracked tasks for exact VM root enumeration (T6606).
+    pub(in crate::interpreter) fn iter_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.values()
+    }
+
     /// Gets a mutable task by ID.
     pub fn get_mut(&mut self, id: TaskId) -> Option<&mut Task> {
         self.tasks.get_mut(&id)
@@ -2302,6 +2326,11 @@ impl GeneratorRegistry {
         self.generators.is_empty()
     }
 
+    /// Iterate all active generators for exact VM root enumeration (T6606).
+    pub(in crate::interpreter) fn iter_generators(&self) -> impl Iterator<Item = &Generator> {
+        self.generators.values()
+    }
+
     /// Returns statistics about generators.
     pub fn stats(&self) -> GeneratorStats {
         let mut stats = GeneratorStats::default();
@@ -2544,6 +2573,11 @@ impl NurseryRegistry {
         let nursery = Nursery::new(id);
         self.nurseries.insert(id, nursery);
         id
+    }
+
+    /// Iterate all tracked nurseries for exact VM root enumeration (T6606).
+    pub(in crate::interpreter) fn iter_nurseries(&self) -> impl Iterator<Item = &Nursery> {
+        self.nurseries.values()
     }
 
     /// Spawns a task in a nursery.

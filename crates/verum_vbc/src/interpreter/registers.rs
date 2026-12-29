@@ -465,6 +465,26 @@ impl RegisterFile {
         }
     }
 
+    /// Visit every live register `Value` across the active stack and all
+    /// suspended task pages, excluding dead/popped slots above `top` (T6606).
+    pub(super) fn visit_live_values(&self, mut f: impl FnMut(Value)) {
+        if let Some(pages) = &self.pages {
+            pages.visit_all_live_ranges(|range| {
+                let end = range.end.min(self.registers.len());
+                if range.start < end {
+                    for &val in &self.registers[range.start..end] {
+                        f(val);
+                    }
+                }
+            });
+        } else {
+            let end = self.top.min(self.registers.len());
+            for &val in &self.registers[..end] {
+                f(val);
+            }
+        }
+    }
+
     pub(super) fn switch_task(&mut self, next: &mut TaskRegisters) {
         self.direct_access = false;
         let pages = self.pages.get_or_insert_with(|| RegisterPages::from_root(self.top));

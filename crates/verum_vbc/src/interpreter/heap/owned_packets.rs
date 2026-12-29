@@ -181,6 +181,28 @@ impl Heap {
         let PacketKind::Owned(declaration) = receipt.kind else { unreachable!("validated owned packet") };
         Ok(OwnedPayload { value, declaration })
     }
+
+    /// Visit every live owned-packet carrier header and its stored payload
+    /// `Value` for exact VM root auditing (T6606).
+    pub(in crate::interpreter) fn visit_owned_packet_roots(
+        &self,
+        mut f: impl FnMut(usize, Value),
+    ) {
+        for (&addr, receipt) in &self.owned_packets {
+            let pointer = addr as *mut ObjectHeader;
+            if self.contains(pointer) {
+                // SAFETY: exact live heap membership verified above.
+                let header = unsafe { &*pointer };
+                if header.is_valid()
+                    && header.generation == receipt.generation
+                    && header.size as usize == std::mem::size_of::<Value>()
+                {
+                    let val = unsafe { Self::packet_value(pointer) };
+                    f(addr, val);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

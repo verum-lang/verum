@@ -150,6 +150,61 @@ impl Heap {
         (stamp != u64::MAX).then_some(stamp)
     }
 
+    /// Resolve a live projection ticket `Value` to the exact live `ObjectHeader`
+    /// addresses (owner and/or backing storage) it references, without mutating
+    /// any state or reviving expired tickets (T6606).
+    pub(in crate::interpreter) fn visit_projection_ticket_owners(
+        &self,
+        ticket: Value,
+        mut f: impl FnMut(usize),
+    ) {
+        let Some(id) = ticket.projection_id() else {
+            return;
+        };
+        let Some(&target) = self.projections.slots.get(&id) else {
+            return;
+        };
+        if self.resolve_slot(target).is_err() {
+            return;
+        }
+        if self.contains(target.owner as *const ObjectHeader) {
+            f(target.owner);
+        }
+        if let SlotStorage::Object { backing, .. } = target.storage
+            && self.contains(backing as *const ObjectHeader)
+        {
+            f(backing);
+        }
+        if let Some(link) = target.container {
+            if self.contains(link.owner as *const ObjectHeader) {
+                f(link.owner);
+            }
+            if link.backing_value.is_regular_ptr() {
+                let backing_addr = link.backing_value.as_ptr::<ObjectHeader>() as usize;
+                if self.contains(backing_addr as *const ObjectHeader) {
+                    f(backing_addr);
+                }
+            }
+        }
+    }
+
+    /// Visit live heap objects retained by raw exposed field/array projections
+    /// (`exposed_fields` and `exposed_value_arrays`) (T6606).
+    pub(in crate::interpreter) fn visit_exposed_projection_roots(
+        &self,
+        mut f_obj: impl FnMut(usize),
+        mut f_val: impl FnMut(Value),
+    ) {
+        for &ticket in self.projections.exposed_fields.values() {
+            f_val(ticket);
+        }
+        for &owner in self.projections.exposed_value_arrays.keys() {
+            if self.contains(owner as *const ObjectHeader) {
+                f_obj(owner);
+            }
+        }
+    }
+
     fn export_slot(&self, target: HeapSlotRef) -> InterpreterResult<ThinRef> {
         let slot = self.resolve_slot(target)?;
         if target.container.is_some() {

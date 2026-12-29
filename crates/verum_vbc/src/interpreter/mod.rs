@@ -91,6 +91,7 @@ mod linux_signal {
 }
 pub mod permission;
 pub mod reactor;
+pub mod roots;
 mod bound_cache;
 mod registers;
 pub mod script_engine;
@@ -104,6 +105,7 @@ pub mod waitgroup;
 pub mod worker_pool;
 
 pub use registers::RegisterFile;
+pub use roots::{RootCategory, ShadowMarkFilter, ShadowMarkReport};
 pub use stack::{CallFrame, CallStack};
 pub use state::{
     CTX_TYPE_COMPUTE_DEVICE,
@@ -127,6 +129,7 @@ pub use state::{
     GeneratorStatus,
     InterpreterConfig,
     InterpreterState,
+    PendingException,
     // PrecisionMode: controls floating-point precision (Float32/Float64/Float128) and rounding
     PrecisionMode,
     RoundingMode,

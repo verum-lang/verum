@@ -1710,6 +1710,68 @@ impl Heap {
         self.objects.get(ptr).is_some()
     }
 
+    /// Iterate all currently live heap object headers without mutating headers
+    /// or allocation metadata (T6606).
+    pub(super) fn live_object_headers(&self) -> impl Iterator<Item = NonNull<ObjectHeader>> + '_ {
+        self.objects.iter()
+    }
+
+    /// Resolve a `ThinRef` or `FatRef` payload pointer to its live owning
+    /// `ObjectHeader` only if the allocation is still live AND the reference's
+    /// CBGR `(generation, epoch)` still match (never revives stale references).
+    pub(super) fn resolve_live_ref_owner(
+        &self,
+        ptr: *mut u8,
+        generation: u32,
+        epoch: u16,
+    ) -> Option<NonNull<ObjectHeader>> {
+        if ptr.is_null() {
+            return None;
+        }
+        // Standard object data pointer (`header + OBJECT_HEADER_SIZE`) or exact header pointer.
+        let candidates = [
+            ptr.addr().checked_sub(OBJECT_HEADER_SIZE),
+            Some(ptr.addr()),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            let header_ptr = cand as *const ObjectHeader;
+            if let Some(obj_ptr) = self.objects.get(header_ptr) {
+                // SAFETY: exact live heap membership verified by `objects.get`.
+                let hdr = unsafe { obj_ptr.as_ref() };
+                if hdr.is_valid() && hdr.generation == generation && hdr.epoch == epoch {
+                    return Some(obj_ptr);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Resolve an interior byte pointer (e.g., from `TypeId::TEXT` or
+    /// `TypeId::BYTE_SLICE`) back to its live heap owner if it lies inside a
+    /// live allocation's payload. Returns `None` for non-heap/rodata pointers.
+    pub(super) fn resolve_live_interior_owner(&self, ptr: *const u8) -> Option<NonNull<ObjectHeader>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let addr = ptr.addr();
+        // Fast path: direct header or data start.
+        for cand in [
+            addr.checked_sub(OBJECT_HEADER_SIZE),
+            addr.checked_sub(OBJECT_HEADER_SIZE + TEXT_RECORD_SIZE),
+            addr.checked_sub(OBJECT_HEADER_SIZE + 16),
+            Some(addr),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(obj_ptr) = self.objects.get(cand as *const ObjectHeader) {
+                return Some(obj_ptr);
+            }
+        }
+        None
+    }
+
     /// Validates a CBGR reference against an object.
     ///
     /// This performs full CBGR validation including generation and epoch checks.
