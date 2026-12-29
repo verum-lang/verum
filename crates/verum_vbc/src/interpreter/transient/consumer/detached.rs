@@ -199,9 +199,9 @@ impl DetachedSlots {
                 continue;
             }
             // A bound method bypasses the dynamic plain-method guard.
-            // Require exact binding. A Call miss revokes before intercepts,
-            // and ordinary CallM must discharge against its selected frame
-            // or an explicit numeric operation. CallG has no such guard:
+            // Require exact binding. Sealed entries suspend at a direct Call
+            // until an ordinary frame is confirmed. CallM must select a
+            // frame or an explicit numeric operation. CallG has no such guard:
             // prove a non-interceptible body with the exact argument
             // count. As for Call, check the whole range and destination.
             if matches!(op, I::ChkRef { .. } | I::Deref { .. }) {

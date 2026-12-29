@@ -78,6 +78,10 @@ enum Prologue {
 #[derive(Clone, Copy, Debug)]
 enum Entry {
     Private,
+    DirectFrame,
+    CachedFrame,
+    DirectAlias,
+    DirectIntercept,
     ReadReference,
     ReadOpaque,
     IndirectOwner,
@@ -309,6 +313,20 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
                 dst: Reg(8),
                 type_args: Default::default(),
                 args: RegRange::new(argument, 1),
+            });
+        }
+        if matches!(
+            case,
+            Entry::DirectFrame | Entry::CachedFrame | Entry::DirectAlias | Entry::DirectIntercept
+        ) {
+            ops.push(I::Call {
+                func_id: 4,
+                dst: Reg(8),
+                args: match case {
+                    Entry::DirectAlias => RegRange::new(binding, 1),
+                    Entry::DirectIntercept => RegRange::new(Reg(0), 0),
+                    _ => RegRange::new(Reg(5), 1),
+                },
             });
         }
         if matches!(case, Entry::ColdExport) {
@@ -739,16 +757,20 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     });
     body.push(I::Ret { value: Reg(2) });
     append(&mut m, leaf, &body);
-    if let Mode::Last(last_reader::Case::UncachedDirect) = mode {
+    if let Mode::Last(last_reader::Case::UncachedDirect)
+    | Mode::Entry(Entry::DirectFrame | Entry::CachedFrame | Entry::DirectAlias) = mode
+    {
         // An unused type parameter keeps the actual frame out of the
         // monomorphic direct-call cache. The range still has one input.
         let mut helper = FunctionDescriptor::new(m.intern_string("observe_argument"));
-        helper.is_generic = true;
-        helper.type_params.push(TypeParamDescriptor {
-            id: TypeParamId(0),
-            name: m.intern_string("T"),
-            ..Default::default()
-        });
+        if !matches!(mode, Mode::Entry(Entry::CachedFrame)) {
+            helper.is_generic = true;
+            helper.type_params.push(TypeParamDescriptor {
+                id: TypeParamId(0),
+                name: m.intern_string("T"),
+                ..Default::default()
+            });
+        }
         helper.params.push(ParamDescriptor {
             name: m.intern_string("n"),
             type_ref: TypeRef::Concrete(TypeId::INT),
@@ -756,7 +778,7 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         });
         helper.return_type = TypeRef::Concrete(TypeId::INT);
         append(&mut m, helper, &[I::Nop, I::Ret { value: Reg(0) }]);
-    } else if let Mode::Last(last_reader::Case::Constant) = mode {
+    } else if let Mode::Last(last_reader::Case::Constant) | Mode::Entry(Entry::DirectIntercept) = mode {
         // Only the executed zero-input constant producer can succeed here.
         let mut helper = FunctionDescriptor::new(m.intern_string("Text.new"));
         helper.return_type = TypeRef::Concrete(TypeId::TEXT);
@@ -888,6 +910,10 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
         Entry::Private,
         Entry::ReadReference,
         Entry::ReadOpaque,
+        Entry::DirectFrame,
+        Entry::CachedFrame,
+        Entry::DirectAlias,
+        Entry::DirectIntercept,
         Entry::IndirectOwner,
         Entry::LateIndirect,
         Entry::WitnessedUnary,
@@ -916,7 +942,12 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
         let [(steps, allocs, frees), actual] = observations;
         let extra = u64::from(matches!(
             case,
-            Entry::Private | Entry::NestedDrop | Entry::ReadReference | Entry::WitnessedUnary
+            Entry::Private
+                | Entry::NestedDrop
+                | Entry::ReadReference
+                | Entry::WitnessedUnary
+                | Entry::DirectFrame
+                | Entry::CachedFrame
         ));
         assert_eq!(actual, (steps, allocs, frees + extra), "{case:?}");
     }
@@ -1084,7 +1115,13 @@ fn cancelling_before_the_final_nested_return_never_publishes_a_retirement() {
 
 #[test]
 fn closed_entry_is_revalidated_between_invocations_on_the_same_image() {
-    let mut vm = fixture(Mode::Entry(Entry::Private), true);
+    check_reentry(Entry::Private);
+    check_reentry(Entry::CachedFrame);
+    check_reentry(Entry::DirectFrame);
+}
+
+fn check_reentry(case: Entry) {
+    let mut vm = fixture(Mode::Entry(case), true);
     let mut args = [verum_vbc::Value::unit(); 7];
     // The first instruction overwrites this host seed. Looking for aliases
     // only when the producer returns would miss the earlier reference.

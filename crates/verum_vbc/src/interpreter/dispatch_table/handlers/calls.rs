@@ -96,30 +96,36 @@ fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult
         && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
     {
         state.set_pc(body.resume);
-        let result = enter_body(state, body)?;
-        confirm_direct_frame(state, depth, DirectSelection::Frame(body));
-        return Ok(result);
+        state.transient.local_lists.begin_cached_frame(depth);
+        let result = enter_body(state, body);
+        confirm_direct_frame(state, depth, DirectSelection::Frame(body), result.is_ok());
+        return result;
     }
-    // Only the resolved frame above is known to use exactly its
-    // declared argument range. Revoke before trying implicit intercepts.
+    // Suspend sealed entry permissions before any implicit intercept
+    // can run. Only an actual ordinary frame may restore them.
     state.transient.local_lists.unresolved_call(depth);
     let mut entered = DirectSelection::Unknown;
-    let result = resolve_call(state, site, trace, &mut entered)?;
-    confirm_direct_frame(state, depth, entered);
-    Ok(result)
+    let result = resolve_call(state, site, trace, &mut entered);
+    confirm_direct_frame(state, depth, entered, result.is_ok());
+    result
 }
 
 // The handoff is between execution frames, not cache entries. A monomorphic
 // cache hit and an uncached generic body must both have entered exactly the
 // decoded frame. Neither an intercept nor a scalar leaf can stand in for it.
 #[inline]
-fn confirm_direct_frame(state: &mut InterpreterState, depth: usize, selection: DirectSelection) {
-    if !state.transient.local_lists.check_append_frame(depth) {
+fn confirm_direct_frame(
+    state: &mut InterpreterState,
+    depth: usize,
+    selection: DirectSelection,
+    success: bool,
+) {
+    if !state.transient.local_lists.check_direct_frame(depth) {
         return;
     }
     let entered = match selection {
-        DirectSelection::Constant if depth == 2 && state.call_stack.depth() == depth => return,
-        DirectSelection::Frame(body) => Some(body),
+        DirectSelection::Constant if success && depth == 2 && state.call_stack.depth() == depth => return,
+        DirectSelection::Frame(body) if success => Some(body),
         _ => None,
     };
     let selected = entered.is_some_and(|body| {
@@ -137,7 +143,7 @@ fn confirm_direct_frame(state: &mut InterpreterState, depth: usize, selection: D
                     && f.register_count >= u16::from(body.args.count)
             })
     });
-    state.transient.local_lists.direct_append_frame(depth, selected);
+    state.transient.local_lists.finish_direct_frame(depth, selected);
 }
 
 fn resolve_call(

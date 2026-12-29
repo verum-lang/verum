@@ -150,8 +150,25 @@ impl Locals {
         self.borrowed.take()
     }
 
+    #[inline]
+    pub(in crate::interpreter) fn begin_cached_frame(&mut self, depth: usize) {
+        self.detach.begin_direct(depth, true);
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn check_direct_frame(&self, depth: usize) -> bool {
+        self.check_append_frame(depth) || depth == 1 && self.detach.departing(depth)
+    }
+
+    pub(in crate::interpreter) fn finish_direct_frame(&mut self, depth: usize, selected: bool) {
+        if depth == 1 {
+            self.detach.confirm_direct(selected);
+        }
+        self.direct_append_frame(depth, selected);
+    }
+
     pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
-        self.detach.cancel_frame(depth);
+        self.detach.begin_direct(depth, false);
         if self.append.depth == depth {
             self.append.clear();
         }

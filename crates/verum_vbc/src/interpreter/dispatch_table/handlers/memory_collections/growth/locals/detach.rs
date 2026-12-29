@@ -210,6 +210,7 @@ enum Pending {
     None,
     Declared,
     DeclaredOrNumeric,
+    Direct,
     Entry(Reg, RegRange),
 }
 
@@ -329,16 +330,40 @@ impl Detach {
             || depth == 1 && !self.entries.is_empty()
     }
 
-    pub(super) fn begin(&mut self, depth: usize, plain: bool) {
+    // Only sealed entries have checked the complete explicit argument
+    // range at every post-publication call. Suspend those permissions
+    // while decoding a cold site. Ordinary grants still end on a miss.
+    pub(super) fn begin_direct(&mut self, depth: usize, cached: bool) {
+        if !cached {
+            self.grant = None;
+        }
+        self.suspend_entries(depth, Pending::Direct);
+    }
+
+    pub(super) fn confirm_direct(&mut self, selected: bool) {
+        self.entries.retain_mut(|entry| {
+            if !selected || entry.pending != Pending::Direct {
+                return false;
+            }
+            entry.pending = Pending::None;
+            true
+        });
+    }
+
+    fn suspend_entries(&mut self, depth: usize, pending: Pending) {
         if depth == 1 {
             self.entries.retain_mut(|entry| {
                 if entry.phase != Phase::Caller || entry.pending != Pending::None {
                     return false;
                 }
-                entry.pending = Pending::Declared;
+                entry.pending = pending;
                 true
             });
         }
+    }
+
+    pub(super) fn begin(&mut self, depth: usize, plain: bool) {
+        self.suspend_entries(depth, Pending::Declared);
         if let Some(g) = &mut self.grant {
             if g.phase == Phase::Caller && depth != g.depth {
                 return;
