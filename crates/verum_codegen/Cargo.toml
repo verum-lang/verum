@@ -84,6 +84,8 @@ harness = false
 default = ["jit", "aot"]
 jit = []
 aot = []
+# T6652: observe verified native step transfers without changing emitted IR.
+iteration-step-diagnostics = []
 # Enable CBGR optimization passes (requires verum_cbgr)
 cbgr-optimization = ["dep:verum_cbgr"]
 # Enable context monomorphization

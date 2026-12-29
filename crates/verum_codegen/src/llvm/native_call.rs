@@ -18,6 +18,9 @@ mod field_arguments;
 mod byte_copies;
 mod list_arguments;
 pub(super) mod private_reads;
+#[cfg(any(test, feature = "iteration-step-diagnostics"))]
+#[path = "iteration_step.rs"]
+pub(super) mod iteration_step;
 
 // A restriction, never evidence of a valid call. Attach this before capturing
 // the source body so its original seal covers the complete entry contract.
@@ -243,6 +246,8 @@ struct SourceBody<'ctx> {
     seal: blake3::Hash,
     calls: List<StoredCall>,
     reference_sites: List<StoredReferenceSite>,
+    #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+    iteration: verum_common::Maybe<iteration_step::Positions>,
 }
 
 /// Bounded, compilation-local facts. No register states or printed IR survive
@@ -507,6 +512,8 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 seal,
                 calls,
                 reference_sites,
+                #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+                iteration: None,
             },
         );
     }
@@ -592,10 +599,27 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         &self,
         module: &Module<'ctx>,
     ) -> Map<u32, List<(u32, NativeCallReceipt<'ctx>)>> {
+        self.resolve_selected(
+            module,
+            #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+            |_| true,
+        )
+    }
+
+    fn resolve_selected(
+        &self,
+        module: &Module<'ctx>,
+        #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+        selected: impl Fn(u32) -> bool,
+    ) -> Map<u32, List<(u32, NativeCallReceipt<'ctx>)>> {
         let live: Map<Text, &SourceBody<'ctx>> = self
             .bodies
             .iter()
             .filter_map(|(name, body)| {
+                #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+                if !selected(body.instance) {
+                    return None;
+                }
                 let current = module.get_function(name)?;
                 (current == body.function && body_seal(current) == Some(body.seal))
                     .then(|| (name.clone(), body))

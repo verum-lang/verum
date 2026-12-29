@@ -834,8 +834,6 @@ pub struct VbcToLlvmLowering<'ctx> {
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
     callable_entries: std::cell::RefCell<super::callable_entries::CallableEntries<'ctx>>,
     native_calls: super::native_call::NativeCallAuthority<'ctx>,
-    #[cfg(test)]
-    iteration_emission: verum_common::Maybe<iteration_step_tests::Emission<'ctx>>,
     array_returns: verum_common::Shared<super::array_storage::ArrayReturns<'ctx>>,
     /// Capture kinds per closure func-id (T0241 facet-2), harvested from each
     /// function's `NewClosure` records as it is lowered and read by the
@@ -1095,8 +1093,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             retained_counters: Default::default(),
             callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
-            #[cfg(test)]
-            iteration_emission: None,
             array_returns: verum_common::Shared::new(Default::default()),
             closure_capture_kinds: std::cell::RefCell::new(HashMap::new()),
             stats: LoweringStats::default(),
@@ -2000,6 +1996,20 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
         self.native_calls.verify_list_slots(&native_calls, &record_loads)?;
+        // Observe the final physical graph after all reference and argument
+        // rewrites. Candidate plans alone never change emitted code.
+        #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+        if tracing::enabled!(target: "verum_codegen::iteration_step", tracing::Level::TRACE) {
+            let plans = self.native_calls.iteration_plan(
+                &self.module, vbc_module, &native_calls, self.target_machine.as_ref(),
+            );
+            for plan in plans {
+                tracing::trace!(target: "verum_codegen::iteration_step",
+                    caller = ?plan.caller, producer = ?plan.producer, owner = ?plan.owner,
+                    call = plan.call_pc, step = ?plan.proof, result = ?plan.result,
+                    empty = ?plan.branch, present = ?plan.transfer, "verified candidate");
+            }
+        }
         if bare {
             let entry = entry_index.map(|index| {
                 self.functions.get(&vbc_module.functions[index].id.0).copied()
@@ -4947,6 +4957,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let cleanup_entries = unwind_cleanup_ranges(&vbc_func.instructions);
         ctx.set_proven_variant_tags(flow.proven_variant_tags(&vbc_func.instructions)?);
         let static_mirror = super::static_scalar::legacy_mirror(&self.module, vbc_func);
+        #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+        let mut iteration = if cfg!(test)
+            || tracing::enabled!(target: "verum_codegen::iteration_step", tracing::Level::TRACE)
+        {
+            super::native_call::iteration_step::Emission::begin(vbc_module, vbc_func, static_mirror)
+        } else {
+            None
+        };
         let mut pending_cleanup = None;
         let mut lowered_instructions = 0usize;
         for (instr_idx, instr) in vbc_func.instructions.iter().enumerate() {
@@ -4976,9 +4994,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
-            #[cfg(test)]
-            if let Some(trace) = &mut self.iteration_emission {
-                trace.record(llvm_fn, vbc_func, instr_idx, instr, ctx.builder().get_insert_block().unwrap());
+            #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+            if let Some(trace) = &mut iteration {
+                trace.record(instr_idx, instr, ctx.builder().get_insert_block());
             }
 
             // Branches, cleanup and TryBegin bypass the ordinary instruction
@@ -5344,6 +5362,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         );
         self.native_calls.require_list_slots(llvm_fn, std::mem::take(&mut ctx.array_storage.list_slots));
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
+        #[cfg(any(test, feature = "iteration-step-diagnostics"))]
+        self.native_calls.capture_iteration(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
+            std::mem::take(&mut ctx.reference_sites), iteration);
+        #[cfg(not(any(test, feature = "iteration-step-diagnostics")))]
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
             std::mem::take(&mut ctx.reference_sites));
 

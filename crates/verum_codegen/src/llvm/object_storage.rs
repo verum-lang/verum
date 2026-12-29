@@ -52,11 +52,19 @@ fn receipt<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
         "object_storage_receipt").or_llvm_err()?.into_int_value())
 }
 
+/// The native header carries a u32 receipt, independent of payload slot width.
+pub(super) fn exact_os_receipt(bytes: u64) -> Result<(u64, u32)> {
+    check_extent(bytes)?;
+    let extent = u32::try_from(bytes).map_err(|_| LlvmLoweringError::unsupported(
+        "native aggregate allocation receipt would overflow"))?;
+    Ok((RECEIPT_OFFSET, extent | OS_DOMAIN))
+}
+
 pub(super) fn matches_os<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
     pointer: PointerValue<'ctx>, bytes: u64) -> Result<IntValue<'ctx>> {
-    check_extent(bytes)?;
+    let (_, expected) = exact_os_receipt(bytes)?;
     builder.build_int_compare(IntPredicate::EQ, receipt(context, builder, pointer)?,
-        context.i32_type().const_int(bytes | u64::from(OS_DOMAIN), false),
+        context.i32_type().const_int(u64::from(expected), false),
         "object_exact_os_allocation").or_llvm_err()
 }
 

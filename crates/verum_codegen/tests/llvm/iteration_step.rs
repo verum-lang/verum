@@ -1,86 +1,25 @@
-//! T6652: compare the private VBC step with the *selected* ordinary LLVM
-//! emission. The observation hook emits no code. The test mutates frozen
-//! instructions only after verification to challenge the recorded seals.
+//! T6652. Exercise ordinary lowering and the final post-adaptation plan.
+//! Reuse the old physical call snapshot to ensure its handles are never
+//! trusted after either the producer or the consumer changes.
 use super::{LoweringConfig, VbcToLlvmLowering};
-use crate::llvm::native_call::{NativeCallReceipt, ReferenceSiteKind, ResultView};
-use verum_common::{
-    List, Map, Maybe,
-    layout::{OBJECT_HEADER_SIZE, VALUE_SLOT_SIZE, VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET},
-};
+use crate::llvm::{native_call::ResultView, object_storage};
+use verum_common::layout::{OBJECT_HEADER_SIZE, VALUE_SLOT_SIZE, VARIANT_PAYLOAD_OFFSET};
 use verum_llvm::{
-    basic_block::BasicBlock,
     context::Context,
     values::{
-        BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionOpcode as Op,
-        InstructionValue, PhiValue, PointerValue,
+        BasicValue, BasicValueEnum, CallSiteValue, InstructionOpcode as Op, InstructionValue,
+        PointerValue,
     },
 };
 use verum_vbc::{
-    FunctionId, Instruction as I, VbcFunction, VbcModule, bytecode,
+    FunctionDescriptor, FunctionId, Instruction as I, VbcModule, bytecode,
+    instruction::{Reg, RegRange, SysSubOpcode as Sys},
     iteration_step::private_scalar_step,
+    types::{TypeId, TypeRef},
 };
 
 #[path = "../../../verum_vbc/tests/support/stdlib_client.rs"]
 mod stdlib_client;
-
-// Record only in the requesting test. Block identities are opaque until
-// recovered from a live, sealed implementation after runtime replacement.
-#[derive(Default)]
-pub(super) struct Emission<'ctx>(Map<FunctionValue<'ctx>, Plan>);
-struct Plan {
-    declaration: FunctionId,
-    body: List<I>,
-    starts: Map<usize, usize>,
-}
-
-impl<'ctx> Emission<'ctx> {
-    pub(super) fn record(
-        &mut self,
-        function: FunctionValue<'ctx>,
-        source: &VbcFunction,
-        pc: usize,
-        op: &I,
-        block: BasicBlock<'ctx>,
-    ) {
-        let plan = self.0.entry(function).or_insert_with(|| Plan {
-            declaration: source.descriptor.id,
-            body: source.instructions.clone().into(),
-            starts: Map::new(),
-        });
-        // Include any per-instruction substitution in the lowering loop.
-        plan.body[pc] = op.clone();
-        assert!(
-            plan.starts
-                .insert(pc, block.as_mut_ptr() as usize)
-                .is_none()
-        );
-    }
-
-    fn check(&self, module: &VbcModule, function: FunctionValue<'ctx>, id: FunctionId) {
-        let plan = &self.0[&function];
-        assert_eq!(plan.declaration, id);
-        let descriptor = module.get_function(id).unwrap();
-        let bytes = &module.bytecode[descriptor.bytecode_offset as usize..]
-            [..descriptor.bytecode_length as usize];
-        assert_eq!(
-            descriptor.instructions.as_deref(),
-            Some(plan.body.as_slice())
-        );
-        assert_eq!(
-            bytecode::decode_relocatable(bytes).unwrap().as_slice(),
-            plan.body.as_slice()
-        );
-    }
-
-    fn start(&self, function: FunctionValue<'ctx>, pc: usize) -> BasicBlock<'ctx> {
-        let key = self.0[&function].starts[&pc];
-        function
-            .get_basic_blocks()
-            .into_iter()
-            .find(|b| b.as_mut_ptr() as usize == key)
-            .expect("emitted instruction still starts in a live block")
-    }
-}
 
 fn image() -> VbcModule {
     let module = stdlib_client::module(
@@ -111,105 +50,13 @@ fn image() -> VbcModule {
         .module
 }
 
-fn integer(op: InstructionValue<'_>, index: u32) -> Maybe<u64> {
-    let BasicValueEnum::IntValue(value) = op.get_operand(index)?.value()? else {
-        return None;
-    };
-    value.get_zero_extended_constant()
-}
-
-fn operand(op: InstructionValue<'_>, index: u32) -> InstructionValue<'_> {
-    op.get_operand(index)
+fn operand(op: InstructionValue<'_>, n: u32) -> InstructionValue<'_> {
+    op.get_operand(n)
         .unwrap()
         .value()
         .unwrap()
         .as_instruction_value()
         .unwrap()
-}
-
-// LLVM 23 stores the true and false destinations in successor order.
-fn branches(block: BasicBlock<'_>) -> (BasicBlock<'_>, BasicBlock<'_>) {
-    let branch = block.get_terminator().unwrap();
-    assert_eq!(branch.get_opcode(), Op::CondBr);
-    let target = |n| branch.get_operand(n).unwrap().block().unwrap();
-    (target(1), target(2))
-}
-
-fn step_edge<'ctx>(
-    lower: &VbcToLlvmLowering<'ctx>,
-    caller: FunctionId,
-    pc: usize,
-) -> Maybe<(u32, FunctionId, NativeCallReceipt<'ctx>)> {
-    let live = lower.native_calls.resolve(lower.module());
-    let declarations = lower.native_calls.declarations();
-    let mut matches = live
-        .iter()
-        .filter(|(id, _)| declarations[*id] == caller)
-        .flat_map(|(id, calls)| calls.iter().map(move |(target, call)| (*id, *target, call)))
-        .filter(|(_, _, call)| call.instruction == pc);
-    let (source, target, call) = matches.next()?;
-    matches
-        .next()
-        .is_none()
-        .then(|| (source, declarations[&target], call.clone()))
-}
-
-// Match each actual typed constructor to its allocation, tag and domain
-// receipt. A scalar payload transfers the word; it does not release the cursor.
-fn constructors<'ctx>(
-    lower: &VbcToLlvmLowering<'ctx>,
-    producer: FunctionValue<'ctx>,
-) -> List<InstructionValue<'ctx>> {
-    let trace = lower.iteration_emission.as_ref().unwrap();
-    let allocator = lower.module().get_function("verum_checked_malloc").unwrap();
-    let mut allocations = List::new();
-    let mut variants = [false; 2];
-    for (pc, op) in trace.0[&producer].body.iter().enumerate() {
-        let I::MakeVariantTyped {
-            type_id,
-            tag,
-            field_count,
-            ..
-        } = *op
-        else {
-            continue;
-        };
-        let extent = VARIANT_PAYLOAD_OFFSET + VALUE_SLOT_SIZE * u64::from(field_count);
-        let block = trace.start(producer, pc);
-        let allocation = block
-            .get_instructions()
-            .find(|instruction| {
-                CallSiteValue::try_from(*instruction)
-                    .ok()
-                    .and_then(|call| call.get_called_fn_value())
-                    == Some(allocator)
-            })
-            .expect("typed shell allocated in the selected producer");
-        assert_eq!(integer(allocation, 0), Some(extent));
-        let (_, initialized) = branches(block);
-        let written = |offset, value| {
-            initialized.get_instructions().any(|store| {
-                if store.get_opcode() != Op::Store || integer(store, 0) != Some(value) {
-                    return false;
-                }
-                let address = operand(store, 1);
-                if offset == 0 {
-                    address == allocation
-                } else {
-                    address.get_opcode() == Op::GetElementPtr
-                        && operand(address, 0) == allocation
-                        && integer(address, 1) == Some(offset)
-                }
-            })
-        };
-        assert!(written(0, u64::from(type_id)));
-        assert!(written(VARIANT_TAG_OFFSET, u64::from(tag)));
-        assert!(written(OBJECT_HEADER_SIZE - 4, (1 << 31) | extent));
-        variants[field_count as usize] = true;
-        allocations.push(allocation);
-    }
-    assert_eq!(variants, [true, true]);
-    allocations
 }
 
 #[test]
@@ -235,156 +82,265 @@ fn ordinary_iteration_keeps_the_selected_producer_and_both_transfer_edges() {
                 ]
             )
         })
-        .expect("ordinary protocol loop");
+        .unwrap();
     let context = Context::create();
     let mut lower = VbcToLlvmLowering::new(
         &context,
         LoweringConfig::debug("iteration_step").with_debug_info(false),
     );
-    lower.iteration_emission = Some(Emission::default());
     lower.lower_module(&module).unwrap();
     lower.verify().unwrap();
-    let trace = lower.iteration_emission.as_ref().unwrap();
-    let (source, target, edge) = step_edge(&lower, caller, pc).expect("one live method call");
-    let proof = private_scalar_step(&module, caller, pc, target).unwrap_or_else(|| {
-        panic!("no private scalar step for {caller:?} at {pc} -> {target:?}: {body:?}")
-    });
-    let I::CallM { dst, receiver, .. } = body[pc] else {
-        unreachable!()
-    };
-    assert_eq!(proof.result, dst);
-    assert_eq!(proof.none_branch, pc + 2);
-    assert_eq!(proof.projection, pc + 3);
-    assert_eq!(edge.destination, dst.0);
-    assert_eq!(edge.arguments.len(), 1);
-    assert_eq!(edge.arguments[0].carrier_register(), Some(receiver));
-    assert_eq!(edge.result_view, ResultView::Word);
-    let result = edge.result.unwrap();
-    let call = edge.call.try_as_basic_value().basic().unwrap();
-    assert!(
-        result == call
-            || crate::llvm::native_call::preserves_address_word(
-                call.into(),
-                result.into(),
-                lower.target_machine.as_ref(),
-            )
-    );
-    let instruction = call.as_instruction_value().unwrap();
-    let function = instruction.get_parent().unwrap().get_parent().unwrap();
-    let producer = edge.call.get_called_fn_value().unwrap();
-    trace.check(&module, function, caller);
-    trace.check(&module, producer, target);
-    let allocations = constructors(&lower, producer);
-
-    // The true edge enters cursor cleanup, also reachable by break. The
-    // false edge alone may read the payload. Never release at a shared target.
-    let I::JmpIf { offset, .. } = body[proof.none_branch] else {
-        unreachable!()
-    };
-    let cleanup = proof
-        .none_branch
-        .checked_add_signed(offset as isize)
+    let live = lower.native_calls.resolve(lower.module());
+    let declarations = lower.native_calls.declarations();
+    let (source, target, edge) = live
+        .iter()
+        .filter(|(id, _)| declarations[*id] == caller)
+        .flat_map(|(id, calls)| calls.iter().map(move |(target, call)| (*id, *target, call)))
+        .find(|(_, _, call)| call.instruction == pc)
         .unwrap();
-    let (empty, projected) = branches(trace.start(function, proof.none_branch));
-    assert_eq!(empty, trace.start(function, cleanup));
-    assert_eq!(projected, trace.start(function, proof.projection));
+    let plan = |vbc| {
+        lower
+            .native_calls
+            .iteration_plan(lower.module(), vbc, &live, lower.target_machine.as_ref())
+    };
+    let original = plan(&module);
+    let [step] = original.as_slice() else {
+        panic!("one private scalar step expected");
+    };
+    assert_eq!(step.caller, declarations[&source]);
+    assert_eq!(step.producer, declarations[&target]);
+    assert_eq!(step.call_pc, pc);
+    assert_eq!(
+        step.proof,
+        private_scalar_step(&module, caller, pc, step.producer).unwrap()
+    );
+    assert_eq!(edge.result_view, ResultView::Word);
+    assert_eq!(edge.result, Some(step.result));
+    assert_eq!(step.branch.get_opcode(), Op::CondBr);
+    let empty = step.branch.get_operand(1).unwrap().block().unwrap();
+    let projected = step.branch.get_operand(2).unwrap().block().unwrap();
     assert_ne!(empty, projected);
     assert!(
         empty
             .get_first_use()
             .and_then(|u| u.get_next_use())
             .is_some(),
-        "break and the empty case must share a cursor cleanup"
+        "the break and empty edges share cleanup"
     );
-    let I::GetVariantData { dst: item, .. } = body[proof.projection] else {
-        unreachable!()
-    };
-    let live = lower.native_calls.resolve(lower.module());
-    let sites = lower.native_calls.resolve_reference_sites(&live);
-    let reads = &sites[&source];
-    assert!(reads.iter().any(|site| site.instruction == proof.projection
-        && site.kind
-            == ReferenceSiteKind::PayloadOutput {
-                register: item.0,
-                raw_word: true
-            }));
-    let load = |index| {
-        let anchor = reads
-            .iter()
-            .find(|site| {
-                site.instruction == index && site.kind == ReferenceSiteKind::ValueInput(dst.0)
-            })
-            .unwrap()
-            .anchor
-            .unwrap();
-        assert_eq!(anchor.get_parent(), Some(trace.start(function, index)));
-        let read = operand(anchor, 0);
-        assert_eq!(read.get_opcode(), Op::Load);
-        operand(read, 0)
-    };
-    let slot = load(pc + 1);
-    assert_eq!(load(proof.projection), slot);
-    assert_eq!(slot.get_opcode(), Op::Alloca);
-    assert!(
-        trace
-            .start(function, pc)
-            .get_instructions()
-            .any(|store| store.get_opcode() == Op::Store
-                && store.get_operand(0).unwrap().value() == Some(result)
-                && operand(store, 1) == slot)
+    let transfer = step.transfer;
+    assert_eq!(transfer.get_opcode(), Op::Store);
+    let projected_end = projected.get_terminator().unwrap();
+    assert_eq!(
+        transfer.get_parent(),
+        projected_end.get_operand(1).unwrap().block()
     );
-    let (merged, payload) = branches(projected);
-    let phi = PhiValue::try_from(merged.get_first_instruction().unwrap()).unwrap();
-    let (word, _) = phi
-        .get_incomings()
-        .find(|(_, block)| *block == payload)
-        .unwrap();
-    let read = word.as_instruction_value().unwrap();
-    assert_eq!(read.get_opcode(), Op::Load);
-    let address = operand(read, 0);
-    assert_eq!(address.get_opcode(), Op::GetElementPtr);
-    assert_eq!(integer(address, 1), Some(VARIANT_PAYLOAD_OFFSET));
-    let transfer = merged
-        .get_instructions()
-        .find(|store| {
-            store.get_opcode() == Op::Store
-                && store.get_operand(0).unwrap().value() == Some(phi.as_basic_value())
-        })
-        .expect("the scalar word must reach its destination before retirement");
+    let phi = operand(transfer, 0);
+    assert_eq!(phi.get_opcode(), Op::Phi);
 
-    // A backend-only read inserted after the scalar transfer invalidates
-    // the caller seal, even though both VBC bodies still match their bytes.
+    // A different linked image or an inconsistent cached caller cannot
+    // acquire authority by reusing the same names and selected native call.
+    let mut wrong = module.clone();
+    let start = wrong.get_function(step.producer).unwrap().bytecode_offset as usize;
+    wrong.bytecode[start] ^= 1;
+    assert!(plan(&wrong).is_empty());
+    let mut wrong = module.clone();
+    wrong
+        .get_function_mut(caller)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap()[pc + 3] = I::Nop;
+    assert!(plan(&wrong).is_empty());
+    assert!(
+        lower
+            .native_calls
+            .iteration_plan(lower.module(), &module, &live, None)
+            .is_empty()
+    );
+
+    // Even though both VBC bodies remain unchanged, a native read after
+    // projection invalidates the caller seal.
+    let call = edge
+        .call
+        .try_as_basic_value()
+        .basic()
+        .unwrap()
+        .as_instruction_value()
+        .unwrap();
+    let store = call
+        .get_parent()
+        .unwrap()
+        .get_instructions()
+        .find(|op| {
+            op.get_opcode() == Op::Store && op.get_operand(0).unwrap().value() == Some(step.result)
+        })
+        .unwrap();
+    let slot = PointerValue::try_from(operand(store, 1)).unwrap();
     let builder = context.create_builder();
     builder.position_before(&transfer.get_next_instruction().unwrap());
     let extra = builder
-        .build_load(
-            context.i64_type(),
-            PointerValue::try_from(slot).unwrap(),
-            "late_wrapper_read",
-        )
+        .build_load(context.i64_type(), slot, "late_wrapper_read")
         .unwrap()
         .as_instruction_value()
         .unwrap();
     lower.verify().unwrap();
-    assert!(step_edge(&lower, caller, pc).is_none());
+    assert!(plan(&module).is_empty());
     extra.erase_from_basic_block();
-    assert!(step_edge(&lower, caller, pc).is_some());
+    assert_eq!(plan(&module).len(), 1);
 
-    // Changed constructor and changed physical call, independently. No
-    // invalidated implementation may lend its old proof to another body.
-    let allocation = allocations[0];
-    let extent = allocation.get_operand(0).unwrap().value().unwrap();
-    assert!(allocation.set_operand(0, context.i64_type().const_int(8, false)));
-    assert!(step_edge(&lower, caller, pc).is_none());
-    assert!(allocation.set_operand(0, extent));
-    assert!(step_edge(&lower, caller, pc).is_some());
+    // Check each actual allocation size independently, including the empty
+    // case. The nominal owner can stay identical while storage changes.
+    let producer = edge.call.get_called_fn_value().unwrap();
+    let allocator = lower.module().get_function("verum_checked_malloc").unwrap();
+    let mut variants = [false; 2];
+    for block in producer.get_basic_blocks() {
+        for allocation in block.get_instructions().filter(|op| {
+            CallSiteValue::try_from(*op)
+                .ok()
+                .and_then(|c| c.get_called_fn_value())
+                == Some(allocator)
+        }) {
+            let size = allocation.get_operand(0).unwrap().value().unwrap();
+            let BasicValueEnum::IntValue(bytes) = size else {
+                panic!("integer extent");
+            };
+            let bytes = bytes.get_zero_extended_constant().unwrap();
+            if bytes == VARIANT_PAYLOAD_OFFSET {
+                variants[0] = true;
+            } else if bytes == VARIANT_PAYLOAD_OFFSET + VALUE_SLOT_SIZE {
+                variants[1] = true;
+            } else {
+                continue;
+            }
+            assert!(allocation.set_operand(0, context.i64_type().const_int(8, false)));
+            assert!(plan(&module).is_empty());
+            assert!(allocation.set_operand(0, size));
+            assert_eq!(plan(&module).len(), 1);
+        }
+    }
+    assert_eq!(variants, [true, true]);
     let replacement = lower
         .module()
         .add_function("another_step", producer.get_type(), None);
-    let callee = instruction.get_num_operands() - 1;
-    assert!(instruction.set_operand(callee, replacement.as_global_value().as_pointer_value()));
-    assert!(step_edge(&lower, caller, pc).is_none());
-    assert!(instruction.set_operand(callee, producer.as_global_value().as_pointer_value()));
-    assert!(step_edge(&lower, caller, pc).is_some());
+    let callee = call.get_num_operands() - 1;
+    assert!(call.set_operand(callee, replacement.as_global_value().as_pointer_value()));
+    assert!(plan(&module).is_empty());
+    assert!(call.set_operand(callee, producer.as_global_value().as_pointer_value()));
+    assert_eq!(plan(&module).len(), 1);
     lower.verify().unwrap();
+}
+
+#[test]
+fn receipt_uses_a_u32_header_word_and_rejects_unrepresentable_extents() {
+    let header_slot = OBJECT_HEADER_SIZE - u64::from(u32::BITS / 8);
+    for size in [
+        VARIANT_PAYLOAD_OFFSET,
+        VARIANT_PAYLOAD_OFFSET + VALUE_SLOT_SIZE,
+    ] {
+        let (offset, receipt) = object_storage::exact_os_receipt(size).unwrap();
+        assert_eq!(offset, header_slot);
+        assert_eq!(u64::from(receipt), size | (1 << 31));
+    }
+    for size in [0, OBJECT_HEADER_SIZE - 1, 1 << 31, 1 << 32, u64::MAX] {
+        assert!(object_storage::exact_os_receipt(size).is_err());
+    }
+}
+
+#[test]
+fn counted_lowering_preserves_ticks_on_each_side_of_the_plan() {
+    // A reachable observer outside the loop requests accounting for all
+    // selected bodies. Keep the iterator and all of its successors unchanged.
+    let mut module = image();
+    let caller = module.find_function_by_name("main").unwrap();
+    let mut query = FunctionDescriptor::new(module.intern_string("count_observer"));
+    query.id = FunctionId(module.functions.len() as u32);
+    // This nullary observer has a complete body and no owned inputs to
+    // destroy. Use the same source ABI as its compiled caller.
+    query.has_source_body = true;
+    query.owned_value_parameters = module.get_function(caller).unwrap().owned_value_parameters;
+    query.register_count = 1;
+    query.return_type = TypeRef::Concrete(TypeId::INT);
+    query.instructions = Some(
+        [
+            I::SysExtended {
+                sub_op: Sys::DebugInstructionCount as u8,
+                operands: [0].into(),
+            },
+            I::Ret { value: Reg(0) },
+        ]
+        .into(),
+    );
+    query.bytecode_offset = module.bytecode.len() as u32;
+    query.bytecode_length = bytecode::encode_instructions_with_fixup(
+        query.instructions.as_deref().unwrap(),
+        &mut module.bytecode,
+    ) as u32;
+    let observer = module.add_function(query);
+    let original = module.get_function(caller).unwrap();
+    let mut code = original.instructions.clone().unwrap();
+    code.insert(
+        0,
+        I::Call {
+            dst: Reg(original.register_count),
+            func_id: observer.0 - original.func_id_base,
+            args: RegRange {
+                start: Reg(0),
+                count: 0,
+            },
+        },
+    );
+    let offset = module.bytecode.len() as u32;
+    let length = bytecode::encode_instructions_with_fixup(&code, &mut module.bytecode) as u32;
+    let caller = module.get_function_mut(caller).unwrap();
+    caller.bytecode_offset = offset;
+    caller.bytecode_length = length;
+    caller.register_count += 1;
+    caller.instructions = Some(code);
+
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("counted_iteration").with_debug_info(false),
+    );
+    lower.lower_module(&module).unwrap();
+    lower.verify().unwrap();
+    let live = lower.native_calls.resolve(lower.module());
+    let plans = lower.native_calls.iteration_plan(
+        lower.module(),
+        &module,
+        &live,
+        lower.target_machine.as_ref(),
+    );
+    let [step] = plans.as_slice() else {
+        panic!("expected a counted step");
+    };
+    let counter = lower
+        .module()
+        .get_global("__verum_vbc_instruction_count")
+        .unwrap();
+    let ticks = |block: verum_llvm::basic_block::BasicBlock<'_>| {
+        block
+            .get_instructions()
+            .filter(|op| {
+                op.get_opcode() == Op::Store
+                    && op.get_operand(1).unwrap().value() == Some(counter.as_pointer_value().into())
+            })
+            .count()
+    };
+    assert_eq!(ticks(step.branch.get_parent().unwrap()), 1, "JmpIf");
+    assert_eq!(
+        ticks(step.branch.get_operand(2).unwrap().block().unwrap()),
+        1,
+        "GetVariantData only on the present edge"
+    );
+    let next = step.transfer.get_next_instruction().unwrap();
+    assert_eq!(
+        next.get_opcode(),
+        Op::Load,
+        "next tick follows the transfer"
+    );
+    assert_eq!(
+        next.get_operand(0).unwrap().value(),
+        Some(counter.as_pointer_value().into())
+    );
 }
