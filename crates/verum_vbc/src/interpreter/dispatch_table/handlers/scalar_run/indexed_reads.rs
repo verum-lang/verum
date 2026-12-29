@@ -575,6 +575,8 @@ fn execute_slot(
                 let resume = edge.publish(&mut state.registers, base, &values, &plan.outputs);
                 state.global_instruction_count = after;
                 state.set_pc(resume);
+                #[cfg(feature = "dispatch_samples")]
+                crate::interpreter::samples::region("indexed_reads_float");
                 return Some(());
             }
         } else {
@@ -597,6 +599,8 @@ fn execute_slot(
     }
     state.global_instruction_count = end;
     state.set_pc(resume);
+    #[cfg(feature = "dispatch_samples")]
+    crate::interpreter::samples::region(if unlink { "indexed_reads_unlink" } else { "indexed_reads" });
     Some(())
 }
 

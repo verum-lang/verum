@@ -37,6 +37,8 @@ use super::state::{InterpreterState, TaskId};
 // reference (io_engine.rs:679 — `async_accept` reactor dispatch)
 // without elevating the visibility, breaking the build (E0603).
 pub(crate) mod handlers;
+#[cfg(feature = "dispatch_samples")]
+pub mod samples;
 
 // ============================================================================
 // Extracted Handler Imports
@@ -1353,6 +1355,8 @@ fn dispatch_loop_outcome(
     entry_depth: usize,
     preserve_throw: bool,
 ) -> InterpreterResult<DispatchExit> {
+    #[cfg(feature = "dispatch_samples")]
+    let mut sampling = samples::Dispatch::enter(state);
     state.bind_image();
     let saved = state.dispatch_deadline;
     if saved.is_none() && state.config.timeout_ms > 0 {
@@ -1367,7 +1371,13 @@ fn dispatch_loop_outcome(
     }
     #[cfg(feature = "heap_census")]
     let origin = state.heap.census_origin.take();
-    let result = dispatch_until_return_inner(state, entry_depth, preserve_throw);
+    let result = dispatch_until_return_inner(
+        state,
+        entry_depth,
+        preserve_throw,
+        #[cfg(feature = "dispatch_samples")]
+        &mut sampling,
+    );
     #[cfg(feature = "heap_census")]
     { state.heap.census_origin = origin; }
     state.transient.leave(enabled);
@@ -1562,6 +1572,7 @@ fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
     preserve_throw: bool,
+    #[cfg(feature = "dispatch_samples")] sampling: &mut samples::Dispatch,
 ) -> InterpreterResult<DispatchExit> {
     // Capture wall-clock start when `timeout_ms` is configured.
     // Sampled every 256 instructions to bound the cost of
@@ -1597,6 +1608,8 @@ fn dispatch_until_return_inner(
                 if let Some(ref flag) = state.config.cancel_flag
                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
+                    #[cfg(feature = "dispatch_samples")]
+                    samples::fault(state, "cancel");
                     return Err(InterpreterError::InstructionLimitExceeded {
                         count: state.global_instruction_count,
                         limit: 0,
@@ -1611,6 +1624,8 @@ fn dispatch_until_return_inner(
                 if let Some(deadline) = timeout_deadline
                     && std::time::Instant::now() >= deadline
                 {
+                    #[cfg(feature = "dispatch_samples")]
+                    samples::fault(state, "deadline");
                     return Err(InterpreterError::InstructionLimitExceeded {
                         count: state.global_instruction_count,
                         limit: 0,
@@ -1618,6 +1633,8 @@ fn dispatch_until_return_inner(
                 }
             }
             if max_instructions > 0 && state.global_instruction_count > max_instructions {
+                #[cfg(feature = "dispatch_samples")]
+                samples::fault(state, "fuel");
                 return Err(InterpreterError::InstructionLimitExceeded {
                     count: state.global_instruction_count,
                     limit: max_instructions,
@@ -1637,6 +1654,8 @@ fn dispatch_until_return_inner(
                 Some(frame) => (frame.function, frame.pc as usize, frame.parameter_convention_checked),
                 None => return Ok(DispatchExit::Returned(Value::unit())),
             };
+            #[cfg(feature = "dispatch_samples")]
+            let mut sample = sampling.begin(state);
             #[cfg(feature = "heap_census")]
             state.heap.census_dispatch(&state.call_stack);
             let (pc, opcode_byte, dispatched) = 'dispatch: {
@@ -1644,17 +1663,25 @@ fn dispatch_until_return_inner(
                 // runtime callbacks, is checked before its first instruction executes.
                 // Checking the actual frame avoids guessing an owner from a call name.
                 if !checked {
+                    #[cfg(feature = "dispatch_samples")]
+                    sample.route("entry");
                     validate_frame_parameter_convention(state)?;
                     // Only a freshly validated frame can enter a prepared region.
                     // A guard failure leaves its first opcode charged and pending.
                     if pc == 0 && scalar_runs {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.route("iteration");
                         if let Some((site, opcode, result)) = handlers::iteration::run_selected(state, func_id)? {
                             break 'dispatch (site, opcode as u8, result);
                         }
                         if let Some((site, result)) = handlers::scalar_leaf::terminal_return(state, func_id) {
+                            #[cfg(feature = "dispatch_samples")]
+                            sample.route("leaf_return");
                             break 'dispatch (site, crate::instruction::Opcode::Ret as u8, result);
                         }
                         if handlers::scalar_leaf::run(state, func_id) {
+                            #[cfg(feature = "dispatch_samples")]
+                            sample.complete(state, "leaf", "continue");
                             continue 'step;
                         }
                     }
@@ -1663,13 +1690,19 @@ fn dispatch_until_return_inner(
                 // Refresh cached function bytecode slice only when the active function changes.
                 if cached_func_id != Some(func_id) {
                     let Some(func) = pinned_module.get_function(func_id) else {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "invalid_body", "early_exit");
                         return Ok(DispatchExit::Returned(Value::unit()));
                     };
                     let start = func.bytecode_offset as usize;
                     let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "invalid_body", "early_exit");
                         return Ok(DispatchExit::Returned(Value::unit()));
                     };
                     let Some(slice) = module_bytecode.get(start..end) else {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "invalid_body", "early_exit");
                         return Ok(DispatchExit::Returned(Value::unit()));
                     };
                     cached_func_id = Some(func_id);
@@ -1679,7 +1712,12 @@ fn dispatch_until_return_inner(
 
                 // End of function check - handle implicit return unit
                 if pc >= cached_bc.len() {
-                    match do_return(state, Value::unit())? {
+                    #[cfg(feature = "dispatch_samples")]
+                    sample.route("implicit_return");
+                    let result = do_return(state, Value::unit())?;
+                    #[cfg(feature = "dispatch_samples")]
+                    sample.complete(state, "implicit_return", samples::exit(&result));
+                    match result {
                         DispatchResult::FinalReturn(value) => return Ok(DispatchExit::Returned(value)),
                         DispatchResult::Continue => {
                             if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
@@ -1713,10 +1751,18 @@ fn dispatch_until_return_inner(
                     && SCALAR_START[opcode_byte as usize]
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
                     && !(state.task_may_suspend && state.turn_yielded)
-                    && handlers::scalar_run::run(state, cached_bc, pc)
+                    && {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.route("scalar_attempt");
+                        handlers::scalar_run::run(state, cached_bc, pc)
+                    }
                 {
+                    #[cfg(feature = "dispatch_samples")]
+                    sample.complete(state, "scalar", "continue");
                     continue 'step;
                 }
+                #[cfg(feature = "dispatch_samples")]
+                sample.table();
                 state.call_stack.set_pc((pc + 1) as u32);
                 state.record_instruction();
 
@@ -1733,6 +1779,11 @@ fn dispatch_until_return_inner(
                     match handler(state) {
                         Ok(res) => Ok(res),
                         Err(error) => {
+                            #[cfg(feature = "dispatch_samples")]
+                            {
+                                sample.site(pc, opcode_byte);
+                                samples::fault(state, "handler");
+                            }
                             if handle_dispatch_error(
                                 state,
                                 entry_depth,
@@ -1741,6 +1792,8 @@ fn dispatch_until_return_inner(
                                 opcode_byte,
                                 error,
                             )? {
+                                #[cfg(feature = "dispatch_samples")]
+                                sample.complete(state, "table", "caught");
                                 continue 'step;
                             }
                             unreachable!()
@@ -1749,15 +1802,23 @@ fn dispatch_until_return_inner(
                 };
                 (pc, opcode_byte, dispatched)
             };
+            #[cfg(feature = "dispatch_samples")]
+            sample.site(pc, opcode_byte);
             let result = match dispatched {
                 Ok(res) => res,
                 Err(error) => {
+                    #[cfg(feature = "dispatch_samples")]
+                    samples::fault(state, "handler");
                     if handle_dispatch_error(state, entry_depth, None, pc, opcode_byte, error)? {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.finish(state, "caught");
                         continue;
                     }
                     unreachable!()
                 }
             };
+            #[cfg(feature = "dispatch_samples")]
+            sample.finish(state, samples::exit(&result));
             match result {
                 DispatchResult::Continue => {
                     if state.task_may_suspend && state.turn_yielded {

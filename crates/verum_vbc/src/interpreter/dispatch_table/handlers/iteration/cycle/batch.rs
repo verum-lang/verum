@@ -211,6 +211,8 @@ impl Batch {
         state.context_stack.end_scope(state.call_stack.depth() + 1);
         #[cfg(feature = "heap_census")]
         state.heap.census_iteration_batch(turns, self.run);
+        #[cfg(feature = "dispatch_samples")]
+        crate::interpreter::samples::region("iteration_batch");
     }
 
     #[cold]

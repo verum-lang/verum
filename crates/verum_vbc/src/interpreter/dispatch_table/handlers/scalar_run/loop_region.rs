@@ -555,6 +555,10 @@ pub(super) fn repeat(
     let plan = site.plan.take()?;
     let charged = plan.execute(state, base, rounds);
     state.global_instruction_count += charged;
+    #[cfg(feature = "dispatch_samples")]
+    if charged != 0 {
+        crate::interpreter::samples::region("numeric_loop");
+    }
     state.transient.numeric_loops.sites[index]
         .as_mut()
         .expect("non-reentrant loop retains its site")

@@ -350,6 +350,8 @@ pub(super) fn run(
         }
         state.registers.set(base, reg, value);
     }
+    #[cfg(feature = "dispatch_samples")]
+    let with_float = continuation.is_some();
     let resume = if let Some((cast, values)) = continuation {
         let resume = cast.floats.publish(&mut state.registers, base, &values);
         if let Some(after_call) = cast.after_call {
@@ -371,6 +373,8 @@ pub(super) fn run(
     };
     state.global_instruction_count = end;
     state.set_pc(resume);
+    #[cfg(feature = "dispatch_samples")]
+    crate::interpreter::samples::region(if with_float { "integer_float" } else { "integer" });
     Some(())
 }
 

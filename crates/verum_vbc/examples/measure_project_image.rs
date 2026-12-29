@@ -20,6 +20,17 @@
 //! complete snapshots. The diagnostic ledger affects timing and RSS.
 //! Use the ordinary build for performance comparisons.
 //!
+//! For physical CPU sampling add the Cargo feature `dispatch_samples` and
+//! prepend `--sample-dispatch 1024 26718` before `--entries 12` or the
+//! payload arguments. These are the physical sampling period and initial
+//! seed. The invocation index advances the seed. This uses the ordinary
+//! dispatcher, excluding constructors, debug dispatch and other threads.
+//! Sampled runs are diagnostic only. CPU totals in `dispatch_samples.rows`
+//! are raw per-site sums, not normalized by opcode count. Preserve zeroes
+//! and compare overflow, clock errors and empty clock-pair cost before
+//! interpreting differences. Image zero identifies the pinned payload.
+//! Later image IDs are local to one observation. Failures also emit a report.
+//!
 //! The same `heap_census` build also walks the live allocation registry
 //! after constructors and each ordinary entry. Each row holds a type ID,
 //! payload bytes and object count. Add `header_bytes` per object to recover
@@ -345,12 +356,27 @@ fn entry_limit(ctor_steps: u64, previous: u64) -> Result<u64> {
 
 fn measure() -> Result<()> {
     let args: List<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "dispatch_samples")]
+    let (args, sampling) = match args.as_slice() {
+        [flag, period, seed, rest @ ..] if flag == "--sample-dispatch" => {
+            let period = period.to_str().ok_or(USAGE)?.parse::<u32>()?;
+            let seed = seed.to_str().ok_or(USAGE)?.parse::<u64>()?;
+            (rest, Some((period, seed)))
+        }
+        args => (args, None),
+    };
+    #[cfg(not(feature = "dispatch_samples"))]
+    let args = args.as_slice();
     let Replay {
         profile,
         discard_image_facts,
         entries,
         payload: args,
-    } = arguments(&args)?;
+    } = arguments(args)?;
+    #[cfg(feature = "dispatch_samples")]
+    if sampling.is_some() && profile.is_some() {
+        return Err("dispatch sampling cannot be combined with debug site tracing".into());
+    }
     let [path, digest, stored, decoded, name] = args else {
         return Err(USAGE.into());
     };
@@ -402,10 +428,31 @@ fn measure() -> Result<()> {
     for invocation in 1..=entries {
         vm.state.config.max_instructions = entry_limit(ctor_steps, previous_steps)?;
         let start = if invocation == 1 { ready } else { Mark::now() };
-        let value = vm
-            .execute_function(entry)
-            .map_err(|e| format!("entry {name:?} failed: {e}"))?;
+        #[cfg(feature = "dispatch_samples")]
+        let (result, samples) = if let Some((period, seed)) = sampling {
+            let (result, samples) = verum_vbc::interpreter::samples::observe(
+                period,
+                seed.wrapping_add(u64::from(invocation - 1)),
+                || vm.execute_function(entry),
+            )?;
+            (result, Some(samples))
+        } else {
+            (vm.execute_function(entry), None)
+        };
+        #[cfg(not(feature = "dispatch_samples"))]
+        let result = vm.execute_function(entry);
         let finished = Mark::now();
+        #[cfg(feature = "dispatch_samples")]
+        if let Some(samples) = &samples
+            && !matches!(&result, Ok(value) if successful(*value))
+        {
+            eprintln!("{}", serde_json::json!({
+                "payload_blake3": payload.digest.to_hex().as_str(),
+                "entry": name, "invocation": invocation, "failed": true,
+                "dispatch_samples": samples,
+            }));
+        }
+        let value = result.map_err(|e| format!("entry {name:?} failed: {e}"))?;
         let entry_heap = HeapSnapshot::capture(&vm.state.heap);
         if !successful(value) {
             return Err("application must return unit or integer zero".into());
@@ -469,6 +516,15 @@ fn measure() -> Result<()> {
                 "after_ctors": ctor_shapes.as_slice(),
                 "after_entry": entry_shapes.as_slice(),
             });
+            summary
+        };
+        #[cfg(feature = "dispatch_samples")]
+        let summary = if let Some(samples) = samples {
+            let mut summary = summary;
+            summary["diagnostic"] = serde_json::json!("dispatch_samples");
+            summary["dispatch_samples"] = serde_json::to_value(samples)?;
+            summary
+        } else {
             summary
         };
         eprintln!("{summary}");

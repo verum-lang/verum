@@ -138,6 +138,8 @@ pub use dispatch_table::{
     DebugControl, DebugRunOutcome, DispatchResult, dispatch_loop_debug, dispatch_loop_table,
     dispatch_loop_table_with_entry_depth,
 };
+#[cfg(feature = "dispatch_samples")]
+pub use dispatch_table::samples;
 #[cfg(feature = "heap_census")]
 pub use heap::census::{
     HeapCensus, HeapCensusRow, HeapOrigin, HeapTrafficRow, IterationRun, VariantDecision,

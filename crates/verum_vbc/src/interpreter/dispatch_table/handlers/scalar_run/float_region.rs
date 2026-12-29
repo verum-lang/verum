@@ -426,6 +426,8 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     let resume = plan.resume;
     state.global_instruction_count = end;
     state.set_pc(resume);
+    #[cfg(feature = "dispatch_samples")]
+    crate::interpreter::samples::region("float");
     Some(())
 }
 
