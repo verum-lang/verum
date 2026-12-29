@@ -333,16 +333,36 @@ impl Locals {
 
     #[inline]
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
+        depth != 0 && (self.owns_frame_locals(depth) || self.returned.departing(depth))
+    }
+
+    #[inline]
+    fn owns_frame_locals(&self, depth: usize) -> bool {
+        self.depth == depth
+            || self.detach.departing(depth)
+            || self.append.depth == depth
+            || self.views.departing(depth)
+            || self.text.departing(depth)
+            || self.borrow_depth == depth
+            || self.deferred.depth == depth
+            || self.records.departing(depth)
+    }
+
+    // Only the checked scalar executor may ask to cross a live constructor.
+    // The caller remains on the stack. No ownership hook runs on this edge.
+    #[inline]
+    pub(in crate::interpreter) fn permits_graph_call(
+        &self,
+        state: &InterpreterState,
+        args: crate::instruction::RegRange,
+        dst: Reg,
+        leaf: bool,
+    ) -> bool {
+        let depth = state.call_stack.depth();
         depth != 0
-            && (self.depth == depth
-                || self.detach.departing(depth)
-                || self.append.depth == depth
-                || self.views.departing(depth)
-                || self.text.departing(depth)
-                || self.borrow_depth == depth
-                || self.deferred.depth == depth
-                || self.records.departing(depth)
-                || self.returned.departing(depth))
+            && !self.owns_frame_locals(depth)
+            && (!self.returned.departing(depth)
+                || leaf && self.returned.suspends_constructor(state, depth, args, dst))
     }
 
     pub(in crate::interpreter) fn overwriting(
@@ -503,7 +523,9 @@ impl Local {
     }
 }
 
-fn live_array(
+// Checking the pair itself is constant time. Only a transfer or release
+// needs to authenticate every erased element.
+fn live_array_storage(
     state: &InterpreterState,
     allocation: &Allocation,
     buffer: &Allocation,
@@ -540,6 +562,20 @@ fn live_array(
         address.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
         capacity,
     )?;
+    Some((owner, backing))
+}
+
+fn live_array(
+    state: &InterpreterState,
+    allocation: &Allocation,
+    buffer: &Allocation,
+    capacity: usize,
+    len: usize,
+    value: Value,
+    result: Value,
+) -> Maybe<(Object, Object)> {
+    let (owner, backing) =
+        live_array_storage(state, allocation, buffer, capacity, len, value, result)?;
     // A nominal element declaration alone does not describe erased writes.
     for slot in backing
         .data_slice()

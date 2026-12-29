@@ -6,6 +6,9 @@ use super::{
 };
 
 pub(in crate::interpreter) struct ReturnPlan {
+    // Only an independent producer binding has a proved, restricted set
+    // of uses. The caller's binding lives in a different register window.
+    pub producer_local: Maybe<Reg>,
     pub binding: Reg,
     pub after_ret: u32,
     pub after_cleanup: Maybe<u32>,
@@ -57,7 +60,7 @@ impl ReturnPlan {
             return None;
         }
         let make = Body::read(module, f)?;
-        let after_ret = produced(&make, root, after_new, ty)?;
+        let (after_ret, producer_local) = produced(&make, root, after_new, ty)?;
         let parent = module.get_function(caller)?;
         let consume = Body::read(module, parent)?;
         let start = consume.index(resume as usize)?;
@@ -127,6 +130,7 @@ impl ReturnPlan {
             Some(step.writes != Some(output))
         })?;
         drop_seen.then_some(Self {
+            producer_local,
             binding,
             after_ret,
             after_cleanup: consume.terminal_cleanup(output),
@@ -187,7 +191,7 @@ fn caller_history(body: &Body<'_>, start: usize) -> Maybe<[u16; 48]> {
 // to the result may name the owner. A scratch register used earlier in the
 // computation may serve as the final output, but no outstanding loan may
 // read that slot and no operation may consume it before the return.
-fn produced(body: &Body<'_>, root: Reg, after_new: u32, ty: &TypeRef) -> Maybe<u32> {
+fn produced(body: &Body<'_>, root: Reg, after_new: u32, ty: &TypeRef) -> Maybe<(u32, Maybe<Reg>)> {
     let mut returned = None;
     let mut binding = None;
     let mut new_seen = false;
@@ -249,5 +253,5 @@ fn produced(body: &Body<'_>, root: Reg, after_new: u32, ty: &TypeRef) -> Maybe<u
             _ => None,
         }
     })?;
-    after_ret.try_into().ok()
+    Some((after_ret.try_into().ok()?, (local != out).then_some(local)))
 }

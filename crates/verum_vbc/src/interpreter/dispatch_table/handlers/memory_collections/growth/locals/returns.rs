@@ -3,10 +3,11 @@
 //! the original pair until both have ended, even across loop iterations.
 use super::{
     Allocation, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value, eligible,
-    live_array, slot_generation,
+    live_array, live_array_storage, slot_generation,
 };
 use crate::{
     TypeId, TypeRef,
+    instruction::RegRange,
     interpreter::transient::{ProofSlots, ReturnPlan},
 };
 
@@ -30,6 +31,7 @@ struct Ticket {
     binding: Reg,
     generation: (u32, u16),
     slot: (u32, u16),
+    producer_local: Maybe<(Reg, (u32, u16))>,
     after_ret: u32,
     after_cleanup: Maybe<u32>,
     owner: Allocation,
@@ -141,6 +143,9 @@ impl Locals {
             binding: plan.binding,
             generation: slot_generation(state, parent.reg_base, plan.binding)?,
             slot: slot_generation(state, frame.reg_base, root)?,
+            producer_local: plan.producer_local.and_then(|reg| {
+                slot_generation(state, frame.reg_base, reg).map(|stamp| (reg, stamp))
+            }),
             after_ret: plan.after_ret,
             after_cleanup: plan.after_cleanup,
             owner: Allocation::issued(owner),
@@ -216,6 +221,68 @@ impl Returns {
     #[inline]
     pub(super) fn departing(&self, depth: usize) -> bool {
         self.depth == depth || self.building == depth
+    }
+
+    // A graph leaf can read only its explicit scalar input window and
+    // publish only its scalar result. Preserve this frame's original
+    // constructor ticket unmodified, including on a failed speculation.
+    // Neither a caller holding a delivered array nor an unresolved method
+    // has that guarantee.
+    pub(super) fn suspends_constructor(
+        &self,
+        state: &InterpreterState,
+        depth: usize,
+        args: RegRange,
+        dst: Reg,
+    ) -> bool {
+        if depth < 2 || self.building != depth || self.depth >= depth || self.awaiting {
+            return false;
+        }
+        let (Some(ticket), Some(frame), Some(parent)) = (
+            self.pending.as_ref(),
+            state.call_stack.current(),
+            state.call_stack.parent(),
+        ) else {
+            return false;
+        };
+        let Some((local, stamp)) = ticket.producer_local else {
+            return false;
+        };
+        let root = ticket.site.root;
+        if frame.function != ticket.site.producer
+            || frame.caller_base != ticket.base
+            || frame.return_pc != ticket.site.resume
+            || frame.return_reg != ticket.site.output
+            || parent.function != ticket.site.caller
+            || parent.reg_base != ticket.base
+            || parent.pc != ticket.site.resume
+            || !eligible(state, frame.function)
+            || root.0 >= frame.reg_count
+            || local.0 >= frame.reg_count
+            || slot_generation(state, frame.reg_base, root) != Some(ticket.slot)
+            || slot_generation(state, frame.reg_base, local) != Some(stamp)
+            || state.get_reg(root) != ticket.value
+            || state.get_reg(local) != ticket.value
+            || dst == root
+            || dst == local
+            || args.iter().any(|reg| reg == root || reg == local)
+        {
+            return false;
+        }
+        // A body can write through the binding between calls. Revalidate
+        // both allocation identities and the absence of projected borrows
+        // without traversing the array. The complete transfer checks remain
+        // mandatory at Ret and at the end of the caller's binding lifetime.
+        live_array_storage(
+            state,
+            &ticket.owner,
+            &ticket.backing,
+            ticket.capacity,
+            ticket.length,
+            ticket.value,
+            state.get_reg(dst),
+        )
+        .is_some()
     }
 
     pub(super) fn after_cleanup(

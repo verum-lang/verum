@@ -571,6 +571,13 @@ fn call(
         || !state
             .conventions
             .checked_value_edge(&state.module, caller.function, id)
+        || (matches!(entry, Entry::Graph)
+            && !state.transient.local_lists.permits_graph_call(
+                state,
+                args,
+                dst,
+                plan.calls.is_empty(),
+            ))
     {
         return false;
     }

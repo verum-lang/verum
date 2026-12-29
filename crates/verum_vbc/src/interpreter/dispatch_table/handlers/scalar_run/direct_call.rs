@@ -56,11 +56,11 @@ impl Site {
         };
         let depth = state.call_stack.depth();
         let locals = &state.transient.local_lists;
-        // Frame handoffs require the ordinary handler and its observation
-        // hooks. A virtual callee must never confirm or consume a live loan.
+        // Frame handoffs require the ordinary observation hooks. The
+        // selected scalar plan also checks the caller's local ownership
+        // once it knows the complete call tree and argument window.
         if frame.pc != self.pc()
             || state.transient.observes_branch()
-            || locals.departing(depth)
             || locals.check_direct_frame(depth)
             || locals.check_text_call(depth)
         {
@@ -88,3 +88,7 @@ impl Site {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/interpreter/pending_array_call.rs"]
+mod tests;
