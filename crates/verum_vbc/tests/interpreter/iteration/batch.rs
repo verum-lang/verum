@@ -1108,6 +1108,38 @@ fn warm_refusals_enter_the_physical_method_without_recharging_bind() {
     }
 }
 
+#[cfg(feature = "heap_census")]
+#[test]
+fn probes_partition_hits_before_the_first_private_return() {
+    for (end, fuel, expected) in [
+        (98, ROUND - 1, "warm_window"),
+        (8, ROUND, "first_branch"),
+    ] {
+        let mut vm = fixture(end, Loop::Borrowed);
+        let s = &mut vm.state;
+        warm(s);
+        s.config.max_instructions = WARM + fuel;
+        charge_bind(s);
+        assert_eq!((s.global_instruction_count, s.pc()), (WARM + 1, 0));
+        assert_eq!(s.call_stack.depth(), 2);
+        let report = s.heap.census();
+        assert!(report.complete);
+        assert_eq!(report.iteration_batches, 1);
+        assert_eq!(report.iteration_early_exits, Default::default());
+        let events = |reason: &str| {
+            report
+                .iteration_probes
+                .iter()
+                .filter(|(key, _)| key.reason == reason)
+                .map(|(_, n)| *n)
+                .sum::<u64>()
+        };
+        assert_eq!(events("lookup_hit"), 1);
+        assert_eq!(events("warm_window") + events("batch_warm"), 1);
+        assert_eq!(events(expected), 1);
+    }
+}
+
 #[test]
 fn warm_late_refusal_materializes_without_a_second_store_or_bind_charge() {
     let mut vm = fixture(98, Loop::Borrowed);

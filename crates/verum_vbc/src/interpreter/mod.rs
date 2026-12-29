@@ -142,8 +142,8 @@ pub use dispatch_table::{
 pub use dispatch_table::samples;
 #[cfg(feature = "heap_census")]
 pub use heap::census::{
-    HeapCensus, HeapCensusRow, HeapOrigin, HeapTrafficRow, IterationEarlyExits, IterationRun,
-    VariantDecision, VariantDecline, VariantRefusal,
+    HeapCensus, HeapCensusRow, HeapOrigin, HeapTrafficRow, IterationEarlyExits, IterationProbe,
+    IterationRun, VariantDecision, VariantDecline, VariantRefusal,
 };
 pub use heap::{
     Heap, HeapStats, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader, TEXT_RECORD_SIZE,

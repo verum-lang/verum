@@ -255,6 +255,46 @@ peak RSS, image bytes, backend size, invalidation work and sustained throughput.
 Report miss-heavy, polymorphic, recursive, exception and debugger controls.
 The local screening runs above are too small to qualify a release.
 
+## Measuring the coverage of register loops (T6534)
+
+An instruction budget measures logical work. A physical dispatch can retire
+many instructions in one register window. Measure elapsed time on the ordinary
+release build and collect the following counters on a second build of the
+same revision, with the same image, input files, limits and expected output.
+
+Build `measure_project_image` with `table_dispatch,compression,heap_census`
+and follow the [replay instructions](../../crates/verum_vbc/examples/measure_project_image.rs).
+The JSON records on stderr contain cumulative snapshots. Subtract
+`heap_census.after_ctors` for the first invocation and the preceding
+`after_entry` for each subsequent invocation. Discard incomplete reports,
+including any nonzero `iteration_losses`. Never compare raw function IDs
+across different images.
+
+Group `iteration_probes` by caller, function-relative header PC and selected
+target. Each row counts a visit to one gate. A visit can reach several gates.
+
+* For a successful run, reconcile `lookup_hit` with `warm_window` +
+  `warm_mode` + `batch_warm`. A hit still requires a sufficient poll window
+  and valid execution mode.
+* A `lookup_conflict_marked` means another caller or header used the same
+  producer. The receiver bit is conservative. Before estimating the benefit
+  of indexing more edges, intersect those sites with the sites that actually
+  installed a hint. Include earlier invocations when looking for installations.
+* `batch_warm` and `batch_physical` count attempts. Inspect `batch_*` refusals
+  and `first_*` exits for attempts that could not complete a first projection.
+  Use `iteration_runs` for accepted batches. Multiply each run's fields by
+  its multiplicity before summing. Verify that the sum of projected turns
+  plus `iteration_early_exits.terminal_committed` equals `elided_method_frames`.
+* Compare physical publications, requested allocations and live bytes across
+  entry boundaries separately. A result shell can be short-lived yet require
+  work every turn. Keep destructor order, exception outcomes, cancellation,
+  exact instruction limits and output checks in the differential tests.
+
+On ARM64, inspect the emitted call site when changing handler results. A small
+Rust enum can still be returned indirectly. Check the instructions immediately
+before and after the indirect call and verify where the caller loads the tag.
+Static symbol size includes exceptional paths and gives no execution frequency.
+
 ## Reproduction
 
 Packaged release 81 used 148,079,424 bytes, SHA-256

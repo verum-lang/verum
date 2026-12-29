@@ -269,6 +269,20 @@ pub struct IterationEarlyExits {
     pub projection_miss: u64,
 }
 
+/// Scheduling diagnostics only. The PCs identify actual dispatch sites,
+/// never authorization to enter an optimized region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct IterationProbe {
+    /// Current caller in this image.
+    pub caller: FunctionId,
+    /// Function-relative Bind PC, or candidate backedge PC on a failed link.
+    pub header: u32,
+    /// Actual selected producer.
+    pub target: FunctionId,
+    /// One event within its gate. Gates along the same path overlap.
+    pub reason: &'static str,
+}
+
 /// Physical heap at the observation point. Byte totals include headers,
 /// exclude page slack and ignore purely logical allocation charges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -299,6 +313,9 @@ pub struct HeapCensus {
     pub materialized_method_frames: u64,
     /// Cumulative lengths and exits by bound call site, one sample per batch.
     pub iteration_runs: List<(IterationRun, u64)>,
+    /// Cumulative scheduling events. A lookup, admission, and exit may
+    /// belong to the same invocation. No elapsed time is attributed.
+    pub iteration_probes: List<(IterationProbe, u64)>,
     /// Lost batch samples disqualify site attribution.
     pub iteration_losses: u64,
     /// Live allocation groups in decreasing byte order with stable tie breaks.
@@ -369,6 +386,7 @@ pub(super) struct Ledger {
     iteration_early_exits: IterationEarlyExits,
     elided_method_frames: u64,
     materialized_method_frames: u64,
+    iteration_probes: IndexMap<IterationProbe, u64>,
     iteration_runs: IndexMap<IterationRun, u64>,
     iteration_losses: u64,
 }
@@ -392,6 +410,7 @@ impl Default for Ledger {
             iteration_early_exits: IterationEarlyExits::default(),
             elided_method_frames: 0,
             materialized_method_frames: 0,
+            iteration_probes: IndexMap::new(),
             iteration_runs: IndexMap::new(),
             iteration_losses: 0,
         }
@@ -617,6 +636,34 @@ impl Heap {
         l.variant_losses = l.variant_losses.saturating_add(1);
     }
 
+    pub(in crate::interpreter) fn census_iteration_probe(
+        &mut self,
+        caller: FunctionId,
+        header: u32,
+        target: FunctionId,
+        reason: &'static str,
+    ) {
+        let ledger = &mut self.census;
+        let key = IterationProbe {
+            caller,
+            header,
+            target,
+            reason,
+        };
+        if let Some(count) = ledger.iteration_probes.get_mut(&key) {
+            if let Some(next) = count.checked_add(1) {
+                *count = next;
+                return;
+            }
+        } else if ledger.iteration_probes.len() < MAX_ITERATION_RUNS
+            && ledger.iteration_probes.try_reserve(1).is_ok()
+        {
+            ledger.iteration_probes.insert(key, 1);
+            return;
+        }
+        ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
+    }
+
     pub(in crate::interpreter) fn census_iteration_batch(&mut self, turns: u16, run: IterationRun) {
         debug_assert_ne!(turns, 0);
         let ledger = &mut self.census;
@@ -738,6 +785,7 @@ impl Heap {
             iteration_early_exits: ledger.iteration_early_exits,
             elided_method_frames: ledger.elided_method_frames,
             materialized_method_frames: ledger.materialized_method_frames,
+            iteration_probes: List::new(),
             iteration_runs: List::new(),
             iteration_losses: ledger.iteration_losses,
             rows: List::new(),
@@ -745,6 +793,17 @@ impl Heap {
             variant_declines: List::new(),
             variant_losses: ledger.variant_losses,
         };
+        if report
+            .iteration_probes
+            .try_reserve_exact(ledger.iteration_probes.len())
+            .is_ok()
+        {
+            report
+                .iteration_probes
+                .extend(ledger.iteration_probes.iter().map(|(k, n)| (*k, *n)));
+        } else {
+            report.iteration_losses = report.iteration_losses.saturating_add(1);
+        }
         if report
             .iteration_runs
             .try_reserve_exact(ledger.iteration_runs.len())

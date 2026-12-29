@@ -197,7 +197,14 @@ fn allocate(s: &mut InterpreterState, ty: TypeId, values: &[Value]) -> Value {
 }
 
 pub(in super::super) fn fixture(end: i64, mode: Loop) -> Interpreter {
-    let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode, |_| {}));
+    fixture_with(end, mode, |_| {})
+}
+
+fn fixture_with(end: i64, mode: Loop, amend: impl FnOnce(&mut VbcModule)) -> Interpreter {
+    let mut vm = configured_return(Reg(4), Some(&[]), |m| {
+        configure(m, mode, |_| {});
+        amend(m);
+    });
     let s = &mut vm.state;
     if matches!(mode, Loop::BorrowedAlias) {
         // Both objects below have three fields. Keep the two-word page
@@ -335,19 +342,79 @@ pub(in super::super) fn accumulator_fixture() -> Interpreter {
 }
 
 pub(in super::super) fn enter_cycle(s: &mut InterpreterState) {
+    let depth = s.call_stack.depth();
     s.global_instruction_count += 1;
     s.set_pc(1);
     assert!(matches!(
         extended::handle_extended(s),
         Ok(DispatchResult::Continue)
     ));
-    assert_eq!(s.call_stack.depth(), 2);
+    assert_eq!(s.call_stack.depth(), depth + 1);
     s.global_instruction_count += 1;
     validate_frame_parameter_convention(s).unwrap();
     assert!(matches!(
         run(s, ID),
         Some((_, _, Ok(DispatchResult::Continue)))
     ));
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn backedge_probes_separate_a_fresh_frame_from_a_displaced_consumer() {
+    // Two genuine callers of the same mutable producer. The second caller
+    // has the same binding PC as the first, but an independent frame.
+    const OTHER: FunctionId = FunctionId(2);
+    let mut vm = fixture_with(98, Loop::Borrowed, |m| {
+        let mut other = m.functions[CALLER.0 as usize].clone();
+        let start = other.bytecode_offset as usize;
+        other.id = OTHER;
+        other.name = m.intern_string("other_consumer");
+        other.bytecode_offset = m.bytecode.len() as u32;
+        m.bytecode.extend_from_within(start..);
+        assert_eq!(m.add_function(other), OTHER);
+        m.header.function_table_count = 3;
+    });
+    let s = &mut vm.state;
+    let cursor = s.get_reg(Reg(0));
+    let list = s.get_reg(Reg(5));
+    let run = |s: &mut InterpreterState| {
+        s.config.max_instructions = s.global_instruction_count + 2 * ROUND;
+        enter_cycle(s);
+        assert_eq!(s.global_instruction_count, s.config.max_instructions);
+        assert_eq!(s.pc(), 0);
+    };
+    for _ in 0..2 {
+        run(s);
+        let base = s.call_stack.push_frame(OTHER, SLOTS, 0, Reg(0)).unwrap();
+        assert_eq!(s.registers.push_frame(SLOTS), base);
+        validate_frame_parameter_convention(s).unwrap();
+        s.set_reg(Reg(0), cursor);
+        s.set_reg(Reg(5), list);
+        run(s);
+        s.call_stack.pop_frame().unwrap();
+        s.registers.pop_frame(base);
+    }
+    // The first visit to each caller was a prefix miss. On the second
+    // visit the original caller still has its mark and the new frame does not.
+    let report = s.heap.census();
+    assert!(report.complete);
+    assert_eq!(report.iteration_batches, 4);
+    let mut lookups = 0u64;
+    for (key, n) in &report.iteration_probes {
+        if key.reason.starts_with("lookup_") {
+            assert_eq!((key.target, key.header, *n), (ID, 0, 1));
+            match key.caller {
+                CALLER => assert_eq!(key.reason, "lookup_conflict_marked"),
+                OTHER => assert_eq!(key.reason, "lookup_conflict_unmarked"),
+                _ => panic!("unexpected caller"),
+            }
+            lookups += *n;
+        }
+    }
+    assert_eq!(lookups, 2);
+    assert_eq!(s.global_instruction_count, 8 * ROUND);
+    let record = super::super::memory_collections::direct_record(s, cursor).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(16));
 }
 
 #[test]

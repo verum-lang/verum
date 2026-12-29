@@ -355,7 +355,31 @@ pub(super) fn run(
     bind_paid: bool,
 ) -> InterpreterResult<Maybe<(usize, Opcode)>> {
     let turns = u16::try_from(turns).expect("bounded iteration schedule");
+    #[cfg(feature = "heap_census")]
+    edge.probe(
+        state,
+        if bind_paid {
+            "batch_warm"
+        } else {
+            "batch_physical"
+        },
+    );
     let Some(batch) = Batch::link(state, edge, slot, turns, cost) else {
+        #[cfg(feature = "heap_census")]
+        {
+            let reason = if !edge.call.can_repeat() {
+                "batch_call_shape"
+            } else if state.call_stack.current().is_some_and(|f| {
+                edge.call.receiver.0 < f.reg_count
+                    && edge.call.receiver != edge.call.dst
+                    && !f.receiver_may_be_borrowed(edge.call.receiver)
+            }) {
+                "batch_unmarked"
+            } else {
+                "batch_link"
+            };
+            edge.probe(state, reason);
+        }
         return Ok(None);
     };
     #[cfg(feature = "heap_census")]
@@ -367,9 +391,13 @@ pub(super) fn run(
     let reg = edge.call.receiver;
     let owner = state.get_reg(reg);
     if !owner.is_regular_ptr() {
+        #[cfg(feature = "heap_census")]
+        edge.probe(state, "batch_owner");
         return Ok(None);
     }
     let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true) else {
+        #[cfg(feature = "heap_census")]
+        edge.probe(state, "batch_borrow");
         return Ok(None);
     };
     let Some((mut record, mut inputs)) = memory_collections::RepeatedUpdate::borrow(
@@ -378,6 +406,8 @@ pub(super) fn run(
         batch.fields,
         batch.update.field,
     ) else {
+        #[cfg(feature = "heap_census")]
+        edge.probe(state, "batch_storage");
         return Ok(None);
     };
     let mut last = None;
@@ -463,6 +493,20 @@ pub(super) fn run(
         paid = 0;
     }
     let Some((completed, values)) = last else {
+        // Empty attempts are absent from iteration_runs and early_exits.
+        // A failed projection after SetF is already counted by materialize.
+        #[cfg(feature = "heap_census")]
+        edge.probe(
+            state,
+            match batch.early {
+                Some(EarlyExit::DueOverflow) => "first_overflow",
+                Some(EarlyExit::ProducerBranch) => "first_branch",
+                Some(EarlyExit::ScalarGuard) => "first_scalar",
+                Some(EarlyExit::StorePoll) => "first_poll",
+                Some(EarlyExit::StoreGuard) => "first_store",
+                None | Some(EarlyExit::ProjectionMiss) => "first_other",
+            },
+        );
         return Ok(None);
     };
     let terminal = alternate.filter(|_| record.can_exit());
@@ -470,6 +514,8 @@ pub(super) fn run(
     batch.finish(state, completed, values, window);
     if !bind_paid {
         let caller = state.call_stack.current().expect("linked caller").function;
+        #[cfg(feature = "heap_census")]
+        edge.probe(state, "hint_installed");
         state.transient.iterations.selected_mut(slot).backedge = Some(Backedge {
             caller,
             header: edge.header,

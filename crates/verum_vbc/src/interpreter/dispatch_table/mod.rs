@@ -1,13 +1,12 @@
 //! Function table dispatch for VBC interpreter.
 //!
-//! This module implements an optimized dispatch mechanism using a pre-computed
-//! function pointer table. Instead of a large match statement, we use direct
-//! array indexing for O(1) dispatch.
-//!
-//! # Performance
-//!
-//! - Switch-based dispatch: ~5-8 cycles per instruction (branch prediction misses)
-//! - Function table dispatch: ~2-3 cycles per instruction (indirect call, predictable)
+//! The opcode indexes a static function pointer table in constant time.
+//! Total cost also includes getting the current frame and its operand window,
+//! polling, executing the handler and processing its control-flow result.
+//! One physical dispatch can charge many logical instructions through a
+//! register region. Measure these separately. See the execution cost guide
+//! in `docs/architecture/vbc-execution-costs.md` and the `dispatch_samples`
+//! and `heap_census` feature gates.
 //!
 //! # Architecture
 //!

@@ -35,16 +35,42 @@ impl Backedge {
     /// Only after an exact cached Bind* match. The prefix handler has
     /// consumed two opcode bytes and paid one logical instruction.
     #[inline]
-    pub(in super::super) fn lookup(state: &InterpreterState, call: &Plan) -> Maybe<Self> {
+    pub(in super::super) fn lookup(state: &mut InterpreterState, call: &Plan) -> Maybe<Self> {
         let slot = call.target.0 as usize % super::Cache::SLOTS;
-        let (key, plan) = state.transient.iterations.slots.get(slot)?.as_ref()?;
-        if *key != call.target {
-            return None;
-        }
-        let hint = plan.as_ref()?.backedge?;
         let frame = state.call_stack.current()?;
-        (frame.function == hint.caller && frame.pc.checked_sub(2) == Some(hint.header))
-            .then_some(hint)
+        let header = frame.pc.checked_sub(2)?;
+        let plan = state
+            .transient
+            .iterations
+            .slots
+            .get(slot)
+            .and_then(Maybe::as_ref)
+            .filter(|(key, _)| *key == call.target)
+            .and_then(|(_, plan)| plan.as_deref());
+        let hint = plan.and_then(|p| p.backedge);
+        let hit = hint.filter(|h| h.caller == frame.function && h.header == header);
+        #[cfg(feature = "heap_census")]
+        {
+            // Denominator: exact prefix hits with can_repeat(). The mark is
+            // only the admission bit (modulo 24), not proof of a live loan.
+            let reason = if hit.is_some() {
+                "lookup_hit"
+            } else if hint.is_none() {
+                if plan.is_some() {
+                    "lookup_no_hint"
+                } else {
+                    "lookup_no_plan"
+                }
+            } else if frame.receiver_may_be_borrowed(call.receiver) {
+                "lookup_conflict_marked"
+            } else {
+                "lookup_conflict_unmarked"
+            };
+            state
+                .heap
+                .census_iteration_probe(frame.function, header, call.target, reason);
+        }
+        hit
     }
 
     /// A miss has no effect. The original handler enters the resolved
@@ -65,6 +91,17 @@ impl Backedge {
             || env_flags::is_set(Flag::TraceMatchtag)
             || env_flags::is_set(Flag::TraceGvd)
         {
+            #[cfg(feature = "heap_census")]
+            state.heap.census_iteration_probe(
+                self.caller,
+                self.header,
+                call.target,
+                if turns == 0 {
+                    "warm_window"
+                } else {
+                    "warm_mode"
+                },
+            );
             return Ok(false);
         }
         let slot = call.target.0 as usize % super::Cache::SLOTS;
@@ -114,7 +151,21 @@ fn remaining(state: &InterpreterState) -> u64 {
     }
 }
 
+#[cfg(feature = "heap_census")]
+fn probe_at(header: u32, state: &mut InterpreterState, target: FunctionId, reason: &'static str) {
+    if let Some(frame) = state.call_stack.current() {
+        state
+            .heap
+            .census_iteration_probe(frame.function, header, target, reason);
+    }
+}
+
 impl Edge {
+    #[cfg(feature = "heap_census")]
+    fn probe(&self, state: &mut InterpreterState, reason: &'static str) {
+        probe_at(self.header, state, self.call.target, reason);
+    }
+
     fn link(state: &InterpreterState, target: FunctionId, resume: u32) -> Maybe<Self> {
         let frame = state.call_stack.current()?;
         if !frame.parameter_convention_checked
@@ -192,9 +243,13 @@ fn run_cycle(
     let width = cost.max(2 + super::EXTRA);
     let turns = private_turns(state, width, left, false);
     if turns == 0 {
+        #[cfg(feature = "heap_census")]
+        probe_at(state.pc(), state, id, "physical_window");
         return Ok(Some(step));
     }
     let Some(edge) = Edge::link(state, id, resume) else {
+        #[cfg(feature = "heap_census")]
+        probe_at(state.pc(), state, id, "physical_link");
         return Ok(Some(step));
     };
     if let Some((site, opcode)) = batch::run(state, &edge, slot, turns, cost, false)? {
