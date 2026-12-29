@@ -31,6 +31,15 @@
 //! interpreting differences. Image zero identifies the pinned payload.
 //! Later image IDs are local to one observation. Failures also emit a report.
 //!
+//! Alternatively prepend `--sample-windows 64 256 26718 bounds` for a
+//! jittered window of 64 physical steps per block of 256 windows. Repeat
+//! with `composition` to gauge the cost of recording visible runs. Within
+//! each invocation compare `windows.entry_thread_ns` against period times
+//! the sum of (thread_ns - segments * clock_pair_mean_ns) over all records,
+//! including partial windows. Check counts, boundaries, faults and losses
+//! before comparing timings. A window has one duration. Never assign it to
+//! its initial PC or divide it over the visible runs or published regions.
+//!
 //! The same `heap_census` build also walks the live allocation registry
 //! after constructors and each ordinary entry. Each row holds a type ID,
 //! payload bytes and object count. Add `header_bytes` per object to recover
@@ -75,6 +84,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use verum_common::List;
+#[cfg(feature = "dispatch_samples")]
+use verum_vbc::interpreter::samples::{self, WindowMode};
 use verum_vbc::{
     Value, VbcModule, compression,
     format::CompressionAlgorithm,
@@ -361,7 +372,18 @@ fn measure() -> Result<()> {
         [flag, period, seed, rest @ ..] if flag == "--sample-dispatch" => {
             let period = period.to_str().ok_or(USAGE)?.parse::<u32>()?;
             let seed = seed.to_str().ok_or(USAGE)?.parse::<u64>()?;
-            (rest, Some((period, seed)))
+            (rest, Some((period, seed, None)))
+        }
+        [flag, width, period, seed, mode, rest @ ..] if flag == "--sample-windows" => {
+            let width = width.to_str().ok_or(USAGE)?.parse::<u16>()?;
+            let period = period.to_str().ok_or(USAGE)?.parse::<u32>()?;
+            let seed = seed.to_str().ok_or(USAGE)?.parse::<u64>()?;
+            let mode = match mode.to_str() {
+                Some("bounds") => WindowMode::Bounds,
+                Some("composition") => WindowMode::Composition,
+                _ => return Err("window mode must be bounds or composition".into()),
+            };
+            (rest, Some((period, seed, Some((width, mode)))))
         }
         args => (args, None),
     };
@@ -429,12 +451,13 @@ fn measure() -> Result<()> {
         vm.state.config.max_instructions = entry_limit(ctor_steps, previous_steps)?;
         let start = if invocation == 1 { ready } else { Mark::now() };
         #[cfg(feature = "dispatch_samples")]
-        let (result, samples) = if let Some((period, seed)) = sampling {
-            let (result, samples) = verum_vbc::interpreter::samples::observe(
-                period,
-                seed.wrapping_add(u64::from(invocation - 1)),
-                || vm.execute_function(entry),
-            )?;
+        let (result, samples) = if let Some((period, seed, windows)) = sampling {
+            let seed = seed.wrapping_add(u64::from(invocation - 1));
+            let run = || vm.execute_function(entry);
+            let (result, samples) = match windows {
+                Some((width, mode)) => samples::observe_windows(width, period, seed, mode, run),
+                None => samples::observe(period, seed, run),
+            }?;
             (result, Some(samples))
         } else {
             (vm.execute_function(entry), None)

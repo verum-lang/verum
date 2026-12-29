@@ -235,3 +235,212 @@ fn dispatch_samples_jitter_blocks_reject_reentry_and_bound_image_ids() {
     assert_eq!(report.rows.len(), MAX_IMAGES);
     assert_eq!(report.overflow.samples, 1);
 }
+
+fn windows(report: Report) -> Windows {
+    assert_eq!(report.schema, "vbc-physical-windows/1");
+    assert_eq!(report.clock_errors, 0);
+    assert_eq!(report.overflow.samples, 0);
+    assert!(report.rows.is_empty());
+    let w = report.windows.unwrap();
+    assert_eq!(w.missing_composition, 0);
+    assert_eq!(report.selected, w.records.len() as u64);
+    assert_eq!(
+        w.selected_steps,
+        w.records.iter().map(|r| r.steps).sum::<u64>()
+    );
+    assert!(w.entry_process_ns.is_some());
+    assert!(w.entry_thread_ns.is_some());
+    assert!(
+        w.records
+            .iter()
+            .all(|r| (1..=u64::from(w.width)).contains(&r.steps))
+    );
+    w
+}
+
+#[test]
+fn dispatch_samples_windows_match_boundaries_and_keep_short_edges() {
+    for width in [0, 1, MAX_WIDTH + 1] {
+        assert!(
+            observe_windows(width, 1, 1, WindowMode::Bounds, || panic!("invalid width")).is_err()
+        );
+    }
+    let run = |mode, width, period, seed, n: usize| {
+        let mut ops = List::from_elem(I::Nop, n - 1);
+        ops.push(I::RetV);
+        let mut state = frame(&ops);
+        let (result, report) = observe_windows(width, period, seed, mode, || {
+            assert!(observe(1, 0, || ()).is_err());
+            dispatch_loop_table(&mut state)
+        })
+        .unwrap();
+        result.unwrap();
+        assert_eq!(state.global_instruction_count, n as u64);
+        assert_eq!(report.physical_steps, n as u64);
+        let w = windows(report);
+        assert_eq!(w.dispatches, 1);
+        for (index, r) in w.records.iter().enumerate() {
+            assert_eq!(r.ordinal / u64::from(period), index as u64);
+            assert_eq!(r.first_step, u64::from(r.start.pc));
+            assert_eq!(r.segments, 1);
+            assert_eq!(r.logical_steps, Some(r.steps));
+            assert_eq!(r.composition.is_some(), mode == WindowMode::Composition);
+            if let Some(c) = &r.composition {
+                assert_eq!(c.runs.as_slice(), &[(Some(0), r.start.pc, r.steps as u16)]);
+                assert_eq!(c.routes.values().copied().sum::<u16>(), r.steps as u16);
+                if r.resume.is_some() {
+                    assert!(!c.mixed);
+                }
+            }
+        }
+        w.records
+            .iter()
+            .map(|r| (r.ordinal, r.first_step, r.steps, r.start, r.resume, r.exit))
+            .collect::<List<_>>()
+    };
+    let all = run(WindowMode::Bounds, 4, 1, 3, 20);
+    assert_eq!(all, run(WindowMode::Composition, 4, 1, 3, 20));
+    assert_eq!(
+        all.iter().map(|r| r.2).collect::<List<_>>().as_slice(),
+        &[2, 4, 4, 4, 4, 2]
+    );
+    let sparse = run(WindowMode::Bounds, 8, 3, 3, 200);
+    assert_eq!(sparse, run(WindowMode::Composition, 8, 3, 3, 200));
+    assert_ne!(sparse, run(WindowMode::Bounds, 8, 3, 6, 200));
+}
+
+#[test]
+fn dispatch_samples_windows_preserve_partial_faults_without_misattributing_pc() {
+    for fuel in [true, false] {
+        let mut state = frame(&[I::Nop, I::RetV]);
+        if fuel {
+            state.config.max_instructions = 1;
+        } else {
+            Arc::make_mut(&mut state.module).bytecode[1] = 0x82;
+        }
+        let (result, report) = observe_windows(8, 1, 3, WindowMode::Composition, || {
+            dispatch_loop_table(&mut state)
+        })
+        .unwrap();
+        assert!(result.is_err());
+        let (kind, pc) = report.last_fault.unwrap();
+        let w = windows(report);
+        assert_eq!(w.records.len(), 1);
+        let r = &w.records[0];
+        assert_eq!(r.start.pc, 0);
+        assert!(r.logical_steps.is_none());
+        if fuel {
+            assert_eq!(kind, "fuel");
+            assert_eq!(pc.unwrap().pc, 1);
+            assert_eq!((r.steps, r.exit), (1, "fuel"));
+        } else {
+            assert_eq!((kind, pc), ("handler", None));
+            assert_eq!((r.steps, r.exit), (2, "error"));
+        }
+    }
+}
+
+#[test]
+fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
+    let mut parent = frame(&[I::Nop]);
+    let mut child = frame(&[I::RetV]);
+    let (_, report) = observe_windows(8, 1, 3, WindowMode::Composition, || {
+        let mut dispatch = Dispatch::enter(&parent);
+        parent.global_instruction_count = 1;
+        {
+            let mut ticket = dispatch.begin(&parent);
+            push(&mut parent);
+            ticket.complete(&parent, "table", "continue");
+        }
+        parent.global_instruction_count += 1;
+        {
+            let mut ticket = dispatch.begin(&parent);
+            region("iteration_batch");
+            dispatch_loop_table(&mut child).unwrap();
+            region("float");
+            let frame = parent.call_stack.pop_frame().unwrap();
+            parent.registers.pop_frame(frame.reg_base);
+            ticket.complete(&parent, "table", "continue");
+        }
+        parent.global_instruction_count += 1;
+        dispatch.begin(&parent).complete(&parent, "table", "yield");
+    })
+    .unwrap();
+    assert_eq!(report.physical_steps, 4);
+    let w = windows(report);
+    assert_eq!(w.dispatches, 2);
+    assert_eq!(w.records.len(), 2);
+    let outer = &w.records[1];
+    assert_eq!(outer.resume, Some(outer.start));
+    assert_eq!(outer.segments, 2);
+    assert_eq!(outer.logical_steps, None);
+    assert_eq!(outer.steps, 3);
+    let c = outer.composition.as_ref().unwrap();
+    assert!(c.crossed_frame && c.mixed);
+    assert_eq!(c.runs.len(), 3);
+    assert_eq!(c.regions.as_slice(), &["float", "iteration_batch"]);
+    let inner = &w.records[0];
+    assert!(inner.nested);
+    assert_eq!(inner.segments, 1);
+    assert_eq!(inner.logical_steps, Some(1));
+    assert!(inner.composition.as_ref().unwrap().regions.is_empty());
+}
+
+#[test]
+fn dispatch_samples_windows_keep_parent_tail_after_nested_error() {
+    let mut parent = frame(&[I::Nop, I::Nop, I::RetV]);
+    let mut child = frame(&[I::Nop, I::RetV]);
+    Arc::make_mut(&mut child.module).bytecode[1] = 0x82;
+    let (_, report) = observe_windows(8, 1, 3, WindowMode::Composition, || {
+        let mut dispatch = Dispatch::enter(&parent);
+        parent.global_instruction_count = 1;
+        {
+            let mut ticket = dispatch.begin(&parent);
+            region("float");
+            assert!(matches!(
+                dispatch_loop_table(&mut child),
+                Err(InterpreterError::InvalidOpcode {
+                    pc: 1,
+                    opcode: 0x82
+                })
+            ));
+            // Model a handler that catches the failure and resumes its own frame.
+            parent.call_stack.set_pc(1);
+            ticket.complete(&parent, "table", "caught");
+        }
+        parent.global_instruction_count += 1;
+        let mut next = dispatch.begin(&parent);
+        region("integer");
+        next.complete(&parent, "scalar", "continue");
+        // No terminal step. The outer dispatch guard must publish the tail.
+    })
+    .unwrap();
+    assert_eq!(report.physical_steps, 4);
+    assert_eq!(report.faults, 1);
+    assert_eq!(report.last_fault, Some(("handler", None)));
+    let w = windows(report);
+    assert_eq!((w.dispatches, w.selected_steps), (2, 4));
+    let [inner, outer] = w.records.as_slice() else {
+        panic!("expected both partial windows");
+    };
+    assert_eq!((inner.dispatch, inner.steps, inner.exit), (1, 2, "error"));
+    assert_eq!(
+        (inner.nested, inner.segments, inner.start.image),
+        (true, 1, 1)
+    );
+    assert!(inner.composition.as_ref().unwrap().regions.is_empty());
+    assert_eq!(
+        (outer.dispatch, outer.steps, outer.exit),
+        (0, 2, "dispatch_exit")
+    );
+    assert_eq!(
+        (outer.nested, outer.segments, outer.start.image),
+        (false, 2, 0)
+    );
+    assert!(outer.logical_steps.is_none() && outer.resume.is_none());
+    let c = outer.composition.as_ref().unwrap();
+    assert!(c.mixed);
+    assert_eq!(c.regions.as_slice(), &["integer", "float"]);
+    assert_eq!(c.routes.get(&"table"), Some(&1));
+    assert_eq!(c.routes.get(&"scalar"), Some(&1));
+}
