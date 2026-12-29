@@ -1668,6 +1668,9 @@ fn dispatch_until_return_inner(
                         limit: 0,
                     });
                 }
+                // Opt-in non-moving safepoint sweep (T6606); single predicted-not-taken
+                // check when VERUM_SAFEPOINT_GC_THRESHOLD is unset / 0.
+                state.maybe_collect_at_safepoint();
             }
             if max_instructions > 0 && state.global_instruction_count > max_instructions {
                 #[cfg(feature = "dispatch_samples")]
@@ -2127,6 +2130,9 @@ where
                         limit: 0,
                     });
                 }
+                // Opt-in non-moving safepoint sweep (T6606); single predicted-not-taken
+                // check when VERUM_SAFEPOINT_GC_THRESHOLD is unset / 0.
+                state.maybe_collect_at_safepoint();
             }
             if max_instructions > 0 && state.global_instruction_count > max_instructions {
                 return Err(InterpreterError::InstructionLimitExceeded {

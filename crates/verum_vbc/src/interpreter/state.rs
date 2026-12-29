@@ -543,6 +543,13 @@ pub struct InterpreterState {
     /// Cold side-slot for the 1-byte `DispatchStatus` return channel (T6604).
     pub(super) dispatch_return: super::dispatch_table::return_channel::DispatchReturnSlot,
 
+    /// Opt-in non-moving safepoint sweep threshold (`0` = disabled, T6606).
+    /// When `> 0`, the periodic safepoint triggers an exact root sweep once
+    /// `heap.object_count() >= safepoint_next_threshold` and grows the next
+    /// threshold to `(live_after * 2).max(safepoint_base_threshold)`.
+    pub(super) safepoint_base_threshold: usize,
+    pub(super) safepoint_next_threshold: usize,
+
     /// Declaration-only parameter layouts for the active linked image.
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Declaration-only cleanup plans. Carries no allocation authority.
@@ -3085,6 +3092,8 @@ impl InterpreterState {
             linked_bodies: None,
             bc_cache: ActiveBytecodeCache::default(),
             dispatch_return: Default::default(),
+            safepoint_base_threshold: super::roots::env_safepoint_threshold(),
+            safepoint_next_threshold: super::roots::env_safepoint_threshold(),
             conventions: Default::default(),
             drop_plans: None,
             typed_call: None,
@@ -3906,6 +3915,7 @@ impl InterpreterState {
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
         self.dispatch_return.clear();
+        self.safepoint_next_threshold = self.safepoint_base_threshold;
         self.conventions = Default::default();
         self.drop_plans = None;
         self.typed_call = None;

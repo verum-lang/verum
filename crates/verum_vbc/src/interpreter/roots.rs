@@ -768,4 +768,60 @@ impl InterpreterState {
             reachable_preserved: report.reachable_objects.len(),
         }
     }
+
+    /// Configure the opt-in safepoint collection object threshold (`0` disables, T6606).
+    pub fn set_safepoint_gc_threshold(&mut self, threshold: usize) {
+        self.safepoint_base_threshold = threshold;
+        self.safepoint_next_threshold = threshold;
+    }
+
+    /// Periodic safepoint hook called from the dispatch poll window (T6606).
+    /// Zero-cost when `safepoint_next_threshold == 0` (disabled by default).
+    #[inline]
+    pub(super) fn maybe_collect_at_safepoint(&mut self) {
+        let next = self.safepoint_next_threshold;
+        if next == 0 || self.heap.object_count() < next {
+            return;
+        }
+        self.run_periodic_safepoint_sweep();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_periodic_safepoint_sweep(&mut self) {
+        let report = self.collect_unreachable_at_safepoint();
+        let base = self.safepoint_base_threshold;
+        self.safepoint_next_threshold = report.live_after.saturating_mul(2).max(base);
+        if env_safepoint_trace() {
+            eprintln!(
+                "[safepoint-gc] live_before={} live_after={} freed_objects={} freed_bytes={} skipped_pinned={} next_threshold={}",
+                report.live_before,
+                report.live_after,
+                report.freed_objects,
+                report.freed_bytes,
+                report.skipped_pinned,
+                self.safepoint_next_threshold,
+            );
+        }
+    }
+}
+
+/// Read process-wide opt-in `VERUM_SAFEPOINT_GC_THRESHOLD` once (`0` = disabled).
+pub(super) fn env_safepoint_threshold() -> usize {
+    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("VERUM_SAFEPOINT_GC_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn env_safepoint_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| {
+        std::env::var("VERUM_SAFEPOINT_GC_TRACE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }

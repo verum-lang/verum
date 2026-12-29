@@ -350,3 +350,78 @@ fn safepoint_sweep_reclaims_unreachable_cycles_and_preserves_live_roots_and_cbgr
     assert!(state.heap.get_object(live_thin.ptr).is_some());
     assert!(state.heap.get_object(stale_a_ref.ptr).is_none());
 }
+
+#[test]
+fn periodic_safepoint_threshold_bounds_live_heap_during_allocating_loop() {
+    use verum_vbc::{
+        FunctionDescriptor, FunctionId, Instruction,
+        bytecode::encode_instruction,
+        instruction::{CompareOp, UnaryIntOp},
+        interpreter::Interpreter,
+    };
+
+    // Build a VBC loop that runs 600 iterations (each allocating a fresh 1-field
+    // record into r2, immediately overwriting the previous one so prior objects
+    // become unreachable garbage) and returns the iteration count 600.
+    let mut module = VbcModule::new("safepoint_loop".to_string());
+    let mut bc = Vec::new();
+    encode_instruction(&Instruction::LoadI { dst: Reg(0), value: 0 }, &mut bc);
+    encode_instruction(&Instruction::LoadI { dst: Reg(1), value: 600 }, &mut bc);
+    let loop_pc = bc.len();
+    encode_instruction(
+        &Instruction::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(0), b: Reg(1) },
+        &mut bc,
+    );
+    let jmp_pos = bc.len();
+    encode_instruction(&Instruction::JmpNot { cond: Reg(3), offset: 0 }, &mut bc);
+    let jmp_end = bc.len();
+
+    encode_instruction(
+        &Instruction::New { dst: Reg(2), type_id: TypeId::UNIT.0, field_count: 1 },
+        &mut bc,
+    );
+    encode_instruction(&Instruction::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) }, &mut bc);
+    let back_start = bc.len();
+    let back_delta = loop_pc as i32 - (back_start as i32 + 2);
+    encode_instruction(&Instruction::Jmp { offset: back_delta }, &mut bc);
+    let exit_pc = bc.len();
+    let mut patched = Vec::new();
+    encode_instruction(
+        &Instruction::JmpNot { cond: Reg(3), offset: (exit_pc - jmp_end) as i32 },
+        &mut patched,
+    );
+    assert_eq!(patched.len(), jmp_end - jmp_pos);
+    bc[jmp_pos..jmp_end].copy_from_slice(&patched);
+    encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut bc);
+
+    let bc_len = bc.len() as u32;
+    module.bytecode = bc;
+    let name = module.intern_string("alloc_loop");
+    let fid = module.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name,
+        params: Default::default(),
+        register_count: 4,
+        bytecode_offset: 0,
+        bytecode_length: bc_len,
+        ..Default::default()
+    });
+
+    // Without safepoint GC: all 600 allocated objects remain on the heap.
+    let mut vm_off = Interpreter::new(Arc::new(module.clone()));
+    assert_eq!(vm_off.execute_function(fid).unwrap().try_as_i64(), Some(600));
+    assert_eq!(vm_off.state.heap.object_count(), 600);
+
+    // With opt-in safepoint GC threshold = 64: periodic sweeps reclaim unreachable
+    // temporaries automatically while returning the exact same result (600) with
+    // dramatically fewer live objects remaining!
+    let mut vm_on = Interpreter::new(Arc::new(module));
+    vm_on.state.set_safepoint_gc_threshold(64);
+    assert_eq!(vm_on.execute_function(fid).unwrap().try_as_i64(), Some(600));
+    assert!(
+        vm_on.state.heap.object_count() < 150,
+        "expected safepoint GC to reclaim temporaries below 150 objects, got {}",
+        vm_on.state.heap.object_count()
+    );
+    assert!(vm_on.state.heap.stats().collections >= 1);
+}
