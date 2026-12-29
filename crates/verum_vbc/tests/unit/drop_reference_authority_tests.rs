@@ -562,3 +562,67 @@ fn probe(input: &Int) -> Int {
     assert!(matches!(instructions.last(), Some(Instruction::Ret { .. })));
     eprintln!("returned Maybe borrow lowering: {instructions:?}");
 }
+
+#[test]
+fn reset_abandons_interrupted_field_drops_before_the_next_drop_ref() {
+    use crate::interpreter::script_engine::ScriptValueOwned;
+    let mut fixture = Fixture::new();
+    let vm = &mut fixture.state;
+    let old = vm.heap.alloc_array(TypeId::INT, 1).unwrap();
+    let interrupted = Value::from_ptr(old.as_ptr());
+    vm.escape_cells
+        .push(Box::new(std::cell::UnsafeCell::new(interrupted)));
+    let initial_level = vm.log_level;
+    vm.log_level = 4;
+    let host_address = vm.escape_cells[0].get();
+    vm.pending_drops.push(interrupted);
+    vm.current_exception = Some(PendingException::Thrown(interrupted));
+    vm.host_globals.insert("old".into(), interrupted);
+    vm.shared_writes
+        .insert("old".into(), ScriptValueOwned::Int(73));
+    vm.defer_stack.push((7, 73));
+    vm.coop_pump_depth = 1;
+    vm.cbgr_generation_counter = 73;
+    vm.cbgr_ref_creation_epoch.insert(7, 71);
+    vm.cbgr_mutable_ptrs.insert(7);
+    vm.cbgr_validation_count = 1;
+    vm.next_fd = 123;
+    vm.open_files.insert(
+        122,
+        std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
+    );
+    vm.reset();
+    assert_eq!(vm.escape_cells[0].get(), host_address);
+    assert!(vm.escape_cells[0].get_mut().is_nil());
+    assert_eq!(vm.log_level, initial_level);
+    assert!(vm.pending_drops.is_empty());
+    assert!(vm.current_exception.is_none());
+    assert!(vm.host_globals.is_empty());
+    assert!(vm.shared_writes.is_empty());
+    assert!(vm.defer_stack.is_empty());
+    assert_eq!(vm.coop_pump_depth, 0);
+    assert!(vm.cbgr_ref_creation_epoch.is_empty());
+    assert!(vm.cbgr_mutable_ptrs.is_empty());
+    assert_eq!(vm.cbgr_validation_count, 0);
+    assert_eq!(vm.cbgr_generation_counter, 73);
+    assert_eq!(vm.next_fd, 123);
+    assert!(vm.open_files.is_empty());
+    vm.registers.push_frame(4);
+    vm.call_stack
+        .push_frame(FunctionId(0), 4, 0, Reg(0))
+        .unwrap();
+    // A cleared slot is the normal continuation for pending field drops.
+    fixture.drop_value(Value::unit());
+    assert!(fixture.state.pending_drops.is_empty());
+    *fixture.state.escape_cells[0].get_mut() = Value::from_i64(19);
+    fixture
+        .state
+        .escape_cells
+        .push(Box::new(std::cell::UnsafeCell::new(Value::from_i64(37))));
+    fixture.state.reset();
+    assert_eq!(fixture.state.escape_cells[0].get(), host_address);
+    assert!(fixture.state.escape_cells[0].get_mut().is_nil());
+    assert!(fixture.state.escape_cells[1].get_mut().is_nil());
+    assert_eq!(fixture.state.cbgr_generation_counter, 73);
+    assert_eq!(fixture.state.next_fd, 123);
+}

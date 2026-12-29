@@ -1049,13 +1049,10 @@ pub struct InterpreterState {
     /// ThinRef machinery without consulting the (now-stale) register
     /// slot generation.
     ///
-    /// Cells live for the `InterpreterState`'s lifetime (whole-program
-    /// execution).  The cumulative cost is one cell per escaping ref —
-    /// negligible against the panic-free correctness gain.  A future
-    /// liveness-driven sweep can reclaim cells once the returning ref
-    /// is provably unreachable, but the existing GC machinery already
-    /// covers the dominant case where the ref is bound to a let in the
-    /// caller and dropped on caller-scope exit.
+    /// Cells remain allocated across reset. A returned ThinRef can outlive
+    /// its guest frame in a host Value. Freeing its cell would leave a
+    /// dangling address in the thread's shared reference table. Reclaiming
+    /// this storage requires revoking those individual handles first.
     pub escape_cells: Vec<Box<std::cell::UnsafeCell<Value>>>,
 
     /// Permission router for intrinsic gating (#12 / P3.2).
@@ -2909,6 +2906,8 @@ impl CbgrStats {
 }
 
 impl InterpreterState {
+    const DEFAULT_LOG_LEVEL: i64 = 2; // Info
+
     /// Creates a new interpreter state for the given module.
     pub fn new(module: Arc<VbcModule>) -> Self {
         Self::with_config(module, InterpreterConfig::default())
@@ -3028,7 +3027,7 @@ impl InterpreterState {
             dispatch_deadline: None,
             generators: GeneratorRegistry::new(),
             current_generator: None,
-            log_level: 2, // Default: Info
+            log_level: Self::DEFAULT_LOG_LEVEL,
             nurseries: NurseryRegistry::new(),
             grad_tape: GradientTape::new(),
             grad_recording: false,
@@ -3749,11 +3748,15 @@ impl InterpreterState {
         self.operand_bytecode()?.get(offset as usize).copied()
     }
 
-    /// Resets the interpreter state (clears stack, registers, heap).
+    /// Abandon one execution, including interrupted cleanup, before reusing
+    /// this interpreter. No guest destructor or deferred callback is run.
+    /// A host must copy results out before reset. Values tied to the old heap
+    /// and guest handles must never be passed into the next execution.
     ///
-    /// Also clears accumulated runtime state (GPU context, CBGR allocations,
-    /// method cache, output buffers, nurseries, exception handlers, TLS slots)
-    /// to prevent unbounded memory growth across repeated executions.
+    /// Ordinary function calls within the same execution retain globals,
+    /// guest TLS and files. An explicit reset discards them. Configuration,
+    /// permission policy, generation and descriptor issuers persist. Raw
+    /// address registration alone does not transfer allocator ownership.
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
         self.conventions = Default::default();
@@ -3774,9 +3777,32 @@ impl InterpreterState {
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());
         self.host_call_ctx = None;
+        self.host_globals.clear();
+        self.shared_writes.clear();
         self.script_engines.clear();
+        // A unit DropRef resumes the field queue. A reset during unwind
+        // must never dispatch it against the replacement heap or module.
+        self.pending_drops.clear();
+        self.defer_stack.clear();
+        self.coop_pump_depth = 0;
+        self.user_tls_slots.clear();
+        self.log_level = Self::DEFAULT_LOG_LEVEL;
+        self.cbgr_ref_creation_epoch.clear();
+        self.cbgr_validation_count = 0;
+        // Drop only the owned files in the VM table. Never call the raw
+        // descriptor fallback, and do not rewind next_fd.
+        self.open_files.clear();
+        #[cfg(feature = "ffi")]
+        self.ffi_array_buffers.clear();
         self.registers.clear();
         self.call_stack.clear();
+        // A host copy of a returned reference can still name the cell.
+        // Invalidate its payload before destroying the objects it may
+        // address, without revoking references issued by another VM.
+        // Any cell can have been written through a direct alias.
+        for cell in &mut self.escape_cells {
+            *cell.get_mut() = Value::nil();
+        }
         self.literal_cache.clear();
         self.word_results.clear();
         unsafe { self.heap.clear() };

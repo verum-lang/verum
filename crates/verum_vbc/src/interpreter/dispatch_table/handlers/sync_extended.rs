@@ -307,3 +307,7 @@ fn sync_extended_body(
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/user_tls_slots.rs"]
+mod user_tls_slots;
