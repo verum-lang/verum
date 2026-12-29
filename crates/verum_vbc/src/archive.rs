@@ -178,6 +178,12 @@ pub const ARCHIVE_VERSION_MINOR: u16 = 2;
 #[cfg(feature = "compression")]
 mod compact;
 
+pub mod body_link;
+pub use body_link::{
+    ArchiveBodyLinkTable, ArchiveIdentity, BodyLinkEntry, BodyLinkError, ResolvedBody,
+    ResolvedBodyLinks,
+};
+
 pub(crate) mod implementation_index;
 pub use implementation_index::ArchiveMemberBatch;
 
