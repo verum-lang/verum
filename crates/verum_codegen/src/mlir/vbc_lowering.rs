@@ -36,8 +36,8 @@ use verum_mlir::{
 
 use verum_vbc::{
     instruction::{
-        BinaryFloatOp, BinaryIntOp, BitwiseOp, Instruction, Opcode, Reg, TensorDType, UnaryFloatOp,
-        UnaryIntOp,
+        ArithSubOpcode, BinaryFloatOp, BinaryIntOp, BitwiseOp, Instruction, Opcode, Reg,
+        TensorDType, UnaryFloatOp, UnaryIntOp,
     },
     module::{CallingConvention, VbcModule},
     types::{TypeId, TypeRef},
@@ -48,6 +48,15 @@ const DYNAMIC: u64 = u64::MAX;
 
 /// Result type for VBC → MLIR lowering operations.
 pub type Result<T> = std::result::Result<T, VbcMlirError>;
+
+fn arithmetic_name(sub_op: Maybe<u8>) -> Text {
+    let family = Opcode::ArithExtended.mnemonic();
+    let Some(code) = sub_op else {
+        return format!("{family} missing sub_op").into();
+    };
+    let mnemonic = ArithSubOpcode::from_byte(code).map_or("unknown", ArithSubOpcode::mnemonic);
+    format!("{family} sub_op=0x{code:02X} {mnemonic}").into()
+}
 
 // =============================================================================
 // Error Types
@@ -709,26 +718,32 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         let mut returned = false;
         while offset < bytecode.len() {
             let start_offset = offset;
+            let opcode = bytecode[start_offset];
+            let site = || {
+                let unit = if opcode == Opcode::ArithExtended.to_byte() {
+                    " (byte offset)"
+                } else {
+                    ""
+                };
+                format!("GPU function '{name}' at pc {start_offset}{unit}")
+            };
             let instr =
                 verum_vbc::bytecode::decode_instruction(bytecode, &mut offset).map_err(|e| {
-                    VbcMlirError::UnsupportedInstruction {
-                        opcode: bytecode.get(start_offset).copied().unwrap_or(0),
-                        name: format!(
-                            "decode error in GPU function '{name}' at pc {start_offset}: {e:?}"
-                        ),
-                    }
+                    // A damaged envelope can still have a complete header.
+                    // Read only within this function, never into its neighbour.
+                    let name = if opcode == Opcode::ArithExtended.to_byte() {
+                        let header = arithmetic_name(bytecode.get(start_offset + 1).copied());
+                        format!("decode error in {} for {header}: {e:?}", site())
+                    } else {
+                        format!("decode error in {}: {e:?}", site())
+                    };
+                    VbcMlirError::UnsupportedInstruction { opcode, name }
                 })?;
-            self.lower_instruction(
-                &mut values,
-                &instr,
-                bytecode[start_offset],
-                location,
-                (name, start_offset),
-            )
-            .map_err(|error| VbcMlirError::MlirBuildFailed {
-                op: format!("GPU function '{name}' at pc {start_offset}"),
-                reason: error.to_string(),
-            })?;
+            self.lower_instruction(&mut values, &instr, opcode, location, (name, start_offset))
+                .map_err(|error| VbcMlirError::MlirBuildFailed {
+                    op: site(),
+                    reason: error.to_string(),
+                })?;
             self.stats.instructions_processed += 1;
             returned = matches!(instr, Instruction::Ret { .. } | Instruction::RetV);
             if returned && offset != bytecode.len() {
@@ -1373,9 +1388,14 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             }
             _ => {
                 self.stats.skipped_cpu_ops += 1;
-                let name = Opcode::from_byte(opcode)
-                    .map_or("unknown", Opcode::mnemonic)
-                    .into();
+                let name = match instr {
+                    Instruction::ArithExtended { sub_op, .. } => {
+                        arithmetic_name(Some(*sub_op)).into()
+                    }
+                    _ => Opcode::from_byte(opcode)
+                        .map_or("unknown", Opcode::mnemonic)
+                        .into(),
+                };
                 return Err(VbcMlirError::UnsupportedInstruction { opcode, name });
             }
         }

@@ -11,7 +11,8 @@ use verum_mlir::ir::{
 use verum_vbc::{
     Instruction, VbcModule, bytecode,
     instruction::{
-        BinaryFloatOp, BinaryIntOp, BitwiseOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp,
+        ArithSubOpcode, BinaryFloatOp, BinaryIntOp, BitwiseOp, GpuSubOpcode, Reg, UnaryFloatOp,
+        UnaryIntOp,
     },
     module::{FunctionDescriptor, FunctionId, ParamDescriptor},
     types::{TypeId, TypeRef},
@@ -907,36 +908,124 @@ fn reject_instruction(
     );
     assert_eq!(offset, image.bytecode.len());
 
-    let mut lower =
-        VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::for_target(target));
-    let good = scalar_module(&[], TypeId::UNIT, &[Instruction::RetV]);
-    assert!(lower.lower_module(&good).unwrap().as_operation().verify());
-    let direct = lower
-        .lower_module(&image)
-        .err()
-        .expect("published invalid GPU module")
-        .to_string();
-    assert_eq!(lower.stats().functions_lowered, 0);
-    assert_eq!(lower.stats().memory_transfers, 0);
-    assert_eq!(lower.stats().tensor_ops, 0);
+    let direct = reject_image(owner, target, &image);
     for fragment in ["scalar_probe", "pc 1"]
         .into_iter()
         .chain(expected.iter().copied())
     {
         assert!(direct.contains(fragment), "{target:?} {op:?}: {direct}");
     }
+}
 
+fn reject_image(owner: &MlirContext, target: GpuTarget, image: &VbcModule) -> verum_common::Text {
+    let mut lower =
+        VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::for_target(target));
+    let good = scalar_module(&[], TypeId::UNIT, &[Instruction::RetV]);
+    assert!(lower.lower_module(&good).unwrap().as_operation().verify());
+    let direct = lower
+        .lower_module(image)
+        .err()
+        .expect("published invalid GPU module")
+        .to_string();
+    assert_eq!(lower.stats().functions_lowered, 0);
+    assert_eq!(lower.stats().memory_transfers, 0);
+    assert_eq!(lower.stats().tensor_ops, 0);
     let mut codegen = MlirCodegen::new(owner, MlirConfig::default()).unwrap();
     codegen.lower_vbc_module(&good, target).unwrap();
     codegen.verify().unwrap();
     let error = codegen
-        .lower_vbc_module(&image, target)
+        .lower_vbc_module(image, target)
         .unwrap_err()
         .to_string();
     assert!(error.contains(&direct), "{error}");
     assert!(codegen.gpu_stats().is_none());
     assert!(codegen.module().is_err());
+    assert!(codegen.optimize().is_err());
     assert!(codegen.into_module().is_err());
+    direct.into()
+}
+
+#[test]
+fn rejected_arithmetic_identifies_sub_opcode_and_function_byte_pc() {
+    use ArithSubOpcode as A;
+
+    let owner = MlirContext::new().unwrap();
+    let prefix = Instruction::LoadI {
+        dst: Reg(1),
+        value: 8192,
+    };
+    let image = |sub_op: u8, src, dst, widths: &[u8]| {
+        let mut operands = vec![dst, 0];
+        operands.extend_from_slice(widths);
+        let op = Instruction::ArithExtended { sub_op, operands };
+        let module = scalar_module(
+            &[src],
+            TypeId::UNIT,
+            &[prefix.clone(), op.clone(), Instruction::RetV],
+        );
+        let mut pc = 0;
+        assert_eq!(
+            bytecode::decode_instruction(&module.bytecode, &mut pc).unwrap(),
+            prefix
+        );
+        assert!(pc > 1);
+        let mut next = pc;
+        assert_eq!(
+            bytecode::decode_instruction(&module.bytecode, &mut next).unwrap(),
+            op
+        );
+        (module, pc)
+    };
+    let check = |module: &VbcModule, pc, label: &str, damaged| {
+        let error = reject_image(&owner, GpuTarget::Cuda, module);
+        let site = format!("GPU function 'scalar_probe' at pc {pc} (byte offset)");
+        assert!(error.contains(&site), "{error}");
+        assert!(error.contains("(0xBD)"), "{error}");
+        assert!(
+            error.contains(&format!("ARITH_EXTENDED {label}")),
+            "{error}"
+        );
+        assert_eq!(error.contains("decode error"), damaged, "{error}");
+    };
+
+    let conversions: [(A, TypeId, &[u8]); 9] = [
+        (A::SextI, TypeId::INT, &[8, 64]),
+        (A::ZextI, TypeId::INT, &[8, 64]),
+        (A::FptruncF, TypeId::FLOAT, &[]),
+        (A::FpextF, TypeId::FLOAT, &[]),
+        (A::IntTrunc, TypeId::INT, &[8]),
+        (A::F32ToBits, TypeId::FLOAT, &[]),
+        (A::F32FromBits, TypeId::INT, &[]),
+        (A::F64ToBits, TypeId::FLOAT, &[]),
+        (A::F64FromBits, TypeId::INT, &[]),
+    ];
+    for (op, src, widths) in conversions {
+        let label = format!("sub_op=0x{:02X} {}", op.to_byte(), op.mnemonic());
+        for dst in [0, 1] {
+            let (module, pc) = image(op.to_byte(), src, dst, widths);
+            check(&module, pc, &label, false);
+        }
+    }
+    let (mut unknown, pc) = image(0xFF, TypeId::INT, 0, &[]);
+    // A module-relative position would be one byte too large.
+    unknown.bytecode.insert(0, 0);
+    unknown.functions[0].bytecode_offset = 1;
+    check(&unknown, pc, "sub_op=0xFF unknown", false);
+
+    let (mut module, pc) = image(A::IntTrunc.to_byte(), TypeId::INT, 0, &[8]);
+    let length = module.functions[0].bytecode_length;
+    // The backing bytes still exist. Only report header fields inside the function.
+    module.functions[0].bytecode_length = (pc + 3) as u32;
+    check(&module, pc, "sub_op=0x74 INT_TRUNC", true);
+    module.functions[0].bytecode_length = (pc + 1) as u32;
+    check(&module, pc, "missing sub_op", true);
+
+    module.functions[0].bytecode_length = length;
+    module.functions[0].is_gpu_only = false;
+    append_add(&mut module, "other_gpu", 17);
+    let mut lower = VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::default());
+    assert!(lower.lower_module(&module).unwrap().as_operation().verify());
+    assert_eq!(lower.stats().functions_lowered, 1);
 }
 
 #[cfg(feature = "aot")]
