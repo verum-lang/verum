@@ -273,3 +273,87 @@ pub(in super::super) fn handle_return_unit(
 ) -> InterpreterResult<DispatchResult> {
     do_return(state, Value::unit())
 }
+
+// ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+pub(in super::super) fn handle_jump_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some(offset) = read_branch_offset1_fast(state) {
+        state.set_pc(state.pc().wrapping_add_signed(offset));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_jump(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_jump_if_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((cond, offset)) = read_reg_branch1_fast(state) {
+        let taken = state.get_reg(cond).is_truthy();
+        commit_branch(state, offset, taken);
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_jump_if(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_jump_if_not_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((cond, offset)) = read_reg_branch1_fast(state) {
+        let taken = !state.get_reg(cond).is_truthy();
+        commit_branch(state, offset, taken);
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_jump_if_not(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+macro_rules! define_narrow_cmp_jump {
+    ($narrow:ident, $legacy:ident, $cmp:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if let Some((a, b, offset)) = read_reg2_branch1_fast(state) {
+                let va = state.get_reg(a);
+                let vb = state.get_reg(b);
+                if va.is_inline_int() && vb.is_inline_int() {
+                    if ($cmp)(va, vb) {
+                        let new_pc = (state.pc() as i64 + offset as i64) as u32;
+                        state.set_pc(new_pc);
+                    }
+                    return DispatchStatus::Continue;
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_cmp_jump!(handle_jump_eq_narrow, handle_jump_eq, |va: Value, vb: Value| va.to_bits() == vb.to_bits());
+define_narrow_cmp_jump!(handle_jump_ne_narrow, handle_jump_ne, |va: Value, vb: Value| va.to_bits() != vb.to_bits());
+define_narrow_cmp_jump!(handle_jump_lt_narrow, handle_jump_lt, |va: Value, vb: Value| inline_int_i64(va) < inline_int_i64(vb));
+define_narrow_cmp_jump!(handle_jump_le_narrow, handle_jump_le, |va: Value, vb: Value| inline_int_i64(va) <= inline_int_i64(vb));
+define_narrow_cmp_jump!(handle_jump_gt_narrow, handle_jump_gt, |va: Value, vb: Value| inline_int_i64(va) > inline_int_i64(vb));
+define_narrow_cmp_jump!(handle_jump_ge_narrow, handle_jump_ge, |va: Value, vb: Value| inline_int_i64(va) >= inline_int_i64(vb));

@@ -88,25 +88,182 @@ pub(super) fn read_call_operands(
 /// for 2-byte registers or boundary/error cases (preserving exact error PCs).
 #[inline(always)]
 pub(super) fn read_reg2(state: &mut InterpreterState) -> InterpreterResult<(Reg, Reg)> {
-    if let Some(frame) = state.call_stack.current() {
-        let func_id = frame.function;
-        let pc = frame.pc as usize;
-        let operand_end = frame.operand_end as usize;
-        if let Some(bytes) = state.cached_function_bytecode(func_id) {
-            let limit = operand_end.min(bytes.len());
-            if pc + 2 <= limit {
-                let b0 = bytes[pc];
-                let b1 = bytes[pc + 1];
-                if (b0 | b1) & 0x80 == 0 {
-                    state.call_stack.set_pc((pc + 2) as u32);
-                    return Ok((Reg(b0 as u16), Reg(b1 as u16)));
-                }
-            }
-        }
+    if let Some(pair) = read_reg2_fast(state) {
+        return Ok(pair);
     }
     let r0 = read_reg(state)?;
     let r1 = read_reg(state)?;
     Ok((r0, r1))
+}
+
+/// Zero-Result fast decoder for a single 1-byte register (`r0..r127`) used by
+/// native 1-byte [`DispatchStatus`] hot handlers (T6604). Returns `None` on
+/// wide registers or truncated bytecode without advancing `pc`.
+#[inline(always)]
+pub(super) fn read_reg1_fast(state: &mut InterpreterState) -> Option<Reg> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc < limit {
+        let b0 = bytes[pc];
+        if b0 & 0x80 == 0 {
+            state.call_stack.set_pc((pc + 1) as u32);
+            return Some(Reg(b0 as u16));
+        }
+    }
+    None
+}
+
+/// Zero-Result fast decoder for two 1-byte registers (`r0..r127`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg2_fast(state: &mut InterpreterState) -> Option<(Reg, Reg)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 2 <= limit {
+        let b0 = bytes[pc];
+        let b1 = bytes[pc + 1];
+        if (b0 | b1) & 0x80 == 0 {
+            state.call_stack.set_pc((pc + 2) as u32);
+            return Some((Reg(b0 as u16), Reg(b1 as u16)));
+        }
+    }
+    None
+}
+
+/// Zero-Result fast decoder for three 1-byte registers (`r0..r127`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg3_fast(state: &mut InterpreterState) -> Option<(Reg, Reg, Reg)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 3 <= limit {
+        let b0 = bytes[pc];
+        let b1 = bytes[pc + 1];
+        let b2 = bytes[pc + 2];
+        if (b0 | b1 | b2) & 0x80 == 0 {
+            state.call_stack.set_pc((pc + 3) as u32);
+            return Some((Reg(b0 as u16), Reg(b1 as u16), Reg(b2 as u16)));
+        }
+    }
+    None
+}
+
+/// Zero-Result fast decoder for `(1-byte reg, i8)` (`LoadSmallI`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg_i8_fast(state: &mut InterpreterState) -> Option<(Reg, i8)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 2 <= limit {
+        let b0 = bytes[pc];
+        if b0 & 0x80 == 0 {
+            let imm = bytes[pc + 1] as i8;
+            state.call_stack.set_pc((pc + 2) as u32);
+            return Some((Reg(b0 as u16), imm));
+        }
+    }
+    None
+}
+
+/// Zero-Result fast decoder for `(1-byte reg, 1-byte signed zigzag varint)` (`LoadI`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg_svarint1_fast(state: &mut InterpreterState) -> Option<(Reg, i64)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 2 <= limit {
+        let b0 = bytes[pc];
+        let b1 = bytes[pc + 1];
+        if (b0 | b1) & 0x80 == 0 {
+            let zz = b1 as u64;
+            let val = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+            state.call_stack.set_pc((pc + 2) as u32);
+            return Some((Reg(b0 as u16), val));
+        }
+    }
+    None
+}
+
+/// Decode a 1-byte signed zigzag branch offset (`-64..=63`) without touching `Result` (T6604).
+#[inline(always)]
+pub(super) fn read_branch_offset1_fast(state: &mut InterpreterState) -> Option<i32> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc < limit {
+        let b0 = bytes[pc];
+        if b0 & 0x80 == 0 {
+            let zz = b0 as u32;
+            let off = ((zz >> 1) as i32) ^ -((zz & 1) as i32);
+            state.call_stack.set_pc((pc + 1) as u32);
+            return Some(off);
+        }
+    }
+    None
+}
+
+/// Decode `(1-byte reg, 1-byte signed zigzag branch offset)` (`JmpIf`, `JmpIfNot`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg_branch1_fast(state: &mut InterpreterState) -> Option<(Reg, i32)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 2 <= limit {
+        let b0 = bytes[pc];
+        let b1 = bytes[pc + 1];
+        if (b0 | b1) & 0x80 == 0 {
+            let zz = b1 as u32;
+            let off = ((zz >> 1) as i32) ^ -((zz & 1) as i32);
+            state.call_stack.set_pc((pc + 2) as u32);
+            return Some((Reg(b0 as u16), off));
+        }
+    }
+    None
+}
+
+/// Decode `(1-byte reg, 1-byte reg, 1-byte signed zigzag branch offset)` (`JmpEq`..`JmpGe`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg2_branch1_fast(state: &mut InterpreterState) -> Option<(Reg, Reg, i32)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 3 <= limit {
+        let b0 = bytes[pc];
+        let b1 = bytes[pc + 1];
+        let b2 = bytes[pc + 2];
+        if (b0 | b1 | b2) & 0x80 == 0 {
+            let zz = b2 as u32;
+            let off = ((zz >> 1) as i32) ^ -((zz & 1) as i32);
+            state.call_stack.set_pc((pc + 3) as u32);
+            return Some((Reg(b0 as u16), Reg(b1 as u16), off));
+        }
+    }
+    None
 }
 
 /// The first operand is always a register. Keep these decoders independent

@@ -49,20 +49,25 @@ use handlers::bitwise::{
     handle_shl, handle_shr, handle_subg, handle_ushr,
 };
 use handlers::comparison::{
-    handle_cmp_extended, handle_cmpg, handle_eqf, handle_eqg, handle_eqi, handle_eqref, handle_gef,
-    handle_gei, handle_gtf, handle_gti, handle_lef, handle_lei, handle_ltf, handle_lti, handle_nef,
-    handle_nei,
+    handle_cmp_extended, handle_cmpg, handle_eqf, handle_eqg, handle_eqi, handle_eqi_narrow,
+    handle_eqref, handle_gef, handle_gei, handle_gei_narrow, handle_gtf, handle_gti,
+    handle_gti_narrow, handle_lef, handle_lei, handle_lei_narrow, handle_ltf, handle_lti,
+    handle_lti_narrow, handle_nef, handle_nei, handle_nei_narrow,
 };
 use handlers::control_flow::{
-    handle_jump, handle_jump_eq, handle_jump_ge, handle_jump_gt, handle_jump_if,
-    handle_jump_if_not, handle_jump_le, handle_jump_lt, handle_jump_ne, handle_land, handle_lnot,
-    handle_lor, handle_lxor, handle_return, handle_return_unit,
+    handle_jump, handle_jump_eq, handle_jump_eq_narrow, handle_jump_ge, handle_jump_ge_narrow,
+    handle_jump_gt, handle_jump_gt_narrow, handle_jump_if, handle_jump_if_narrow,
+    handle_jump_if_not, handle_jump_if_not_narrow, handle_jump_le, handle_jump_le_narrow,
+    handle_jump_lt, handle_jump_lt_narrow, handle_jump_narrow, handle_jump_ne,
+    handle_jump_ne_narrow, handle_land, handle_lnot, handle_lor, handle_lxor, handle_return,
+    handle_return_unit,
 };
 use handlers::data_movement::{
     handle_cvt_bi, handle_cvt_ci, handle_cvt_fi, handle_cvt_ic, handle_cvt_if, handle_cvt_tof,
-    handle_cvt_toi, handle_load_false, handle_load_nil, handle_load_smalli, handle_load_true,
-    handle_load_unit, handle_loadf, handle_loadi, handle_loadk, handle_loadt, handle_mov,
-    handle_nop,
+    handle_cvt_toi, handle_load_false, handle_load_false_narrow, handle_load_nil,
+    handle_load_smalli, handle_load_smalli_narrow, handle_load_true, handle_load_true_narrow,
+    handle_load_unit, handle_load_unit_narrow, handle_loadf, handle_loadi, handle_loadi_narrow,
+    handle_loadk, handle_loadt, handle_mov, handle_mov_narrow, handle_nop, handle_nop_narrow,
 };
 use handlers::debug::{
     handle_assert, handle_debug_print, handle_ensures, handle_guard, handle_invariant,
@@ -73,8 +78,9 @@ use handlers::float_arith::{
     handle_subf,
 };
 use handlers::integer_arith::{
-    handle_absi, handle_addi, handle_dec, handle_divi, handle_inc, handle_modi, handle_muli,
-    handle_negi, handle_powi, handle_subi, handle_udivi, handle_umodi,
+    handle_absi, handle_addi, handle_addi_narrow, handle_dec, handle_dec_narrow, handle_divi,
+    handle_inc, handle_inc_narrow, handle_modi, handle_muli, handle_muli_narrow, handle_negi,
+    handle_powi, handle_subi, handle_subi_narrow, handle_udivi, handle_umodi,
 };
 
 // Re-export format_value_for_print so it's accessible to handler modules via super::super::
@@ -206,8 +212,26 @@ pub type NarrowHandler = fn(&mut InterpreterState) -> return_channel::DispatchSt
 /// Populate both `DISPATCH_TABLE` (legacy 80B test/reference surface) and
 /// `NARROW_DISPATCH_TABLE` (live 1B hot dispatch table) from ONE opcode roster
 /// so the two tables can never drift out of sync.
+///
+/// Entries with `| narrow $direct` install a native 1-byte [`NarrowHandler`]
+/// directly into `NARROW_DISPATCH_TABLE` with zero `Result` wrapper thunk.
+macro_rules! narrow_entry {
+    ($legacy:path, $direct:path) => {
+        $direct
+    };
+    ($legacy:path) => {{
+        fn thunk(state: &mut InterpreterState) -> return_channel::DispatchStatus {
+            match $legacy(state) {
+                Ok(DispatchResult::Continue) => return_channel::DispatchStatus::Continue,
+                other => state.dispatch_return.record_non_continue(other),
+            }
+        }
+        thunk
+    }};
+}
+
 macro_rules! define_dispatch_tables {
-    ( $( $code:literal => $handler:path ),* $(,)? ) => {
+    ( $( $code:literal => $handler:path $( | narrow $direct:path )? ),* $(,)? ) => {
         /// Static dispatch table mapping opcode bytes to legacy handler functions.
         #[cfg_attr(not(test), allow(dead_code))]
         pub static DISPATCH_TABLE: [Handler; 256] = {
@@ -227,15 +251,7 @@ macro_rules! define_dispatch_tables {
             }
             let mut table: [NarrowHandler; 256] = [narrow_not_implemented; 256];
             $(
-                table[$code] = {
-                    fn thunk(state: &mut InterpreterState) -> return_channel::DispatchStatus {
-                        match $handler(state) {
-                            Ok(DispatchResult::Continue) => return_channel::DispatchStatus::Continue,
-                            other => state.dispatch_return.record_non_continue(other),
-                        }
-                    }
-                    thunk
-                };
+                table[$code] = narrow_entry!($handler $(, $direct)?);
             )*
             table
         };
@@ -244,17 +260,17 @@ macro_rules! define_dispatch_tables {
 
 define_dispatch_tables! {
     // Data Movement (0x00-0x0F)
-    0x00 => handle_mov,
+    0x00 => handle_mov | narrow handle_mov_narrow,
     0x01 => handle_loadk,
-    0x02 => handle_loadi,
+    0x02 => handle_loadi | narrow handle_loadi_narrow,
     0x03 => handle_loadf,
-    0x04 => handle_load_true,
-    0x05 => handle_load_false,
-    0x06 => handle_load_unit,
+    0x04 => handle_load_true | narrow handle_load_true_narrow,
+    0x05 => handle_load_false | narrow handle_load_false_narrow,
+    0x06 => handle_load_unit | narrow handle_load_unit_narrow,
     0x07 => handle_loadt,
-    0x08 => handle_load_smalli,
+    0x08 => handle_load_smalli | narrow handle_load_smalli_narrow,
     0x09 => handle_load_nil,
-    0x0A => handle_nop,
+    0x0A => handle_nop | narrow handle_nop_narrow,
     0x0B => handle_cvt_if,
     0x0C => handle_cvt_fi,
     0x0D => handle_cvt_ic,
@@ -262,16 +278,16 @@ define_dispatch_tables! {
     0x0F => handle_cvt_bi,
 
     // Integer Arithmetic (0x10-0x1F)
-    0x10 => handle_addi,
-    0x11 => handle_subi,
-    0x12 => handle_muli,
+    0x10 => handle_addi | narrow handle_addi_narrow,
+    0x11 => handle_subi | narrow handle_subi_narrow,
+    0x12 => handle_muli | narrow handle_muli_narrow,
     0x13 => handle_divi,
     0x14 => handle_modi,
     0x15 => handle_negi,
     0x16 => handle_absi,
     0x17 => handle_powi,
-    0x18 => handle_inc,
-    0x19 => handle_dec,
+    0x18 => handle_inc | narrow handle_inc_narrow,
+    0x19 => handle_dec | narrow handle_dec_narrow,
     0x1A => handle_cvt_toi,
     0x1B => handle_udivi,
     0x1C => handle_umodi,
@@ -305,12 +321,12 @@ define_dispatch_tables! {
     0x3B => handle_divg,
 
     // Comparison (0x40-0x4F)
-    0x40 => handle_eqi,
-    0x41 => handle_nei,
-    0x42 => handle_lti,
-    0x43 => handle_lei,
-    0x44 => handle_gti,
-    0x45 => handle_gei,
+    0x40 => handle_eqi | narrow handle_eqi_narrow,
+    0x41 => handle_nei | narrow handle_nei_narrow,
+    0x42 => handle_lti | narrow handle_lti_narrow,
+    0x43 => handle_lei | narrow handle_lei_narrow,
+    0x44 => handle_gti | narrow handle_gti_narrow,
+    0x45 => handle_gei | narrow handle_gei_narrow,
     0x46 => handle_eqf,
     0x47 => handle_nef,
     0x48 => handle_ltf,
@@ -323,15 +339,15 @@ define_dispatch_tables! {
     0x4F => handle_cmp_extended,
 
     // Control Flow (0x50-0x5F)
-    0x50 => handle_jump,
-    0x51 => handle_jump_if,
-    0x52 => handle_jump_if_not,
-    0x53 => handle_jump_eq,
-    0x54 => handle_jump_ne,
-    0x55 => handle_jump_lt,
-    0x56 => handle_jump_le,
-    0x57 => handle_jump_gt,
-    0x58 => handle_jump_ge,
+    0x50 => handle_jump | narrow handle_jump_narrow,
+    0x51 => handle_jump_if | narrow handle_jump_if_narrow,
+    0x52 => handle_jump_if_not | narrow handle_jump_if_not_narrow,
+    0x53 => handle_jump_eq | narrow handle_jump_eq_narrow,
+    0x54 => handle_jump_ne | narrow handle_jump_ne_narrow,
+    0x55 => handle_jump_lt | narrow handle_jump_lt_narrow,
+    0x56 => handle_jump_le | narrow handle_jump_le_narrow,
+    0x57 => handle_jump_gt | narrow handle_jump_gt_narrow,
+    0x58 => handle_jump_ge | narrow handle_jump_ge_narrow,
     0x59 => handle_return,
     0x5A => handle_return_unit,
     0x5B => handle_call,

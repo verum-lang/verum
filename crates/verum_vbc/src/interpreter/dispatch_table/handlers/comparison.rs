@@ -164,6 +164,83 @@ pub(in super::super) fn handle_gei(
     Ok(DispatchResult::Continue)
 }
 
+// ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+pub(in super::super) fn handle_eqi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceEqRuntime)
+        && let Some((dst, a, b)) = read_reg3_fast(state)
+    {
+        let va = state.get_reg(a);
+        let vb = state.get_reg(b);
+        if va.is_inline_int() && vb.is_inline_int() {
+            state.set_reg(dst, Value::from_bool(va.to_bits() == vb.to_bits()));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_eqi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_nei_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let va = state.get_reg(a);
+        let vb = state.get_reg(b);
+        if va.is_inline_int() && vb.is_inline_int() {
+            state.set_reg(dst, Value::from_bool(va.to_bits() != vb.to_bits()));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_nei(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+macro_rules! define_narrow_int_cmp_op {
+    ($narrow:ident, $legacy:ident, $opcode:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if let Some((dst, a, b)) = read_reg3_fast(state) {
+                let raw_a = state.get_reg(a);
+                let raw_b = state.get_reg(b);
+                if let Some(value) = super::scalar_run::binary($opcode, raw_a, raw_b) {
+                    state.set_reg(dst, value);
+                    return DispatchStatus::Continue;
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_int_cmp_op!(handle_lti_narrow, handle_lti, crate::instruction::Opcode::LtI);
+define_narrow_int_cmp_op!(handle_lei_narrow, handle_lei, crate::instruction::Opcode::LeI);
+define_narrow_int_cmp_op!(handle_gti_narrow, handle_gti, crate::instruction::Opcode::GtI);
+define_narrow_int_cmp_op!(handle_gei_narrow, handle_gei, crate::instruction::Opcode::GeI);
+
 pub(in super::super) fn handle_eqf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {

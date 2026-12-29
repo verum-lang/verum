@@ -202,6 +202,100 @@ pub(in super::super) fn handle_nop(
 }
 
 // ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+pub(in super::super) fn handle_mov_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        move_register(state, dst, src);
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_mov(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_loadi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, val)) = read_reg_svarint1_fast(state) {
+        set_constant(state, dst, Value::from_i64(val));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_loadi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_load_true_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some(dst) = read_reg1_fast(state) {
+        set_constant(state, dst, Value::from_bool(true));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_load_true(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_load_false_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some(dst) = read_reg1_fast(state) {
+        set_constant(state, dst, Value::from_bool(false));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_load_false(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_load_unit_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some(dst) = read_reg1_fast(state) {
+        set_constant(state, dst, Value::unit());
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_load_unit(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_load_smalli_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, imm)) = read_reg_i8_fast(state) {
+        set_constant(state, dst, Value::from_i64(imm as i64));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_load_smalli(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_nop_narrow(_state: &mut InterpreterState) -> DispatchStatus {
+    DispatchStatus::Continue
+}
+
+// ============================================================================
 // Handler Implementations - Type Conversions
 // ============================================================================
 

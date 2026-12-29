@@ -702,3 +702,81 @@ pub(in super::super) fn handle_dec(
     state.set_reg(dst, Value::from_i64(result));
     Ok(DispatchResult::Continue)
 }
+
+// ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+macro_rules! define_narrow_binary_int_op {
+    ($narrow:ident, $legacy:ident, $opcode:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if let Some((dst, a, b)) = read_reg3_fast(state) {
+                let raw_a = state.get_reg(a);
+                let raw_b = state.get_reg(b);
+                if let Some(value) = super::scalar_run::binary($opcode, raw_a, raw_b) {
+                    state.set_reg(dst, value);
+                    return DispatchStatus::Continue;
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_binary_int_op!(handle_addi_narrow, handle_addi, crate::instruction::Opcode::AddI);
+define_narrow_binary_int_op!(handle_subi_narrow, handle_subi, crate::instruction::Opcode::SubI);
+define_narrow_binary_int_op!(handle_muli_narrow, handle_muli, crate::instruction::Opcode::MulI);
+
+pub(in super::super) fn handle_inc_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let next = inline_int_i64(raw).wrapping_add(1);
+            if (next << 16) >> 16 == next {
+                state.set_reg(dst, Value::from_i64(next));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_inc(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_dec_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let next = inline_int_i64(raw).wrapping_sub(1);
+            if (next << 16) >> 16 == next {
+                state.set_reg(dst, Value::from_i64(next));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_dec(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
