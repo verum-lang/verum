@@ -1,0 +1,110 @@
+mount core.math.ieee754.neg_infinity;
+mount core.math.tensor.{DType, Device, from_slice, logsumexp, sum_squared_error_axis};
+
+fn check_log_total(actual: Float, expected: Float) {
+    let difference = actual - expected;
+    assert(difference > -1.0e-11 && difference < 1.0e-11);
+}
+
+// A public squared-error reduction passed the whole tensor record to the kernel.
+@test
+fn squared_error_keeps_the_surviving_axis_and_borrowed_inputs() {
+    let flat = from_slice<Float>(&[1.25, 2.0, -3.0, 4.0, -1.0, 0.0]);
+    let x = flat.reshape(&[2, 3]);
+    let target = from_slice<Float>(&[1.0, -2.0, 3.0, 1.0, 0.5, 2.0]);
+    let t = target.reshape(&[2, 3]);
+    let columns = sum_squared_error_axis(&x, &t, 0);
+    let rows = sum_squared_error_axis(&x, &t, -1);
+    assert(columns.rank() == 1 && columns.dim(0) == 3);
+    assert(columns.dtype() is DType.F64);
+    assert(columns.device() is Device.CPU);
+    assert(columns.get(&[0]) == 9.0625);
+    assert(columns.get(&[1]) == 18.25);
+    assert(columns.get(&[2]) == 40.0);
+    assert(rows.rank() == 1 && rows.dim(0) == 2);
+    assert(rows.get(&[0]) == 52.0625 && rows.get(&[1]) == 15.25);
+    assert(x.get(&[0, 0]) == 1.25 && t.get(&[1, 1]) == 0.5);
+}
+
+// A public logsumexp reduction bypassed storage extraction and reconstruction.
+@test
+fn logsumexp_reads_the_axis_result_after_temporary_values_expire() {
+    let flat = from_slice<Float>(&[1.25, 2.0, -3.0, 4.0, -1.0, 0.0]);
+    let x = flat.reshape(&[2, 3]);
+    let columns = logsumexp(&x, -2);
+    let rows = logsumexp(&x, 1);
+    assert(columns.rank() == 1 && columns.dim(0) == 3);
+    assert(columns.dtype() is DType.F64);
+    assert(columns.device() is Device.CPU);
+    check_log_total(columns.get(&[0]), 4.061967589003198);
+    check_log_total(columns.get(&[1]), 2.048587351573742);
+    check_log_total(columns.get(&[2]), 0.04858735157374196);
+    assert(rows.rank() == 1 && rows.dim(0) == 2);
+    check_log_total(rows.get(&[0]), 2.391436836905488);
+    check_log_total(rows.get(&[1]), 4.024744890138822);
+    assert(x.get(&[1, 0]) == 4.0);
+}
+
+// Removing the only axis gives a scalar with one addressable element.
+@test
+fn reducing_a_vector_returns_a_scalar() {
+    let x = from_slice<Float>(&[0.0, 0.0]);
+    let t = from_slice<Float>(&[1.0, -2.0]);
+    let error = sum_squared_error_axis(&x, &t, 0);
+    let total = logsumexp(&x, -1);
+    assert(error.rank() == 0 && error.numel() == 1);
+    assert(error.item() == 5.0);
+    assert(total.rank() == 0 && total.numel() == 1);
+    check_log_total(total.item(), 0.6931471805599453);
+}
+
+// The two empty rows have additive identity zero. Reducing across rows has no columns.
+@test
+fn reducing_an_empty_axis_preserves_the_other_extent() {
+    let empty: List<Float> = List.new();
+    let flat = from_slice<Float>(empty.as_slice());
+    let x = flat.reshape(&[2, 0]);
+    let rows = sum_squared_error_axis(&x, &x, -1);
+    let logs = logsumexp(&x, 1);
+    assert(rows.rank() == 1 && rows.dim(0) == 2);
+    assert(rows.get(&[0]) == 0.0 && rows.get(&[1]) == 0.0);
+    assert(logs.rank() == 1 && logs.dim(0) == 2);
+    assert(logs.get(&[0]) == neg_infinity() && logs.get(&[1]) == neg_infinity());
+    let columns = sum_squared_error_axis(&x, &x, 0);
+    let empty = logsumexp(&x, -2);
+    assert(columns.rank() == 1 && columns.dim(0) == 0);
+    assert(empty.rank() == 1 && empty.dim(0) == 0);
+}
+
+// Invalid indices must reach the public axis check before the reduction kernel.
+@test
+@should_panic(expected = "tensor axis out of bounds")
+fn squared_error_rejects_an_axis_before_the_first_dimension() {
+    let flat = from_slice<Float>(&[1.0, 2.0]);
+    let x = flat.reshape(&[1, 2]);
+    let _ = sum_squared_error_axis(&x, &x, -3);
+}
+
+@test
+@should_panic(expected = "tensor axis out of bounds")
+fn logsumexp_rejects_the_rank_as_an_axis() {
+    let flat = from_slice<Float>(&[1.0, 2.0]);
+    let x = flat.reshape(&[1, 2]);
+    let _ = logsumexp(&x, 2);
+}
+
+@test
+@should_panic(expected = "tensor axis out of bounds")
+fn a_scalar_has_no_first_squared_error_axis() {
+    let flat = from_slice<Float>(&[1.0]);
+    let x = flat.reshape(&[]);
+    let _ = sum_squared_error_axis(&x, &x, 0);
+}
+
+@test
+@should_panic(expected = "tensor axis out of bounds")
+fn a_scalar_has_no_last_logsumexp_axis() {
+    let flat = from_slice<Float>(&[1.0]);
+    let x = flat.reshape(&[]);
+    let _ = logsumexp(&x, -1);
+}

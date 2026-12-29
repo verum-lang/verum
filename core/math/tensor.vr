@@ -1392,7 +1392,8 @@ public fn sum_squared_error_axis<T: RealField>(
     target: &DynTensor<T>,
     axis: ISize,
 ) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, square_diff(pred, target).data, ReduceOp.Sum, axis)
+    let differences = square_diff(pred, target);
+    sum_axis(&differences, axis)
 }
 
 // Smooth L1 loss / Huber loss: quadratic for small errors, slope-bounded
@@ -1625,7 +1626,7 @@ public fn softmin<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
 // the exp.
 public fn logsumexp<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
     let e = tensor_exp(x);
-    let s: DynTensor<T> = @vbc(TENSOR_REDUCE, e.data, ReduceOp.Sum, axis);
+    let s = sum_axis(&e, axis);
     tensor_log(&s)
 }
 
