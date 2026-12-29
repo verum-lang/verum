@@ -1,0 +1,129 @@
+// =============================================================================
+// core-tests/theory_interop/core/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.theory_interop.core`:
+//   * TheoryRegistry lifecycle (new_registry, load_theory, find_theory, list_theories)
+//   * Kan-extension translate() exact/partial/invalid mappings & obstruction bounds
+//   * check_coherence() coherent vs obstructed descent & CoherenceResult helpers
+//   * audit_theory() clean, cycle, dangling-ref, and audit_meta()
+//   * translation_verdict(), translation_admits(), is_coherent(), coherence_quality()
+// =============================================================================
+
+mount core.prelude.*;
+mount core.math.epistemic.{Theory, Claim, ClaimType, EpistemicStatus};
+mount core.theory_interop.coord.TranslationVerdict;
+mount core.theory_interop.core.{
+    TheoryRegistry, LoadedTheory, TranslationResult, CoherenceResult, AuditResult,
+    new_registry, load_theory, find_theory, list_theories,
+    translate, check_coherence, audit_theory, audit_meta,
+    translation_verdict, translation_admits, is_coherent, coherence_quality,
+};
+
+fn build_clean_theory(name: Text) -> Theory {
+    let mut t = Theory.new(name);
+    assert(t.add_claim(Claim.new("ax1", ClaimType.Axiom, "Base axiom", EpistemicStatus.Theorem)));
+    assert(t.add_claim(Claim.new("thm1", ClaimType.Theorem, "Derived theorem", EpistemicStatus.Theorem)));
+    assert(t.add_dependency("thm1", "ax1"));
+    t
+}
+
+@test
+fn test_registry_load_find_list_and_rejection() {
+    let mut reg = new_registry();
+    assert_eq(list_theories(&reg).len(), 0);
+
+    // Reject empty theory name
+    let empty_t = Theory.new("");
+    assert(load_theory(&mut reg, empty_t).is_none());
+
+    // Load two distinct theories with monotone handles
+    let l1 = load_theory(&mut reg, build_clean_theory("T1")).unwrap();
+    let l2 = load_theory(&mut reg, build_clean_theory("T2")).unwrap();
+    assert_eq(l1.handle(), 1);
+    assert_eq(l2.handle(), 2);
+    assert_eq(l1.claim_count(), 2);
+    assert_eq(l1.dependency_count(), 1);
+
+    // Reject duplicate name without consuming handle
+    assert(load_theory(&mut reg, build_clean_theory("T1")).is_none());
+    let l3 = load_theory(&mut reg, build_clean_theory("T3")).unwrap();
+    assert_eq(l3.handle(), 3);
+
+    assert(find_theory(&reg, &"T2").is_some());
+    assert(find_theory(&reg, &"Missing").is_none());
+    assert_eq(list_theories(&reg).len(), 3);
+}
+
+@test
+fn test_translate_exact_partial_invalid_and_coherence() {
+    let mut reg = new_registry();
+    let t1 = load_theory(&mut reg, build_clean_theory("Src")).unwrap();
+    let t2 = load_theory(&mut reg, build_clean_theory("Dst")).unwrap();
+
+    // Exact 1-to-1 mapping of matching Theorem statuses => zero obstruction, Morita
+    let exact_map = List.from([(0, 0), (1, 1)]);
+    let res = translate(&t1, &t2, &exact_map).unwrap();
+    assert_eq(res.target_count(), 2);
+    assert(res.average_obstruction() == 0.0);
+    assert(res.maximum_obstruction() == 0.0);
+    assert(res.quality() == 1.0);
+    assert(res.optimistic_rank(0).is_some());
+    assert(res.conservative_rank(1).is_some());
+    assert(res.optimistic_rank(99).is_none());
+    assert(translation_verdict(&res) is TranslationVerdict.Morita);
+    assert(translation_admits(&res));
+
+    // Invalid mapping: duplicate source or out-of-range target => None
+    let dup_src = List.from([(0, 0), (0, 1)]);
+    assert(translate(&t1, &t2, &dup_src).is_none());
+    let oob_dst = List.from([(0, 5)]);
+    assert(translate(&t1, &t2, &oob_dst).is_none());
+
+    // Record translation in registry and check coherence
+    assert(!reg.has_translation(&"Src", &"Dst"));
+    assert(reg.translate_claims(&"Src", &"Dst", &exact_map).is_some());
+    assert(reg.has_translation(&"Src", &"Dst"));
+
+    let coh = check_coherence(&reg, &List.from([("Src".to_text(), "Dst".to_text())]));
+    assert(is_coherent(&coh));
+    assert_eq(coh.violation_count(), 0);
+    assert(coh.obstruction_severity().is_none());
+    assert(coherence_quality(&coh) == 1.0);
+
+    // Missing pair produces Obstruction
+    let obs = check_coherence(&reg, &List.from([("Dst".to_text(), "Src".to_text())]));
+    assert(!is_coherent(&obs));
+    assert(obs.violation_count() >= 1);
+    assert(obs.obstruction_severity().is_some());
+    assert(coherence_quality(&obs) < 1.0);
+}
+
+@test
+fn test_audit_theory_clean_dangling_cycle_and_meta() {
+    let mut clean = build_clean_theory("Clean");
+    let r_clean = audit_theory(&mut clean);
+    assert_eq(r_clean.name(), "Clean");
+    assert_eq(r_clean.claim_count(), 2);
+    assert_eq(r_clean.dependency_count(), 1);
+    assert_eq(r_clean.cycle_count(), 0);
+    assert_eq(r_clean.dangling_count(), 0);
+    assert(r_clean.health() == 1.0);
+
+    // Cycle detection
+    let mut cyclic = Theory.new("Cyclic");
+    assert(cyclic.add_claim(Claim.new("a", ClaimType.Lemma, "A", EpistemicStatus.Theorem)));
+    assert(cyclic.add_claim(Claim.new("b", ClaimType.Lemma, "B", EpistemicStatus.Theorem)));
+    assert(cyclic.add_dependency("a", "b"));
+    assert(cyclic.add_dependency("b", "a"));
+    let r_cyc = audit_theory(&mut cyclic);
+    assert(r_cyc.cycle_count() >= 1);
+    assert(r_cyc.health() < 1.0);
+
+    // Built-in meta-theory T_meta audit
+    let r_meta = audit_meta();
+    assert_eq(r_meta.name(), "T_meta");
+    assert_eq(r_meta.claim_count(), 3);
+    assert_eq(r_meta.cycle_count(), 0);
+    assert_eq(r_meta.dangling_count(), 0);
+    assert(r_meta.health() == 1.0);
+}

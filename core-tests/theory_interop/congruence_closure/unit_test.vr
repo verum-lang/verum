@@ -1,0 +1,103 @@
+// =============================================================================
+// core-tests/theory_interop/congruence_closure/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.theory_interop.congruence_closure`:
+//   * Term constructors, term_is_constant, term_syntactic_eq
+//   * Nieuwenhuis-Oliveras congruence_close: reflexivity, symmetry, transitivity
+//   * Multi-step congruence propagation across nested function applications
+//   * Non-merging of unrelated constants and distinct function symbols
+// =============================================================================
+
+mount core.prelude.*;
+mount core.theory_interop.congruence_closure.{
+    Term, Equation, EquationSet, CongruenceClosure,
+    term_new, term_is_constant, term_syntactic_eq,
+    equation_new, equation_set_new,
+    congruence_close, closure_merged, closure_representative,
+};
+
+@test
+fn test_term_constructors_and_syntactic_eq() {
+    let c_a = term_new(0, "a", List.new());
+    let c_a_dup = term_new(1, "a", List.new());
+    let c_b = term_new(2, "b", List.new());
+    let f_a = term_new(3, "f", List.from([0]));
+    let f_a_dup = term_new(4, "f", List.from([0]));
+    let f_b = term_new(5, "f", List.from([2]));
+
+    assert(term_is_constant(c_a.clone()));
+    assert(!term_is_constant(f_a.clone()));
+    assert(term_syntactic_eq(c_a.clone(), c_a_dup));
+    assert(!term_syntactic_eq(c_a, c_b));
+    assert(term_syntactic_eq(f_a.clone(), f_a_dup));
+    assert(!term_syntactic_eq(f_a, f_b));
+}
+
+@test
+fn test_congruence_propagation_nested_applications() {
+    // Ground terms:
+    //   0: a
+    //   1: b
+    //   2: c
+    //   3: f(a)
+    //   4: f(b)
+    //   5: g(f(a), c)
+    //   6: g(f(b), c)
+    //   7: h(a)
+    // Equation: a == b
+    // Expected: f(a) == f(b), g(f(a), c) == g(f(b), c), but a != c and f(a) != h(a).
+    let terms = List.from([
+        term_new(0, "a", List.new()),
+        term_new(1, "b", List.new()),
+        term_new(2, "c", List.new()),
+        term_new(3, "f", List.from([0])),
+        term_new(4, "f", List.from([1])),
+        term_new(5, "g", List.from([3, 2])),
+        term_new(6, "g", List.from([4, 2])),
+        term_new(7, "h", List.from([0])),
+    ]);
+    let eqs = equation_set_new(terms, List.from([equation_new(0, 1)]));
+    let cc = congruence_close(eqs);
+
+    // Reflexivity & seeded equality
+    assert(closure_merged(&cc, 0, 0));
+    assert(closure_merged(&cc, 0, 1));
+    assert(closure_merged(&cc, 1, 0));
+    assert_eq(closure_representative(&cc, 0), closure_representative(&cc, 1));
+
+    // One-step and two-step congruence propagation
+    assert(closure_merged(&cc, 3, 4));
+    assert(closure_merged(&cc, 5, 6));
+    assert_eq(closure_representative(&cc, 5), closure_representative(&cc, 6));
+
+    // Soundness: unrelated terms stay distinct
+    assert(!closure_merged(&cc, 0, 2));
+    assert(!closure_merged(&cc, 3, 7));
+    assert(!closure_merged(&cc, 3, 5));
+}
+
+@test
+fn test_congruence_closure_fixed_point_cycle_chain() {
+    // Classic f(f(f(a))) == a and f(f(f(f(f(a))))) == a => f(a) == a.
+    //   0: a
+    //   1: f(a)
+    //   2: f^2(a)
+    //   3: f^3(a)
+    //   4: f^4(a)
+    //   5: f^5(a)
+    let terms = List.from([
+        term_new(0, "a", List.new()),
+        term_new(1, "f", List.from([0])),
+        term_new(2, "f", List.from([1])),
+        term_new(3, "f", List.from([2])),
+        term_new(4, "f", List.from([3])),
+        term_new(5, "f", List.from([4])),
+    ]);
+    let eqs = equation_set_new(terms, List.from([equation_new(3, 0), equation_new(5, 0)]));
+    let cc = congruence_close(eqs);
+
+    assert(closure_merged(&cc, 1, 0));
+    assert(closure_merged(&cc, 2, 0));
+    assert(closure_merged(&cc, 4, 0));
+    assert_eq(closure_representative(&cc, 1), closure_representative(&cc, 0));
+}

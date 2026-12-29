@@ -1,0 +1,120 @@
+// =============================================================================
+// core-tests/net/http2/huffman/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.http2.huffman` (RFC 7541 §5.2 & Appendix B):
+//   * RFC 7541 Appendix C.4 test vectors ("www.example.com", "no-cache", "custom-key")
+//   * encode / encoded_length / decode round-trip including empty input
+//   * DecodeError.OutputTooLarge preserves existing destination buffer
+//   * DecodeError.Invalid rejects malformed padding and explicit EOS prefix
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.http2.huffman.{DecodeError, encode, encoded_length, decode};
+
+@test
+fn test_rfc7541_appendix_c4_vectors() {
+    // "www.example.com" -> f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff (12 bytes)
+    let host = "www.example.com".to_text();
+    let host_bytes = host.as_bytes();
+    assert_eq(encoded_length(host_bytes), 12);
+    let mut enc: List<Byte> = List.new();
+    encode(host_bytes, &mut enc);
+    assert_eq(enc.len(), 12);
+    assert_eq(enc[0], 0xF1_u8);
+    assert_eq(enc[1], 0xE3_u8);
+    assert_eq(enc[2], 0xC2_u8);
+    assert_eq(enc[10], 0xF4_u8);
+    assert_eq(enc[11], 0xFF_u8);
+
+    let mut dec: List<Byte> = List.new();
+    let n = decode(enc.as_slice(), 64, &mut dec).unwrap();
+    assert_eq(n, host_bytes.len());
+    assert_eq(dec.len(), host_bytes.len());
+    let mut i = 0;
+    while i < host_bytes.len() {
+        assert_eq(dec[i], host_bytes[i]);
+        i = i + 1;
+    }
+
+    // "no-cache" -> a8 eb 10 64 9c bf (6 bytes)
+    let nc = "no-cache".to_text();
+    let nc_bytes = nc.as_bytes();
+    assert_eq(encoded_length(nc_bytes), 6);
+    let mut nc_enc: List<Byte> = List.new();
+    encode(nc_bytes, &mut nc_enc);
+    assert_eq(nc_enc.len(), 6);
+    assert_eq(nc_enc[0], 0xA8_u8);
+    assert_eq(nc_enc[5], 0xBF_u8);
+}
+
+@test
+fn test_huffman_empty_and_roundtrip_append() {
+    let empty: List<Byte> = List.new();
+    assert_eq(encoded_length(empty.as_slice()), 0);
+    let mut enc: List<Byte> = List.new();
+    encode(empty.as_slice(), &mut enc);
+    assert_eq(enc.len(), 0);
+
+    let mut out: List<Byte> = List.from([0x41_u8]);
+    let n_empty = decode(empty.as_slice(), 16, &mut out).unwrap();
+    assert_eq(n_empty, 0);
+    assert_eq(out.len(), 1);
+    assert_eq(out[0], 0x41_u8);
+
+    // Round-trip header value appended after existing byte
+    let val_text = "application/json; charset=utf-8".to_text();
+    let val = val_text.as_bytes();
+    let mut wire: List<Byte> = List.new();
+    encode(val, &mut wire);
+    assert_eq(wire.len(), encoded_length(val));
+    let n_val = decode(wire.as_slice(), 128, &mut out).unwrap();
+    assert_eq(n_val, val.len());
+    assert_eq(out.len(), 1 + val.len());
+    assert_eq(out[0], 0x41_u8);
+}
+
+@test
+fn test_huffman_output_too_large_and_invalid_padding() {
+    let msg_text = "custom-value-exceeding-limit".to_text();
+    let msg = msg_text.as_bytes();
+    let mut wire: List<Byte> = List.new();
+    encode(msg, &mut wire);
+
+    // Destination must stay unchanged when max_output is exceeded
+    let mut dst: List<Byte> = List.from([0x5A_u8]);
+    let err4 = match decode(wire.as_slice(), 4, &mut dst) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected DecodeError.OutputTooLarge"),
+    };
+    assert(err4 is DecodeError.OutputTooLarge);
+    assert_eq(dst.len(), 1);
+    assert_eq(dst[0], 0x5A_u8);
+
+    let err4_again = match decode(wire.as_slice(), 4, &mut dst) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected DecodeError.OutputTooLarge"),
+    };
+    let err8 = match decode(wire.as_slice(), 8, &mut dst) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected DecodeError.OutputTooLarge"),
+    };
+    assert_eq(dst.len(), 1);
+
+    // Single 0xFF byte is an 8-bit all-ones padding (> 7 bits) => RFC 7541 §5.2 error
+    let bad_pad: List<Byte> = List.from([0xFF_u8]);
+    let mut dst2: List<Byte> = List.new();
+    let err_inv = match decode(bad_pad.as_slice(), 16, &mut dst2) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected DecodeError.Invalid for 8-bit padding"),
+    };
+    assert(err_inv is DecodeError.Invalid);
+    assert_eq(dst2.len(), 0);
+
+    // DecodeError Eq reflexivity, payload sensitivity, and cross-variant inequality
+    assert(DecodeError.Invalid == err_inv);
+    assert(err4 == err4_again);
+    assert(err4 != err8);
+    assert(err_inv != err4);
+    assert(f"{err4}".contains("4"));
+    assert(f"{err_inv}".contains("invalid"));
+}

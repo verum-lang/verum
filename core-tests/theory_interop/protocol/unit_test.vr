@@ -1,0 +1,111 @@
+// =============================================================================
+// core-tests/theory_interop/protocol/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.theory_interop.protocol`:
+//   * Parameter parsers (parse_load_params, parse_translate_params,
+//     parse_audit_params, parse_coherence_params)
+//   * TheoryInteropServer JSON-RPC 2.0 dispatch across all 6 methods:
+//       theory/list, theory/load, claim/translate, theory/audit,
+//       meta/audit, theory/coherence
+//   * Standard & domain error codes (-32601, -32602, 1001, 1002)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.theory_interop.protocol.{
+    JsonRpcRequest, JsonRpcResponse, TheoryInteropServer,
+    parse_load_params, parse_translate_params, parse_audit_params, parse_coherence_params,
+    new_server, handle_request, serve_request, make_request,
+    is_ok, is_err, error_code,
+};
+
+@test
+fn test_parameter_parsers_valid_and_invalid() {
+    let load_json = "{\"name\":\"Alpha\",\"body\":{\"claims\":[{\"id\":\"c1\",\"claim_type\":\"Axiom\",\"content\":\"base\",\"status\":\"Theorem\"}]}}";
+    assert(parse_load_params(&load_json).is_some());
+    assert(parse_load_params(&"{\"name\":\"\"}").is_none());
+
+    let tr_json = "{\"source\":\"Alpha\",\"target\":\"Beta\",\"map\":[[0,0]]}";
+    assert(parse_translate_params(&tr_json).is_some());
+    assert(parse_translate_params(&"{\"source\":\"Alpha\"}").is_none());
+    assert(parse_translate_params(&"{\"source\":\"Alpha\",\"target\":\"Beta\",\"map\":[[0]]}").is_none());
+
+    assert(parse_audit_params(&"{\"theory\":\"Alpha\"}").is_some());
+    assert(parse_audit_params(&"{}").is_none());
+
+    assert(parse_coherence_params(&"{\"pairs\":[[\"Alpha\",\"Beta\"]]}").is_some());
+    assert(parse_coherence_params(&"{}").is_none());
+    assert(parse_coherence_params(&"{\"pairs\":[[\"Alpha\"]]}").is_none());
+}
+
+@test
+fn test_json_rpc_server_end_to_end_lifecycle() {
+    let mut srv = new_server();
+
+    // 1. theory/list on empty server
+    let r_empty = handle_request(&mut srv, JsonRpcRequest.new(1, "theory/list", "{}"));
+    assert(is_ok(&r_empty));
+    assert(!is_err(&r_empty));
+    assert_eq(r_empty.id(), 1);
+    assert_eq(r_empty.result().unwrap(), "[]");
+
+    // 2. theory/load for two theories + duplicate rejection (-32602)
+    let load_a = "{\"name\":\"Alpha\",\"body\":{\"claims\":[{\"id\":\"c1\",\"claim_type\":\"Axiom\",\"content\":\"A1\",\"status\":\"Theorem\"}]}}";
+    let load_b = "{\"name\":\"Beta\",\"body\":{\"claims\":[{\"id\":\"d1\",\"claim_type\":\"Theorem\",\"content\":\"B1\",\"status\":\"Theorem\"}]}}";
+    let r_la = handle_request(&mut srv, JsonRpcRequest.new(2, "theory/load", load_a.clone()));
+    assert(is_ok(&r_la));
+    assert(r_la.result().unwrap().contains("\"loaded\":true"));
+
+    let r_dup = handle_request(&mut srv, JsonRpcRequest.new(3, "theory/load", load_a));
+    assert(is_err(&r_dup));
+    assert_eq(error_code(&r_dup), -32602);
+
+    let r_lb = serve_request(&mut srv, JsonRpcRequest.new(4, "theory/load", load_b));
+    assert(is_ok(&r_lb));
+
+    // 3. theory/list now contains Alpha and Beta
+    let r_list = handle_request(&mut srv, make_request("theory/list", "{}"));
+    assert(is_ok(&r_list));
+    let list_body = r_list.result().unwrap();
+    assert(list_body.contains("Alpha"));
+    assert(list_body.contains("Beta"));
+
+    // 4. claim/translate success + missing theory error (1001)
+    let r_tr = handle_request(&mut srv, JsonRpcRequest.new(5, "claim/translate",
+        "{\"source\":\"Alpha\",\"target\":\"Beta\",\"map\":[[0,0]]}"));
+    assert(is_ok(&r_tr));
+    assert(r_tr.result().unwrap().contains("\"quality\""));
+
+    let r_missing = handle_request(&mut srv, JsonRpcRequest.new(6, "claim/translate",
+        "{\"source\":\"Alpha\",\"target\":\"Ghost\",\"map\":[[0,0]]}"));
+    assert(is_err(&r_missing));
+    assert_eq(error_code(&r_missing), 1001);
+
+    // 5. theory/coherence success + unregistered pair error (1002)
+    let r_coh = handle_request(&mut srv, JsonRpcRequest.new(7, "theory/coherence",
+        "{\"pairs\":[[\"Alpha\",\"Beta\"]]}"));
+    assert(is_ok(&r_coh));
+    assert(r_coh.result().unwrap().contains("\"coherent\":true"));
+
+    let r_unreg = handle_request(&mut srv, JsonRpcRequest.new(8, "theory/coherence",
+        "{\"pairs\":[[\"Beta\",\"Alpha\"]]}"));
+    assert(is_err(&r_unreg));
+    assert_eq(error_code(&r_unreg), 1002);
+
+    // 6. theory/audit and meta/audit
+    let r_aud = handle_request(&mut srv, JsonRpcRequest.new(9, "theory/audit", "{\"theory\":\"Alpha\"}"));
+    assert(is_ok(&r_aud));
+    assert(r_aud.result().unwrap().contains("\"theory\":\"Alpha\""));
+
+    let r_meta = handle_request(&mut srv, JsonRpcRequest.new(10, "meta/audit", "{}"));
+    assert(is_ok(&r_meta));
+    assert(r_meta.result().unwrap().contains("T_meta"));
+
+    // 7. Unknown method (-32601) and non-object params (-32602)
+    let r_unk = handle_request(&mut srv, JsonRpcRequest.new(11, "unknown/method", "{}"));
+    assert(is_err(&r_unk));
+    assert_eq(error_code(&r_unk), -32601);
+
+    let r_bad_params = handle_request(&mut srv, JsonRpcRequest.new(12, "theory/list", "[]"));
+    assert(is_err(&r_bad_params));
+    assert_eq(error_code(&r_bad_params), -32602);
+}
