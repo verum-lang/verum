@@ -216,3 +216,46 @@ fn each_wire_stop_matches_counted_dispatch_including_the_callee_and_slot_epochs(
         }
     }
 }
+
+#[test]
+fn physical_backedge_reenters_through_both_nested_calls_before_a_guarded_last_jump() {
+    // Compare the same initial register file, cursor, code and generation
+    // history. The reference forces two distinct admissions with a fuel
+    // boundary between them. No poll falls inside either nested call.
+    let run = |separate: bool| {
+        let mut vm = warm();
+        let s = &mut vm.state;
+        s.config.timeout_ms = 0;
+        let start = 256 - 2 * TURN;
+        s.global_instruction_count = start;
+        if separate {
+            s.config.max_instructions = start + TURN;
+            enter_cycle(s);
+            assert_eq!((s.global_instruction_count, s.pc()), (start + TURN, 0));
+        }
+        s.config.max_instructions = 256;
+        enter_cycle(s);
+        assert_eq!(
+            (s.global_instruction_count, s.pc(), s.call_stack.depth()),
+            (256, 0, 1)
+        );
+        assert_eq!(s.get_reg(Reg(2)).try_as_f64(), Some(8.));
+        assert_eq!(s.get_reg(Reg(3)).try_as_f64(), Some(16.));
+        let cursor = s.get_reg(Reg(0));
+        let record = super::super::super::memory_collections::direct_record(s, cursor).unwrap();
+        assert_eq!(record.field(0).unwrap().try_as_i64(), Some(6));
+        // Reopen the inactive producer and both reused callee slots.
+        let _ = s.registers.push_frame(6);
+        (
+            (1..=4)
+                .map(|i| s.get_reg(Reg(i)).bits())
+                .collect::<List<_>>(),
+            (0..s.registers.top())
+                .map(|i| s.registers.get_generation_epoch(i as u32))
+                .collect::<List<_>>(),
+            s.heap.stats().total_allocs,
+            s.heap.stats().total_frees,
+        )
+    };
+    assert_eq!(run(false), run(true));
+}

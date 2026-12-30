@@ -8,7 +8,7 @@ use super::{
 };
 use crate::interpreter::{
     bound_cache::prefix::{Plan, Site},
-    dispatch_table::validate_frame_parameter_convention,
+    dispatch_table::{may_publish, validate_frame_parameter_convention},
     env_flags::{self, Flag},
 };
 
@@ -198,6 +198,28 @@ impl Edge {
     }
 }
 
+/// The previous turn's cost is a scheduling hint, not a fresh loan.
+/// A physical Bind can also start in the final part of the window when
+/// its complete unchecked prefix (Bind, GetF and EXTRA) fits. After this
+/// prefix, constructor, projection and consumer independently guard their
+/// actual paths before any publication across a poll. Reserve enough fuel
+/// for the observed path and never extend a cancellable or GC window.
+#[inline]
+fn physical_window(state: &InterpreterState, left: u64, width: u64) -> bool {
+    if left >= width {
+        return true;
+    }
+    if left < 2 + super::EXTRA {
+        return false;
+    }
+    let start = state.global_instruction_count;
+    let Some(end) = start.checked_add(width) else {
+        return false;
+    };
+    (state.config.max_instructions == 0 || end <= state.config.max_instructions)
+        && may_publish(state, start, end)
+}
+
 // The dispatcher has charged and validated the first instruction. A failed
 // selection leaves that charge in place for the other executors.
 #[inline]
@@ -244,7 +266,7 @@ fn run_cycle(
     let mut left = remaining(state);
     let width = cost.max(2 + super::EXTRA);
     let turns = private_turns(state, width, left, false);
-    if turns == 0 {
+    if turns == 0 && !physical_window(state, left, width) {
         #[cfg(feature = "heap_census")]
         probe_at(state.pc(), state, id, "physical_window");
         return Ok(Some(step));
@@ -254,16 +276,19 @@ fn run_cycle(
         probe_at(state.pc(), state, id, "physical_link");
         return Ok(Some(step));
     };
-    if let Some((site, opcode)) = batch::run(state, &edge, slot, turns, cost, false)? {
+    if turns != 0
+        && let Some((site, opcode)) = batch::run(state, &edge, slot, turns, cost, false)?
+    {
         return Ok(Some((site, opcode, Ok(DispatchResult::Continue))));
     }
 
-    // Physical fallback always stays within the original poll window.
+    // No batch can start with zero reserved private turns. A physical
+    // continuation re-enters its selected producer on a fresh frame.
     // Only the selected producer and its successfully folded consumer can
     // return to this edge. No dispatch, callback, image swap or selection of
     // a different producer can occur between iterations. A changed path
     // hands the exact committed PC and charge back to the dispatcher.
-    while left >= width {
+    loop {
         let start = state.global_instruction_count;
         state.global_instruction_count += 1;
         #[cfg(feature = "heap_census")]
@@ -297,7 +322,12 @@ fn run_cycle(
         {
             break;
         }
-        left -= cost;
+        // A last turn may have committed a guarded suffix across a poll.
+        // Return to the dispatcher before another physical prefix starts.
+        left = left.saturating_sub(cost);
+        if !physical_window(state, left, width) {
+            break;
+        }
     }
     Ok(Some(step))
 }

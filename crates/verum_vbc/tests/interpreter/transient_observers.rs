@@ -1340,6 +1340,9 @@ fn guarded_observer_rereads_sources_and_declines_on_poll_or_limit() {
     let delta = 255 - moved.due;
     s.global_instruction_count += delta;
     moved.due += delta;
+    // The manually stepped fixture has no armed dispatcher deadline.
+    s.config.timeout_ms = 30_000;
+    s.dispatch_deadline = None;
     assert!(preview(s, &moved).is_none());
     moved.due -= delta;
     s.global_instruction_count = before;
@@ -1696,4 +1699,61 @@ fn observer_backedge_requires_headroom_before_overwriting_a_retired_slot() {
         assert_eq!(preview(s, &ticket).is_some(), spare == 2);
         assert_eq!(s.registers.get_generation_epoch(7), before);
     }
+}
+
+#[test]
+fn guarded_observer_polls_over_the_whole_staged_condition_only() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let mut vm = returning_observer(true);
+    let s = &mut vm.state;
+    s.global_instruction_count = 0;
+    let mut ticket = constructor(s, false);
+    let initial = preview(s, &ticket).unwrap();
+    let delta = 255 - ticket.due;
+    ticket.due += delta;
+    s.global_instruction_count += delta;
+    let end = initial.due + delta;
+    let original = (
+        s.pc(),
+        s.global_instruction_count,
+        s.heap.stats().total_allocs,
+    );
+    s.config.timeout_ms = 0;
+    assert_eq!(preview(s, &ticket).unwrap().due, end);
+    s.config.max_instructions = end - 1;
+    assert!(preview(s, &ticket).is_none());
+    s.config.max_instructions = end;
+    s.set_safepoint_gc_threshold(usize::MAX);
+    assert!(preview(s, &ticket).is_none());
+    s.set_safepoint_gc_threshold(0);
+    s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+    assert!(preview(s, &ticket).is_none());
+    s.config.cancel_flag = None;
+    s.dispatch_deadline = Some(std::time::Instant::now());
+    assert!(preview(s, &ticket).is_none());
+    s.dispatch_deadline = None;
+
+    // The bypass branch still executes the selection in the dispatcher.
+    // The ordinary projection cannot release the owner across this poll.
+    let parent = s.call_stack.parent().unwrap().reg_base;
+    s.registers.set(parent, Reg(1), Value::from_i64(1));
+    assert!(preview(s, &ticket).is_none());
+    assert!(ticket.commit(s, 255).is_none());
+    s.registers.set(parent, Reg(1), Value::from_i64(0));
+    assert_eq!(
+        original,
+        (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.stats().total_allocs
+        )
+    );
+    assert_eq!(preview(s, &ticket).unwrap().due, end);
+    s.set_pc(0);
+    s.global_instruction_count -= 1; // constructor dispatch charges the first step
+    let elided = s.heap.stats().elided_allocs;
+    assert!(matches!(step(s), DispatchResult::Continue));
+    assert_eq!(s.call_stack.depth(), 1);
+    assert_eq!(s.heap.stats().elided_allocs, elided + 1);
+    assert_eq!(s.global_instruction_count, end);
 }

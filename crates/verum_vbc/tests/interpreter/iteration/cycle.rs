@@ -570,3 +570,49 @@ fn committed_cursor_and_exact_resume_across_fuel_cancel_empty_and_late_read_faul
         compare(14, Loop::Stable, offset, 0);
     }
 }
+
+#[test]
+fn physical_backedge_rechecks_its_prefix_before_an_independently_guarded_suffix() {
+    use std::time::Instant;
+    // The second Bind and producer fit before the poll. Its indexed
+    // arithmetic and jump are guarded by their own publication checks.
+    for mode in [
+        "open", "short", "cancel", "gc", "unarmed", "expired", "prefix",
+    ] {
+        let mut vm = fixture(98, Loop::Stable);
+        let s = &mut vm.state;
+        let left = if mode == "prefix" {
+            1 + super::super::EXTRA
+        } else {
+            ROUND - 6
+        };
+        let start = 255 - ROUND - left;
+        s.global_instruction_count = start;
+        s.config.timeout_ms = 0;
+        s.config.max_instructions = start + 2 * ROUND;
+        match mode {
+            "short" => s.config.max_instructions -= 1,
+            "cancel" => s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false))),
+            "gc" => s.set_safepoint_gc_threshold(usize::MAX),
+            "unarmed" => s.config.timeout_ms = 30_000,
+            "expired" => s.dispatch_deadline = Some(Instant::now()),
+            _ => {}
+        }
+        enter_cycle(s);
+        let turns = if mode == "open" { 2 } else { 1 };
+        assert_eq!(s.global_instruction_count, start + turns * ROUND, "{mode}");
+        assert_eq!((s.pc(), s.call_stack.depth()), (0, 1), "{mode}");
+        let counter = s.get_reg(Reg(0));
+        let record = super::super::memory_collections::direct_record(s, counter).unwrap();
+        assert_eq!(
+            record.field(0).unwrap().try_as_i64(),
+            Some((turns * 2) as i64),
+            "{mode}"
+        );
+        assert_eq!(
+            s.get_reg(Reg(3)).bits(),
+            Value::from_f64(9.0).bits(),
+            "{mode}"
+        );
+    }
+}

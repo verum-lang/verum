@@ -102,18 +102,13 @@ impl Cache {
         image.set(owner, Value::unit());
         image.set(condition, Value::from_bool(false));
         image.set(projection, value);
-        let mut due = admission.stage_guard(
-            state,
-            base,
-            crate::interpreter::dispatch_table::POLL_MASK,
-            |reg, v| {
-                if reg == owner || reg.0 >= parent.reg_count {
-                    return None;
-                }
-                image.set(reg, v);
-                Some(())
-            },
-        )?;
+        let mut due = admission.stage_guard(state, base, |reg, v| {
+            if reg == owner || reg.0 >= parent.reg_count {
+                return None;
+            }
+            image.set(reg, v);
+            Some(())
+        })?;
         let mut calls = 0;
         let mut lanes = [Value::unit(); VALUES];
         for (n, block) in flow.blocks.iter().enumerate() {

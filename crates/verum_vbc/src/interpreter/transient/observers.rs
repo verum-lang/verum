@@ -157,13 +157,12 @@ impl ObserverAdmission<'_> {
         &self,
         state: &InterpreterState,
         base: u32,
-        poll_mask: u64,
         write: impl FnMut(super::Reg, super::Value) -> Maybe<()>,
     ) -> Maybe<u64> {
         let Some(guard) = self.guard else {
             return Some(self.due);
         };
-        guard.stage_fallthrough(state, base, self.payload, self.due, poll_mask, write)
+        guard.stage_fallthrough(state, base, self.payload, self.due, write)
     }
 }
 

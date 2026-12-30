@@ -217,8 +217,12 @@ impl Prefix {
         due: u64,
         poll_mask: u64,
     ) -> Maybe<()> {
-        self.discharged(state, base, payload, due, poll_mask)?
-            .then_some(())
+        // This return publishes only the projection. The dispatcher still
+        // owes the selection or branch that retires the real owner.
+        if due.checked_add(self.distance)? & !poll_mask != due & !poll_mask {
+            return None;
+        }
+        self.discharged(state, base, payload, due)?.then_some(())
     }
 
     // The projection cannot retire its owner by itself on the other arm.
@@ -230,10 +234,12 @@ impl Prefix {
         base: u32,
         payload: Value,
         due: u64,
-        poll_mask: u64,
         mut write: impl FnMut(Reg, Value) -> Maybe<()>,
     ) -> Maybe<u64> {
-        if self.discharged(state, base, Some(payload), due, poll_mask)? {
+        // Here the prefix is staged, not handed to the dispatcher. Only
+        // the enclosing graph can publish, after may_publish covers the
+        // whole interval from the constructor through the last observer.
+        if self.discharged(state, base, Some(payload), due)? {
             return None;
         }
         let Obligation::Bypass {
@@ -257,7 +263,7 @@ impl Prefix {
     }
 
     /// Some(true) discharges the normal proof. Some(false) denotes only a
-    /// checked fallthrough. Unknown inputs and poll or budget misses never
+    /// checked fallthrough. Unknown inputs and budget misses never
     /// constitute evidence for either arm.
     #[inline]
     fn discharged(
@@ -266,11 +272,7 @@ impl Prefix {
         base: u32,
         payload: Maybe<Value>,
         due: u64,
-        poll_mask: u64,
     ) -> Maybe<bool> {
-        // No crossing a stop between the projection and the selection or
-        // branch that normally retires the owner. In particular a fuel stop must leave
-        // the same materialized owner live in the same slot.
         let end = due.checked_add(self.distance)?;
         if matches!(
             self.obligation,
@@ -278,8 +280,7 @@ impl Prefix {
                 confirmed: false,
                 ..
             }
-        ) || end & !poll_mask != due & !poll_mask
-            || (state.config.max_instructions != 0 && end > state.config.max_instructions)
+        ) || (state.config.max_instructions != 0 && end > state.config.max_instructions)
             || state.pending_call_witness.is_some()
             || state.pending_deref_receiver.is_some()
             || state.method_profile.is_some()
