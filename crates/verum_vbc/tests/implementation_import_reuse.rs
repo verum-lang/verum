@@ -161,3 +161,76 @@ fn a_shared_image_edit_cannot_change_or_authorize_the_original() {
     assert!(std::sync::Arc::ptr_eq(&original_tree, &syntax(&original)));
     assert_eq!(verum_vbc::serialize::serialize_module(&original).unwrap(), snapshot);
 }
+
+#[test]
+fn wire_constructors_bind_in_each_consumers_local_type_space() {
+    use verum_vbc::TypeRef;
+
+    let source = Parser::new(
+        "module api;
+         public type Extra is { code: Int };
+         public type Packet<T> is { value: T };
+         public type TokenId is (Int);
+         public type TokenPair is (Int, Bool);
+         public type TokenReady is ();",
+    )
+    .parse_module()
+    .unwrap();
+    let mut provider = VbcCodegen::with_config(CodegenConfig::new("api"));
+    let image = wire(&provider.compile_module(&source).unwrap());
+    let frozen = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let mut first_id = None;
+    for index in 0..96 {
+        // Alternate a preceding dependency. Caching the first consumer's bindings
+        // would return the wrong numeric type even with identical source bytes.
+        let (mount, param) = if index % 2 == 0 {
+            ("", "")
+        } else {
+            ("mount api.Extra;", "extra: Extra, ")
+        };
+        let owner = format!("consumer{index}");
+        let text = format!(
+            "module {owner}; {mount}
+             mount api.{{Packet, TokenId, TokenPair, TokenReady}};
+             public fn read_packet({param}p: Packet<Int>, t: TokenId, q: TokenPair, s: TokenReady) -> Int {{ p.value }}"
+        );
+        let ast = Parser::new(&text).parse_module().unwrap();
+        let mut target = VbcCodegen::with_config(CodegenConfig::new(owner.as_str()));
+        // No function registry is seeded. Constructor evidence comes from the wire.
+        target
+            .import_owned_bootstrap_nominal_dependencies_with_resolver(
+                &[(owner.as_str(), &ast)],
+                &[&image],
+                |_| None,
+            )
+            .unwrap();
+        let bindings = target.export_functions();
+        let imported = target.finalize_module_from_state().unwrap();
+        assert!(imported.types.iter().any(|ty| imported.get_string(ty.name) == Some("Packet")));
+        assert!(!bindings.contains_key("api.Packet"));
+        assert!(!bindings.contains_key("Packet"));
+        for (name, arity, transparent) in [
+            ("TokenId", 1, true),
+            ("TokenPair", 2, false),
+            ("TokenReady", 0, false),
+        ] {
+            let ty = imported
+                .types
+                .iter()
+                .find(|ty| imported.get_string(ty.name) == Some(name))
+                .expect("the provider's declaration must be imported");
+            let canonical = format!("api.{name}");
+            for key in [canonical.as_str(), name] {
+                let constructor = &bindings[key];
+                assert_eq!(constructor.param_count, arity);
+                assert_eq!(constructor.is_transparent_wrapper, transparent);
+                assert_eq!(constructor.return_type, Some(TypeRef::Concrete(ty.id)));
+            }
+            if name == "TokenId" {
+                let baseline = *first_id.get_or_insert(ty.id);
+                assert_eq!(ty.id == baseline, index % 2 == 0);
+            }
+        }
+    }
+    assert_eq!(verum_vbc::serialize::serialize_module(&image).unwrap(), frozen);
+}

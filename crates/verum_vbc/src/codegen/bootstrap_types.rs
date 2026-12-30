@@ -1428,11 +1428,14 @@ impl VbcCodegen {
             // to this consumer's remapped `TypeId` rather than a producer-pool
             // `TypeId` or a missing `global_function_registry` entry across a
             // cycle. Mirrors `archive_ctx_loader::register_nominal_constructors`.
-            if let Some(local_desc) = self.type_by_id(local).cloned()
-                && local_desc.exports_value_constructor()
+            // Borrow only the type table. Constructor registration mutates the
+            // context, leaving the validated descriptor and its syntax in place.
+            if let Some(slot) = self.type_index_of(local)
+                && self.types[slot].exports_value_constructor()
             {
+                let local_desc = &self.types[slot];
                 let info = FunctionInfo::for_nominal_constructor(
-                    &local_desc,
+                    local_desc,
                     Text::from(key.as_str()),
                     |id| self.ctx.strings.get(id.0 as usize).map(String::as_str),
                 );
