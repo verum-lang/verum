@@ -77,17 +77,22 @@ pub struct Context {
 /// body. It cannot authorize a proof for another implementation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InputDomain {
+    /// Ordered parameter names and types, declared result and verification
+    /// semantics. Independent of the body, source offsets and requirements.
+    pub signature_id: Text,
+    /// Signature and ordered premise IDs, including an empty premise list.
     pub id: Text,
     /// One ID per requires clause, in declaration order, including duplicates.
     pub premise_ids: List<Text>,
 }
 
 impl InputDomain {
-    fn from_context(context: &Context) -> Result<Self> {
+    fn from_context(schema: &str, context: &Context) -> Result<Self> {
         // Hash the parameter telescope once, independently of source offsets.
         // Each premise remains identifiable if another clause is edited.
-        let signature = digest(&(
-            "verum-int-signature/1",
+        let signature_id = digest(&(
+            "verum-plan-signature/1",
+            schema,
             &context.owner.declaration,
             &context.parameters,
             context.result_type,
@@ -99,14 +104,14 @@ impl InputDomain {
         let mut premise_ids = List::new();
         for (index, premise) in context.requires.iter().enumerate() {
             premise_ids.push(digest(&(
-                "verum-int-requires/1",
-                &signature,
+                "verum-plan-requires/1",
+                &signature_id,
                 index,
                 &premise.postfix,
             ))?);
         }
-        let id = digest(&("verum-int-input/1", signature, &premise_ids))?;
-        Ok(Self { id, premise_ids })
+        let id = digest(&("verum-plan-input/1", &signature_id, &premise_ids))?;
+        Ok(Self { signature_id, id, premise_ids })
     }
 }
 
@@ -114,10 +119,9 @@ impl InputDomain {
 pub struct Plan {
     pub schema: &'static str,
     pub context: Context,
-    /// Exact ordered input restrictions of the Int preflight, independent
-    /// of the implementation. Never a cache key for proving a postcondition.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_domain: verum_common::Maybe<InputDomain>,
+    /// Required for every result type, even without requires clauses.
+    /// Never a cache key for proving a postcondition.
+    pub input_domain: InputDomain,
     pub ensures: List<Slot>,
 }
 
@@ -362,10 +366,11 @@ impl<'a> Planner<'a> {
             )?,
             parameters: params,
         };
-        let (schema, input_domain) = match result_type {
-            Primitive::Bool => ("verum-guard-plan/1", None),
-            Primitive::Int => ("verum-int-plan/1", Some(InputDomain::from_context(&context)?)),
+        let schema = match result_type {
+            Primitive::Bool => "verum-guard-plan/2",
+            Primitive::Int => "verum-int-plan/2",
         };
+        let input_domain = InputDomain::from_context(schema, &context)?;
         let context_id = digest(&(schema, &context))?;
         let mut ensures = List::new();
         for (index, clause) in f.ensures.iter().enumerate() {

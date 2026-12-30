@@ -83,7 +83,7 @@ impl FilePlan {
             return Err(Error::Missing);
         }
         Ok(Self {
-            schema: "verum-file-plan/1",
+            schema: "verum-file-plan/2",
             source_sha256: planner.source_sha256,
             whole_file,
             declarations,

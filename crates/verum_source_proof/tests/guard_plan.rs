@@ -254,6 +254,8 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
 
 #[path = "guard_plan/deadline.rs"]
 mod deadline;
+#[path = "guard_plan/domain.rs"]
+mod domain;
 #[path = "guard_plan/file.rs"]
 mod file;
 
@@ -317,7 +319,7 @@ fn renew_deadline_domain_and_body_are_independent_before_dispatch() {
             assert_eq!(build(&source, owner), Err(Error::WrongType));
             assert_eq!(extract(&source, owner, 1), Err(Error::WrongType));
             let plan = build_integer(&source, owner).unwrap();
-            assert_eq!(plan.schema, "verum-int-plan/1");
+            assert_eq!(plan.schema, "verum-int-plan/2");
             assert_eq!(plan.context.result_type, Primitive::Int);
             assert_eq!(plan.context.arithmetic, "source_int_unresolved");
             let variables = [
@@ -339,7 +341,7 @@ fn renew_deadline_domain_and_body_are_independent_before_dispatch() {
             assert_eq!(clause.index, 1);
             assert_eq!(clause.conjuncts.len(), 1);
             assert_eq!(clause.conjuncts[0].formula.postfix, expected_denial);
-            assert!(plan.input_domain.is_some());
+            assert_eq!(plan.input_domain.premise_ids.len(), 1);
             approved.push((narrow, inclusive, source, plan));
         }
     }
@@ -381,7 +383,7 @@ fn premise_ids_bind_order_and_type_without_folding_duplicate_clauses() {
         "requires cur_fence >= 0\n    requires cur_fence >= 0",
     );
     let baseline = build_integer(&repeated, owner).unwrap();
-    let original = baseline.input_domain.as_ref().unwrap();
+    let original = &baseline.input_domain;
     assert_eq!(original.premise_ids.len(), 2);
     assert_ne!(original.premise_ids[0], original.premise_ids[1]);
     let changed = repeated.replace(
@@ -389,7 +391,7 @@ fn premise_ids_bind_order_and_type_without_folding_duplicate_clauses() {
         "requires cur_fence >= 0\n    requires cur_fence > 0",
     );
     let revised = build_integer(&changed, owner).unwrap();
-    let other = revised.input_domain.as_ref().unwrap();
+    let other = &revised.input_domain;
     assert_ne!(original.id, other.id);
     assert_eq!(original.premise_ids[0], other.premise_ids[0]);
     assert_ne!(original.premise_ids[1], other.premise_ids[1]);
@@ -413,11 +415,11 @@ fn full_inventory_checks_the_header_even_if_all_postconditions_were_copied() {
     let reported = build_integer(SOURCE, owner).unwrap();
     approved.check_inventory(SOURCE, &reported).unwrap();
     let mut no_domain = reported.clone();
-    no_domain.input_domain = None;
+    no_domain.input_domain.premise_ids.clear();
     let mut false_mode = reported.clone();
     false_mode.context.arithmetic = "mathematical_int";
     let mut false_schema = reported.clone();
-    false_schema.schema = "verum-guard-plan/1";
+    false_schema.schema = "verum-int-plan/1";
     for copy in [no_domain, false_mode, false_schema] {
         assert_eq!(approved.ensures, copy.ensures);
         assert_eq!(approved.check_inventory(SOURCE, &copy), Err(Error::ChangedContext));

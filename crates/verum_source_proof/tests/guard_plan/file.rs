@@ -69,8 +69,8 @@ fn four_matching_functions_cannot_close_a_five_declaration_file() {
         full.check_inventory(&format!("{SOURCE}\n"), reply.as_slice()),
         Err(CoverageError::ChangedSource),
     );
-    // Fully preserved labels and postconditions with a missing input contract.
-    reply[1].input_domain = None;
+    // Fully preserved labels and postconditions with a missing input premise.
+    reply[1].input_domain.premise_ids.clear();
     assert_eq!(
         full.check_inventory(SOURCE, reply.as_slice()),
         Err(CoverageError::ChangedPlan("renew_deadline".into())),
