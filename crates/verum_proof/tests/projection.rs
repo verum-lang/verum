@@ -230,3 +230,79 @@ fn only_the_reviewed_root_reaches_the_supervised_kernel() {
     assert_eq!(invalid.outcome, ReplayOutcome::Inconclusive);
     assert_eq!(invalid.diagnostic.unwrap().code, "invalid_limits");
 }
+
+#[test]
+fn argument_domain_result_type_and_statement_have_distinct_rejections() {
+    // D : U, a b : D, P F : U, n : (a=b -> F), h : ((a=b) × P).
+    // Approve F independently. The same context also supports a proof of P.
+    let v = T::var;
+    let closed = |conclusion: T| {
+        [
+            T::universe(0),
+            v(0),
+            v(1),
+            T::universe(0),
+            T::universe(0),
+            T::pi(T::id_ty(v(4), v(3), v(2)), v(1)),
+            T::sigma(T::id_ty(v(5), v(4), v(3)), v(3)),
+        ]
+        .into_iter()
+        .rev()
+        .fold(conclusion, |codomain, domain| T::pi(domain, codomain))
+    };
+    let p = Projection {
+        values: 2,
+        propositions: 1,
+        premises: &[],
+        denied: (0, 1),
+        conjunction: &[Equal(0, 1), Proposition(0)],
+    };
+    let approved = closed(v(2));
+    let alternative = closed(v(3));
+    assert_eq!(p.statement().unwrap(), approved);
+    let mut candidate = p.produce().unwrap();
+    let positive = encode(&candidate);
+    let good = p.replay(&positive).unwrap();
+    assert!(good.is_consistent() && good.accepted);
+
+    // n(fst(h)) : F. Replacing fst by snd mismatches the domain of n.
+    *leaf(&mut candidate.certificate.term) = T::app(v(1), T::snd(v(0)));
+    let wrong_argument = encode(&candidate);
+    // snd(h) itself is well typed. It inhabits P, not the approved F.
+    *leaf(&mut candidate.certificate.term) = T::snd(v(0));
+    let wrong_result = encode(&candidate);
+    candidate.statement = alternative.clone();
+    candidate.certificate.claimed_type = alternative;
+    let other_valid = encode(&candidate);
+    let other = admission::replay(&other_valid);
+    assert!(other.is_consistent() && other.accepted);
+
+    for (bytes, stage, code) in [
+        (wrong_argument, "substitution", "domain_mismatch"),
+        (wrong_result, "substitution", "type_mismatch"),
+        (other_valid, "statement", "projection_mismatch"),
+    ] {
+        let exact = |r: &admission::Report| {
+            assert!(r.is_consistent() && !r.accepted, "{r:?}");
+            assert_eq!(r.outcome, ReplayOutcome::Rejected);
+            assert_eq!(r.profile, admission::PROFILE);
+            assert_eq!(r.checker, admission::checker_identity());
+            let d = r.diagnostic.as_ref().unwrap();
+            assert_eq!((d.stage.as_str(), d.code.as_str()), (stage, code));
+        };
+        let direct = p.replay(&bytes).unwrap();
+        exact(&direct);
+        assert!(direct.worker.is_none());
+        #[cfg(feature = "process")]
+        {
+            let worker = std::path::Path::new(env!("CARGO_BIN_EXE_verum-proof"));
+            let report = p.replay_supervised(worker, &bytes, Default::default()).unwrap();
+            exact(&report);
+            if stage == "statement" {
+                assert!(report.worker.is_none());
+            } else {
+                assert!(report.worker.unwrap().installed.is_some());
+            }
+        }
+    }
+}
