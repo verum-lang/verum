@@ -18,6 +18,8 @@ pub(super) struct Contract {
     calls: List<Edge>,
     appends: List<(FunctionId, u16, Reg, Reg)>,
     cleanups: List<(FunctionId, u16, Reg)>,
+    published: List<(u16, Reg)>,
+    shared_slots: Maybe<u64>,
 }
 
 impl Contract {
@@ -32,6 +34,8 @@ impl Contract {
             calls: List::new(),
             appends: List::new(),
             cleanups: List::new(),
+            published: List::new(),
+            shared_slots: None,
         })
     }
 
@@ -55,8 +59,105 @@ impl Contract {
         let edge = (end, f.id, step.args?, step.writes?);
         if !self.calls.contains(&edge) {
             self.calls.push(edge);
+            if result == Fact::Table {
+                self.published.push((end, step.writes?));
+            }
         }
         Some(result)
+    }
+
+    // Optional stronger proof for retiring a borrowed table itself.
+    // A shared address may be copied into a direct reader's arguments.
+    // Every such reader has the same closed proof, with a SharedTable
+    // input usable only for indexed integer reads. Its frame selection
+    // and the owner's eventual detach are separate dynamic obligations.
+    fn shared_table(
+        &self,
+        body: &Body<'_>,
+        ops: &[(Transfer, u16)],
+        rows: &[Maybe<Row>],
+    ) -> Maybe<u64> {
+        let &[(publish, dst)] = self.published.as_slice() else {
+            return None;
+        };
+        let start = body.index(usize::from(publish))?;
+        let mut slots = 1u64 << dst.0;
+        let mut drops = List::new();
+        let mut shared = false;
+        body.walk_edges(start, false, None, |step| {
+            let i = body.index(step.pc)?;
+            let row = rows.get(i)?.as_ref()?;
+            // Includes a second execution of the original publisher, even
+            // through a backedge. No new loan may replace a revoked one.
+            if step.writes == Some(dst)
+                || step
+                    .reads
+                    .iter()
+                    .flatten()
+                    .any(|r| row[usize::from(r.0)] == Fact::Unknown)
+            {
+                return None;
+            }
+            match ops[i].0 {
+                Transfer::Bytes | Transfer::Generic(_) | Transfer::Method => return None,
+                Transfer::Direct(_) => {
+                    let args = step.args?;
+                    let first = usize::from(args.start.0);
+                    if !row
+                        .get(first..first + usize::from(args.count))?
+                        .contains(&Fact::SharedTable)
+                    {
+                        return None;
+                    }
+                    shared = true;
+                }
+                Transfer::DropAggregate(_) => {
+                    let src = step.reads[0]?;
+                    if row[usize::from(src.0)] != Fact::Table {
+                        return None;
+                    }
+                    drops.push(i);
+                }
+                Transfer::BorrowTable | Transfer::Copy => {
+                    let src = step.reads[0]?;
+                    if matches!(row[usize::from(src.0)], Fact::Table | Fact::SharedTable) {
+                        slots |= 1u64 << step.writes?.0;
+                    }
+                }
+                _ => {}
+            }
+            Some(true)
+        })?;
+        if !shared || drops.is_empty() {
+            return None;
+        }
+        // The regular proof forgets killed facts. Keep the entire union
+        // of owner and address slots here, including dead copies at joins.
+        // A rethrow handler may repeat the typed drop of its cleared slot.
+        let binding = body.steps[drops[0]].reads[0]?;
+        let inside = |r: Reg| slots & (1u64 << r.0) != 0;
+        body.walk_from(drops, true, None, |step| {
+            if step.args.is_some() || step.writes.is_some_and(inside) {
+                return None;
+            }
+            if step.reads.iter().flatten().copied().any(inside)
+                && !(matches!(ops[body.index(step.pc)?].0, Transfer::DropAggregate(_))
+                    && step.reads[0] == Some(binding))
+            {
+                return None;
+            }
+            Some(true)
+        })?;
+        Some(slots)
+    }
+
+    pub(super) fn record_table(
+        &mut self,
+        body: &Body<'_>,
+        ops: &[(Transfer, u16)],
+        rows: &[Maybe<Row>],
+    ) {
+        self.shared_slots = self.shared_table(body, ops, rows);
     }
 
     // A slot borrowed as a table must never subsequently hold a view.
@@ -234,6 +335,14 @@ impl Contract {
 }
 
 impl ViewPlan {
+    pub fn issued_table(&self, pc: u32, dst: Reg) -> Maybe<u64> {
+        let contract = self.closed.as_ref()?;
+        let &[(publish, output)] = contract.published.as_slice() else {
+            return None;
+        };
+        (u32::from(publish) == pc && dst == output).then_some(contract.shared_slots?)
+    }
+
     pub fn returns_sum(&self) -> bool {
         self.closed.is_some()
     }

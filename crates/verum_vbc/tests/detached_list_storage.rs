@@ -1,12 +1,14 @@
 //! Only a sealed producer, consumer and completed owning destructor may
 //! retire the managed backing. All bytecode runs on both dispatch paths.
-use verum_common::List;
+use verum_common::{List, Maybe};
 #[path = "detached_list_storage/indexed.rs"]
 mod indexed;
 #[path = "detached_list_storage/last_reader.rs"]
 mod last_reader;
 #[path = "detached_list_storage/loans.rs"]
 mod loans;
+#[path = "detached_list_storage/revoke.rs"]
+mod revoke;
 #[path = "detached_list_storage/previous.rs"]
 mod previous;
 #[path = "detached_list_storage/multiple.rs"]
@@ -143,10 +145,10 @@ fn append(m: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
 }
 
 fn fixture(mode: Mode, verified: bool) -> Interpreter {
-    build(mode, verified, false)
+    build(mode, verified, None)
 }
 
-fn build(mode: Mode, verified: bool, byte_reader: bool) -> Interpreter {
+fn build(mode: Mode, verified: bool, byte_reader: Maybe<loans::Case>) -> Interpreter {
     let mut m = VbcModule::new("core.collections.list".into());
     let owner = TypeRef::Instantiated {
         base: TypeId(7001),
@@ -163,7 +165,7 @@ fn build(mode: Mode, verified: bool, byte_reader: bool) -> Interpreter {
         id: TypeParamId(0),
         ..Default::default()
     });
-    if byte_reader {
+    if byte_reader.is_some() {
         descriptor.origin_module = Some(m.intern_string("core.collections.list"));
     }
     m.types.push(descriptor);
@@ -631,8 +633,8 @@ fn build(mode: Mode, verified: bool, byte_reader: bool) -> Interpreter {
             offset: 1 - ops.len() as i32,
         });
     }
-    if byte_reader {
-        loans::install(&mut m, caller, &owner);
+    if let Some(case) = byte_reader {
+        loans::install(&mut m, caller, &owner, case);
     } else if let Mode::Last(case) = mode {
         last_reader::install(&mut m, caller, &owner, case);
     } else if let Mode::Indexed(case) = mode {
@@ -773,6 +775,9 @@ fn build(mode: Mode, verified: bool, byte_reader: bool) -> Interpreter {
     });
     body.push(I::Ret { value: Reg(2) });
     append(&mut m, leaf, &body);
+    if let Some(case) = byte_reader {
+        loans::reader(&mut m, &owner, case);
+    }
     if let Mode::Last(last_reader::Case::UncachedDirect)
     | Mode::Indexed(_)
     | Mode::Entry(Entry::DirectFrame | Entry::CachedFrame | Entry::DirectAlias) = mode

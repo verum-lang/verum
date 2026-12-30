@@ -162,9 +162,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn finish_direct_frame(&mut self, depth: usize, selected: bool) {
-        if depth == 1 {
-            self.detach.confirm_direct(selected);
-        }
+        self.detach.confirm_direct(depth, selected, &self.views);
         self.direct_append_frame(depth, selected);
     }
 

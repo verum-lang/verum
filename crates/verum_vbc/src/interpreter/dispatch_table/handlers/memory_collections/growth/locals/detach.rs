@@ -234,6 +234,9 @@ struct Grant {
     // A disjoint scalar reader can suspend its own proof across this
     // particular cleanup. Losing the grant loses the loan as well.
     loan: Maybe<super::byte_views::Window>,
+    // An owner lent to a direct reader requires a live byte-view proof
+    // from this exact publication until the matching typed cleanup.
+    publication: Maybe<u32>,
 }
 
 pub(super) struct LastBuffer {
@@ -277,6 +280,7 @@ impl LastBuffer {
             phase: Phase::Caller,
             pending: Pending::None,
             loan: None,
+            publication: None,
         })
     }
 }
@@ -334,17 +338,50 @@ impl Detach {
             || depth == 1 && !self.entries.is_empty()
     }
 
-    // Only sealed entries have checked the complete explicit argument
-    // range at every post-publication call. Suspend those permissions
-    // while decoding a cold site. Ordinary grants still end on a miss.
+    // Sealed entries and closed readers require confirmation of the
+    // selected frame on both hits and misses. Other grants end on a miss.
     pub(super) fn begin_direct(&mut self, depth: usize, cached: bool) {
-        if !cached {
+        if let Some(g) = &mut self.grant
+            && g.publication.is_some()
+            && g.depth == depth
+            && g.phase == Phase::Caller
+        {
+            if g.pending == Pending::None {
+                g.pending = Pending::Direct;
+            } else {
+                self.grant = None;
+            }
+        } else if !cached {
             self.grant = None;
         }
         self.suspend_entries(depth, Pending::Direct);
     }
 
-    pub(super) fn confirm_direct(&mut self, selected: bool) {
+    pub(super) fn confirm_direct(
+        &mut self,
+        depth: usize,
+        selected: bool,
+        views: &super::byte_views::Views,
+    ) {
+        // selected_reader already revoked the loan on any difference in
+        // callee, argument range, result slot or continuation.
+        if let Some(g) = &mut self.grant
+            && let Some(pc) = g.publication
+            && g.depth == depth
+            && g.phase == Phase::Caller
+        {
+            if g.pending == Pending::Direct
+                && selected
+                && views.issued_table(depth, g.caller, pc, g.output).is_some()
+            {
+                g.pending = Pending::None;
+            } else {
+                self.grant = None;
+            }
+        }
+        if depth != 1 {
+            return;
+        }
         self.entries.retain_mut(|entry| {
             if !selected || entry.pending != Pending::Direct {
                 return false;
@@ -372,7 +409,9 @@ impl Detach {
             if g.phase == Phase::Caller && depth != g.depth {
                 return;
             }
-            if g.pending != Pending::None || (g.phase == Phase::Caller && !plain) {
+            if g.pending != Pending::None
+                || (g.phase == Phase::Caller && (!plain || g.publication.is_some()))
+            {
                 self.cancel();
             } else {
                 g.pending = if g.phase == Phase::Caller && !g.slots.has_plain_arguments {
@@ -507,7 +546,24 @@ impl Locals {
         let index = cache.slot(p.function.0 ^ p.pc.rotate_left(5), key, || {
             DetachedSlots::prove(&state.module, p.function, p.pc, root)
         })?;
-        let slots = *cache.selected(index)?.1;
+        let (slots, publication) = if let Some((_, slots)) = cache.selected(index) {
+            (*slots, None)
+        } else {
+            // Ref can reborrow through an earlier data dereference instead
+            // of referring to the table slot. The closed reader proves only
+            // slot loans. No new Deref is admitted after this publication.
+            if state.cbgr_deref_source.is_some() {
+                return None;
+            }
+            // Never cache a permission that depends on a particular loan.
+            let depth = state.call_stack.depth().checked_sub(1)?;
+            let mask = state
+                .transient
+                .local_lists
+                .views
+                .issued_table(depth, p.function, p.pc, root)?;
+            (DetachedSlots::from_table(mask, root)?, Some(p.pc))
+        };
         if slots.requires_entry
             && (state.call_stack.depth() != 2
                 || p.reg_base != 0
@@ -555,6 +611,7 @@ impl Locals {
             phase: Phase::Caller,
             pending: Pending::None,
             loan: None,
+            publication,
         };
         grant.header(state, result, count)?;
         if slots.requires_entry {
@@ -881,12 +938,21 @@ impl Locals {
             // The reader independently verifies the exact exit, table
             // operand and every successful scalar append. A type annotation
             // alone cannot certify that the cleanup is disjoint.
+            let views = &mut state.transient.local_lists.views;
+            if let Some(pc) = g.publication
+                && views
+                    .issued_table(g.depth, g.caller, pc, g.output)
+                    .is_none()
+            {
+                return;
+            }
             if matches!(element, crate::TypeRef::Concrete(crate::TypeId::INT))
                 && state.current_exception.is_none()
             {
-                g.loan = state.transient.local_lists.views.take_cleanup(
-                    g.depth, g.base, g.caller, f.pc, src,
-                );
+                g.loan = views.take_cleanup(g.depth, g.base, g.caller, f.pc, src);
+            }
+            if g.publication.is_some() && g.loan.is_none() {
+                return;
             }
             g.phase = Phase::Armed;
             state.transient.local_lists.detach.grant = Some(g);

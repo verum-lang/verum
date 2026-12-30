@@ -34,6 +34,14 @@ pub(in crate::interpreter) struct DetachedSlots {
 impl DetachedSlots {
     pub const LIMIT: usize = WORDS * WORD_BITS;
 
+    // A closed reader reports all owner and address slots together. This
+    // mask is usable only while that reader's dynamic loan remains active.
+    pub fn from_table(mask: u64, root: Reg) -> Maybe<Self> {
+        let mut slots = Self::default();
+        slots.words[0] = mask;
+        (usize::from(root.0) < WORD_BITS && slots.contains(root)).then_some(slots)
+    }
+
     pub fn intersects(&self, other: &Self) -> bool {
         self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
     }

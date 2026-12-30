@@ -697,6 +697,9 @@ impl ViewPlan {
         if scanning {
             return returned.then_some(());
         }
+        if let Some(contract) = &mut plan.closed {
+            contract.record_table(&body, &ops, &rows);
+        }
         if lender && plan.loan.is_none() {
             return None;
         }

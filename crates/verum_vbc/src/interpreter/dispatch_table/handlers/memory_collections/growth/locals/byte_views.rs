@@ -241,6 +241,27 @@ impl Window {
 }
 
 impl Views {
+    pub(super) fn issued_table(
+        &self,
+        depth: usize,
+        caller: FunctionId,
+        publish: u32,
+        dst: Reg,
+    ) -> Maybe<u64> {
+        let (root, _, index) = self.current.active?;
+        let (id, Some(plan)) = self.plans.get(index)? else {
+            return None;
+        };
+        if root != depth
+            || caller != *id
+            || self.awaiting_method != 0
+            || self.parked.active.is_some()
+        {
+            return None;
+        }
+        plan.issued_table(publish, dst)
+    }
+
     pub(super) fn take_cleanup(
         &mut self,
         depth: usize,
