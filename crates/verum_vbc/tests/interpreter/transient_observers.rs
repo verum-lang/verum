@@ -62,6 +62,17 @@ fn observer_with_moves(
     jump_on: Maybe<bool>,
     reuse: bool,
 ) -> Interpreter {
+    observer_program_with_return(branch, nested, retire, jump_on, reuse, false)
+}
+
+fn observer_program_with_return(
+    branch: Maybe<CompareOp>,
+    nested: bool,
+    retire: bool,
+    jump_on: Maybe<bool>,
+    reuse: bool,
+    repeat: bool,
+) -> Interpreter {
     assert!(!reuse || jump_on == Some(true));
     assert!(jump_on.is_none() || !retire);
     let mut m = VbcModule::new("project".into());
@@ -331,6 +342,69 @@ fn observer_with_moves(
                 offset: -11,
             },
         );
+    }
+    if repeat {
+        // Keep the old threshold in R6. The first turn returns to the
+        // producer and the next one must leave through the early Ret.
+        assert!(!reuse && !retire && !nested && branch.is_none());
+        for op in ops.iter_mut().skip(9) {
+            match op {
+                I::GetE { dst, .. } => *dst = Reg(10),
+                I::BinaryF { a, b, .. } => {
+                    *a = Reg(10);
+                    if *b == Reg(6) {
+                        *b = Reg(10);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let last = ops.len() - 2;
+        let _ = ops.splice(
+            last..last + 1,
+            [
+                I::CmpF {
+                    op: CompareOp::Gt,
+                    dst: Reg(3),
+                    a: Reg(9),
+                    b: Reg(6),
+                },
+                I::DropTyped {
+                    src: Reg(7),
+                    type_ref: FLOAT,
+                },
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 2,
+                },
+                I::Ret { value: Reg(9) },
+                I::Mov {
+                    dst: Reg(6),
+                    src: Reg(9),
+                },
+                I::LoadUnit { dst: Reg(8) },
+                I::Jmp { offset: 2 },
+                I::LoadUnit { dst: Reg(8) },
+                I::Mov {
+                    dst: Reg(7),
+                    src: Reg(8),
+                },
+                I::Jmp {
+                    offset: 4 - (last as i32 + 9),
+                },
+            ],
+        );
+        let end = ops.len() as i32 - 1;
+        ops[6] = I::JmpIf {
+            cond: Reg(3),
+            offset: end - 6,
+        };
+        if jump_on == Some(true) {
+            ops[10] = I::JmpIf {
+                cond: Reg(3),
+                offset: end - 10,
+            };
+        }
     }
     add(&mut m, main, &ops);
     let mut produce = FunctionDescriptor::new(m.intern_string("produce"));
@@ -1471,5 +1545,155 @@ fn guarded_observer_mov_retains_the_old_input_after_both_sources_are_overwritten
                 b.registers.get_generation_epoch(u32::from(r))
             );
         }
+    }
+}
+
+fn returning_observer(single: bool) -> Interpreter {
+    observer_program_with_return(None, false, false, single.then_some(true), false, true)
+}
+
+#[test]
+fn observer_backedge_matches_dispatch_including_retired_slot_and_next_exit() {
+    for single in [false, true] {
+        let mut direct = returning_observer(single);
+        let mut physical = returning_observer(single);
+        let a = &mut direct.state;
+        let b = &mut physical.state;
+        for state in [&mut *a, &mut *b] {
+            state.global_instruction_count = 0;
+            before_make(state, false);
+        }
+        let initial = a.global_instruction_count;
+        let mut pc = 0;
+        for _ in 0..4 {
+            decode_instruction(&a.module.bytecode, &mut pc).unwrap();
+        }
+        let before = a.heap.stats().elided_allocs;
+        let original_epoch = a.registers.get_generation(7);
+        assert!(matches!(step(a), DispatchResult::Continue));
+        assert_eq!(a.pc() as usize, pc);
+        assert_eq!(a.heap.stats().elided_allocs, before + 1);
+        assert_eq!(a.registers.get_generation(7), original_epoch + 1);
+        assert!(a.get_reg(Reg(7)).is_unit());
+        assert_eq!(
+            a.global_instruction_count - initial,
+            if single { 23 } else { 26 }
+        );
+        // Force the real producer. The ordinary watched method path
+        // finishes at its CallM and dispatches the suffix separately.
+        b.config.max_instructions = initial + 7;
+        assert!(matches!(step(b), DispatchResult::Continue));
+        assert_eq!(b.global_instruction_count, initial + 1);
+        b.config.max_instructions = 0;
+        while b.global_instruction_count < a.global_instruction_count {
+            assert!(matches!(step(b), DispatchResult::Continue));
+        }
+        assert_eq!(a.pc(), b.pc());
+        assert_eq!(a.global_instruction_count, b.global_instruction_count);
+        for slot in 1..WIDTH {
+            assert_eq!(a.get_reg(Reg(slot)).bits(), b.get_reg(Reg(slot)).bits());
+            assert_eq!(
+                a.registers.get_generation_epoch(slot.into()),
+                b.registers.get_generation_epoch(slot.into())
+            );
+        }
+        // The next comparison exits. Do not reuse the first turn's arm.
+        assert!(matches!(step(a), DispatchResult::Continue));
+        let before = a.global_instruction_count;
+        assert_eq!(a.call_stack.current().unwrap().function, FunctionId(1));
+        assert!(matches!(step(a), DispatchResult::Continue));
+        assert_eq!(a.global_instruction_count, before + 1);
+    }
+}
+
+#[test]
+fn observer_backedge_requires_budget_for_the_last_jump_before_publication() {
+    let mut vm = returning_observer(false);
+    let s = &mut vm.state;
+    s.global_instruction_count = 0;
+    let candidate = constructor(s, false);
+    let after = preview(s, &candidate).unwrap().due;
+    let before = (
+        s.pc(),
+        s.global_instruction_count,
+        s.registers.get_generation_epoch(7),
+    );
+    let allocations = s.heap.stats().total_allocs;
+    for limit in candidate.due..after {
+        s.config.max_instructions = limit;
+        assert!(preview(s, &candidate).is_none());
+        assert_eq!(
+            before,
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.registers.get_generation_epoch(7)
+            )
+        );
+        assert_eq!(allocations, s.heap.stats().total_allocs);
+    }
+    s.config.max_instructions = after;
+    assert_eq!(preview(s, &candidate).unwrap().due, after);
+}
+
+#[test]
+fn observer_backedge_polls_before_the_final_jump() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for single in [false, true] {
+        let mut vm = returning_observer(single);
+        let s = &mut vm.state;
+        s.global_instruction_count = 0;
+        let mut ticket = constructor(s, false);
+        let delta = 256 - preview(s, &ticket).unwrap().due;
+        s.global_instruction_count += delta;
+        ticket.due += delta;
+        // This manual step has no dispatch loop to arm the default
+        // timeout. An unarmed deadline must reject the crossing too.
+        s.config.timeout_ms = 30_000;
+        s.dispatch_deadline = None;
+        assert!(preview(s, &ticket).is_none());
+        s.config.timeout_ms = 0;
+        let before = (
+            s.pc(),
+            s.global_instruction_count,
+            s.registers.get_generation_epoch(7),
+        );
+        assert_eq!(preview(s, &ticket).unwrap().due, 256);
+        s.set_safepoint_gc_threshold(usize::MAX);
+        assert!(preview(s, &ticket).is_none());
+        s.set_safepoint_gc_threshold(0);
+        s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        assert!(preview(s, &ticket).is_none());
+        s.config.cancel_flag = None;
+        s.dispatch_deadline = Some(std::time::Instant::now());
+        assert!(preview(s, &ticket).is_none());
+        s.dispatch_deadline = None;
+        assert_eq!(preview(s, &ticket).unwrap().due, 256);
+        assert_eq!(
+            before,
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.registers.get_generation_epoch(7)
+            )
+        );
+    }
+}
+
+#[test]
+fn observer_backedge_requires_headroom_before_overwriting_a_retired_slot() {
+    use crate::interpreter::registers::GEN_MAX;
+
+    for spare in [1, 2] {
+        let mut vm = returning_observer(false);
+        let s = &mut vm.state;
+        s.registers.seed_observer_generation(7, GEN_MAX - spare);
+        s.global_instruction_count = 0;
+        let ticket = constructor(s, false);
+        let before = s.registers.get_generation_epoch(7);
+        assert_eq!(before.0, GEN_MAX - spare + 1);
+        assert_eq!(preview(s, &ticket).is_some(), spare == 2);
+        assert_eq!(s.registers.get_generation_epoch(7), before);
     }
 }

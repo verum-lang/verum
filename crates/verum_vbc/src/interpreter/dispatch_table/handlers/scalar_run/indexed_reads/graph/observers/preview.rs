@@ -23,6 +23,8 @@ pub(in crate::interpreter) struct ObserverImage {
     pub(in crate::interpreter) due: u64,
     #[cfg(feature = "heap_census")]
     probes: [Maybe<(u32, super::FunctionId)>; METHOD_LIMIT],
+    #[cfg(feature = "heap_census")]
+    backedge: Maybe<super::FunctionId>,
 }
 
 impl ObserverImage {
@@ -57,10 +59,17 @@ impl Cache {
         let parent = state.call_stack.parent()?;
         let producer = state.call_stack.current()?;
         let base = parent.reg_base;
+        let prefix = match flow.observer_backedge {
+            Some((n, pc)) if usize::from(n) < flow.blocks.len() && pc < flow.header => {
+                usize::from(n)
+            }
+            Some(_) => return None,
+            None => flow.blocks.len(),
+        };
         if obligations.is_empty()
             || obligations.len() > METHOD_LIMIT
-            || flow.blocks.len() < obligations.len()
-            || flow.blocks.len() >= 2 * obligations.len()
+            || prefix < obligations.len()
+            || prefix >= 2 * obligations.len()
             || flow.header != admission.start
             || usize::from(parent.reg_count) > WIDTH
             || base.checked_add(u32::from(parent.reg_count))? != producer.reg_base
@@ -82,6 +91,8 @@ impl Cache {
             written: 0,
             #[cfg(feature = "heap_census")]
             probes: [None; METHOD_LIMIT],
+            #[cfg(feature = "heap_census")]
+            backedge: None,
             drops: [0; WIDTH],
             increments: [0; CALLEE],
             width: 0,
@@ -135,6 +146,28 @@ impl Cache {
             }
             plan.evaluate_at(state, base, &mut lanes, None, ready, None)?;
             due = due.checked_add(u64::from(plan.steps))?;
+            // Read each retiring version before a later definition can
+            // replace its slot. A caller input not defined on the executed
+            // trace is never authority for a typed retirement.
+            for drop in &block.drops {
+                if drop.reg.0 >= parent.reg_count || drop.reg == owner {
+                    return None;
+                }
+                let v = match drop.source {
+                    Some(id) if usize::from(id) < plan.values.len() => lanes[usize::from(id)],
+                    None if image.written & (1 << drop.reg.0) != 0 => {
+                        image.slots[usize::from(drop.reg.0)]
+                    }
+                    _ => return None,
+                };
+                if !(if drop.float {
+                    v.is_float()
+                } else {
+                    v.is_inline_int()
+                }) {
+                    return None;
+                }
+            }
             // Every retirement must have a replacement in this block,
             // even if the slot was also written on a preceding edge.
             let mut replaced = 0_u32;
@@ -163,7 +196,7 @@ impl Cache {
                 Exit::LeaveUnless {
                     test, take, next, ..
                 } if calls != 0
-                    && calls < obligations.len()
+                    && (calls < obligations.len() || n >= prefix)
                     && usize::from(test) < plan.values.len()
                     && usize::from(next) == n + 1
                     && lanes[usize::from(test)].is_truthy() == take =>
@@ -176,7 +209,7 @@ impl Cache {
                     let terminal = calls + 1 == obligations.len();
                     if resume != u32::from(*obligations.get(calls)?)
                         || resume <= site.pc()
-                        || terminal != (n + 1 == flow.blocks.len())
+                        || terminal != (n + 1 == prefix)
                         || next.map(usize::from) != (!terminal).then_some(n + 1)
                     {
                         return None;
@@ -198,6 +231,15 @@ impl Cache {
                         *image.probes.get_mut(calls)? = Some((site.pc(), _target));
                     }
                     calls += 1;
+                }
+                Exit::Back
+                    if n >= prefix && n + 1 == flow.blocks.len() && calls == obligations.len() =>
+                {
+                    image.resume = flow.observer_backedge?.1;
+                    #[cfg(feature = "heap_census")]
+                    {
+                        image.backedge = Some(producer.function);
+                    }
                 }
                 // In particular a return arm keeps the actual object.
                 _ => return None,
@@ -247,6 +289,14 @@ impl ObserverImage {
         state.global_instruction_count = self.due;
         #[cfg(feature = "heap_census")]
         if let Some(caller) = state.call_stack.current() {
+            if let Some(target) = self.backedge {
+                state.heap.census_iteration_probe(
+                    caller.function,
+                    self.resume,
+                    target,
+                    "graph_observer_backedge",
+                );
+            }
             for (pc, target) in self.probes.into_iter().flatten() {
                 state
                     .heap

@@ -49,7 +49,14 @@ impl Edge {
             .resumes
             .strip_suffix(&[0])
             .unwrap_or(&methods.resumes);
-        let slot = reads.link_observers(module, site.caller, pc, site.result, resumes)?;
+        let slot = reads.link_observers(
+            module,
+            site.caller,
+            pc,
+            site.result,
+            resumes,
+            usage.observer_header,
+        )?;
         Some(Self {
             pc,
             width,

@@ -59,6 +59,9 @@ pub(super) struct Flow {
     calls: bool,
     writes: bool,
     observer: Maybe<super::FunctionId>,
+    // Only the private producer can stage the blocks past the last
+    // obligation. The watched, physical path ends at the last CallM.
+    observer_backedge: Maybe<(u8, u32)>,
     closed: Maybe<super::Heap<closed::Projection>>,
 }
 
@@ -296,6 +299,7 @@ impl Flow {
             calls: calls != 0,
             writes,
             observer: None,
+            observer_backedge: None,
             closed: None,
         })
     }

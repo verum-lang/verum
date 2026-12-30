@@ -93,6 +93,20 @@ def traced(i):
 
 
 class GraphCensus(unittest.TestCase):
+    def test_observer_backedge_counts_one_jump_without_an_extra_call_or_batch(self):
+        rows = [traced(0), traced(1)]
+        for row in rows:
+            for snap in row["heap_census"].values():
+                probes = snap["iteration_probes"]
+                probes.append([dict(caller=1, header=40, target=2,
+                                    reason="graph_observer_backedge"), probes[0][1] // 2])
+        for sample in analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]:
+            g = sample["graph"]
+            self.assertEqual((g["graph_observer_backedge"], g["graph_call"], g["full_turns"]),
+                             (1, 2, 2))
+            self.assertIn(dict(caller=1, pc=40, target=2, event="graph_observer_backedge",
+                               count=1), g["sites"])
+
     def test_private_method_is_a_subset_at_its_exact_site_and_interval(self):
         rows = [traced(0), traced(1)]
         for row in rows:

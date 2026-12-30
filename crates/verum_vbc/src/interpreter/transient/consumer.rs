@@ -637,6 +637,7 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
 pub(super) struct Consumption {
     pub end: u32,
     pub cycle: Maybe<super::Cycle>,
+    pub observer_header: Maybe<u32>,
     pub reads: u64,
     pub foldable: bool,
     pub numeric: Maybe<numeric::Prefix>,
@@ -963,6 +964,14 @@ pub(super) fn last_use(
         } else {
             None
         },
+        // A private observer may follow only its own backedge. The wire
+        // walk merged Bind+CallM and validated every branch destination.
+        // Reaching this PC never grants permission to enter another call.
+        observer_header: methods.last().and_then(|_| {
+            let call = body.steps.get(body.index(return_pc)?.checked_sub(1)?)?;
+            (call.writes == Some(reg) && call.args.is_some() && !call.plain_method)
+                .then(|| u32::try_from(call.pc).ok())?
+        }),
         reads: reads + (last - start) as u64,
         numeric,
         foldable,

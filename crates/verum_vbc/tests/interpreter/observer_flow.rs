@@ -81,7 +81,7 @@ fn link_observers_consumes_a_slice_of_wire_resumes() {
         m.add_function(f);
         m.header.function_table_count = 1;
         let mut cache = Cache::default();
-        let linked = cache.link_observers(&m, FunctionId(0), 0, Reg(4), &resumes);
+        let linked = cache.link_observers(&m, FunctionId(0), 0, Reg(4), &resumes, None);
         assert_eq!(linked.is_some(), length <= METHOD_LIMIT);
         if let Some(index) = linked {
             let flow = &cache.graphs[usize::from(index)];
@@ -96,7 +96,7 @@ fn link_observers_consumes_a_slice_of_wire_resumes() {
         resumes[0] -= 1;
         assert!(
             cache
-                .link_observers(&m, FunctionId(0), 0, Reg(4), &resumes)
+                .link_observers(&m, FunctionId(0), 0, Reg(4), &resumes, None)
                 .is_none()
         );
     }
