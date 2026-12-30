@@ -159,47 +159,137 @@ fn proof(release: Release, mode: Derivation) -> T {
     T::lam(state(), T::lam(at(v(0)), induct(v(0), motive, cases)))
 }
 
-fn check(statement: T, term: T, expected: ReplayOutcome) {
+// An independently constructed reference, fixed before generating terms.
+// The five full closed types include both release rules in separate families.
+// They are data, not a verdict. Never regenerate this file from a candidate.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reviewed {
+    reset: T,
+    retained: T,
+    reset_path: T,
+    retained_violation: T,
+    reset_violation: T,
+}
+
+fn reviewed() -> Reviewed {
+    serde_json::from_slice(include_bytes!("fixtures/projected_history.json")).unwrap()
+}
+
+#[cfg(feature = "process")]
+fn supervised(approved: &T, bytes: &[u8], local: &admission::Report) {
+    use std::path::Path;
+    use verum_proof::{
+        limits::ReplayLimits, process::effective_limits, projection::replay_supervised_at,
+    };
+
+    let worker = Path::new(env!("CARGO_BIN_EXE_verum-proof"));
+    let policy = ReplayLimits::default();
+    let installed = effective_limits(policy.process);
+    let mut checked = replay_supervised_at(approved, worker, bytes, policy);
+    assert!(checked.is_consistent(), "{checked:?}");
+    assert_eq!(checked.profile, "verum-native/1");
+    assert_eq!(checked.checker, admission::checker_identity());
+    assert_eq!(checked.limits, policy.admission);
+    let receipt = checked.worker.take().expect("missing supervisor receipt");
+    assert_eq!(receipt.requested, policy);
+    #[cfg(unix)]
+    {
+        // Compare with the actual inherited ceilings. In particular, macOS
+        // does not install an address-space limit and may cap stack below 16 MiB.
+        assert_eq!(receipt.installed, Some(installed.unwrap()));
+        assert_eq!(&checked, local);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = local;
+        assert!(installed.is_err());
+        assert!(receipt.installed.is_none());
+        assert_eq!(checked.outcome, ReplayOutcome::Inconclusive);
+        let d = checked.diagnostic.unwrap();
+        assert_eq!(
+            (d.stage.as_str(), d.code.as_str()),
+            ("process", "sandbox_unavailable"),
+        );
+    }
+}
+
+fn check(approved: &T, statement: T, term: T, rejection: Option<&str>) {
+    assert_eq!(
+        &statement, approved,
+        "generated root differs from the reviewed type",
+    );
     let certificate = certificate(term, statement.clone());
-    if expected == ReplayOutcome::Rejected {
+    let expected = if rejection.is_some() {
         // A substitution failure normally returns before the second checker.
         // Require its negative control separately, excluding operational failure.
         let err = proof_checker_nbe::verify_certificate(&certificate).unwrap_err();
-        assert_eq!(admission::classify_check_failure(&err).0, expected);
-    }
+        assert_eq!(
+            admission::classify_check_failure(&err).0,
+            ReplayOutcome::Rejected,
+        );
+        ReplayOutcome::Rejected
+    } else {
+        ReplayOutcome::Accepted
+    };
     let input = Judgment {
         profile: admission::PROFILE.into(),
         statement,
         certificate,
     };
-    let report = admission::replay(&serde_json::to_vec(&input).unwrap());
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let report = admission::replay(&bytes);
     assert!(report.is_consistent(), "{report:?}");
+    assert_eq!(report.profile, "verum-native/1");
+    assert_eq!(report.checker, admission::checker_identity());
+    assert_eq!(report.limits, verum_proof::limits::AdmissionLimits::default());
+    assert!(report.worker.is_none());
     assert_eq!(report.outcome, expected, "{report:?}");
-    if expected == ReplayOutcome::Rejected {
-        assert_eq!(report.diagnostic.unwrap().stage, "substitution");
-    }
+    let diagnostic = report
+        .diagnostic
+        .as_ref()
+        .map(|d| (d.stage.as_str(), d.code.as_str()));
+    assert_eq!(diagnostic, rejection.map(|code| ("substitution", code)));
+    #[cfg(feature = "process")]
+    supervised(approved, &bytes, &report);
 }
 
 #[test]
 fn induction_needs_the_reset_and_all_three_refusal_hypotheses() {
     use Derivation::*;
     use Release::*;
-    use ReplayOutcome::*;
 
-    let approved = root(Reset);
-    check(approved.clone(), proof(Reset, Complete), Accepted);
-    for broken in [
-        MissingRefusal,
-        IgnorePrior(0),
-        IgnorePrior(1),
-        IgnorePrior(2),
-    ] {
-        check(approved.clone(), proof(Reset, broken), Rejected);
+    let pins = reviewed();
+    let reset = root(Reset);
+    check(&pins.reset, reset.clone(), proof(Reset, Complete), None);
+    check(
+        &pins.reset,
+        reset.clone(),
+        proof(Reset, MissingRefusal),
+        Some("invalid_inductive"),
+    );
+    for i in 0..3 {
+        check(
+            &pins.reset,
+            reset.clone(),
+            proof(Reset, IgnorePrior(i)),
+            Some("type_mismatch"),
+        );
     }
     // Change both the family and the proof context. The release step itself
     // must now derive e = 0 from a held predecessor with arbitrary expiry e.
-    check(root(Retain), proof(Retain, Complete), Rejected);
-    check(approved, proof(Retain, Complete), Rejected);
+    check(
+        &pins.retained,
+        root(Retain),
+        proof(Retain, Complete),
+        Some("type_mismatch"),
+    );
+    check(
+        &pins.reset,
+        reset,
+        proof(Retain, Complete),
+        Some("type_mismatch"),
+    );
 }
 
 fn empty() -> T {
@@ -239,7 +329,8 @@ fn path(release: Release, ttl: T) -> T {
 #[test]
 fn retaining_expiry_has_an_inhabited_counterexample() {
     use Release::*;
-    use ReplayOutcome::*;
+
+    let pins = reviewed();
 
     // Init; acquire(owner=0, now=0, ttl=1); release(owner=0, fence=1).
     // The constructor arguments record requests. Eligibility is a separate
@@ -254,12 +345,54 @@ fn retaining_expiry_has_an_inhabited_counterexample() {
     };
     let witness = |release, ttl| T::pair(path(release, ttl), refute_one());
     check(
+        &pins.reset_path,
         T::app(history(Reset), vacant(zero())),
         path(Reset, one()),
-        Accepted,
+        None,
     );
-    check(violation(Retain), witness(Retain, one()), Accepted);
-    check(violation(Reset), witness(Reset, one()), Rejected);
+    check(
+        &pins.retained_violation,
+        violation(Retain),
+        witness(Retain, one()),
+        None,
+    );
+    check(
+        &pins.reset_violation,
+        violation(Reset),
+        witness(Reset, one()),
+        Some("type_mismatch"),
+    );
     // Unrelated prior index: expiry 0 no longer matches the release's 1.
-    check(violation(Retain), witness(Retain, zero()), Rejected);
+    check(
+        &pins.retained_violation,
+        violation(Retain),
+        witness(Retain, zero()),
+        Some("type_mismatch"),
+    );
+}
+
+#[cfg(feature = "process")]
+#[test]
+fn valid_retained_counterexample_cannot_replace_a_reset_judgment() {
+    use std::path::Path;
+    use verum_proof::projection::replay_supervised_at;
+
+    let pins = reviewed();
+    let term = T::pair(path(Release::Retain, succ(zero())), refute_one());
+    let input = Judgment {
+        profile: admission::PROFILE.into(),
+        statement: pins.retained_violation.clone(),
+        certificate: certificate(term, pins.retained_violation),
+    };
+    let bytes = serde_json::to_vec(&input).unwrap();
+    assert_eq!(admission::replay(&bytes).outcome, ReplayOutcome::Accepted);
+    // A complete valid statement/proof swap must be rejected before launch.
+    let absent = Path::new(env!("CARGO_BIN_EXE_verum-proof")).with_file_name("absent-worker");
+    let report = replay_supervised_at(&pins.reset_violation, &absent, &bytes, Default::default());
+    assert!(report.is_consistent() && !report.accepted);
+    assert_eq!(report.outcome, ReplayOutcome::Rejected);
+    assert!(report.worker.is_none());
+    let diagnostic = report.diagnostic.unwrap();
+    assert_eq!(diagnostic.stage, "statement");
+    assert_eq!(diagnostic.code, "projection_mismatch");
 }
