@@ -1479,6 +1479,43 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TextExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TextSubOpcode::Slice.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "checked Text slice requires VBC 2.163".into(),
+                    });
+                }
+                match crate::encoding::decode_text_slice(operands) {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
+                if matches!(
+                    crate::instruction::TextSubOpcode::from_byte(*sub_op),
+                    Some(
+                        crate::instruction::TextSubOpcode::HasPrefix
+                            | crate::instruction::TextSubOpcode::HasSuffix
+                            | crate::instruction::TextSubOpcode::Trim
+                    )
+                ) =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "checked Text affix/trim requires VBC 2.163".into(),
+                    });
+                }
+                match crate::encoding::decode_text_ternary(operands, "Text affix/trim") {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {
                 if self.module.header.version_minor < crate::format::TEXT_ERASURE_VERSION {

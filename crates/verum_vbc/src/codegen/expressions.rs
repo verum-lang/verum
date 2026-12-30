@@ -42390,13 +42390,19 @@ impl VbcCodegen {
             // Text operations
             InlineSequenceId::TextCopy | InlineSequenceId::TextCapacity | InlineSequenceId::TextAdoptOwned
             | InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextTryZeroOwned
-            | InlineSequenceId::TextAppendReserved => {
+            | InlineSequenceId::TextAppendReserved
+            | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextHasPrefix
+            | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked => {
                 let operation = match seq_id {
                     InlineSequenceId::TextCopy => crate::instruction::TextSubOpcode::Copy,
                     InlineSequenceId::TextCapacity => crate::instruction::TextSubOpcode::Capacity,
                     InlineSequenceId::TextAdoptOwned => crate::instruction::TextSubOpcode::AdoptOwned,
                     InlineSequenceId::TextTryZeroOwned => crate::instruction::TextSubOpcode::TryZeroOwned,
                     InlineSequenceId::TextAppendReserved => crate::instruction::TextSubOpcode::AppendReserved,
+                    InlineSequenceId::TextSliceChecked => crate::instruction::TextSubOpcode::Slice,
+                    InlineSequenceId::TextHasPrefix => crate::instruction::TextSubOpcode::HasPrefix,
+                    InlineSequenceId::TextHasSuffix => crate::instruction::TextSubOpcode::HasSuffix,
+                    InlineSequenceId::TextTrimChecked => crate::instruction::TextSubOpcode::Trim,
                     _ => crate::instruction::TextSubOpcode::ReleaseStorage,
                 };
                 let mut operands = verum_common::List::new().into();

@@ -52,6 +52,30 @@ pub(in core) fn text_try_zero_owned(text: &mut Text) -> Bool;
 @intrinsic("text_append_reserved")
 pub(in core) fn text_append_reserved(destination: &mut Text, source: &Text);
 
+/// Slice a borrowed Text by checked UTF-8 byte bounds `[start .. end)`,
+/// returning an independent owned Text. Panics on out-of-bounds or
+/// non-UTF-8-boundary indices.
+@intrinsic("text_slice_checked")
+@inline(always)
+public fn text_slice_checked(text: &Text, start: Int, end: Int) -> Text;
+
+/// Check whether a borrowed Text starts with a borrowed prefix (byte-exact, NUL-safe).
+@intrinsic("text_has_prefix")
+@inline(always)
+public pure fn text_has_prefix(text: &Text, prefix: &Text) -> Bool;
+
+/// Check whether a borrowed Text ends with a borrowed suffix (byte-exact, NUL-safe).
+@intrinsic("text_has_suffix")
+@inline(always)
+public pure fn text_has_suffix(text: &Text, suffix: &Text) -> Bool;
+
+/// Trim whitespace from a borrowed Text (`mode`: 0 = both, 1 = start, 2 = end),
+/// returning an independent owned Text. Leading trim strips ASCII whitespace;
+/// trailing trim strips Unicode White_Space scalars.
+@intrinsic("text_trim_checked")
+@inline(always)
+public fn text_trim_checked(text: &Text, mode: Int) -> Text;
+
 /// Get byte length of Text.
 ///
 

@@ -9,26 +9,17 @@ mod selected_stdlib;
 use selected_stdlib::source_unit;
 use verum_ast::{ItemKind, decl::ImplItemKind, source_signature};
 
-fn units(memory: &str) -> [verum_ast::Module; 3] {
+fn units(text_intrinsics: &str) -> [verum_ast::Module; 2] {
     [
-        source_unit(
-            "text/text.vr",
-            "Text Text.starts_with Text.len Text.as_bytes",
-            0,
-        ),
-        source_unit("intrinsics/memory.vr", memory, 1),
-        source_unit(
-            "intrinsics/runtime/text.vr",
-            "text_byte_len text_as_bytes",
-            2,
-        ),
+        source_unit("text/text.vr", "Text Text.starts_with", 0),
+        source_unit("intrinsics/runtime/text.vr", text_intrinsics, 1),
     ]
 }
 
 #[test]
-fn byte_comparison_is_checked_in_both_unit_orders() {
+fn text_prefix_check_is_checked_in_both_unit_orders() {
     for reversed in [false, true] {
-        let mut units = units("bytes_cmp");
+        let mut units = units("text_has_prefix");
         if reversed {
             units.reverse();
         }
@@ -52,34 +43,34 @@ fn byte_comparison_is_checked_in_both_unit_orders() {
 }
 
 #[test]
-#[should_panic(expected = "bytes_cmp")]
-fn a_different_pure_memory_function_does_not_satisfy_the_import() {
-    checked_stdlib::check_pure_declarations(&mut units("bytes_find_byte"));
+#[should_panic(expected = "text_has_prefix")]
+fn a_different_pure_text_function_does_not_satisfy_the_import() {
+    checked_stdlib::check_pure_declarations(&mut units("text_has_suffix"));
 }
 
-fn without_memory_import() -> [verum_ast::Module; 3] {
-    let mut image = units("bytes_cmp");
+fn without_text_prefix_import() -> [verum_ast::Module; 2] {
+    let mut image = units("text_has_prefix");
     image[0] = source_unit(
         "text/text.vr",
-        "Text Text.starts_with Text.len Text.as_bytes mount:text_byte_len mount:text_as_bytes",
+        "Text Text.starts_with mount:text_byte_len mount:text_as_bytes",
         0,
     );
     image
 }
 
 #[test]
-#[should_panic(expected = "bytes_cmp")]
+#[should_panic(expected = "text_has_prefix")]
 fn a_supplier_without_a_source_import_does_not_grant_evidence() {
-    checked_stdlib::check_pure_declarations(&mut without_memory_import());
+    checked_stdlib::check_pure_declarations(&mut without_text_prefix_import());
 }
 
 #[test]
-#[should_panic(expected = "bytes_cmp")]
+#[should_panic(expected = "text_has_prefix")]
 fn a_renamed_leaf_does_not_also_bind_its_original_name() {
-    let mut image = without_memory_import();
+    let mut image = without_text_prefix_import();
     let alias = verum_fast_parser::FastParser::new()
         .parse_module_str(
-            "mount core.intrinsics.memory.{bytes_cmp as compare_only};",
+            "mount core.intrinsics.runtime.text.{text_has_prefix as prefix_only};",
             image[0].file_id,
         )
         .expect("grouped alias");
@@ -87,9 +78,9 @@ fn a_renamed_leaf_does_not_also_bind_its_original_name() {
     checked_stdlib::check_pure_declarations(&mut image);
 }
 
-fn linux_only_comparison() -> [verum_ast::Module; 3] {
+fn linux_only_prefix() -> [verum_ast::Module; 2] {
     // Leave a live sibling so the supplier module itself is still registered.
-    let mut image = units("bytes_cmp bytes_find_byte");
+    let mut image = units("text_has_prefix text_has_suffix");
     let gate = verum_fast_parser::FastParser::new()
         .parse_module_str(
             r#"@cfg(target_os = "linux") fn enabled() {}"#,
@@ -107,8 +98,8 @@ fn linux_only_comparison() -> [verum_ast::Module; 3] {
     let supplier = image[1]
         .items
         .iter_mut()
-        .find(|item| matches!(&item.kind, ItemKind::Function(f) if f.name.as_str() == "bytes_cmp"))
-        .expect("selected comparison");
+        .find(|item| matches!(&item.kind, ItemKind::Function(f) if f.name.as_str() == "text_has_prefix"))
+        .expect("selected prefix");
     let ItemKind::Function(f) = &mut supplier.kind else {
         unreachable!()
     };
@@ -119,16 +110,16 @@ fn linux_only_comparison() -> [verum_ast::Module; 3] {
 #[test]
 fn an_active_declaration_supplies_the_target_import() {
     checked_stdlib::check_pure_declarations_for_target(
-        &mut linux_only_comparison(),
+        &mut linux_only_prefix(),
         verum_ast::cfg::TargetConfig::linux_aarch64(),
     );
 }
 
 #[test]
-#[should_panic(expected = "bytes_cmp")]
+#[should_panic(expected = "text_has_prefix")]
 fn an_inactive_declaration_cannot_supply_a_live_import() {
     checked_stdlib::check_pure_declarations_for_target(
-        &mut linux_only_comparison(),
+        &mut linux_only_prefix(),
         verum_ast::cfg::TargetConfig::macos_aarch64(),
     );
 }

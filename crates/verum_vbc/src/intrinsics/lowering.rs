@@ -1760,12 +1760,18 @@ impl IntrinsicLowering {
             InlineSequenceId::TextCopy | InlineSequenceId::TextAdoptOwned
             | InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextTryZeroOwned
             | InlineSequenceId::TextAppendReserved
+            | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextHasPrefix
+            | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked
             | InlineSequenceId::BytesFindByte | InlineSequenceId::BytesCmp => self.emit(MlirOp {
                 name: match seq_id {
                     InlineSequenceId::TextCopy => "verum.text.copy",
                     InlineSequenceId::TextAdoptOwned => "verum.text.adopt_owned",
                     InlineSequenceId::TextTryZeroOwned => "verum.text.try_zero_owned",
                     InlineSequenceId::TextAppendReserved => "verum.text.append_reserved",
+                    InlineSequenceId::TextSliceChecked => "verum.text.slice_checked",
+                    InlineSequenceId::TextHasPrefix => "verum.text.has_prefix",
+                    InlineSequenceId::TextHasSuffix => "verum.text.has_suffix",
+                    InlineSequenceId::TextTrimChecked => "verum.text.trim_checked",
                     InlineSequenceId::BytesFindByte => "verum.bytes.find_byte",
                     InlineSequenceId::BytesCmp => "verum.bytes.cmp",
                     _ => "verum.text.release_storage",
@@ -1773,7 +1779,9 @@ impl IntrinsicLowering {
                 attrs: vec![],
                 result_types: match seq_id {
                     InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextAppendReserved => vec![],
-                    InlineSequenceId::TextTryZeroOwned => vec![MlirType::I1],
+                    InlineSequenceId::TextTryZeroOwned
+                    | InlineSequenceId::TextHasPrefix
+                    | InlineSequenceId::TextHasSuffix => vec![MlirType::I1],
                     _ => vec![MlirType::I64],
                 },
                 operands: operands.to_vec(),

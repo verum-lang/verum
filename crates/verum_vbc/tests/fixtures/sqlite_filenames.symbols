@@ -8,5 +8,5 @@ database/sqlite/native/filename_api/engine.vr mount:sqlite3_filename_database mo
 text/text.vr Text.starts_with Text.concat Text.from Clone@Text.clone Drop@Text.drop
 base/protocols.vr Drop Drop#drop
 base/iterator.vr IntoIterator@Range<Int>.into_iter
-intrinsics/runtime/text.vr text_copy text_release_storage
+intrinsics/runtime/text.vr text_copy text_release_storage text_has_prefix
 intrinsics/memory.vr bytes_cmp

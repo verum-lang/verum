@@ -257,12 +257,15 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.160 adds checked byte-range search (`BytesFindByte`) and comparison (`BytesCmp`).
 /// VBC 2.161 adds checked contiguous cross-List transfer (`ListStorageTransfer`, T6610).
 /// VBC 2.162 adds checked Map hash-table probe (`MapProbeHash`, T6610).
-pub const VERSION_MINOR: u16 = 162;
+/// VBC 2.163 adds checked Text slice, prefix/suffix, and trim operations (`TextExtended`, T6602).
+pub const VERSION_MINOR: u16 = 163;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with TextExtended.Slice, HasPrefix, HasSuffix, and Trim (T6602).
+pub const TEXT_SLICE_OPS_VERSION: u16 = 163;
 /// First version with MemExtended.MapProbeHash (T6610).
 pub const MAP_PROBE_HASH_VERSION: u16 = 162;
 /// First version with MemExtended.ListStorageTransfer (T6610).

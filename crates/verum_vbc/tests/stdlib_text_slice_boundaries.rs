@@ -50,14 +50,15 @@ fn source_text_slice_accepts_terminal_boundaries_and_rejects_invalid_ranges() {
             .unwrap_or_else(|error| panic!("{text:?}[{start}..{end}]: {error}"));
         let expected = &text[start as usize..end as usize];
         assert_eq!(vm.read_text(result).as_deref(), Some(expected));
-        let (bytes, len) = value_as_text_record(&result).expect("owned slice");
-        assert_eq!(len, expected.len());
-        assert_eq!(
-            vm.state.cbgr_bridge_extents.get(&(bytes as usize)),
-            Some(&(len + 1))
-        );
-        // SAFETY: the exact live allocation above includes the terminator.
-        assert_eq!(unsafe { bytes.add(len).read() }, 0);
+        if expected.len() <= 6 && !expected.contains('\0') {
+            assert!(
+                result.is_small_string(),
+                "{text:?}[{start}..{end}] fits in SmallString"
+            );
+        } else {
+            let (_bytes, len) = value_as_text_record(&result).expect("owned heap slice");
+            assert_eq!(len, expected.len());
+        }
     }
     for (text, start, end, message) in [
         ("ω", 1, 1, "start not on UTF-8 boundary"),

@@ -23892,6 +23892,80 @@ fn lower_text_extended<'ctx>(
             ctx.set_register(destination.0, erased);
             Ok(())
         }
+        code if code == verum_vbc::instruction::TextSubOpcode::Slice as u8 => {
+            let [dst, text, start, end] = verum_vbc::encoding::decode_text_slice(operands)
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text slice: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, text, start, end].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text slice register outside the function"));
+            }
+            let text_val = ctx.get_register(text.0)?;
+            let text_desc = ctx.reference_value_view(text.0, text_val)?;
+            let text_i64 = as_i64(ctx, text_desc, "slice_text")?;
+            let start_i64 = as_i64(ctx, ctx.get_register(start.0)?, "slice_start")?;
+            let end_i64 = as_i64(ctx, ctx.get_register(end.0)?, "slice_end")?;
+            let op = super::text_storage::ops::define_slice(ctx.llvm_context(), ctx.get_module())?;
+            let result = ctx
+                .builder()
+                .build_call(op, &[text_i64.into(), start_i64.into(), end_i64.into()], "text_slice")
+                .or_llvm_err()?
+                .basic_value_or("Text slice result")?;
+            ctx.set_register(dst.0, result);
+            ctx.mark_text_register(dst.0);
+            Ok(())
+        }
+        code if matches!(
+            verum_vbc::instruction::TextSubOpcode::from_byte(code),
+            Some(
+                verum_vbc::instruction::TextSubOpcode::HasPrefix
+                    | verum_vbc::instruction::TextSubOpcode::HasSuffix
+            )
+        ) =>
+        {
+            let is_suffix = code == verum_vbc::instruction::TextSubOpcode::HasSuffix as u8;
+            let [dst, text, affix] = verum_vbc::encoding::decode_text_ternary(operands, "Text affix")
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text affix: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, text, affix].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text affix register outside the function"));
+            }
+            let text_val = ctx.get_register(text.0)?;
+            let text_desc = ctx.reference_value_view(text.0, text_val)?;
+            let text_i64 = as_i64(ctx, text_desc, "affix_text")?;
+            let affix_val = ctx.get_register(affix.0)?;
+            let affix_desc = ctx.reference_value_view(affix.0, affix_val)?;
+            let affix_i64 = as_i64(ctx, affix_desc, "affix_needle")?;
+            let op = super::text_storage::ops::define_affix(
+                ctx.llvm_context(),
+                ctx.get_module(),
+                is_suffix,
+            )?;
+            let result = ctx
+                .builder()
+                .build_call(op, &[text_i64.into(), affix_i64.into()], "text_affix")
+                .or_llvm_err()?
+                .basic_value_or("Text affix result")?;
+            ctx.set_register(dst.0, result);
+            Ok(())
+        }
+        code if code == verum_vbc::instruction::TextSubOpcode::Trim as u8 => {
+            let [dst, text, mode] = verum_vbc::encoding::decode_text_ternary(operands, "Text trim")
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text trim: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, text, mode].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text trim register outside the function"));
+            }
+            let text_val = ctx.get_register(text.0)?;
+            let text_desc = ctx.reference_value_view(text.0, text_val)?;
+            let text_i64 = as_i64(ctx, text_desc, "trim_text")?;
+            let mode_i64 = as_i64(ctx, ctx.get_register(mode.0)?, "trim_mode")?;
+            let op = super::text_storage::ops::define_trim(ctx.llvm_context(), ctx.get_module())?;
+            let result = ctx
+                .builder()
+                .build_call(op, &[text_i64.into(), mode_i64.into()], "text_trim")
+                .or_llvm_err()?
+                .basic_value_or("Text trim result")?;
+            ctx.set_register(dst.0, result);
+            ctx.mark_text_register(dst.0);
+            Ok(())
+        }
         0x10 => {
             // ParseInt — the VBC emits (dst, text_ref); the pre-fix arm
             // expected (dst, ptr, len) and bailed on the 2-operand form,

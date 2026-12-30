@@ -796,6 +796,14 @@ pub enum InlineSequenceId {
     TextTryZeroOwned,
     /// Copy a borrowed Text into pre-reserved exclusive storage.
     TextAppendReserved,
+    /// Slice a borrowed Text by checked UTF-8 byte bounds [start, end) (T6602).
+    TextSliceChecked,
+    /// Check whether a borrowed Text starts with a borrowed prefix (T6602).
+    TextHasPrefix,
+    /// Check whether a borrowed Text ends with a borrowed suffix (T6602).
+    TextHasSuffix,
+    /// Trim whitespace from a borrowed Text (mode: 0=both, 1=start, 2=end) (T6602).
+    TextTrimChecked,
     /// Search a checked byte subrange for a needle byte (T6609).
     BytesFindByte,
     /// Lexicographically compare two checked unsigned byte subranges (T6609).
@@ -1935,6 +1943,16 @@ impl Intrinsic {
                 Some((&[OpcodeType::MutableText], Scalar(TypeId::BOOL))),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved) =>
                 Some((&[OpcodeType::MutableText, OpcodeType::BorrowedText], UNIT)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextSliceChecked) =>
+                Some((&[OpcodeType::BorrowedText, INT, INT], Scalar(TypeId::TEXT))),
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::TextHasPrefix | InlineSequenceId::TextHasSuffix,
+            ) => Some((
+                &[OpcodeType::BorrowedText, OpcodeType::BorrowedText],
+                Scalar(TypeId::BOOL),
+            )),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextTrimChecked) =>
+                Some((&[OpcodeType::BorrowedText, INT], Scalar(TypeId::TEXT))),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte) =>
                 Some((&[ByteSlice, INT, INT, Scalar(TypeId::BYTE)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp) =>
@@ -2013,6 +2031,18 @@ impl Intrinsic {
         ) && module.header.version_minor < crate::format::BYTES_SPAN_OPS_VERSION
         {
             return Some("checked byte-span search/compare requires VBC 2.160".into());
+        }
+        if matches!(
+            self.strategy,
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::TextSliceChecked
+                    | InlineSequenceId::TextHasPrefix
+                    | InlineSequenceId::TextHasSuffix
+                    | InlineSequenceId::TextTrimChecked
+            )
+        ) && module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION
+        {
+            return Some("checked Text slice/affix/trim requires VBC 2.163".into());
         }
         let abi = || declaration.params.iter().map(|p| Some(&p.type_ref));
         let result = Some(&declaration.return_type);
@@ -2158,7 +2188,9 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::NullPtr
                 | InlineSequenceId::BytesFindByte
-                | InlineSequenceId::BytesCmp,
+                | InlineSequenceId::BytesCmp
+                | InlineSequenceId::TextHasPrefix
+                | InlineSequenceId::TextHasSuffix,
             ) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the
@@ -2231,7 +2263,8 @@ impl Intrinsic {
             // These operate on a Text byte buffer directly on both tiers.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage
-                | InlineSequenceId::TextTryZeroOwned | InlineSequenceId::TextAppendReserved,
+                | InlineSequenceId::TextTryZeroOwned | InlineSequenceId::TextAppendReserved
+                | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextTrimChecked,
             )
             // CBGR issues raw storage and constructs the allocation result on
             // the calling stack. Neither tier runs a user allocation callback.
@@ -3433,6 +3466,46 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved),
         mlir_op: Some("verum.text.append_reserved"),
         doc: "Append a borrowed Text to disjoint, exclusively owned reserved storage",
+    },
+    Intrinsic {
+        name: "text_slice_checked",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Inline],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextSliceChecked),
+        mlir_op: Some("verum.text.slice_checked"),
+        doc: "Slice a borrowed Text by checked UTF-8 byte bounds [start, end), returning an independent owned Text",
+    },
+    Intrinsic {
+        name: "text_has_prefix",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextHasPrefix),
+        mlir_op: Some("verum.text.has_prefix"),
+        doc: "Check whether a borrowed Text starts with a borrowed prefix without intermediate byte-slice allocation",
+    },
+    Intrinsic {
+        name: "text_has_suffix",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextHasSuffix),
+        mlir_op: Some("verum.text.has_suffix"),
+        doc: "Check whether a borrowed Text ends with a borrowed suffix without intermediate byte-slice allocation",
+    },
+    Intrinsic {
+        name: "text_trim_checked",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextTrimChecked),
+        mlir_op: Some("verum.text.trim_checked"),
+        doc: "Trim whitespace from a borrowed Text (mode: 0=both, 1=start, 2=end), returning an independent owned Text",
     },
     Intrinsic {
         name: "bytes_find_byte",

@@ -1183,7 +1183,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)));
             let reads_text_object = reads_text_extent
                 || matches!(instruction, I::TextExtended { sub_op, .. }
-                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved)))
+                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(
+                        TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved
+                        | TextSubOpcode::Slice | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix
+                        | TextSubOpcode::Trim
+                    )))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instruction, I::Extended { sub_op, .. }
                     if *sub_op == verum_vbc::instruction::ExtendedSubOpcode::WriteStderr.to_byte());
@@ -1722,6 +1726,52 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                     may_write = true;
                     state.invalidate_storage();
+                    write = Some((dst, R::Value));
+                }
+                I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::Slice as u8 => {
+                    let Ok([dst, text, start, end]) = verum_vbc::encoding::decode_text_slice(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if [dst, text, start, end].iter().any(|r| r.0 >= fd.register_count) {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    let descriptor = sites.get(&pc).is_some_and(|site|
+                        site.contains(&ReferenceSiteKind::ValueInput(text.0)));
+                    use_input(text, if descriptor { 1 } else { 8 }, &state);
+                    use_input(start, 8, &state);
+                    use_input(end, 8, &state);
+                    write = Some((dst, R::Value));
+                }
+                I::TextExtended { sub_op, operands }
+                    if matches!(
+                        TextSubOpcode::from_byte(*sub_op),
+                        Some(TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix)
+                    ) =>
+                {
+                    let Ok([dst, text, affix]) = verum_vbc::encoding::decode_text_ternary(operands, "Text affix") else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if [dst, text, affix].iter().any(|r| r.0 >= fd.register_count) {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    for reg in [text, affix] {
+                        let descriptor = sites.get(&pc).is_some_and(|site|
+                            site.contains(&ReferenceSiteKind::ValueInput(reg.0)));
+                        use_input(reg, if descriptor { 1 } else { 8 }, &state);
+                    }
+                    write = Some((dst, R::Value));
+                }
+                I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::Trim as u8 => {
+                    let Ok([dst, text, mode]) = verum_vbc::encoding::decode_text_ternary(operands, "Text trim") else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if [dst, text, mode].iter().any(|r| r.0 >= fd.register_count) {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    let descriptor = sites.get(&pc).is_some_and(|site|
+                        site.contains(&ReferenceSiteKind::ValueInput(text.0)));
+                    use_input(text, if descriptor { 1 } else { 8 }, &state);
+                    use_input(mode, 8, &state);
                     write = Some((dst, R::Value));
                 }
                 I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::AdoptOwned as u8 => {

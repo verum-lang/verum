@@ -186,6 +186,219 @@ pub(super) fn append_reserved(
     Ok(())
 }
 
+/// Validated read-only byte view over a live Text value (SmallString or heap).
+/// Never exposes a guest pointer and holds no borrow across allocation.
+enum CheckedTextBytes {
+    Small(crate::value::SmallString),
+    Heap { ptr: *const u8, len: usize },
+}
+
+impl CheckedTextBytes {
+    fn resolve(state: &InterpreterState, receiver: Value) -> InterpreterResult<Self> {
+        let input = super::cbgr_helpers::resolve_receiver_place(state, receiver)?.into_record(state)?;
+        if input.value.is_small_string() {
+            return Ok(Self::Small(input.value.as_small_string()));
+        }
+        let storage = TextStorage::checked(state, input.value)?;
+        storage.read_extent(state)?;
+        Ok(Self::Heap {
+            ptr: storage.data,
+            len: storage.len,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Small(small) => small.as_bytes(),
+            Self::Heap { ptr, len } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `resolve` verified live allocation membership, producer
+                    // receipt, and READ capability for `[ptr .. ptr + len)`.
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+        }
+    }
+}
+
+/// Materialize an independent owned Text from `[start .. end)` of a checked
+/// source view. Uses inline `SmallString` (zero heap allocation) for up to 6
+/// non-NUL UTF-8 bytes, and a single inline heap Text record otherwise.
+fn materialize_text_subslice(
+    state: &mut InterpreterState,
+    source: &CheckedTextBytes,
+    start: usize,
+    end: usize,
+) -> InterpreterResult<Value> {
+    let slice_len = end - start;
+    if slice_len == 0 {
+        return Ok(Value::from_small_string("").expect("empty string fits in SmallString"));
+    }
+    if slice_len <= 6 {
+        let mut buf = [0u8; 6];
+        buf[..slice_len].copy_from_slice(&source.as_slice()[start..end]);
+        if !buf[..slice_len].contains(&0)
+            && let Ok(text) = std::str::from_utf8(&buf[..slice_len])
+            && let Some(small) = Value::from_small_string(text)
+        {
+            return Ok(small);
+        }
+        let obj = state.heap.alloc_text(&buf[..slice_len])?;
+        state.record_allocation();
+        return Ok(Value::from_ptr(obj.as_ptr().cast::<u8>()));
+    }
+    let CheckedTextBytes::Heap { ptr, len } = *source else {
+        unreachable!("SmallString length is at most 6 bytes");
+    };
+    debug_assert!(end <= len);
+    // SAFETY: `source` was validated live for `len` bytes and the VM heap is
+    // non-moving; `alloc_text` allocates a fresh independent object without
+    // relocating or collecting `ptr`.
+    let sub = unsafe { std::slice::from_raw_parts(ptr.add(start), slice_len) };
+    let obj = state.heap.alloc_text(sub)?;
+    state.record_allocation();
+    Ok(Value::from_ptr(obj.as_ptr().cast::<u8>()))
+}
+
+#[inline]
+fn decode_utf8_scalar(bytes: &[u8]) -> Option<u32> {
+    std::str::from_utf8(bytes).ok()?.chars().next().map(|c| c as u32)
+}
+
+#[inline]
+fn is_unicode_whitespace(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x09..=0x0D
+            | 0x20
+            | 0x85
+            | 0xA0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+    )
+}
+
+/// Checked UTF-8 byte-range slice `[start .. end)` returning an independent Text.
+/// Preserves exact `core.text.text.Text.slice` bounds and UTF-8 boundary panics.
+pub(super) fn slice_checked(
+    state: &mut InterpreterState,
+    receiver: Value,
+    start_val: Value,
+    end_val: Value,
+) -> InterpreterResult<Value> {
+    let source = CheckedTextBytes::resolve(state, receiver)?;
+    let start = start_val
+        .try_as_i64()
+        .ok_or_else(|| invalid("Text slice start must be an Int"))?;
+    let end = end_val
+        .try_as_i64()
+        .ok_or_else(|| invalid("Text slice end must be an Int"))?;
+    let bytes = source.as_slice();
+    let len = bytes.len();
+    if start < 0 || (start as usize) > len {
+        return Err(InterpreterError::Panic {
+            message: "slice start out of bounds".into(),
+        });
+    }
+    let s = start as usize;
+    if end < start || (end as usize) > len {
+        return Err(InterpreterError::Panic {
+            message: "slice end out of bounds".into(),
+        });
+    }
+    let e = end as usize;
+    if s != 0 && s != len && (bytes[s] & 0xC0) == 0x80 {
+        return Err(InterpreterError::Panic {
+            message: "slice start not on UTF-8 boundary".into(),
+        });
+    }
+    if e != len && (bytes[e] & 0xC0) == 0x80 {
+        return Err(InterpreterError::Panic {
+            message: "slice end not on UTF-8 boundary".into(),
+        });
+    }
+    materialize_text_subslice(state, &source, s, e)
+}
+
+/// Byte-exact prefix check directly on validated Text storage (NUL-safe, zero-alloc).
+pub(super) fn has_prefix(
+    state: &InterpreterState,
+    receiver: Value,
+    prefix: Value,
+) -> InterpreterResult<bool> {
+    let hay = CheckedTextBytes::resolve(state, receiver)?;
+    let pfx = CheckedTextBytes::resolve(state, prefix)?;
+    Ok(hay.as_slice().starts_with(pfx.as_slice()))
+}
+
+/// Byte-exact suffix check directly on validated Text storage (NUL-safe, zero-alloc).
+pub(super) fn has_suffix(
+    state: &InterpreterState,
+    receiver: Value,
+    suffix: Value,
+) -> InterpreterResult<bool> {
+    let hay = CheckedTextBytes::resolve(state, receiver)?;
+    let sfx = CheckedTextBytes::resolve(state, suffix)?;
+    Ok(hay.as_slice().ends_with(sfx.as_slice()))
+}
+
+/// Checked Text trim (mode: 0 = both, 1 = start, 2 = end) returning an independent Text.
+/// Leading trim strips ASCII whitespace (`32, 9, 10, 13, 12`); trailing trim strips
+/// Unicode `White_Space` scalars — preserving `Text.trim` / `trim_start` / `trim_end`.
+pub(super) fn trim_checked(
+    state: &mut InterpreterState,
+    receiver: Value,
+    mode_val: Value,
+) -> InterpreterResult<Value> {
+    let source = CheckedTextBytes::resolve(state, receiver)?;
+    let mode = mode_val
+        .try_as_i64()
+        .ok_or_else(|| invalid("Text trim mode must be an Int"))?;
+    if !matches!(mode, 0 | 1 | 2) {
+        return Err(invalid("Text trim mode must be 0 (both), 1 (start), or 2 (end)"));
+    }
+    let bytes = source.as_slice();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    if mode == 0 || mode == 1 {
+        while start < end && matches!(bytes[start], 32 | 9 | 10 | 13 | 12) {
+            start += 1;
+        }
+    }
+    if mode == 0 || mode == 2 {
+        while end > start {
+            let last = bytes[end - 1];
+            if last < 128 {
+                if matches!(last, 9 | 10 | 11 | 12 | 13 | 32) {
+                    end -= 1;
+                    continue;
+                }
+                break;
+            }
+            let mut i = end - 1;
+            while i > start && (bytes[i] & 0xC0) == 0x80 {
+                i -= 1;
+            }
+            let Some(cp) = decode_utf8_scalar(&bytes[i..end]) else {
+                break;
+            };
+            if !is_unicode_whitespace(cp) {
+                break;
+            }
+            end = i;
+        }
+    }
+    materialize_text_subslice(state, &source, start, end)
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(super) struct TextStorage {
     pub object: heap::Object,
@@ -273,6 +486,27 @@ impl TextStorage {
                     || super::cbgr::bridge_extent_room(state, self.data.addr()).is_none())
         };
         valid && self.append_extent(state, Capabilities::READ).is_ok()
+    }
+
+    /// Validate both the descriptor and its backing allocation for shared reads.
+    /// Allows concurrent read projections on the same buffer while enforcing
+    /// producer receipts, generation/epoch checks, and `Capabilities::READ`.
+    fn read_extent(&self, state: &InterpreterState) -> InterpreterResult<usize> {
+        use super::byte_span::{check_bridge_access, require};
+
+        self.validate_release(state)?;
+        let header = self.object.header();
+        require(header.capabilities, Capabilities::READ)?;
+        if !self.inline && self.len != 0 {
+            if let Some((base, _)) = super::cbgr::bridge_extent(state, self.data.addr()) {
+                check_bridge_access(state, base, Capabilities::READ)?;
+            } else {
+                let owner = state.heap.get_object(self.data.cast_mut())
+                    .ok_or_else(|| invalid("Text read requires live byte storage"))?;
+                require(owner.header().capabilities, Capabilities::READ)?;
+            }
+        }
+        Ok(self.len)
     }
 
     /// Validate both the descriptor and its backing allocation. Bounds and

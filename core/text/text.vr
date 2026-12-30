@@ -54,6 +54,7 @@ mount core.intrinsics.runtime.text.{
     text_byte_len, text_capacity,
     text_as_bytes,
     text_adopt_owned, text_release_storage, text_append_reserved,
+    text_slice_checked, text_has_prefix, text_has_suffix, text_trim_checked,
 };
 
 // =============================================================================
@@ -740,33 +741,7 @@ implement Text {
     ///
     /// The result owns its bytes and can outlive the source.
     public fn slice(&self, start: Int, end: Int) -> Text {
-        let bytes = self.as_bytes();
-        let len = bytes.len();
-
-        assert(start >= 0 && start <= len, "slice start out of bounds");
-        assert(end >= start && end <= len, "slice end out of bounds");
-
-        // Validate UTF-8 boundaries
-        assert(
-            start == 0 || start == len || is_utf8_char_boundary(bytes[start]),
-            "slice start not on UTF-8 boundary"
-        );
-        assert(
-            end == len || is_utf8_char_boundary(bytes[end]),
-            "slice end not on UTF-8 boundary"
-        );
-
-        let slice_len = end - start;
-        if slice_len == 0 { return Text.new(); }
-        let mut out = Text.with_capacity(slice_len);
-        copy_replacement_bytes(out.ptr, 0, self, start, end);
-        // SAFETY: with_capacity reserved slice_len + 1 distinct bytes.
-        // Both endpoints were checked before copying the UTF-8 range.
-        unsafe {
-            memset_addr(ptr_offset(out.ptr, slice_len) as Int, 0 as Byte, 1);
-        }
-        out.len = slice_len;
-        out
+        text_slice_checked(self, start, end)
     }
 
     /// Get substring from start to end.
@@ -804,24 +779,12 @@ implement Text {
 
     /// Check if starts with prefix.
     public pure fn starts_with(&self, prefix: &Text) -> Bool {
-        let plen = prefix.len();
-        if plen == 0 { return true; }
-        if plen > self.len() { return false; }
-        let self_bytes = self.as_bytes();
-        let prefix_bytes = prefix.as_bytes();
-        bytes_cmp(self_bytes, 0, plen, prefix_bytes, 0, plen) == 0
+        text_has_prefix(self, prefix)
     }
 
     /// Check if ends with suffix.
     public pure fn ends_with(&self, suffix: &Text) -> Bool {
-        let slen = suffix.len();
-        if slen == 0 { return true; }
-        let len = self.len();
-        if slen > len { return false; }
-        let self_bytes = self.as_bytes();
-        let suffix_bytes = suffix.as_bytes();
-        let offset = len - slen;
-        bytes_cmp(self_bytes, offset, slen, suffix_bytes, 0, slen) == 0
+        text_has_suffix(self, suffix)
     }
 
     /// Check if the text ends with the given character.
@@ -1213,22 +1176,17 @@ implement Text {
 
     /// Trim whitespace from both ends.
     public fn trim(&self) -> Text {
-        let bytes = self.as_bytes();
-        let start = trim_start_index(bytes);
-        let end = trim_end_index(bytes, start);
-        self.slice(start, end)
+        text_trim_checked(self, 0)
     }
 
     /// Trim whitespace from start.
     public fn trim_start(&self) -> Text {
-        let bytes = self.as_bytes();
-        self.slice(trim_start_index(bytes), bytes.len())
+        text_trim_checked(self, 1)
     }
 
     /// Trim whitespace from end.
     public fn trim_end(&self) -> Text {
-        let bytes = self.as_bytes();
-        self.slice(0, trim_end_index(bytes, 0))
+        text_trim_checked(self, 2)
     }
 
     /// Replace every occurrence of `pattern` with `replacement`.

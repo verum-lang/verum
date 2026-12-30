@@ -72,10 +72,85 @@ fn text_extended_body(
         state.set_reg(dst, Value::unit());
         return Ok(DispatchResult::Continue);
     }
+    if sub_op == Some(TextSubOpcode::Slice) {
+        let pc = state.pc() as usize;
+        let [dst, text, start, end] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_slice(&bytes[*cursor..])?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION
+            || !function.is_some_and(|f| [dst, text, start, end].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc, message: "checked Text slice requires VBC 2.163 and four in-frame registers".into(),
+            });
+        }
+        let value = super::text_storage::slice_checked(
+            state,
+            state.get_reg(text),
+            state.get_reg(start),
+            state.get_reg(end),
+        )?;
+        state.set_reg(dst, value);
+        return Ok(DispatchResult::Continue);
+    }
+    if matches!(
+        sub_op,
+        Some(TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix | TextSubOpcode::Trim)
+    ) {
+        let pc = state.pc() as usize;
+        let [dst, text, operand] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_ternary(&bytes[*cursor..], "Text affix/trim")?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION
+            || !function.is_some_and(|f| [dst, text, operand].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc, message: "checked Text affix/trim requires VBC 2.163 and three in-frame registers".into(),
+            });
+        }
+        let result = match sub_op {
+            Some(TextSubOpcode::HasPrefix) => {
+                let matched = super::text_storage::has_prefix(
+                    state,
+                    state.get_reg(text),
+                    state.get_reg(operand),
+                )?;
+                Value::from_bool(matched)
+            }
+            Some(TextSubOpcode::HasSuffix) => {
+                let matched = super::text_storage::has_suffix(
+                    state,
+                    state.get_reg(text),
+                    state.get_reg(operand),
+                )?;
+                Value::from_bool(matched)
+            }
+            Some(TextSubOpcode::Trim) => super::text_storage::trim_checked(
+                state,
+                state.get_reg(text),
+                state.get_reg(operand),
+            )?,
+            _ => unreachable!(),
+        };
+        state.set_reg(dst, result);
+        return Ok(DispatchResult::Continue);
+    }
     let dst = read_reg(state)?;
 
     match sub_op {
-        Some(TextSubOpcode::AppendReserved) => unreachable!("complete envelope consumed above"),
+        Some(
+            TextSubOpcode::AppendReserved
+            | TextSubOpcode::Slice
+            | TextSubOpcode::HasPrefix
+            | TextSubOpcode::HasSuffix
+            | TextSubOpcode::Trim,
+        ) => unreachable!("complete envelope consumed above"),
         Some(TextSubOpcode::AdoptOwned) => {
             let pointer = read_reg(state)?;
             let len = read_reg(state)?;

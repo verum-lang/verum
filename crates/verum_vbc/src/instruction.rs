@@ -9901,6 +9901,19 @@ pub enum TextSubOpcode {
     /// Append a borrowed Text to an exclusive Text with sufficient storage.
     /// Format: dst:reg (Unit), destination:reg (&mut Text), source:reg (&Text).
     AppendReserved = 0x37,
+    /// Slice a borrowed Text by checked UTF-8 byte range [start, end).
+    /// Format: dst:reg (Text), text:reg (&Text), start:reg (Int), end:reg (Int).
+    Slice = 0x38,
+    /// Test whether a borrowed Text starts with a borrowed prefix (byte-exact, NUL-safe).
+    /// Format: dst:reg (Bool), text:reg (&Text), prefix:reg (&Text).
+    HasPrefix = 0x39,
+    /// Test whether a borrowed Text ends with a borrowed suffix (byte-exact, NUL-safe).
+    /// Format: dst:reg (Bool), text:reg (&Text), suffix:reg (&Text).
+    HasSuffix = 0x3A,
+    /// Trim whitespace from a borrowed Text (mode: 0=both, 1=start, 2=end).
+    /// Preserves leading ASCII whitespace and trailing Unicode White_Space semantics.
+    /// Format: dst:reg (Text), text:reg (&Text), mode:reg (Int).
+    Trim = 0x3B,
 }
 
 // =========================================================================
@@ -9984,6 +9997,10 @@ impl TextSubOpcode {
             0x35 => Some(Self::Capacity),
             0x36 => Some(Self::TryZeroOwned),
             0x37 => Some(Self::AppendReserved),
+            0x38 => Some(Self::Slice),
+            0x39 => Some(Self::HasPrefix),
+            0x3A => Some(Self::HasSuffix),
+            0x3B => Some(Self::Trim),
             _ => None,
         }
     }
@@ -10030,6 +10047,10 @@ impl TextSubOpcode {
             Self::Capacity     => m!("TEXT_CAPACITY",       Manipulation,   rtext=false, parse=false),
             Self::TryZeroOwned => m!("TEXT_TRY_ZERO_OWNED", Manipulation,   rtext=false, parse=false),
             Self::AppendReserved => m!("TEXT_APPEND_RESERVED", Manipulation, rtext=false, parse=false),
+            Self::Slice        => m!("TEXT_SLICE",          Construction,   rtext=true,  parse=false),
+            Self::HasPrefix    => m!("TEXT_HAS_PREFIX",     Manipulation,   rtext=false, parse=false),
+            Self::HasSuffix    => m!("TEXT_HAS_SUFFIX",     Manipulation,   rtext=false, parse=false),
+            Self::Trim         => m!("TEXT_TRIM",           Construction,   rtext=true,  parse=false),
             Self::AsBytes      => m!("TEXT_AS_BYTES",       Manipulation,   rtext=false, parse=false),
         }
     }
@@ -18918,7 +18939,7 @@ mod tests {
         }
     }
 
-    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 16] = [
+    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 20] = [
         (TextSubOpcode::Copy, 0x00),
         (TextSubOpcode::AdoptOwned, 0x01),
         (TextSubOpcode::ReleaseStorage, 0x02),
@@ -18935,6 +18956,10 @@ mod tests {
         (TextSubOpcode::Capacity, 0x35),
         (TextSubOpcode::TryZeroOwned, 0x36),
         (TextSubOpcode::AppendReserved, 0x37),
+        (TextSubOpcode::Slice, 0x38),
+        (TextSubOpcode::HasPrefix, 0x39),
+        (TextSubOpcode::HasSuffix, 0x3A),
+        (TextSubOpcode::Trim, 0x3B),
     ];
 
     #[test]
@@ -18954,7 +18979,10 @@ mod tests {
     fn text_meta_category_follows_operation_contract() {
         for_every_text_sub_opcode(|op| {
             let expected = match op {
-                TextSubOpcode::Copy | TextSubOpcode::AdoptOwned => TextCategory::Construction,
+                TextSubOpcode::Copy
+                | TextSubOpcode::AdoptOwned
+                | TextSubOpcode::Slice
+                | TextSubOpcode::Trim => TextCategory::Construction,
                 TextSubOpcode::ParseInt | TextSubOpcode::ParseFloat => TextCategory::ParseFromText,
                 TextSubOpcode::IntToText | TextSubOpcode::FloatToText | TextSubOpcode::UIntToText => TextCategory::ConvertToText,
                 // Releasing storage returns Unit and leaves an empty live
@@ -18962,7 +18990,8 @@ mod tests {
                 TextSubOpcode::ReleaseStorage | TextSubOpcode::ByteLen | TextSubOpcode::CharLen
                 | TextSubOpcode::IsEmpty | TextSubOpcode::IsUtf8 | TextSubOpcode::AsBytes
                 | TextSubOpcode::Capacity | TextSubOpcode::TryZeroOwned
-                | TextSubOpcode::AppendReserved => TextCategory::Manipulation,
+                | TextSubOpcode::AppendReserved
+                | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix => TextCategory::Manipulation,
             };
             assert_eq!(op.meta().category, expected);
             assert_eq!(op.category(), expected.as_str());

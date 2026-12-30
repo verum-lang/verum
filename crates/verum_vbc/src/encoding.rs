@@ -461,6 +461,31 @@ pub fn decode_text_append(operands: &[u8]) -> VbcResult<[Reg; 3]> {
     Ok(registers)
 }
 
+/// Decode the complete TextExtended.Slice envelope: `[dst, text, start, end]`.
+pub fn decode_text_slice(operands: &[u8]) -> VbcResult<[Reg; 4]> {
+    let (registers, cursor) = canonical_register_prefix(operands, "Text slice")?;
+    if cursor != operands.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: "unexpected trailing Text slice operands".into(),
+        });
+    }
+    Ok(registers)
+}
+
+/// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`):
+/// `[dst, text, operand]`.
+pub fn decode_text_ternary(operands: &[u8], label: &str) -> VbcResult<[Reg; 3]> {
+    let (registers, cursor) = canonical_register_prefix(operands, label)?;
+    if cursor != operands.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: format!("unexpected trailing {label} operands"),
+        });
+    }
+    Ok(registers)
+}
+
 /// Decode the entire integer extension envelope, including both widths.
 /// Equal widths normalize the source payload in its 64-bit register.
 pub fn decode_integer_extension(bytes: &[u8]) -> VbcResult<(Reg, Reg, u8, u8)> {

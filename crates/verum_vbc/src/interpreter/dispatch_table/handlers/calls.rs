@@ -1788,6 +1788,37 @@ fn try_dispatch_intrinsic_function(
                 return Ok(Some(Value::unit()));
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextSliceChecked))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let start = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                let end = state.registers.get(caller_base, Reg(args_start.0 + 2));
+                return super::text_storage::slice_checked(state, text, start, end).map(Some);
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextHasPrefix))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let prefix = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                return super::text_storage::has_prefix(state, text, prefix)
+                    .map(|matched| Some(Value::from_bool(matched)));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextHasSuffix))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let suffix = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                return super::text_storage::has_suffix(state, text, suffix)
+                    .map(|matched| Some(Value::from_bool(matched)));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextTrimChecked))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let mode = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                return super::text_storage::trim_checked(state, text, mode).map(Some);
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::BytesFindByte))
             {
                 let haystack = state.registers.get(caller_base, args_start);

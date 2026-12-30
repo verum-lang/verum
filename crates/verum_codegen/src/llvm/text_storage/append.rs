@@ -3,17 +3,17 @@
 //! As with exchange, these checks cannot manufacture ownership from capacity.
 use super::*;
 
-struct Span<'ctx> {
-    descriptor: PointerValue<'ctx>,
-    bytes: PointerValue<'ctx>,
-    start: IntValue<'ctx>,
-    end: IntValue<'ctx>,
-    len: IntValue<'ctx>,
-    capacity: IntValue<'ctx>,
-    owned: IntValue<'ctx>,
+pub(super) struct Span<'ctx> {
+    pub(super) descriptor: PointerValue<'ctx>,
+    pub(super) bytes: PointerValue<'ctx>,
+    pub(super) start: IntValue<'ctx>,
+    pub(super) end: IntValue<'ctx>,
+    pub(super) len: IntValue<'ctx>,
+    pub(super) capacity: IntValue<'ctx>,
+    pub(super) owned: IntValue<'ctx>,
 }
 
-fn read<'ctx>(
+pub(super) fn read<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     b: &Builder<'ctx>,
