@@ -1730,12 +1730,12 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // shorten a live entry's probe distance, so only an empty slot ends lookup.
     fn find_index(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
         if self.cap == 0 { return Maybe.None; }
-        let mask = self.cap - 1;
-        let mut probed = 0;
+        let mask: Int = self.cap - 1;
+        let mut probed: Int = 0;
         loop {
-            let hit = @intrinsic("map_storage_probe_hash", self, probed, hash);
+            let hit: Int = @intrinsic("map_storage_probe_hash", self, probed, hash);
             if hit < 0 { return Maybe.None; }
-            let index = (hash + hit) & mask;
+            let index: Int = (hash + hit) & mask;
             let slot = unsafe { &*self.slot_address(index) };
             if slot.key.eq(key) { return Maybe.Some(index); }
             probed = hit + 1;
