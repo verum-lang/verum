@@ -757,3 +757,109 @@ fn retains_structural_context_only_when_referenced() {
     assert!(decoded.module().get_type(used_ctx).is_some());
     assert!(decoded.module().get_type(unused_ctx).is_none());
 }
+
+// StringIds are byte offsets. "junk" and "main" have the same length, so
+// the old offset for "hidden" still denotes a *valid* string ("shared")
+// after compaction. A bounds check alone cannot establish this binding.
+fn dependency_program() -> VbcModule {
+    use verum_vbc::module::{Constant, ModuleDependency};
+    let mut module = VbcModule::new("dependency_projection".into());
+    module.intern_string("junk");
+    let hidden = module.intern_string("hidden");
+    let shared = module.intern_string("shared");
+    module.dependencies.extend([
+        ModuleDependency {
+            name: hidden,
+            hash: 37,
+        },
+        ModuleDependency {
+            name: shared,
+            hash: 91,
+        },
+    ]);
+    let literal = module.add_constant(Constant::String(shared));
+    add_fn(
+        &mut module,
+        "main",
+        2,
+        &[
+            Instruction::LoadK {
+                dst: Reg(1),
+                const_id: literal.0,
+            },
+            Instruction::LoadI {
+                dst: Reg(0),
+                value: 17,
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    for i in 0..verum_vbc::cache_prune::DEFAULT_MIN_PRUNE_FUNCTIONS {
+        add_fn(
+            &mut module,
+            &format!("unused_{i}"),
+            1,
+            &[
+                Instruction::LoadI {
+                    dst: Reg(0),
+                    value: 0,
+                },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+    }
+    // Exercise the ordinary wire reader that supplies module.dependencies.
+    finalize(&module)
+}
+
+#[test]
+fn dependency_names_survive_a_valid_but_unrelated_old_offset() {
+    use verum_vbc::serialize::serialize_pruned_interpreter_cache;
+    let mut module = dependency_program();
+    let check = |image: &VbcModule| {
+        assert_eq!(image.dependencies.len(), 2);
+        for (dep, (name, hash)) in image
+            .dependencies
+            .iter()
+            .zip([("hidden", 37), ("shared", 91)])
+        {
+            assert_eq!(image.get_string(dep.name), Some(name));
+            assert_eq!(dep.hash, hash);
+        }
+    };
+    check(&module);
+    let old = module.dependencies[0].name;
+    let (pruned, stats) = prune_for_interpreter_cache_with_stats(&module, 4).unwrap();
+    assert_eq!(stats.functions_after, 1);
+    assert_eq!(pruned.get_string(old), Some("shared"));
+    check(&pruned);
+    check(&module);
+    let bytes = serialize_pruned_interpreter_cache(&mut module).unwrap();
+    let mut image = InterpreterImage::decode_cache(&bytes).unwrap();
+    assert_eq!(
+        image.module().functions.len(),
+        1,
+        "unexpected full-image fallback"
+    );
+    check(image.module());
+    assert_eq!(
+        image.module().header.dependency_hash,
+        module.header.dependency_hash
+    );
+    image.prepare_dispatch();
+    let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().as_i64(), 17);
+}
+
+#[test]
+fn dependency_names_reject_an_invalid_input_offset_even_on_cache_fallback() {
+    use verum_vbc::{VbcError, serialize::serialize_pruned_interpreter_cache, types::StringId};
+    let mut source = dependency_program();
+    source.dependencies[0].name = StringId(u32::MAX);
+    assert!(prune_for_interpreter_cache_with_stats(&source, 4).is_none());
+    assert!(matches!(
+        serialize_pruned_interpreter_cache(&mut source),
+        Err(VbcError::InvalidStringId(u32::MAX))
+    ));
+    assert_eq!(source.dependencies[0].name, StringId(u32::MAX));
+}

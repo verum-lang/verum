@@ -42,6 +42,13 @@ pub fn serialize_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>
             supported_minor: VERSION_MINOR,
         });
     }
+    // A failed compaction retries this writer with the unpruned input.
+    // Invalid source offsets must not become a successful cache entry.
+    for dep in &module.dependencies {
+        if module.get_string(dep.name).is_none() {
+            return Err(VbcError::invalid_string(dep.name));
+        }
+    }
     module.strip_compile_only_metadata();
     let providers = ProviderSources::new(module);
     let mut serializer = Serializer::new(CompressionOptions::none());

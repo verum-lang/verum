@@ -743,6 +743,11 @@ pub fn prune_for_interpreter_cache_with_stats(
         pruned.source_map = Some(SourceMap { files, entries });
     }
 
+    // Preserve dependency order and content hashes. A dependency may be
+    // the only reference to its name in the executable string pool.
+    for dep in &mut pruned.dependencies {
+        dep.name = str_compactor.map_strict(dep.name)?;
+    }
     pruned.strings = str_compactor.finish();
 
     // Prune `declaration_type_bindings` to owners referenced by surviving types
