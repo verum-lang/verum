@@ -263,6 +263,39 @@ pub(in crate::interpreter) struct ViewPlan {
     exits: List<(u16, Row)>,
 }
 
+/// The facts proved at one return. Borrow the same row for validation
+/// and retirement, without copying the frame or caching a runtime PC.
+pub(in crate::interpreter) struct ExitRow<'a> {
+    facts: &'a Row,
+    length_only: bool,
+}
+
+impl ExitRow<'_> {
+    /// Only a primary binding may witness a descriptor in the seen mask.
+    pub fn primary(&self, reg: Reg) -> Maybe<(u16, bool)> {
+        match self.facts[usize::from(reg.0)] {
+            Fact::View(site) => Some((site, false)),
+            Fact::Dropped(site) => Some((site, true)),
+            _ => None,
+        }
+    }
+
+    pub fn optional(&self, reg: Reg) -> Maybe<u16> {
+        match self.facts[usize::from(reg.0)] {
+            Fact::OptionalView(site) => Some(site),
+            _ => None,
+        }
+    }
+
+    pub fn cleared(&self, reg: Reg) -> bool {
+        self.length_only && self.facts[usize::from(reg.0)] == Fact::Cleared
+    }
+
+    pub fn needs_clear(&self, reg: Reg) -> bool {
+        matches!(self.facts[usize::from(reg.0)], Fact::View(_) | Fact::OptionalView(_))
+    }
+}
+
 impl ViewPlan {
     pub const MAX_ISSUES: usize = MAX_SLOTS;
 
@@ -288,31 +321,12 @@ impl ViewPlan {
         u16::try_from(pc).is_ok_and(|at| self.producers.contains(&(at, dst)))
     }
 
-    /// End-PC of the issuing AsBytes and whether this copy has already
-    /// undergone a typed drop. An early return need not have a drop.
-    pub fn at_return(&self, pc: u32, reg: Reg) -> Maybe<(u16, bool)> {
-        let (_, row) = self.exits.iter().find(|(end, _)| u32::from(*end) == pc)?;
-        match row[reg.0 as usize] {
-            Fact::View(site) => Some((site, false)),
-            Fact::Dropped(site) => Some((site, true)),
-            _ => None,
-        }
-    }
-
-    pub fn optional_at_return(&self, pc: u32, reg: Reg) -> Maybe<u16> {
-        let (_, row) = self.exits.iter().find(|(end, _)| u32::from(*end) == pc)?;
-        match row[reg.0 as usize] {
-            Fact::OptionalView(site) => Some(site),
-            _ => None,
-        }
-    }
-
-    pub fn cleared_at_return(&self, pc: u32, reg: Reg) -> bool {
-        self.length_only
-            && self
-                .exits
-                .iter()
-                .any(|(end, row)| u32::from(*end) == pc && row[reg.0 as usize] == Fact::Cleared)
+    pub fn exit(&self, pc: u32) -> Maybe<ExitRow<'_>> {
+        let (_, facts) = self.exits.iter().find(|(end, _)| u32::from(*end) == pc)?;
+        Some(ExitRow {
+            facts,
+            length_only: self.length_only,
+        })
     }
 
     pub fn prove(module: &VbcModule, id: FunctionId) -> Maybe<Self> {

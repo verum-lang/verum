@@ -536,6 +536,10 @@ impl Views {
         {
             return None;
         }
+        let exit = plan.exit(frame.pc)?;
+        if plan.slots.len() != self.current.generations.len() {
+            return None;
+        }
         if plan.builder {
             state
                 .transient
@@ -545,11 +549,10 @@ impl Views {
         }
         // Verify every live copy and every dropped binding before modifying
         // anything. The ordinary DropTyped has bumped the latter exactly once.
-        let pc = frame.pc;
         let mut seen = 0u32;
         for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.current.generations) {
-            let Some((site, dropped)) = plan.at_return(pc, reg) else {
-                if let Some(site) = plan.optional_at_return(pc, reg) {
+            let Some((site, dropped)) = exit.primary(reg) else {
+                if let Some(site) = exit.optional(reg) {
                     if frame.receiver_may_be_borrowed(reg)
                         || !self.current.accepts_optional(
                             site,
@@ -560,7 +563,7 @@ impl Views {
                     {
                         return None;
                     }
-                } else if plan.cleared_at_return(pc, reg)
+                } else if exit.cleared(reg)
                     && (frame.receiver_may_be_borrowed(reg)
                         || slot_generation(state, base, reg)? != (generation, epoch)
                         || !state.get_reg(reg).is_unit())
@@ -615,9 +618,7 @@ impl Views {
             }
         }
         for &reg in &plan.slots {
-            if matches!(plan.at_return(pc, reg), Some((_, false)))
-                || plan.optional_at_return(pc, reg).is_some()
-            {
+            if exit.needs_clear(reg) {
                 state.set_reg(reg, Value::unit());
             }
         }
