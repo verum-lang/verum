@@ -1,0 +1,26 @@
+// Two mutually indexed reachability predicates. An expiry can be any value
+// while held. Failed requests and authorization retain the projected state.
+// The concrete transition-to-projection mapping is a separate obligation.
+public theorem vacant_deadline(
+    D: Type, zero: D, deadline: D,
+    trace: fn<vacant: meta fn(D)->Type, occupied: meta fn(D)->Type>(
+        vacant(zero),
+        fn<x: meta D, y: meta D>(vacant(x))->occupied(y),
+        fn<x: meta D, y: meta D>(occupied(x))->occupied(y),
+        fn<x: meta D>(occupied(x))->vacant(zero),
+        fn<x: meta D>(vacant(x))->vacant(x),
+        fn<x: meta D>(occupied(x))->occupied(x)
+    )->vacant(deadline)
+): deadline == zero
+proof {
+    exact(trace(
+        |x: D| x == zero,
+        |x: D| x == x,
+        @builtin_refl(zero),
+        |x: D| |y: D| |ih: Path<D>(x,zero)| @builtin_refl(y),
+        |x: D| |y: D| |ih: Path<D>(x,x)| @builtin_refl(y),
+        |x: D| |ih: Path<D>(x,x)| @builtin_refl(zero),
+        |x: D| |ih: Path<D>(x,zero)| ih,
+        |x: D| |ih: Path<D>(x,x)| ih
+    ));
+};
