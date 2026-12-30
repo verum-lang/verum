@@ -1639,11 +1639,23 @@ fn charge_step(
 /// The first instruction is already charged. Reserve only steps strictly
 /// before the next observable poll. The caller may have just polled.
 pub(crate) fn live_jit_poll_window(state: &InterpreterState) -> Option<u64> {
-    (state.config.cancel_flag.is_some()
+    let count = state.global_instruction_count;
+    let threshold = state.safepoint_next_threshold;
+    // Metered machine code admits scalar arithmetic and checked views, no
+    // calls or VM allocations. Boxing on exit happens after the last step.
+    // The heap count therefore cannot reach a higher threshold in flight.
+    if state.config.cancel_flag.is_some()
         || state.dispatch_deadline.is_some()
         || state.config.timeout_ms != 0
-        || state.safepoint_next_threshold != 0)
-        .then(|| POLL_MASK + 1 - (state.global_instruction_count & POLL_MASK))
+        || PollHeap::NonGrowing(&state.heap).may_collect(threshold)
+    {
+        return Some(POLL_MASK + 1 - (count & POLL_MASK));
+    }
+
+    // Keep exact retirement with GC enabled, even between collections.
+    // Switching to unmetered code would lose the next poll's position
+    // and invalidate the code cache whenever the heap crosses its limit.
+    (threshold != 0).then(|| u64::MAX - count.saturating_sub(1))
 }
 
 /// The last check before a bounded, callback-free region publishes its
@@ -1673,6 +1685,17 @@ enum PollHeap<'a> {
     NonGrowing(&'a super::heap::Heap),
 }
 
+impl PollHeap<'_> {
+    #[inline]
+    fn may_collect(self, threshold: usize) -> bool {
+        threshold != 0
+            && match self {
+                Self::MayGrow => true,
+                Self::NonGrowing(heap) => heap.object_count() >= threshold,
+            }
+    }
+}
+
 // Scalar programs can hold an exclusive borrow of their cached plan
 // until commit. Consult just the disjoint polling fields in that case.
 #[inline]
@@ -1687,8 +1710,7 @@ fn poll_allows(
     if count & !POLL_MASK == end & !POLL_MASK {
         return true;
     }
-    (sweep_threshold == 0
-        || matches!(heap, PollHeap::NonGrowing(h) if h.object_count() < sweep_threshold))
+    !heap.may_collect(sweep_threshold)
         && config.cancel_flag.is_none()
         && (config.timeout_ms == 0 || deadline.is_some())
         && deadline.is_none_or(|limit| std::time::Instant::now() < limit)

@@ -96,3 +96,110 @@ fn cancellation_uses_the_first_dispatch_poll_even_if_the_step_limit_is_larger() 
     ));
     assert_steps(&vm, 256, true);
 }
+
+// T6873. loop_body(100) issues 2 + 100 * 3 + 1 commands. Poll 256
+// falls between the 85th increment and its comparison.
+fn pending_op(vm: &Interpreter) -> I {
+    let frame = vm.state.call_stack.current().expect("stopped frame");
+    assert_eq!(frame.function, FunctionId(0));
+    let f = vm.state.module.get_function(frame.function).unwrap();
+    let start = f.bytecode_offset as usize;
+    let wire = &vm.state.module.bytecode[start..start + f.bytecode_length as usize];
+    let mut pc = frame.pc as usize;
+    verum_vbc::bytecode::decode_instruction(wire, &mut pc).unwrap()
+}
+
+fn assert_before_poll_compare(vm: &Interpreter) {
+    assert_steps(vm, 256, true);
+    assert_eq!(vm.state.get_reg(Reg(0)).try_as_i64(), Some(85));
+    assert!(matches!(
+        pending_op(vm),
+        I::CmpI { op: CompareOp::Lt, dst: Reg(2), a: Reg(0), b: Reg(1) }
+    ));
+}
+
+#[test]
+fn gc_threshold_controls_the_native_poll_without_losing_roots_or_steps() {
+    for (due, limit) in [(false, 0), (true, 0), (true, 255)] {
+        let mut vm = metered(&loop_body(100), limit, false);
+        let root = vm.state.heap.alloc_byte_literal(b"root").unwrap().as_ptr();
+        let dead = vm.state.heap.alloc_byte_literal(b"unrooted").unwrap().as_ptr();
+        vm.state.user_tls_slots.insert(7, verum_vbc::Value::from_ptr(root));
+        let live = vm.state.heap.object_count();
+        let collections = vm.state.heap.stats().collections;
+        vm.state.set_safepoint_gc_threshold(live + usize::from(!due));
+
+        let result = vm.execute_function(FunctionId(0));
+        if limit == 255 {
+            // charge_step polls before rejecting the first unpaid operation.
+            assert!(matches!(
+                result,
+                Err(InterpreterError::InstructionLimitExceeded { count: 256, limit: 255 })
+            ));
+            assert_before_poll_compare(&vm);
+        } else {
+            assert_eq!(result.unwrap().as_i64(), 100);
+            assert_steps(&vm, 303, due);
+        }
+        assert_eq!(vm.state.heap.stats().collections - collections, u64::from(due));
+        assert_eq!(vm.state.heap.object_count(), live - usize::from(due));
+        assert!(vm.state.heap.contains(root));
+        assert_eq!(vm.state.heap.contains(dead), !due);
+    }
+}
+
+#[test]
+fn gc_below_threshold_preserves_cancellation_and_deadline_polls() {
+    for cancel in [true, false] {
+        let mut vm = metered(&loop_body(100), 0, cancel);
+        vm.state.set_safepoint_gc_threshold(usize::MAX);
+        if !cancel {
+            // Arm a real deadline without depending on a timeout race.
+            vm.state.config.timeout_ms = 3_600_000;
+        }
+        let result = vm.execute_function(FunctionId(0));
+        if cancel {
+            assert!(matches!(
+                result,
+                Err(InterpreterError::InstructionLimitExceeded { count: 256, limit: 0 })
+            ));
+            assert_before_poll_compare(&vm);
+        } else {
+            assert_eq!(result.unwrap().as_i64(), 100);
+            assert_steps(&vm, 303, true);
+        }
+        assert_eq!(vm.state.heap.stats().collections, 0);
+    }
+}
+
+#[test]
+fn gc_below_threshold_respects_finite_and_representable_step_limits() {
+    for (start, limit, succeeds) in [
+        (0, 302, false),
+        (0, 303, true),
+        (u64::MAX - 302, 0, false),
+        (u64::MAX - 303, 0, true),
+    ] {
+        let mut vm = metered(&loop_body(100), limit, false);
+        vm.state.set_safepoint_gc_threshold(usize::MAX);
+        vm.state.global_instruction_count = start;
+        let result = vm.execute_function(FunctionId(0));
+        let count = start.saturating_add(303);
+        if succeeds {
+            assert_eq!(result.unwrap().as_i64(), 100);
+        } else {
+            let cap = if limit == 0 { u64::MAX } else { limit };
+            assert!(matches!(
+                result,
+                Err(InterpreterError::InstructionLimitExceeded { count: n, limit: m })
+                    if (n, m) == (count, cap)
+            ));
+            assert_eq!(vm.state.get_reg(Reg(0)).try_as_i64(), Some(100));
+            assert!(matches!(pending_op(&vm), I::Ret { value: Reg(0) }));
+        }
+        // At most 303 representable commands cannot cover 100 worst-case
+        // six-command segments. The native prefix must rejoin Tier 0.
+        assert_steps(&vm, count, true);
+        assert_eq!(vm.state.heap.stats().collections, 0);
+    }
+}
