@@ -5,3 +5,4 @@ collections/mod.vr mount:Map mount:List
 text/text.vr Text.from Text.to_text Text.to_ascii_lowercase Text.chars utf8_decode_char_len utf8_char_len Chars Iterator@Chars.next IntoIterator@Chars.into_iter Clone@Text.clone Drop@Text.drop PartialEq@Text.eq Hash@Text.hash Eq@Text
 text/char.vr Char.to_ascii_lowercase Char.is_ascii_uppercase
 intrinsics/runtime/text.vr text_copy text_release_storage
+intrinsics/memory.vr bytes_cmp

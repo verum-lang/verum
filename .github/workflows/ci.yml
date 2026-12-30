@@ -565,7 +565,7 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo test --locked -p verum_vbc --features codegen \
-            --test checked_stdlib_imports --test weft_timeout --test sqlite_filenames
+            --test checked_stdlib_imports --test weft_timeout --test sqlite_filenames --test storage_contracts
 
       - name: Map cursor lengths and checked lookup through mutable slots
         timeout-minutes: 10

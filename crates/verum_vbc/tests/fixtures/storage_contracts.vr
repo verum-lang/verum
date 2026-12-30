@@ -29,16 +29,20 @@ fn probe_storage_results() -> Int {
     put.user_metadata.insert("Owner", "first");
     put.user_metadata.insert("OWNER", "second");
     if put.user_metadata.as_map().len() != 1 || put.user_metadata.get(&"oWnEr") != Some("second") { return 2; }
-    let result = ObjectMetadata.new("folder/été", 0, put.content_type, "opaque-etag", timestamp, put.user_metadata);
+    let result = ObjectMetadata.new("folder/été", 0, put.content_type, "opaque-etag", Some(timestamp), put.user_metadata);
     let meta = match result { Ok(value) => value, Err(_) => return 3 };
     if *meta.key() != "folder/été" || meta.content_length() != 0 || *meta.etag() != "opaque-etag" { return 4; }
-    if *meta.content_type() != "application/octet-stream" || meta.last_modified().unix_seconds != 71 { return 5; }
+    let modified = match meta.last_modified() { Some(value) => value, None => return 5 };
+    if *meta.content_type() != "application/octet-stream" || modified.unix_seconds != 71 || modified.nanos != 4 { return 5; }
     if meta.user_metadata().get(&"owner") != Some("second") { return 6; }
     let mut objects: List<ObjectMetadata> = List.new();
     objects.push(meta);
     let listing = ListPage { objects, common_prefixes: ["children/"], next_token: Some("next") };
     if listing.objects.len() != 1 || listing.common_prefixes[0] != "children/" || listing.next_token != Some("next") { return 7; }
-    let invalid = ObjectMetadata.new("x", -1, "text/plain", "etag", timestamp, UserMetadata.new());
+    let undated = ObjectMetadata.new("x", 0, "text/plain", "etag", None, UserMetadata.new());
+    let undated_meta = match undated { Ok(value) => value, Err(_) => return 10 };
+    if !(undated_meta.last_modified() is None) { return 11; }
+    let invalid = ObjectMetadata.new("x", -1, "text/plain", "etag", Some(timestamp), UserMetadata.new());
     if !(invalid is Err(StorageError.Backend(_))) { return 8; }
     let failure = StorageError.TooLarge { size: 9, limit: 7 };
     match failure {

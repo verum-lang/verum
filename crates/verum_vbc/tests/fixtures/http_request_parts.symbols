@@ -3,3 +3,4 @@ text/text.vr Text.from Clone@Text.clone Text.clone Text.eq_ignore_case Text.to_l
 collections/list.vr List<T>.retain List<T>.retain_mut
 collections/mod.vr mount:List
 intrinsics/runtime/text.vr text_copy text_release_storage char_to_lowercase
+intrinsics/memory.vr bytes_cmp
