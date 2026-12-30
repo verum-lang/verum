@@ -880,6 +880,7 @@ mod scope {
             Direct,
             DirectStore,
             NestedStore,
+            ConditionalStore,
             Pair,
             DeferredPair,
             Guarded { rejoin: bool, jump_if: bool },
@@ -894,6 +895,9 @@ mod scope {
                     // entry, then overwrites the first entry (4, 12, 30, 68).
                     Self::DirectStore => (68., WITH_CALL),
                     Self::NestedStore => (68., NESTED_COST),
+                    // The caller reads its prior SetE. The sums 2, 4, 7, 18
+                    // take the short arm twice and the nested arm twice.
+                    Self::ConditionalStore => (36., STEPS + 2 * 6 + 2 * 14),
                     // Four times (first + current), plus current.
                     Self::Pair | Self::DeferredPair => (24., STEPS + 4 * 2 * 3),
                     Self::Guarded { .. } => (24., STEPS + 4 * 2 * (3 + 4)),
@@ -1017,7 +1021,7 @@ mod scope {
                 };
                 match body {
                     Body::Direct => {}
-                    Body::DirectStore | Body::NestedStore => {
+                    Body::DirectStore | Body::NestedStore | Body::ConditionalStore => {
                         ops[21] = I::SetE {
                             arr: Reg(5),
                             idx: Reg(7),
@@ -1116,7 +1120,31 @@ mod scope {
                     ],
                 ));
             });
-            if !matches!(body, Body::Direct | Body::DirectStore | Body::NestedStore) {
+            if matches!(body, Body::ConditionalStore) {
+                let limit = m.add_constant(Constant::Float(4.));
+                let selector = m.intern_string("Float.scale");
+                let f = &mut m.functions[DOUBLE.0 as usize];
+                m.bytecode.truncate(f.bytecode_offset as usize);
+                f.register_count = 4;
+                f.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::LoadK { dst: Reg(1), const_id: limit.0 },
+                        I::CmpF { op: CompareOp::Gt, dst: Reg(2), a: Reg(0), b: Reg(1) },
+                        I::DropTyped { src: Reg(1), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+                        I::JmpNot { cond: Reg(2), offset: 3 },
+                        I::CallM {
+                            dst: Reg(3),
+                            receiver: Reg(0),
+                            method_id: selector.0,
+                            args: RegRange::default(),
+                        },
+                        I::Jmp { offset: 2 },
+                        I::Mov { dst: Reg(3), src: Reg(0) },
+                        I::Ret { value: Reg(3) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
+            } else if !matches!(body, Body::Direct | Body::DirectStore | Body::NestedStore) {
                 let selector = m.intern_string("Float.scale");
                 let receiver = m.intern_string("self");
                 let f = &mut m.functions[DOUBLE.0 as usize];
@@ -1170,6 +1198,55 @@ mod scope {
                 &mut m.bytecode,
             ) as u32;
             assert_eq!(m.add_function(entry), ENTRY);
+            if matches!(body, Body::ConditionalStore) {
+                use crate::types::{TypeParamDescriptor, TypeParamId};
+                const GENERIC: FunctionId = FunctionId(6);
+
+                // A real method binding and a concrete generic edge. All
+                // three declarations use the existing caller's convention.
+                let mut method = m.functions[DOUBLE.0 as usize].clone();
+                method.id = INNER;
+                method.name = m.intern_string("Float.scale");
+                method.params[0].name = m.intern_string("self");
+                method.bytecode_offset = m.bytecode.len() as u32;
+                method.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::Mov { dst: Reg(1), src: Reg(0) },
+                        I::CallG {
+                            dst: Reg(2),
+                            func_id: GENERIC.0,
+                            type_args: vec![TypeRef::Concrete(TypeId::FLOAT)],
+                            args: RegRange::new(Reg(1), 1),
+                        },
+                        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(3), a: Reg(2), b: Reg(2) },
+                        I::Ret { value: Reg(3) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
+                assert_eq!(m.add_function(method), INNER);
+
+                let mut child = m.functions[DOUBLE.0 as usize].clone();
+                child.id = GENERIC;
+                child.name = m.intern_string("identity");
+                child.is_generic = true;
+                child.type_params.push(TypeParamDescriptor {
+                    name: m.intern_string("T"),
+                    ..Default::default()
+                });
+                child.params[0].type_ref = TypeRef::Generic(TypeParamId(0));
+                child.return_type = TypeRef::Generic(TypeParamId(0));
+                child.register_count = 2;
+                child.bytecode_offset = m.bytecode.len() as u32;
+                child.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::Mov { dst: Reg(1), src: Reg(0) },
+                        I::DropTyped { src: Reg(0), type_ref: TypeRef::Generic(TypeParamId(0)) },
+                        I::Ret { value: Reg(1) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
+                assert_eq!(m.add_function(child), GENERIC);
+            }
             if matches!(body, Body::NestedStore) {
                 let mut child = m.functions[DOUBLE.0 as usize].clone();
                 child.id = INNER;
@@ -1401,6 +1478,69 @@ mod scope {
                         a.registers.get_generation_epoch(i),
                         b.registers.get_generation_epoch(i),
                         "paid={paid} slot={i}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn conditional_method_store_closes_both_arms_and_replays_the_last_nested_call() {
+            use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
+
+            let body = Body::ConditionalStore;
+            let (value, steps) = body.expected();
+            // Before the fourth Call, two 40-step turns and one 48-step turn.
+            // The last turn pays Call, LoadK, CmpF, Drop, JmpNot, CallM,
+            // Mov, CallG, Mov, Drop, Ret, AddF, Ret, Jmp, Ret and SetE.
+            const EDGE: u64 = BEFORE + 12 + 2 * 40 + 48 + 23 + 5;
+            let seal = BEFORE + steps;
+            let full = seal + AFTER;
+            for budget in (EDGE..=EDGE + 16).chain([seal - 1, seal, full]) {
+                let (mut fast, accepted) = run(body, false, false);
+                let (mut counted, _) = run(body, true, false);
+                assert_eq!(accepted, [1, 4, steps]);
+                for vm in [&mut fast, &mut counted] {
+                    let owners = closed_counts(&vm.state);
+                    let visits = terminal_visits(&vm.state);
+                    let limit = vm.state.global_instruction_count + budget;
+                    vm.state.config.max_instructions = limit;
+                    let items = inputs(&mut vm.state, 4.);
+                    let result = vm.execute_function_with_args(ENTRY, &[items]);
+                    if budget == full {
+                        assert_eq!(result.unwrap().try_as_f64(), Some(value));
+                        assert_eq!(vm.state.global_instruction_count, limit);
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::InstructionLimitExceeded { count, .. })
+                                if count == limit + 1
+                        ), "budget={budget}");
+                    }
+                    let sealed = !vm.state.config.count_instructions && budget >= seal;
+                    let end = closed_counts(&vm.state);
+                    let delta: [u64; 3] = std::array::from_fn(|i| end[i] - owners[i]);
+                    assert_eq!(delta, if sealed { accepted } else { [0; 3] }, "budget={budget}");
+                    assert_eq!(
+                        terminal_visits(&vm.state),
+                        [visits[0] + if sealed { 4 } else { 0 }, visits[1]]
+                    );
+                    let data = DirectList::borrow(&vm.state, items).unwrap();
+                    let first = if budget < EDGE + 16 { 14. } else { value };
+                    for (i, x) in [first, 2., 3., 4.].into_iter().enumerate() {
+                        assert_eq!(data.get(i as i64).unwrap().try_as_f64(), Some(x), "budget={budget}");
+                    }
+                }
+                let (a, b) = (&fast.state, &counted.state);
+                assert_eq!(a.call_stack.stack_trace(), b.call_stack.stack_trace(), "budget={budget}");
+                if budget < full {
+                    assert_eq!(a.pc(), b.pc(), "budget={budget}");
+                }
+                assert_eq!(a.registers.top(), b.registers.top());
+                for slot in 0..a.registers.top() as u32 {
+                    assert_eq!(
+                        a.registers.get_generation_epoch(slot),
+                        b.registers.get_generation_epoch(slot),
+                        "budget={budget} slot={slot}"
                     );
                 }
             }
