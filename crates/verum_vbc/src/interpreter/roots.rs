@@ -277,14 +277,10 @@ impl<'a> ShadowTracer<'a> {
             }
             return;
         }
-        if let Some(fat) = v.try_as_fat_ref() {
-            if let Some(owner) = self.state.heap.resolve_live_ref_owner(
-                fat.ptr(),
-                fat.generation(),
-                fat.epoch(),
-            ) {
-                self.mark_header_ptr(owner);
-            }
+        if let Some(fat) = v.try_as_fat_ref()
+            && let Some(owner) = self.state.heap.live_fat_ref_owner(fat)
+        {
+            self.mark_header_ptr(owner);
         }
     }
 

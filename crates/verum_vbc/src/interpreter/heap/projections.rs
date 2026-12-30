@@ -4,6 +4,7 @@
 use super::{Heap, OBJECT_HEADER_SIZE, ObjectHeader};
 use crate::interpreter::{CbgrViolationKind, InterpreterError, InterpreterResult};
 use crate::value::{Capabilities, FatRef, ThinRef, Value};
+use std::ptr::NonNull;
 use verum_common::Map;
 
 #[derive(Debug, Default)]
@@ -285,15 +286,18 @@ impl Heap {
 
     /// An inline array slice issued by this heap carries the byte offset from its
     /// allocation base and that allocation's generation and epoch.
-    fn array_slice_owner(&self, slice: FatRef) -> InterpreterResult<(usize, ProjectionEncoding, Capabilities)> {
+    fn array_slice_owner(
+        &self,
+        slice: FatRef,
+    ) -> InterpreterResult<(NonNull<ObjectHeader>, ProjectionEncoding, Capabilities)> {
         let pointer = slice.ptr() as usize;
         let stale = || InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, ptr: pointer };
         let offset = slice.offset as usize;
         if offset < OBJECT_HEADER_SIZE { return Err(invalid("array view requires its allocation owner")); }
         let owner = pointer.checked_sub(offset).ok_or_else(stale)?;
-        if !self.contains(owner as *const ObjectHeader) { return Err(stale()); }
-        // SAFETY: exact membership establishes a live allocation header.
-        let header = unsafe { &*(owner as *const ObjectHeader) };
+        let owner = self.objects.get(owner as *const ObjectHeader).ok_or_else(stale)?;
+        // SAFETY: get returns the allocator's pointer to this exact live header.
+        let header = unsafe { owner.as_ref() };
         if header.generation != slice.generation() || header.epoch != slice.epoch() || !header.is_valid() {
             return Err(stale());
         }
@@ -310,6 +314,20 @@ impl Heap {
             return Err(invalid("packed slice geometry differs from its owner"));
         }
         Ok((owner, encoding, restrict_storage_access(slice.capabilities(), header.capabilities)))
+    }
+
+    /// An interior view carries the offset established when the array was
+    /// borrowed. Require the same incarnation, element format and extent as
+    /// projection access. Losing read rights alone must not retire storage
+    /// while a borrower can still write. Marking grants no capabilities.
+    pub(in crate::interpreter) fn live_fat_ref_owner(
+        &self,
+        view: FatRef,
+    ) -> Option<NonNull<ObjectHeader>> {
+        if view.offset == 0 {
+            return self.resolve_live_ref_owner(view.ptr(), view.generation(), view.epoch());
+        }
+        self.array_slice_owner(view).ok().map(|(ptr, _, _)| ptr)
     }
 
     /// Return the initialized range whose contents a fixed-array value copy may
@@ -380,6 +398,7 @@ impl Heap {
         &mut self, slice: FatRef, index: usize, caps: Capabilities,
     ) -> InterpreterResult<Value> {
         let (owner, encoding, available) = self.array_slice_owner(slice)?;
+        let owner = owner.as_ptr().addr();
         if index as u64 >= slice.len() {
             return Err(InterpreterError::IndexOutOfBounds { index: index as i64, length: slice.len() as usize });
         }

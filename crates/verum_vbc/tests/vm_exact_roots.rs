@@ -780,3 +780,136 @@ fn text_roots_trace_exact_buffer_bounds_including_empty_mutable_capacity() {
         assert_eq!(all.is_reachable(backing.as_ptr().addr()), reachable);
     }
 }
+
+#[test]
+fn interior_fat_root_uses_its_owner_geometry_and_incarnation() {
+    use verum_vbc::interpreter::OBJECT_HEADER_SIZE;
+    use verum_vbc::value::FatRef;
+
+    for (ty, width, fmt, n) in [
+        (TypeId::U8, 1usize, 1, 8usize),
+        (TypeId::U8, 1, 1, 9),
+        (TypeId::U16, 2, 2, 4),
+        (TypeId::F32, 4, 0x84, 4),
+        (TypeId::F64, 8, 0x88, 4),
+        (TypeId::ARRAY, 8, 0, 4),
+    ] {
+        let mut vm = new_state();
+        let owner = vm.heap.alloc(ty, n * width).unwrap();
+        let addr = owner.as_ptr().addr();
+        let data = owner.data_ptr();
+        let make = |start: usize, len: u64, generation: u32, epoch: u16, rights: Capabilities| {
+            let mut view = FatRef::slice(data.wrapping_add(start), generation, epoch, rights, len);
+            view.offset = (OBJECT_HEADER_SIZE + start) as u32;
+            view.reserved = fmt;
+            view
+        };
+        let gen_id = owner.generation();
+        let epoch = owner.epoch();
+        let count = (n - 1) as u64;
+        let live = make(width, count, gen_id, epoch, Capabilities::READ_ONLY);
+        let mut verify = |view: FatRef, expected| {
+            vm.user_tls_slots.insert(0, Value::from_fat_ref(view));
+            let mark = vm.shadow_mark();
+            assert_eq!(mark.is_reachable(addr), expected, "{ty:?} {view:?}");
+            assert_eq!(mark.reachable_objects.len(), usize::from(expected));
+        };
+        verify(live, true);
+        verify(
+            make(
+                width,
+                count,
+                gen_id,
+                epoch,
+                Capabilities::new(Capabilities::WRITE),
+            ),
+            true,
+        );
+        verify(
+            make(
+                width,
+                count,
+                gen_id.wrapping_add(1),
+                epoch,
+                Capabilities::READ_ONLY,
+            ),
+            false,
+        );
+        verify(
+            make(
+                width,
+                count,
+                gen_id,
+                epoch.wrapping_add(1),
+                Capabilities::READ_ONLY,
+            ),
+            false,
+        );
+        verify(
+            make(width, count + 1, gen_id, epoch, Capabilities::READ_ONLY),
+            false,
+        );
+        verify(
+            make(width, u64::MAX, gen_id, epoch, Capabilities::READ_ONLY),
+            false,
+        );
+        verify(
+            FatRef {
+                reserved: fmt ^ 1,
+                ..live
+            },
+            false,
+        );
+        verify(
+            FatRef {
+                offset: live.offset - 1,
+                ..live
+            },
+            false,
+        );
+        // No fallback to a raw data pointer when a nonzero offset is invalid.
+        let first = make(0, n as u64, gen_id, epoch, Capabilities::READ_ONLY);
+        verify(FatRef { offset: 1, ..first }, false);
+        verify(FatRef { offset: 0, ..first }, true);
+        if width > 1 {
+            verify(make(1, 1, gen_id, epoch, Capabilities::READ_ONLY), false);
+        }
+        verify(live, true);
+        assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 1);
+        vm.user_tls_slots.remove(&0);
+        assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 0);
+        let successor = vm.heap.alloc(ty, n * width).unwrap();
+        vm.user_tls_slots.insert(0, Value::from_fat_ref(live));
+        assert!(vm.shadow_mark().is_unreachable(successor.as_ptr().addr()));
+    }
+}
+
+#[test]
+fn interior_value_slice_as_sole_root_keeps_transitive_children_live() {
+    use verum_vbc::interpreter::OBJECT_HEADER_SIZE;
+    use verum_vbc::value::FatRef;
+    let mut vm = new_state();
+    let (child, tagged) = alloc_record(&mut vm, &[Value::unit()]);
+    let owner = vm
+        .heap
+        .alloc_with_init(TypeId::ARRAY, 16, |data| {
+            data[..8].copy_from_slice(&Value::unit().to_bits().to_ne_bytes());
+            data[8..].copy_from_slice(&tagged.to_bits().to_ne_bytes());
+        })
+        .unwrap();
+    let mut tail = FatRef::slice(
+        owner.data_ptr().wrapping_add(8),
+        owner.generation(),
+        owner.epoch(),
+        Capabilities::READ_ONLY,
+        1,
+    );
+    tail.offset = (OBJECT_HEADER_SIZE + 8) as u32;
+    vm.user_tls_slots.insert(0, Value::from_fat_ref(tail));
+    let before = vm.shadow_mark();
+    assert!(before.is_reachable(owner.as_ptr().addr()));
+    assert!(before.is_reachable(child));
+    assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 2);
+    vm.user_tls_slots.remove(&0);
+    assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 0);
+}
