@@ -356,6 +356,24 @@ impl Objects {
         })
     }
 
+    /// Inspect a small vacancy without changing the availability hints. A
+    /// caller holding several reservations at once must prove their size
+    /// classes are disjoint before consulting them independently.
+    #[inline]
+    pub(super) fn private_slot(&self, size: usize) -> Option<(usize, usize, usize)> {
+        let class = SizeClass::exact(size)?;
+        let available = &self.available[class.index()];
+        let &index = available.last()?;
+        let page = &self.pages[index];
+        if page.count == 0 && available.len() > 1 {
+            // Ordinary retirement would remove this page and relocate another.
+            return None;
+        }
+        let slot = page.first_vacancy();
+        let address = page.pointer(slot).as_ptr().addr();
+        Some((index, slot, address))
+    }
+
     /// Fold a same-slot reserve, publish and immediate retirement without
     /// making the slot live. The caller must have excluded all observers.
     /// No page allocation, removal or change in the next issued slot.
@@ -364,16 +382,8 @@ impl Objects {
         size: usize,
         allow: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
-        let class = SizeClass::exact(size)?;
-        let available = &self.available[class.index()];
-        let &index = available.last()?;
+        let (index, slot, address) = self.private_slot(size)?;
         let page = &mut self.pages[index];
-        if page.count == 0 && available.len() > 1 {
-            // Ordinary retirement would remove this page and relocate another.
-            return None;
-        }
-        let slot = page.first_vacancy();
-        let address = page.pointer(slot).as_ptr().addr();
         let accepted = allow(address)?;
         // Even the last vacancy is safe: publish pops the last available
         // index and retire pushes the same index back into that position.

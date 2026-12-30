@@ -36,6 +36,17 @@ impl Site {
         Some(site)
     }
 
+    /// Preview a bound edge on the same frame without changing its actual PC.
+    pub(in crate::interpreter) fn preview_header(
+        state: &InterpreterState,
+        pc: u32,
+        protocol: bool,
+    ) -> Maybe<Self> {
+        let mut site = Self::current(state, protocol)?;
+        site.pc = pc.checked_add(2)?;
+        Some(site)
+    }
+
     /// PC is the first register operand of an unprefixed CallM.
     #[inline]
     pub(in crate::interpreter) fn numeric(state: &InterpreterState) -> Maybe<Self> {

@@ -526,3 +526,5 @@ pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> boo
 #[cfg(test)]
 #[path = "../../../../tests/interpreter/scalar_leaf.rs"]
 mod tests;
+
+pub(in crate::interpreter::dispatch_table::handlers) use terminal::execute_owner;

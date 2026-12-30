@@ -25,18 +25,24 @@ enum EarlyExit {
     ProjectionMiss,
 }
 
+// The same checked producer arithmetic is usable before New, when no
+// physical receiver exists yet. This part never reads or writes the heap.
+struct Cursor {
+    reverse: bool,
+    relation: Opcode,
+    jump_on: bool,
+    compute: Compute,
+    payload: Input,
+}
+
 struct Batch {
     slot: usize,
     base: u32,
     width: u16,
     fields: [u32; 2],
-    reverse: bool,
-    relation: Opcode,
-    jump_on: bool,
+    cursor: Cursor,
     update: Store,
-    compute: Compute,
     sum: Constructor,
-    payload: Input,
     projection: transient::RepeatedReturn,
     prefix: u64,
     costs: [u64; 2],
@@ -138,13 +144,15 @@ impl Batch {
             base,
             width,
             fields: plan.fields,
-            reverse: plan.reverse,
-            relation: plan.relation,
-            jump_on: plan.jump_on,
+            cursor: Cursor {
+                reverse: plan.reverse,
+                relation: plan.relation,
+                jump_on: plan.jump_on,
+                compute,
+                payload,
+            },
             update,
-            compute,
             sum,
-            payload,
             projection,
             prefix,
             costs,
@@ -169,7 +177,9 @@ impl Batch {
             },
         })
     }
+}
 
+impl Cursor {
     #[inline]
     fn advance(
         &self,
@@ -208,7 +218,9 @@ impl Batch {
         values.computed = Value::from_i64(n);
         values.read(self.payload).is_inline_int().then_some(values)
     }
+}
 
+impl Batch {
     fn publish(&self, state: &mut InterpreterState, values: Values) {
         let plan = state.transient.iterations.selected(self.slot);
         state.registers.set(self.base, plan.owner, values.receiver);
@@ -418,7 +430,8 @@ pub(super) fn run(
         edge.probe(state, "batch_owner");
         return Ok(None);
     }
-    let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true, None) else {
+    let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true, None)
+    else {
         #[cfg(feature = "heap_census")]
         edge.probe(state, "batch_borrow");
         return Ok(None);
@@ -447,7 +460,7 @@ pub(super) fn run(
             }
             break;
         };
-        let Some(values) = batch.advance(receiver, inputs, &mut alternate) else {
+        let Some(values) = batch.cursor.advance(receiver, inputs, &mut alternate) else {
             #[cfg(feature = "heap_census")]
             {
                 batch.early = Some(if alternate.is_some() {
@@ -472,7 +485,7 @@ pub(super) fn run(
         let Some(()) = record.project(
             &edge.call,
             &batch.projection,
-            values.read(batch.payload),
+            values.read(batch.cursor.payload),
             due,
         ) else {
             if let Some((completed, previous)) = last {
@@ -550,3 +563,6 @@ pub(super) fn run(
         .unwrap_or(batch.update.end as usize);
     Ok(Some((site, Opcode::Extended)))
 }
+
+mod closed;
+pub(in crate::interpreter::dispatch_table::handlers) use closed::closed_route;

@@ -362,6 +362,7 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
             region("indexed_header");
             region("indexed_call");
             region("iteration_batch");
+            region("iteration_closed_owner");
             dispatch_loop_table(&mut child).unwrap();
             region("float");
             let frame = parent.call_stack.pop_frame().unwrap();
@@ -394,6 +395,7 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
             "indexed_store",
             "indexed_call",
             "iteration_batch",
+            "iteration_closed_owner",
         ]
     );
     let inner = &w.records[0];

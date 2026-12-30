@@ -23,6 +23,7 @@ use verum_common::{Heap, List, Maybe};
 
 mod carry;
 mod graph;
+mod scope;
 pub(in crate::interpreter) use carry::TurnValues;
 use carry::{Backedge, Turn};
 pub(in crate::interpreter) use graph::{ObserverImage, run_observers};
@@ -88,6 +89,16 @@ impl Owner {
         }
         direct_record(state, receiver)
     }
+}
+
+/// Checked roots for one immutable evaluation scope. A normal instruction
+/// borrows them for one evaluation. A closed, store-free loop can retain the
+/// same borrow until its exit image is ready. No entry is cached in the VM.
+struct ReadRoots<'a> {
+    lists: [Maybe<DirectList<'a>>; LISTS],
+    fields: [Value; LISTS],
+    sources: [usize; LISTS],
+    protected: [usize; LISTS],
 }
 
 #[derive(Default)]
@@ -385,10 +396,20 @@ impl Plan {
         state: &InterpreterState,
         base: u32,
         values: &mut [Value; VALUES],
-        mut reads: Maybe<&mut RepeatedReads>,
+        reads: Maybe<&mut RepeatedReads>,
         ready: u64,
-        mut writes: Maybe<&mut DirectStores<'_>>,
+        writes: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<()> {
+        let roots = self.read_roots(state, base, reads)?;
+        self.evaluate_bound(state, base, values, ready, writes, &roots)
+    }
+
+    fn read_roots<'a>(
+        &self,
+        state: &'a InterpreterState,
+        base: u32,
+        mut reads: Maybe<&mut RepeatedReads>,
+    ) -> Maybe<ReadRoots<'a>> {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
         let mut sources = [0; LISTS];
@@ -443,6 +464,29 @@ impl Plan {
             };
             fields[slot] = value;
         }
+        Some(ReadRoots {
+            lists,
+            fields,
+            sources,
+            protected,
+        })
+    }
+
+    fn evaluate_bound(
+        &self,
+        state: &InterpreterState,
+        base: u32,
+        values: &mut [Value; VALUES],
+        ready: u64,
+        mut writes: Maybe<&mut DirectStores<'_>>,
+        roots: &ReadRoots<'_>,
+    ) -> Maybe<()> {
+        let ReadRoots {
+            lists,
+            fields,
+            sources,
+            protected,
+        } = roots;
         let mut pending = u64::MAX
             .checked_shr((VALUES - self.values.len()) as u32)
             .unwrap_or(0)

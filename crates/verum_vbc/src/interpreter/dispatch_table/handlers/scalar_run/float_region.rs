@@ -393,6 +393,10 @@ impl Continuation {
             .for_each(visit);
     }
 
+    pub(super) fn closed_exit(&self) -> (u32, &[Reg]) {
+        (self.plan.resume, &self.plan.drops)
+    }
+
     pub(super) fn external_inputs(&self) -> impl Iterator<Item = (usize, Reg)> + '_ {
         (self.first_input..).zip(self.plan.inputs.iter().copied())
     }

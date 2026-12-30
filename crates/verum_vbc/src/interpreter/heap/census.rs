@@ -279,7 +279,9 @@ pub struct IterationProbe {
     pub header: u32,
     /// Selected producer or callee. Local operations use the caller.
     pub target: FunctionId,
-    /// One event within its gate. Gates along the same path overlap.
+    /// Event within its gate. Gates along the same path overlap. Closed
+    /// scopes count owners, completed backedges and instruction charges
+    /// independently, without adding them to the ordinary batch ledger.
     pub reason: &'static str,
 }
 
@@ -643,6 +645,37 @@ impl Heap {
         target: FunctionId,
         reason: &'static str,
     ) {
+        self.record_probe(caller, header, target, reason, 1);
+    }
+
+    /// A closed scope starts at New, before any physical method frame.
+    /// Include that paid instruction, the prefix, full turns, terminal
+    /// test and cleanup once. Only productive backedges count as turns.
+    pub(in crate::interpreter) fn census_closed_iteration(
+        &mut self,
+        caller: FunctionId,
+        header: u32,
+        target: FunctionId,
+        turns: u16,
+        steps: u64,
+    ) {
+        for (reason, amount) in [
+            ("iteration_closed_owner", 1),
+            ("iteration_closed_turns", u64::from(turns)),
+            ("iteration_closed_steps", steps),
+        ] {
+            self.record_probe(caller, header, target, reason, amount);
+        }
+    }
+
+    fn record_probe(
+        &mut self,
+        caller: FunctionId,
+        header: u32,
+        target: FunctionId,
+        reason: &'static str,
+        amount: u64,
+    ) {
         let ledger = &mut self.census;
         let key = IterationProbe {
             caller,
@@ -651,14 +684,14 @@ impl Heap {
             reason,
         };
         if let Some(count) = ledger.iteration_probes.get_mut(&key) {
-            if let Some(next) = count.checked_add(1) {
+            if let Some(next) = count.checked_add(amount) {
                 *count = next;
                 return;
             }
         } else if ledger.iteration_probes.len() < MAX_ITERATION_RUNS
             && ledger.iteration_probes.try_reserve(1).is_ok()
         {
-            ledger.iteration_probes.insert(key, 1);
+            ledger.iteration_probes.insert(key, amount);
             return;
         }
         ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);

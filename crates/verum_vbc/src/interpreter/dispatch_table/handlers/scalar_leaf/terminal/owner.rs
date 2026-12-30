@@ -154,3 +154,6 @@ impl Transfer {
 #[cfg(test)]
 #[path = "../../../../../../tests/interpreter/terminal_owner.rs"]
 mod tests;
+
+pub(super) mod constructor;
+pub(in crate::interpreter::dispatch_table::handlers) use constructor::execute_owner;

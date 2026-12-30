@@ -1343,8 +1343,14 @@ impl Heap {
     /// last-use transfer. No vacancies are published. The caller reissues
     /// the private headers in allocator order, without crossing an epoch.
     pub(super) fn transfer_budget(&mut self, count: u32, bytes: usize) -> Option<u32> {
+        self.closed_budget(count, bytes, bytes)
+    }
+
+    /// Logical allocation traffic and maximum simultaneous live storage are
+    /// different for a producer whose return value dies after each turn.
+    fn closed_budget(&mut self, count: u32, bytes: usize, live: usize) -> Option<u32> {
         let end = self.generation.checked_add(count)?;
-        let peak = self.allocated.checked_add(bytes)?;
+        let peak = self.allocated.checked_add(live)?;
         if end > verum_common::cbgr::GEN_MAX || peak > self.threshold {
             return None;
         }
@@ -1362,6 +1368,42 @@ impl Heap {
         self.stats.elided_allocs += charges;
         self.stats.elided_bytes += total;
         Some(first)
+    }
+
+    /// Admit the private owner, one reused payload vacancy and the final
+    /// empty result together. All three are distinct size classes. The
+    /// ordinary allocator handles cold pages, conflicting addresses,
+    /// threshold changes and epoch rollover. No guest code runs between
+    /// successful admission and the final retirement of the owner.
+    pub(super) fn closed_owner(
+        &mut self,
+        fields: usize,
+        turns: u16,
+        allow: impl Fn(usize) -> bool,
+    ) -> Option<(Value, Value)> {
+        if !(3..=8).contains(&fields) || turns == 0 {
+            return None;
+        }
+        let record = fields * size_of::<Value>();
+        let empty = 8;
+        let payload = empty + size_of::<Value>();
+        let vacant = |size| {
+            let (_, _, addr) = self.objects.private_slot(size)?;
+            let value = Value::from_exposed_address(addr as u128)?;
+            (value.is_regular_ptr() && value.as_ptr::<u8>().addr() == addr && allow(addr))
+                .then_some((addr, value))
+        };
+        let (owner_addr, owner) = vacant(record)?;
+        let (payload_addr, _) = vacant(payload)?;
+        let (empty_addr, terminal) = vacant(empty)?;
+        let peak = record + payload + 2 * OBJECT_HEADER_SIZE;
+        let traffic = record + empty + 2 * OBJECT_HEADER_SIZE
+            + usize::from(turns) * (payload + OBJECT_HEADER_SIZE);
+        self.closed_budget(u32::from(turns) + 2, traffic, peak)?;
+        self.retire_receipts(payload_addr);
+        self.retire_receipts(empty_addr);
+        self.retire_receipts(owner_addr);
+        Some((owner, terminal))
     }
 
     /// Only for a fully proved and uninterruptible producer/consumer pair.
@@ -1615,7 +1657,11 @@ impl Heap {
     fn account_retirement(&mut self, address: usize, total_size: usize) {
         self.allocated = self.allocated.saturating_sub(total_size);
         self.stats.total_frees += 1;
+        self.retire_receipts(address);
+    }
 
+    #[inline]
+    fn retire_receipts(&mut self, address: usize) {
         // Empty removal still computes a key hash. Check each independent
         // receipt table, regardless of the retiring object's reported type.
         if !self.callables.is_empty() {

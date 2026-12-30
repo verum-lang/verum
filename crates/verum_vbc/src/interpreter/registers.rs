@@ -212,6 +212,25 @@ impl RegisterFile {
         self.direct_access
     }
 
+    /// Commit consecutive scalar retirements of a single live slot from
+    /// a private register image. All intermediate versions must be dead.
+    /// Epoch rollover, task mappings and native scalar addresses require
+    /// ordinary per-retirement processing. A refusal has no side effects.
+    #[inline]
+    pub(super) fn try_retire_repeated_scalar(&mut self, slot: u32, drops: u16) -> bool {
+        let idx = slot as usize;
+        if drops == 0 || idx >= self.top || !self.direct_access() || !self.flat_slots() {
+            return false;
+        }
+        let generation = &mut self.slot_generations[idx];
+        if *generation > GEN_MAX - u32::from(drops) {
+            return false;
+        }
+        *generation += u32::from(drops);
+        self.registers[idx] = Value::unit();
+        true
+    }
+
     /// Account for complete, non-overlapping lifetimes immediately above the
     /// current frame. A checked scalar region supplies one increment per push,
     /// pop and typed retirement. No references, external addresses or pending

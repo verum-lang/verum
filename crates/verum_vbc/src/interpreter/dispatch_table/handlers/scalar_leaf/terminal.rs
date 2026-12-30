@@ -35,6 +35,7 @@ const REJECTED: u16 = u16::MAX;
 pub(super) struct Cache {
     index: List<u16>,
     plans: List<Plan>,
+    constructors: owner::constructor::Recipes,
 }
 
 #[derive(Clone, Copy)]
@@ -838,3 +839,5 @@ pub(in crate::interpreter::dispatch_table::handlers) fn preview_method(
         &plan.increments,
     ))
 }
+
+pub(in crate::interpreter::dispatch_table::handlers) use owner::execute_owner;

@@ -162,11 +162,41 @@ impl Plan {
 
 type Step = (usize, Opcode, InterpreterResult<DispatchResult>);
 
+// The sole lowering at this verified New PC accepts a closed constructor:
+// only immediate operands and their local copies can reach its fields.
+// Bind the schedule to both producer sites and their actual input bits.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct Cleanup {
+    caller: FunctionId,
+    after_new: u32,
+    transfer: FunctionId,
+    producer: FunctionId,
+    payload: Reg,
+    productive_end: u32,
+    terminal_site: u32,
+    inputs: [u64; 2],
+    header: u32,
+    landing: u32,
+    after_test: u32,
+    receiver: Reg,
+    condition: Reg,
+}
+
+// Only inline integer literals and the producer's final Boolean. Never
+// retain a register version, an owner address, a borrow or an admission.
+struct Schedule {
+    items: List<Value>,
+    inputs: [Value; 2],
+    flag: Value,
+    resume: u32,
+}
+
 /// Kept inside the image's verified function prefix. Bound space and cold
 /// analysis even for images containing many different accessors.
 #[derive(Default)]
 pub(in crate::interpreter) struct Cache {
     slots: List<Maybe<(FunctionId, Maybe<Box<Plan>>)>>,
+    cleanups: transient::ProofSlots<Cleanup, Schedule, 64>,
 }
 
 impl Cache {
@@ -699,3 +729,5 @@ fn execute_selected(state: &mut InterpreterState, index: usize, owner: Reg) -> M
 #[cfg(test)]
 #[path = "../../../../tests/interpreter/iteration.rs"]
 mod tests;
+
+pub(super) use cycle::closed_route;

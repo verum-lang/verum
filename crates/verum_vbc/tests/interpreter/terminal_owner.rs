@@ -40,7 +40,7 @@ fn body() -> List<I> {
     ])
 }
 
-fn cold(dst: Reg, ops: &[I]) -> Interpreter {
+fn cold_with_main(main: &[I], ops: &[I]) -> Interpreter {
     let mut m = VbcModule::new("move_chain".into());
     let mut ty = TypeDescriptor {
         id: ID,
@@ -56,15 +56,7 @@ fn cold(dst: Reg, ops: &[I]) -> Interpreter {
     });
     m.types.push(ty);
     m.header.type_table_count = 1;
-    let main = [
-        I::Call {
-            dst,
-            func_id: FORWARD.0,
-            args: RegRange::new(Reg(0), 1),
-        },
-        I::Ret { value: dst },
-    ];
-    for (id, name, code) in [(ROOT, "outer", main.as_slice()), (FORWARD, "forward", ops)] {
+    for (id, name, code) in [(ROOT, "outer", main), (FORWARD, "forward", ops)] {
         let mut f = FunctionDescriptor::new(m.intern_string(name));
         f.id = id;
         f.has_source_body = true;
@@ -89,6 +81,18 @@ fn cold(dst: Reg, ops: &[I]) -> Interpreter {
         .unwrap();
     vm.state.config.count_instructions = false;
     vm
+}
+
+fn cold(dst: Reg, ops: &[I]) -> Interpreter {
+    let main = [
+        I::Call {
+            dst,
+            func_id: FORWARD.0,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::Ret { value: dst },
+    ];
+    cold_with_main(&main, ops)
 }
 
 fn warm(dst: Reg) -> Interpreter {
@@ -322,4 +326,177 @@ fn in_place_transfer_cannot_hide_stack_pressure_or_a_mutable_poll() {
             ));
         }
     }
+}
+
+fn setup() -> List<I> {
+    List::from_iter([
+        I::New {
+            dst: Reg(1),
+            type_id: ID.0,
+            field_count: 1,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: -13,
+        },
+        I::SetF {
+            obj: Reg(1),
+            field_idx: 0,
+            value: Reg(2),
+        },
+        I::Call {
+            dst: Reg(1),
+            func_id: FORWARD.0,
+            args: RegRange::new(Reg(1), 1),
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        I::TryBegin { handler_offset: 3 },
+        I::TryEnd,
+        I::Ret { value: Reg(3) },
+        I::RethrowException,
+    ])
+}
+
+fn at_new(vm: &mut Interpreter) -> &mut InterpreterState {
+    let s = enter(vm, Value::unit());
+    validate_frame_parameter_convention(s).unwrap();
+    let mut pc = 0;
+    assert!(matches!(
+        crate::bytecode::decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        I::New { .. }
+    ));
+    s.set_pc(pc as u32);
+    s.global_instruction_count += 1;
+    s
+}
+
+fn warm_setup(ir: &[I]) -> Interpreter {
+    let mut vm = cold_with_main(ir, &body());
+    for _ in 0..3 {
+        let _ = vm
+            .execute_function_with_args(ROOT, &[Value::unit()])
+            .unwrap();
+    }
+    vm
+}
+
+#[test]
+fn prefix_reads_no_physical_owner_and_agrees_with_real_entry() {
+    let mut vm = warm_setup(&setup());
+    let s = at_new(&mut vm);
+    let issued = s.heap.stats().total_allocs;
+    let pc = s.pc();
+    let plan = constructor::preview(s, Reg(1), ID, 1).unwrap();
+    assert_eq!(plan.transfer, FORWARD);
+    assert_eq!(plan.transfer_width, WIDTH);
+    assert_eq!(plan.fields[0].try_as_i64(), Some(-13));
+    assert_eq!(plan.writes, 0b1110);
+    assert_eq!(plan.aliases, 0b1010);
+    assert!(plan.consumed_by(Reg(3), Reg(1)));
+    assert!(!plan.consumed_by(Reg(3), Reg(3)));
+    assert!(!plan.consumed_by(Reg(3), Reg(2)));
+    assert!(plan.landing > plan.header);
+    assert_eq!(plan.end, 111);
+    assert_eq!((s.pc(), s.global_instruction_count), (pc, 101));
+    assert_eq!(s.heap.stats().total_allocs, issued);
+    assert_eq!(s.exception_handlers.len(), 0);
+    assert!(s.get_reg(Reg(1)).is_unit());
+    s.config.count_instructions = true;
+    s.set_pc(0);
+    s.global_instruction_count -= 1;
+    for _ in 0..11 {
+        step(s);
+    }
+    assert_eq!(
+        (s.pc(), s.global_instruction_count),
+        (plan.header, plan.end)
+    );
+    assert_eq!(
+        s.exception_handlers.peek().unwrap().handler_pc,
+        plan.landing as usize
+    );
+    assert_eq!(s.heap.stats().total_allocs, issued + 1);
+    assert_eq!(s.get_reg(Reg(3)).bits(), s.get_reg(Reg(1)).bits());
+    let v = s.get_reg(Reg(3));
+    let obj = s
+        .heap
+        .get_object(v.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
+        .unwrap();
+    assert_eq!(
+        obj.data_slice(),
+        plan.fields[0].bits().to_ne_bytes().as_slice()
+    );
+}
+
+#[test]
+fn prefix_refuses_cold_changed_or_observable_edges_before_issuing_a_slot() {
+    let mut cold = cold_with_main(&setup(), &body());
+    assert!(constructor::preview(at_new(&mut cold), Reg(1), ID, 1).is_none());
+    let mut vm = warm_setup(&setup());
+    let s = at_new(&mut vm);
+    let pc = s.pc();
+    let issued = s.heap.stats().total_allocs;
+    let ok = |s: &mut InterpreterState| constructor::preview(s, Reg(1), ID, 1).is_some();
+    assert!(ok(s));
+    assert!(constructor::preview(s, Reg(1), ID, 2).is_none());
+    assert!(constructor::preview(s, Reg(2), ID, 1).is_none());
+    s.config.max_instructions = 110;
+    assert!(!ok(s));
+    s.config.max_instructions = 111;
+    assert!(ok(s));
+    s.config.max_instructions = 0;
+    s.config.count_instructions = true;
+    assert!(!ok(s));
+    s.config.count_instructions = false;
+    s.global_instruction_count = 249;
+    s.config.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    assert!(!ok(s));
+    s.global_instruction_count = 101;
+    s.config.cancel_flag = None;
+    assert!(ok(s));
+    s.intercept_verdicts.clear();
+    assert!(!ok(s));
+    assert_eq!((s.pc(), s.global_instruction_count), (pc, 101));
+    assert_eq!(s.heap.stats().total_allocs, issued);
+    assert!(s.get_reg(Reg(1)).is_unit());
+    assert_eq!(s.exception_handlers.len(), 0);
+}
+
+#[test]
+fn prefix_refuses_exposure_but_preserves_all_names_of_the_owner() {
+    let mut ir = setup();
+    ir[4] = I::Mov {
+        dst: Reg(3),
+        src: Reg(1),
+    };
+    ir.insert(
+        5,
+        I::Mov {
+            dst: Reg(0),
+            src: Reg(1),
+        },
+    );
+    let mut vm = warm_setup(&ir);
+    let plan = constructor::preview(at_new(&mut vm), Reg(1), ID, 1).unwrap();
+    assert_eq!(plan.aliases, 0b1011);
+    assert!(!plan.consumed_by(Reg(3), Reg(1)));
+    let mut ir = setup();
+    ir[1] = I::Mov {
+        dst: Reg(2),
+        src: Reg(1),
+    };
+    let mut vm = warm_setup(&ir);
+    assert!(constructor::preview(at_new(&mut vm), Reg(1), ID, 1).is_none());
+    let mut ir = setup();
+    ir[1] = I::Mov {
+        dst: Reg(2),
+        src: Reg(0),
+    };
+    let mut vm = warm_setup(&ir);
+    assert!(constructor::preview(at_new(&mut vm), Reg(1), ID, 1).is_none());
 }

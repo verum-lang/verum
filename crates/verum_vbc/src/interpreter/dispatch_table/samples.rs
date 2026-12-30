@@ -234,7 +234,7 @@ impl Composition {
 }
 
 // One bit per publication kind in Interval::regions. Keep the fallback last.
-const REGIONS: [&str; 13] = [
+const REGIONS: [&str; 14] = [
     "integer",
     "integer_float",
     "float",
@@ -247,6 +247,7 @@ const REGIONS: [&str; 13] = [
     "indexed_store",
     "indexed_call",
     "iteration_batch",
+    "iteration_closed_owner",
     "other",
 ];
 const _: () = assert!(REGIONS.len() <= u16::BITS as usize);

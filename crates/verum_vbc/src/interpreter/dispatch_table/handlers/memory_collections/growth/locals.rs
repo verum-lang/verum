@@ -352,6 +352,28 @@ impl Locals {
             || self.records.departing(depth)
     }
 
+    /// Only disjoint local arrays can suspend their ordinary owner accounting.
+    /// Recheck the complete future write mask before any eventual commit.
+    pub(in crate::interpreter) fn permits_owner_prefix(&self, depth: usize, writes: u64) -> bool {
+        let disjoint = |r: Reg| r.0 >= 64 || writes & (1 << r.0) == 0;
+        depth > 0
+            && !self.check_direct_frame(depth)
+            && !self.check_text_call(depth)
+            && !self.departing(depth + 1)
+            && !self.departing(depth + 2)
+            && self.deferred.depth != depth
+            && !self.returned.departing(depth)
+            && !self.detach.departing(depth)
+            && self.append.depth != depth
+            && !self.views.departing(depth)
+            && !self.text.departing(depth)
+            && self.borrow_depth != depth
+            && !self.records.departing(depth)
+            && (self.depth != depth || self.active.iter().all(|local| {
+                disjoint(local.binding) && disjoint(local.producer.list)
+            }))
+    }
+
     // This admission is narrower than a general call. An observer graph
     // can execute only a checked, by-value numeric leaf. Any ownership
     // protocol except an ordinary suspended projection keeps its hooks.

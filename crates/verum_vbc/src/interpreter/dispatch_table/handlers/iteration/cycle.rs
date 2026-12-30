@@ -301,3 +301,5 @@ fn run_cycle(
     }
     Ok(Some(step))
 }
+
+pub(in crate::interpreter::dispatch_table::handlers) use batch::closed_route;

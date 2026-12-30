@@ -199,3 +199,72 @@ fn variant_census_bounds_distinct_publications_and_marks_missing_evidence() {
     assert_eq!(unknown.variant_losses, 1);
     assert!(unknown.variant_declines.is_empty());
 }
+
+#[test]
+fn closed_owner_uses_the_actual_vacancies_and_only_one_return_is_live() {
+    for fields in 3..=8 {
+        for turns in [1u16, 7, 64] {
+            let mut heap = Heap::new();
+            let bytes = fields * size_of::<Value>();
+            for size in [bytes, 16, 8] {
+                heap.alloc(TypeId::U64, size).unwrap();
+            }
+            let start = heap.generation;
+            let live = heap.allocated();
+            let before = heap.stats().total_bytes;
+            let peak = live + bytes + 16 + 2 * OBJECT_HEADER_SIZE;
+            heap.threshold = peak;
+            let (record, empty) = heap.closed_owner(fields, turns, |_| true).unwrap();
+            let traffic = bytes + 8 + 2 * OBJECT_HEADER_SIZE
+                + usize::from(turns) * (16 + OBJECT_HEADER_SIZE);
+            assert_eq!(heap.object_count(), 3);
+            assert_eq!(heap.allocated(), live);
+            assert_eq!(heap.stats().peak_bytes, peak);
+            assert_eq!(heap.stats().total_bytes, before + traffic as u64);
+            assert_eq!(heap.stats().elided_bytes, traffic as u64);
+            assert_eq!(heap.stats().total_allocs, 5 + u64::from(turns));
+            assert_eq!(heap.stats().elided_allocs, 2 + u64::from(turns));
+            assert_eq!(heap.stats().total_frees, 2 + u64::from(turns));
+            assert_eq!(heap.generation, start + 2 + u32::from(turns));
+            let fresh = heap.alloc(TypeId::U64, bytes).unwrap();
+            assert_eq!(record.as_ptr::<ObjectHeader>(), fresh.as_ptr());
+            let next = heap.alloc_variant(TypeId::MAYBE, 0, 0).unwrap();
+            assert_eq!(empty.as_ptr::<ObjectHeader>(), next.as_ptr());
+        }
+    }
+}
+
+#[test]
+fn closed_owner_refusals_leave_all_three_reservations_pending() {
+    let mut heap = Heap::new();
+    for size in [24, 16, 8] {
+        assert!(heap.closed_owner(3, 7, |_| true).is_none());
+        heap.alloc(TypeId::U64, size).unwrap();
+    }
+    let next = |heap: &Heap| [24, 16, 8].map(|size| heap.objects.private_slot(size).unwrap().2);
+    let expected = next(&heap);
+    let generation = heap.generation;
+    let live = heap.allocated();
+    for reject in expected {
+        assert!(heap.closed_owner(3, 7, |addr| addr != reject).is_none());
+    }
+    for size in [0, 1, 2, 9, usize::MAX] {
+        assert!(heap.closed_owner(size, 7, |_| true).is_none());
+    }
+    assert!(heap.closed_owner(3, 0, |_| true).is_none());
+    heap.threshold = live + 24 + 16 + 2 * OBJECT_HEADER_SIZE - 1;
+    assert!(heap.closed_owner(3, 7, |_| true).is_none());
+    heap.threshold += 1;
+    assert_eq!(generation, heap.generation);
+    heap.generation = verum_common::cbgr::GEN_MAX - 8;
+    assert!(heap.closed_owner(3, 7, |_| true).is_none());
+    assert_eq!(heap.generation, verum_common::cbgr::GEN_MAX - 8);
+    assert_eq!(next(&heap), expected);
+    assert_eq!(heap.allocated(), live);
+    assert_eq!(heap.stats().peak_bytes, live);
+    assert_eq!(heap.stats().total_allocs, 3);
+    assert_eq!(heap.stats().elided_allocs, 0);
+    assert_eq!(heap.stats().total_frees, 0);
+    assert!(heap.closed_owner(3, 6, |_| true).is_some());
+    assert_eq!(heap.generation, verum_common::cbgr::GEN_MAX);
+}

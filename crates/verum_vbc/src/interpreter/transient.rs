@@ -62,6 +62,16 @@ impl<K, P, const LIMIT: usize> Default for ProofSlots<K, P, LIMIT> {
 }
 
 impl<K: Eq + Hash, P, const LIMIT: usize> ProofSlots<K, P, LIMIT> {
+    /// Read the hint installed by regular execution. This is a prediction,
+    /// never identity or authority to elide a constructor.
+    #[inline]
+    fn predicted(&self, hint: u32, key: &K) -> Maybe<u8> {
+        let bucket = hint as usize & (LIMIT - 1);
+        let &slot = self.hints.get(bucket)?;
+        let (saved, _) = self.facts.get_index(usize::from(slot))?;
+        (saved == key).then_some(slot)
+    }
+
     #[inline]
     pub(super) fn slot(
         &mut self,
@@ -70,10 +80,7 @@ impl<K: Eq + Hash, P, const LIMIT: usize> ProofSlots<K, P, LIMIT> {
         prove: impl FnOnce() -> Maybe<P>,
     ) -> Maybe<u8> {
         let bucket = hint as usize & (LIMIT - 1);
-        if let Some(&slot) = self.hints.get(bucket)
-            && let Some((saved, _)) = self.facts.get_index(usize::from(slot))
-            && *saved == key
-        {
+        if let Some(slot) = self.predicted(hint, &key) {
             return Some(slot);
         }
         let index = match self.facts.get_index_of(&key) {
@@ -106,6 +113,13 @@ struct Site {
     caller: FunctionId,
     resume: u32,
     result: Reg,
+}
+
+impl Site {
+    #[inline]
+    fn hint(&self) -> u32 {
+        self.caller.0.wrapping_mul(31) ^ self.resume ^ self.after_make.rotate_left(3)
+    }
 }
 
 /// Caller-side bounds from the verified predecessor/successor walk.
@@ -315,6 +329,10 @@ impl Sites {
         self.watching.is_some()
     }
 
+    pub(super) fn pending_projection(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The slot whose actual value and generation a numeric call must
     /// preserve until its normal discharge check.
     #[inline]
@@ -336,7 +354,7 @@ impl Sites {
         if site.producer.0 as usize >= self.verified || site.caller.0 as usize >= self.verified {
             return None;
         }
-        let hint = site.caller.0.wrapping_mul(31) ^ site.resume ^ site.after_make.rotate_left(3);
+        let hint = site.hint();
         #[cfg(feature = "heap_census")]
         let i = self.cache.facts.len();
         self.cache.slot(hint, site, || {
@@ -569,8 +587,22 @@ fn link_return<'a, const PAYLOAD: bool>(
     tag: u32,
     width: u16,
 ) -> Maybe<(u8, &'a Plan)> {
+    let key = return_key::<PAYLOAD>(state, call, after_make, dst, owner, tag)?;
+    let slot = state.transient.plan_slot(&state.module, key)?;
+    checked_return::<PAYLOAD>(state, call, width, slot)
+}
+
+#[inline]
+fn return_key<const PAYLOAD: bool>(
+    state: &InterpreterState,
+    call: &super::bound_cache::prefix::Plan,
+    after_make: u32,
+    dst: Reg,
+    owner: TypeId,
+    tag: u32,
+) -> Maybe<Site> {
     let parent = state.call_stack.current()?;
-    let key = Site {
+    Some(Site {
         producer: call.target,
         after_make,
         dst,
@@ -580,8 +612,75 @@ fn link_return<'a, const PAYLOAD: bool>(
         caller: parent.function,
         resume: call.resume,
         result: call.dst,
-    };
-    let slot = state.transient.plan_slot(&state.module, key)?;
+    })
+}
+
+pub(super) struct WarmReturn {
+    pub copies: [Reg; 4],
+    pub count: u8,
+    pub payload: Maybe<Reg>,
+    pub projection: Maybe<Reg>,
+    pub retirement: Maybe<Reg>,
+    pub condition: Reg,
+    pub distance: u64,
+    pub end: u32,
+    pub edge: Maybe<ProjectionEdge>,
+}
+
+/// Unlike link_return, the New preflight cannot fill an empty
+/// slot. A miss must leave the ordinary linking order untouched.
+pub(super) fn warm_return<const PAYLOAD: bool>(
+    state: &InterpreterState,
+    call: &super::bound_cache::prefix::Plan,
+    after_make: u32,
+    dst: Reg,
+    owner: TypeId,
+    tag: u32,
+    landing: u32,
+) -> Maybe<WarmReturn> {
+    let key = return_key::<PAYLOAD>(state, call, after_make, dst, owner, tag)?;
+    let cache = &state.transient.cache;
+    let slot = cache
+        .predicted(key.hint(), &key)
+        .or_else(|| cache.facts.get_index_of(&key)?.try_into().ok())?;
+    let (_, plan) = checked_return::<PAYLOAD>(state, call, call.registers, slot)?;
+    let w = plan.window.as_ref()?;
+    // The projected TryBegin is not on the real handler stack yet.
+    // It must not activate an excluded edge of this particular use proof.
+    if !plan.direct_operands.permitted(state, key.caller, u32::MAX)
+        || plan.absent_handler.map(u32::from) == Some(landing)
+        || w.edge.is_some() != PAYLOAD
+        || w.copies
+            .get(..usize::from(w.count))?
+            .iter()
+            .any(|r| r.0 >= call.registers)
+        || w.retirement.is_some_and(|r| r.0 >= call.registers)
+        || w.condition.0 >= w.caller_slots
+        || w.projection.is_some_and(|r| r.0 >= w.caller_slots)
+    {
+        return None;
+    }
+    Some(WarmReturn {
+        copies: w.copies,
+        count: w.count,
+        payload: plan.payload,
+        projection: w.projection,
+        retirement: w.retirement,
+        condition: w.condition,
+        distance: plan.distance,
+        end: plan.after_use,
+        edge: w.edge,
+    })
+}
+
+#[inline]
+fn checked_return<'a, const PAYLOAD: bool>(
+    state: &'a InterpreterState,
+    call: &super::bound_cache::prefix::Plan,
+    width: u16,
+    slot: u8,
+) -> Maybe<(u8, &'a Plan)> {
+    let parent = state.call_stack.current()?;
     let (_, plan) = state.transient.selected(slot)?;
     let w = plan.window.as_ref()?;
     if w.producer_slots != width
@@ -739,15 +838,13 @@ impl Candidate {
             || env_flags::is_set(Flag::TraceGvd)
         {
             #[cfg(feature = "heap_census")]
-            state.heap.variant_guard(
-                if limit != 0 && self.due > limit {
-                    Refusal::Fuel
-                } else if state.transient.pending.is_some() {
-                    Refusal::Pending
-                } else {
-                    Refusal::ObservabilityOrLimits
-                },
-            );
+            state.heap.variant_guard(if limit != 0 && self.due > limit {
+                Refusal::Fuel
+            } else if state.transient.pending.is_some() {
+                Refusal::Pending
+            } else {
+                Refusal::ObservabilityOrLimits
+            });
             return None;
         }
         // The folded suffix contains no intervening call. The same verdict
@@ -1134,15 +1231,24 @@ fn prove(
                     absent_handler: usage.absent_handler,
                     // The folded suffix can reproduce exactly one projection.
                     // Keep the real owner for every instruction in a longer chain.
-                    window: window.filter(|_| usage.foldable || usage.numeric.is_some()).map(|w| Window {
-                        edge: usage.projection.and_then(|out| reads.link_projection(
-                            module, site.caller, usage.end, out, [site.result, usage.condition], usage.cycle,
-                        )),
-                        numeric: usage.numeric,
-                        condition: usage.condition,
-                        projection: usage.projection,
-                        ..w
-                    }),
+                    window: window
+                        .filter(|_| usage.foldable || usage.numeric.is_some())
+                        .map(|w| Window {
+                            edge: usage.projection.and_then(|out| {
+                                reads.link_projection(
+                                    module,
+                                    site.caller,
+                                    usage.end,
+                                    out,
+                                    [site.result, usage.condition],
+                                    usage.cycle,
+                                )
+                            }),
+                            numeric: usage.numeric,
+                            condition: usage.condition,
+                            projection: usage.projection,
+                            ..w
+                        }),
                 });
             }
             _ => return None,

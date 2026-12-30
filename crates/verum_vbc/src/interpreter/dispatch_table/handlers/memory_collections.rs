@@ -32,6 +32,15 @@ pub(in super::super) fn handle_new(
         });
     }
 
+    // The owner must coexist with the payload and the empty return in
+    // distinct small-slot classes. Reject other sizes before graph lookup.
+    if type_id.0 >= TypeId::FIRST_USER
+        && (3..=8).contains(&field_count)
+        && super::scalar_leaf::execute_owner(state, dst, type_id, field_count)
+    {
+        return Ok(DispatchResult::Continue);
+    }
+
     // Allocate enough space for all fields
     let size = field_count.max(1) * std::mem::size_of::<Value>();
     let obj = state.heap.alloc(type_id, size)?;
