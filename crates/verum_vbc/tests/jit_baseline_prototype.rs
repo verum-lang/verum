@@ -1094,3 +1094,336 @@ fn flow_sensitive_verifier_allows_disjoint_temp_reuse_and_rejects_mismatched_rea
     };
     assert_eq!(f64::from_bits(value as u64), 5.0);
 }
+
+#[test]
+fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    let build_const_module = |name: &str, val: i64| -> Arc<VbcModule> {
+        let mut m = VbcModule::new(name.to_string());
+        let body = vec![I::LoadI { dst: Reg(0), value: val }, I::Ret { value: Reg(0) }];
+        let len = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        let mut d = FunctionDescriptor::new(m.intern_string("const_fn"));
+        d.id = FunctionId(0);
+        d.return_type = TypeRef::Concrete(TypeId::INT);
+        d.register_count = 1;
+        d.bytecode_offset = 0;
+        d.bytecode_length = len;
+        m.add_function(d);
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        Arc::new(m)
+    };
+
+    let mod_a = build_const_module("mod_a", 1);
+    let mod_b = build_const_module("mod_b", 2);
+    let mut cache = JitCache::new(&mod_a, 1);
+
+    let entry_a = cache
+        .get_or_compile(&mod_a, FunctionId(0))
+        .expect("bound module A must compile");
+    let NativeExit::Returned { value, .. } = entry_a.execute(&[], 100).unwrap() else {
+        panic!("expected return from A");
+    };
+    assert_eq!(value, 1);
+
+    // Peer-review negative control #1: querying the same JitCache with a
+    // distinct module B MUST fail closed (never return A's cached code).
+    assert!(
+        cache.get_or_compile(&mod_b, FunctionId(0)).is_none(),
+        "JitCache must reject lookups for any Arc<VbcModule> other than its bound image"
+    );
+
+    // Shared W^X arena packing proof: 256 leaf functions pack into <= 2 slabs
+    // (<= 128 KiB mapped) rather than 256 * 16 KiB = 4 MiB of separate pages.
+    let mut big = VbcModule::new("packed_256".to_string());
+    for i in 0..256u32 {
+        let start = big.bytecode.len() as u32;
+        let body = vec![
+            I::LoadI { dst: Reg(1), value: i64::from(i) },
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            I::Ret { value: Reg(2) },
+        ];
+        let len = encode_instructions_with_fixup(&body, &mut big.bytecode) as u32;
+        let mut d = FunctionDescriptor::new(big.intern_string(&format!("leaf_{i}")));
+        d.id = FunctionId(i);
+        d.params.push(ParamDescriptor {
+            name: big.intern_string("x"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            type_name: verum_vbc::types::StringId::EMPTY,
+            is_mut: false,
+            default: None,
+        });
+        d.return_type = TypeRef::Concrete(TypeId::INT);
+        d.register_count = 3;
+        d.bytecode_offset = start;
+        d.bytecode_length = len;
+        big.add_function(d);
+    }
+    big.typed_facts = TypedExecutionFacts::derive_for_module(&big);
+    let big = Arc::new(big);
+    let mut big_cache = JitCache::new(&big, 256);
+    for i in 0..256u32 {
+        let entry = big_cache
+            .get_or_compile(&big, FunctionId(i))
+            .expect("leaf function must compile into shared arena");
+        let NativeExit::Returned { value, .. } = entry.execute(&[10], 100).unwrap() else {
+            panic!("expected return");
+        };
+        assert_eq!(value, 10 + i64::from(i));
+    }
+    assert!(
+        big_cache.arena_slab_count() <= 2,
+        "256 small leaves should pack into <= 2 64KiB slabs, got {} slabs ({} mapped bytes)",
+        big_cache.arena_slab_count(),
+        big_cache.arena_mapped_bytes()
+    );
+    assert!(big_cache.arena_mapped_bytes() <= 128 * 1024);
+}
+
+#[test]
+fn jit_cache_depth_cutoff_does_not_poison_deeper_callees() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::RegRange;
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    // Peer-review control #2: f0 -> f1 -> f2 -> f3 -> f4 -> f5 (depth 5 > MAX=4).
+    let mut m = VbcModule::new("deep_chain".to_string());
+    for i in 0..6u32 {
+        let start = m.bytecode.len() as u32;
+        let body = if i < 5 {
+            vec![
+                I::Call {
+                    dst: Reg(0),
+                    func_id: i + 1,
+                    args: RegRange { start: Reg(0), count: 0 },
+                },
+                I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+                I::Ret { value: Reg(0) },
+            ]
+        } else {
+            vec![I::LoadI { dst: Reg(0), value: 100 }, I::Ret { value: Reg(0) }]
+        };
+        let len = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        let mut d = FunctionDescriptor::new(m.intern_string(&format!("f{i}")));
+        d.id = FunctionId(i);
+        d.return_type = TypeRef::Concrete(TypeId::INT);
+        d.register_count = 1;
+        d.bytecode_offset = start;
+        d.bytecode_length = len;
+        m.add_function(d);
+    }
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let m = Arc::new(m);
+    let mut cache = JitCache::new(&m, 6);
+
+    // Cold compile from f0 hits depth limit at f5 and must fail closed on f0
+    // WITHOUT permanently marking f4 rejected.
+    assert!(cache.get_or_compile(&m, FunctionId(0)).is_none());
+
+    // Compiling f4 directly afterwards MUST succeed and execute f4 -> f5 natively.
+    let f4 = cache
+        .get_or_compile(&m, FunctionId(4))
+        .expect("f4 must NOT be permanently rejected after f0 hit depth cutoff");
+    let NativeExit::Returned { value, .. } = f4.execute(&[], 100).unwrap() else {
+        panic!("expected native return from f4");
+    };
+    assert_eq!(value, 101);
+}
+
+#[test]
+fn live_interpreter_max_instructions_budget_parity_with_baseline_jit() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::RegRange;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    // Peer-review control #3: add_one (3 steps) called by main (3 steps) under
+    // `max_instructions = 4, count_instructions = false`. Both `AllowNative`
+    // (pure=true or pure=false) and `Disabled` must hit InstructionLimitExceeded
+    // identically instead of bypassing budget via straight-line BLR.
+    let build_vex = |main_pure_override: Option<bool>| -> Vec<u8> {
+        let mut m = VbcModule::new("budget_parity".to_string());
+        // fn 0: add_one(x: Int) -> Int (3 instructions)
+        let s0 = m.bytecode.len() as u32;
+        let b0 = vec![
+            I::LoadSmallI { dst: Reg(1), value: 1 },
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            I::Ret { value: Reg(2) },
+        ];
+        let l0 = encode_instructions_with_fixup(&b0, &mut m.bytecode) as u32;
+        let mut d0 = FunctionDescriptor::new(m.intern_string("add_one"));
+        d0.id = FunctionId(0);
+        d0.params.push(ParamDescriptor {
+            name: m.intern_string("x"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            type_name: verum_vbc::types::StringId::EMPTY,
+            is_mut: false,
+            default: None,
+        });
+        d0.return_type = TypeRef::Concrete(TypeId::INT);
+        d0.register_count = 3;
+        d0.bytecode_offset = s0;
+        d0.bytecode_length = l0;
+        m.add_function(d0);
+
+        // fn 1: main() -> Int (3 instructions: LoadSmallI, Call add_one, Ret)
+        let s1 = m.bytecode.len() as u32;
+        let b1 = vec![
+            I::LoadSmallI { dst: Reg(0), value: 41 },
+            I::Call {
+                dst: Reg(1),
+                func_id: 0,
+                args: RegRange { start: Reg(0), count: 1 },
+            },
+            I::Ret { value: Reg(1) },
+        ];
+        let l1 = encode_instructions_with_fixup(&b1, &mut m.bytecode) as u32;
+        let mut d1 = FunctionDescriptor::new(m.intern_string("main"));
+        d1.id = FunctionId(1);
+        d1.return_type = TypeRef::Concrete(TypeId::INT);
+        d1.register_count = 2;
+        d1.bytecode_offset = s1;
+        d1.bytecode_length = l1;
+        m.add_function(d1);
+
+        let mut facts = TypedExecutionFacts::derive_for_module(&m);
+        if let Some(flag) = main_pure_override {
+            let mut f1 = facts.get(FunctionId(1)).unwrap().clone();
+            f1.pure_no_alloc = flag;
+            let f0 = facts.get(FunctionId(0)).unwrap().clone();
+            let mut rebuilt = TypedExecutionFacts::new();
+            rebuilt.insert(f0).unwrap();
+            rebuilt.insert(f1).unwrap();
+            facts = rebuilt;
+        }
+        m.typed_facts = facts;
+        serialize_interpreter_cache(&mut m)
+            .expect("serialize VEX1")
+            .to_vec()
+    };
+
+    let run = |vex: &[u8], policy: JitPolicy, max_insns: u64| {
+        let mut img = InterpreterImage::decode_cache(vex).expect("decode VEX1");
+        img.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = max_insns;
+        cfg.count_instructions = false;
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        vm.execute_function(FunctionId(1))
+    };
+
+    let vex_pure = build_vex(None);
+    let vex_conservative = build_vex(Some(false));
+
+    // With unlimited budget (max_instructions = 0): all return 42 identically.
+    assert_eq!(run(&vex_pure, JitPolicy::Disabled, 0).unwrap().as_i64(), 42);
+    assert_eq!(run(&vex_pure, JitPolicy::AllowNative, 0).unwrap().as_i64(), 42);
+    assert_eq!(run(&vex_conservative, JitPolicy::AllowNative, 0).unwrap().as_i64(), 42);
+
+    // With max_instructions = 4: ALL THREE must fail identically at step 5.
+    for (label, vex, policy) in [
+        ("Disabled+pure", &vex_pure, JitPolicy::Disabled),
+        ("AllowNative+pure", &vex_pure, JitPolicy::AllowNative),
+        ("AllowNative+conservative", &vex_conservative, JitPolicy::AllowNative),
+    ] {
+        let err = run(vex, policy, 4).expect_err(label);
+        assert!(
+            matches!(err, InterpreterError::InstructionLimitExceeded { count: 5, limit: 4 }),
+            "{label}: expected InstructionLimitExceeded {{ count: 5, limit: 4 }}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::RegRange;
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    // Callee loops `n` times and uses `Not` on a boolean guard; caller loops 5
+    // times calling callee(4), testing both `Not` in `TypedExecutionFacts` and
+    // transitive X23 fuel synchronization across `BLR`.
+    let mut m = VbcModule::new("x23_fuel_sync".to_string());
+
+    // fn 0: inner(n: Int) -> Int
+    let s0 = m.bytecode.len() as u32;
+    let b0 = vec![
+        I::LoadSmallI { dst: Reg(1), value: 0 }, // i = 0
+        I::LoadSmallI { dst: Reg(2), value: 0 }, // acc = 0
+        // idx 2: loop
+        I::CmpI { op: CompareOp::Ge, dst: Reg(3), a: Reg(1), b: Reg(0) },
+        I::Not { dst: Reg(3), src: Reg(3) },
+        I::JmpNot { cond: Reg(3), offset: 4 }, // -> idx 8
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) },
+        I::Jmp { offset: -5 }, // -> idx 2
+        // idx 8:
+        I::Ret { value: Reg(2) },
+    ];
+    let l0 = encode_instructions_with_fixup(&b0, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("inner"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        type_name: verum_vbc::types::StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::INT);
+    d0.register_count = 4;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+
+    // fn 1: outer() -> Int (loops 5 times calling inner(4))
+    let s1 = m.bytecode.len() as u32;
+    let b1 = vec![
+        I::LoadSmallI { dst: Reg(0), value: 0 }, // i = 0
+        I::LoadSmallI { dst: Reg(1), value: 5 }, // limit = 5
+        I::LoadSmallI { dst: Reg(2), value: 0 }, // sum = 0
+        I::LoadSmallI { dst: Reg(3), value: 4 }, // arg = 4
+        // idx 4: loop
+        I::CmpI { op: CompareOp::Lt, dst: Reg(4), a: Reg(0), b: Reg(1) },
+        I::JmpNot { cond: Reg(4), offset: 5 }, // -> idx 10
+        I::Call { dst: Reg(5), func_id: 0, args: RegRange { start: Reg(3), count: 1 } },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(2), b: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::Jmp { offset: -5 }, // -> idx 4
+        // idx 10:
+        I::Ret { value: Reg(2) },
+    ];
+    let l1 = encode_instructions_with_fixup(&b1, &mut m.bytecode) as u32;
+    let mut d1 = FunctionDescriptor::new(m.intern_string("outer"));
+    d1.id = FunctionId(1);
+    d1.return_type = TypeRef::Concrete(TypeId::INT);
+    d1.register_count = 6;
+    d1.bytecode_offset = s1;
+    d1.bytecode_length = l1;
+    m.add_function(d1);
+
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    assert!(m.typed_facts.get(FunctionId(0)).unwrap().pure_no_alloc);
+    assert!(m.typed_facts.get(FunctionId(1)).unwrap().pure_no_alloc);
+
+    let m = Arc::new(m);
+    let mut cache = JitCache::new(&m, 2);
+    let outer = cache.get_or_compile(&m, FunctionId(1)).expect("outer compiles");
+
+    // 5 outer backedges + 5*4 = 20 inner backedges = 25 total backedges!
+    let NativeExit::Returned { value, remaining_fuel } = outer.execute(&[], 100).unwrap() else {
+        panic!("expected return with sufficient fuel");
+    };
+    assert_eq!(value, 20);
+    assert_eq!(remaining_fuel, 75, "exact transitive fuel accounting across BLR");
+
+    // With tight fuel=10, inner loop exhausts fuel -> outer cleanly deopts at Call PC!
+    let exit = outer.execute(&[], 10).unwrap();
+    assert!(matches!(exit, NativeExit::DeoptToTier0 { .. }));
+}

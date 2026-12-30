@@ -45,6 +45,10 @@ pub struct PcMapEntry {
 pub struct EmittedAArch64 {
     pub code: List<u8>,
     pub pc_map: List<PcMapEntry>,
+    /// Exact VBC byte PCs for which a deopt stub was emitted (backedge fuel,
+    /// division-by-zero, cold deopt op, or callee deopt check). Only these PCs
+    /// require retained flow-sensitive `ScalarSlotKind` snapshots in `JitCache`.
+    pub deopt_pcs: List<u32>,
 }
 
 // Callee-saved ABI frame registers + scratch registers:
@@ -52,14 +56,15 @@ const X0: u32 = 0;
 const X1: u32 = 1;
 const X2: u32 = 2;
 const X3: u32 = 3;
-const X9: u32 = 9; // remaining fuel counter in register
 const X10: u32 = 10; // scratch A
 const X11: u32 = 11; // scratch B
 const X12: u32 = 12; // scratch C
-const X19: u32 = 19; // regs: *mut i64
-const X20: u32 = 20; // fuel: *mut u64
-const X21: u32 = 21; // out_val: *mut i64
-const X22: u32 = 22; // deopt_pc: *mut u32
+const X19: u32 = 19; // regs: *mut i64 (non-leaf)
+const X20: u32 = 20; // fuel: *mut u64 (non-leaf)
+const X21: u32 = 21; // out_val: *mut i64 (non-leaf)
+const X22: u32 = 22; // deopt_pc: *mut u32 (non-leaf)
+const X23: u32 = 23; // remaining fuel counter (callee-saved, only when has_backedge)
+const X24: u32 = 24; // frame-alignment partner for X23
 const X29: u32 = 29; // FP
 const X30: u32 = 30; // LR
 const SP: u32 = 31;
@@ -423,15 +428,31 @@ impl AArch64Assembler {
 pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
     let mut asm = AArch64Assembler::new();
 
-    // Prologue: save FP/LR and callee-saved x19..x22 (48-byte 16-aligned frame).
-    asm.emit_stp_pre(X29, X30, SP, -48);
-    asm.emit_stp_off(X19, X20, SP, 16);
-    asm.emit_stp_off(X21, X22, SP, 32);
-    asm.emit_mov_reg(X19, X0); // regs
-    asm.emit_mov_reg(X20, X1); // fuel ptr
-    asm.emit_mov_reg(X21, X2); // out_val ptr
-    asm.emit_mov_reg(X22, X3); // deopt_pc ptr
-    asm.emit_ldr_x(X9, X20, 0); // x9 = *fuel
+    // Pure loopless leaf functions (!has_calls && !has_backedge) need zero
+    // stack frame and zero callee-saved spills: they address `regs`/`out_val`/
+    // `deopt_pc` directly via X0/X2/X3 and return inline with `RET`.
+    let is_leaf = !region.has_calls && !region.has_backedge;
+    let track_fuel = region.has_backedge;
+    let regs_reg = if is_leaf { X0 } else { X19 };
+    let out_reg = if is_leaf { X2 } else { X21 };
+    let deopt_reg = if is_leaf { X3 } else { X22 };
+    let frame_size: i32 = if track_fuel { 64 } else { 48 };
+
+    if !is_leaf {
+        asm.emit_stp_pre(X29, X30, SP, -frame_size);
+        asm.emit_stp_off(X19, X20, SP, 16);
+        asm.emit_stp_off(X21, X22, SP, 32);
+        if track_fuel {
+            asm.emit_stp_off(X23, X24, SP, 48);
+        }
+        asm.emit_mov_reg(X19, X0); // regs
+        asm.emit_mov_reg(X20, X1); // fuel ptr
+        asm.emit_mov_reg(X21, X2); // out_val ptr
+        asm.emit_mov_reg(X22, X3); // deopt_pc ptr
+        if track_fuel {
+            asm.emit_ldr_x(X23, X20, 0); // x23 = *fuel (callee-saved!)
+        }
+    }
 
     let mut instr_word_offsets: List<usize> = List::with_capacity(region.instructions.len());
     let mut pc_map: List<PcMapEntry> = List::with_capacity(region.instructions.len());
@@ -462,69 +483,69 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             Instruction::Nop | Instruction::DropTyped { .. } => {}
             Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
                 if dst != src {
-                    asm.emit_ldr_x(X10, X19, src.0);
-                    asm.emit_str_x(X10, X19, dst.0);
+                    asm.emit_ldr_x(X10, regs_reg, src.0);
+                    asm.emit_str_x(X10, regs_reg, dst.0);
                 }
             }
             Instruction::LoadI { dst, value } => {
                 asm.emit_mov_i64(X10, *value);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadSmallI { dst, value } => {
                 asm.emit_mov_i64(X10, i64::from(*value));
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadF { dst, value } => {
                 asm.emit_mov_i64(X10, value.to_bits() as i64);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadK { dst, .. } => {
                 let bits = item.const_bits.expect("verified LoadK constant bits");
                 asm.emit_mov_i64(X10, bits);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadUnit { dst } => {
                 asm.emit_movz_x(X10, 0, 0);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::Not { dst, src } => {
-                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_ldr_x(X10, regs_reg, src.0);
                 asm.emit_cmp_zero(X10);
                 asm.emit_cset_x(X10, COND_EQ);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::CvtIF { dst, src } => {
-                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_ldr_x(X10, regs_reg, src.0);
                 asm.emit_scvtf_dx(D0, X10);
-                asm.emit_str_d(D0, X19, dst.0);
+                asm.emit_str_d(D0, regs_reg, dst.0);
             }
             Instruction::CvtBI { dst, src } => {
-                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_ldr_x(X10, regs_reg, src.0);
                 asm.emit_cmp_zero(X10);
                 asm.emit_cset_x(X10, COND_NE);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::CvtFI { mode, dst, src } => {
-                asm.emit_ldr_d(D0, X19, src.0);
+                asm.emit_ldr_d(D0, regs_reg, src.0);
                 match mode {
                     FloatToIntMode::Trunc => asm.emit_fcvtzs_xd(X10, D0),
                     FloatToIntMode::Floor => asm.emit_fcvtms_xd(X10, D0),
                     FloatToIntMode::Ceil => asm.emit_fcvtps_xd(X10, D0),
                     FloatToIntMode::Round => asm.emit_fcvtas_xd(X10, D0),
                 }
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadTrue { dst } => {
                 asm.emit_movz_x(X10, 1, 0);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::LoadFalse { dst } => {
                 asm.emit_movz_x(X10, 0, 0);
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::BinaryI { op, dst, a, b } => {
-                asm.emit_ldr_x(X10, X19, a.0);
-                asm.emit_ldr_x(X11, X19, b.0);
+                asm.emit_ldr_x(X10, regs_reg, a.0);
+                asm.emit_ldr_x(X11, regs_reg, b.0);
                 match op {
                     BinaryIntOp::Add => asm.emit_add_x(X12, X10, X11),
                     BinaryIntOp::Sub => asm.emit_sub_x(X12, X10, X11),
@@ -554,10 +575,10 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     }
                     _ => unreachable!("verified scalar region rejected other BinaryIntOp"),
                 }
-                asm.emit_str_x(X12, X19, dst.0);
+                asm.emit_str_x(X12, regs_reg, dst.0);
             }
             Instruction::UnaryI { op, dst, src } => {
-                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_ldr_x(X10, regs_reg, src.0);
                 match op {
                     UnaryIntOp::Neg => asm.emit_neg_x(X10, X10),
                     UnaryIntOp::Abs => {
@@ -567,14 +588,14 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     UnaryIntOp::Inc => asm.emit_add_imm(X10, X10, 1),
                     UnaryIntOp::Dec => asm.emit_sub_imm(X10, X10, 1),
                 }
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::Bitwise { op, dst, a, b } => {
-                asm.emit_ldr_x(X10, X19, a.0);
+                asm.emit_ldr_x(X10, regs_reg, a.0);
                 match op {
                     BitwiseOp::Not => asm.emit_mvn_x(X12, X10),
                     other => {
-                        asm.emit_ldr_x(X11, X19, b.0);
+                        asm.emit_ldr_x(X11, regs_reg, b.0);
                         match other {
                             BitwiseOp::And => asm.emit_and_x(X12, X10, X11),
                             BitwiseOp::Or => asm.emit_orr_x(X12, X10, X11),
@@ -586,18 +607,18 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                         }
                     }
                 }
-                asm.emit_str_x(X12, X19, dst.0);
+                asm.emit_str_x(X12, regs_reg, dst.0);
             }
             Instruction::CmpI { op, dst, a, b } => {
-                asm.emit_ldr_x(X10, X19, a.0);
-                asm.emit_ldr_x(X11, X19, b.0);
+                asm.emit_ldr_x(X10, regs_reg, a.0);
+                asm.emit_ldr_x(X11, regs_reg, b.0);
                 asm.emit_cmp_x(X10, X11);
                 asm.emit_cset_x(X12, cmp_to_cond(*op));
-                asm.emit_str_x(X12, X19, dst.0);
+                asm.emit_str_x(X12, regs_reg, dst.0);
             }
             Instruction::BinaryF { op, dst, a, b } => {
-                asm.emit_ldr_d(D0, X19, a.0);
-                asm.emit_ldr_d(D1, X19, b.0);
+                asm.emit_ldr_d(D0, regs_reg, a.0);
+                asm.emit_ldr_d(D1, regs_reg, b.0);
                 match op {
                     BinaryFloatOp::Add => asm.emit_fadd_d(D2, D0, D1),
                     BinaryFloatOp::Sub => asm.emit_fsub_d(D2, D0, D1),
@@ -605,38 +626,38 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     BinaryFloatOp::Div => asm.emit_fdiv_d(D2, D0, D1),
                     _ => unreachable!("verified scalar region rejected BinaryFloatOp"),
                 }
-                asm.emit_str_d(D2, X19, dst.0);
+                asm.emit_str_d(D2, regs_reg, dst.0);
             }
             Instruction::UnaryF { op, dst, src } => {
-                asm.emit_ldr_d(D0, X19, src.0);
+                asm.emit_ldr_d(D0, regs_reg, src.0);
                 match op {
                     UnaryFloatOp::Neg => asm.emit_fneg_d(D1, D0),
                     UnaryFloatOp::Abs => asm.emit_fabs_d(D1, D0),
                     UnaryFloatOp::Sqrt => asm.emit_fsqrt_d(D1, D0),
                     _ => unreachable!("verified scalar region rejected UnaryFloatOp"),
                 }
-                asm.emit_str_d(D1, X19, dst.0);
+                asm.emit_str_d(D1, regs_reg, dst.0);
             }
             Instruction::CmpF { op, dst, a, b } => {
-                asm.emit_ldr_d(D0, X19, a.0);
-                asm.emit_ldr_d(D1, X19, b.0);
+                asm.emit_ldr_d(D0, regs_reg, a.0);
+                asm.emit_ldr_d(D1, regs_reg, b.0);
                 asm.emit_fcmp_d(D0, D1);
                 asm.emit_cset_x(X12, fcmp_to_cond(*op));
-                asm.emit_str_x(X12, X19, dst.0);
+                asm.emit_str_x(X12, regs_reg, dst.0);
             }
             Instruction::Jmp { .. } => {
                 let (target_idx, target_pc, is_backedge) =
                     item.branch_target.expect("verified Jmp target");
                 if is_backedge {
                     let fuel_idx = asm.pos();
-                    asm.emit(0); // cbz x9, fuel_deopt
+                    asm.emit(0); // cbz x23, fuel_deopt
                     deopt_stubs.push(DeoptStub {
                         branch_word_index: fuel_idx,
-                        branch_kind: PatchKind::Cbz(X9),
+                        branch_kind: PatchKind::Cbz(X23),
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
                     });
-                    asm.emit_sub_imm(X9, X9, 1);
+                    asm.emit_sub_imm(X23, X23, 1);
                 }
                 let b_idx = asm.pos();
                 asm.emit(0);
@@ -650,7 +671,7 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 let (target_idx, target_pc, is_backedge) =
                     item.branch_target.expect("verified cond branch target");
                 let take_on_nonzero = matches!(item.instr, Instruction::JmpIf { .. });
-                asm.emit_ldr_x(X10, X19, cond.0);
+                asm.emit_ldr_x(X10, regs_reg, cond.0);
                 if !is_backedge {
                     let b_idx = asm.pos();
                     asm.emit(0);
@@ -671,11 +692,11 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     asm.emit(0);
                     deopt_stubs.push(DeoptStub {
                         branch_word_index: fuel_idx,
-                        branch_kind: PatchKind::Cbz(X9),
+                        branch_kind: PatchKind::Cbz(X23),
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
                     });
-                    asm.emit_sub_imm(X9, X9, 1);
+                    asm.emit_sub_imm(X23, X23, 1);
                     let b_idx = asm.pos();
                     asm.emit(0);
                     patches.push(Patch {
@@ -698,8 +719,8 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             Instruction::JmpCmp { op, a, b, .. } => {
                 let (target_idx, target_pc, is_backedge) =
                     item.branch_target.expect("verified JmpCmp target");
-                asm.emit_ldr_x(X10, X19, a.0);
-                asm.emit_ldr_x(X11, X19, b.0);
+                asm.emit_ldr_x(X10, regs_reg, a.0);
+                asm.emit_ldr_x(X11, regs_reg, b.0);
                 asm.emit_cmp_x(X10, X11);
                 let cond = cmp_to_cond(*op);
                 if !is_backedge {
@@ -717,11 +738,11 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     asm.emit(0);
                     deopt_stubs.push(DeoptStub {
                         branch_word_index: fuel_idx,
-                        branch_kind: PatchKind::Cbz(X9),
+                        branch_kind: PatchKind::Cbz(X23),
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
                     });
-                    asm.emit_sub_imm(X9, X9, 1);
+                    asm.emit_sub_imm(X23, X23, 1);
                     let b_idx = asm.pos();
                     asm.emit(0);
                     patches.push(Patch {
@@ -739,15 +760,18 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 let regs_bytes = (callee_slots * 8 + 15) & !15;
                 let frame_bytes = regs_bytes + 16; // +16 for [out_val: i64, deopt_pc: u32]
                 let out_slot = (regs_bytes / 8) as u16;
-                // Spill fuel counter, reserve 16-byte aligned callee stack frame.
-                asm.emit_str_x(X9, X20, 0);
-                asm.emit_sub_sp_imm(frame_bytes);
-                for k in 0..u16::from(args.count) {
-                    asm.emit_ldr_x(X10, X19, args.start.0 + k);
-                    asm.emit_str_x(X10, SP, k);
+                // Only spill/reload X23 (fuel) when BOTH caller and callee use fuel.
+                // Callee-saved X23 is preserved across any loopless callee automatically!
+                let sync_fuel = track_fuel && nc.callee_has_backedge;
+                if sync_fuel {
+                    asm.emit_str_x(X23, X20, 0);
                 }
-                for k in u16::from(args.count)..(callee_slots as u16) {
-                    asm.emit_str_x(31, SP, k); // XZR -> [SP + k*8]
+                asm.emit_sub_sp_imm(frame_bytes);
+                // Copy only argument slots: flow-sensitive verification proves
+                // the callee never reads any unwritten register slot.
+                for k in 0..u16::from(args.count) {
+                    asm.emit_ldr_x(X10, regs_reg, args.start.0 + k);
+                    asm.emit_str_x(X10, SP, k);
                 }
                 asm.emit_add_x_sp_imm(X0, 0); // x0 = callee_regs (SP)
                 asm.emit_mov_reg(X1, X20); // x1 = fuel ptr
@@ -755,10 +779,12 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 asm.emit_add_x_sp_imm(X3, regs_bytes + 8); // x3 = &callee_deopt_pc
                 asm.emit_mov_i64(X12, nc.entry_ptr as i64);
                 asm.emit_blr(X12);
-                // Unconditionally balance SP and reload fuel before checking status.
+                // Unconditionally balance SP before checking status.
                 asm.emit_ldr_x(X10, SP, out_slot);
                 asm.emit_add_sp_imm(frame_bytes);
-                asm.emit_ldr_x(X9, X20, 0);
+                if sync_fuel {
+                    asm.emit_ldr_x(X23, X20, 0);
+                }
                 let deopt_idx = asm.pos();
                 asm.emit(0);
                 deopt_stubs.push(DeoptStub {
@@ -767,25 +793,37 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     status: STATUS_DEOPT_TO_TIER0,
                     vbc_pc: item.pc,
                 });
-                asm.emit_str_x(X10, X19, dst.0);
+                asm.emit_str_x(X10, regs_reg, dst.0);
             }
             Instruction::Ret { value } => {
-                asm.emit_ldr_x(X10, X19, value.0);
-                asm.emit_str_x(X10, X21, 0);
-                asm.emit_str_x(X9, X20, 0);
+                asm.emit_ldr_x(X10, regs_reg, value.0);
+                asm.emit_str_x(X10, out_reg, 0);
+                if track_fuel {
+                    asm.emit_str_x(X23, X20, 0);
+                }
                 asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
-                let ep_idx = asm.pos();
-                asm.emit(0);
-                epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+                if is_leaf {
+                    asm.emit_ret();
+                } else {
+                    let ep_idx = asm.pos();
+                    asm.emit(0);
+                    epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+                }
             }
             Instruction::RetV => {
                 asm.emit_movz_x(X10, 0, 0);
-                asm.emit_str_x(X10, X21, 0);
-                asm.emit_str_x(X9, X20, 0);
+                asm.emit_str_x(X10, out_reg, 0);
+                if track_fuel {
+                    asm.emit_str_x(X23, X20, 0);
+                }
                 asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
-                let ep_idx = asm.pos();
-                asm.emit(0);
-                epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+                if is_leaf {
+                    asm.emit_ret();
+                } else {
+                    let ep_idx = asm.pos();
+                    asm.emit(0);
+                    epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+                }
             }
             _ => unreachable!("verified scalar region rejected instruction"),
         }
@@ -793,46 +831,72 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
 
     // Fall-off-end safety return (0).
     asm.emit_movz_x(X10, 0, 0);
-    asm.emit_str_x(X10, X21, 0);
-    asm.emit_str_x(X9, X20, 0);
+    asm.emit_str_x(X10, out_reg, 0);
+    if track_fuel {
+        asm.emit_str_x(X23, X20, 0);
+    }
     asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
-    let fallthrough_ep = asm.pos();
-    asm.emit(0);
-    epilogue_patches.push(EpiloguePatch {
-        word_index: fallthrough_ep,
-    });
-
-    // Emit cold deopt stubs (exact recoverable VBC PC + live fuel writeback).
-    for stub in deopt_stubs.iter() {
-        let stub_pos = asm.pos();
-        asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind);
-        asm.emit_str_x(X9, X20, 0);
-        asm.emit_mov_i64(X10, i64::from(stub.vbc_pc));
-        asm.emit_str_w(X10, X22);
-        asm.emit_movz_x(X0, stub.status as u16, 0);
-        let ep_idx = asm.pos();
+    if is_leaf {
+        asm.emit_ret();
+    } else {
+        let fallthrough_ep = asm.pos();
         asm.emit(0);
-        epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+        epilogue_patches.push(EpiloguePatch {
+            word_index: fallthrough_ep,
+        });
     }
 
-    // Shared epilogue: restore callee-saved registers and return status in w0.
-    let epilogue_pos = asm.pos();
-    asm.emit_ldp_off(X21, X22, SP, 32);
-    asm.emit_ldp_off(X19, X20, SP, 16);
-    asm.emit_ldp_post(X29, X30, SP, 48);
-    asm.emit_ret();
+    // Emit cold deopt stubs (exact recoverable VBC PC + live fuel writeback).
+    let mut deopt_pcs: List<u32> = List::with_capacity(deopt_stubs.len());
+    for stub in deopt_stubs.iter() {
+        if !deopt_pcs.contains(&stub.vbc_pc) {
+            deopt_pcs.push(stub.vbc_pc);
+        }
+        let stub_pos = asm.pos();
+        asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind);
+        if track_fuel {
+            asm.emit_str_x(X23, X20, 0);
+        }
+        asm.emit_mov_i64(X10, i64::from(stub.vbc_pc));
+        asm.emit_str_w(X10, deopt_reg);
+        asm.emit_movz_x(X0, stub.status as u16, 0);
+        if is_leaf {
+            asm.emit_ret();
+        } else {
+            let ep_idx = asm.pos();
+            asm.emit(0);
+            epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+        }
+    }
+
+    // Shared epilogue for non-leaf functions: restore callee-saved registers and return.
+    if !is_leaf {
+        let epilogue_pos = asm.pos();
+        if track_fuel {
+            asm.emit_ldp_off(X23, X24, SP, 48);
+        }
+        asm.emit_ldp_off(X21, X22, SP, 32);
+        asm.emit_ldp_off(X19, X20, SP, 16);
+        asm.emit_ldp_post(X29, X30, SP, frame_size);
+        asm.emit_ret();
+
+        for ep in epilogue_patches.iter() {
+            asm.patch_branch(ep.word_index, epilogue_pos, &PatchKind::B);
+        }
+    }
 
     for patch in patches.iter() {
         let target_word = instr_word_offsets[patch.target_instr];
         asm.patch_branch(patch.word_index, target_word, &patch.kind);
-    }
-    for ep in epilogue_patches.iter() {
-        asm.patch_branch(ep.word_index, epilogue_pos, &PatchKind::B);
     }
 
     let mut code = List::with_capacity(asm.words.len() * 4);
     for &w in asm.words.iter() {
         code.extend_from_slice(&w.to_le_bytes());
     }
-    EmittedAArch64 { code, pc_map }
+    EmittedAArch64 {
+        code,
+        pc_map,
+        deopt_pcs,
+    }
 }

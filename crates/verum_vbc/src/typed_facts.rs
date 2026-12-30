@@ -482,6 +482,7 @@ impl TypedExecutionFacts {
                     | Instruction::LoadTrue { .. }
                     | Instruction::LoadFalse { .. }
                     | Instruction::LoadUnit { .. }
+                    | Instruction::Not { .. }
                     | Instruction::UnaryI { .. }
                     | Instruction::BinaryF { .. }
                     | Instruction::UnaryF { .. }

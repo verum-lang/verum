@@ -24,17 +24,23 @@ use aarch64::{
     EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
     STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, emit_aarch64,
 };
-use exec_mem::{ExecCodeBuffer, ExecMemError};
-use std::sync::Arc;
+use exec_mem::{ExecCodeArena, ExecCodeBuffer, ExecMemError};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
-    JitRejectReason, ScalarSlotKind, VerifiedNativeCall, VerifiedScalarRegion,
+    CalleeResolution, JitRejectReason, ScalarSlotKind, VerifiedNativeCall, VerifiedScalarRegion,
     verify_scalar_region_with_callees,
 };
-use verum_common::{List, Text};
+use verum_common::{List, Map, Text};
 
 /// Maximum call-graph compilation nesting depth for direct native scalar calls.
 const MAX_CALLEE_COMPILE_DEPTH: usize = 4;
+
+/// Inline stack window for zero-allocation native execution (`<= 128` VBC regs).
+const STACK_REG_WINDOW: usize = 128;
+
+/// Inline stack window for zero-allocation argument unboxing (`<= 64` params).
+const STACK_ARG_WINDOW: usize = 64;
 
 /// Execution policy controlling whether native JIT compilation is permitted.
 /// Always defaults to [`JitPolicy::Disabled`] — never default-on.
@@ -126,7 +132,9 @@ impl CompiledScalarRegion {
         func_id: FunctionId,
         facts: &TypedExecutionFacts,
     ) -> Result<Self, JitCompileError> {
-        Self::compile_with_callees(policy, module, func_id, facts, false, &mut |_| None)
+        Self::compile_with_callees(policy, module, func_id, facts, false, &mut |_| {
+            CalleeResolution::Unavailable
+        })
     }
 
     /// Compile with optional verified direct scalar callee resolution.
@@ -136,7 +144,7 @@ impl CompiledScalarRegion {
         func_id: FunctionId,
         facts: &TypedExecutionFacts,
         allow_entry_cold_deopt: bool,
-        resolve_callee: &mut dyn FnMut(FunctionId) -> Option<VerifiedNativeCall>,
+        resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
     ) -> Result<Self, JitCompileError> {
         if policy != JitPolicy::AllowNative {
             return Err(JitCompileError::PolicyDisabled);
@@ -150,7 +158,7 @@ impl CompiledScalarRegion {
             resolve_callee,
         )
         .map_err(JitCompileError::Rejected)?;
-        let EmittedAArch64 { code, pc_map } = emit_aarch64(&region);
+        let EmittedAArch64 { code, pc_map, .. } = emit_aarch64(&region);
         let buffer =
             ExecCodeBuffer::from_bytes(code.as_slice()).map_err(JitCompileError::ExecMem)?;
         let compile_ns = t0.elapsed().as_nanos() as u64;
@@ -188,40 +196,99 @@ impl CompiledScalarRegion {
 
     /// Execute the compiled region with explicit scalar `args` and backedge `fuel`.
     pub fn execute(&self, args: &[i64], fuel: u64) -> Result<NativeExit, InterpreterError> {
-        if args.len() != self.region.param_count {
-            return Err(InterpreterError::InvalidOperand {
-                message: format!(
-                    "JIT arity mismatch: expected {}, got {}",
-                    self.region.param_count,
-                    args.len()
-                ),
-            });
+        execute_native_entry(
+            self.buffer.as_ptr() as usize,
+            self.region.param_count,
+            self.region.register_count,
+            args,
+            fuel,
+        )
+    }
+}
+
+/// Low-level zero-allocation native entry invocation shared by
+/// [`CompiledScalarRegion`] and [`CompiledEntry`]. Uses an inline stack buffer
+/// when `register_count <= STACK_REG_WINDOW` and only materializes a heap
+/// `List<i64>` snapshot on a deopt exit.
+fn execute_native_entry(
+    entry_ptr: usize,
+    param_count: usize,
+    register_count: u16,
+    args: &[i64],
+    fuel: u64,
+) -> Result<NativeExit, InterpreterError> {
+    if args.len() != param_count {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "JIT arity mismatch: expected {param_count}, got {}",
+                args.len()
+            ),
+        });
+    }
+    let reg_count = usize::from(register_count).max(args.len()).max(1);
+    let mut rem_fuel = fuel;
+    let mut out_val: i64 = 0;
+    let mut deopt_pc: u32 = 0;
+
+    #[cfg(target_arch = "aarch64")]
+    let run_slice = |buf: &mut [i64],
+                     rem_fuel: &mut u64,
+                     out_val: &mut i64,
+                     deopt_pc: &mut u32|
+     -> u32 {
+        // SAFETY: `entry_ptr` points to verified W^X-sealed AArch64 code matching
+        // `JitEntryFn`, and `buf` holds `reg_count` i64 slots covering every verified register.
+        let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
+        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc) }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let run_slice = |_buf: &mut [i64],
+                     _rem_fuel: &mut u64,
+                     _out_val: &mut i64,
+                     _deopt_pc: &mut u32|
+     -> u32 {
+        let _ = entry_ptr;
+        unreachable!("native JIT code is only mapped on aarch64");
+    };
+
+    if reg_count <= STACK_REG_WINDOW {
+        let mut stack_regs = [0i64; STACK_REG_WINDOW];
+        stack_regs[..args.len()].copy_from_slice(args);
+        let status = run_slice(
+            &mut stack_regs[..reg_count],
+            &mut rem_fuel,
+            &mut out_val,
+            &mut deopt_pc,
+        );
+        match status {
+            STATUS_NORMAL_RETURN => Ok(NativeExit::Returned {
+                value: out_val,
+                remaining_fuel: rem_fuel,
+            }),
+            STATUS_FUEL_EXHAUSTED => Ok(NativeExit::FuelExhausted {
+                vbc_pc: deopt_pc,
+                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
+            }),
+            STATUS_DIVISION_BY_ZERO => Ok(NativeExit::DivisionByZero {
+                vbc_pc: deopt_pc,
+                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
+            }),
+            STATUS_DEOPT_TO_TIER0 => Ok(NativeExit::DeoptToTier0 {
+                vbc_pc: deopt_pc,
+                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
+                remaining_fuel: rem_fuel,
+            }),
+            other => Err(InterpreterError::InvalidBytecode {
+                pc: deopt_pc as usize,
+                message: format!("unexpected JIT exit status {other}"),
+            }),
         }
-        let reg_count = usize::from(self.region.register_count)
-            .max(args.len())
-            .max(1);
+    } else {
         let mut regs: List<i64> = List::from_elem(0i64, reg_count);
         for (i, &arg) in args.iter().enumerate() {
             regs[i] = arg;
         }
-        let mut rem_fuel = fuel;
-        let mut out_val: i64 = 0;
-        let mut deopt_pc: u32 = 0;
-
-        #[cfg(target_arch = "aarch64")]
-        let status = {
-            // SAFETY: `self.buffer` holds verified AArch64 code matching `JitEntryFn`
-            // ABI, sealed RX with flushed icache, and `regs` has `reg_count` valid
-            // i64 slots covering every verified register access.
-            let entry: JitEntryFn = unsafe { std::mem::transmute(self.buffer.as_ptr()) };
-            unsafe { entry(regs.as_mut_ptr(), &mut rem_fuel, &mut out_val, &mut deopt_pc) }
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let status: u32 = {
-            let _ = (&mut rem_fuel, &mut out_val, &mut deopt_pc);
-            unreachable!("ExecCodeBuffer::from_bytes only succeeds on aarch64");
-        };
-
+        let status = run_slice(regs.as_mut_slice(), &mut rem_fuel, &mut out_val, &mut deopt_pc);
         match status {
             STATUS_NORMAL_RETURN => Ok(NativeExit::Returned {
                 value: out_val,
@@ -248,54 +315,182 @@ impl CompiledScalarRegion {
     }
 }
 
+/// Compact runtime metadata for one baseline-compiled function inside
+/// [`JitCache`]. Drops the decoded `VerifiedInstruction` IR after codegen and
+/// retains flow-sensitive slot maps ONLY for PCs that actually emit a deopt stub.
+pub struct CompiledEntry {
+    entry_ptr: usize,
+    code_bytes: usize,
+    register_count: u16,
+    param_reps: List<ValueRep>,
+    return_rep: ValueRep,
+    returns_unit: bool,
+    /// True iff this function or any transitive native callee has a backedge.
+    has_backedge: bool,
+    has_deopt_ops: bool,
+    bytecode_digest: [u8; 32],
+    deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
+}
+
+impl CompiledEntry {
+    #[inline]
+    pub fn entry_ptr(&self) -> usize {
+        self.entry_ptr
+    }
+
+    #[inline]
+    pub fn code_bytes(&self) -> usize {
+        self.code_bytes
+    }
+
+    #[inline]
+    pub fn register_count(&self) -> u16 {
+        self.register_count
+    }
+
+    #[inline]
+    pub fn param_reps(&self) -> &[ValueRep] {
+        self.param_reps.as_slice()
+    }
+
+    #[inline]
+    pub fn return_rep(&self) -> ValueRep {
+        self.return_rep
+    }
+
+    #[inline]
+    pub fn returns_unit(&self) -> bool {
+        self.returns_unit
+    }
+
+    #[inline]
+    pub fn has_backedge(&self) -> bool {
+        self.has_backedge
+    }
+
+    #[inline]
+    pub fn has_deopt_ops(&self) -> bool {
+        self.has_deopt_ops
+    }
+
+    #[inline]
+    pub fn bytecode_digest(&self) -> [u8; 32] {
+        self.bytecode_digest
+    }
+
+    #[inline]
+    pub fn return_slot_kind(&self) -> ScalarSlotKind {
+        if self.returns_unit {
+            ScalarSlotKind::Unit
+        } else {
+            verify::rep_to_slot_kind(self.return_rep)
+        }
+    }
+
+    #[inline]
+    pub fn slot_kinds_at_pc(&self, vbc_pc: u32) -> &[ScalarSlotKind] {
+        self.deopt_slot_maps
+            .get(&vbc_pc)
+            .map(List::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn execute(&self, args: &[i64], fuel: u64) -> Result<NativeExit, InterpreterError> {
+        execute_native_entry(
+            self.entry_ptr,
+            self.param_reps.len(),
+            self.register_count,
+            args,
+            fuel,
+        )
+    }
+}
+
 enum JitSlot {
     Unseen,
     Compiling,
-    Compiled(Box<CompiledScalarRegion>),
+    Compiled(Box<CompiledEntry>),
+    Rejected,
+}
+
+enum CompileSlotOutcome {
+    Compiled,
+    DepthExceeded,
     Rejected,
 }
 
 /// Per-image W^X code cache owned by [`InterpreterState`] when opted into
-/// `JitPolicy::AllowNative`. Dropping `JitCache` (or replacing the image)
-/// deterministically unmaps every compiled region.
+/// `JitPolicy::AllowNative`.
+///
+/// Strictly pinned to one immutable [`Arc<VbcModule>`] via a [`Weak`] handle
+/// (immune to cross-module cache aliasing and `Arc` ABA pointer reuse). Packs
+/// all compiled functions densely into a shared [`ExecCodeArena`] and unmaps
+/// every slab deterministically on `Drop` or image replacement.
 pub struct JitCache {
+    owner: Weak<VbcModule>,
     verified_functions: usize,
+    arena: ExecCodeArena,
     slots: List<JitSlot>,
 }
 
 impl JitCache {
-    pub fn new(verified_functions: usize) -> Self {
+    pub fn new(module: &Arc<VbcModule>, verified_functions: usize) -> Self {
         let mut slots = List::with_capacity(verified_functions);
         for _ in 0..verified_functions {
             slots.push(JitSlot::Unseen);
         }
         Self {
+            owner: Arc::downgrade(module),
             verified_functions,
+            arena: ExecCodeArena::new(),
             slots,
         }
+    }
+
+    /// True iff `module` is the exact immutable `Arc<VbcModule>` this cache
+    /// was constructed for.
+    #[inline]
+    pub fn is_bound_to(&self, module: &Arc<VbcModule>) -> bool {
+        Weak::as_ptr(&self.owner) == Arc::as_ptr(module) && self.owner.strong_count() > 0
     }
 
     pub fn verified_functions(&self) -> usize {
         self.verified_functions
     }
 
+    pub fn arena_code_bytes(&self) -> usize {
+        self.arena.total_code_bytes()
+    }
+
+    pub fn arena_mapped_bytes(&self) -> usize {
+        self.arena.total_mapped_bytes()
+    }
+
+    pub fn arena_slab_count(&self) -> usize {
+        self.arena.slab_count()
+    }
+
     /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
-    /// levels of verified pure-scalar callees), caching the result permanently
-    /// for this image.
+    /// levels of verified pure-scalar callees), caching the compact entry inside
+    /// this image's W^X arena. Fails closed (`None`) if `module` does not match
+    /// the bound image.
     pub fn get_or_compile(
         &mut self,
-        module: &VbcModule,
+        module: &Arc<VbcModule>,
         func_id: FunctionId,
-    ) -> Option<&CompiledScalarRegion> {
+    ) -> Option<&CompiledEntry> {
+        if !self.is_bound_to(module) {
+            return None;
+        }
         let idx = func_id.0 as usize;
         if idx >= self.verified_functions {
             return None;
         }
         if matches!(self.slots[idx], JitSlot::Unseen) {
-            self.compile_slot(module, func_id, 0);
+            let _ = self.compile_slot(module.as_ref(), func_id, 0);
         }
         match &self.slots[idx] {
-            JitSlot::Compiled(region) => Some(region.as_ref()),
+            JitSlot::Compiled(entry) => Some(entry.as_ref()),
             _ => None,
         }
     }
@@ -305,51 +500,102 @@ impl JitCache {
         module: &VbcModule,
         callee_id: FunctionId,
         depth: usize,
-    ) -> Option<VerifiedNativeCall> {
+    ) -> CalleeResolution {
         if depth > MAX_CALLEE_COMPILE_DEPTH {
-            return None;
+            return CalleeResolution::DepthExceeded;
         }
         let idx = callee_id.0 as usize;
         if idx >= self.verified_functions {
-            return None;
+            return CalleeResolution::Unavailable;
         }
         if matches!(self.slots[idx], JitSlot::Unseen) {
-            self.compile_slot(module, callee_id, depth);
+            match self.compile_slot(module, callee_id, depth) {
+                CompileSlotOutcome::Compiled => {}
+                CompileSlotOutcome::DepthExceeded => return CalleeResolution::DepthExceeded,
+                CompileSlotOutcome::Rejected => return CalleeResolution::Unavailable,
+            }
         }
         match &self.slots[idx] {
-            JitSlot::Compiled(region) => {
-                let r = region.region();
-                if r.has_deopt_ops || r.returns_unit {
-                    return None;
+            JitSlot::Compiled(entry) => {
+                if entry.has_deopt_ops || entry.returns_unit {
+                    return CalleeResolution::Unavailable;
                 }
-                Some(VerifiedNativeCall {
-                    entry_ptr: region.entry_ptr(),
-                    callee_reg_count: r.register_count,
-                    callee_return_kind: r.return_slot_kind(),
+                CalleeResolution::Native(VerifiedNativeCall {
+                    entry_ptr: entry.entry_ptr(),
+                    callee_reg_count: entry.register_count(),
+                    callee_return_kind: entry.return_slot_kind(),
+                    callee_has_backedge: entry.has_backedge(),
                 })
             }
-            _ => None,
+            _ => CalleeResolution::Unavailable,
         }
     }
 
-    fn compile_slot(&mut self, module: &VbcModule, func_id: FunctionId, depth: usize) {
+    fn compile_slot(
+        &mut self,
+        module: &VbcModule,
+        func_id: FunctionId,
+        depth: usize,
+    ) -> CompileSlotOutcome {
         let idx = func_id.0 as usize;
         if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Unseen) {
-            return;
+            return CompileSlotOutcome::Rejected;
         }
         self.slots[idx] = JitSlot::Compiling;
-        let compiled = CompiledScalarRegion::compile_with_callees(
-            JitPolicy::AllowNative,
+        let verified = verify_scalar_region_with_callees(
             module,
             func_id,
             &module.typed_facts,
             depth == 0,
             &mut |callee_id| self.compile_callee(module, callee_id, depth + 1),
         );
-        self.slots[idx] = match compiled {
-            Ok(region) => JitSlot::Compiled(Box::new(region)),
-            Err(_) => JitSlot::Rejected,
+        let region = match verified {
+            Ok(r) => r,
+            Err(JitRejectReason::CalleeDepthExceeded { .. }) => {
+                // Depth cutoff is caller-context-dependent: leave slot Unseen so a
+                // shallower call path or direct invocation can still compile it.
+                self.slots[idx] = JitSlot::Unseen;
+                return CompileSlotOutcome::DepthExceeded;
+            }
+            Err(_) => {
+                self.slots[idx] = JitSlot::Rejected;
+                return CompileSlotOutcome::Rejected;
+            }
         };
+
+        let emitted = emit_aarch64(&region);
+        let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
+            self.slots[idx] = JitSlot::Rejected;
+            return CompileSlotOutcome::Rejected;
+        };
+
+        let mut deopt_slot_maps: Map<u32, List<ScalarSlotKind>> =
+            Map::with_capacity(emitted.deopt_pcs.len());
+        for &pc in emitted.deopt_pcs.iter() {
+            if let Some(&instr_idx) = region.pc_to_index.get(&pc) {
+                deopt_slot_maps.insert(pc, region.instructions[instr_idx].in_slot_kinds.clone());
+            }
+        }
+        let transitive_backedge = region.has_backedge
+            || region
+                .instructions
+                .iter()
+                .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
+
+        let entry = CompiledEntry {
+            entry_ptr: ptr.as_ptr() as usize,
+            code_bytes: emitted.code.len(),
+            register_count: region.register_count,
+            param_reps: region.param_reps,
+            return_rep: region.return_rep,
+            returns_unit: region.returns_unit,
+            has_backedge: transitive_backedge,
+            has_deopt_ops: region.has_deopt_ops,
+            bytecode_digest: region.bytecode_digest,
+            deopt_slot_maps,
+        };
+        self.slots[idx] = JitSlot::Compiled(Box::new(entry));
+        CompileSlotOutcome::Compiled
     }
 }
 
@@ -385,11 +631,11 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     }
 }
 
-fn box_return_value(raw: i64, region: &VerifiedScalarRegion) -> InterpreterResult<Value> {
-    if region.returns_unit {
+fn box_return_value(raw: i64, entry: &CompiledEntry) -> InterpreterResult<Value> {
+    if entry.returns_unit() {
         return Ok(Value::unit());
     }
-    match region.return_rep {
+    match entry.return_rep() {
         ValueRep::UnboxedI64 => Ok(Value::try_from_i64(raw)?),
         ValueRep::UnboxedF64 => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ValueRep::UnboxedBool => Ok(Value::from_bool(raw != 0)),
@@ -406,6 +652,12 @@ pub(crate) fn try_execute_live_frame(
     max_instructions: u64,
     timeout_deadline: Option<Instant>,
 ) -> InterpreterResult<LiveJitStep> {
+    // Exact instruction-budget parity: when a finite `max_instructions` cap is
+    // configured, stay on exact step-by-step Tier-0 dispatch so straight-line
+    // native BLR calls and loop bodies never overshoot the configured budget.
+    if max_instructions > 0 {
+        return Ok(LiveJitStep::Skipped);
+    }
     let Some(frame) = state.call_stack.current() else {
         return Ok(LiveJitStep::Skipped);
     };
@@ -422,42 +674,45 @@ pub(crate) fn try_execute_live_frame(
     };
 
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
-        let Some(compiled) = cache.get_or_compile(&state.module, func_id) else {
+        let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
             return Ok(LiveJitStep::Skipped);
         };
-        let region = compiled.region();
-        if region.register_count > frame_reg_count {
+        if entry.register_count() > frame_reg_count {
             return Ok(LiveJitStep::Skipped);
         }
 
-        // Unbox live argument registers according to verified `TypedExecutionFacts`.
-        let mut args: List<i64> = List::with_capacity(region.param_count);
-        for (idx, &rep) in region.param_reps.iter().enumerate() {
-            let val = state.registers.get(reg_base, Reg(idx as u16));
-            let Some(raw) = unbox_arg(val, rep) else {
-                return Ok(LiveJitStep::Skipped);
-            };
-            args.push(raw);
-        }
-
-        // Compute conservative backedge fuel respecting `max_instructions`,
-        // cooperative cancellation, and wall-clock timeout.
-        let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
+        // Unbox live argument registers according to verified `TypedExecutionFacts`
+        // into an inline stack array (zero heap allocation on hot path).
+        let param_reps = entry.param_reps();
+        let fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
             10_000_000
         };
-        if max_instructions > 0 {
-            let remaining = max_instructions.saturating_sub(state.global_instruction_count);
-            let per_iter = (region.instructions.len() as u64).max(1);
-            let capped = remaining / per_iter;
-            if capped == 0 {
-                return Ok(LiveJitStep::Skipped);
-            }
-            fuel = fuel.min(capped);
-        }
 
-        match compiled.execute(args.as_slice(), fuel)? {
+        let exit = if param_reps.len() <= STACK_ARG_WINDOW {
+            let mut stack_args = [0i64; STACK_ARG_WINDOW];
+            for (idx, &rep) in param_reps.iter().enumerate() {
+                let val = state.registers.get(reg_base, Reg(idx as u16));
+                let Some(raw) = unbox_arg(val, rep) else {
+                    return Ok(LiveJitStep::Skipped);
+                };
+                stack_args[idx] = raw;
+            }
+            entry.execute(&stack_args[..param_reps.len()], fuel)?
+        } else {
+            let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
+            for (idx, &rep) in param_reps.iter().enumerate() {
+                let val = state.registers.get(reg_base, Reg(idx as u16));
+                let Some(raw) = unbox_arg(val, rep) else {
+                    return Ok(LiveJitStep::Skipped);
+                };
+                heap_args.push(raw);
+            }
+            entry.execute(heap_args.as_slice(), fuel)?
+        };
+
+        match exit {
             NativeExit::Returned {
                 value,
                 remaining_fuel,
@@ -465,7 +720,7 @@ pub(crate) fn try_execute_live_frame(
                 state.global_instruction_count = state
                     .global_instruction_count
                     .saturating_add(fuel.saturating_sub(remaining_fuel));
-                let boxed = box_return_value(value, region)?;
+                let boxed = box_return_value(value, entry)?;
                 Ok(LiveJitStep::ReturnedValue(boxed))
             }
             NativeExit::DeoptToTier0 {
@@ -481,7 +736,7 @@ pub(crate) fn try_execute_live_frame(
                     reg_base,
                     frame_reg_count,
                     &regs,
-                    region.slot_kinds_at_pc(vbc_pc),
+                    entry.slot_kinds_at_pc(vbc_pc),
                 )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
@@ -493,7 +748,7 @@ pub(crate) fn try_execute_live_frame(
                     reg_base,
                     frame_reg_count,
                     &regs,
-                    region.slot_kinds_at_pc(vbc_pc),
+                    entry.slot_kinds_at_pc(vbc_pc),
                 )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
@@ -504,7 +759,7 @@ pub(crate) fn try_execute_live_frame(
                     reg_base,
                     frame_reg_count,
                     &regs,
-                    region.slot_kinds_at_pc(vbc_pc),
+                    entry.slot_kinds_at_pc(vbc_pc),
                 )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)

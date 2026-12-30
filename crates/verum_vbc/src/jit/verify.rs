@@ -36,6 +36,22 @@ pub struct VerifiedNativeCall {
     pub callee_reg_count: u16,
     /// Verified scalar return slot kind of the callee.
     pub callee_return_kind: ScalarSlotKind,
+    /// True iff the callee (or any transitive native callee) contains a loop
+    /// backedge and therefore reads/writes the caller's `*fuel` slot.
+    pub callee_has_backedge: bool,
+}
+
+/// Outcome of attempting to resolve a direct scalar callee during verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalleeResolution {
+    /// Callee compiled and pinned in the active image's code arena.
+    Native(VerifiedNativeCall),
+    /// Compilation was deferred solely because `MAX_CALLEE_COMPILE_DEPTH` was
+    /// reached along this caller's recursion chain (must NOT permanently mark
+    /// the caller or callee rejected).
+    DepthExceeded,
+    /// Callee is permanently ineligible or failed compilation.
+    Unavailable,
 }
 
 /// One decoded instruction paired with its exact VBC byte offsets and
@@ -107,6 +123,7 @@ pub struct VerifiedScalarRegion {
     pub return_rep: ValueRep,
     pub returns_unit: bool,
     pub has_backedge: bool,
+    pub has_calls: bool,
     pub has_deopt_ops: bool,
     /// Best-effort summary slot kinds (used by standalone helpers that do not
     /// pass a PC); live Tier-0 deopt always uses [`Self::slot_kinds_at_pc`].
@@ -172,6 +189,13 @@ pub enum JitRejectReason {
         pc: u32,
         target: i64,
     },
+    /// Compilation deferred solely because resolving a direct scalar callee
+    /// exceeded `MAX_CALLEE_COMPILE_DEPTH`. Callers must treat this as a
+    /// temporary non-cached rejection rather than permanent rejection.
+    CalleeDepthExceeded {
+        pc: u32,
+        callee: FunctionId,
+    },
 }
 
 impl std::fmt::Display for JitRejectReason {
@@ -226,6 +250,13 @@ impl std::fmt::Display for JitRejectReason {
             Self::InvalidBranchTarget { pc, target } => {
                 write!(f, "branch at pc={pc} targets non-boundary offset {target}")
             }
+            Self::CalleeDepthExceeded { pc, callee } => {
+                write!(
+                    f,
+                    "direct callee FunctionId({}) at pc={pc} exceeded compile depth limit",
+                    callee.0
+                )
+            }
         }
     }
 }
@@ -266,7 +297,9 @@ pub fn verify_scalar_region(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
-    verify_scalar_region_with_callees(module, func_id, facts, false, &mut |_| None)
+    verify_scalar_region_with_callees(module, func_id, facts, false, &mut |_| {
+        CalleeResolution::Unavailable
+    })
 }
 
 /// Verify `func_id` in `module` against `facts`, optionally resolving direct
@@ -279,7 +312,7 @@ pub fn verify_scalar_region_with_callees(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
     allow_entry_cold_deopt: bool,
-    resolve_callee: &mut dyn FnMut(FunctionId) -> Option<VerifiedNativeCall>,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
     let fact = facts
         .get(func_id)
@@ -366,6 +399,7 @@ pub fn verify_scalar_region_with_callees(
     // and resolve constants / verified native callees.
     let mut instructions: List<VerifiedInstruction> = List::new();
     let mut pc_to_index: Map<u32, usize> = Map::new();
+    let mut has_calls = false;
     let mut has_deopt_ops = false;
     let mut offset = 0usize;
     let reg_limit = desc.register_count;
@@ -568,30 +602,47 @@ pub fn verify_scalar_region_with_callees(
                     check_reg(pc, arg_reg)?;
                 }
                 let callee_id = FunctionId(*callee_raw);
-                let resolved = if callee_id != func_id {
-                    facts
-                        .get(callee_id)
-                        .filter(|cf| {
-                            cf.pure_no_alloc
-                                && cf.param_reps.len() == usize::from(args.count)
-                                && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
-                                && is_scalar_rep(cf.return_rep)
-                        })
-                        .and_then(|_| resolve_callee(callee_id))
+                let resolution = if callee_id != func_id
+                    && facts.get(callee_id).is_some_and(|cf| {
+                        cf.pure_no_alloc
+                            && cf.param_reps.len() == usize::from(args.count)
+                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                            && is_scalar_rep(cf.return_rep)
+                    }) {
+                    resolve_callee(callee_id)
                 } else {
-                    None
+                    CalleeResolution::Unavailable
                 };
-                if let Some(nc) = resolved {
-                    native_callee = Some(nc);
-                } else if allow_cold_deopt {
-                    deopt_to_tier0 = true;
-                    has_deopt_ops = true;
-                } else {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!("Call to unverified/non-native FunctionId({callee_raw})")
-                            .into(),
-                    });
+                match resolution {
+                    CalleeResolution::Native(nc) => {
+                        native_callee = Some(nc);
+                        has_calls = true;
+                    }
+                    CalleeResolution::DepthExceeded => {
+                        if allow_cold_deopt {
+                            deopt_to_tier0 = true;
+                            has_deopt_ops = true;
+                        } else {
+                            return Err(JitRejectReason::CalleeDepthExceeded {
+                                pc,
+                                callee: callee_id,
+                            });
+                        }
+                    }
+                    CalleeResolution::Unavailable => {
+                        if allow_cold_deopt {
+                            deopt_to_tier0 = true;
+                            has_deopt_ops = true;
+                        } else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: format!(
+                                    "Call to unverified/non-native FunctionId({callee_raw})"
+                                )
+                                .into(),
+                            });
+                        }
+                    }
                 }
             }
             Instruction::Jmp { .. } => {}
@@ -932,6 +983,7 @@ pub fn verify_scalar_region_with_callees(
         return_rep: fact.return_rep,
         returns_unit,
         has_backedge,
+        has_calls,
         has_deopt_ops,
         slot_kinds: summary_kinds,
         bytecode_digest: actual_digest,
