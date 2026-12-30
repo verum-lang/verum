@@ -189,20 +189,21 @@ pub(super) fn length(module: &VbcModule, mut id: u32, remaining: u8) -> Maybe<u1
 // exceptional edge. In particular copies created after TryBegin are absent
 // from its row. Allow only bounded, non-observing cleanup ending in rethrow,
 // checked against the union of view slots across the entire function.
-pub(super) fn check_unwind(steps: &[Step], ops: &[(Transfer, u16)], plan: &ViewPlan) -> Maybe<()> {
+pub(super) fn unwind_slots(steps: &[Step], ops: &[(Transfer, u16)], closed: bool) -> Maybe<u64> {
+    let mut mask = 0;
     for begin in steps.iter().filter(|s| s.handler) {
         let mut at = begin.target?;
         loop {
             match ops.get(at)?.0 {
                 Transfer::Rethrow => break,
-                Transfer::DropText | Transfer::DropInt
-                    if !plan.slots.contains(&steps[at].reads[0]?) =>
-                {
-                    at += 1
-                }
+                Transfer::DropInt => {}
+                Transfer::DropText if !closed => {}
+                Transfer::DropAggregate(_) if closed => {}
                 _ => return None,
             }
+            mask |= 1u64 << steps[at].reads[0]?.0;
+            at += 1;
         }
     }
-    Some(())
+    Some(mask)
 }

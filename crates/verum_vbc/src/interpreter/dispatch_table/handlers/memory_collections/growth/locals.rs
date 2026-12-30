@@ -158,6 +158,7 @@ impl Locals {
     #[inline]
     pub(in crate::interpreter) fn check_direct_frame(&self, depth: usize) -> bool {
         self.check_append_frame(depth) || depth == 1 && self.detach.departing(depth)
+            || self.views.check_reader(depth)
     }
 
     pub(in crate::interpreter) fn finish_direct_frame(&mut self, depth: usize, selected: bool) {

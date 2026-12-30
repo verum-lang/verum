@@ -27,6 +27,7 @@ struct Builder {
     binding: Reg,
     root_slot: (u32, u16),
     binding_slot: (u32, u16),
+    reads_ints: bool,
     owner: Allocation,
     buffer: Allocation,
     count: usize,
@@ -135,7 +136,11 @@ impl Locals {
             && frame.reg_base == 0
             && state.transient.local_lists.text_origin() == Some(function);
         if state.transient.local_lists.append.depth != 0
-            || frame.pc > 16 && !entry
+            || frame.pc > 16
+                && !entry
+                && !matches!(&f.return_type,
+                crate::TypeRef::Instantiated { args, .. }
+                    if matches!(args.as_slice(), [crate::TypeRef::Concrete(TypeId::INT)]))
             || f.is_generator
             || f.closure_capture_count.is_some()
             || !f.contexts.is_empty()
@@ -163,6 +168,7 @@ impl Locals {
         let plan = cache.selected(site)?.1;
         let binding = plan.binding;
         let protected = plan.protected;
+        let reads_ints = plan.reads_ints;
         let root_slot = slot_generation(state, frame.reg_base, root)?;
         let mut receivers = protected;
         if protected != 0 {
@@ -196,6 +202,7 @@ impl Locals {
             binding,
             root_slot,
             binding_slot: slot_generation(state, frame.reg_base, binding)?,
+            reads_ints,
             owner: Allocation::issued(owner),
             buffer: Allocation::issued(backing),
             count: 0,
@@ -274,11 +281,13 @@ impl Locals {
     pub(in crate::interpreter) fn appended(
         state: &mut InterpreterState,
         owner: Value,
+        element: Value,
         old: *mut u8,
         count: usize,
         capacity: usize,
         next: Maybe<(&Object, usize)>,
     ) {
+        Self::appended_view(state, owner, element);
         if state.call_stack.depth() == 1 && state.transient.local_lists.append.entry.is_some() {
             Self::entry_appended(state, owner, old, count, capacity, next);
         }
@@ -293,6 +302,7 @@ impl Locals {
             return;
         }
         if !ledger.awaiting
+            || b.reads_ints && !element.is_int()
             || b.pending
                 .take()
                 .is_none_or(|p| !state.call_stack.current().is_some_and(|f| f.pc == p))

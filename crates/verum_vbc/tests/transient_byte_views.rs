@@ -1393,3 +1393,6 @@ mod byte_span_loans;
 
 #[path = "interpreter/byte_view_execution.rs"]
 mod byte_view_execution;
+
+#[path = "interpreter/byte_sum_loans.rs"]
+mod byte_sum_loans;

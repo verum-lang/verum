@@ -1,8 +1,12 @@
 //! Only a sealed producer, consumer and completed owning destructor may
 //! retire the managed backing. All bytecode runs on both dispatch paths.
 use verum_common::List;
+#[path = "detached_list_storage/indexed.rs"]
+mod indexed;
 #[path = "detached_list_storage/last_reader.rs"]
 mod last_reader;
+#[path = "detached_list_storage/loans.rs"]
+mod loans;
 #[path = "detached_list_storage/previous.rs"]
 mod previous;
 #[path = "detached_list_storage/multiple.rs"]
@@ -112,6 +116,7 @@ impl Entry {
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
+    Indexed(indexed::Case),
     Last(last_reader::Case),
     Wide(Wide),
     Outlined(Prologue),
@@ -138,6 +143,10 @@ fn append(m: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
 }
 
 fn fixture(mode: Mode, verified: bool) -> Interpreter {
+    build(mode, verified, false)
+}
+
+fn build(mode: Mode, verified: bool, byte_reader: bool) -> Interpreter {
     let mut m = VbcModule::new("core.collections.list".into());
     let owner = TypeRef::Instantiated {
         base: TypeId(7001),
@@ -154,6 +163,9 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         id: TypeParamId(0),
         ..Default::default()
     });
+    if byte_reader {
+        descriptor.origin_module = Some(m.intern_string("core.collections.list"));
+    }
     m.types.push(descriptor);
     let mut caller = FunctionDescriptor::new(m.intern_string("consume"));
     caller.return_type = TypeRef::Concrete(TypeId::INT);
@@ -619,8 +631,12 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             offset: 1 - ops.len() as i32,
         });
     }
-    if let Mode::Last(case) = mode {
+    if byte_reader {
+        loans::install(&mut m, caller, &owner);
+    } else if let Mode::Last(case) = mode {
         last_reader::install(&mut m, caller, &owner, case);
+    } else if let Mode::Indexed(case) = mode {
+        indexed::install(&mut m, caller, &owner, case);
     } else {
         append(&mut m, caller, &ops);
         let mut make = FunctionDescriptor::new(m.intern_string("produce"));
@@ -758,6 +774,7 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     body.push(I::Ret { value: Reg(2) });
     append(&mut m, leaf, &body);
     if let Mode::Last(last_reader::Case::UncachedDirect)
+    | Mode::Indexed(_)
     | Mode::Entry(Entry::DirectFrame | Entry::CachedFrame | Entry::DirectAlias) = mode
     {
         // An unused type parameter keeps the actual frame out of the

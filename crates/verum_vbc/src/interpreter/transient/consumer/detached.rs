@@ -80,6 +80,60 @@ impl DetachedSlots {
         Some(before)
     }
 
+    // A branch before construction may return early or choose a different
+    // search. It cannot lend a future owner slot. The publishing Call is the
+    // sole edge between those initializers and the read-only suffix. This
+    // also excludes a live handler installed before the allocation.
+    fn indexed_prefix(
+        m: &VbcModule,
+        body: &Body<'_>,
+        publisher: usize,
+        root: Reg,
+    ) -> Maybe<List<bool>> {
+        let mut before = List::from(vec![false; body.steps.len()]);
+        for (i, step) in body.steps.iter().enumerate() {
+            before[i] = i <= publisher;
+            if step.target.is_some_and(|j| (j <= publisher) != before[i]) {
+                return None;
+            }
+            let mut pc = step.pc;
+            let op = decode_instruction(body.wire, &mut pc).ok()?;
+            if i == publisher {
+                if !matches!(op, I::Call { dst, .. } if dst == root) {
+                    return None;
+                }
+                continue;
+            }
+            match op {
+                I::Mov { .. }
+                | I::Nop
+                | I::LoadI { .. }
+                | I::LoadUnit { .. }
+                | I::CmpI { .. }
+                | I::BinaryI { .. }
+                | I::Jmp { .. }
+                | I::JmpIf { .. }
+                | I::JmpNot { .. }
+                | I::Ret { .. }
+                | I::RetV
+                | I::GetE { .. }
+                | I::Len { .. }
+                | I::MakeVariantTyped { .. }
+                | I::SetVariantData { .. }
+                | I::DropTyped { .. }
+                | I::CloneTyped {
+                    type_ref: crate::TypeRef::Concrete(crate::TypeId::INT | crate::TypeId::U8),
+                    ..
+                } => {}
+                I::TryBegin { .. } | I::TryEnd | I::RethrowException if i > publisher => {}
+                I::TextExtended { .. } | I::CallG { .. }
+                    if i < publisher && super::appends::closed_operands(m, &op) => {}
+                _ => return None,
+            }
+        }
+        Some(before)
+    }
+
     // A may-copy closure with no kills. Each register enters the queue
     // once, and each Mov is visited at most once after decoding.
     fn copies(body: &Body<'_>, before: &[bool], width: usize, root: Reg) -> Maybe<Self> {
@@ -132,10 +186,14 @@ impl DetachedSlots {
         {
             return None;
         }
-        let body = Body::read_with(module, f, Vocabulary::Detached, None)?;
+        let normal = Body::read_with(module, f, Vocabulary::Detached, None);
+        let views = normal.is_none();
+        let body = normal.or_else(|| Body::read_with(module, f, Vocabulary::Views, None))?;
         let start = body.index(resume as usize)?;
         let publisher = start.checked_sub(1)?;
-        let before = Self::prefix(&body, publisher)?;
+        let prefix = (!views).then(|| Self::prefix(&body, publisher)).flatten();
+        let indexed = prefix.is_none();
+        let before = prefix.or_else(|| Self::indexed_prefix(module, &body, publisher, root))?;
         let mut slots = Self::copies(&body, &before, width, root)?;
         slots.has_plain_arguments = body.steps.iter().enumerate().any(|(i, s)| {
             !before[i] && s.plain_method && s.args.is_some_and(|args| args.count != 0)
@@ -165,6 +223,12 @@ impl DetachedSlots {
             let mut pc = step.pc;
             let op = decode_instruction(body.wire, &mut pc).ok()?;
             if before[index] {
+                if indexed {
+                    if step.args.is_some_and(|args| !slots.disjoint(args)) {
+                        return None;
+                    }
+                    continue;
+                }
                 match op {
                     I::Ref { src, .. } if !owner(src) => {}
                     I::Mov { .. }

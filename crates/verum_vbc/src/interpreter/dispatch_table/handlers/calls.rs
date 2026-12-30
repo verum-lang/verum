@@ -124,7 +124,10 @@ fn confirm_direct_frame(
         return;
     }
     let entered = match selection {
-        DirectSelection::Constant if success && depth == 2 && state.call_stack.depth() == depth => return,
+        DirectSelection::Constant if success && depth == 2 && state.call_stack.depth() == depth => {
+            state.transient.local_lists.selected_reader(depth, None);
+            return;
+        }
         DirectSelection::Frame(body) if success => Some(body),
         _ => None,
     };
@@ -143,6 +146,10 @@ fn confirm_direct_frame(
                     && f.register_count >= u16::from(body.args.count)
             })
     });
+    state.transient.local_lists.selected_reader(
+        depth,
+        entered.filter(|_| selected).map(|b| (b.resume, b.target, b.args, b.dst)),
+    );
     state.transient.local_lists.finish_direct_frame(depth, selected);
 }
 

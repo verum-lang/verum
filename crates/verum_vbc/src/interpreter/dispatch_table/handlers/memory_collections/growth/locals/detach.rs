@@ -231,6 +231,9 @@ struct Grant {
     exports: Maybe<u64>,
     phase: Phase,
     pending: Pending,
+    // A disjoint scalar reader can suspend its own proof across this
+    // particular cleanup. Losing the grant loses the loan as well.
+    loan: Maybe<super::byte_views::Window>,
 }
 
 pub(super) struct LastBuffer {
@@ -273,6 +276,7 @@ impl LastBuffer {
             exports: self.exports,
             phase: Phase::Caller,
             pending: Pending::None,
+            loan: None,
         })
     }
 }
@@ -550,6 +554,7 @@ impl Locals {
             exports: None,
             phase: Phase::Caller,
             pending: Pending::None,
+            loan: None,
         };
         grant.header(state, result, count)?;
         if slots.requires_entry {
@@ -865,7 +870,7 @@ impl Locals {
             && state.get_reg(g.output).to_bits() == value.to_bits()
             && slot_generation(state, g.base, g.output) == Some(g.generation)
             && g.header(state, value, g.count).is_some()
-            && matches!(plan.list_element(&state.module), Ok(Some(_)))
+            && let Ok(Some(element)) = plan.list_element(&state.module)
             && state
                 .transient
                 .local_lists
@@ -873,6 +878,16 @@ impl Locals {
                 .cleanup(&state.module, *function)
                 .is_some()
         {
+            // The reader independently verifies the exact exit, table
+            // operand and every successful scalar append. A type annotation
+            // alone cannot certify that the cleanup is disjoint.
+            if matches!(element, crate::TypeRef::Concrete(crate::TypeId::INT))
+                && state.current_exception.is_none()
+            {
+                g.loan = state.transient.local_lists.views.take_cleanup(
+                    g.depth, g.base, g.caller, f.pc, src,
+                );
+            }
             g.phase = Phase::Armed;
             state.transient.local_lists.detach.grant = Some(g);
         }
@@ -1011,6 +1026,9 @@ impl Locals {
             // issued identity. The normal destructor handled all elements.
             unsafe {
                 state.heap.free(dead);
+            }
+            if let Some(loan) = g.loan {
+                Self::resume_views(state, g.depth, g.base, g.caller, loan);
             }
         }
     }

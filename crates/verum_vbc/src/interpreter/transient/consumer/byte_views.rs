@@ -11,6 +11,7 @@ use crate::{
 
 mod borrowed;
 mod builder;
+mod closed;
 pub(in crate::interpreter) mod executable;
 mod method;
 mod scans;
@@ -20,7 +21,7 @@ const MAX_STEPS: usize = 256;
 const MAX_WORK: usize = 2048;
 const MAX_SLOTS: usize = 16;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Fact {
     Unknown,
     Input,
@@ -34,6 +35,11 @@ enum Fact {
     Cleared,
     MaybeView,
     Char,
+    Pending,
+    ScalarSum,
+    Table,
+    SharedTable,
+    AppendTo(Reg),
 }
 
 impl Fact {
@@ -81,6 +87,14 @@ enum Transfer {
     DropByte,
     DropChar,
     Append(Reg),
+    MakeSum(TypeId, u32, u32),
+    FillSum,
+    DropAggregate(TypeId),
+    BorrowTable,
+    Table,
+    Mutable,
+    Witness,
+    Unary,
     Blocked,
 }
 
@@ -88,6 +102,9 @@ enum Transfer {
 pub(super) struct Analysis {
     ops: List<(Transfer, u16)>,
     owner: bool,
+    // A direct reader in a scalar-sum proof. Ordinary scans and append
+    // proofs retain their own, narrower instruction vocabulary.
+    reader: bool,
 }
 
 impl Analysis {
@@ -143,6 +160,26 @@ impl Analysis {
             } => Transfer::DropText,
             I::Call { func_id, .. } => Transfer::Direct(*func_id),
             I::CallM { .. } => Transfer::Method,
+            I::MakeVariantTyped {
+                type_id,
+                tag,
+                field_count,
+                ..
+            } if self.owner => Transfer::MakeSum(TypeId(*type_id), *tag, *field_count),
+            I::SetVariantData { field: 0, .. } if self.owner => Transfer::FillSum,
+            I::Ref { .. } if self.owner => Transfer::BorrowTable,
+            I::DropTyped {
+                type_ref: TypeRef::Instantiated { base, args },
+                ..
+            } if (self.owner || self.reader)
+                && matches!(args.as_slice(), [TypeRef::Concrete(TypeId::INT)]) =>
+            {
+                Transfer::DropAggregate(*base)
+            }
+            I::NewList { .. } if self.reader => Transfer::Table,
+            I::UnaryI { .. } if self.reader => Transfer::Unary,
+            I::RefLocal { .. } if self.reader => Transfer::Mutable,
+            I::SetCallWitness { .. } if self.reader => Transfer::Witness,
             I::TryEnd => Transfer::EndTry,
             I::LoadK { .. }
             | I::TryBegin { .. }
@@ -157,7 +194,7 @@ impl Analysis {
             I::CloneTyped {
                 type_ref: TypeRef::Concrete(TypeId::INT),
                 ..
-            } if self.owner => Transfer::CloneInt,
+            } if self.owner || self.reader => Transfer::CloneInt,
             _ => return None,
         };
         self.ops.push((transfer, u16::try_from(end).ok()?));
@@ -174,6 +211,7 @@ pub(in crate::interpreter) struct ViewPlan {
     loan: Maybe<method::Loan>,
     pub builder: bool,
     pub length_only: bool,
+    closed: Maybe<closed::Contract>,
     // An optional stronger proof about the *source*, independent of
     // retiring the descriptors. End PC identifies the one forwarding
     // edge that needs a selected, checked byte-copy body.
@@ -237,6 +275,7 @@ impl ViewPlan {
             loan: None,
             builder: false,
             length_only: false,
+            closed: None,
             confined_receiver: false,
             forwarded_receiver: None,
             producers: List::new(),
@@ -270,11 +309,39 @@ impl ViewPlan {
             builder::graph(module, f, &mut analysis)?
         } else {
             analysis.owner = frame.depth == 0;
-            Body::read_with(module, f, super::Vocabulary::Views, Some(&mut analysis))?
+            analysis.reader = frame.depth != 0 && self.closed.is_some();
+            let vocabulary = if analysis.reader {
+                super::Vocabulary::Iteration
+            } else {
+                super::Vocabulary::Views
+            };
+            Body::read_with(module, f, vocabulary, Some(&mut analysis))?
         };
         let ops = analysis.ops;
         let plan = self;
         let scanning = frame.depth != 0;
+        if !scanning
+            && !builder
+            && ops
+                .iter()
+                .any(|(op, _)| matches!(op, Transfer::MakeSum(..)))
+        {
+            plan.closed = Some(closed::Contract::new(f)?);
+        }
+        let closed = plan.closed.is_some();
+        if let Some(contract) = &mut plan.closed {
+            contract.prepare(module, f, &body, &ops, frame)?;
+        } else if ops.iter().any(|(op, _)| {
+            matches!(
+                op,
+                Transfer::FillSum | Transfer::BorrowTable | Transfer::DropAggregate(_)
+            )
+        }) {
+            return None;
+        }
+        // Handlers cannot publish or return. Exclude every slot they
+        // touch, including arguments and aliases created after TryBegin.
+        let cleanup = borrowed::unwind_slots(&body.steps, &ops, closed)?;
         let lender = !builder && !scanning && method::lender(f, &ops);
         if !scanning {
             for (step, &(op, end)) in body.steps.iter().zip(&ops) {
@@ -288,6 +355,7 @@ impl ViewPlan {
 
             if !builder
                 && !lender
+                && !closed
                 && ops.iter().any(|(op, _)| {
                     matches!(
                         op,
@@ -310,8 +378,15 @@ impl ViewPlan {
         let mut args = [Fact::Unknown; WIDTH];
         args[..f.params.len()].fill(Fact::Input);
         if scanning {
-            args[..f.params.len()].fill(Fact::Int);
-            args[0] = Fact::View(0);
+            frame.seed(&mut args[..f.params.len()]);
+            if cleanup != 0
+                && args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, fact)| fact.owned() && cleanup & (1 << i) != 0)
+            {
+                return None;
+            }
         } else if let Some(text) = plan.arguments {
             args[..f.params.len()].fill(Fact::Int);
             args[text.0 as usize] = Fact::Input;
@@ -328,6 +403,9 @@ impl ViewPlan {
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
             if plan.length_only {
                 borrowed::disjoint(module, step, op, &row)?;
+            }
+            if closed && matches!(op, Transfer::Rethrow) {
+                continue;
             }
             let output = match op {
                 // No access to a descriptor. No integer fact is inferred
@@ -366,7 +444,7 @@ impl ViewPlan {
                     Fact::Unknown
                 }
                 Transfer::Direct(target) => {
-                    readers.call(module, frame, plan, target, step, &row)?
+                    readers.call(module, frame, plan, target, step, end, &row)?
                 }
                 Transfer::Method if lender => {
                     let args = step.args?;
@@ -405,14 +483,22 @@ impl ViewPlan {
                     }
                     Fact::Unknown
                 }
-                Transfer::CloneByte if (scanning || builder) && read(0)? == Fact::Int => Fact::Int,
+                Transfer::CloneByte if (scanning || builder || closed) && read(0)? == Fact::Int => {
+                    Fact::Int
+                }
                 Transfer::Decode
                     if scanning && matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int =>
                 {
                     Fact::Char
                 }
-                Transfer::Not if scanning && !read(0)?.owned() => Fact::Bool,
-                Transfer::DropByte if (scanning || builder) && read(0)? == Fact::Int => {
+                Transfer::Not
+                    if scanning
+                        && !read(0)?.owned()
+                        && (!closed || matches!(read(0)?, Fact::Bool | Fact::Int)) =>
+                {
+                    Fact::Bool
+                }
+                Transfer::DropByte if (scanning || builder || closed) && read(0)? == Fact::Int => {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
@@ -420,11 +506,13 @@ impl ViewPlan {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
+                Transfer::Disjoint if closed && step.handler => Fact::Unit,
+                Transfer::EndTry if closed => Fact::Unit,
                 Transfer::Generic(_)
                 | Transfer::Disjoint
                 | Transfer::EndTry
                 | Transfer::CloneByte => {
-                    if scanning && !matches!(op, Transfer::Generic(_)) {
+                    if (scanning || closed) && !matches!(op, Transfer::Generic(_)) {
                         return None;
                     }
                     if row
@@ -447,15 +535,20 @@ impl ViewPlan {
                                     scans::DEPTH - frame.depth,
                                 )?)?);
                         Fact::Int
-                    } else if scanning {
+                    } else if scanning || closed {
                         return None;
                     } else {
                         Fact::Unknown
                     }
                 }
+                Transfer::Copy
+                    if closed && matches!(read(0)?, Fact::Pending | Fact::AppendTo(_)) =>
+                {
+                    return None;
+                }
                 Transfer::Copy => read(0)?,
                 Transfer::Constant(fact) => fact,
-                Transfer::Bytes if read(0)? == Fact::Input => Fact::View(end),
+                Transfer::Bytes if !scanning && read(0)? == Fact::Input => Fact::View(end),
                 Transfer::Length if read(0)? == Fact::Input => Fact::Int,
                 // Polymorphic integer handlers can invoke user operators on
                 // object inputs. Here both operands are produced by scalar
@@ -518,11 +611,13 @@ impl ViewPlan {
                 {
                     Fact::Unit
                 }
-                Transfer::Return if scanning && read(0)? == Fact::Int => {
+                Transfer::Return if scanning && read(0)? == frame.output => {
                     returned = true;
                     continue;
                 }
                 Transfer::Return | Transfer::ReturnUnit if scanning => return None,
+                Transfer::Return if closed && read(0)? == Fact::ScalarSum => continue,
+                Transfer::Return | Transfer::ReturnUnit if closed => return None,
                 Transfer::Return if (builder || plan.arguments.is_some()) && !read(0)?.owned() => {
                     continue;
                 }
@@ -531,9 +626,16 @@ impl ViewPlan {
                     continue;
                 }
                 Transfer::ReturnUnit => continue,
+                _ if closed => plan
+                    .closed
+                    .as_mut()?
+                    .transfer(module, f, step, op, end, &mut row)?,
                 _ => return None,
             };
             if let Some(dst) = step.writes {
+                if output.owned() && cleanup & (1 << dst.0) != 0 {
+                    return None;
+                }
                 // No reuse, including re-execution of an allocation on a
                 // back edge. Ordinary scalar loop variables can be reused.
                 // A selected method can return Unit into its former argument
@@ -558,7 +660,10 @@ impl ViewPlan {
                 }
                 row[dst.0 as usize] = if clears { Fact::Cleared } else { output };
             }
-            for next in [step.target, step.fallthrough.then_some(index + 1)]
+            // Exceptional edges revoke ownership. The independent cleanup
+            // check above has proved their entire path through rethrow.
+            let target = step.target.filter(|_| !(closed && step.handler));
+            for next in [target, step.fallthrough.then_some(index + 1)]
                 .into_iter()
                 .flatten()
             {
@@ -608,14 +713,17 @@ impl ViewPlan {
         {
             return None;
         }
-        borrowed::check_unwind(&body.steps, &ops, plan)?;
         if (builder || plan.arguments == Some(Reg(0)))
             && let Some(forward) = confined_receiver(&body, &ops, builder)
         {
             plan.confined_receiver = true;
             plan.forwarded_receiver = forward;
         }
-        if !builder && !lender && plan.arguments.is_none() && plan.reader_depth == 0
+        if !closed
+            && !builder
+            && !lender
+            && plan.arguments.is_none()
+            && plan.reader_depth == 0
             && !plan.length_only
         {
             plan.scalar = executable::Program::lower(&body, &ops, &rows);

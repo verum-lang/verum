@@ -37,14 +37,94 @@ pub(super) struct Views {
 }
 
 #[derive(Default)]
-struct Window {
+pub(super) struct Window {
     active: Maybe<(usize, u32, usize)>,
     generations: List<(u32, u16)>,
     issued: List<Issue>,
     method_window: u16,
+    cleanup: Maybe<(u16, Reg)>,
 }
 
 impl Locals {
+    // Only the matched list grant can return a byte loan. The nested
+    // destructor cannot use it. A second boundary, a throw or a failed
+    // detachment consumes the grant without restoring the loan.
+    pub(super) fn resume_views(
+        state: &mut InterpreterState,
+        depth: usize,
+        base: u32,
+        caller: FunctionId,
+        mut loan: Window,
+    ) {
+        let Some((end, src)) = loan.cleanup.take() else {
+            return;
+        };
+        let Some((root, origin, index)) = loan.active else {
+            return;
+        };
+        let views = &state.transient.local_lists.views;
+        if (root, origin) == (depth, base)
+            && depth == state.call_stack.depth()
+            && checked_frame(state, caller)
+            && state.reg_base() == base
+            && state.pc() == u32::from(end)
+            && state.get_reg(src).is_unit()
+            && views.current.active.is_none()
+            && views.parked.active.is_none()
+            && views.awaiting_method == 0
+            && let Some((id, Some(plan))) = views.plans.get(index)
+            && *id == caller
+            && plan.accepts_cleanup(caller, state.pc(), src)
+        {
+            state.transient.local_lists.views.current = loan;
+        }
+    }
+
+    pub(in crate::interpreter) fn selected_reader(
+        &mut self,
+        depth: usize,
+        edge: Maybe<(u32, FunctionId, crate::instruction::RegRange, Reg)>,
+    ) {
+        let views = &mut self.views;
+        if views.check_reader(depth)
+            && !edge.is_some_and(|(pc, target, args, dst)| {
+                views
+                    .contract()
+                    .is_some_and(|(_, p)| p.accepts_reader(pc, target, args, dst))
+            })
+        {
+            views.interrupt();
+        }
+    }
+
+    // Only the actual successful append discharges this obligation. A
+    // declared method named like an append cannot substitute for it.
+    #[inline]
+    pub(super) fn appended_view(state: &mut InterpreterState, owner: Value, element: Value) {
+        let views = &state.transient.local_lists.views;
+        if views.awaiting_method == 0 || !views.expects_append(state.call_stack.depth()) {
+            return;
+        }
+        let matched = state.call_stack.current().is_some_and(|f| {
+            views.awaiting_method == state.call_stack.depth()
+                && element.is_int()
+                && owner.is_regular_ptr()
+                && views
+                    .contract()
+                    .and_then(|(_, p)| p.append_slots(f.function, f.pc))
+                    .is_some_and(|(list, item)| {
+                        state.get_reg(list).to_bits() == owner.to_bits()
+                            && state.get_reg(item).to_bits() == element.to_bits()
+                    })
+        });
+        let views = &mut state.transient.local_lists.views;
+        if matched {
+            views.awaiting_method = 0;
+        } else {
+            views.interrupt();
+        }
+    }
+
     // Only an actual declared frame with disjoint operands can discharge
     // a mutable method edge. Other loans never gain this permission.
     #[inline]
@@ -156,10 +236,52 @@ impl Window {
         self.generations.clear();
         self.issued.clear();
         self.method_window = 0;
+        self.cleanup = None;
     }
 }
 
 impl Views {
+    pub(super) fn take_cleanup(
+        &mut self,
+        depth: usize,
+        base: u32,
+        caller: FunctionId,
+        pc: u32,
+        src: Reg,
+    ) -> Maybe<Window> {
+        let (root, origin, index) = self.current.active?;
+        let (id, Some(plan)) = self.plans.get(index)? else {
+            return None;
+        };
+        if (root, origin) != (depth, base)
+            || *id != caller
+            || self.awaiting_method != 0
+            || self.parked.active.is_some()
+            || !plan.accepts_cleanup(caller, pc, src)
+        {
+            return None;
+        }
+        self.current.cleanup = Some((u16::try_from(pc).ok()?, src));
+        Some(std::mem::take(&mut self.current))
+    }
+
+    fn contract(&self) -> Maybe<(usize, &ViewPlan)> {
+        let (root, _, index) = self.current.active?;
+        let plan = self.plans.get(index)?.1.as_ref()?;
+        plan.returns_sum().then_some((root, plan))
+    }
+
+    #[inline]
+    pub(super) fn check_reader(&self, depth: usize) -> bool {
+        self.contract()
+            .is_some_and(|(root, p)| depth == root && p.reader_depth != 0)
+    }
+
+    fn expects_append(&self, depth: usize) -> bool {
+        self.contract()
+            .is_some_and(|(root, p)| depth == root + 1 && p.reader_depth != 0)
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.current.clear();
         self.parked.clear();
@@ -186,14 +308,16 @@ impl Views {
     }
 
     pub(super) fn unresolved_call(&mut self, depth: usize) {
-        if self.observes(depth) {
+        // A scalar-sum loan checks the actual destination frame on both
+        // cold and cached calls. All other readers still require a hit.
+        if self.observes(depth) && !self.check_reader(depth) {
             self.interrupt()
         }
     }
 
     pub(super) fn begin_method(&mut self, depth: usize, plain: bool) {
         if self.observes(depth) {
-            if plain && self.awaiting_method == 0 {
+            if (plain || self.expects_append(depth)) && self.awaiting_method == 0 {
                 self.awaiting_method = depth
             } else {
                 self.interrupt()
@@ -202,7 +326,7 @@ impl Views {
     }
 
     pub(super) fn selected(&mut self, depth: usize) {
-        if self.awaiting_method == depth {
+        if self.awaiting_method == depth && !self.expects_append(depth) {
             self.awaiting_method = 0;
         }
     }
@@ -345,17 +469,23 @@ impl Views {
             || frame.operand_end != u32::MAX
             || !checked_frame(state, *function)
             || plan.lends_method() && self.current.method_window == 0
-            || !(plan.builder
-                || result.is_bool()
-                || result.is_int()
-                || result.is_unit()
-                || plan.arguments.is_some()
-                    && (result.is_small_string()
-                        || result.is_regular_ptr()
-                            && state
-                                .heap
-                                .get_object(result.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
-                                .is_some_and(|obj| obj.type_id() == TypeId::TEXT)))
+            || if plan.returns_sum() {
+                !scalar_sum(state, plan, result)
+            } else {
+                !(plan.builder
+                    || result.is_bool()
+                    || result.is_int()
+                    || result.is_unit()
+                    || plan.arguments.is_some()
+                        && (result.is_small_string()
+                            || result.is_regular_ptr()
+                                && state
+                                    .heap
+                                    .get_object(
+                                        result.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+                                    )
+                                    .is_some_and(|obj| obj.type_id() == TypeId::TEXT)))
+            }
         {
             return None;
         }
@@ -441,6 +571,32 @@ impl Views {
         }
         Some(())
     }
+}
+
+fn scalar_sum(state: &InterpreterState, plan: &ViewPlan, result: Value) -> bool {
+    if !result.is_regular_ptr() {
+        return false;
+    }
+    let Some(object) = state
+        .heap
+        .get_object(result.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
+    else {
+        return false;
+    };
+    if !object.header().flags.contains(heap::ObjectFlags::VARIANT) {
+        return false;
+    }
+    let data = object.data_slice();
+    let Some((header, fields)) = data.split_first_chunk::<8>() else {
+        return false;
+    };
+    let tag = u32::from_ne_bytes(header[..4].try_into().unwrap());
+    let arity = u32::from_ne_bytes(header[4..].try_into().unwrap());
+    plan.accepts_sum(object.type_id(), tag, arity)
+        && fields.len() == arity as usize * 8
+        && fields
+            .chunks_exact(8)
+            .all(|word| Value::from_bits(u64::from_ne_bytes(word.try_into().unwrap())).is_int())
 }
 
 fn private_frame(state: &InterpreterState, base: u32) -> bool {

@@ -7,6 +7,9 @@ pub(in crate::interpreter) struct AppendPlan {
     pub binding: Reg,
     pub sites: List<(u32, u32)>,
     pub protected: u64,
+    // Reads of the binding require every successful append to have
+    // supplied an actual scalar. A declaration or witness is insufficient.
+    pub reads_ints: bool,
 }
 
 pub(super) struct Node {
@@ -86,7 +89,7 @@ pub(super) fn closed_operands(m: &VbcModule, op: &I) -> bool {
 
 impl AppendPlan {
     pub fn prove(m: &VbcModule, f: &Function, root: Reg, after: u32) -> Maybe<Self> {
-        Self::graph(m, f, root, after).map(|(plan, _)| plan)
+        Self::build(m, f, root, after, true).map(|(plan, _)| plan)
     }
 
     // Also used by descriptor retirement. Reuse the *same* branch boundaries,
@@ -96,6 +99,16 @@ impl AppendPlan {
         f: &Function,
         root: Reg,
         after: u32,
+    ) -> Maybe<(Self, List<Node>)> {
+        Self::build(m, f, root, after, false)
+    }
+
+    fn build(
+        m: &VbcModule,
+        f: &Function,
+        root: Reg,
+        after: u32,
+        indexed: bool,
     ) -> Maybe<(Self, List<Node>)> {
         let width = f.register_count;
         if width > 64
@@ -110,10 +123,24 @@ impl AppendPlan {
             .bytecode
             .get(start..start.checked_add(f.bytecode_length as usize)?)?;
         let mut pc = 0;
-        if !matches!(decode_instruction(wire,&mut pc).ok()?,I::NewList{dst,..} if dst==root)
-            || pc != after as usize
-        {
-            return None;
+        // A straight-line initializer may compute scalar inputs before
+        // allocation. No loan or handler can outlive that prefix. All
+        // subsequent control-flow targets must be inside the suffix.
+        loop {
+            let at = pc;
+            let op = decode_instruction(wire, &mut pc).ok()?;
+            if pc == after as usize && matches!(op, I::NewList { dst, .. } if dst == root) {
+                break;
+            }
+            if !indexed || pc >= after as usize {
+                return None;
+            }
+            match op {
+                I::Mov { .. } | I::LoadI { .. } | I::BinaryI { .. } | I::CmpI { .. } => {}
+                I::CallG { .. } if closed_operands(m, &op) => {}
+                _ => return None,
+            }
+            Step::decode(at, pc, &op, width, super::Vocabulary::Views)?;
         }
         let mut look = pc;
         let binding = match decode_instruction(wire, &mut look).ok()? {
@@ -130,6 +157,7 @@ impl AppendPlan {
         let mut nodes = List::new();
         let mut sites = List::new();
         let mut addressed = 0u64;
+        let mut reads_ints = false;
         while pc < wire.len() {
             if nodes.len() >= 256 {
                 return None;
@@ -171,10 +199,26 @@ impl AppendPlan {
                 sites.push((from as u32, pc as u32));
                 (step, Some(dst))
             } else {
-                if !closed_operands(m, &op) {
+                if !closed_operands(m, &op)
+                    && !(indexed
+                        && matches!(
+                            op,
+                            I::CloneTyped {
+                                type_ref: crate::TypeRef::Concrete(crate::TypeId::INT),
+                                ..
+                            }
+                        ))
+                {
                     return None;
                 }
-                let other = Step::decode(at, pc, &op, width, super::Vocabulary::Views)?;
+                let mut other = Step::decode(at, pc, &op, width, super::Vocabulary::Views)?;
+                if indexed && matches!(op, I::GetE { arr, .. } if arr == binding) {
+                    // Only the exact, never-rebound owner is admissible.
+                    // Preserve the index read (including a loan alias), the
+                    // destination kill and all actual GetE bounds checks.
+                    other.reads[0] = None;
+                    reads_ints = true;
+                }
                 // A reference to an unrelated value may outlive it.
                 if let Some(reg) = other.borrow.or(other.receiver) {
                     addressed |= bit(reg);
@@ -263,6 +307,7 @@ impl AppendPlan {
                 binding,
                 sites,
                 protected: 0,
+                reads_ints,
             },
             nodes,
         ))
@@ -488,6 +533,7 @@ impl AppendPlan {
             binding,
             sites,
             protected,
+            reads_ints: false,
         })
     }
 }
