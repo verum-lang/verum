@@ -22,6 +22,12 @@ const SOURCE: &str = r#"module caller;
         }
         0
     }
+    fn sequential() -> Int {
+        let word = "  abc  ".trim();
+        for i in 0..3 { observe(i, i); }
+        for j in 0..4 { observe(j, j); }
+        0
+    }
 "#;
 
 fn body(m: &VbcModule, name: &str) -> verum_common::List<I> {
@@ -124,4 +130,13 @@ fn receiver_history_isolates_both_nested_step_windows_before_the_observer() {
         !matches!(control[first + 4], I::LoadUnit { .. }),
         "{control:?}"
     );
+}
+
+#[test]
+fn completed_loop_does_not_displace_the_next_loops_temporaries() {
+    let (_, m) = compile_source(SOURCE, false);
+    let code = body(&m, "caller.sequential");
+    let [first, next] = steps(&code);
+    assert!(matches!(code[first + 4], I::LoadUnit { .. }));
+    assert!(!matches!(code[next + 4], I::LoadUnit { .. }), "{code:?}");
 }

@@ -149,7 +149,7 @@ impl Locals {
         let plan = state.transient.local_lists.records.plans[index]
             .1
             .as_ref()?;
-        if !plan.private(parent) {
+        if !plan.private(&state.call_stack) {
             return None;
         }
         // A verdict warmed by a later visit cannot justify an earlier

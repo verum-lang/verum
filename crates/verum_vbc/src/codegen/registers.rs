@@ -397,14 +397,33 @@ impl RegisterAllocator {
         &mut self,
         prefix: &[crate::instruction::Instruction],
     ) -> verum_common::List<Reg> {
-        use crate::instruction::Instruction::CallM;
+        use crate::instruction::Instruction::{
+            CallM, Jmp, Ret, RetV, RethrowException, Throw, TryEnd,
+        };
         // A longer prefix cannot qualify for the linked last-use walk.
         if self.free_list.is_empty() || prefix.len() >= crate::iteration_step::flow::MAX_CONSUMER_STEPS {
             return verum_common::List::new();
         }
-        let receivers: verum_common::Set<_> = prefix.iter().filter_map(|op| {
-            if let CallM { receiver, .. } = op { Some(*receiver) } else { None }
-        }).collect();
+        // This selects a register layout only. The linked consumer always
+        // checks the complete loan history. A completed cleanup region or
+        // unconditional transfer ends the local opportunity. Otherwise a
+        // single call in an earlier loop can displace every later temporary,
+        // including the sole-definition slots used by aggregate retirement.
+        // Conditional exits of enclosing loops keep the fallthrough active.
+        let receivers: verum_common::Set<_> = prefix
+            .iter()
+            .rev()
+            .take_while(|op| {
+                !matches!(
+                    op,
+                    Jmp { .. } | TryEnd | Ret { .. } | RetV | Throw { .. } | RethrowException
+                )
+            })
+            .filter_map(|op| match op {
+                CallM { receiver, .. } => Some(*receiver),
+                _ => None,
+            })
+            .collect();
         if !receivers.is_empty() && self.free_list.iter().any(|reg| receivers.contains(reg)) {
             return self.free_list.drain(..).collect();
         }

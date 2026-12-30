@@ -43,11 +43,11 @@ impl RecordPlan {
             && self.loans.as_ref().is_none_or(|r| r.permitted(state))
     }
 
-    pub fn private(&self, frame: &crate::interpreter::stack::CallFrame) -> bool {
+    pub fn private(&self, stack: &crate::interpreter::stack::CallStack) -> bool {
         !self
             .check
             .iter()
-            .any(|&slot| frame.receiver_may_be_borrowed(slot))
+            .any(|&slot| stack.parent_receiver_may_be_borrowed(slot))
     }
 
     pub fn prove(
