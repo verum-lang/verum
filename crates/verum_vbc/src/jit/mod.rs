@@ -320,6 +320,7 @@ fn execute_native_entry(
 /// retains flow-sensitive slot maps ONLY for PCs that actually emit a deopt stub.
 pub struct CompiledEntry {
     entry_ptr: usize,
+    fast_entry_ptr: Option<usize>,
     code_bytes: usize,
     register_count: u16,
     param_reps: List<ValueRep>,
@@ -327,6 +328,9 @@ pub struct CompiledEntry {
     returns_unit: bool,
     /// True iff this function or any transitive native callee has a backedge.
     has_backedge: bool,
+    /// Conservative upper bound on logical VBC instructions executed between
+    /// consecutive backedge fuel checks (or across one full straight-line call).
+    max_segment_steps: u64,
     has_deopt_ops: bool,
     bytecode_digest: [u8; 32],
     deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
@@ -336,6 +340,11 @@ impl CompiledEntry {
     #[inline]
     pub fn entry_ptr(&self) -> usize {
         self.entry_ptr
+    }
+
+    #[inline]
+    pub fn fast_entry_ptr(&self) -> Option<usize> {
+        self.fast_entry_ptr
     }
 
     #[inline]
@@ -522,9 +531,11 @@ impl JitCache {
                 }
                 CalleeResolution::Native(VerifiedNativeCall {
                     entry_ptr: entry.entry_ptr(),
+                    fast_entry_ptr: entry.fast_entry_ptr(),
                     callee_reg_count: entry.register_count(),
                     callee_return_kind: entry.return_slot_kind(),
                     callee_has_backedge: entry.has_backedge(),
+                    callee_max_segment_steps: entry.max_segment_steps,
                 })
             }
             _ => CalleeResolution::Unavailable,
@@ -581,15 +592,31 @@ impl JitCache {
                 .instructions
                 .iter()
                 .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
+        let max_segment_steps = region
+            .instructions
+            .iter()
+            .fold(region.instructions.len() as u64, |acc, instr| {
+                match instr.native_callee {
+                    Some(nc) => acc.saturating_add(nc.callee_max_segment_steps),
+                    None => acc,
+                }
+            })
+            .max(1);
 
+        let entry_ptr = ptr.as_ptr() as usize;
+        let fast_entry_ptr = emitted
+            .fast_entry_offset
+            .map(|off| entry_ptr.wrapping_add(off));
         let entry = CompiledEntry {
-            entry_ptr: ptr.as_ptr() as usize,
+            entry_ptr,
+            fast_entry_ptr,
             code_bytes: emitted.code.len(),
             register_count: region.register_count,
             param_reps: region.param_reps,
             return_rep: region.return_rep,
             returns_unit: region.returns_unit,
             has_backedge: transitive_backedge,
+            max_segment_steps,
             has_deopt_ops: region.has_deopt_ops,
             bytecode_digest: region.bytecode_digest,
             deopt_slot_maps,
@@ -652,12 +679,6 @@ pub(crate) fn try_execute_live_frame(
     max_instructions: u64,
     timeout_deadline: Option<Instant>,
 ) -> InterpreterResult<LiveJitStep> {
-    // Exact instruction-budget parity: when a finite `max_instructions` cap is
-    // configured, stay on exact step-by-step Tier-0 dispatch so straight-line
-    // native BLR calls and loop bodies never overshoot the configured budget.
-    if max_instructions > 0 {
-        return Ok(LiveJitStep::Skipped);
-    }
     let Some(frame) = state.call_stack.current() else {
         return Ok(LiveJitStep::Skipped);
     };
@@ -684,11 +705,32 @@ pub(crate) fn try_execute_live_frame(
         // Unbox live argument registers according to verified `TypedExecutionFacts`
         // into an inline stack array (zero heap allocation on hot path).
         let param_reps = entry.param_reps();
-        let fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
+        let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
             10_000_000
         };
+        if max_instructions > 0 {
+            let remaining = max_instructions.saturating_sub(state.global_instruction_count);
+            let seg = entry.max_segment_steps.max(1);
+            if !entry.has_backedge() {
+                // Straight-line region (including transitive native BLR callees):
+                // only enter native code when the remaining instruction budget
+                // strictly covers the worst-case transitive step count.
+                if remaining < seg {
+                    return Ok(LiveJitStep::Skipped);
+                }
+            } else {
+                // Looping region: leave at least one full worst-case segment
+                // headroom so native execution can never overshoot `max_instructions`
+                // before deopting cleanly back to exact Tier-0 counting.
+                let safe_backedges = (remaining / seg).saturating_sub(1);
+                if safe_backedges == 0 {
+                    return Ok(LiveJitStep::Skipped);
+                }
+                fuel = fuel.min(safe_backedges);
+            }
+        }
 
         let exit = if param_reps.len() <= STACK_ARG_WINDOW {
             let mut stack_args = [0i64; STACK_ARG_WINDOW];

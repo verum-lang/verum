@@ -30,8 +30,11 @@ pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
 /// Verified direct native call target resolved through [`super::JitCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedNativeCall {
-    /// Pinned RX code entry address owned by the active image's `JitCache`.
+    /// Pinned RX code entry address (`JitEntryFn` ABI) owned by `JitCache`.
     pub entry_ptr: usize,
+    /// Optional zero-frame register-only fast leaf entry (`(x0..x3) -> x0`)
+    /// for verified pure, deopt-free, loop-free, call-free integer/bool leaves.
+    pub fast_entry_ptr: Option<usize>,
     /// Callee VBC register count (`<= MAX_JIT_REGISTERS`).
     pub callee_reg_count: u16,
     /// Verified scalar return slot kind of the callee.
@@ -39,6 +42,9 @@ pub struct VerifiedNativeCall {
     /// True iff the callee (or any transitive native callee) contains a loop
     /// backedge and therefore reads/writes the caller's `*fuel` slot.
     pub callee_has_backedge: bool,
+    /// Conservative upper bound on logical VBC instructions executed by one
+    /// backedge-free segment of this callee (including transitive callees).
+    pub callee_max_segment_steps: u64,
 }
 
 /// Outcome of attempting to resolve a direct scalar callee during verification.

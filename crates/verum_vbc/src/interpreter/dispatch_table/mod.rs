@@ -1647,7 +1647,6 @@ fn dispatch_until_return_inner(
     let scalar_runs = trace_mask == 0
         && !crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref);
     let baseline_jit = scalar_runs
-        && max_instructions == 0
         && state.baseline_jit.is_some()
         && !state.config.count_instructions
         && state.cbgr_diagnostics.is_none()

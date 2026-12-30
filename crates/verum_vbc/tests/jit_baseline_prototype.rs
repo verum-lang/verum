@@ -1427,3 +1427,120 @@ fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     let exit = outer.execute(&[], 10).unwrap();
     assert!(matches!(exit, NativeExit::DeoptToTier0 { .. }));
 }
+
+#[test]
+fn fast_leaf_register_abi_and_cmp_branch_fusion_match_tier0() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::RegRange;
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+
+    // Builds a 2-level call graph mirroring `calibration-calls`:
+    //   fn 0: stage(x: Int) -> Int  (pure deopt-free <=10-reg fast leaf!)
+    //         if x > 500 { x - 17 } else { x + 23 }
+    //   fn 1: driver(n: Int) -> Int (loops 0..n calling stage(i), testing
+    //         fast_entry_ptr direct X0->X0 call, CmpI+DropTyped+JmpNot fusion,
+    //         imm12 folding, and RegCache write-through across branch targets).
+    let mut m = VbcModule::new("fast_leaf_and_fusion".to_string());
+
+    let s0 = m.bytecode.len() as u32;
+    let b0 = vec![
+        I::LoadI { dst: Reg(1), value: 500 },
+        I::CmpI { op: CompareOp::Gt, dst: Reg(2), a: Reg(0), b: Reg(1) },
+        I::DropTyped { src: Reg(1), type_ref: TypeRef::Concrete(TypeId::INT) },
+        I::JmpNot { cond: Reg(2), offset: 4 }, // -> idx 7
+        I::LoadI { dst: Reg(3), value: 17 },
+        I::BinaryI { op: BinaryIntOp::Sub, dst: Reg(4), a: Reg(0), b: Reg(3) },
+        I::Ret { value: Reg(4) },
+        // idx 7:
+        I::LoadI { dst: Reg(3), value: 23 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(0), b: Reg(3) },
+        I::Ret { value: Reg(4) },
+    ];
+    let l0 = encode_instructions_with_fixup(&b0, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("stage"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::INT);
+    d0.register_count = 5;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+
+    let s1 = m.bytecode.len() as u32;
+    let b1 = vec![
+        I::LoadSmallI { dst: Reg(1), value: 0 }, // i = 0
+        I::LoadSmallI { dst: Reg(2), value: 0 }, // acc = 0
+        // idx 2:
+        I::LoadI { dst: Reg(4), value: 0 }, // dummy temp dropped right after CmpI
+        I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(1), b: Reg(0) },
+        I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::INT) },
+        I::JmpNot { cond: Reg(3), offset: 6 }, // -> idx 11
+        I::Mov { dst: Reg(4), src: Reg(1) },
+        I::Call { dst: Reg(5), func_id: 0, args: RegRange { start: Reg(4), count: 1 } },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(2), b: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) },
+        I::Jmp { offset: -8 }, // -> idx 2
+        // idx 11:
+        I::Ret { value: Reg(2) },
+    ];
+    let l1 = encode_instructions_with_fixup(&b1, &mut m.bytecode) as u32;
+    let mut d1 = FunctionDescriptor::new(m.intern_string("driver"));
+    d1.id = FunctionId(1);
+    d1.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d1.return_type = TypeRef::Concrete(TypeId::INT);
+    d1.register_count = 6;
+    d1.bytecode_offset = s1;
+    d1.bytecode_length = l1;
+    m.add_function(d1);
+
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let m = Arc::new(m);
+    let mut cache = JitCache::new(&m, 2);
+
+    // Direct call to fast leaf via JitEntryFn trampoline must match both branches.
+    let stage = cache.get_or_compile(&m, FunctionId(0)).expect("stage compiles");
+    assert!(
+        stage.fast_entry_ptr().is_some(),
+        "pure deopt-free <=10-reg integer leaf must emit fast_entry_ptr"
+    );
+    let NativeExit::Returned { value: v_lo, .. } = stage.execute(&[100], 10).unwrap() else {
+        panic!("expected return");
+    };
+    let NativeExit::Returned { value: v_hi, .. } = stage.execute(&[600], 10).unwrap() else {
+        panic!("expected return");
+    };
+    assert_eq!(v_lo, 123);
+    assert_eq!(v_hi, 583);
+
+    // Loop driver calling fast leaf via direct register ABI matches Tier-0 exactly.
+    let driver = cache.get_or_compile(&m, FunctionId(1)).expect("driver compiles");
+    let NativeExit::Returned { value: jit_val, .. } = driver.execute(&[1000], 10_000).unwrap() else {
+        panic!("expected driver return");
+    };
+    let tier0_val = execute_tier0_with_args(Arc::clone(&m), FunctionId(1), &[1000])
+        .unwrap()
+        .as_i64();
+    assert_eq!(jit_val, tier0_val);
+
+    // Fuel exhaustion mid-loop with RegCache write-through must resume losslessly in Tier-0.
+    let NativeExit::FuelExhausted { vbc_pc, regs } = driver.execute(&[1000], 250).unwrap() else {
+        panic!("expected fuel deopt");
+    };
+    let resumed = resume_in_tier0(Arc::clone(&m), FunctionId(1), vbc_pc, regs.as_slice())
+        .unwrap()
+        .as_i64();
+    assert_eq!(resumed, tier0_val);
+}
