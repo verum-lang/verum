@@ -57,6 +57,49 @@ The identical retention on these two paths directs the next experiment
 to construction and ownership transfer in the caller. Optimizing the two
 callees alone leaves those obligations in place.
 
+## First-call ownership across a return (T6652)
+
+The second Density7 experiment uses
+[`float_method_abs_sqrt_direct_lowering_and_jit_record_plan_retention_parity`](../../crates/verum_vbc/tests/jit_baseline_prototype.rs).
+Here a function returns a record with two arrays to another frame.
+The caller lends it to readers and finally drops it. The single-use proof
+previously needed the dispatch history of every caller site. On first
+entry the readers had no such history, so the VM retained both array
+owners and both backings. A cold branch can leave a site unobserved
+indefinitely.
+
+Plan construction now uses the ordinary route selector to establish the
+positional argument convention for locally resolved calls. The proof
+covers cold branches, handler entries and nested readers. A remapped
+target still needs the observed dispatch check. The verifier admits a
+dense prefix of a particular image, so the plan keeps the largest required
+function ID and a list of unresolved sites. The temporary work list of
+loans is discarded. Changes to the active image, pending witnesses and
+observed execution can invalidate the plan. Retirement checks the slot,
+allocation identities, CBGR metadata, projections and element tags again.
+The array checks share one authenticated pair of headers within each
+validation, with no intervening guest code.
+
+On macOS arm64 the release comparison used `d24b6d31d` as the control.
+Both executables decoded the same source fixture with SHA-256
+`64558db9334741f0214f42d1c965daad45531e8dacc92cb0738c051603cb127a`.
+Each policy ran batches of 1, 10, 60, 120 and 120 iterations in one VM.
+The control retained four objects (1,168 bytes) from the first batch.
+With the changed plan every batch ended at zero live objects and the
+final allocation and free counters both read 4,043. Eight alternating
+pairs agreed on every result bit and recorded no deoptimizations.
+
+| Median process CPU per iteration across the last two batches | Control | Changed plan |
+| --- | ---: | ---: |
+| Interpreter | 90.50 µs | 91.25 µs |
+| Native execution allowed | 6.06 µs | 5.98 µs |
+
+The direction of the timing differences varied between pairs. These
+measurements establish retirement on the first invocation. They leave
+the allocation count and the cost of interpreting the arithmetic loop
+as separate optimization targets. The benchmark excludes CLI startup,
+image loading and the full UHM matrix calculation.
+
 ## Transfer the obligation with the value
 
 [Rust drop elaboration](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html)

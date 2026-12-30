@@ -34,6 +34,7 @@ pub(crate) enum Prefix {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Vocabulary {
     Ordinary,
+    RecordCaller,
     Record,
     Views,
     Detached,

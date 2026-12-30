@@ -3699,9 +3699,18 @@ fn run_loop(n: Int) -> Float {
         img.prepare_dispatch();
         let mut vm = img.instantiate(cfg).expect("instantiate");
         let nz = vm.execute_function(abs_nz_id).unwrap().as_f64();
-        vm.execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(1)])
-            .unwrap();
         let before = (vm.state.heap.object_count(), vm.state.heap.allocated());
+        let allocs = vm.state.heap.stats().total_allocs;
+        let frees = vm.state.heap.stats().total_frees;
+        let first = vm
+            .execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(1)])
+            .unwrap()
+            .as_f64();
+        assert_eq!(
+            (vm.state.heap.object_count(), vm.state.heap.allocated()),
+            before,
+            "retained temporary records or arrays on first call, policy {policy:?}"
+        );
         let out = vm
             .execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(iters)])
             .unwrap()
@@ -3712,16 +3721,19 @@ fn run_loop(n: Int) -> Float {
             before,
             "retained temporary records or arrays after warmup, policy {policy:?}"
         );
+        let stats = vm.state.heap.stats();
+        assert_eq!(stats.total_allocs - allocs, stats.total_frees - frees);
         let exits = vm
             .state
             .baseline_jit()
             .map(|c| c.live_frame_exits())
             .unwrap_or_default();
-        (nz, out, live, exits)
+        (nz, first, out, live, exits)
     };
 
-    let (nz_t0, out_t0, live_t0, _) = run(JitPolicy::Disabled, 60);
-    let (nz_jit, out_jit, live_jit, exits) = run(JitPolicy::AllowNative, 60);
+    let (nz_t0, first_t0, out_t0, live_t0, _) = run(JitPolicy::Disabled, 60);
+    let (nz_jit, first_jit, out_jit, live_jit, exits) = run(JitPolicy::AllowNative, 60);
+    assert_eq!(first_jit.to_bits(), first_t0.to_bits(), "cold run_loop parity");
     assert_eq!(nz_t0.to_bits(), 0.0f64.to_bits(), "Tier-0 (-0.0).abs() == +0.0");
     assert_eq!(nz_jit.to_bits(), 0.0f64.to_bits(), "JIT (-0.0).abs() == +0.0");
     assert_eq!(out_jit.to_bits(), out_t0.to_bits(), "run_loop exact parity");

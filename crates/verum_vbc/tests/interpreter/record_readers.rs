@@ -290,6 +290,64 @@ fn positional_calls_require_an_exact_non_intercepted_body() {
 }
 
 #[test]
+fn a_cold_non_forwarding_call_must_still_be_inside_the_verified_prefix() {
+    let mut module = fixture();
+    let mode = Mutability::Immutable;
+    let conditional = reader(
+        &mut module,
+        mode,
+        &[
+            I::JmpIf {
+                cond: INDEX,
+                offset: 2,
+            },
+            I::Call {
+                func_id: 1,
+                args: RegRange::new(VALUE, 1),
+                dst: FIELD,
+            },
+            I::RetV,
+        ],
+    );
+    let second = reader(&mut module, mode, &[I::RetV]);
+    assert_eq!(second, FunctionId(1));
+    let mut builder = RecordReaders::default();
+    builder
+        .add(&module, conditional, ROOT, RECORD, false)
+        .unwrap();
+    assert_eq!(builder.readers.len(), 1);
+    let guard = builder.finish().unwrap();
+    assert_eq!(guard.highest, Some(second));
+    assert!(guard.observed.is_empty());
+
+    let mut state = InterpreterState::new(std::sync::Arc::new(module));
+    state.registers.prepare_entry();
+    for (verified, expected) in [(1, false), (2, true), (0, false)] {
+        state.transient.admit(&state.module, verified);
+        let previous = state.transient.enter(0, &state.module);
+        assert_eq!(guard.permitted(&state), expected, "prefix {verified}");
+        state.transient.leave(previous);
+        assert!(!guard.permitted(&state));
+    }
+}
+
+#[test]
+fn failed_reader_does_not_raise_a_previously_proved_prefix() {
+    let mut module = fixture();
+    let mode = Mutability::Immutable;
+    let first = reader(&mut module, mode, &[I::RetV]);
+    let bad = reader(&mut module, mode, &[project(), I::Ret { value: FIELD }]);
+    let mut builder = RecordReaders::default();
+    builder.add(&module, first, ROOT, RECORD, false).unwrap();
+    builder.require_observed(first, 17).unwrap();
+    assert!(builder.add(&module, bad, ROOT, RECORD, false).is_none());
+    let guard = builder.finish().unwrap();
+    assert_eq!(guard.highest, Some(first));
+    assert_eq!(guard.observed.as_slice(), &[(first, 17)]);
+    assert!(RecordReaders::default().finish().is_none());
+}
+
+#[test]
 fn forwarded_loan_requires_the_full_reader_graph_and_rolls_back_on_miss() {
     let mut module = fixture();
     let mode = Mutability::Immutable;
@@ -323,7 +381,9 @@ fn forwarded_loan_requires_the_full_reader_graph_and_rolls_back_on_miss() {
             let ok = proofs.add(&module, target, ROOT, RECORD, false).is_some();
             assert_eq!(ok, result == VALUE);
             assert_eq!(proofs.readers.len(), if ok { 3 } else { 0 });
-            assert_eq!(proofs.sites.len(), if ok { 2 } else { 0 });
+            assert_eq!(proofs.reader_sites, if ok { 2 } else { 0 });
+            assert_eq!(proofs.guard.highest, ok.then_some(target));
+            assert!(proofs.guard.observed.is_empty());
         }
     }
 }

@@ -32,12 +32,6 @@ struct Loan {
 /// Prove the operand window from its immutable wire and the shared route
 /// selector, independently of JIT compilation or branch coverage. Leave
 /// unresolved sites subject to the existing runtime selection requirement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReaderCall {
-    Positional(FunctionId),
-    Observed(FunctionId, u16),
-}
-
 pub(super) fn positional_target(module: &VbcModule, raw: u32, count: u8) -> Maybe<FunctionId> {
     let target = module.resolved_function_id(raw);
     if target.0 != raw
@@ -55,34 +49,62 @@ pub(super) fn positional_target(module: &VbcModule, raw: u32, count: u8) -> Mayb
     .then_some(target)
 }
 
+/// The VM verifies a dense prefix of one image. The greatest required ID
+/// covers every statically selected function, including callees which never
+/// receive a loan. Only unresolved sites need an individual runtime check.
 #[derive(Debug, Default)]
-pub(in crate::interpreter) struct RecordReaders {
-    readers: List<Loan>,
-    sites: List<ReaderCall>,
-    work: usize,
+pub(super) struct ReaderGuard {
+    highest: Maybe<FunctionId>,
+    observed: List<(FunctionId, u16)>,
 }
 
-impl RecordReaders {
-    pub(in crate::interpreter) fn permitted(&self, state: &InterpreterState) -> bool {
-        !self.readers.is_empty()
+impl ReaderGuard {
+    pub(super) fn permitted(&self, state: &InterpreterState) -> bool {
+        self.highest.is_some_and(|id| verified_entry(state, id))
             && state.pending_call_witness.is_none()
             && !env_flags::is_set(Flag::TraceCalls)
             && !env_flags::is_set(Flag::TraceProcess)
             && self
-                .readers
+                .observed
                 .iter()
-                .all(|loan| verified_entry(state, loan.callee))
-            && self.sites.iter().all(|&site| match site {
-                ReaderCall::Positional(target) => verified_entry(state, target),
-                ReaderCall::Observed(id, pc) => {
-                    direct_calls::Sites::reads_only_arguments(state, id, pc)
-                }
-            })
+                .all(|&(caller, pc)| direct_calls::Sites::reads_only_arguments(state, caller, pc))
+    }
+}
+
+/// Temporary proof search. The resulting plan carries only ReaderGuard.
+#[derive(Debug, Default)]
+pub(super) struct RecordReaders {
+    guard: ReaderGuard,
+    readers: List<Loan>,
+    reader_sites: usize,
+    caller_sites: usize,
+    work: usize,
+}
+
+impl RecordReaders {
+    pub(super) fn finish(self) -> Maybe<ReaderGuard> {
+        self.guard.highest?;
+        Some(self.guard)
+    }
+
+    pub(super) fn require_verified(&mut self, id: FunctionId) {
+        if self.guard.highest.is_none_or(|old| id.0 > old.0) {
+            self.guard.highest = Some(id);
+        }
+    }
+
+    pub(super) fn require_observed(&mut self, caller: FunctionId, pc: u16) -> Maybe<()> {
+        if self.caller_sites == 48 || pc == 0 {
+            return None;
+        }
+        self.caller_sites += 1;
+        self.guard.observed.push((caller, pc));
+        Some(())
     }
 
     // The caller proves the edge into this frame and excludes other aliases
     // in its argument window. A forwarded loan below is the sole argument.
-    pub(in crate::interpreter) fn add(
+    pub(super) fn add(
         &mut self,
         module: &VbcModule,
         callee: FunctionId,
@@ -91,7 +113,9 @@ impl RecordReaders {
         mutable: bool,
     ) -> Maybe<()> {
         let first = self.readers.len();
-        let sites = self.sites.len();
+        let observed = self.guard.observed.len();
+        let highest = self.guard.highest;
+        let reader_sites = self.reader_sites;
         self.enqueue(Loan {
             callee,
             parameter,
@@ -104,7 +128,9 @@ impl RecordReaders {
         while let Some(&loan) = self.readers.get(next) {
             if self.check(module, loan).is_none() {
                 self.readers.truncate(first);
-                self.sites.truncate(sites);
+                self.guard.observed.truncate(observed);
+                self.guard.highest = highest;
+                self.reader_sites = reader_sites;
                 return None;
             }
             next += 1;
@@ -117,6 +143,7 @@ impl RecordReaders {
             if self.readers.len() == MAX_READERS {
                 return None;
             }
+            self.require_verified(loan.callee);
             self.readers.push(loan);
         }
         Some(())
@@ -174,7 +201,7 @@ impl RecordReaders {
         let body = Body::read_with(module, f, super::Vocabulary::Record, None)?;
         self.charge(body.steps.len())?;
         let mut labels = vec![false; body.steps.len()];
-        for step in &body.steps {
+        for (index, step) in body.steps.iter().enumerate() {
             if step.borrow.is_some()
                 || step.writes == Some(parameter)
                 || matches!(step.prefix, Prefix::Observer)
@@ -186,14 +213,23 @@ impl RecordReaders {
             }
             if let Some(args) = step.args {
                 if step.receiver.is_none() {
-                    if self.sites.len() == MAX_SITES {
+                    if self.reader_sites == MAX_SITES {
                         return None;
                     }
-                    self.sites.push(match step.exact_call {
-                        Some(target) => ReaderCall::Positional(target),
-                        None => ReaderCall::Observed(callee, (step.pc + 1).try_into().ok()?),
-                    });
-                } else if step.exact_call.is_none() && !(step.plain_method && args.count == 0) {
+                    self.reader_sites += 1;
+                    if step.exact_call.is_none() {
+                        self.guard
+                            .observed
+                            .push((callee, (step.pc + 1).try_into().ok()?));
+                    }
+                    // Observing the route does not establish that the resolved
+                    // target is inside the verified part of this image.
+                    self.require_verified(
+                        super::record_calls::direct_call(module, &body, index)?.0,
+                    );
+                } else if let Some(target) = step.exact_call {
+                    self.require_verified(target);
+                } else if !(step.plain_method && args.count == 0) {
                     return None;
                 }
             }
@@ -248,9 +284,7 @@ impl RecordReaders {
                         I::Call { func_id, args, .. }
                             if forwarding && args.count == 1 && args.start == slot =>
                         {
-                            let target = module
-                                .resolve_band_id(func_id)
-                                .unwrap_or(FunctionId(func_id));
+                            let target = module.resolved_function_id(func_id);
                             if module.get_function(target)?.arity() != 1 {
                                 return None;
                             }

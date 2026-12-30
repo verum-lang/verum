@@ -194,36 +194,23 @@ impl DirectRecord<'_> {
     }
 }
 
-/// Speculative, read-only subset of GetF. A miss, even a rejected register
-/// reference, leaves the original instruction responsible for diagnostics.
-#[inline]
-pub(in crate::interpreter) fn direct_record(
-    state: &InterpreterState,
-    receiver: Value,
-) -> Maybe<DirectRecord<'_>> {
+#[inline(always)]
+fn direct_record_traced() -> bool {
     use crate::interpreter::env_flags::{Flag, is_set};
-    use heap::ObjectFlags;
-    use verum_common::layout::ALLOCATION_HEADER_SIZE;
 
     // Like the individual flags, this union is fixed for the process.
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACE.get_or_init(|| {
+    *TRACE.get_or_init(|| {
         is_set(Flag::TraceDeref) || is_set(Flag::TraceGetf) || is_set(Flag::TraceListrepr)
-    }) {
-        return None;
-    }
+    })
+}
 
-    // Both register reference kinds grant READ. Validate the issuing frame
-    // and generation before following one hop. No thin/fat, nested or
-    // projected reference can pass the regular-pointer gate below.
-    let value = if is_cbgr_ref(&receiver) {
-        super::cbgr_helpers::read_live_reference(state, receiver).ok()?
-    } else {
-        receiver
-    };
-    let header = managed_object_header(value, state)?;
-    let ptr = value.as_ptr::<u8>();
-    let addr = ptr as usize;
+#[inline(always)]
+fn check_direct_header(state: &InterpreterState, header: &heap::ObjectHeader) -> Maybe<()> {
+    use heap::ObjectFlags;
+    use verum_common::layout::ALLOCATION_HEADER_SIZE;
+
+    let addr = std::ptr::from_ref(header).addr();
     if state.cbgr_mutable_ptrs.contains(&addr)
         || (!state.cbgr_bridge_extents.is_empty()
             && super::cbgr::bridge_extent_room(state, addr).is_some())
@@ -238,6 +225,49 @@ pub(in crate::interpreter) fn direct_record(
     {
         return None;
     }
+    Some(())
+}
+
+/// Only for the pair just authenticated by live_array in this heap. Both
+/// words were regular pointers and both headers were looked up by exact
+/// address and generation. Apply the remaining direct-record guards before
+/// either allocation can be reissued or retired. Never cache this decision.
+#[inline]
+fn check_direct_array(
+    state: &InterpreterState,
+    (owner, backing): &(heap::Object, heap::Object),
+) -> Maybe<()> {
+    if direct_record_traced() {
+        return None;
+    }
+    debug_assert!(state.heap.contains(owner.as_ptr()));
+    debug_assert!(state.heap.contains(backing.as_ptr()));
+    check_direct_header(state, owner.header())?;
+    check_direct_header(state, backing.header())
+}
+
+/// Speculative, read-only subset of GetF. A miss, even a rejected register
+/// reference, leaves the original instruction responsible for diagnostics.
+#[inline]
+pub(in crate::interpreter) fn direct_record(
+    state: &InterpreterState,
+    receiver: Value,
+) -> Maybe<DirectRecord<'_>> {
+    if direct_record_traced() {
+        return None;
+    }
+
+    // Both register reference kinds grant READ. Validate the issuing frame
+    // and generation before following one hop. No thin/fat, nested or
+    // projected reference can pass the regular-pointer gate below.
+    let value = if is_cbgr_ref(&receiver) {
+        super::cbgr_helpers::read_live_reference(state, receiver).ok()?
+    } else {
+        receiver
+    };
+    let header = managed_object_header(value, state)?;
+    check_direct_header(state, header)?;
+    let ptr = value.as_ptr::<u8>();
 
     // SAFETY: exact heap membership proves an aligned allocation containing
     // the full header, even when the declared payload is empty.

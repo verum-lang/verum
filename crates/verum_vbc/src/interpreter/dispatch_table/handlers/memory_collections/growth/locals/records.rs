@@ -1,7 +1,7 @@
 //! Proof-carrying ownership for the arrays moved by a terminal constructor.
 //! Store allocation identities, never pointers to a stack frame. A missed
 //! check retains storage and cannot change ordinary typed destruction.
-use super::super::super::direct_record;
+use super::super::super::{check_direct_array, direct_record};
 use super::{
     Allocation, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
     Value, eligible, live_array, slot_generation, transfer::MAX_FIELDS,
@@ -226,8 +226,7 @@ impl Locals {
                 child,
                 value,
             )?;
-            direct_record(state, child)?;
-            direct_record(state, Value::from_ptr(pair.1.as_ptr().cast::<u8>()))?;
+            check_direct_array(state, &pair)?;
             retired.0[i] = Some(pair);
         }
         Some(retired)
@@ -249,3 +248,7 @@ impl Retired {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../../tests/unit/record_array_access.rs"]
+mod record_array_access;

@@ -272,11 +272,7 @@ impl Locals {
             let pair = local.storage(state, state.get_reg(dst))?;
             // The generic copy follows reference metadata before reading. A
             // live heap address alone does not exclude a CBGR bridge slot.
-            super::super::super::direct_record(state, state.get_reg(producer.list))?;
-            super::super::super::direct_record(
-                state,
-                Value::from_ptr(pair.1.as_ptr().cast::<u8>()),
-            )?;
+            super::super::super::check_direct_array(state, &pair)?;
             let payload = (3 + producer.capacity) * size_of::<Value>();
             if payload > state.config.typed_copy_limits.max_allocation_bytes {
                 return None;

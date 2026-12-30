@@ -3,18 +3,16 @@
 //! A parameter type or a successful return alone cannot prove confinement.
 
 use super::{
-    Body, FunctionId, I, Maybe, ReceiverHistory, Reg, TypeRef, VbcModule, decode_instruction,
-    record_readers::RecordReaders,
+    Body, FunctionId, I, Maybe, Opcode, ReceiverHistory, Reg, RegRange, TypeRef, VbcModule,
+    Vocabulary, decode_instruction,
+    record_readers::{ReaderGuard, RecordReaders},
 };
-use crate::{
-    TypeId,
-    interpreter::{InterpreterState, dispatch_table::handlers::direct_calls},
-};
+use crate::{TypeId, interpreter::InterpreterState};
 
 pub(in crate::interpreter) struct RecordPlan {
     pub binding: Reg,
-    calls: [u16; 48],
-    loans: Maybe<RecordReaders>,
+    caller: FunctionId,
+    loans: ReaderGuard,
     // A cleanup for a previous receiver may name the output slot. Only
     // the live handler stack at retirement can discharge this obligation.
     absent_handler: Maybe<u16>,
@@ -35,12 +33,7 @@ impl RecordPlan {
     }
 
     pub fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
-        self.calls
-            .iter()
-            .copied()
-            .take_while(|pc| *pc != 0)
-            .all(|pc| direct_calls::Sites::reads_only_arguments(state, caller, pc))
-            && self.loans.as_ref().is_none_or(|r| r.permitted(state))
+        self.caller == caller && self.loans.permitted(state)
     }
 
     pub fn private(&self, stack: &crate::interpreter::stack::CallStack) -> bool {
@@ -60,25 +53,25 @@ impl RecordPlan {
     ) -> Maybe<Self> {
         let f = module.get_function(producer)?;
         let ty = TypeRef::Concrete(owner);
-        if f.return_type != ty || f.semantic_return.as_ref().is_some_and(|t| *t != ty) {
-            return None;
-        }
-        let parent = module.get_function(caller)?;
-        let body = Body::read(module, parent)?;
-        let start = body.index(resume as usize)?;
-        let mut pc = body.steps.get(start.checked_sub(1)?)?.pc;
-        let I::Call { dst, func_id, .. } = decode_instruction(body.wire, &mut pc).ok()? else {
-            return None;
-        };
-        if pc != resume as usize
-            || dst != output
-            || module
-                .resolve_band_id(func_id)
-                .unwrap_or(FunctionId(func_id))
-                != producer
+        if f.id != producer
+            || f.return_type != ty
+            || f.semantic_return.as_ref().is_some_and(|t| *t != ty)
         {
             return None;
         }
+        let parent = module.get_function(caller)?;
+        if parent.id != caller || parent.arity() > usize::from(parent.register_count) {
+            return None;
+        }
+        let body = Body::read_with(module, parent, Vocabulary::RecordCaller, None)?;
+        let start = body.index(resume as usize)?;
+        // Body indices are consecutive wire boundaries, so the preceding
+        // instruction must end exactly at this frame's return PC.
+        let (target, dst, _) = direct_call(module, &body, start.checked_sub(1)?)?;
+        if dst != output || target != producer {
+            return None;
+        }
+        let mut pc = resume as usize;
         let I::Mov { src, dst: binding } = decode_instruction(body.wire, &mut pc).ok()? else {
             return None;
         };
@@ -88,10 +81,25 @@ impl RecordPlan {
         {
             return None;
         }
+        // Cover the whole caller, including earlier slot lifetimes, cold
+        // branches and handlers. Keep the original site bound and method
+        // restrictions. A resolved band alone never proves a positional ABI.
+        let mut loans = RecordReaders::default();
+        loans.require_verified(caller);
+        for pc in super::lists::borrowed::calls::<48>(&body, true)?
+            .into_iter()
+            .take_while(|pc| *pc != 0)
+        {
+            let index = body.index(usize::from(pc) - 1)?;
+            if body.steps[index].exact_call.is_none() {
+                loans.require_observed(caller, pc)?;
+            }
+            loans.require_verified(direct_call(module, &body, index)?.0);
+        }
         let mut plan = Self {
             binding,
-            calls: super::lists::borrowed::calls(&body, true)?,
-            loans: None,
+            caller,
+            loans: ReaderGuard::default(),
             absent_handler: None,
             check: Default::default(),
         };
@@ -110,6 +118,11 @@ impl RecordPlan {
         }
         let mut drop_seen = false;
         for (i, step) in body.steps.iter().enumerate() {
+            if step.receiver.is_some()
+                && let Some(target) = step.exact_call
+            {
+                loans.require_verified(target);
+            }
             if i == start || !step.operand(binding) && step.writes != Some(binding) {
                 continue;
             }
@@ -119,11 +132,11 @@ impl RecordPlan {
                 I::DropTyped { src, type_ref } if src == binding && type_ref == ty => {
                     drop_seen = true
                 }
-                I::Ref { dst, src } if src == binding => {
-                    plan.loan(module, &body, i, dst, owner, false)?
+                I::Ref { src, .. } if src == binding => {
+                    plan.loan(module, &body, i, owner, false, &mut loans)?
                 }
-                I::RefLocal { dst, src } if src == binding => {
-                    plan.loan(module, &body, i, dst, owner, true)?
+                I::RefLocal { src, .. } if src == binding => {
+                    plan.loan(module, &body, i, owner, true, &mut loans)?
                 }
                 I::Mov { src, dst }
                     if src == binding
@@ -131,11 +144,12 @@ impl RecordPlan {
                         && dst != output
                         && usize::from(dst.0) >= parent.arity() =>
                 {
-                    plan.direct_loan(module, &body, i, dst, owner)?
+                    plan.direct_loan(module, &body, i, dst, owner, &mut loans)?
                 }
                 _ => return None,
             }
         }
+        plan.loans = loans.finish()?;
         drop_seen.then_some(plan)
     }
 
@@ -177,18 +191,16 @@ impl RecordPlan {
     // this copy survives retirement of the binding with no generation check.
     // Require an unaddressable argument and a single entry to its only use.
     fn direct_loan(
-        &mut self,
+        &self,
         module: &VbcModule,
         body: &Body<'_>,
         index: usize,
         arg: Reg,
         owner: TypeId,
+        loans: &mut RecordReaders,
     ) -> Maybe<()> {
         let call = index + 1;
-        let mut pc = body.steps.get(call)?.pc;
-        let I::Call { func_id, args, dst } = decode_instruction(body.wire, &mut pc).ok()? else {
-            return None;
-        };
+        let (target, dst, args) = direct_call(module, body, call)?;
         if args.count != 1
             || args.start != arg
             || dst == arg
@@ -204,20 +216,9 @@ impl RecordPlan {
         {
             return None;
         }
-        let target = module.resolved_function_id(func_id);
-        if module.get_function(target)?.arity() != 1 {
-            return None;
-        }
-        // Include every handler and back edge. The caller's ordinary Call
-        // site and all nested reader sites still require dispatch evidence.
+        // Include every handler and back edge independently of the ABI proof.
         dead(body, call + 1, arg, None)?;
-        self.loans.get_or_insert_with(RecordReaders::default).add(
-            module,
-            target,
-            Reg(0),
-            owner,
-            false,
-        )
+        loans.add(module, target, Reg(0), owner, false)
     }
 
     // Follow a loan to its exact parameter. Other arguments can be prepared
@@ -228,10 +229,11 @@ impl RecordPlan {
         module: &VbcModule,
         body: &Body<'_>,
         index: usize,
-        temp: Reg,
         owner: TypeId,
         mutable: bool,
+        loans: &mut RecordReaders,
     ) -> Maybe<()> {
+        let temp = body.steps.get(index)?.writes?;
         self.private_temp(module, body, temp)?;
         let mut arg = None;
         for i in index + 1..=index + 6 {
@@ -278,19 +280,44 @@ impl RecordPlan {
                             super::record_readers::overwritten_on_success(body, reg, index)?;
                         }
                     }
-                    return self.loans.get_or_insert_with(RecordReaders::default).add(
-                        module,
-                        target,
-                        Reg(parameter),
-                        owner,
-                        mutable,
-                    );
+                    return loans.add(module, target, Reg(parameter), owner, mutable);
                 }
                 _ => return None,
             }
         }
         None
     }
+}
+
+// RecordCaller resolves local positional calls during the body decode.
+// Other direct sites need the actual target for the loan graph as well
+// as the independent, observed dispatch guard installed by prove().
+pub(super) fn direct_call(
+    module: &VbcModule,
+    body: &Body<'_>,
+    index: usize,
+) -> Maybe<(FunctionId, Reg, RegRange)> {
+    let step = body.steps.get(index)?;
+    if body.wire.get(step.pc).copied()? != Opcode::Call as u8 || step.receiver.is_some() {
+        return None;
+    }
+    let args = step.args?;
+    let target = match step.exact_call {
+        Some(target) => target,
+        None => {
+            let mut pc = step.pc;
+            let I::Call { func_id, .. } = decode_instruction(body.wire, &mut pc).ok()? else {
+                return None;
+            };
+            let target = module.resolved_function_id(func_id);
+            let f = module.get_function(target)?;
+            if f.id != target || f.arity() != usize::from(args.count) {
+                return None;
+            }
+            target
+        }
+    };
+    Some((target, step.writes?, args))
 }
 
 fn dead(body: &Body<'_>, start: usize, reg: Reg, absent: Maybe<usize>) -> Maybe<()> {
