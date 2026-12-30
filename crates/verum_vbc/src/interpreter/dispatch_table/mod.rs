@@ -45,42 +45,49 @@ pub mod samples;
 // ============================================================================
 
 use handlers::bitwise::{
-    handle_addg, handle_band, handle_bnot, handle_bor, handle_bxor, handle_divg, handle_mulg,
-    handle_shl, handle_shr, handle_subg, handle_ushr,
+    handle_addg, handle_band, handle_band_narrow, handle_bnot, handle_bnot_narrow, handle_bor,
+    handle_bor_narrow, handle_bxor, handle_bxor_narrow, handle_divg, handle_mulg, handle_shl,
+    handle_shl_narrow, handle_shr, handle_shr_narrow, handle_subg, handle_ushr,
+    handle_ushr_narrow,
 };
 use handlers::comparison::{
-    handle_cmp_extended, handle_cmpg, handle_eqf, handle_eqg, handle_eqi, handle_eqi_narrow,
-    handle_eqref, handle_gef, handle_gei, handle_gei_narrow, handle_gtf, handle_gti,
-    handle_gti_narrow, handle_lef, handle_lei, handle_lei_narrow, handle_ltf, handle_lti,
-    handle_lti_narrow, handle_nef, handle_nei, handle_nei_narrow,
+    handle_cmp_extended, handle_cmpg, handle_eqf, handle_eqf_narrow, handle_eqg, handle_eqi,
+    handle_eqi_narrow, handle_eqref, handle_gef, handle_gef_narrow, handle_gei, handle_gei_narrow,
+    handle_gtf, handle_gtf_narrow, handle_gti, handle_gti_narrow, handle_lef, handle_lef_narrow,
+    handle_lei, handle_lei_narrow, handle_ltf, handle_ltf_narrow, handle_lti, handle_lti_narrow,
+    handle_nef, handle_nef_narrow, handle_nei, handle_nei_narrow,
 };
 use handlers::control_flow::{
     handle_jump, handle_jump_eq, handle_jump_eq_narrow, handle_jump_ge, handle_jump_ge_narrow,
     handle_jump_gt, handle_jump_gt_narrow, handle_jump_if, handle_jump_if_narrow,
     handle_jump_if_not, handle_jump_if_not_narrow, handle_jump_le, handle_jump_le_narrow,
     handle_jump_lt, handle_jump_lt_narrow, handle_jump_narrow, handle_jump_ne,
-    handle_jump_ne_narrow, handle_land, handle_lnot, handle_lor, handle_lxor, handle_return,
+    handle_jump_ne_narrow, handle_land, handle_land_narrow, handle_lnot, handle_lnot_narrow,
+    handle_lor, handle_lor_narrow, handle_lxor, handle_lxor_narrow, handle_return,
     handle_return_unit,
 };
 use handlers::data_movement::{
-    handle_cvt_bi, handle_cvt_ci, handle_cvt_fi, handle_cvt_ic, handle_cvt_if, handle_cvt_tof,
-    handle_cvt_toi, handle_load_false, handle_load_false_narrow, handle_load_nil,
-    handle_load_smalli, handle_load_smalli_narrow, handle_load_true, handle_load_true_narrow,
-    handle_load_unit, handle_load_unit_narrow, handle_loadf, handle_loadi, handle_loadi_narrow,
-    handle_loadk, handle_loadt, handle_mov, handle_mov_narrow, handle_nop, handle_nop_narrow,
+    handle_cvt_bi, handle_cvt_bi_narrow, handle_cvt_ci, handle_cvt_fi, handle_cvt_ic,
+    handle_cvt_if, handle_cvt_tof, handle_cvt_toi, handle_load_false, handle_load_false_narrow,
+    handle_load_nil, handle_load_nil_narrow, handle_load_smalli, handle_load_smalli_narrow,
+    handle_load_true, handle_load_true_narrow, handle_load_unit, handle_load_unit_narrow,
+    handle_loadf, handle_loadi, handle_loadi_narrow, handle_loadk, handle_loadt, handle_mov,
+    handle_mov_narrow, handle_nop, handle_nop_narrow,
 };
 use handlers::debug::{
     handle_assert, handle_debug_print, handle_ensures, handle_guard, handle_invariant,
     handle_panic, handle_requires, handle_spec, handle_unreachable,
 };
 use handlers::float_arith::{
-    handle_absf, handle_addf, handle_divf, handle_modf, handle_mulf, handle_negf, handle_powf,
-    handle_subf,
+    handle_absf, handle_absf_narrow, handle_addf, handle_addf_narrow, handle_divf,
+    handle_divf_narrow, handle_modf, handle_mulf, handle_mulf_narrow, handle_negf, handle_powf,
+    handle_subf, handle_subf_narrow,
 };
 use handlers::integer_arith::{
-    handle_absi, handle_addi, handle_addi_narrow, handle_dec, handle_dec_narrow, handle_divi,
-    handle_inc, handle_inc_narrow, handle_modi, handle_muli, handle_muli_narrow, handle_negi,
-    handle_powi, handle_subi, handle_subi_narrow, handle_udivi, handle_umodi,
+    handle_absi, handle_absi_narrow, handle_addi, handle_addi_narrow, handle_dec,
+    handle_dec_narrow, handle_divi, handle_divi_narrow, handle_inc, handle_inc_narrow,
+    handle_modi, handle_modi_narrow, handle_muli, handle_muli_narrow, handle_negi,
+    handle_negi_narrow, handle_powi, handle_subi, handle_subi_narrow, handle_udivi, handle_umodi,
 };
 
 // Re-export format_value_for_print so it's accessible to handler modules via super::super::
@@ -269,22 +276,22 @@ define_dispatch_tables! {
     0x06 => handle_load_unit | narrow handle_load_unit_narrow,
     0x07 => handle_loadt,
     0x08 => handle_load_smalli | narrow handle_load_smalli_narrow,
-    0x09 => handle_load_nil,
+    0x09 => handle_load_nil | narrow handle_load_nil_narrow,
     0x0A => handle_nop | narrow handle_nop_narrow,
     0x0B => handle_cvt_if,
     0x0C => handle_cvt_fi,
     0x0D => handle_cvt_ic,
     0x0E => handle_cvt_ci,
-    0x0F => handle_cvt_bi,
+    0x0F => handle_cvt_bi | narrow handle_cvt_bi_narrow,
 
     // Integer Arithmetic (0x10-0x1F)
     0x10 => handle_addi | narrow handle_addi_narrow,
     0x11 => handle_subi | narrow handle_subi_narrow,
     0x12 => handle_muli | narrow handle_muli_narrow,
-    0x13 => handle_divi,
-    0x14 => handle_modi,
-    0x15 => handle_negi,
-    0x16 => handle_absi,
+    0x13 => handle_divi | narrow handle_divi_narrow,
+    0x14 => handle_modi | narrow handle_modi_narrow,
+    0x15 => handle_negi | narrow handle_negi_narrow,
+    0x16 => handle_absi | narrow handle_absi_narrow,
     0x17 => handle_powi,
     0x18 => handle_inc | narrow handle_inc_narrow,
     0x19 => handle_dec | narrow handle_dec_narrow,
@@ -294,13 +301,13 @@ define_dispatch_tables! {
     0x1F => handle_extended,
 
     // Float Arithmetic + Math/SIMD/Char Extended (0x20-0x2B)
-    0x20 => handle_addf,
-    0x21 => handle_subf,
-    0x22 => handle_mulf,
-    0x23 => handle_divf,
+    0x20 => handle_addf | narrow handle_addf_narrow,
+    0x21 => handle_subf | narrow handle_subf_narrow,
+    0x22 => handle_mulf | narrow handle_mulf_narrow,
+    0x23 => handle_divf | narrow handle_divf_narrow,
     0x24 => handle_modf,
     0x25 => handle_negf,
-    0x26 => handle_absf,
+    0x26 => handle_absf | narrow handle_absf_narrow,
     0x27 => handle_powf,
     0x28 => handle_cvt_tof,
     0x29 => handle_math_extended,
@@ -308,13 +315,13 @@ define_dispatch_tables! {
     0x2B => handle_char_extended,
 
     // Bitwise + Generic Arithmetic (0x30-0x3B)
-    0x30 => handle_band,
-    0x31 => handle_bor,
-    0x32 => handle_bxor,
-    0x33 => handle_bnot,
-    0x34 => handle_shl,
-    0x35 => handle_shr,
-    0x36 => handle_ushr,
+    0x30 => handle_band | narrow handle_band_narrow,
+    0x31 => handle_bor | narrow handle_bor_narrow,
+    0x32 => handle_bxor | narrow handle_bxor_narrow,
+    0x33 => handle_bnot | narrow handle_bnot_narrow,
+    0x34 => handle_shl | narrow handle_shl_narrow,
+    0x35 => handle_shr | narrow handle_shr_narrow,
+    0x36 => handle_ushr | narrow handle_ushr_narrow,
     0x38 => handle_addg,
     0x39 => handle_subg,
     0x3A => handle_mulg,
@@ -327,12 +334,12 @@ define_dispatch_tables! {
     0x43 => handle_lei | narrow handle_lei_narrow,
     0x44 => handle_gti | narrow handle_gti_narrow,
     0x45 => handle_gei | narrow handle_gei_narrow,
-    0x46 => handle_eqf,
-    0x47 => handle_nef,
-    0x48 => handle_ltf,
-    0x49 => handle_lef,
-    0x4A => handle_gtf,
-    0x4B => handle_gef,
+    0x46 => handle_eqf | narrow handle_eqf_narrow,
+    0x47 => handle_nef | narrow handle_nef_narrow,
+    0x48 => handle_ltf | narrow handle_ltf_narrow,
+    0x49 => handle_lef | narrow handle_lef_narrow,
+    0x4A => handle_gtf | narrow handle_gtf_narrow,
+    0x4B => handle_gef | narrow handle_gef_narrow,
     0x4C => handle_eqg,
     0x4D => handle_cmpg,
     0x4E => handle_eqref,
@@ -414,10 +421,10 @@ define_dispatch_tables! {
     0x93 => handle_pack,
     0x94 => handle_switch,
     0x95 => handle_match_guard,
-    0x96 => handle_land,
-    0x97 => handle_lor,
-    0x98 => handle_lxor,
-    0x99 => handle_lnot,
+    0x96 => handle_land | narrow handle_land_narrow,
+    0x97 => handle_lor | narrow handle_lor_narrow,
+    0x98 => handle_lxor | narrow handle_lxor_narrow,
+    0x99 => handle_lnot | narrow handle_lnot_narrow,
     0x9A => handle_is_type,
 
     // Async + Nursery (0xA0-0xAE)
@@ -1644,10 +1651,7 @@ fn dispatch_until_return_inner(
         let pinned_module = std::sync::Arc::clone(&state.module);
         let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
         let pinned_links = state.linked_bodies.clone();
-        let links_ptr = pinned_links
-            .as_ref()
-            .map(std::sync::Arc::as_ptr)
-            .unwrap_or(std::ptr::null());
+        let pinned_links_epoch = state.linked_bodies_epoch;
         let module_bytecode: &[u8] = &pinned_module.bytecode;
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
@@ -1697,12 +1701,7 @@ fn dispatch_until_return_inner(
 
             // Refresh outer pinned module or archive links if a handler swapped them.
             if std::sync::Arc::as_ptr(&state.module) != module_ptr
-                || state
-                    .linked_bodies
-                    .as_ref()
-                    .map(std::sync::Arc::as_ptr)
-                    .unwrap_or(std::ptr::null())
-                    != links_ptr
+                || state.linked_bodies_epoch != pinned_links_epoch
             {
                 // Undo the speculative increment for this iteration before re-entering.
                 state.global_instruction_count -= 1;
@@ -1772,6 +1771,7 @@ fn dispatch_until_return_inner(
                         state.bc_cache.set_from_linked(
                             &pinned_module,
                             &resolved.bytecode,
+                            pinned_links_epoch,
                             func_id,
                         );
                         resolved.bytecode.as_ref()
@@ -1787,7 +1787,12 @@ fn dispatch_until_return_inner(
                             sample.complete(state, "invalid_body", "early_exit");
                             return Ok(DispatchExit::Returned(Value::unit()));
                         };
-                        state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+                        state.bc_cache.set_from_pinned(
+                            &pinned_module,
+                            pinned_links_epoch,
+                            func_id,
+                            slice,
+                        );
                         slice
                     };
                     cached_func_id = Some(func_id);
@@ -2032,22 +2037,14 @@ where
         let pinned_module = std::sync::Arc::clone(&state.module);
         let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
         let pinned_links = state.linked_bodies.clone();
-        let links_ptr = pinned_links
-            .as_ref()
-            .map(std::sync::Arc::as_ptr)
-            .unwrap_or(std::ptr::null());
+        let pinned_links_epoch = state.linked_bodies_epoch;
         let module_bytecode: &[u8] = &pinned_module.bytecode;
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
 
         loop {
             if std::sync::Arc::as_ptr(&state.module) != module_ptr
-                || state
-                    .linked_bodies
-                    .as_ref()
-                    .map(std::sync::Arc::as_ptr)
-                    .unwrap_or(std::ptr::null())
-                    != links_ptr
+                || state.linked_bodies_epoch != pinned_links_epoch
             {
                 break;
             }
@@ -2087,6 +2084,7 @@ where
                     state.bc_cache.set_from_linked(
                         &pinned_module,
                         &resolved.bytecode,
+                        pinned_links_epoch,
                         func_id,
                     );
                     resolved.bytecode.as_ref()
@@ -2098,7 +2096,12 @@ where
                     let Some(slice) = module_bytecode.get(start..end) else {
                         return Ok(DebugRunOutcome::Terminated(Value::unit()));
                     };
-                    state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+                    state.bc_cache.set_from_pinned(
+                        &pinned_module,
+                        pinned_links_epoch,
+                        func_id,
+                        slice,
+                    );
                     slice
                 };
                 cached_func_id = Some(func_id);

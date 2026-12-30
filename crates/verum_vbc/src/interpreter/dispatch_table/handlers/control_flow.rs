@@ -357,3 +357,65 @@ define_narrow_cmp_jump!(handle_jump_lt_narrow, handle_jump_lt, |va: Value, vb: V
 define_narrow_cmp_jump!(handle_jump_le_narrow, handle_jump_le, |va: Value, vb: Value| inline_int_i64(va) <= inline_int_i64(vb));
 define_narrow_cmp_jump!(handle_jump_gt_narrow, handle_jump_gt, |va: Value, vb: Value| inline_int_i64(va) > inline_int_i64(vb));
 define_narrow_cmp_jump!(handle_jump_ge_narrow, handle_jump_ge, |va: Value, vb: Value| inline_int_i64(va) >= inline_int_i64(vb));
+
+pub(in super::super) fn handle_land_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let result = state.get_reg(a).as_bool() && state.get_reg(b).as_bool();
+        state.set_reg(dst, Value::from_bool(result));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_land(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_lor_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let result = state.get_reg(a).as_bool() || state.get_reg(b).as_bool();
+        state.set_reg(dst, Value::from_bool(result));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_lor(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_lxor_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let result = state.get_reg(a).as_bool() ^ state.get_reg(b).as_bool();
+        state.set_reg(dst, Value::from_bool(result));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_lxor(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_lnot_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if state.last_generic_eq.is_none()
+        && let Some((dst, src)) = read_reg2_fast(state)
+    {
+        let result = !state.get_reg(src).is_truthy();
+        state.set_reg(dst, Value::from_bool(result));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_lnot(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

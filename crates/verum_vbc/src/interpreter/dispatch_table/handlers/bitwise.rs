@@ -376,3 +376,65 @@ pub(in super::super) fn handle_bnot(
     state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
+
+// ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+macro_rules! define_narrow_bitwise_op {
+    ($narrow:ident, $legacy:ident, $op:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if let Some((dst, a, b)) = read_reg3_fast(state) {
+                let raw_a = state.get_reg(a);
+                let raw_b = state.get_reg(b);
+                if raw_a.is_inline_int() && raw_b.is_inline_int() {
+                    let result: i64 = ($op)(inline_int_i64(raw_a), inline_int_i64(raw_b));
+                    if (result << 16) >> 16 == result {
+                        state.set_reg(dst, Value::from_i64(result));
+                        return DispatchStatus::Continue;
+                    }
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_bitwise_op!(handle_band_narrow, handle_band, |a: i64, b: i64| a & b);
+define_narrow_bitwise_op!(handle_bor_narrow, handle_bor, |a: i64, b: i64| a | b);
+define_narrow_bitwise_op!(handle_bxor_narrow, handle_bxor, |a: i64, b: i64| a ^ b);
+define_narrow_bitwise_op!(handle_shl_narrow, handle_shl, |a: i64, b: i64| a.wrapping_shl((b & 63) as u32));
+define_narrow_bitwise_op!(handle_shr_narrow, handle_shr, |a: i64, b: i64| a.wrapping_shr((b & 63) as u32));
+define_narrow_bitwise_op!(handle_ushr_narrow, handle_ushr, |a: i64, b: i64| ((a as u64).wrapping_shr((b & 63) as u32)) as i64);
+
+pub(in super::super) fn handle_bnot_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src, _ignored)) = read_reg3_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let result = !inline_int_i64(raw);
+            if (result << 16) >> 16 == result {
+                state.set_reg(dst, Value::from_i64(result));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_bnot(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

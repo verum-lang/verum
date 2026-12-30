@@ -780,3 +780,99 @@ pub(in super::super) fn handle_dec_narrow(state: &mut InterpreterState) -> Dispa
     }
     slow(state)
 }
+
+pub(in super::super) fn handle_divi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let raw_a = state.get_reg(a);
+        let raw_b = state.get_reg(b);
+        if raw_a.is_inline_int() && raw_b.is_inline_int() {
+            let divisor = inline_int_i64(raw_b);
+            if divisor != 0 {
+                let result = inline_int_i64(raw_a).wrapping_div(divisor);
+                if (result << 16) >> 16 == result {
+                    state.set_reg(dst, Value::from_i64(result));
+                    return DispatchStatus::Continue;
+                }
+            }
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_divi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_modi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, a, b)) = read_reg3_fast(state) {
+        let raw_a = state.get_reg(a);
+        let raw_b = state.get_reg(b);
+        if raw_a.is_inline_int() && raw_b.is_inline_int() {
+            let divisor = inline_int_i64(raw_b);
+            if divisor != 0 {
+                let result = inline_int_i64(raw_a).wrapping_rem(divisor);
+                if (result << 16) >> 16 == result {
+                    state.set_reg(dst, Value::from_i64(result));
+                    return DispatchStatus::Continue;
+                }
+            }
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_modi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_negi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let result = inline_int_i64(raw).wrapping_neg();
+            if (result << 16) >> 16 == result {
+                state.set_reg(dst, Value::from_i64(result));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_negi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_absi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let result = inline_int_i64(raw).wrapping_abs();
+            if (result << 16) >> 16 == result {
+                state.set_reg(dst, Value::from_i64(result));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_absi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

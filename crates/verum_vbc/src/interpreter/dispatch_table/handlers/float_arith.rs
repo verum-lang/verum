@@ -249,3 +249,60 @@ pub(in super::super) fn handle_absf(
     }
     Ok(DispatchResult::Continue)
 }
+
+// ============================================================================
+// Native 1-Byte DispatchStatus Hot Handlers (T6604)
+// ============================================================================
+
+use super::super::return_channel::DispatchStatus;
+
+macro_rules! define_narrow_binary_float_op {
+    ($narrow:ident, $legacy:ident, $opcode:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if !state.grad_recording
+                && let Some((dst, a, b)) = read_reg3_fast(state)
+            {
+                let ra = state.get_reg(a);
+                let rb = state.get_reg(b);
+                if let Some(val) = direct_binary($opcode, ra, rb) {
+                    state.set_reg(dst, val);
+                    return DispatchStatus::Continue;
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_binary_float_op!(handle_addf_narrow, handle_addf, Opcode::AddF);
+define_narrow_binary_float_op!(handle_subf_narrow, handle_subf, Opcode::SubF);
+define_narrow_binary_float_op!(handle_mulf_narrow, handle_mulf, Opcode::MulF);
+define_narrow_binary_float_op!(handle_divf_narrow, handle_divf, Opcode::DivF);
+
+pub(in super::super) fn handle_absf_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !state.grad_recording
+        && let Some((dst, src)) = read_reg2_fast(state)
+    {
+        if let Some(x) = direct_operand(state.get_reg(src)) {
+            state.set_reg(dst, Value::from_f64(x.abs()));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_absf(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

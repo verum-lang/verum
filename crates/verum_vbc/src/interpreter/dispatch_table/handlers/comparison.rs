@@ -312,6 +312,38 @@ pub(in super::super) fn handle_gef(
     Ok(DispatchResult::Continue)
 }
 
+macro_rules! define_narrow_float_cmp_op {
+    ($narrow:ident, $legacy:ident, $cmp:expr) => {
+        pub(in super::super) fn $narrow(state: &mut InterpreterState) -> DispatchStatus {
+            if let Some((dst, a, b)) = read_reg3_fast(state) {
+                let va = state.get_reg(a);
+                let vb = state.get_reg(b);
+                if va.is_float() && vb.is_float() {
+                    let result = ($cmp)(fast_as_f64(va), fast_as_f64(vb));
+                    state.set_reg(dst, Value::from_bool(result));
+                    return DispatchStatus::Continue;
+                }
+                let prev = state.pc().wrapping_sub(3);
+                state.call_stack.set_pc(prev);
+            }
+            #[cold]
+            #[inline(never)]
+            fn slow(state: &mut InterpreterState) -> DispatchStatus {
+                let res = $legacy(state);
+                state.dispatch_return.record(res)
+            }
+            slow(state)
+        }
+    };
+}
+
+define_narrow_float_cmp_op!(handle_eqf_narrow, handle_eqf, |a: f64, b: f64| a == b);
+define_narrow_float_cmp_op!(handle_nef_narrow, handle_nef, |a: f64, b: f64| a != b);
+define_narrow_float_cmp_op!(handle_ltf_narrow, handle_ltf, |a: f64, b: f64| a < b);
+define_narrow_float_cmp_op!(handle_lef_narrow, handle_lef, |a: f64, b: f64| a <= b);
+define_narrow_float_cmp_op!(handle_gtf_narrow, handle_gtf, |a: f64, b: f64| a > b);
+define_narrow_float_cmp_op!(handle_gef_narrow, handle_gef, |a: f64, b: f64| a >= b);
+
 /// EqG (0x3C) - Generic equality via Eq protocol.
 ///
 /// Encoding: opcode + dst:reg + a:reg + b:reg + protocol_id:varint

@@ -466,3 +466,92 @@ fn compact_module_reports_exact_byte_ownership_across_0_2_and_many_imports_and_r
         Err(BodyLinkError::InitializationCycle(FunctionId(1)))
     ));
 }
+
+#[test]
+fn replacing_links_on_identical_module_and_replacing_project_invalidates_all_caches() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    // Build two distinct archives returning 111 vs 222 for the same stub FunctionId(0).
+    let make_archive = |ret_val: i64| {
+        let mut m = VbcModule::new("core.const_ret".to_string());
+        let name = m.intern_string("core.const_ret.val");
+        let start = m.bytecode.len();
+        encode_instruction(&Instruction::LoadI { dst: Reg(0), value: ret_val }, &mut m.bytecode);
+        encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut m.bytecode);
+        let len = m.bytecode.len() - start;
+        m.add_function(FunctionDescriptor {
+            id: FunctionId(0),
+            name,
+            params: Default::default(),
+            register_count: 1,
+            bytecode_offset: start as u32,
+            bytecode_length: len as u32,
+            ..Default::default()
+        });
+        let mut builder = ArchiveBuilder::stdlib();
+        builder.add_module("core.const_ret", &m, &[]).unwrap();
+        let a = builder.finish();
+        let mut bytes = Vec::new();
+        write_archive(&a, &mut bytes).unwrap();
+        let parsed = read_archive(&mut Cursor::new(&bytes)).unwrap();
+        let tbl = ArchiveBodyLinkTable::build(
+            &bytes,
+            &parsed,
+            &[(FunctionId(0), "core.const_ret", FunctionId(0))],
+        )
+        .unwrap();
+        Arc::new(tbl.verify_and_resolve(&bytes, &parsed).unwrap())
+    };
+
+    let links_a = make_archive(111);
+    let links_b = make_archive(222);
+
+    // Project 1: 0-byte stub at FunctionId(0), executed through the SAME Arc<VbcModule> + pc=0.
+    let mut proj1 = VbcModule::new("proj1".to_string());
+    let stub_name = proj1.intern_string("proj1.entry");
+    proj1.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: stub_name,
+        params: Default::default(),
+        register_count: 1,
+        bytecode_offset: 0,
+        bytecode_length: 0,
+        ..Default::default()
+    });
+    let proj1_arc = Arc::new(proj1);
+
+    let mut vm = Interpreter::new(Arc::clone(&proj1_arc));
+    vm.state.attach_linked_bodies(links_a);
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(111));
+
+    // Swap in link set B on the EXACT same Arc<VbcModule> and FunctionId(0) / pc=0.
+    vm.reset();
+    vm.state.attach_linked_bodies(links_b);
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(222));
+
+    // Replace the VM's project image with Project 2 (own body returning 333).
+    // `replace_image` must evict Project 1's links so old links cannot serve Project 2.
+    let mut proj2 = VbcModule::new("proj2".to_string());
+    let p2_name = proj2.intern_string("proj2.entry");
+    let start = proj2.bytecode.len();
+    encode_instruction(&Instruction::LoadI { dst: Reg(0), value: 333 }, &mut proj2.bytecode);
+    encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut proj2.bytecode);
+    let len = proj2.bytecode.len() - start;
+    proj2.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: p2_name,
+        params: Default::default(),
+        register_count: 1,
+        bytecode_offset: start as u32,
+        bytecode_length: len as u32,
+        ..Default::default()
+    });
+    vm.reset();
+    vm.state.module = Arc::new(proj2);
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(333));
+    assert!(
+        vm.state.linked_bodies().is_none(),
+        "replace_image must evict stale archive links from prior project"
+    );
+}

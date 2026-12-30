@@ -436,3 +436,34 @@ pub(in super::super) fn handle_cvt_tof(
     state.set_reg(dst, Value::from_f64(float_val));
     Ok(DispatchResult::Continue)
 }
+
+pub(in super::super) fn handle_load_nil_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !state.grad_recording
+        && let Some(dst) = read_reg1_fast(state)
+    {
+        state.set_reg(dst, Value::nil());
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_load_nil(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_cvt_bi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let b = state.get_reg(src).as_bool();
+        state.set_reg(dst, Value::from_i64(if b { 1 } else { 0 }));
+        return DispatchStatus::Continue;
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_cvt_bi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

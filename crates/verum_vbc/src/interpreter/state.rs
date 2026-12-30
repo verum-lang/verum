@@ -402,6 +402,7 @@ pub(super) struct ActiveBytecodeCache {
     pinned_module: Option<Arc<VbcModule>>,
     pinned_linked: Option<Arc<[u8]>>,
     module_ptr: *const VbcModule,
+    links_epoch: u64,
     func_id: crate::module::FunctionId,
     ptr: *const u8,
     len: usize,
@@ -418,6 +419,7 @@ impl Default for ActiveBytecodeCache {
             pinned_module: None,
             pinned_linked: None,
             module_ptr: std::ptr::null(),
+            links_epoch: u64::MAX,
             func_id: crate::module::FunctionId(u32::MAX),
             ptr: std::ptr::null(),
             len: 0,
@@ -441,6 +443,7 @@ impl ActiveBytecodeCache {
         self.pinned_module = None;
         self.pinned_linked = None;
         self.module_ptr = std::ptr::null();
+        self.links_epoch = u64::MAX;
         self.func_id = crate::module::FunctionId(u32::MAX);
         self.ptr = std::ptr::null();
         self.len = 0;
@@ -451,6 +454,7 @@ impl ActiveBytecodeCache {
     pub(super) fn set_from_pinned(
         &mut self,
         module: &Arc<VbcModule>,
+        links_epoch: u64,
         func_id: crate::module::FunctionId,
         slice: &[u8],
     ) {
@@ -460,6 +464,7 @@ impl ActiveBytecodeCache {
             self.module_ptr = mod_ptr;
         }
         self.pinned_linked = None;
+        self.links_epoch = links_epoch;
         self.func_id = func_id;
         self.ptr = slice.as_ptr();
         self.len = slice.len();
@@ -471,6 +476,7 @@ impl ActiveBytecodeCache {
         &mut self,
         module: &Arc<VbcModule>,
         linked: &Arc<[u8]>,
+        links_epoch: u64,
         func_id: crate::module::FunctionId,
     ) {
         let mod_ptr = Arc::as_ptr(module);
@@ -479,6 +485,7 @@ impl ActiveBytecodeCache {
             self.module_ptr = mod_ptr;
         }
         self.pinned_linked = Some(Arc::clone(linked));
+        self.links_epoch = links_epoch;
         self.func_id = func_id;
         self.ptr = linked.as_ptr();
         self.len = linked.len();
@@ -536,6 +543,10 @@ pub struct InterpreterState {
 
     /// Verified immutable stdlib archive body references resolved by identity (T6605).
     pub(super) linked_bodies: Option<Arc<crate::archive::ResolvedBodyLinks>>,
+    /// Monotone generation bumped whenever `linked_bodies` is attached, cleared,
+    /// or evicted by `replace_image`. Prevents ABA collisions across two link
+    /// sets on the same `Arc<VbcModule>` and forces derived dispatch caches to reset.
+    pub(super) linked_bodies_epoch: u64,
 
     /// Cached bytecode slice for the active function frame (Track D4).
     pub(super) bc_cache: ActiveBytecodeCache,
@@ -3090,6 +3101,7 @@ impl InterpreterState {
             cache_image: Arc::downgrade(&module),
             module,
             linked_bodies: None,
+            linked_bodies_epoch: 0,
             bc_cache: ActiveBytecodeCache::default(),
             dispatch_return: Default::default(),
             safepoint_base_threshold: super::roots::env_safepoint_threshold(),
@@ -3280,7 +3292,14 @@ impl InterpreterState {
     fn replace_image(&mut self) {
         self.module.prepare_type_lookups();
         self.rebuild_names();
+        self.linked_bodies = None;
+        self.linked_bodies_epoch = self.linked_bodies_epoch.wrapping_add(1);
         self.clear_resolution();
+        self.transient = Default::default();
+        self.typed_call = None;
+        self.drop_plans = None;
+        self.conventions = Default::default();
+        self.equality_targets = EqualityTargets::default();
         self.bc_cache.invalidate();
         #[cfg(feature = "heap_census")]
         self.heap.census_image_replaced();
@@ -3776,15 +3795,28 @@ impl InterpreterState {
     /// Attach verified immutable archive body links so external stub functions
     /// (`bytecode_length == 0`) execute directly from shared archive bytecode
     /// without copying stdlib bodies into `self.module.bytecode` (T6605).
+    ///
+    /// Invalidates all derived bytecode, resolution, and transient execution
+    /// caches so plans from a previous link set or unlinked image can never
+    /// serve the newly attached bodies.
     pub fn attach_linked_bodies(&mut self, links: Arc<crate::archive::ResolvedBodyLinks>) {
+        self.bind_image();
         self.linked_bodies = Some(links);
+        self.linked_bodies_epoch = self.linked_bodies_epoch.wrapping_add(1);
         self.bc_cache.invalidate();
+        self.clear_resolution();
+        self.transient = Default::default();
+        self.typed_call = None;
     }
 
-    /// Detach any attached archive body links.
+    /// Detach any attached archive body links and invalidate all derived caches.
     pub fn clear_linked_bodies(&mut self) {
         self.linked_bodies = None;
+        self.linked_bodies_epoch = self.linked_bodies_epoch.wrapping_add(1);
         self.bc_cache.invalidate();
+        self.clear_resolution();
+        self.transient = Default::default();
+        self.typed_call = None;
     }
 
     /// Inspect currently attached archive body links, if any.
@@ -3798,6 +3830,7 @@ impl InterpreterState {
         let frame = self.call_stack.current()?;
         if !self.bc_cache.ptr.is_null()
             && self.bc_cache.module_ptr == Arc::as_ptr(&self.module)
+            && self.bc_cache.links_epoch == self.linked_bodies_epoch
             && self.bc_cache.func_id == frame.function
         {
             // SAFETY: `bc_cache.pinned_module` (and `pinned_linked` for linked
@@ -3839,7 +3872,7 @@ impl InterpreterState {
         {
             let module = Arc::clone(&self.module);
             self.bc_cache
-                .set_from_linked(&module, &resolved.bytecode, func_id);
+                .set_from_linked(&module, &resolved.bytecode, self.linked_bodies_epoch, func_id);
             return true;
         }
         let slice_bounds = self.module.get_function(func_id).and_then(|func| {
