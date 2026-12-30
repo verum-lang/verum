@@ -561,9 +561,12 @@ jobs:
             --test linux_tls_layout \
             --test generic_method_witness_forwarding
 
-      - name: Map cursor remaining lengths
+      - name: Map cursor lengths and checked lookup through mutable slots
         timeout-minutes: 10
-        run: cargo test --locked -p verum_vbc --features codegen --test map_mutable_value_slots public_map_cursors_report_remaining_entries
+        run: |
+          cargo test --locked -p verum_vbc --features codegen --test map_storage_probe_hash
+          cargo test --locked -p verum_vbc --features codegen --test map_mutable_value_slots -- \
+            public_map_cursors_report_remaining_entries absent_keys_never_create_a_reference_or_entry
 
       - name: Upload vbc test log
         if: failure()

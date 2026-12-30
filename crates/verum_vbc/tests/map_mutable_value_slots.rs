@@ -633,13 +633,6 @@ fn assert_real_mutable_body(module: &VbcModule) {
     require_call(&entry, lookup);
     require_call(&entry, value);
     require_call(&key, find);
-    require_call(&probe, address);
-
-    // Field 2 on self is Map.entries, not Slot.hash. The latter is read
-    // from a bucket to test both vacancy and equality.
-    assert!(probe.iter().filter(|op| matches!(op, Instruction::GetF {
-        obj, field_idx: 2, ..
-    } if *obj != Reg(0))).count() >= 2, "missing Slot.hash reads in {probe:?}");
 
     // Both pointer projections scale the index by the declared Slot<K,V>
     // stride. A constant 32, an unrelated layout query, or a raw word stride
@@ -669,6 +662,43 @@ fn assert_real_mutable_body(module: &VbcModule) {
     assert!(matches!(module.get_string(layout.name), Some("Slot" | "core.collections.map.Slot")));
     assert_eq!(module.get_string(layout.fields[2].name), Some("hash"));
     assert_eq!(module.get_string(layout.fields[1].name), Some("value"));
+
+    // A single checked probe now scans Slot.hash for vacancies and matching
+    // hashes. Slot addressing and key equality still belong to find_index.
+    assert!(module.header.version_minor >= verum_vbc::format::MAP_PROBE_HASH_VERSION);
+    let map = module.get_type(owner).expect("declared Map<K,V>");
+    assert_eq!(module.get_string(map.fields[2].name), Some("entries"));
+    assert_eq!(module.get_string(map.fields[1].name), Some("cap"));
+    let mut scans = probe.iter().enumerate().filter_map(|(i, op)| match op {
+        Instruction::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::MapProbeHash as u8 =>
+            Some((i, operands)),
+        _ => None,
+    });
+    let (at, operands) = scans.next().expect("missing MapProbeHash in Map.find_index");
+    assert!(scans.next().is_none(), "duplicate MapProbeHash in Map.find_index");
+    let [.., Instruction::GetF { obj: Reg(0), dst: entries, field_idx: 2 },
+        Instruction::GetF { obj: Reg(0), dst: cap, field_idx: 1 }] = &probe[..at]
+    else { panic!("probe does not read Map.entries and Map.cap from self in {probe:?}") };
+    let mut cursor = 0;
+    let [hit, table, capacity, start, hash] =
+        std::array::from_fn(|_| decode_reg(operands, &mut cursor).expect("MapProbeHash register"));
+    assert_eq!((table, capacity), (*entries, *cap));
+    assert_eq!(hash, Reg(2), "probe must use the hash parameter");
+    assert_ne!(start, hash, "probe distance must be independent of the hash");
+    assert_ne!(table, capacity);
+    assert!(hit.0 < find.register_count && start.0 < find.register_count);
+    let slot_bytes = u8::try_from(layout.fields.len() * 8).unwrap();
+    let hash_field = layout.fields.iter().position(|f| module.get_string(f.name) == Some("hash")).unwrap();
+    let hash_offset = u8::try_from(hash_field * 8).unwrap();
+    assert_eq!(&operands[cursor..], &[slot_bytes, hash_offset]);
+    let candidate = &probe[at + 1..];
+    require_call(candidate, address);
+    assert!(candidate.iter().any(|op| matches!(op,
+        Instruction::CallM { receiver, method_id, args, .. }
+            if *receiver != Reg(0) && args.count == 1
+                && module.get_string(StringId(*method_id)).is_some_and(|s| s.rsplit('.').next() == Some("eq"))
+    )), "missing candidate key equality in {candidate:?}");
+
     // Follow the computed address across the optional specialization
     // marker and register moves. A clobber or a jump breaks the chain.
     let mut tail = write[after..].iter();
