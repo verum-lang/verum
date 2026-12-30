@@ -11,7 +11,7 @@ use super::{
     TypeRef, Value, cbgr, decode_instruction, encoding, env_flags, transient,
 };
 use crate::{
-    instruction::{BitwiseOp, RegRange},
+    instruction::{BitwiseOp, RegRange, UnaryFloatOp},
     interpreter::InterpreterResult,
     module::{ConstId, Constant, FunctionDescriptor},
     parameter_convention::ParameterConvention,
@@ -76,7 +76,7 @@ enum Op {
     Literal(u64),
     Bitwise(BitwiseOp, u8, u8),
     ExactFloat(u8),
-    Unary(fn(f64) -> f64, u8),
+    Unary(UnaryFloatOp, u8),
 }
 
 #[derive(Default)]
@@ -209,6 +209,8 @@ impl Plan {
                 | Opcode::SubF
                 | Opcode::MulF
                 | Opcode::DivF
+                | Opcode::NegF
+                | Opcode::AbsF
                 | Opcode::Band
                 | Opcode::Bor
                 | Opcode::Bxor
@@ -225,6 +227,10 @@ impl Plan {
                 I::TryEnd if armed => {
                     armed = false;
                     continue;
+                }
+                I::UnaryF { op, dst, src } => {
+                    let arg = frame.get(src)?.float()?;
+                    (dst, Lane::Float(self.emit(Op::Unary(op, arg))))
                 }
                 I::MathExtended { sub_op, operands } => {
                     let mut pos = 0;
@@ -460,7 +466,10 @@ impl Plan {
                     }
                 }
                 Op::Unary(op, a) => {
-                    let raw = op(f64::from_bits(lanes[usize::from(a)])).to_bits();
+                    // Boxed NaNs and indirect operands need full resolution.
+                    let input = Value::try_from_f64_bits(lanes[usize::from(a)])?;
+                    let x = super::super::float_arith::direct_operand(input)?;
+                    let raw = super::super::float_arith::unary(op, x).to_bits();
                     Value::try_from_f64_bits(raw)?;
                     raw
                 }

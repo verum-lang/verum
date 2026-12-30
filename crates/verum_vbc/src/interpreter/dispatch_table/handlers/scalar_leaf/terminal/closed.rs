@@ -4,7 +4,7 @@
 use super::{
     FunctionDescriptor, FunctionId, I, InterpreterState, Maybe, TypeId, TypeRef, encoding,
 };
-use crate::{instruction::MathSubOpcode, types::TypeParamId};
+use crate::{instruction::{MathSubOpcode, UnaryFloatOp}, types::TypeParamId};
 
 #[derive(Clone, Copy)]
 pub(super) struct Edge {
@@ -84,14 +84,14 @@ pub(super) fn cleanup(code: &[u8], mut pc: usize, width: u16, witness: Maybe<Typ
     None
 }
 
-pub(super) fn unary(op: u8) -> Maybe<fn(f64) -> f64> {
+pub(super) fn unary(op: u8) -> Maybe<UnaryFloatOp> {
     // Same scalar operations as unary_f64_with_derivative. Recording
     // and Hessian modes are excluded at entry.
     Some(match MathSubOpcode::from_byte(op)? {
-        MathSubOpcode::SqrtF64 => f64::sqrt,
-        MathSubOpcode::SinF64 => f64::sin,
-        MathSubOpcode::CosF64 => f64::cos,
-        MathSubOpcode::TanF64 => f64::tan,
+        MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
+        MathSubOpcode::SinF64 => UnaryFloatOp::Sin,
+        MathSubOpcode::CosF64 => UnaryFloatOp::Cos,
+        MathSubOpcode::TanF64 => UnaryFloatOp::Tan,
         _ => return None,
     })
 }

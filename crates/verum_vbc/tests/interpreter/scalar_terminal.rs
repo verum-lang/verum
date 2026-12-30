@@ -996,3 +996,196 @@ fn word_poll_selected_bits() {
         }
     }
 }
+
+fn unary_program(op: crate::instruction::UnaryFloatOp) -> VbcModule {
+    let mut module = VbcModule::new("unary_edge".into());
+    function(
+        &mut module,
+        "transform",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        1,
+        &[
+            I::UnaryF { op, dst: Reg(0), src: Reg(0) },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    function(
+        &mut module,
+        "caller",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        CALLER_WIDTH,
+        &[
+            I::Call {
+                dst: Reg(0),
+                func_id: ROOT.0,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    module
+}
+
+#[test]
+fn unary_edges_match_ordinary_dispatch_and_charge_the_whole_call() {
+    use crate::instruction::UnaryFloatOp as F;
+
+    fn compare(op: F, x: f64, fused: bool) -> f64 {
+        let input = Value::from_f64(x);
+        let [mut fast, mut reference] = [false, true].map(|counted| {
+            let mut vm = instantiate(unary_program(op));
+            vm.execute_function_with_args(ROOT, &[Value::from_f64(1.25)]).unwrap();
+            assert_eq!(vm.state.transient.leaves.terminal.plans.len(), 1, "{op:?}");
+            vm.state.config.count_instructions = counted;
+            vm
+        });
+        let a = start_edge(&mut fast, FLOAT_CALLER, input);
+        let b = start_edge(&mut reference, FLOAT_CALLER, input);
+        for (state, direct) in [(&mut *a, fused), (&mut *b, false)] {
+            assert!(matches!(
+                DISPATCH_TABLE[Opcode::Call as usize](state),
+                Ok(DispatchResult::Continue)
+            ));
+            assert_eq!(state.call_stack.depth(), if direct { 1 } else { 2 }, "{op:?}");
+            assert_eq!(state.global_instruction_count, if direct { 3 } else { 1 });
+            assert_eq!(state.registers.get_absolute(1).try_as_i64(), Some(17));
+            if !direct {
+                assert_eq!(state.registers.get_absolute(0).bits(), input.bits());
+            }
+        }
+        let (normal, expected) = sequential(b);
+        let (remaining, actual) = sequential(a);
+        assert_eq!(normal + 1, a.global_instruction_count + remaining);
+        assert_eq!(actual.bits(), expected.bits(), "{op:?}({x})");
+        actual.try_as_f64().unwrap()
+    }
+
+    for op in (0..=F::Recip as u8).map(|code| F::try_from(code).unwrap()) {
+        let x = if op == F::Acosh { 1.5 } else { 0.5 };
+        compare(op, x, true);
+    }
+    assert_eq!(compare(F::Abs, -0.0, true).to_bits(), 0);
+    assert_eq!(compare(F::Neg, 0.0, true).to_bits(), SIGN);
+    assert_eq!(compare(F::Abs, -3.625, true), 3.625);
+    assert_eq!(compare(F::Recip, -0.0, true), f64::NEG_INFINITY);
+    assert!(compare(F::Abs, f64::NAN, false).is_nan());
+}
+
+#[test]
+fn nested_canonical_abs_retires_only_with_full_fuel_and_replays_under_jvp() {
+    use crate::instruction::{MlSubOpcode, UnaryFloatOp};
+    let mut m = VbcModule::new("nested_unary".into());
+    let tangent = m.add_constant(Constant::Float(2.0));
+    let ty = TypeId::FLOAT;
+    let call = |func_id, dst, start| I::Call {
+        dst: Reg(dst),
+        func_id,
+        args: RegRange::new(Reg(start), 1),
+    };
+    function(
+        &mut m,
+        "evaluate",
+        ty,
+        ty,
+        WIDTH,
+        &[
+            I::Mov {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            call(1, 2, 1),
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            I::Ret { value: Reg(3) },
+        ],
+    );
+    let drop_input = || I::DropTyped {
+        src: Reg(0),
+        type_ref: TypeRef::Concrete(ty),
+    };
+    function(
+        &mut m,
+        "project",
+        ty,
+        ty,
+        3,
+        &[
+            I::TryBegin { handler_offset: 6 },
+            I::UnaryF {
+                op: UnaryFloatOp::Abs,
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            drop_input(),
+            I::TryEnd,
+            I::Ret { value: Reg(2) },
+            drop_input(),
+            I::RethrowException,
+        ],
+    );
+    // ML envelope: subopcode, payload length, three one-byte registers.
+    let jvp = |op: MlSubOpcode, dst, a, b| I::Raw {
+        opcode: Opcode::MlExtended,
+        data: vec![op as u8, 3, dst, a, b],
+    };
+    function(
+        &mut m,
+        "differentiate",
+        ty,
+        ty,
+        5,
+        &[
+            I::LoadK {
+                dst: Reg(1),
+                const_id: tangent.0,
+            },
+            jvp(MlSubOpcode::JvpSeed, 2, 0, 1),
+            call(ROOT.0, 3, 0),
+            jvp(MlSubOpcode::JvpFinish, 4, 2, 3),
+            I::Ret { value: Reg(4) },
+        ],
+    );
+
+    let input = Value::from_f64(-3.25);
+    let mut ordinary = instantiate(m.clone());
+    let mut fast = instantiate(m);
+    let b = enter(&mut ordinary, input);
+    let (steps, expected) = sequential(b);
+    assert_eq!(steps, 10);
+    assert_eq!(expected.try_as_f64(), Some(3.25));
+    let a = enter(&mut fast, input);
+    a.config.max_instructions = steps - 1;
+    assert!(terminal_return(a, ROOT).is_none());
+    assert_eq!(a.transient.leaves.terminal.plans[0].calls.len(), 1);
+    assert_eq!((a.pc(), a.global_instruction_count), (0, 1));
+    assert_eq!(a.get_reg(Reg(0)).bits(), input.bits());
+    assert!(a.get_reg(Reg(2)).is_unit());
+    assert!(a.exception_handlers.is_empty());
+    a.config.max_instructions = steps;
+    let (_, outcome) = terminal_return(a, ROOT).expect("must consume the complete nested body");
+    let DispatchResult::FinalReturn(value) = outcome.unwrap() else {
+        panic!("wrong exit")
+    };
+    assert_eq!(value.bits(), expected.bits());
+    assert_eq!(a.global_instruction_count, steps);
+    assert!(a.exception_handlers.is_empty());
+    a.transient.leave(false);
+    a.config.max_instructions = 0;
+    // A cached pure plan must not consume a live forward-mode call. A
+    // primal-only shortcut gives zero here instead of sign(-3.25) * 2.
+    let before = a.global_instruction_count;
+    let derivative = fast
+        .execute_function_with_args(FunctionId(2), &[input])
+        .unwrap();
+    assert_eq!(derivative.try_as_f64(), Some(-2.0));
+    assert_eq!(fast.state.global_instruction_count - before, steps + 5);
+    assert!(!fast.state.grad_recording && fast.state.scalar_recording.is_none());
+}

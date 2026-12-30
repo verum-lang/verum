@@ -9,7 +9,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::arith_helpers::{fast_as_f64, resolve_arith_value};
 use super::bytecode_io::*;
-use crate::instruction::Opcode;
+use crate::instruction::{Opcode, UnaryFloatOp};
 use crate::value::Value;
 use verum_common::Maybe;
 
@@ -101,43 +101,46 @@ pub(in super::super) fn handle_divf(
 // Handler Implementations - Unary Float Operations
 // ============================================================================
 
-/// Unary float operations with sub-opcode dispatch.
-///
-/// Format: `[0x25] [sub_op:u8] [dst:reg] [src:reg]`
-///
-/// Sub-opcodes (basic, aligned with UnaryFloatOp enum):
-/// - 0: Neg - Negate
-/// - 1: Abs - Absolute value
-/// - 2: Sqrt - Square root
-/// - 3: Exp - Natural exponential (e^x)
-/// - 4: Log - Natural logarithm (ln)
-/// - 5: Sin - Sine
-/// - 6: Cos - Cosine
-/// - 7: Tan - Tangent
-/// - 8: Floor - Floor (round down)
-/// - 9: Ceil - Ceiling (round up)
-/// - 10: Round - Round to nearest
-///
-/// Extended sub-opcodes (transcendental functions):
-/// - 11: Asin - Inverse sine (arcsin)
-/// - 12: Acos - Inverse cosine (arccos)
-/// - 13: Atan - Inverse tangent (arctan)
-/// - 14: Sinh - Hyperbolic sine
-/// - 15: Cosh - Hyperbolic cosine
-/// - 16: Tanh - Hyperbolic tangent
-/// - 17: Asinh - Inverse hyperbolic sine
-/// - 18: Acosh - Inverse hyperbolic cosine
-/// - 19: Atanh - Inverse hyperbolic tangent
-/// - 20: Log10 - Base-10 logarithm
-/// - 21: Log2 - Base-2 logarithm
-/// - 22: Exp2 - Base-2 exponential (2^x)
-/// - 23: Cbrt - Cube root
-/// - 24: Expm1 - exp(x) - 1 (accurate for small x)
-/// - 25: Ln1p - ln(1 + x) (accurate for small x)
-/// - 26: Signum - Sign function (-1, 0, or 1)
-/// - 27: Trunc - Truncate toward zero
-/// - 28: Fract - Fractional part
-/// - 29: Recip - Reciprocal (1/x)
+/// Shared by ordinary execution and the typed call graph. Keep operand
+/// resolution, Value conversion and observation of tape events at the edges.
+#[inline]
+pub(super) fn unary(op: UnaryFloatOp, x: f64) -> f64 {
+    use UnaryFloatOp::*;
+    match op {
+        Neg => -x,
+        Abs => x.abs(),
+        Sqrt => x.sqrt(),
+        Exp => x.exp(),
+        Log => x.ln(),
+        Sin => x.sin(),
+        Cos => x.cos(),
+        Tan => x.tan(),
+        Floor => x.floor(),
+        Ceil => x.ceil(),
+        Round => x.round(),
+        Asin => x.asin(),
+        Acos => x.acos(),
+        Atan => x.atan(),
+        Sinh => x.sinh(),
+        Cosh => x.cosh(),
+        Tanh => x.tanh(),
+        Asinh => x.asinh(),
+        Acosh => x.acosh(),
+        Atanh => x.atanh(),
+        Log10 => x.log10(),
+        Log2 => x.log2(),
+        Exp2 => x.exp2(),
+        Cbrt => x.cbrt(),
+        Expm1 => x.exp_m1(),
+        Ln1p => x.ln_1p(),
+        Signum => x.signum(),
+        Trunc => x.trunc(),
+        Fract => x.fract(),
+        Recip => x.recip(),
+    }
+}
+
+/// Unary float dispatch. Format: `[0x25] [sub_op:u8] [dst:reg] [src:reg]`
 pub(in super::super) fn handle_negf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
@@ -147,57 +150,11 @@ pub(in super::super) fn handle_negf(
 
     let x = float_operand(state, src)?;
 
-    let result = match sub_op {
-        // Basic operations (0-10)
-        0 => -x,         // Neg
-        1 => x.abs(),    // Abs
-        2 => x.sqrt(),   // Sqrt
-        3 => x.exp(),    // Exp (e^x)
-        4 => x.ln(),     // Log (natural log)
-        5 => x.sin(),    // Sin
-        6 => x.cos(),    // Cos
-        7 => x.tan(),    // Tan
-        8 => x.floor(),  // Floor
-        9 => x.ceil(),   // Ceil
-        10 => x.round(), // Round
-
-        // Inverse trigonometric (11-13)
-        11 => x.asin(), // Asin
-        12 => x.acos(), // Acos
-        13 => x.atan(), // Atan
-
-        // Hyperbolic (14-16)
-        14 => x.sinh(), // Sinh
-        15 => x.cosh(), // Cosh
-        16 => x.tanh(), // Tanh
-
-        // Inverse hyperbolic (17-19)
-        17 => x.asinh(), // Asinh
-        18 => x.acosh(), // Acosh
-        19 => x.atanh(), // Atanh
-
-        // Logarithms and exponentials (20-22)
-        20 => x.log10(), // Log10
-        21 => x.log2(),  // Log2
-        22 => x.exp2(),  // Exp2 (2^x)
-
-        // Special functions (23-29)
-        23 => x.cbrt(),   // Cbrt (cube root)
-        24 => x.exp_m1(), // Expm1 (exp(x) - 1)
-        25 => x.ln_1p(),  // Ln1p (ln(1 + x))
-        26 => x.signum(), // Signum
-        27 => x.trunc(),  // Trunc
-        28 => x.fract(),  // Fract
-        29 => x.recip(),  // Recip (1/x)
-
-        _ => {
-            return Err(InterpreterError::InvalidSubOpcode {
-                opcode: 0x25,
-                sub_opcode: sub_op,
-            });
-        }
-    };
-
+    let op = UnaryFloatOp::try_from(sub_op).map_err(|()| InterpreterError::InvalidSubOpcode {
+        opcode: Opcode::NegF as u8,
+        sub_opcode: sub_op,
+    })?;
+    let result = unary(op, x);
     state.set_reg(dst, Value::from_f64(result));
     match unary_float_tape_op(sub_op) {
         Some(op) => record_unop(state, op, dst, src, x, result),
@@ -242,7 +199,7 @@ pub(in super::super) fn handle_absf(
 ) -> InterpreterResult<DispatchResult> {
     let (dst, src) = read_reg2(state)?;
     let x = float_operand(state, src)?;
-    let result = x.abs();
+    let result = unary(UnaryFloatOp::Abs, x);
     state.set_reg(dst, Value::from_f64(result));
     if state.grad_recording {
         record_unop(state, TapeOp::Abs, dst, src, x, result);
@@ -292,7 +249,7 @@ pub(in super::super) fn handle_absf_narrow(state: &mut InterpreterState) -> Disp
         && let Some((dst, src)) = read_reg2_fast(state)
     {
         if let Some(x) = direct_operand(state.get_reg(src)) {
-            state.set_reg(dst, Value::from_f64(x.abs()));
+            state.set_reg(dst, Value::from_f64(unary(UnaryFloatOp::Abs, x)));
             return DispatchStatus::Continue;
         }
         let prev = state.pc().wrapping_sub(2);
@@ -314,11 +271,12 @@ pub(in super::super) fn handle_negf_narrow(state: &mut InterpreterState) -> Disp
         if sub_op <= 2
             && let Some(x) = direct_operand(state.get_reg(src))
         {
-            let r = match sub_op {
-                0 => -x,
-                1 => x.abs(),
-                _ => x.sqrt(),
+            let op = match sub_op {
+                0 => UnaryFloatOp::Neg,
+                1 => UnaryFloatOp::Abs,
+                _ => UnaryFloatOp::Sqrt,
             };
+            let r = unary(op, x);
             state.set_reg(dst, Value::from_f64(r));
             return DispatchStatus::Continue;
         }
