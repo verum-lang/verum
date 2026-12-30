@@ -254,6 +254,8 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
 
 #[path = "guard_plan/deadline.rs"]
 mod deadline;
+#[path = "guard_plan/file.rs"]
+mod file;
 
 fn renew_source(narrow: bool, inclusive: bool) -> verum_common::Text {
     let requirement = SOURCE.lines().nth(60).unwrap();

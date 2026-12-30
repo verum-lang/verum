@@ -6,6 +6,8 @@ use super::{
     inspect, location, name, pair, sha256, slot, strip,
 };
 
+pub mod file;
+
 /// Postfix syntax over declaration-order slots. Occurrences and operand
 /// order are significant. Do not commute comparisons or rewrite Ge to !Lt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -296,36 +298,67 @@ pub fn build_integer(source: &str, declaration: &str) -> Result<Plan> {
 
 fn build_for(source: &str, declaration: &str, result_type: Primitive) -> Result<Plan> {
     inspect(source, declaration, result_type, |f, params, body| {
+        Planner::new(source).build(f, params, body, result_type)
+    })
+}
+
+// The whole-file path shares one digest, checker identity and admission
+// budget. A selected declaration uses the identical per-function lowering.
+struct Planner<'a> {
+    source: &'a str,
+    source_sha256: Text,
+    checker: Text,
+    remaining: usize,
+}
+
+impl<'a> Planner<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            source_sha256: sha256(source.as_bytes()).into(),
+            checker: admission::checker_identity().into(),
+            remaining: admission::MAX_NODES,
+        }
+    }
+
+    fn build(
+        &mut self,
+        f: &super::FunctionDecl,
+        params: Params,
+        body: &Expr,
+        result_type: Primitive,
+    ) -> Result<Plan> {
+        let source = self.source;
         if f.ensures.is_empty() {
             return Err(Error::Missing);
         }
         if !f.span.contains(body.span) {
             return Err(Error::InvalidSpan);
         }
-        let mut left = admission::MAX_NODES;
+        let left = &mut self.remaining;
         let mut requires = List::new();
         for e in &f.requires {
             if !f.span.contains(e.span) {
                 return Err(Error::InvalidSpan);
             }
             requires.push(formula(
-                source, &params, e, false, &mut left, Primitive::Bool, result_type,
+                source, &params, e, false, left, Primitive::Bool, result_type,
             )?);
         }
         let context = Context {
             owner: SourceBinding {
-                sha256: sha256(source.as_bytes()),
-                declaration: declaration.into(),
+                sha256: self.source_sha256.as_str().into(),
+                declaration: f.name.as_str().into(),
                 span: Some(location(source, f.span)?),
             },
             result_type,
             declared_mode: "formal",
             arithmetic: "source_int_unresolved",
             elaborator: elaborator_identity().into(),
-            checker: admission::checker_identity().into(),
+            checker: self.checker.clone(),
             requires,
             result_equals: formula(
-                source, &params, body, false, &mut left, result_type, result_type,
+                source, &params, body, false, left, result_type, result_type,
             )?,
             parameters: params,
         };
@@ -348,7 +381,7 @@ fn build_for(source: &str, declaration: &str, result_type: Primitive) -> Result<
                     return Err(Error::Limit);
                 }
                 if let ExprKind::Binary { op: BinOp::And, left: x, right: y } = &strip(expr).kind {
-                    charge(&mut left)?;
+                    charge(left)?;
                     stack.push(y);
                     stack.push(x);
                     continue;
@@ -357,7 +390,7 @@ fn build_for(source: &str, declaration: &str, result_type: Primitive) -> Result<
                     return Err(Error::InvalidSpan);
                 }
                 let formula = formula(
-                    source, &context.parameters, expr, true, &mut left, Primitive::Bool, result_type,
+                    source, &context.parameters, expr, true, left, Primitive::Bool, result_type,
                 )?;
                 let ordinal = conjuncts.len();
                 let key = digest(&("guard-component/1", &context_id, &id, ordinal, &formula))?;
@@ -366,5 +399,5 @@ fn build_for(source: &str, declaration: &str, result_type: Primitive) -> Result<
             ensures.push(Slot { index, id, span, conjuncts });
         }
         Ok(Plan { schema, context, input_domain, ensures })
-    })
+    }
 }

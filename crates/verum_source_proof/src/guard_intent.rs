@@ -436,8 +436,25 @@ fn inspect<T>(
     source: &str,
     declaration: &str,
     expected_result: Primitive,
-    visit: impl FnOnce(&FunctionDecl, Params, &Expr) -> Result<T>,
+    mut visit: impl FnMut(&FunctionDecl, Params, &Expr) -> Result<T>,
 ) -> Result<T> {
+    let mut selected = None;
+    visit_functions(source, |f, params, ret| {
+        if f.name.as_str() == declaration {
+            if ret != expected_result {
+                return Err(Error::WrongType);
+            }
+            selected = Some(visit(f, params, body_expression(f)?)?);
+        }
+        Ok(())
+    })?;
+    selected.ok_or(Error::Missing)
+}
+
+fn visit_functions(
+    source: &str,
+    mut visit: impl FnMut(&FunctionDecl, Params, Primitive) -> Result<()>,
+) -> Result<()> {
     if source.len() > admission::MAX_BYTES {
         return Err(Error::Limit);
     }
@@ -454,7 +471,6 @@ fn inspect<T>(
         return Err(Error::Unsupported);
     }
     let mut seen = Set::new();
-    let mut selected = None;
     for item in &module.items {
         let ItemKind::Function(f) = &item.kind else {
             return Err(Error::Unsupported);
@@ -466,14 +482,12 @@ fn inspect<T>(
             return Err(Error::Duplicate);
         }
         let (params, ret) = signature(source, f)?;
-        if f.name.as_str() == declaration {
-            if ret != expected_result {
-                return Err(Error::WrongType);
-            }
-            selected = Some((f, params));
-        }
+        visit(f, params, ret)?;
     }
-    let (f, parameters) = selected.ok_or(Error::Missing)?;
+    Ok(())
+}
+
+fn body_expression(f: &FunctionDecl) -> Result<&Expr> {
     let body = match &f.body {
         Some(FunctionBody::Block(block)) if block.stmts.is_empty() => {
             block.expr.as_deref().ok_or(Error::Unsupported)?
@@ -481,7 +495,7 @@ fn inspect<T>(
         Some(FunctionBody::Expr(expr)) => expr,
         _ => return Err(Error::Unsupported),
     };
-    visit(f, parameters, body)
+    Ok(body)
 }
 
 fn parse_guard(source: &str, declaration: &str) -> Result<ParsedGuard> {
