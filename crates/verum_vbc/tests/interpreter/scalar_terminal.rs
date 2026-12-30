@@ -1098,7 +1098,7 @@ fn append_generic_unary(m: &mut VbcModule, name: &str, op: crate::instruction::M
 
 // Both methods forward through a concrete CallG. The two nested calls
 // reuse the same physical windows, including the dropped generic input.
-fn wrapped_methods(first: crate::instruction::MathSubOpcode, counted: bool) -> Interpreter {
+fn wrapped_module(first: crate::instruction::MathSubOpcode) -> VbcModule {
     use crate::instruction::MathSubOpcode;
     let mut m = conditional_parent();
     let receiver = m.intern_string("self");
@@ -1127,12 +1127,122 @@ fn wrapped_methods(first: crate::instruction::MathSubOpcode, counted: bool) -> I
     }
     append_generic_unary(&mut m, "first", first);
     append_generic_unary(&mut m, "second", MathSubOpcode::LogF64);
-    let mut vm = cold(m);
+    m
+}
+
+fn wrapped_methods(first: crate::instruction::MathSubOpcode, counted: bool) -> Interpreter {
+    let mut vm = cold(wrapped_module(first));
     vm.state.config.count_instructions = counted;
     for _ in 0..3 {
         vm.execute_function_with_args(ROOT, &[Value::from_f64(0.0)]).unwrap();
     }
     vm
+}
+
+#[test]
+fn conditional_aliasing_call_reserves_only_the_peak_depth_of_the_taken_path() {
+    use crate::{instruction::MathSubOpcode::ExpF64, interpreter::CallStack};
+    const OUTER: FunctionId = FunctionId(5);
+
+    fn ready(counted: bool, max_depth: usize) -> Interpreter {
+        let mut m = wrapped_module(ExpF64);
+        assert_eq!(m.functions.len(), OUTER.0 as usize);
+        function(
+            &mut m,
+            "driver",
+            TypeId::FLOAT,
+            TypeId::FLOAT,
+            CALLER_WIDTH,
+            &[
+                I::Call {
+                    dst: Reg(0),
+                    func_id: ROOT.0,
+                    args: RegRange::new(Reg(0), 1),
+                },
+                I::Ret { value: Reg(0) },
+            ],
+        );
+        let mut vm = cold(m);
+        vm.state.config.count_instructions = counted;
+        for _ in 0..3 {
+            vm.execute_function_with_args(OUTER, &[Value::from_f64(0.0)])
+                .unwrap();
+        }
+        vm.state.call_stack = CallStack::with_max_depth(max_depth);
+        vm.state.global_instruction_count = 0;
+        vm
+    }
+
+    // The outer Call has been paid. Its aliased destination must already
+    // contain the return value if the complete chain fit in the budget.
+    for (x, max_depth, paid, expected) in [(0.0, 4, 33, 2.0_f64.ln()), (21.0, 2, 10, 21.0)] {
+        let mut fast = ready(false, max_depth);
+        let s = start_edge(&mut fast, OUTER, Value::from_f64(x));
+        s.config.max_instructions = paid;
+        assert!(matches!(
+            DISPATCH_TABLE[Opcode::Call as usize](s),
+            Ok(DispatchResult::Continue)
+        ));
+        assert_eq!(s.global_instruction_count, paid);
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.registers.top(), usize::from(CALLER_WIDTH));
+        assert_eq!(s.get_reg(Reg(0)).to_bits(), Value::from_f64(expected).to_bits());
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(17));
+        for counted in [false, true] {
+            let mut vm = ready(counted, max_depth);
+            vm.state.config.max_instructions = paid + 1;
+            let v = vm.execute_function_with_args(OUTER, &[Value::from_f64(x)]).unwrap();
+            assert_eq!(v.to_bits(), Value::from_f64(expected).to_bits());
+            assert_eq!(vm.state.global_instruction_count, paid + 1);
+            assert_eq!(vm.state.call_stack.depth(), 0);
+            assert_eq!(vm.state.registers.top(), 0);
+        }
+    }
+
+    // Call, first CallM and its CallG fail on paid steps 1, 7 and 9.
+    // A fuel stop immediately before the failing push takes precedence.
+    let live = [(OUTER, 0, CALLER_WIDTH), (ROOT, 2, WIDTH), (FunctionId(1), 8, 4)];
+    for (depth, failed_step) in [(1, 1), (2, 7), (3, 9)] {
+        for budget in [failed_step - 1, failed_step, 34] {
+            if budget == 0 {
+                continue; // Unmetered.
+            }
+            let mut fast = ready(false, depth);
+            let mut wire = ready(true, depth);
+            for vm in [&mut fast, &mut wire] {
+                vm.state.config.max_instructions = budget;
+                let result = vm.execute_function_with_args(OUTER, &[Value::from_f64(0.0)]);
+                if budget < failed_step {
+                    assert!(matches!(result,
+                        Err(InterpreterError::InstructionLimitExceeded { count, .. })
+                            if count == failed_step));
+                } else {
+                    assert!(matches!(result,
+                        Err(InterpreterError::StackOverflow { depth: d, max_depth: m })
+                            if (d, m) == (depth, depth)));
+                }
+                let s = &vm.state;
+                assert_eq!(s.global_instruction_count, failed_step);
+                assert_eq!(s.call_stack.depth(), depth);
+                assert_eq!(s.registers.top(), [2, 8, 12][depth - 1]);
+                for (i, expected) in live.iter().take(depth).enumerate() {
+                    let f = s.call_stack.at(i).unwrap();
+                    assert_eq!((f.function, f.reg_base, f.reg_count), *expected);
+                }
+                assert!(s.call_stack.current_generic_witnesses().is_none());
+                assert!(s.exception_handlers.is_empty());
+            }
+            let (a, b) = (&fast.state, &wire.state);
+            for i in 0..depth {
+                let (a, b) = (a.call_stack.at(i).unwrap(), b.call_stack.at(i).unwrap());
+                assert_eq!((a.pc, a.return_pc, a.return_reg), (b.pc, b.return_pc, b.return_reg));
+            }
+            for slot in 0..a.registers.top() as u32 {
+                assert_eq!(a.registers.get_absolute(slot).to_bits(), b.registers.get_absolute(slot).to_bits());
+                assert_eq!(a.registers.get_generation_epoch(slot), b.registers.get_generation_epoch(slot));
+            }
+        }
+    }
 }
 
 #[test]
