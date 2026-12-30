@@ -1643,6 +1643,13 @@ fn dispatch_until_return_inner(
     let max_instructions = state.config.max_instructions;
     let scalar_runs = trace_mask == 0
         && !crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref);
+    let baseline_jit = scalar_runs
+        && state.baseline_jit.is_some()
+        && !state.config.count_instructions
+        && state.cbgr_diagnostics.is_none()
+        && !state.grad_recording
+        && state.scalar_recording.is_none()
+        && state.hessian_input.is_none();
 
     // Outer loop pins the active `Arc<VbcModule>` so the inner hot loop borrows
     // `&module.bytecode` directly without per-instruction `Arc` derefs or
@@ -1730,6 +1737,28 @@ fn dispatch_until_return_inner(
                     // Only a freshly validated frame can enter a prepared region.
                     // A guard failure leaves its first opcode charged and pending.
                     if pc == 0 && scalar_runs {
+                        if baseline_jit
+                            && !state.task_may_suspend
+                            && state.call_stack.current_generic_witnesses().is_none()
+                        {
+                            match crate::jit::try_execute_live_frame(
+                                state,
+                                func_id,
+                                max_instructions,
+                                timeout_deadline,
+                            )? {
+                                crate::jit::LiveJitStep::Skipped => {}
+                                crate::jit::LiveJitStep::Deopted => continue 'step,
+                                crate::jit::LiveJitStep::ReturnedValue(val) => {
+                                    let result = do_return(state, val);
+                                    break 'dispatch (
+                                        0,
+                                        crate::instruction::Opcode::Ret as u8,
+                                        result,
+                                    );
+                                }
+                            }
+                        }
                         #[cfg(feature = "dispatch_samples")]
                         sample.route("iteration");
                         if let Some((site, opcode, result)) = handlers::iteration::run_selected(state, func_id)? {

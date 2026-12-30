@@ -4,7 +4,7 @@
 //! Consumes compiler-supplied [`TypedExecutionFacts`] and decodes VBC bytecode
 //! through the canonical [`crate::bytecode::decode_instruction`] decoder.
 //! Rejects any unverified instruction, out-of-range register, misaligned branch
-//! target, mismatched bytecode digest, or allocation/effectful function so
+//! target, mismatched bytecode digest, or ambiguous slot representation so
 //! unverified code can never reach native emission.
 
 use crate::bytecode::decode_instruction;
@@ -12,17 +12,30 @@ use crate::instruction::{
     BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
     UnaryIntOp,
 };
-use crate::module::{FunctionId, VbcModule};
+use crate::module::{Constant, FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, TypedFactsError, ValueRep};
+use crate::types::{TypeId, TypeRef};
 use verum_common::{List, Map, Text};
 
 /// Maximum VBC register window admitted by the compact baseline emitter.
 /// Keeps every scaled 64-bit load/store offset (`reg * 8 <= 2040`) inside
-/// AArch64's single-instruction 12-bit unsigned offset range (`<= 32760`).
+/// AArch64's single-instruction 12-bit unsigned offset range (`<= 32760`) and
+/// keeps callee native stack frames inside `SUB SP, SP, #imm12` (`<= 4095`).
 pub const MAX_JIT_REGISTERS: u16 = 256;
 
 /// Maximum instructions admitted in a single baseline scalar region.
 pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
+
+/// Verified direct native call target resolved through [`JitCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedNativeCall {
+    /// Pinned RX code entry address owned by the active image's `JitCache`.
+    pub entry_ptr: usize,
+    /// Callee VBC register count (`<= MAX_JIT_REGISTERS`).
+    pub callee_reg_count: u16,
+    /// Verified scalar return slot kind of the callee.
+    pub callee_return_kind: ScalarSlotKind,
+}
 
 /// One decoded instruction paired with its exact VBC byte offsets.
 #[derive(Debug, Clone)]
@@ -36,6 +49,14 @@ pub struct VerifiedInstruction {
     /// For branch instructions: resolved target instruction index and whether
     /// it is a backward edge (`target_pc <= pc`) requiring a fuel check.
     pub branch_target: Option<(usize, u32, bool)>,
+    /// Resolved 64-bit constant bits for `LoadK` (`Constant::Int` / `Constant::Float`).
+    pub const_bits: Option<i64>,
+    /// When true, the emitter lowers this instruction to a cold deopt exit
+    /// (`STATUS_DEOPT_TO_TIER0`) at exact `self.pc` so Tier-0 executes it
+    /// losslessly (e.g. trailing `DebugPrint` after a verified scalar loop).
+    pub deopt_to_tier0: bool,
+    /// Verified direct pure-scalar native callee for `Instruction::Call`.
+    pub native_callee: Option<VerifiedNativeCall>,
 }
 
 /// Statically verified scalar representation of a VBC register slot inside a
@@ -46,9 +67,10 @@ pub enum ScalarSlotKind {
     Int,
     Float,
     Bool,
+    Unit,
 }
 
-/// Verified, pure-scalar VBC function ready for native baseline emission.
+/// Verified scalar VBC region ready for native baseline emission.
 #[derive(Debug, Clone)]
 pub struct VerifiedScalarRegion {
     pub func_id: FunctionId,
@@ -56,11 +78,25 @@ pub struct VerifiedScalarRegion {
     pub param_count: usize,
     pub param_reps: List<ValueRep>,
     pub return_rep: ValueRep,
+    pub returns_unit: bool,
+    pub has_backedge: bool,
+    pub has_deopt_ops: bool,
     pub slot_kinds: List<ScalarSlotKind>,
     pub bytecode_digest: [u8; 32],
     pub bytecode_len: usize,
     pub instructions: List<VerifiedInstruction>,
     pub pc_to_index: Map<u32, usize>,
+}
+
+impl VerifiedScalarRegion {
+    /// Scalar slot kind of the function's return value (for native callers).
+    pub fn return_slot_kind(&self) -> ScalarSlotKind {
+        if self.returns_unit {
+            ScalarSlotKind::Unit
+        } else {
+            rep_to_slot_kind(self.return_rep)
+        }
+    }
 }
 
 /// Explicit rejection reasons when a function cannot enter the baseline JIT.
@@ -159,14 +195,14 @@ impl std::fmt::Display for JitRejectReason {
 
 impl std::error::Error for JitRejectReason {}
 
-fn is_scalar_rep(rep: ValueRep) -> bool {
+pub(crate) fn is_scalar_rep(rep: ValueRep) -> bool {
     matches!(
         rep,
         ValueRep::UnboxedI64 | ValueRep::UnboxedF64 | ValueRep::UnboxedBool
     )
 }
 
-fn rep_to_slot_kind(rep: ValueRep) -> ScalarSlotKind {
+pub(crate) fn rep_to_slot_kind(rep: ValueRep) -> ScalarSlotKind {
     match rep {
         ValueRep::UnboxedI64 => ScalarSlotKind::Int,
         ValueRep::UnboxedF64 => ScalarSlotKind::Float,
@@ -175,12 +211,38 @@ fn rep_to_slot_kind(rep: ValueRep) -> ScalarSlotKind {
     }
 }
 
+fn is_trivial_scalar_type_ref(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Concrete(id)
+            if *id == TypeId::INT
+                || *id == TypeId::FLOAT
+                || *id == TypeId::BOOL
+                || *id == TypeId::UNIT
+    )
+}
+
 /// Verify that `func_id` in `module` satisfies every precondition of the
-/// compact scalar baseline JIT using `facts`.
+/// compact scalar baseline JIT using `facts` (standalone, strictly pure).
 pub fn verify_scalar_region(
     module: &VbcModule,
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
+) -> Result<VerifiedScalarRegion, JitRejectReason> {
+    verify_scalar_region_with_callees(module, func_id, facts, false, &mut |_| None)
+}
+
+/// Verify `func_id` in `module` against `facts`, optionally resolving direct
+/// pure-scalar callees into pinned native entry points via `resolve_callee`.
+/// When `allow_entry_cold_deopt` is true, a `() -> ()` entry function containing
+/// a verified scalar loop may deopt cleanly to Tier-0 at trailing effectful ops
+/// (such as `DebugPrint`); all other non-pure functions fail closed.
+pub fn verify_scalar_region_with_callees(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+    allow_entry_cold_deopt: bool,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> Option<VerifiedNativeCall>,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
     let fact = facts
         .get(func_id)
@@ -218,9 +280,6 @@ pub fn verify_scalar_region(
         ));
     }
 
-    if !fact.pure_no_alloc {
-        return Err(JitRejectReason::NotPureNoAlloc(func_id));
-    }
     for (idx, rep) in fact.param_reps.iter().enumerate() {
         if !is_scalar_rep(*rep) {
             return Err(JitRejectReason::UnsupportedValueRep {
@@ -229,7 +288,13 @@ pub fn verify_scalar_region(
             });
         }
     }
-    if !is_scalar_rep(fact.return_rep) {
+    let returns_unit = fact.return_rep == ValueRep::TaggedValue
+        && desc.return_type == TypeRef::Concrete(TypeId::UNIT)
+        && desc
+            .semantic_return
+            .as_ref()
+            .is_none_or(|t| *t == TypeRef::Concrete(TypeId::UNIT));
+    if !is_scalar_rep(fact.return_rep) && !returns_unit {
         return Err(JitRejectReason::UnsupportedValueRep {
             function_id: func_id,
             detail: format!("return has {:?}", fact.return_rep).into(),
@@ -254,8 +319,18 @@ pub fn verify_scalar_region(
         .get(start..end)
         .ok_or(JitRejectReason::EmptyOrMissingBody(func_id))?;
 
-    // Pass 1: decode every instruction linearly, check opcodes, register bounds,
-    // and unambiguous per-register scalar slot kinds (`Int` / `Float` / `Bool`).
+    // Pure-no-alloc functions must admit 100% of instructions cleanly (no cold
+    // deopt ops). Non-pure `() -> ()` entry functions (e.g. `fn main()` ending
+    // with `DebugPrint`) may admit cold deopt exits ONLY when explicitly
+    // enabled (`allow_entry_cold_deopt`), they contain a verified scalar
+    // backedge loop and at least one explicit cold deopt op, and instruction 0
+    // is not itself a deopt.
+    let allow_cold_deopt =
+        allow_entry_cold_deopt && !fact.pure_no_alloc && returns_unit && desc.params.is_empty();
+    if !fact.pure_no_alloc && !allow_cold_deopt {
+        return Err(JitRejectReason::NotPureNoAlloc(func_id));
+    }
+
     let mut instructions: List<VerifiedInstruction> = List::new();
     let mut pc_to_index: Map<u32, usize> = Map::new();
     let mut slot_kinds: List<ScalarSlotKind> =
@@ -266,6 +341,7 @@ pub fn verify_scalar_region(
         }
     }
     let mut mov_edges: List<(u32, usize, usize)> = List::new();
+    let mut has_deopt_ops = false;
     let mut offset = 0usize;
     let reg_limit = desc.register_count;
     let check_reg = |pc: u32, r: crate::instruction::Reg| -> Result<(), JitRejectReason> {
@@ -316,8 +392,10 @@ pub fn verify_scalar_region(
                 detail: format!("{e}").into(),
             })?;
         let next_pc = offset as u32;
+        let mut const_bits: Option<i64> = None;
+        let mut deopt_to_tier0 = false;
+        let mut native_callee: Option<VerifiedNativeCall> = None;
 
-        // Whitelist proven scalar instructions only.
         match &instr {
             Instruction::Nop => {}
             Instruction::Mov { dst, src } => {
@@ -333,8 +411,70 @@ pub fn verify_scalar_region(
                 check_reg(pc, *dst)?;
                 unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
             }
+            Instruction::LoadK { dst, const_id } => {
+                check_reg(pc, *dst)?;
+                match module.constants.get(*const_id as usize) {
+                    Some(Constant::Int(v)) => {
+                        unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+                        const_bits = Some(*v);
+                    }
+                    Some(Constant::Float(v)) => {
+                        unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
+                        const_bits = Some(v.to_bits() as i64);
+                    }
+                    _ if allow_cold_deopt => {
+                        deopt_to_tier0 = true;
+                        has_deopt_ops = true;
+                    }
+                    _ => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("LoadK non-scalar constant #{const_id}").into(),
+                        });
+                    }
+                }
+            }
             Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
                 check_reg(pc, *dst)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Bool)?;
+            }
+            Instruction::LoadUnit { dst } => {
+                check_reg(pc, *dst)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Unit)?;
+            }
+            Instruction::DropTyped { src, type_ref } => {
+                check_reg(pc, *src)?;
+                if !is_trivial_scalar_type_ref(type_ref) {
+                    if allow_cold_deopt {
+                        deopt_to_tier0 = true;
+                        has_deopt_ops = true;
+                    } else {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("non-scalar DropTyped {type_ref:?}").into(),
+                        });
+                    }
+                }
+            }
+            Instruction::CloneTyped { dst, src, type_ref } => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                if is_trivial_scalar_type_ref(type_ref) {
+                    mov_edges.push((pc, usize::from(dst.0), usize::from(src.0)));
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("non-scalar CloneTyped {type_ref:?}").into(),
+                    });
+                }
+            }
+            Instruction::Not { dst, src } => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Bool)?;
                 unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Bool)?;
             }
             Instruction::CvtIF { dst, src } => {
@@ -477,6 +617,50 @@ pub fn verify_scalar_region(
                 unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Float)?;
                 unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Float)?;
             }
+            Instruction::Call {
+                dst,
+                func_id: callee_raw,
+                args,
+            } => {
+                check_reg(pc, *dst)?;
+                for k in 0..u16::from(args.count) {
+                    let arg_reg = crate::instruction::Reg(args.start.0.saturating_add(k));
+                    check_reg(pc, arg_reg)?;
+                }
+                let callee_id = FunctionId(*callee_raw);
+                let resolved = if callee_id != func_id {
+                    facts
+                        .get(callee_id)
+                        .filter(|cf| {
+                            cf.pure_no_alloc
+                                && cf.param_reps.len() == usize::from(args.count)
+                                && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                                && is_scalar_rep(cf.return_rep)
+                        })
+                        .and_then(|cf| {
+                            resolve_callee(callee_id).map(|nc| (cf, nc))
+                        })
+                } else {
+                    None
+                };
+                if let Some((cf, nc)) = resolved {
+                    for (k, &rep) in cf.param_reps.iter().enumerate() {
+                        let arg_reg = crate::instruction::Reg(args.start.0 + k as u16);
+                        unify_slot(&mut slot_kinds, pc, arg_reg, rep_to_slot_kind(rep))?;
+                    }
+                    unify_slot(&mut slot_kinds, pc, *dst, nc.callee_return_kind)?;
+                    native_callee = Some(nc);
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("Call to unverified/non-native FunctionId({callee_raw})")
+                            .into(),
+                    });
+                }
+            }
             Instruction::Jmp { .. } => {}
             Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
                 check_reg(pc, *cond)?;
@@ -495,13 +679,30 @@ pub fn verify_scalar_region(
             }
             Instruction::Ret { value } => {
                 check_reg(pc, *value)?;
-                unify_slot(&mut slot_kinds, pc, *value, rep_to_slot_kind(fact.return_rep))?;
+                if returns_unit {
+                    unify_slot(&mut slot_kinds, pc, *value, ScalarSlotKind::Unit)?;
+                } else {
+                    unify_slot(&mut slot_kinds, pc, *value, rep_to_slot_kind(fact.return_rep))?;
+                }
+            }
+            Instruction::RetV => {
+                if !returns_unit {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "RetV in non-Unit function".into(),
+                    });
+                }
             }
             other => {
-                return Err(JitRejectReason::UnsupportedInstruction {
-                    pc,
-                    detail: format!("{other:?}").into(),
-                });
+                if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("{other:?}").into(),
+                    });
+                }
             }
         }
 
@@ -512,10 +713,13 @@ pub fn verify_scalar_region(
             next_pc,
             instr,
             branch_target: None,
+            const_bits,
+            deopt_to_tier0,
+            native_callee,
         });
     }
 
-    // Propagate scalar kinds across Mov edges to a fixed point and fail closed on conflicts.
+    // Propagate scalar kinds across Mov / CloneTyped edges to a fixed point.
     loop {
         let mut changed = false;
         for &(pc, dst, src) in mov_edges.iter() {
@@ -532,7 +736,10 @@ pub fn verify_scalar_region(
                 (a, b) if a != b => {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
-                        detail: format!("Mov connects incompatible scalar slots: {a:?} vs {b:?}").into(),
+                        detail: format!(
+                            "Mov connects incompatible scalar slots: {a:?} vs {b:?}"
+                        )
+                        .into(),
                     });
                 }
                 _ => {}
@@ -544,7 +751,11 @@ pub fn verify_scalar_region(
     }
 
     // Pass 2: resolve and validate every branch target against exact instruction boundaries.
+    let mut has_backedge = false;
     for item in instructions.iter_mut() {
+        if item.deopt_to_tier0 {
+            continue;
+        }
         let offset_opt = match &item.instr {
             Instruction::Jmp { offset }
             | Instruction::JmpIf { offset, .. }
@@ -568,7 +779,24 @@ pub fn verify_scalar_region(
                 });
             };
             let is_backedge = target_pc <= item.pc;
+            if is_backedge {
+                has_backedge = true;
+            }
             item.branch_target = Some((target_idx, target_pc, is_backedge));
+        }
+    }
+
+    // Non-pure functions (with cold deopt exits) are admitted ONLY when they
+    // contain at least one verified scalar loop and do not deopt immediately at
+    // entry, preserving strict pure_no_alloc rejection for straight-line effectful
+    // functions.
+    if !fact.pure_no_alloc {
+        if !allow_cold_deopt
+            || !has_backedge
+            || !has_deopt_ops
+            || instructions.first().is_none_or(|i| i.deopt_to_tier0)
+        {
+            return Err(JitRejectReason::NotPureNoAlloc(func_id));
         }
     }
 
@@ -578,6 +806,9 @@ pub fn verify_scalar_region(
         param_count: desc.params.len(),
         param_reps: fact.param_reps.clone(),
         return_rep: fact.return_rep,
+        returns_unit,
+        has_backedge,
+        has_deopt_ops,
         slot_kinds,
         bytecode_digest: actual_digest,
         bytecode_len: body.len(),

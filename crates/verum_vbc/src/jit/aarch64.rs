@@ -19,6 +19,7 @@
 //! - `0` = `NormalReturn`
 //! - `1` = `FuelExhausted`
 //! - `2` = `DivisionByZero`
+//! - `3` = `DeoptToTier0`
 
 use super::verify::VerifiedScalarRegion;
 use crate::instruction::{
@@ -30,6 +31,7 @@ use verum_common::List;
 pub const STATUS_NORMAL_RETURN: u32 = 0;
 pub const STATUS_FUEL_EXHAUSTED: u32 = 1;
 pub const STATUS_DIVISION_BY_ZERO: u32 = 2;
+pub const STATUS_DEOPT_TO_TIER0: u32 = 3;
 
 /// One entry mapping a VBC bytecode PC to its emitted native code byte offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +379,25 @@ impl AArch64Assembler {
         self.emit(0xD65F_03C0);
     }
 
+    fn emit_blr(&mut self, rn: u32) {
+        self.emit(0xD63F_0000 | ((rn & 0x1F) << 5));
+    }
+
+    fn emit_sub_sp_imm(&mut self, imm12: u32) {
+        debug_assert!(imm12 < 4096 && imm12 % 16 == 0);
+        self.emit(0xD100_03FF | ((imm12 & 0xFFF) << 10));
+    }
+
+    fn emit_add_sp_imm(&mut self, imm12: u32) {
+        debug_assert!(imm12 < 4096 && imm12 % 16 == 0);
+        self.emit(0x9100_03FF | ((imm12 & 0xFFF) << 10));
+    }
+
+    fn emit_add_x_sp_imm(&mut self, rd: u32, imm12: u32) {
+        debug_assert!(rd < 31 && imm12 < 4096);
+        self.emit(0x9100_03E0 | ((imm12 & 0xFFF) << 10) | (rd & 0x1F));
+    }
+
     fn encode_branch(kind: &PatchKind, delta_words: i32) -> u32 {
         match kind {
             PatchKind::B => 0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF),
@@ -425,9 +446,21 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             native_offset: asm.byte_pos(),
         });
 
+        if item.deopt_to_tier0 {
+            let b_idx = asm.pos();
+            asm.emit(0);
+            deopt_stubs.push(DeoptStub {
+                branch_word_index: b_idx,
+                branch_kind: PatchKind::B,
+                status: STATUS_DEOPT_TO_TIER0,
+                vbc_pc: item.pc,
+            });
+            continue;
+        }
+
         match &item.instr {
-            Instruction::Nop => {}
-            Instruction::Mov { dst, src } => {
+            Instruction::Nop | Instruction::DropTyped { .. } => {}
+            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
                 if dst != src {
                     asm.emit_ldr_x(X10, X19, src.0);
                     asm.emit_str_x(X10, X19, dst.0);
@@ -443,6 +476,21 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             }
             Instruction::LoadF { dst, value } => {
                 asm.emit_mov_i64(X10, value.to_bits() as i64);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadK { dst, .. } => {
+                let bits = item.const_bits.expect("verified LoadK constant bits");
+                asm.emit_mov_i64(X10, bits);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadUnit { dst } => {
+                asm.emit_movz_x(X10, 0, 0);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::Not { dst, src } => {
+                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_cmp_zero(X10);
+                asm.emit_cset_x(X10, COND_EQ);
                 asm.emit_str_x(X10, X19, dst.0);
             }
             Instruction::CvtIF { dst, src } => {
@@ -685,8 +733,53 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     asm.patch_branch(skip_idx, after, &PatchKind::BCond(cond ^ 1));
                 }
             }
+            Instruction::Call { dst, args, .. } => {
+                let nc = item.native_callee.expect("verified native callee");
+                let callee_slots = u32::from(nc.callee_reg_count).max(u32::from(args.count)).max(1);
+                let regs_bytes = (callee_slots * 8 + 15) & !15;
+                let frame_bytes = regs_bytes + 16; // +16 for [out_val: i64, deopt_pc: u32]
+                let out_slot = (regs_bytes / 8) as u16;
+                // Spill fuel counter, reserve 16-byte aligned callee stack frame.
+                asm.emit_str_x(X9, X20, 0);
+                asm.emit_sub_sp_imm(frame_bytes);
+                for k in 0..u16::from(args.count) {
+                    asm.emit_ldr_x(X10, X19, args.start.0 + k);
+                    asm.emit_str_x(X10, SP, k);
+                }
+                for k in u16::from(args.count)..(callee_slots as u16) {
+                    asm.emit_str_x(31, SP, k); // XZR -> [SP + k*8]
+                }
+                asm.emit_add_x_sp_imm(X0, 0); // x0 = callee_regs (SP)
+                asm.emit_mov_reg(X1, X20); // x1 = fuel ptr
+                asm.emit_add_x_sp_imm(X2, regs_bytes); // x2 = &callee_out_val
+                asm.emit_add_x_sp_imm(X3, regs_bytes + 8); // x3 = &callee_deopt_pc
+                asm.emit_mov_i64(X12, nc.entry_ptr as i64);
+                asm.emit_blr(X12);
+                // Unconditionally balance SP and reload fuel before checking status.
+                asm.emit_ldr_x(X10, SP, out_slot);
+                asm.emit_add_sp_imm(frame_bytes);
+                asm.emit_ldr_x(X9, X20, 0);
+                let deopt_idx = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: deopt_idx,
+                    branch_kind: PatchKind::Cbnz(X0),
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                });
+                asm.emit_str_x(X10, X19, dst.0);
+            }
             Instruction::Ret { value } => {
                 asm.emit_ldr_x(X10, X19, value.0);
+                asm.emit_str_x(X10, X21, 0);
+                asm.emit_str_x(X9, X20, 0);
+                asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
+                let ep_idx = asm.pos();
+                asm.emit(0);
+                epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+            }
+            Instruction::RetV => {
+                asm.emit_movz_x(X10, 0, 0);
                 asm.emit_str_x(X10, X21, 0);
                 asm.emit_str_x(X9, X20, 0);
                 asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);

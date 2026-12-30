@@ -153,6 +153,12 @@ impl InterpreterImage {
         }
         if self.verified_functions != 0 {
             vm.state.transient.admit(&vm.state.module, self.verified_functions);
+            if vm.state.config.jit_policy == crate::jit::JitPolicy::AllowNative
+                && !vm.state.module.typed_facts.is_empty()
+            {
+                vm.state.baseline_jit =
+                    Some(Box::new(crate::jit::JitCache::new(self.verified_functions)));
+            }
         }
         Ok(vm)
     }

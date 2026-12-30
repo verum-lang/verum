@@ -3,31 +3,38 @@
 //!
 //! Design boundaries (matching T6607 acceptance criteria):
 //! - Zero external compiler/JIT dependencies (no Cranelift, no embedded LLVM).
-//! - Default-OFF (`JitPolicy::Disabled`); explicit opt-in required.
+//! - Default-OFF (`JitPolicy::Disabled`); explicit opt-in required
+//!   (`VERUM_BASELINE_JIT=1` or explicit `InterpreterConfig::jit_policy`).
 //! - Consumes ONLY verified [`TypedExecutionFacts`] + canonical VBC bytecode
-//!   decoding via [`verify_scalar_region`].
+//!   decoding via [`verify_scalar_region_with_callees`].
 //! - Explicit inputs, exits, backedge fuel budget, exact recoverable VBC PC
 //!   maps, W^X host permission enforcement, deterministic `munmap` on `Drop`,
-//!   and portable Tier-0 interpreter fallback on rejection or denied permission.
+//!   and lossless Tier-0 interpreter fallback/deopt on rejection or cold ops.
 
 pub mod aarch64;
 pub mod exec_mem;
 pub mod verify;
 
 use crate::instruction::Reg;
-use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult};
+use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult, InterpreterState};
 use crate::module::{FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, ValueRep};
 use crate::value::Value;
 use aarch64::{
-    EmittedAArch64, PcMapEntry, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED,
-    STATUS_NORMAL_RETURN, emit_aarch64,
+    EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
+    STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, emit_aarch64,
 };
 use exec_mem::{ExecCodeBuffer, ExecMemError};
 use std::sync::Arc;
 use std::time::Instant;
-use verify::{JitRejectReason, ScalarSlotKind, VerifiedScalarRegion, verify_scalar_region};
+use verify::{
+    JitRejectReason, ScalarSlotKind, VerifiedNativeCall, VerifiedScalarRegion,
+    verify_scalar_region_with_callees,
+};
 use verum_common::{List, Text};
+
+/// Maximum call-graph compilation nesting depth for direct native scalar calls.
+const MAX_CALLEE_COMPILE_DEPTH: usize = 4;
 
 /// Execution policy controlling whether native JIT compilation is permitted.
 /// Always defaults to [`JitPolicy::Disabled`] — never default-on.
@@ -65,20 +72,18 @@ impl std::error::Error for JitCompileError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeExit {
     /// Function returned normally with an unboxed scalar result.
-    Returned {
-        value: i64,
-        remaining_fuel: u64,
-    },
+    Returned { value: i64, remaining_fuel: u64 },
     /// Backedge fuel hit zero at exact recoverable `vbc_pc` with full live
     /// register snapshot ready for Tier-0 resumption.
-    FuelExhausted {
-        vbc_pc: u32,
-        regs: List<i64>,
-    },
+    FuelExhausted { vbc_pc: u32, regs: List<i64> },
     /// Division or remainder by zero at exact recoverable `vbc_pc`.
-    DivisionByZero {
+    DivisionByZero { vbc_pc: u32, regs: List<i64> },
+    /// Cold exit to Tier-0 at an unsupported/effectful instruction (`vbc_pc`)
+    /// or non-zero status from a pure callee, with full live register snapshot.
+    DeoptToTier0 {
         vbc_pc: u32,
         regs: List<i64>,
+        remaining_fuel: u64,
     },
 }
 
@@ -121,15 +126,33 @@ impl CompiledScalarRegion {
         func_id: FunctionId,
         facts: &TypedExecutionFacts,
     ) -> Result<Self, JitCompileError> {
+        Self::compile_with_callees(policy, module, func_id, facts, false, &mut |_| None)
+    }
+
+    /// Compile with optional verified direct scalar callee resolution.
+    pub fn compile_with_callees(
+        policy: JitPolicy,
+        module: &VbcModule,
+        func_id: FunctionId,
+        facts: &TypedExecutionFacts,
+        allow_entry_cold_deopt: bool,
+        resolve_callee: &mut dyn FnMut(FunctionId) -> Option<VerifiedNativeCall>,
+    ) -> Result<Self, JitCompileError> {
         if policy != JitPolicy::AllowNative {
             return Err(JitCompileError::PolicyDisabled);
         }
         let t0 = Instant::now();
-        let region = verify_scalar_region(module, func_id, facts)
-            .map_err(JitCompileError::Rejected)?;
+        let region = verify_scalar_region_with_callees(
+            module,
+            func_id,
+            facts,
+            allow_entry_cold_deopt,
+            resolve_callee,
+        )
+        .map_err(JitCompileError::Rejected)?;
         let EmittedAArch64 { code, pc_map } = emit_aarch64(&region);
-        let buffer = ExecCodeBuffer::from_bytes(code.as_slice())
-            .map_err(JitCompileError::ExecMem)?;
+        let buffer =
+            ExecCodeBuffer::from_bytes(code.as_slice()).map_err(JitCompileError::ExecMem)?;
         let compile_ns = t0.elapsed().as_nanos() as u64;
         Ok(Self {
             region,
@@ -141,6 +164,10 @@ impl CompiledScalarRegion {
 
     pub fn region(&self) -> &VerifiedScalarRegion {
         &self.region
+    }
+
+    pub fn entry_ptr(&self) -> usize {
+        self.buffer.as_ptr() as usize
     }
 
     pub fn pc_map(&self) -> &[PcMapEntry] {
@@ -170,7 +197,9 @@ impl CompiledScalarRegion {
                 ),
             });
         }
-        let reg_count = usize::from(self.region.register_count).max(args.len()).max(1);
+        let reg_count = usize::from(self.region.register_count)
+            .max(args.len())
+            .max(1);
         let mut regs: List<i64> = List::from_elem(0i64, reg_count);
         for (i, &arg) in args.iter().enumerate() {
             regs[i] = arg;
@@ -206,12 +235,284 @@ impl CompiledScalarRegion {
                 vbc_pc: deopt_pc,
                 regs,
             }),
+            STATUS_DEOPT_TO_TIER0 => Ok(NativeExit::DeoptToTier0 {
+                vbc_pc: deopt_pc,
+                regs,
+                remaining_fuel: rem_fuel,
+            }),
             other => Err(InterpreterError::InvalidBytecode {
                 pc: deopt_pc as usize,
                 message: format!("unexpected JIT exit status {other}"),
             }),
         }
     }
+}
+
+enum JitSlot {
+    Unseen,
+    Compiling,
+    Compiled(Box<CompiledScalarRegion>),
+    Rejected,
+}
+
+/// Per-image W^X code cache owned by [`InterpreterState`] when opted into
+/// `JitPolicy::AllowNative`. Dropping `JitCache` (or replacing the image)
+/// deterministically unmaps every compiled region.
+pub struct JitCache {
+    verified_functions: usize,
+    slots: List<JitSlot>,
+}
+
+impl JitCache {
+    pub fn new(verified_functions: usize) -> Self {
+        let mut slots = List::with_capacity(verified_functions);
+        for _ in 0..verified_functions {
+            slots.push(JitSlot::Unseen);
+        }
+        Self {
+            verified_functions,
+            slots,
+        }
+    }
+
+    pub fn verified_functions(&self) -> usize {
+        self.verified_functions
+    }
+
+    /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
+    /// levels of verified pure-scalar callees), caching the result permanently
+    /// for this image.
+    pub fn get_or_compile(
+        &mut self,
+        module: &VbcModule,
+        func_id: FunctionId,
+    ) -> Option<&CompiledScalarRegion> {
+        let idx = func_id.0 as usize;
+        if idx >= self.verified_functions {
+            return None;
+        }
+        if matches!(self.slots[idx], JitSlot::Unseen) {
+            self.compile_slot(module, func_id, 0);
+        }
+        match &self.slots[idx] {
+            JitSlot::Compiled(region) => Some(region.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn compile_callee(
+        &mut self,
+        module: &VbcModule,
+        callee_id: FunctionId,
+        depth: usize,
+    ) -> Option<VerifiedNativeCall> {
+        if depth > MAX_CALLEE_COMPILE_DEPTH {
+            return None;
+        }
+        let idx = callee_id.0 as usize;
+        if idx >= self.verified_functions {
+            return None;
+        }
+        if matches!(self.slots[idx], JitSlot::Unseen) {
+            self.compile_slot(module, callee_id, depth);
+        }
+        match &self.slots[idx] {
+            JitSlot::Compiled(region) => {
+                let r = region.region();
+                if r.has_deopt_ops || r.returns_unit {
+                    return None;
+                }
+                Some(VerifiedNativeCall {
+                    entry_ptr: region.entry_ptr(),
+                    callee_reg_count: r.register_count,
+                    callee_return_kind: r.return_slot_kind(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_slot(&mut self, module: &VbcModule, func_id: FunctionId, depth: usize) {
+        let idx = func_id.0 as usize;
+        if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Unseen) {
+            return;
+        }
+        self.slots[idx] = JitSlot::Compiling;
+        let compiled = CompiledScalarRegion::compile_with_callees(
+            JitPolicy::AllowNative,
+            module,
+            func_id,
+            &module.typed_facts,
+            depth == 0,
+            &mut |callee_id| self.compile_callee(module, callee_id, depth + 1),
+        );
+        self.slots[idx] = match compiled {
+            Ok(region) => JitSlot::Compiled(Box::new(region)),
+            Err(_) => JitSlot::Rejected,
+        };
+    }
+}
+
+/// Outcome of attempting to run the live top frame through the opt-in baseline JIT.
+pub(crate) enum LiveJitStep {
+    /// Function not eligible or argument unboxing bailed — proceed with Tier-0.
+    Skipped,
+    /// Native execution completed the function and produced its return `Value`.
+    ReturnedValue(Value),
+    /// Native execution exited early (`FuelExhausted`, `DivisionByZero`, or
+    /// `DeoptToTier0`) after materializing all live scalar registers and exact
+    /// `vbc_pc` onto the active Tier-0 frame.
+    Deopted,
+}
+
+fn unbox_arg(val: Value, rep: ValueRep) -> Option<i64> {
+    match rep {
+        ValueRep::UnboxedI64 => (val.is_int() && !val.is_boxed_i128()).then(|| val.as_i64()),
+        ValueRep::UnboxedF64 => val.is_float().then(|| val.as_f64().to_bits() as i64),
+        ValueRep::UnboxedBool => val.is_bool().then(|| i64::from(val.as_bool())),
+        _ => None,
+    }
+}
+
+fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
+    match kind {
+        ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
+        ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
+        ScalarSlotKind::Unit => Ok(Value::unit()),
+        ScalarSlotKind::Int | ScalarSlotKind::Unknown => Ok(Value::try_from_i64(raw)?),
+    }
+}
+
+fn box_return_value(raw: i64, region: &VerifiedScalarRegion) -> InterpreterResult<Value> {
+    if region.returns_unit {
+        return Ok(Value::unit());
+    }
+    match region.return_rep {
+        ValueRep::UnboxedI64 => Ok(Value::try_from_i64(raw)?),
+        ValueRep::UnboxedF64 => Ok(Value::from_f64(f64::from_bits(raw as u64))),
+        ValueRep::UnboxedBool => Ok(Value::from_bool(raw != 0)),
+        _ => Ok(Value::unit()),
+    }
+}
+
+/// Attempt to execute the freshly validated top frame `(func_id, pc == 0)` via
+/// the Verum-owned baseline JIT, materializing registers/PC back onto the live
+/// [`InterpreterState`] losslessly on any deopt exit.
+pub(crate) fn try_execute_live_frame(
+    state: &mut InterpreterState,
+    func_id: FunctionId,
+    max_instructions: u64,
+    timeout_deadline: Option<Instant>,
+) -> InterpreterResult<LiveJitStep> {
+    let Some(frame) = state.call_stack.current() else {
+        return Ok(LiveJitStep::Skipped);
+    };
+    if frame.operand_end != u32::MAX {
+        return Ok(LiveJitStep::Skipped);
+    }
+    let reg_base = frame.reg_base;
+    let frame_reg_count = frame.reg_count;
+
+    // Temporarily move `baseline_jit` out of `state` to avoid aliasing borrows
+    // while reading `state.module` and `state.registers`.
+    let Some(mut cache) = state.baseline_jit.take() else {
+        return Ok(LiveJitStep::Skipped);
+    };
+
+    let step_result = (|| -> InterpreterResult<LiveJitStep> {
+        let Some(compiled) = cache.get_or_compile(&state.module, func_id) else {
+            return Ok(LiveJitStep::Skipped);
+        };
+        let region = compiled.region();
+        if region.register_count > frame_reg_count {
+            return Ok(LiveJitStep::Skipped);
+        }
+
+        // Unbox live argument registers according to verified `TypedExecutionFacts`.
+        let mut args: List<i64> = List::with_capacity(region.param_count);
+        for (idx, &rep) in region.param_reps.iter().enumerate() {
+            let val = state.registers.get(reg_base, Reg(idx as u16));
+            let Some(raw) = unbox_arg(val, rep) else {
+                return Ok(LiveJitStep::Skipped);
+            };
+            args.push(raw);
+        }
+
+        // Compute conservative backedge fuel respecting `max_instructions`,
+        // cooperative cancellation, and wall-clock timeout.
+        let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
+            65_536
+        } else {
+            10_000_000
+        };
+        if max_instructions > 0 {
+            let remaining = max_instructions.saturating_sub(state.global_instruction_count);
+            let per_iter = (region.instructions.len() as u64).max(1);
+            let capped = remaining / per_iter;
+            if capped == 0 {
+                return Ok(LiveJitStep::Skipped);
+            }
+            fuel = fuel.min(capped);
+        }
+
+        match compiled.execute(args.as_slice(), fuel)? {
+            NativeExit::Returned {
+                value,
+                remaining_fuel,
+            } => {
+                state.global_instruction_count = state
+                    .global_instruction_count
+                    .saturating_add(fuel.saturating_sub(remaining_fuel));
+                let boxed = box_return_value(value, region)?;
+                Ok(LiveJitStep::ReturnedValue(boxed))
+            }
+            NativeExit::DeoptToTier0 {
+                vbc_pc,
+                regs,
+                remaining_fuel,
+            } => {
+                state.global_instruction_count = state
+                    .global_instruction_count
+                    .saturating_add(fuel.saturating_sub(remaining_fuel));
+                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                state.call_stack.set_pc(vbc_pc);
+                Ok(LiveJitStep::Deopted)
+            }
+            NativeExit::FuelExhausted { vbc_pc, regs } => {
+                state.global_instruction_count = state.global_instruction_count.saturating_add(fuel);
+                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                state.call_stack.set_pc(vbc_pc);
+                Ok(LiveJitStep::Deopted)
+            }
+            NativeExit::DivisionByZero { vbc_pc, regs } => {
+                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                state.call_stack.set_pc(vbc_pc);
+                Ok(LiveJitStep::Deopted)
+            }
+        }
+    })();
+
+    state.baseline_jit = Some(cache);
+    step_result
+}
+
+fn materialize_live_regs(
+    state: &mut InterpreterState,
+    reg_base: u32,
+    frame_reg_count: u16,
+    regs: &[i64],
+    slot_kinds: &[ScalarSlotKind],
+) -> InterpreterResult<()> {
+    for (i, &raw) in regs.iter().enumerate().take(usize::from(frame_reg_count)) {
+        let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
+        if kind == ScalarSlotKind::Unknown {
+            // Never clobber registers untouched by the verified scalar region.
+            continue;
+        }
+        let boxed = box_slot_value(raw, kind)?;
+        state.registers.set(reg_base, Reg(i as u16), boxed);
+    }
+    Ok(())
 }
 
 /// Resume a deoptimized scalar frame from exact `(vbc_pc, regs)` inside the
@@ -226,7 +527,7 @@ pub fn resume_in_tier0(
 }
 
 /// Resume a deoptimized scalar frame using exact per-slot [`ScalarSlotKind`]s
-/// (`Int`, `Float`, `Bool`) so IEEE-754 doubles marshal losslessly into Tier-0.
+/// (`Int`, `Float`, `Bool`, `Unit`) so IEEE-754 doubles marshal losslessly into Tier-0.
 pub fn resume_typed_in_tier0(
     module: Arc<VbcModule>,
     func_id: FunctionId,
@@ -254,11 +555,7 @@ pub fn resume_typed_in_tier0(
         .push_frame(func_id, reg_count, reg_base, Reg(0))?;
     for (i, &val) in regs.iter().enumerate().take(usize::from(reg_count)) {
         let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Int);
-        let boxed = match kind {
-            ScalarSlotKind::Float => Value::from_f64(f64::from_bits(val as u64)),
-            ScalarSlotKind::Bool => Value::from_bool(val != 0),
-            ScalarSlotKind::Int | ScalarSlotKind::Unknown => Value::try_from_i64(val)?,
-        };
+        let boxed = box_slot_value(val, kind)?;
         vm.state.registers.set(reg_base, Reg(i as u16), boxed);
     }
     vm.state.set_pc(vbc_pc);
@@ -319,7 +616,7 @@ pub fn execute_tier0_with_args(
     vm.state
         .call_stack
         .push_frame(func_id, reg_count, reg_base, Reg(0))?;
-    for (i, &arg) in args.iter().enumerate().take(usize::from(reg_count)) {
+    for (i, &arg) in args.iter().enumerate() {
         vm.state
             .registers
             .set(reg_base, Reg(i as u16), Value::try_from_i64(arg)?);
@@ -327,11 +624,13 @@ pub fn execute_tier0_with_args(
     crate::interpreter::dispatch_loop_table(&mut vm.state)
 }
 
-/// Convert a native scalar exit value back into a VBC [`Value`] using `return_rep`.
-pub fn native_result_to_value(val: i64, rep: ValueRep) -> InterpreterResult<Value> {
+/// Convert a raw 64-bit native JIT return word back into a Verum [`Value`]
+/// according to the function's verified [`ValueRep`].
+pub fn native_result_to_value(raw: i64, rep: ValueRep) -> InterpreterResult<Value> {
     match rep {
-        ValueRep::UnboxedBool => Ok(Value::from_bool(val != 0)),
-        ValueRep::UnboxedF64 => Ok(Value::from_f64(f64::from_bits(val as u64))),
-        _ => Ok(Value::try_from_i64(val)?),
+        ValueRep::UnboxedF64 => Ok(Value::from_f64(f64::from_bits(raw as u64))),
+        ValueRep::UnboxedBool => Ok(Value::from_bool(raw != 0)),
+        ValueRep::UnboxedI64 => Ok(Value::try_from_i64(raw)?),
+        _ => Ok(Value::unit()),
     }
 }

@@ -841,3 +841,207 @@ fn oscillator_binary64_kernel_exact_parity_fuel_deopt_and_nan_compares() {
         ));
     }
 }
+
+#[test]
+fn live_interpreter_runs_loadk_drop_typed_cold_deopt_and_multilevel_native_calls() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::{BinaryFloatOp, FloatToIntMode, RegRange};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::module::Constant;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    let mut module = VbcModule::new("jit_live_e2e".to_string());
+    let c_limit = module.add_constant(Constant::Int(1000)).0;
+    let c_step = module.add_constant(Constant::Float(0.25)).0;
+    let c_mod = module.add_constant(Constant::Int(1_000_003)).0;
+
+    // f0: trim(x: Int) -> Int  (if x > 500 { x - 7 } else { x + 3 })
+    let trim_body = vec![
+        I::LoadI { dst: Reg(1), value: 500 },
+        I::CmpI { op: CompareOp::Gt, dst: Reg(2), a: Reg(0), b: Reg(1) },
+        I::JmpNot { cond: Reg(2), offset: 4 },
+        I::LoadI { dst: Reg(3), value: 7 },
+        I::BinaryI { op: BinaryIntOp::Sub, dst: Reg(4), a: Reg(0), b: Reg(3) },
+        I::Jmp { offset: 3 },
+        I::LoadI { dst: Reg(3), value: 3 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(0), b: Reg(3) },
+        I::DropTyped { src: Reg(3), type_ref: TypeRef::Concrete(TypeId::INT) },
+        I::CloneTyped { dst: Reg(5), src: Reg(4), type_ref: TypeRef::Concrete(TypeId::INT) },
+        I::Ret { value: Reg(5) },
+    ];
+    let f0_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&trim_body, &mut module.bytecode);
+    let f0_len = module.bytecode.len() as u32 - f0_off;
+    let mut f0 = FunctionDescriptor::new(module.intern_string("trim"));
+    f0.id = FunctionId(0);
+    f0.params.push(ParamDescriptor { type_ref: TypeRef::Concrete(TypeId::INT), ..Default::default() });
+    f0.return_type = TypeRef::Concrete(TypeId::INT);
+    f0.register_count = 6;
+    f0.bytecode_offset = f0_off;
+    f0.bytecode_length = f0_len;
+    module.add_function(f0);
+
+    // f1: reading(sample: Int) -> Int  (calls trim twice and reduces mod 1_000_003)
+    let reading_body = vec![
+        I::Call { dst: Reg(1), func_id: 0, args: RegRange { start: Reg(0), count: 1 } },
+        I::LoadI { dst: Reg(2), value: 11 },
+        I::BinaryI { op: BinaryIntOp::Mul, dst: Reg(3), a: Reg(1), b: Reg(2) },
+        I::Call { dst: Reg(4), func_id: 0, args: RegRange { start: Reg(3), count: 1 } },
+        I::LoadK { dst: Reg(5), const_id: c_mod },
+        I::BinaryI { op: BinaryIntOp::Mod, dst: Reg(6), a: Reg(4), b: Reg(5) },
+        I::Ret { value: Reg(6) },
+    ];
+    let f1_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&reading_body, &mut module.bytecode);
+    let f1_len = module.bytecode.len() as u32 - f1_off;
+    let mut f1 = FunctionDescriptor::new(module.intern_string("reading"));
+    f1.id = FunctionId(1);
+    f1.params.push(ParamDescriptor { type_ref: TypeRef::Concrete(TypeId::INT), ..Default::default() });
+    f1.return_type = TypeRef::Concrete(TypeId::INT);
+    f1.register_count = 7;
+    f1.bytecode_offset = f1_off;
+    f1.bytecode_length = f1_len;
+    module.add_function(f1);
+
+    // f2: main_sum() -> Int  (loop 0..1000 calling reading(i) + LoadK(Float 0.25) FP work)
+    let main_body = vec![
+        I::LoadI { dst: Reg(0), value: 0 }, // total
+        I::LoadI { dst: Reg(1), value: 0 }, // i
+        I::LoadK { dst: Reg(2), const_id: c_limit }, // 1000
+        I::LoadK { dst: Reg(3), const_id: c_step }, // 0.25
+        I::LoadF { dst: Reg(4), value: 0.0 }, // acc_f
+        // loop header (idx 5):
+        I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(1), b: Reg(2) },
+        I::JmpNot { cond: Reg(5), offset: 7 }, // jump to idx 13
+        I::Call { dst: Reg(6), func_id: 1, args: RegRange { start: Reg(1), count: 1 } },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(0), b: Reg(6) },
+        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(4), a: Reg(4), b: Reg(3) },
+        I::LoadI { dst: Reg(7), value: 1 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(1), a: Reg(1), b: Reg(7) },
+        I::Jmp { offset: -7 }, // back to idx 5
+        // exit (idx 13):
+        I::LoadUnit { dst: Reg(8) },
+        I::CvtFI { mode: FloatToIntMode::Trunc, dst: Reg(9), src: Reg(4) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(0), b: Reg(9) },
+        I::Ret { value: Reg(0) },
+    ];
+    let f2_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&main_body, &mut module.bytecode);
+    let f2_len = module.bytecode.len() as u32 - f2_off;
+    let mut f2 = FunctionDescriptor::new(module.intern_string("main_sum"));
+    f2.id = FunctionId(2);
+    f2.return_type = TypeRef::Concrete(TypeId::INT);
+    f2.register_count = 10;
+    f2.bytecode_offset = f2_off;
+    f2.bytecode_length = f2_len;
+    module.add_function(f2);
+
+    // f3: div_callee(x: Int) -> Int (divides 100 / x — triggers DivByZero on x == 0)
+    let div_body = vec![
+        I::LoadI { dst: Reg(1), value: 100 },
+        I::BinaryI { op: BinaryIntOp::Div, dst: Reg(2), a: Reg(1), b: Reg(0) },
+        I::Ret { value: Reg(2) },
+    ];
+    let f3_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&div_body, &mut module.bytecode);
+    let f3_len = module.bytecode.len() as u32 - f3_off;
+    let mut f3 = FunctionDescriptor::new(module.intern_string("div_callee"));
+    f3.id = FunctionId(3);
+    f3.params.push(ParamDescriptor { type_ref: TypeRef::Concrete(TypeId::INT), ..Default::default() });
+    f3.return_type = TypeRef::Concrete(TypeId::INT);
+    f3.register_count = 3;
+    f3.bytecode_offset = f3_off;
+    f3.bytecode_length = f3_len;
+    module.add_function(f3);
+
+    // f4: caller_div(x: Int) -> Int (calls div_callee via native BLR; on 0 must deopt & raise DivisionByZero)
+    let caller_div_body = vec![
+        I::Call { dst: Reg(1), func_id: 3, args: RegRange { start: Reg(0), count: 1 } },
+        I::Ret { value: Reg(1) },
+    ];
+    let f4_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&caller_div_body, &mut module.bytecode);
+    let f4_len = module.bytecode.len() as u32 - f4_off;
+    let mut f4 = FunctionDescriptor::new(module.intern_string("caller_div"));
+    f4.id = FunctionId(4);
+    f4.params.push(ParamDescriptor { type_ref: TypeRef::Concrete(TypeId::INT), ..Default::default() });
+    f4.return_type = TypeRef::Concrete(TypeId::INT);
+    f4.register_count = 2;
+    f4.bytecode_offset = f4_off;
+    f4.bytecode_length = f4_len;
+    module.add_function(f4);
+
+    // f5: main_with_cold_deopt() -> () (loop 0..500, then DebugPrint -> cold DeoptToTier0, then RetV)
+    let deopt_body = vec![
+        I::LoadI { dst: Reg(0), value: 0 },
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::LoadI { dst: Reg(2), value: 500 },
+        // idx 3:
+        I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(1), b: Reg(2) },
+        I::JmpNot { cond: Reg(3), offset: 4 }, // -> idx 8
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(0), b: Reg(1) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) },
+        I::Jmp { offset: -4 }, // -> idx 3
+        // idx 8:
+        I::LoadUnit { dst: Reg(4) },
+        I::DebugPrint { value: Reg(0) },
+        I::RetV,
+    ];
+    let f5_off = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&deopt_body, &mut module.bytecode);
+    let f5_len = module.bytecode.len() as u32 - f5_off;
+    let mut f5 = FunctionDescriptor::new(module.intern_string("main_with_cold_deopt"));
+    f5.id = FunctionId(5);
+    f5.return_type = TypeRef::Concrete(TypeId::UNIT);
+    f5.register_count = 5;
+    f5.bytecode_offset = f5_off;
+    f5.bytecode_length = f5_len;
+    module.add_function(f5);
+
+    // Derive verified VBTF v1 facts and round-trip through strict VEX1 decode_cache!
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let vex1 = serialize_interpreter_cache(&mut module).expect("serialize VEX1 with VBTF");
+
+    let run_with_policy = |policy: JitPolicy, fid: FunctionId, arg: Option<i64>| {
+        let mut image = InterpreterImage::decode_cache(&vex1).expect("strict VEX1 decode");
+        image.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        let mut vm = image.instantiate(cfg).expect("instantiate");
+        if let Some(a) = arg {
+            let rc = vm.state.module.get_function(fid).unwrap().register_count;
+            let base = vm.state.registers.try_push_frame(rc).unwrap();
+            vm.state.call_stack.push_frame(fid, rc, base, Reg(0)).unwrap();
+            vm.state.registers.set(base, Reg(0), verum_vbc::value::Value::from_i64(a));
+            let res = verum_vbc::interpreter::dispatch_loop_table(&mut vm.state);
+            (res, vm.state.stdout_buffer.clone())
+        } else {
+            let res = vm.execute_function(fid);
+            (res, vm.state.stdout_buffer.clone())
+        }
+    };
+
+    // 1. Multi-level native calls + LoadK int/float + DropTyped/CloneTyped parity.
+    let (t0_sum, _) = run_with_policy(JitPolicy::Disabled, FunctionId(2), None);
+    let (jit_sum, _) = run_with_policy(JitPolicy::AllowNative, FunctionId(2), None);
+    assert_eq!(jit_sum.unwrap().as_i64(), t0_sum.unwrap().as_i64());
+
+    // 2. Native BLR callee normal return + exact DivisionByZero deopt-to-Tier0 parity.
+    let (t0_ok, _) = run_with_policy(JitPolicy::Disabled, FunctionId(4), Some(4));
+    let (jit_ok, _) = run_with_policy(JitPolicy::AllowNative, FunctionId(4), Some(4));
+    assert_eq!(jit_ok.unwrap().as_i64(), t0_ok.unwrap().as_i64());
+    assert_eq!(run_with_policy(JitPolicy::AllowNative, FunctionId(4), Some(4)).0.unwrap().as_i64(), 25);
+
+    let (t0_div0, _) = run_with_policy(JitPolicy::Disabled, FunctionId(4), Some(0));
+    let (jit_div0, _) = run_with_policy(JitPolicy::AllowNative, FunctionId(4), Some(0));
+    assert!(matches!(t0_div0, Err(InterpreterError::DivisionByZero)));
+    assert!(matches!(jit_div0, Err(InterpreterError::DivisionByZero)));
+
+    // 3. Scalar loop followed by cold DebugPrint deopt + RetV (divisors/oscillator shape).
+    let (t0_deopt, t0_out) = run_with_policy(JitPolicy::Disabled, FunctionId(5), None);
+    let (jit_deopt, jit_out) = run_with_policy(JitPolicy::AllowNative, FunctionId(5), None);
+    assert!(t0_deopt.unwrap().is_unit());
+    assert!(jit_deopt.unwrap().is_unit());
+    assert_eq!(jit_out, t0_out);
+}

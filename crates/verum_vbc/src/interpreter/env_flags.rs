@@ -37,6 +37,7 @@ macro_rules! interpreter_flags {
 }
 
 interpreter_flags! {
+    BaselineJit => "VERUM_BASELINE_JIT",
     CbgrLegacyAlloc => "VERUM_CBGR_LEGACY_ALLOC",
     DebugFs => "VERUM_DEBUG_FS",
     DisableUnitDynDispatch => "VERUM_DISABLE_UNIT_DYN_DISPATCH",

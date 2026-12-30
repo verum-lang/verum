@@ -554,6 +554,9 @@ pub struct InterpreterState {
     /// Cold side-slot for the 1-byte `DispatchStatus` return channel (T6604).
     pub(super) dispatch_return: super::dispatch_table::return_channel::DispatchReturnSlot,
 
+    /// Opt-in Verum-owned baseline JIT code cache (`None` when `JitPolicy::Disabled`, T6607).
+    pub(crate) baseline_jit: Option<Box<crate::jit::JitCache>>,
+
     /// Opt-in non-moving safepoint sweep threshold (`0` = disabled, T6606).
     /// When `> 0`, the periodic safepoint triggers an exact root sweep once
     /// `heap.object_count() >= safepoint_next_threshold` and grows the next
@@ -2819,6 +2822,10 @@ pub struct InterpreterConfig {
 
     /// Heap growth policy: "adaptive" (default), "aggressive", "conservative".
     pub heap_policy: String,
+
+    /// Opt-in baseline JIT execution policy (T6607). Defaults to
+    /// [`crate::jit::JitPolicy::Disabled`] unless `VERUM_BASELINE_JIT=1`.
+    pub jit_policy: crate::jit::JitPolicy,
 }
 
 impl Default for InterpreterConfig {
@@ -2852,6 +2859,11 @@ impl Default for InterpreterConfig {
             nurseries_enabled: true,
             task_stack_size: 0,
             heap_policy: "adaptive".to_string(),
+            jit_policy: if super::env_flags::get(super::env_flags::Flag::BaselineJit) == Some("1") {
+                crate::jit::JitPolicy::AllowNative
+            } else {
+                crate::jit::JitPolicy::Disabled
+            },
         }
     }
 }
@@ -3104,6 +3116,7 @@ impl InterpreterState {
             linked_bodies_epoch: 0,
             bc_cache: ActiveBytecodeCache::default(),
             dispatch_return: Default::default(),
+            baseline_jit: None,
             safepoint_base_threshold: super::roots::env_safepoint_threshold(),
             safepoint_next_threshold: super::roots::env_safepoint_threshold(),
             conventions: Default::default(),
@@ -3294,6 +3307,7 @@ impl InterpreterState {
         self.rebuild_names();
         self.linked_bodies = None;
         self.linked_bodies_epoch = self.linked_bodies_epoch.wrapping_add(1);
+        self.baseline_jit = None;
         self.clear_resolution();
         self.transient = Default::default();
         self.typed_call = None;
