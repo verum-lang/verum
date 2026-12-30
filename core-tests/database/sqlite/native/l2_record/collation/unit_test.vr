@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/l2_record/collation/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.collation — BINARY,
+// NOCASE, and RTRIM comparators plus CollationRegistry lookup and built-ins.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, collation
+
+mount core.base.ordering.Ordering;
+mount core.database.sqlite.native.l2_record.collation.{
+    binary_cmp, nocase_cmp, rtrim_cmp, collation_registry_new,
+};
+
+@test
+fn test_sqlite_l2_collation_comparators_and_registry() {
+    assert(binary_cmp("abc", "abc") is Ordering.Equal);
+    assert(binary_cmp("ABC", "abc") is Ordering.Less);
+    assert(binary_cmp("z", "a") is Ordering.Greater);
+
+    assert(nocase_cmp("Hello", "hElLo") is Ordering.Equal);
+    assert(nocase_cmp("alpha", "BETA") is Ordering.Less);
+
+    assert(rtrim_cmp("verum   ", "verum") is Ordering.Equal);
+    assert(rtrim_cmp("  verum", "verum") is Ordering.Less);
+
+    let reg = collation_registry_new();
+    assert(reg.len() >= 3);
+    assert(reg.find("BINARY"));
+    assert(reg.find("NOCASE"));
+    assert(reg.find("RTRIM"));
+    assert(!reg.find("NONEXISTENT_COLL"));
+    assert(reg.user_fn_for("BINARY").is_none());
+}

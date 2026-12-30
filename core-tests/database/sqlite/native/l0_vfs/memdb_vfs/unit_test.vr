@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/memdb_vfs/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.memdb_vfs — in-memory VFS
+// open, write, read, size, truncate, sync, lock/unlock, and close.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, memdb
+
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{sync_default, LockKind};
+mount core.database.sqlite.native.l0_vfs.memdb_vfs.{
+    open_memory_rwc, memdb_size, memdb_write, memdb_read,
+    memdb_truncate, memdb_sync, memdb_lock, memdb_unlock, memdb_close,
+};
+
+@test
+fn test_sqlite_memdb_vfs_write_read_truncate_and_lock() {
+    let mut f = open_memory_rwc("test_memdb").unwrap();
+    assert_eq(memdb_size(&f).unwrap(), 0);
+
+    let payload: [Byte; 8] = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8];
+    memdb_write(&mut f, &payload[..], 0).unwrap();
+    assert_eq(memdb_size(&f).unwrap(), 8);
+
+    let mut buf: List<Byte> = [0_u8; 8].to_list();
+    memdb_read(&f, &mut buf, 0).unwrap();
+    assert_eq(buf[0], 1_u8);
+    assert_eq(buf[7], 8_u8);
+
+    memdb_truncate(&mut f, 4).unwrap();
+    assert_eq(memdb_size(&f).unwrap(), 4);
+
+    memdb_sync(&f, sync_default()).unwrap();
+    memdb_lock(&mut f, LockKind.Shared).unwrap();
+    memdb_unlock(&mut f, LockKind.Unlocked).unwrap();
+    memdb_close(&mut f).unwrap();
+}

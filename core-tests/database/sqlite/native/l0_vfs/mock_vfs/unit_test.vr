@@ -1,0 +1,52 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/mock_vfs/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.mock_vfs — deterministic
+// fault-injection VFS open/write/read/sync/truncate, disk-full enforcement,
+// crash-after-fsync fault injection, and power_cycle counter reset.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, mock, dst
+
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{flags_rwc, sync_full};
+mount core.database.sqlite.native.l0_vfs.mock_vfs.{
+    faults_default, mock_vfs_new, mock_open, mock_write, mock_read,
+    mock_sync, mock_size, mock_truncate, mock_close,
+};
+
+@test
+fn test_sqlite_mock_vfs_io_disk_full_and_fsync_faults() {
+    let _f = faults_default();
+    let mut vfs = mock_vfs_new();
+    assert_eq(vfs.num_blobs(), 0);
+
+    let mut file = mock_open(&mut vfs, "main.db", flags_rwc()).unwrap();
+    assert_eq(vfs.num_blobs(), 1);
+
+    let page: [Byte; 4] = [0xaa_u8, 0xbb_u8, 0xcc_u8, 0xdd_u8];
+    mock_write(&mut vfs, &mut file, &page[..], 0).unwrap();
+    mock_sync(&mut vfs, &mut file, sync_full()).unwrap();
+    assert_eq(mock_size(&vfs, &file).unwrap(), 4);
+
+    let mut out: List<Byte> = [0_u8; 4].to_list();
+    mock_read(&vfs, &file, &mut out, 0).unwrap();
+    assert_eq(out[0], 0xaa_u8);
+    assert_eq(out[3], 0xdd_u8);
+
+    // Disk-full cap rejects writes exceeding capacity.
+    vfs.set_disk_full_after(4);
+    let extra: [Byte; 4] = [0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8];
+    assert(mock_write(&mut vfs, &mut file, &extra[..], 4).is_err());
+
+    // Power-cycle resets sync counter; crash-after-1-fsync succeeds on sync #1 and fails on sync #2.
+    vfs.power_cycle();
+    vfs.inject_crash_after_fsync(1);
+    assert(mock_sync(&mut vfs, &file, sync_full()).is_ok());
+    assert(mock_sync(&mut vfs, &file, sync_full()).is_err());
+
+    mock_truncate(&mut vfs, &mut file, 2).unwrap();
+    assert_eq(mock_size(&vfs, &file).unwrap(), 2);
+    mock_close(&mut file).unwrap();
+}

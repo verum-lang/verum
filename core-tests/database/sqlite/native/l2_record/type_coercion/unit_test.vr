@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/l2_record/type_coercion/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.type_coercion —
+// ValueClass classification, numeric string predicates, checked integer/float
+// parsing, and SQLite column-affinity coercion rules.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, coercion
+
+mount core.database.sqlite.native.l2_record.affinity.Affinity;
+mount core.database.sqlite.native.l2_record.type_coercion.{
+    CoercionSqliteApiValue, ValueClass, classify,
+    looks_int, looks_real, coerce,
+    parse_int64, parse_int64_checked, parse_float64,
+};
+
+@test
+fn test_sqlite_l2_type_coercion_and_parsers() {
+    assert(classify(&CoercionSqliteApiValue.VNull) is ValueClass.Null);
+    assert(classify(&CoercionSqliteApiValue.VInt(42_i64)) is ValueClass.Int64Class);
+    assert(classify(&CoercionSqliteApiValue.VText("hi")) is ValueClass.TextClass);
+
+    assert(looks_int("12345"));
+    assert(looks_int("-99"));
+    assert(!looks_int("12.5"));
+    assert(!looks_int("abc"));
+
+    assert(looks_real("3.14"));
+    assert(looks_real("1e5"));
+    assert(!looks_real("hello"));
+
+    assert_eq(parse_int64("42"), 42_i64);
+    assert_eq(parse_int64_checked("-100"), Maybe.Some(-100_i64));
+    // Over-19-digit integer string overflows Int64 and returns None (triggers REAL fallback).
+    assert(parse_int64_checked("99999999999999999999").is_none());
+    let f = parse_float64("2.5");
+    assert(f > 2.49_f64 && f < 2.51_f64);
+
+    // Coercing numeric text under Integer affinity yields VInt.
+    let c_int = coerce(CoercionSqliteApiValue.VText("77"), Affinity.Integer);
+    assert(classify(&c_int) is ValueClass.Int64Class);
+
+    // Non-numeric text stays Text under Integer affinity.
+    let c_keep = coerce(CoercionSqliteApiValue.VText("verum"), Affinity.Integer);
+    assert(classify(&c_keep) is ValueClass.TextClass);
+
+    // Integer under Text affinity becomes Text.
+    let c_txt = coerce(CoercionSqliteApiValue.VInt(9_i64), Affinity.Text);
+    assert(classify(&c_txt) is ValueClass.TextClass);
+}

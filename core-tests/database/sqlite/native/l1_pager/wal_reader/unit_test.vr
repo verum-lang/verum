@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/wal_reader/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.wal_reader — WAL file
+// byte-offset calculation frame_offset(frame_no, page_size).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pager, wal, reader
+
+mount core.database.sqlite.native.l1_pager.wal_reader.frame_offset;
+
+@test
+fn test_sqlite_wal_reader_frame_offset_geometry() {
+    // WAL header is 32 bytes; each frame is 24-byte frame header + page_size.
+    assert_eq(frame_offset(1, 4096), 32);
+    assert_eq(frame_offset(2, 4096), 32 + 24 + 4096);
+    assert_eq(frame_offset(3, 4096), 32 + 2 * (24 + 4096));
+    assert_eq(frame_offset(1, 512), 32);
+    assert_eq(frame_offset(2, 512), 32 + 24 + 512);
+}

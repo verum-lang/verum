@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/l2_record/strict/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.strict — SQLite 3.37+
+// STRICT table column type parsing and serial-type validation.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, strict
+
+mount core.database.sqlite.native.l2_record.record.SerialType;
+mount core.database.sqlite.native.l2_record.strict.{
+    StrictType, strict_type_from_text, strict_type_matches_serial,
+};
+
+@test
+fn test_sqlite_l2_strict_table_type_parsing_and_matching() {
+    assert(strict_type_from_text("INT").unwrap() is StrictType.Integer);
+    assert(strict_type_from_text("INTEGER").unwrap() is StrictType.Integer);
+    assert(strict_type_from_text("REAL").unwrap() is StrictType.Real);
+    assert(strict_type_from_text("TEXT").unwrap() is StrictType.Text);
+    assert(strict_type_from_text("BLOB").unwrap() is StrictType.Blob);
+    assert(strict_type_from_text("ANY").unwrap() is StrictType.Any);
+    assert(strict_type_from_text("VARCHAR(64)").is_err());
+
+    // NULL matches every STRICT column type (NOT NULL enforced separately).
+    assert(strict_type_matches_serial("id", StrictType.Integer, SerialType.StNull).is_ok());
+    assert(strict_type_matches_serial("id", StrictType.Integer, SerialType.StInt32).is_ok());
+    assert(strict_type_matches_serial("id", StrictType.Integer, SerialType.StText(5)).is_err());
+    assert(strict_type_matches_serial("score", StrictType.Real, SerialType.StReal).is_ok());
+    assert(strict_type_matches_serial("score", StrictType.Real, SerialType.StInt16).is_ok());
+    assert(strict_type_matches_serial("name", StrictType.Text, SerialType.StText(3)).is_ok());
+    assert(strict_type_matches_serial("name", StrictType.Text, SerialType.StBlob(3)).is_err());
+    assert(strict_type_matches_serial("data", StrictType.Blob, SerialType.StBlob(4)).is_ok());
+    assert(strict_type_matches_serial("meta", StrictType.Any, SerialType.StText(1)).is_ok());
+}

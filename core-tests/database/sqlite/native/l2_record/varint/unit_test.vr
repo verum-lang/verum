@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/l2_record/varint/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.varint — SQLite 1..9
+// byte Huffman-prefix varint encode, encode_into, encoded_len, and decode.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, varint
+
+mount core.database.sqlite.native.l2_record.varint.{
+    encode, encode_into, decode, encoded_len,
+};
+
+@test
+fn test_sqlite_l2_varint_roundtrip_and_lengths() {
+    let samples: List<Int64> = [
+        0_i64, 1_i64, 127_i64, 128_i64, 16383_i64, 16384_i64,
+        1_000_000_i64, 1_000_000_000_000_i64,
+    ];
+    let mut i = 0;
+    while i < samples.len() {
+        let v = samples[i];
+        let enc = encode(v);
+        assert_eq(enc.len(), encoded_len(v));
+        let (dec, consumed) = decode(enc.as_slice(), 0).unwrap();
+        assert_eq(dec, v);
+        assert_eq(consumed, enc.len());
+        i = i + 1;
+    }
+
+    let mut combined: List<Byte> = List.new();
+    let n1 = encode_into(&mut combined, 42_i64);
+    let n2 = encode_into(&mut combined, 99999_i64);
+    assert_eq(combined.len(), n1 + n2);
+    let (v1, c1) = decode(combined.as_slice(), 0).unwrap();
+    let (v2, c2) = decode(combined.as_slice(), c1).unwrap();
+    assert_eq(v1, 42_i64);
+    assert_eq(v2, 99999_i64);
+    assert_eq(c1 + c2, combined.len());
+}

@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/clock/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.clock — MockClock
+// deterministic monotonic/wall advancement, negative wall step, Timestamp
+// builders, and SystemClock monotonicity.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, clock
+
+mount core.database.sqlite.native.l0_vfs.clock.{
+    system_clock, mock_clock, mock_clock_at,
+    timestamp_monotonic, timestamp_wall,
+    timestamp_monotonic_mock, timestamp_wall_mock,
+};
+
+@test
+fn test_sqlite_vfs_mock_and_system_clocks() {
+    let mut c = mock_clock();
+    assert_eq(c.peek_mono(), 0_i64);
+    assert_eq(c.peek_wall(), 0_i64);
+
+    c.advance(1_000_000_i64);
+    assert_eq(c.peek_mono(), 1_000_000_i64);
+    assert_eq(c.peek_wall(), 1_000_000_i64);
+
+    c.advance_mono(500_i64);
+    assert_eq(c.peek_mono(), 1_000_500_i64);
+    assert_eq(c.peek_wall(), 1_000_000_i64);
+
+    // Wall clock may step backwards under NTP simulation.
+    c.advance_wall(-250_i64);
+    assert_eq(c.peek_wall(), 999_750_i64);
+
+    let seeded = mock_clock_at(10_i64, 1_735_689_600_000_000_000_i64);
+    let tm = timestamp_monotonic_mock(&seeded);
+    let tw = timestamp_wall_mock(&seeded);
+    assert(tm.is_monotonic);
+    assert_eq(tm.nanos, 10_i64);
+    assert(!tw.is_monotonic);
+    assert_eq(tw.nanos, 1_735_689_600_000_000_000_i64);
+
+    let sys = system_clock();
+    let s1 = timestamp_monotonic(&sys);
+    let s2 = timestamp_monotonic(&sys);
+    assert(s1.is_monotonic);
+    assert(s2.nanos >= s1.nanos);
+    let sw = timestamp_wall(&sys);
+    assert(!sw.is_monotonic);
+    assert(sw.nanos > 0_i64);
+}

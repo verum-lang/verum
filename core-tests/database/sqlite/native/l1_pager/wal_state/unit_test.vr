@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/wal_state/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.wal_state — WalState
+// frame append tracking, reader snapshot isolation, rollback, backfill advance,
+// and salt reset.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pager, wal, state
+
+mount core.database.sqlite.native.l1_pager.wal_state.{wal_state_new, snapshot_wal};
+
+@test
+fn test_sqlite_wal_state_append_snapshot_rollback_and_backfill() {
+    let mut st = wal_state_new(4096);
+    assert(!st.has_pending_frames());
+    assert_eq(st.pending_frame_count(), 0);
+    assert(!st.has_wal_version(1));
+    assert(st.newest_frame_for(1).is_none());
+
+    st.record_appended_frame(1, false, 0);
+    st.record_appended_frame(2, true, 2);
+    st.record_appended_frame(3, false, 0);
+    assert(st.has_pending_frames());
+    assert_eq(st.pending_frame_count(), 3);
+    assert(st.has_wal_version(1));
+    assert_eq(st.newest_frame_for(1), Maybe.Some(1));
+    assert_eq(st.newest_frame_for(2), Maybe.Some(2));
+    assert_eq(st.newest_frame_for(3), Maybe.Some(3));
+    assert_eq(st.snapshot_mx_frame(), 3);
+
+    // Snapshot captures view at frame 3 before subsequent rollback.
+    let snap = snapshot_wal(&st);
+    assert_eq(snap.newest_frame_for(3), Maybe.Some(3));
+
+    // Rolling back to frame 2 drops frame 3 while keeping frames 1 and 2.
+    st.rollback_to_frame(2);
+    assert(st.newest_frame_for(3).is_none());
+    assert_eq(st.newest_frame_for(2), Maybe.Some(2));
+    assert_eq(st.pending_frame_count(), 2);
+
+    st.advance_backfill(2);
+    assert_eq(st.pending_frame_count(), 0);
+    assert(!st.has_pending_frames());
+
+    st.reset_for_restart(0x1111_2222_u32, 0x3333_4444_u32);
+    assert(!st.has_wal_version(1));
+}

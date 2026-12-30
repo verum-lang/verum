@@ -1,0 +1,54 @@
+// =============================================================================
+// database/sqlite/native/l2_record/record/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.record — SQLite serial
+// type encode/decode, payload sizing, variable-length predicates, and full
+// record header encode/decode round-trips.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, serial_type
+
+mount core.database.sqlite.native.l2_record.record.{
+    SerialType, serial_type_encode, serial_type_decode,
+    serial_type_payload_size, serial_type_is_variable,
+    encode_record_header, decode_record_header,
+};
+
+@test
+fn test_sqlite_l2_record_serial_types_and_header_roundtrip() {
+    assert_eq(serial_type_encode(SerialType.StNull), 0_i64);
+    assert_eq(serial_type_encode(SerialType.StInt8), 1_i64);
+    assert_eq(serial_type_encode(SerialType.StReal), 7_i64);
+    assert_eq(serial_type_encode(SerialType.StZero), 8_i64);
+    assert_eq(serial_type_encode(SerialType.StOne), 9_i64);
+    assert_eq(serial_type_encode(SerialType.StBlob(4)), 20_i64);
+    assert_eq(serial_type_encode(SerialType.StText(5)), 23_i64);
+
+    assert_eq(serial_type_payload_size(SerialType.StNull), 0);
+    assert_eq(serial_type_payload_size(SerialType.StInt64), 8);
+    assert_eq(serial_type_payload_size(SerialType.StZero), 0);
+    assert_eq(serial_type_payload_size(SerialType.StText(5)), 5);
+    assert(!serial_type_is_variable(SerialType.StInt32));
+    assert(serial_type_is_variable(SerialType.StBlob(4)));
+    assert(serial_type_is_variable(SerialType.StText(5)));
+
+    // Reserved serial-type codes 10 and 11 must be rejected.
+    assert(serial_type_decode(10_i64).is_err());
+    assert(serial_type_decode(11_i64).is_err());
+    assert(serial_type_decode(0_i64).unwrap() is SerialType.StNull);
+
+    let cols: List<SerialType> = [
+        SerialType.StInt32,
+        SerialType.StText(5),
+        SerialType.StNull,
+        SerialType.StBlob(4),
+    ];
+    let hdr = encode_record_header(&cols);
+    let (decoded, hdr_len) = decode_record_header(hdr.as_slice(), 0).unwrap();
+    assert_eq(hdr_len, hdr.len());
+    assert_eq(decoded.len(), 4);
+    assert(decoded[0] is SerialType.StInt32);
+    assert(decoded[2] is SerialType.StNull);
+}

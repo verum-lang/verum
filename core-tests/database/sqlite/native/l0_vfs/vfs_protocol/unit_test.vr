@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/vfs_protocol/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.vfs_protocol — OpenFlags,
+// SyncFlags, DeviceFlags constructors, LockKind and AccessKind variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, protocol
+
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
+    flags_default, flags_rwc, flags_ro,
+    sync_default, sync_full, device_flags_default,
+    LockKind, AccessKind,
+};
+
+@test
+fn test_sqlite_vfs_protocol_flags_and_variants() {
+    let _f_def = flags_default();
+    let _f_rwc = flags_rwc();
+    let _f_ro = flags_ro();
+    let _s_def = sync_default();
+    let _s_full = sync_full();
+    let _d_def = device_flags_default();
+
+    let lk_none = LockKind.Unlocked;
+    let lk_shared = LockKind.Shared;
+    let lk_excl = LockKind.Exclusive;
+    assert(lk_none is LockKind.Unlocked);
+    assert(lk_shared is LockKind.Shared);
+    assert(lk_excl is LockKind.Exclusive);
+
+    let ak_exists = AccessKind.Exists;
+    let ak_rw = AccessKind.CanReadWrite;
+    assert(ak_exists is AccessKind.Exists);
+    assert(ak_rw is AccessKind.CanReadWrite);
+}

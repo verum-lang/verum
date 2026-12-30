@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/db_header/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.db_header — 100-byte
+// SQLite 3 header serialization/parsing round-trip, FileFormat and
+// DbHeaderTextEncoding codecs, and malformed header rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pager, db_header
+
+mount core.database.sqlite.native.l1_pager.db_header.{
+    DB_HEADER_SIZE, FileFormat, file_format_to_u8, file_format_from_u8,
+    DbHeaderTextEncoding, encoding_to_u32, encoding_from_u32,
+    default_header, serialize_header, parse_header, parse_header_from_list,
+};
+
+@test
+fn test_sqlite_db_header_roundtrip_and_codecs() {
+    assert_eq(DB_HEADER_SIZE, 100);
+
+    assert_eq(file_format_to_u8(FileFormat.LegacyJournal), 1_u8);
+    assert_eq(file_format_to_u8(FileFormat.Wal), 2_u8);
+    assert(file_format_from_u8(1_u8).unwrap() is FileFormat.LegacyJournal);
+    assert(file_format_from_u8(2_u8).unwrap() is FileFormat.Wal);
+    assert(file_format_from_u8(9_u8).is_err());
+
+    assert_eq(encoding_to_u32(DbHeaderTextEncoding.Utf8), 1_u32);
+    assert_eq(encoding_to_u32(DbHeaderTextEncoding.Utf16Le), 2_u32);
+    assert_eq(encoding_to_u32(DbHeaderTextEncoding.Utf16Be), 3_u32);
+    assert(encoding_from_u32(1_u32).unwrap() is DbHeaderTextEncoding.Utf8);
+    assert(encoding_from_u32(99_u32).is_err());
+
+    let h = default_header(4096);
+    let bytes = serialize_header(&h).unwrap();
+    assert_eq(bytes.len(), 100);
+    // "SQLite format 3\0" magic starts with 'S', 'Q', 'L'.
+    assert_eq(bytes[0], 0x53_u8);
+    assert_eq(bytes[1], 0x51_u8);
+    assert_eq(bytes[2], 0x4c_u8);
+
+    let _parsed_slice = parse_header(bytes.as_slice()).unwrap();
+    let _parsed_list = parse_header_from_list(&bytes).unwrap();
+
+    // Short / invalid magic buffers must fail cleanly.
+    let short_buf: [Byte; 16] = [0_u8; 16];
+    assert(parse_header(&short_buf[..]).is_err());
+    let zero_hdr: [Byte; 100] = [0_u8; 100];
+    assert(parse_header(&zero_hdr[..]).is_err());
+}

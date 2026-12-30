@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/l2_record/affinity/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l2_record.affinity — SQLite §3.1
+// case-insensitive type affinity inference across all five affinities.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, record, affinity
+
+mount core.database.sqlite.native.l2_record.affinity.{Affinity, infer_affinity};
+
+@test
+fn test_sqlite_record_type_affinity_inference() {
+    // Rule 1: contains "INT" -> Integer
+    assert(infer_affinity("INTEGER") is Affinity.Integer);
+    assert(infer_affinity("BigInt") is Affinity.Integer);
+    assert(infer_affinity("unsigned small int") is Affinity.Integer);
+
+    // Rule 2: contains "CHAR", "CLOB", or "TEXT" -> Text
+    assert(infer_affinity("VARCHAR(255)") is Affinity.Text);
+    assert(infer_affinity("character varying") is Affinity.Text);
+    assert(infer_affinity("CLOB") is Affinity.Text);
+    assert(infer_affinity("text") is Affinity.Text);
+
+    // Rule 3: contains "BLOB" or empty -> Blob
+    assert(infer_affinity("BLOB") is Affinity.Blob);
+    assert(infer_affinity("") is Affinity.Blob);
+    assert(infer_affinity("raw_blob_col") is Affinity.Blob);
+
+    // Rule 4: contains "REAL", "FLOA", or "DOUB" -> Real
+    assert(infer_affinity("REAL") is Affinity.Real);
+    assert(infer_affinity("DOUBLE PRECISION") is Affinity.Real);
+    assert(infer_affinity("float4") is Affinity.Real);
+
+    // Rule 5: fallback -> Numeric
+    assert(infer_affinity("NUMERIC") is Affinity.Numeric);
+    assert(infer_affinity("DECIMAL(10,5)") is Affinity.Numeric);
+    assert(infer_affinity("BOOLEAN") is Affinity.Numeric);
+    assert(infer_affinity("DATETIME") is Affinity.Numeric);
+}

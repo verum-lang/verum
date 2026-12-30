@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/checkpointer/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.checkpointer —
+// CheckpointConfig threshold triggering and PagerCheckpointMode semantics
+// (reset WAL, truncate file, block writers).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pager, checkpointer
+
+mount core.database.sqlite.native.l1_pager.actor.PagerCheckpointMode;
+mount core.database.sqlite.native.l1_pager.checkpointer.{
+    checkpoint_config_default, checkpoint_stats_empty,
+    should_trigger, mode_resets_wal, mode_truncates_file, mode_blocks_writers,
+};
+
+@test
+fn test_sqlite_checkpointer_config_and_mode_predicates() {
+    let cfg = checkpoint_config_default();
+    assert(!should_trigger(&cfg, 0));
+    assert(should_trigger(&cfg, 100_000));
+
+    let _st = checkpoint_stats_empty(PagerCheckpointMode.Passive);
+
+    assert(!mode_resets_wal(PagerCheckpointMode.Passive));
+    assert(!mode_truncates_file(PagerCheckpointMode.Passive));
+    assert(!mode_blocks_writers(PagerCheckpointMode.Passive));
+
+    assert(mode_blocks_writers(PagerCheckpointMode.Full));
+    assert(mode_resets_wal(PagerCheckpointMode.Restart));
+    assert(mode_resets_wal(PagerCheckpointMode.Truncate));
+    assert(mode_truncates_file(PagerCheckpointMode.Truncate));
+    assert(mode_blocks_writers(PagerCheckpointMode.Truncate));
+}

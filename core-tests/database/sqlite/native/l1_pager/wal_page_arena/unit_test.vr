@@ -1,0 +1,62 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/wal_page_arena/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.wal_page_arena —
+// PageHandle validity, PageSlab alloc/write/read/free/reset lifecycle, and
+// PageHandleMap put/get/evict operations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pager, wal, arena
+
+mount core.database.sqlite.native.l1_pager.wal_page_arena.{
+    page_handle_invalid, page_handle_is_valid,
+    page_slab_new, page_handle_map_new,
+};
+
+@test
+fn test_sqlite_wal_page_slab_and_handle_map() {
+    let inv = page_handle_invalid();
+    assert(!page_handle_is_valid(&inv));
+
+    let mut slab = page_slab_new(64, 2);
+    assert_eq(slab.page_size(), 64);
+    assert_eq(slab.capacity(), 2);
+    assert_eq(slab.allocated(), 0);
+    assert(!slab.is_full());
+
+    let h1 = slab.alloc().unwrap();
+    assert(page_handle_is_valid(&h1));
+    assert(slab.handle_is_live(&h1));
+    let h2 = slab.alloc().unwrap();
+    assert(slab.is_full());
+    assert(slab.alloc().is_none());
+
+    let mut page: [Byte; 64] = [0_u8; 64];
+    page[0] = 0x5a_u8;
+    page[63] = 0xa5_u8;
+    assert(slab.write(&h1, &page[..]));
+    assert_eq(slab.read_byte(&h1, 0), Maybe.Some(0x5a_u8));
+    assert_eq(slab.read_byte(&h1, 63), Maybe.Some(0xa5_u8));
+    let copied = slab.read_copy(&h1).unwrap();
+    assert_eq(copied.len(), 64);
+    assert_eq(copied[0], 0x5a_u8);
+
+    slab.free(h1);
+    assert_eq(slab.allocated(), 1);
+    assert_eq(slab.total_frees(), 1);
+    slab.free(h2);
+    slab.reset();
+    assert_eq(slab.allocated(), 0);
+
+    let mut map = page_handle_map_new(64, 2);
+    assert_eq(map.len(), 0);
+    assert(map.put(1, &page[..]));
+    assert_eq(map.len(), 1);
+    let got = map.get(1).unwrap();
+    assert_eq(got[0], 0x5a_u8);
+    assert(map.get(99).is_none());
+    assert(map.evict(1));
+    assert_eq(map.len(), 0);
+}

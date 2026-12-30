@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/registry/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.registry — VfsKind name
+// round-trips, URI parsing, default_registry lookup, and custom registration.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, registry
+
+mount core.database.sqlite.native.l0_vfs.registry.{
+    VfsKind, vfs_kind_name, vfs_kind_from_name,
+    parse_uri, platform_default, default_registry,
+};
+
+@test
+fn test_sqlite_vfs_registry_kinds_uri_and_lookup() {
+    let def_kind = platform_default();
+    let def_name = vfs_kind_name(def_kind);
+    assert(def_name.len() > 0);
+    assert(vfs_kind_from_name(&def_name).is_some());
+    assert(vfs_kind_from_name("nonexistent_vfs_xyz").is_none());
+
+    let parsed = parse_uri("file:app.db?mode=rwc").unwrap();
+    let _p = parsed;
+
+    let mut reg = default_registry();
+    let found_def = reg.find_default();
+    assert(vfs_kind_name(found_def).len() > 0);
+    assert(reg.find("memdb").is_some());
+
+    reg.register("custom_mem", VfsKind.Memory, false);
+    assert(reg.find("custom_mem").is_some());
+    assert(reg.find("missing_vfs").is_none());
+}
