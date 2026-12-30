@@ -841,6 +841,10 @@ pub struct InterpreterState {
     /// Each interpreter owns its own allocations for the lifetime of the module.
     pub literal_cache: Vec<Option<Value>>,
 
+    // Reverse receipts for heap Text only. A MODULE_LITERAL bit or a pointer in
+    // the public cache alone is insufficient evidence of a live module owner.
+    text_literals: verum_common::Map<usize, (crate::module::ConstId, u32, u16)>,
+
     // Pure word results can share an immutable scalar carrier. No guest
     // address, intermediate hasher state or witness is a cache key.
     pub(super) word_results: verum_common::Map<i64, Value>,
@@ -3177,6 +3181,7 @@ impl InterpreterState {
             type_name_index,
             protocol_name_index,
             literal_cache: Vec::new(),
+            text_literals: verum_common::Map::new(),
             word_results: verum_common::Map::new(),
             stdout_buffer: String::new(),
             exception_handlers: ExceptionHandlerStack::new(),
@@ -3291,6 +3296,42 @@ impl InterpreterState {
         self.permission_router.clear_cache();
     }
 
+    fn clear_literal_cache(&mut self) {
+        self.literal_cache.clear();
+        self.text_literals.clear();
+    }
+
+    pub(super) fn register_text_literal(
+        &mut self,
+        id: crate::module::ConstId,
+        object: &super::heap::Object,
+    ) {
+        self.text_literals.insert(
+            object.as_ptr().addr(),
+            (id, object.generation(), object.epoch()),
+        );
+    }
+
+    /// Only called after the reader has established exact heap membership.
+    pub(super) fn text_literal_source(&self, object: &super::heap::Object) -> verum_common::Maybe<&[u8]> {
+        let ptr = object.as_ptr();
+        let &(id, generation, epoch) = self.text_literals.get(&ptr.addr())?;
+        if self.cache_image.as_ptr() != Arc::as_ptr(&self.module)
+            || generation != object.generation()
+            || epoch != object.epoch()
+        {
+            return None;
+        }
+        let value = self.literal_cache.get(id.0 as usize).copied().flatten()?;
+        if !value.is_regular_ptr() || value.as_ptr::<super::heap::ObjectHeader>() != ptr {
+            return None;
+        }
+        let crate::module::Constant::String(string) = self.module.get_constant(id)? else {
+            return None;
+        };
+        self.module.get_string(*string).map(str::as_bytes)
+    }
+
     /// Module-local IDs have no meaning across a host image change. Compare
     /// allocation identity once at entry, outside instruction dispatch. Do not
     /// reset the heap here: host arguments may already refer to live values.
@@ -3317,7 +3358,7 @@ impl InterpreterState {
         self.bc_cache.invalidate();
         #[cfg(feature = "heap_census")]
         self.heap.census_image_replaced();
-        self.literal_cache.clear();
+        self.clear_literal_cache();
         self.ctx_dense_slot_map = None;
         self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);
         self.initialized_statics.clear();
@@ -4007,7 +4048,7 @@ impl InterpreterState {
         for cell in &mut self.escape_cells {
             *cell.get_mut() = Value::nil();
         }
-        self.literal_cache.clear();
+        self.clear_literal_cache();
         self.word_results.clear();
         unsafe { self.heap.clear() };
         self.context_stack.clear();

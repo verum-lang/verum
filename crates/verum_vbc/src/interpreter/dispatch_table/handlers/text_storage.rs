@@ -471,10 +471,14 @@ impl TextStorage {
     /// generation, revocation and outstanding projections.
     pub(super) fn private_read(&self, state: &InterpreterState) -> bool {
         let epoch = state.heap.current_epoch();
-        if self.object.epoch() != epoch || state.cbgr_mutable_ptrs.contains(&self.data.addr()) {
+        let flags = self.object.header().flags;
+        let stale = self.object.epoch() != epoch;
+        if (stale && !flags.contains(heap::ObjectFlags::MODULE_LITERAL))
+            || state.cbgr_mutable_ptrs.contains(&self.data.addr())
+        {
             return false;
         }
-        let receipt = self.object.header().flags & heap::ObjectFlags::TEXT_STORAGE;
+        let receipt = flags & heap::ObjectFlags::TEXT_STORAGE;
         let valid = if receipt == heap::ObjectFlags::TEXT_OWNED_BUFFER {
             super::ffi_extended::cbgr_user_header_generation(state, self.data.addr() as i64)
                 .is_some_and(|(generation, issued)| {
@@ -485,7 +489,36 @@ impl TextStorage {
                 && (state.cbgr_bridge_extents.is_empty()
                     || super::cbgr::bridge_extent_room(state, self.data.addr()).is_none())
         };
-        valid && self.append_extent(state, Capabilities::READ).is_ok()
+        valid
+            && self.append_extent(state, Capabilities::READ).is_ok()
+            // The ordinary current-epoch path already has authority. Only
+            // an older allocation needs the additional literal check.
+            && (!stale || self.live_literal(state))
+    }
+
+    // Unrelated writes advance the issuing clock even while a literal remains
+    // in the same module slot. Only its original, complete, immutable inline
+    // payload can cross that boundary. Never re-stamp a header or a reference.
+    fn live_literal(&self, state: &InterpreterState) -> bool {
+        use heap::ObjectFlags;
+        let header = self.object.header();
+        let owner = self.object.as_ptr().addr();
+        if header.flags != (ObjectFlags::MODULE_LITERAL | ObjectFlags::TEXT_INLINE)
+            || !self.inline
+            || self.capacity != 0
+            || self.len.checked_add(heap::TEXT_RECORD_SIZE) != Some(header.size as usize)
+            || self.data != self.object.data_ptr().wrapping_add(heap::TEXT_RECORD_SIZE).cast_const()
+            || state.heap.has_projections(owner)
+            || state.cbgr_mutable_ptrs.contains(&owner)
+        {
+            return false;
+        }
+        // READ and the exact payload extent have already been established.
+        let Some(original) = state.text_literal_source(&self.object) else {
+            return false;
+        };
+        original.len() == self.len
+            && self.object.data_slice().get(heap::TEXT_RECORD_SIZE..) == Some(original)
     }
 
     /// Validate both the descriptor and its backing allocation for shared reads.

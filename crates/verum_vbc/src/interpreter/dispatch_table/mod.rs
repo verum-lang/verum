@@ -750,6 +750,7 @@ pub(crate) fn load_constant(
                 // SAFETY: this exact allocation is retained by literal_cache.
                 // A local binding can borrow it but cannot retire its storage.
                 unsafe { (*obj.as_ptr()).flags.insert(super::heap::ObjectFlags::MODULE_LITERAL); }
+                state.register_text_literal(const_id, &obj);
                 state.record_allocation();
                 Value::from_ptr(obj.as_ptr())
             }

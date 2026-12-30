@@ -395,6 +395,148 @@ fn cached_reader_rechecks_every_hop_of_a_forwarded_reference() {
     assert_eq!(run(true), run(false));
 }
 
+// One real LoadK owns the right operand. Unlike two fresh host arguments,
+// the same constant survives unrelated writes between VM entries.
+fn literal_reader(checked: bool) -> Interpreter {
+    use verum_vbc::module::Constant;
+
+    let mut m = VbcModule::new("literal_reader".into());
+    let text = m.intern_string("seventh");
+    let literal = m.add_constant(Constant::String(text));
+    let mut reader = FunctionDescriptor::new(m.intern_string("reader"));
+    reader.id = FunctionId(0);
+    reader.register_count = 10;
+    reader.has_source_body = true;
+    reader.return_type = INT;
+    reader.semantic_return = Some(INT);
+    for name in ["left", "right"] {
+        reader.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TEXT,
+            ..Default::default()
+        });
+    }
+    reader.semantic_params = Some([Some(TEXT), Some(TEXT)].into_iter().collect());
+    encode_instructions_with_fixup(&spans(false, false), &mut m.bytecode);
+    reader.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(reader);
+
+    let mut load = FunctionDescriptor::new(m.intern_string("load"));
+    load.id = FunctionId(1);
+    load.register_count = 1;
+    load.has_source_body = true;
+    load.return_type = TEXT;
+    load.semantic_return = Some(TEXT);
+    load.bytecode_offset = m.bytecode.len() as u32;
+    encode_instructions_with_fixup(
+        &[
+            I::LoadK { dst: Reg(0), const_id: literal.0 },
+            I::Ret { value: Reg(0) },
+        ],
+        &mut m.bytecode,
+    );
+    load.bytecode_length = m.bytecode.len() as u32 - load.bytecode_offset;
+    m.add_function(load);
+    m.header.function_table_count = 2;
+    let mut vm = if checked {
+        let mut image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
+        image.prepare_dispatch();
+        image.instantiate(InterpreterConfig::default()).unwrap()
+    } else {
+        Interpreter::try_new(m.into()).unwrap()
+    };
+    vm.run_global_ctors().unwrap();
+    vm
+}
+
+#[test]
+fn module_literal_is_still_private_after_an_unrelated_epoch_change() {
+    let mut ordinary = literal_reader(false);
+    let mut verified = literal_reader(true);
+    for round in 0..3 {
+        let mut observation = None;
+        for (vm, checked) in [(&mut ordinary, false), (&mut verified, true)] {
+            if round != 0 {
+                vm.state.heap.advance_epoch();
+            }
+            let start = vm.state.global_instruction_count;
+            let allocations = vm.state.heap.stats().total_allocs;
+            let right = vm.execute_function(FunctionId(1)).unwrap();
+            assert!(right.is_regular_ptr());
+            assert_eq!(vm.state.literal_cache[0].unwrap().bits(), right.bits());
+            assert_eq!(vm.state.heap.stats().total_allocs - allocations, u64::from(round == 0));
+            let left = arg(vm, if round == 1 { "sixteen" } else { "seventh" });
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function_with_args(FunctionId(0), &[left, right]).unwrap();
+            let after = vm.state.heap.stats();
+            assert_eq!(value.try_as_i64() == Some(0), round != 1);
+            assert_eq!(after.total_allocs - before.total_allocs, 2);
+            assert_eq!(after.elided_allocs - before.elided_allocs, if checked { 2 } else { 0 });
+            assert_eq!(vm.state.read_text(right).as_deref(), Some("seventh"));
+            let actual = (
+                value.bits(),
+                vm.state.global_instruction_count - start,
+                after.total_bytes - before.total_bytes,
+                vm.state.heap.epoch(),
+            );
+            assert_eq!(*observation.get_or_insert(actual), actual);
+        }
+    }
+}
+
+#[test]
+fn stale_text_needs_the_exact_issuer_cache_slot_bytes_and_read_authority() {
+    use verum_vbc::interpreter::{ObjectFlags, ObjectHeader, TEXT_RECORD_SIZE};
+
+    for case in ["detached", "substitute", "borrow", "revoke", "altered"] {
+        let mut reference = None;
+        for checked in [false, true] {
+            let mut vm = literal_reader(checked);
+            let mut right = vm.execute_function(FunctionId(1)).unwrap();
+            let ptr = right.as_ptr::<ObjectHeader>();
+            assert!(vm.state.heap.contains(ptr));
+            let data = ptr.cast::<u8>().wrapping_add(
+                verum_vbc::interpreter::OBJECT_HEADER_SIZE + TEXT_RECORD_SIZE,
+            );
+            match case {
+                "detached" => vm.state.literal_cache[0] = None,
+                "substitute" => {
+                    let mut other = vm.state.heap.alloc_text(b"seventh").unwrap();
+                    // SAFETY: fresh, exclusively owned inline Text with no live borrows.
+                    // The test gives it a flag and cache slot but no LoadK receipt.
+                    unsafe { other.header_mut().flags.insert(ObjectFlags::MODULE_LITERAL) };
+                    right = Value::from_ptr(other.as_ptr());
+                    vm.state.literal_cache[0] = Some(right);
+                }
+                "borrow" => {
+                    vm.state.cbgr_mutable_ptrs.insert(data.addr());
+                }
+                "revoke" => {
+                    // SAFETY: the VM is idle. Restrict the live record, preserving layout.
+                    unsafe { (*ptr).capabilities &= !verum_vbc::Capabilities::READ };
+                }
+                "altered" => {
+                    // SAFETY: the stopped VM owns all seven initialized inline bytes.
+                    // Change one ASCII byte without changing layout, identity or length.
+                    unsafe { data.write(b'a') };
+                }
+                _ => unreachable!(),
+            }
+            vm.state.heap.advance_epoch();
+            let left = arg(&mut vm, "seventh");
+            let before = vm.state.heap.stats().elided_allocs;
+            let result = vm.execute_function_with_args(FunctionId(0), &[left, right])
+                .map(|value| value.bits())
+                .map_err(|error| std::mem::discriminant(&error));
+            assert_eq!(vm.state.heap.stats().elided_allocs, before, "{case}");
+            if case != "revoke" {
+                assert!(result.is_ok(), "{case}: {result:?}");
+            }
+            assert_eq!(reference.get_or_insert(result), &result, "{case}");
+        }
+    }
+}
+
 #[test]
 fn warm_plan_rechecks_backing_epoch_and_mutable_borrows() {
     use verum_vbc::interpreter::TEXT_RECORD_SIZE;
