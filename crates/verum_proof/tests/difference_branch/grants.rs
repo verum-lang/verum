@@ -14,6 +14,7 @@ use verum_proof::difference_branch::{
     Term::{Int, Var},
     replay,
 };
+use verum_proof::difference_branch_load as wire;
 
 const A: usize = 1;
 const B: usize = 2;
@@ -148,6 +149,8 @@ fn check([t, r]: [i64; 2], mask: usize, denied: bool) -> Option<i64> {
     // come from the issuer. Mutation controls send a different request.
     let request = approved;
     let result = replay(approved, request, &cases).unwrap();
+    let saved = serde_json::to_vec(&wire::packet(request, &cases)).unwrap();
+    assert_eq!(wire::replay(approved, &saved), Ok(result));
     let mut witness = None;
     for case in &cases {
         if let Model(m) = case.evidence {
@@ -165,16 +168,14 @@ fn check([t, r]: [i64; 2], mask: usize, denied: bool) -> Option<i64> {
     );
     let mut changed = rows;
     changed[7].role = Fixed;
+    let restricted = Request {
+        rows: &changed,
+        ..request
+    };
+    assert_eq!(replay(approved, restricted, &cases), Err(Error::WrongInput));
     assert_eq!(
-        replay(
-            approved,
-            Request {
-                rows: &changed,
-                ..request
-            },
-            &cases
-        ),
-        Err(Error::WrongInput)
+        wire::replay(restricted, &saved),
+        Err(wire::Error::WrongInputOrEncoding)
     );
     // With --nocapture these records can also be audited without this crate.
     println!(
