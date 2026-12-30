@@ -1,0 +1,64 @@
+// =============================================================================
+// math/operad/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.operad — Multicategory protocol laws (id, compose,
+// unitality, associativity, equivariance) over a sum-arity model.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, operad, category
+
+mount core.math.operad.Multicategory;
+
+type SumMulti is {};
+
+implement Multicategory for SumMulti {
+    fn compose(f: &Int, gs: List<Int>) -> Int {
+        let mut total = *f;
+        let mut i = 0;
+        while i < gs.len() {
+            total = total + gs[i];
+            i = i + 1;
+        }
+        total
+    }
+
+    fn id(_c: &Int) -> Int { 0 }
+
+    fn unitality(f: &Int, c: &Int) -> Bool {
+        SumMulti.compose(f, [SumMulti.id(c)]) == *f
+            && SumMulti.compose(&SumMulti.id(c), [*f]) == *f
+    }
+
+    fn associativity(f: &Int, gs: List<Int>, hs: List<Int>) -> Bool {
+        let inner = SumMulti.compose(f, gs.clone());
+        let lhs = SumMulti.compose(&inner, hs.clone());
+        let mut combined: List<Int> = gs;
+        let mut i = 0;
+        while i < hs.len() {
+            combined.push(hs[i]);
+            i = i + 1;
+        }
+        lhs == SumMulti.compose(f, combined)
+    }
+
+    fn equivariance(f: &Int, gs: List<Int>, _sigma: &Int) -> Bool {
+        let mut rev: List<Int> = List.new();
+        let mut i = gs.len();
+        while i > 0 {
+            i = i - 1;
+            rev.push(gs[i]);
+        }
+        SumMulti.compose(f, gs) == SumMulti.compose(f, rev)
+    }
+}
+
+@test
+fn test_math_operad_multicategory_laws() {
+    assert_eq(SumMulti.id(&1), 0);
+    assert_eq(SumMulti.compose(&10, [2, 3, 5]), 20);
+    assert(SumMulti.unitality(&7, &1));
+    assert(SumMulti.associativity(&4, [1, 2], [3, 5]));
+    assert(SumMulti.equivariance(&4, [1, 2, 3], &0));
+}

@@ -1,0 +1,55 @@
+// =============================================================================
+// math/rich_s/conditions/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.rich_s.conditions — RobinsonQInterpretation,
+// ModelInU2, GodelCoding, AccessibilityWitness (default is_kappa_S_accessible),
+// and LambekScottAdjunction protocol implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, rich_s, msfs
+
+mount core.math.rich_s.conditions.{
+    AccessibilityCertificate, AccessibilityWitness,
+    RobinsonQInterpretation, ModelInU2, GodelCoding, LambekScottAdjunction,
+};
+
+type LocalRobinsonQ is { valid: Bool };
+implement RobinsonQInterpretation for LocalRobinsonQ {
+    fn preserves_q_axioms(self) -> Bool { self.valid }
+}
+
+type LocalModel is { in_u2: Bool };
+implement ModelInU2 for LocalModel {
+    fn lives_in_u_2(self) -> Bool { self.in_u2 }
+}
+
+type LocalGodel is { injective: Bool };
+implement GodelCoding for LocalGodel {
+    fn is_recursive_injection(self) -> Bool { self.injective }
+}
+
+type LocalAdjunction is { ok: Bool };
+implement LambekScottAdjunction for LocalAdjunction {
+    fn satisfies_triangle_identities(self) -> Bool { self.ok }
+}
+
+type AbsentAccessibility is {};
+implement AccessibilityWitness for AbsentAccessibility {
+    fn accessibility_certificate(self) -> Maybe<AccessibilityCertificate> {
+        Maybe.None
+    }
+}
+
+@test
+fn test_math_rich_s_conditions_protocols() {
+    assert(LocalRobinsonQ { valid: true }.preserves_q_axioms());
+    assert(!LocalRobinsonQ { valid: false }.preserves_q_axioms());
+    assert(LocalModel { in_u2: true }.lives_in_u_2());
+    assert(LocalGodel { injective: true }.is_recursive_injection());
+    assert(LocalAdjunction { ok: true }.satisfies_triangle_identities());
+
+    let absent = AbsentAccessibility {};
+    assert(absent.accessibility_certificate().is_none());
+}

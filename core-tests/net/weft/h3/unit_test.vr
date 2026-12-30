@@ -1,0 +1,53 @@
+// =============================================================================
+// net/weft/h3/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.h3 — WeftH3Config builder (ALPN, idle timeout,
+// concurrency cap) and WeftH3RequestHandler construction.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, h3, http3
+
+mount core.async.cancellation.CancellationToken;
+mount core.time.Duration;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.handshake.server_sm.CertSigner;
+mount core.net.weft.router.Router;
+mount core.net.weft.h3.{WeftH3Config, WeftH3RequestHandler};
+
+type DummySigner is {};
+
+implement CertSigner for DummySigner {
+    fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        let sig: List<Byte> = [0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8];
+        Result.Ok(sig)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.Ed25519Scheme
+    }
+}
+
+@test
+fn test_weft_h3_config_and_request_handler_construction() {
+    let mut cert_chain: List<List<Byte>> = List.new();
+    let leaf: List<Byte> = [0x30_u8, 0x82_u8, 0x01_u8, 0x00_u8];
+    cert_chain.push(leaf);
+
+    let signer: Heap<dyn CertSigner> = Heap.new(DummySigner {}) as Heap<dyn CertSigner>;
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h3".as_bytes().to_list());
+
+    let _cfg = WeftH3Config.server(cert_chain, signer)
+        .with_max_concurrent_requests(256)
+        .with_alpn(alpn)
+        .with_idle_timeout(Duration.from_secs(15));
+
+    let token = CancellationToken.new();
+    assert(!token.is_cancelled());
+    let _handler = WeftH3RequestHandler.new(Router.new(), 32, token.clone());
+    token.cancel();
+    assert(token.is_cancelled());
+}

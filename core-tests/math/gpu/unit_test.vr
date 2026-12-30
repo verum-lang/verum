@@ -1,0 +1,23 @@
+// =============================================================================
+// math/gpu/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.gpu — GPUBackend accelerator backend variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, gpu
+
+mount core.math.gpu.GPUBackend;
+
+@test
+fn test_math_gpu_backend_variants() {
+    let b1 = GPUBackend.CUDA;
+    let b2 = GPUBackend.ROCm;
+    let b3 = GPUBackend.Metal;
+    let b4 = GPUBackend.Vulkan;
+    assert(b1 is GPUBackend.CUDA);
+    assert(b2 is GPUBackend.ROCm);
+    assert(b3 is GPUBackend.Metal);
+    assert(b4 is GPUBackend.Vulkan);
+}

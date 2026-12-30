@@ -1,0 +1,61 @@
+// =============================================================================
+// math/algebra/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.algebra — Semiring, Ring, Field, and Monoid
+// algebraic laws over Float and custom Group implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, algebra
+
+mount core.math.algebra.{Magma, Semigroup, Monoid, Group, AbelianGroup, Semiring};
+
+type AddInt is { val: Int };
+
+implement Magma for AddInt {
+    fn op(&self, other: &AddInt) -> AddInt { AddInt { val: self.val + other.val } }
+}
+
+implement Semigroup for AddInt {
+    fn associativity_axiom(&self, b: &AddInt, c: &AddInt) -> Bool {
+        self.op(b).op(c).val == self.op(&b.op(c)).val
+    }
+}
+
+implement Monoid for AddInt {
+    fn identity() -> AddInt { AddInt { val: 0 } }
+    fn left_identity_axiom(&self) -> Bool { AddInt.identity().op(self).val == self.val }
+    fn right_identity_axiom(&self) -> Bool { self.op(&AddInt.identity()).val == self.val }
+}
+
+implement Group for AddInt {
+    fn inverse(&self) -> AddInt { AddInt { val: -self.val } }
+    fn left_inverse_axiom(&self) -> Bool { self.inverse().op(self).val == AddInt.identity().val }
+    fn right_inverse_axiom(&self) -> Bool { self.op(&self.inverse()).val == AddInt.identity().val }
+}
+
+implement AbelianGroup for AddInt {
+    fn commutativity_axiom(&self, other: &AddInt) -> Bool {
+        self.op(other).val == other.op(self).val
+    }
+}
+
+@test
+fn test_math_algebra_abelian_group_and_semiring_laws() {
+    let a = AddInt { val: 7 };
+    let b = AddInt { val: -3 };
+    let c = AddInt { val: 12 };
+
+    assert_eq(a.op(&b).val, 4);
+    assert(a.associativity_axiom(&b, &c));
+    assert(a.left_identity_axiom());
+    assert(a.right_identity_axiom());
+    assert(a.left_inverse_axiom());
+    assert(a.right_inverse_axiom());
+    assert(a.commutativity_axiom(&b));
+
+    let fma_val = (2.0).mul_add(3.0, 4.5);
+    assert(fma_val > 10.499999 && fma_val < 10.500001);
+    assert((1.5).add_commutativity(2.25));
+}

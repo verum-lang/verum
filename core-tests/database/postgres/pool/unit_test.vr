@@ -1,0 +1,35 @@
+// =============================================================================
+// database/postgres/pool/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.pool — PgPool lazy launch
+// (min_connections = 0), stats snapshot, config accessor, and clean drain.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, pool
+
+mount core.database.common.error.{AdPostgres};
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.postgres.config.PgConfig;
+mount core.database.postgres.pool.PgPool;
+
+@test
+fn test_postgres_pool_lazy_launch_stats_and_drain() {
+    let pg_cfg = PgConfig.local_dev();
+    let pool_cfg = PoolConfig.default(AdPostgres)
+        .with_min(0)
+        .with_max(6)
+        .with_acquire_timeout_ms(500);
+
+    let pool = PgPool.launch(pg_cfg, pool_cfg).unwrap();
+    let stats = pool.stats();
+    assert_eq(stats.idle, 0);
+    assert_eq(stats.in_use, 0);
+    assert_eq(stats.total, 0);
+    assert_eq(stats.total_acquired, 0);
+    assert_eq(stats.total_errors, 0);
+
+    assert_eq(pool.config().target_label(), "127.0.0.1:55432");
+    assert(pool.drain(50).is_ok());
+}

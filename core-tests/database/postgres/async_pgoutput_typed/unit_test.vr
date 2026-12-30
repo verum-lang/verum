@@ -1,0 +1,159 @@
+// =============================================================================
+// database/postgres/async_pgoutput_typed/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_pgoutput_typed — typed_tuple,
+// TupleValue variants (TvLifted, TvNullField, TvUnchangedToastField), arity
+// mismatch error (PGOUTPUT_TYPED_ARITY), and lift_change across Insert,
+// Update (with OtvKey), Delete, and control events.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, pgoutput, cdc
+
+mount core.base.memory.Shared;
+mount core.database.common.arena.SpindleArena;
+mount core.database.common.error.DbError;
+mount core.database.postgres.wire.codec.{PG_TYPE_INT4, PG_TYPE_TEXT};
+mount core.database.postgres.wire.typed.TypedValue;
+mount core.database.postgres.pgoutput.{
+    RelationMessage, RelationColumn, TupleData, TupleColumn,
+    TcNull, TcUnchangedToast, TcBinary, TcText,
+    OldTupleVariant, OtvKey, OldTupleKind, OtkKey,
+};
+mount core.database.postgres.async_pgoutput.{
+    PgoutputChange, CdcInsert, CdcUpdate, CdcDelete,
+    CdcStreamStop, CdcClosed, CdcTerminated,
+};
+mount core.database.postgres.async_pgoutput_typed.{
+    TupleValue, TvLifted, TvNullField, TvUnchangedToastField,
+    TypedPgoutputChange, TpcInsert, TpcUpdate, TpcDelete,
+    TpcStreamStop, TpcClosed, TpcTerminated,
+    TypedOldTuple, ToKey,
+    typed_tuple, lift_change,
+};
+
+fn make_relation() -> RelationMessage {
+    let mut cols: List<RelationColumn> = List.new();
+    cols.push(RelationColumn {
+        flags: 1,
+        name: "id".clone(),
+        type_oid: PG_TYPE_INT4,
+        type_modifier: -1,
+    });
+    cols.push(RelationColumn {
+        flags: 0,
+        name: "title".clone(),
+        type_oid: PG_TYPE_TEXT,
+        type_modifier: -1,
+    });
+    cols.push(RelationColumn {
+        flags: 0,
+        name: "notes".clone(),
+        type_oid: PG_TYPE_TEXT,
+        type_modifier: -1,
+    });
+    RelationMessage {
+        relid: 16384,
+        namespace: "public".clone(),
+        name: "items".clone(),
+        replica_identity: b'd',
+        columns: cols,
+    }
+}
+
+fn make_sample_tuple() -> TupleData {
+    // PG binary int4 = 42 (0x00, 0x00, 0x00, 0x2a)
+    let id_bytes: List<Byte> = [0_u8, 0_u8, 0_u8, 42_u8];
+    let title_bytes: List<Byte> = "hello".as_bytes().to_list();
+    let mut cols: List<TupleColumn> = List.new();
+    cols.push(TcBinary(id_bytes));
+    cols.push(TcText(title_bytes));
+    cols.push(TcUnchangedToast);
+    TupleData { columns: cols }
+}
+
+@test
+fn test_pg_async_pgoutput_typed_tuple_and_arity_mismatch() {
+    let rel = make_relation();
+    let mut arena = SpindleArena.new_connection(1);
+
+    let tup = make_sample_tuple();
+    let lifted = typed_tuple(&tup, &rel, &mut arena).unwrap();
+    assert_eq(lifted.len(), 3);
+    match &lifted[0] {
+        TvLifted(TypedValue.TvInt4(v)) => assert_eq(*v, 42),
+        _ => panic("expected TvLifted(TvInt4(42))"),
+    }
+    match &lifted[1] {
+        TvLifted(TypedValue.TvText(s)) => assert_eq(*s, "hello"),
+        _ => panic("expected TvLifted(TvText(\"hello\"))"),
+    }
+    assert(lifted[2] is TvUnchangedToastField);
+
+    // NULL column lifts to TvNullField
+    let mut null_cols: List<TupleColumn> = List.new();
+    null_cols.push(TcNull);
+    null_cols.push(TcNull);
+    null_cols.push(TcNull);
+    let null_tup = TupleData { columns: null_cols };
+    let lifted_nulls = typed_tuple(&null_tup, &rel, &mut arena).unwrap();
+    assert_eq(lifted_nulls.len(), 3);
+    assert(lifted_nulls[0] is TvNullField);
+    assert(lifted_nulls[1] is TvNullField);
+    assert(lifted_nulls[2] is TvNullField);
+
+    // Arity mismatch rejects with DbError.Adapter
+    let short_tup = TupleData { columns: [TcNull] };
+    let bad = typed_tuple(&short_tup, &rel, &mut arena);
+    assert(bad.is_err());
+}
+
+@test
+fn test_pg_async_pgoutput_lift_change_dml_and_control() {
+    let rel = Shared.new(make_relation());
+    let mut arena = SpindleArena.new_connection(2);
+
+    // Insert
+    let ins_res = lift_change(
+        PgoutputChange.CdcInsert { relation: rel.clone(), new_tuple: make_sample_tuple() },
+        &mut arena,
+    ).unwrap();
+    match ins_res {
+        TypedPgoutputChange.TpcInsert { new_tuple, .. } => assert_eq(new_tuple.len(), 3),
+        _ => panic("expected TpcInsert"),
+    }
+
+    // Update with old key tuple
+    let upd_res = lift_change(
+        PgoutputChange.CdcUpdate {
+            relation: rel.clone(),
+            old_tuple: Maybe.Some(OtvKey(make_sample_tuple())),
+            new_tuple: make_sample_tuple(),
+        },
+        &mut arena,
+    ).unwrap();
+    match upd_res {
+        TypedPgoutputChange.TpcUpdate { old_tuple: Maybe.Some(ToKey(old_cols)), new_tuple, .. } => {
+            assert_eq(old_cols.len(), 3);
+            assert_eq(new_tuple.len(), 3);
+        }
+        _ => panic("expected TpcUpdate with ToKey"),
+    }
+
+    // Delete
+    let del_res = lift_change(
+        PgoutputChange.CdcDelete {
+            relation: rel.clone(),
+            old_tuple_kind: OtkKey,
+            old_tuple: make_sample_tuple(),
+        },
+        &mut arena,
+    ).unwrap();
+    assert(del_res is TypedPgoutputChange.TpcDelete { .. });
+
+    // Non-DML passthrough
+    assert(lift_change(CdcStreamStop, &mut arena).unwrap() is TpcStreamStop);
+    assert(lift_change(CdcClosed, &mut arena).unwrap() is TpcClosed);
+    assert(lift_change(CdcTerminated(DbError.Cancelled), &mut arena).unwrap() is TpcTerminated(_));
+}

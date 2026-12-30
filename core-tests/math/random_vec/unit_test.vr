@@ -1,0 +1,67 @@
+// =============================================================================
+// math/random_vec/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.random_vec — deterministic vector sampling
+// (uniform_vec, uniform_range_vec, normal_vec, exponential_vec, categorical,
+// categorical_logits) and key reproducibility.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, random_vec
+
+mount core.random.deterministic.RandomKey;
+mount core.math.linalg.Vector;
+mount core.math.random_vec.{
+    uniform_vec, uniform_range_vec, normal_vec, exponential_vec,
+    categorical, categorical_logits,
+};
+
+@test
+fn test_math_random_vec_deterministic_samplers() {
+    let k1 = RandomKey.new(42_u64);
+    let k2 = RandomKey.new(42_u64);
+
+    let u1 = uniform_vec(k1, 8_usize);
+    let u2 = uniform_vec(k2, 8_usize);
+    assert_eq(u1.len(), 8);
+    let mut i = 0;
+    while i < 8 {
+        let v = u1.get(i);
+        assert(v >= 0.0 && v < 1.0);
+        assert_eq(v, u2.get(i));
+        i = i + 1;
+    }
+
+    let ur = uniform_range_vec(RandomKey.new(7_u64), 6_usize, 10.0, 20.0);
+    assert_eq(ur.len(), 6);
+    let mut j = 0;
+    while j < 6 {
+        let v = ur.get(j);
+        assert(v >= 10.0 && v < 20.0);
+        j = j + 1;
+    }
+
+    let nv = normal_vec(RandomKey.new(9_u64), 4_usize);
+    assert_eq(nv.len(), 4);
+
+    let ev = exponential_vec(RandomKey.new(11_u64), 5_usize, 2.0);
+    assert_eq(ev.len(), 5);
+    let mut m = 0;
+    while m < 5 {
+        assert(ev.get(m) >= 0.0);
+        m = m + 1;
+    }
+
+    let mut probs: Vector<Float> = Vector.zeros(3);
+    probs.set(0, 0.0);
+    probs.set(1, 1.0);
+    probs.set(2, 0.0);
+    assert_eq(categorical(RandomKey.new(13_u64), &probs), 1_usize);
+
+    let mut logits: Vector<Float> = Vector.zeros(3);
+    logits.set(0, -100.0);
+    logits.set(1, -100.0);
+    logits.set(2, 50.0);
+    assert_eq(categorical_logits(RandomKey.new(17_u64), &logits), 2_usize);
+}

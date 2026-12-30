@@ -1,0 +1,35 @@
+// =============================================================================
+// database/mysql/pool/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.pool — MysqlPool lazy launch
+// (min_connections = 0), stats snapshot, config accessor, and clean drain.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, pool
+
+mount core.database.common.error.{AdMysql};
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.mysql.config.MysqlConfig;
+mount core.database.mysql.pool.MysqlPool;
+
+@test
+fn test_mysql_pool_lazy_launch_stats_and_drain() {
+    let mysql_cfg = MysqlConfig.local_dev();
+    let pool_cfg = PoolConfig.default(AdMysql)
+        .with_min(0)
+        .with_max(4)
+        .with_acquire_timeout_ms(500);
+
+    let pool = MysqlPool.launch(mysql_cfg, pool_cfg).unwrap();
+    let stats = pool.stats();
+    assert_eq(stats.idle, 0);
+    assert_eq(stats.in_use, 0);
+    assert_eq(stats.total, 0);
+    assert_eq(stats.total_acquired, 0);
+    assert_eq(stats.total_errors, 0);
+
+    let _cfg = pool.config();
+    assert(pool.drain(50).is_ok());
+}

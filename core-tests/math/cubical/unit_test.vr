@@ -1,0 +1,53 @@
+// =============================================================================
+// math/cubical/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.cubical — De Morgan interval operations (rev, meet,
+// join, interval_eq) and Face lattice evaluation (Top, Bot, IsZero, IsOne,
+// And, Or).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, cubical, hott
+
+mount core.math.hott.{i0, i1};
+mount core.math.cubical.{rev, meet, join, interval_eq, Face, eval_face};
+
+@test
+fn test_math_cubical_interval_and_face_lattice() {
+    // Interval De Morgan algebra on endpoints
+    assert(interval_eq(i0, i0));
+    assert(interval_eq(i1, i1));
+    assert(!interval_eq(i0, i1));
+
+    assert(interval_eq(rev(i0), i1));
+    assert(interval_eq(rev(i1), i0));
+
+    assert(interval_eq(meet(i0, i0), i0));
+    assert(interval_eq(meet(i0, i1), i0));
+    assert(interval_eq(meet(i1, i0), i0));
+    assert(interval_eq(meet(i1, i1), i1));
+
+    assert(interval_eq(join(i0, i0), i0));
+    assert(interval_eq(join(i0, i1), i1));
+    assert(interval_eq(join(i1, i0), i1));
+    assert(interval_eq(join(i1, i1), i1));
+
+    // Face lattice evaluation
+    assert(eval_face(&Face.Top));
+    assert(!eval_face(&Face.Bot));
+    assert(eval_face(&Face.IsZero(i0)));
+    assert(!eval_face(&Face.IsZero(i1)));
+    assert(eval_face(&Face.IsOne(i1)));
+    assert(!eval_face(&Face.IsOne(i0)));
+
+    let f_and_true = Face.And(Heap.new(Face.IsZero(i0)), Heap.new(Face.IsOne(i1)));
+    let f_and_false = Face.And(Heap.new(Face.IsZero(i0)), Heap.new(Face.IsOne(i0)));
+    let f_or_true = Face.Or(Heap.new(Face.Bot), Heap.new(Face.IsOne(i1)));
+    let f_or_false = Face.Or(Heap.new(Face.Bot), Heap.new(Face.IsZero(i1)));
+
+    assert(eval_face(&f_and_true));
+    assert(!eval_face(&f_and_false));
+    assert(eval_face(&f_or_true));
+    assert(!eval_face(&f_or_false));
+}

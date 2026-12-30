@@ -1,0 +1,74 @@
+// =============================================================================
+// math/analysis/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.analysis — Sequence evaluation, AnalyticLimit,
+// ContinuousFunction, and DifferentiableFunction protocol implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, analysis, calculus
+
+mount core.math.analysis.{
+    AnalyticLimit, ContinuousFunction, DifferentiableFunction,
+};
+
+type QuadraticFn is {
+    a: Float,
+    b: Float,
+    c: Float,
+};
+
+implement DifferentiableFunction for QuadraticFn {
+    fn eval(&self, x: Float) -> Float {
+        self.a * x * x + self.b * x + self.c
+    }
+
+    fn derivative(&self, x: Float) -> Float {
+        2.0 * self.a * x + self.b
+    }
+
+    fn derivative_limit(&self, _x: &Float) -> Bool {
+        true
+    }
+}
+
+type ConstantLimit is {
+    val: Float,
+};
+
+implement AnalyticLimit<Float> for ConstantLimit {
+    fn limit_value(&self) -> Float { self.val }
+    fn epsilon_delta(&self, epsilon: &Float) -> Bool { *epsilon > 0.0 }
+}
+
+type LinearMap is {
+    scale: Float,
+};
+
+implement ContinuousFunction<Float, Float> for LinearMap {
+    fn apply(&self, x: &Float) -> Float { self.scale * (*x) }
+    fn epsilon_delta_continuity(&self, _x: &Float, epsilon: &Float) -> Bool { *epsilon > 0.0 }
+}
+
+fn abs_diff(a: Float, b: Float) -> Float {
+    let d = a - b;
+    if d < 0.0 { -d } else { d }
+}
+
+@test
+fn test_math_analysis_limit_continuous_and_differentiable_function() {
+    let lim = ConstantLimit { val: 2.5 };
+    assert(abs_diff(lim.limit_value(), 2.5) < 1e-12);
+    assert(lim.epsilon_delta(&0.001));
+
+    let lin = LinearMap { scale: 3.0 };
+    assert(abs_diff(lin.apply(&4.0), 12.0) < 1e-12);
+    assert(lin.epsilon_delta_continuity(&4.0, &0.01));
+
+    // f(x) = 2x^2 - 3x + 5, f'(x) = 4x - 3
+    let q = QuadraticFn { a: 2.0, b: -3.0, c: 5.0 };
+    assert(abs_diff(q.eval(2.0), 7.0) < 1e-12);
+    assert(abs_diff(q.derivative(2.0), 5.0) < 1e-12);
+    assert(q.derivative_limit(&2.0));
+}

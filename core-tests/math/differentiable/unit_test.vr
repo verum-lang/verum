@@ -1,0 +1,55 @@
+// =============================================================================
+// math/differentiable/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.differentiable — Differentiable and AutodiffScalar
+// protocol contracts implemented over a custom 2D primal/tangent carrier.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, differentiable, autodiff
+
+mount core.math.differentiable.Differentiable;
+
+type Vec2 is {
+    x: Float,
+    y: Float,
+};
+
+implement Differentiable for Vec2 {
+    type Tangent = Vec2;
+    type Cotangent = Vec2;
+
+    fn zero_tangent(&self) -> Vec2 {
+        Vec2 { x: 0.0, y: 0.0 }
+    }
+
+    fn add_tangent(a: Vec2, b: Vec2) -> Vec2 {
+        Vec2 { x: a.x + b.x, y: a.y + b.y }
+    }
+
+    fn scale_tangent(t: Vec2, s: Float) -> Vec2 {
+        Vec2 { x: t.x * s, y: t.y * s }
+    }
+}
+
+fn abs_diff(a: Float, b: Float) -> Float {
+    let d = a - b;
+    if d < 0.0 { -d } else { d }
+}
+
+@test
+fn test_math_differentiable_tangent_space_protocol() {
+    let p = Vec2 { x: 3.0, y: -4.0 };
+    let z = p.zero_tangent();
+    assert_eq(z.x, 0.0);
+    assert_eq(z.y, 0.0);
+
+    let sum = Vec2.add_tangent(Vec2 { x: 1.5, y: -2.0 }, Vec2 { x: 2.5, y: 6.0 });
+    assert(abs_diff(sum.x, 4.0) < 1e-12);
+    assert(abs_diff(sum.y, 4.0) < 1e-12);
+
+    let scaled = Vec2.scale_tangent(sum, 0.25);
+    assert(abs_diff(scaled.x, 1.0) < 1e-12);
+    assert(abs_diff(scaled.y, 1.0) < 1e-12);
+}

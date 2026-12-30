@@ -1,0 +1,73 @@
+// =============================================================================
+// term/widget/protocol/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.widget.protocol — Widget, StatefulWidget, and
+// Styled protocols implemented by custom immediate-mode and stateful widgets.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, widget, protocol
+
+mount core.term.widget.protocol.{Widget, StatefulWidget, Styled};
+mount core.term.render.buffer.Buffer;
+mount core.term.layout.rect.Rect;
+mount core.term.style.style.Style;
+mount core.term.style.color.Color;
+
+type Badge is {
+    label: Text,
+    style: Style,
+};
+
+implement Styled for Badge {
+    fn style(mut self, style: Style) -> Badge {
+        self.style = style;
+        self
+    }
+}
+
+implement Widget for Badge {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        if area.width() > 0 && area.height() > 0 {
+            let _ = buf.set_string(area.x, area.y, &self.label, self.style);
+        }
+    }
+}
+
+type CounterWidget is {};
+
+implement StatefulWidget for CounterWidget {
+    type State = Int;
+
+    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Int) {
+        *state = *state + 1;
+        if area.width() > 0 && area.height() > 0 {
+            let _ = buf.set_string(area.x, area.y, &f"n={*state}", Style.new());
+        }
+    }
+}
+
+@test
+fn test_term_widget_styled_and_stateful_protocols() {
+    let area = Rect.new(0, 0, 12, 2);
+    let mut buf = Buffer.from_rect(area);
+
+    let badge = Badge { label: "OK".clone(), style: Style.new() }
+        .style(Style.new().fg(Color.Green));
+    badge.render(Rect.new(0, 0, 12, 1), &mut buf);
+    assert_eq(*buf.get(0, 0).grapheme(), "O");
+    assert_eq(*buf.get(1, 0).grapheme(), "K");
+
+    let mut count: Int = 0;
+    let cw1 = CounterWidget {};
+    cw1.render(Rect.new(0, 1, 12, 1), &mut buf, &mut count);
+    assert_eq(count, 1);
+    assert_eq(*buf.get(0, 1).grapheme(), "n");
+    assert_eq(*buf.get(2, 1).grapheme(), "1");
+
+    let cw2 = CounterWidget {};
+    cw2.render(Rect.new(0, 1, 12, 1), &mut buf, &mut count);
+    assert_eq(count, 2);
+    assert_eq(*buf.get(2, 1).grapheme(), "2");
+}

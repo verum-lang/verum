@@ -1,0 +1,27 @@
+// =============================================================================
+// math/logic/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.logic — Or sum-type disjunction variants (Left,
+// Right) and constructive case analysis.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, logic, proof
+
+mount core.math.logic.{Or, Left, Right};
+
+fn elim_or(v: Or<Int, Text>) -> Int {
+    match v {
+        Left(n) => n,
+        Right(s) => s.len(),
+    }
+}
+
+@test
+fn test_math_logic_or_disjunction() {
+    let a: Or<Int, Text> = Left(42);
+    let b: Or<Int, Text> = Right("verum".clone());
+    assert_eq(elim_or(a), 42);
+    assert_eq(elim_or(b), 5);
+}

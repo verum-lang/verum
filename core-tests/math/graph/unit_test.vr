@@ -1,0 +1,76 @@
+// =============================================================================
+// math/graph/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.graph — Graph<V, L> protocol contract (vertices,
+// edges, out_edges, in_edges, degree) and Edge re-export over a directed graph.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, graph, collections
+
+mount core.math.graph.{Graph, Edge};
+
+type EdgeListGraph is {
+    verts: List<Int>,
+    arcs: List<Edge<Int, Text>>,
+};
+
+implement Graph<Int, Text> for EdgeListGraph {
+    fn vertices(&self) -> List<Int> { self.verts.clone() }
+    fn edges(&self) -> List<Edge<Int, Text>> { self.arcs.clone() }
+
+    fn out_edges(&self, v: &Int) -> List<Edge<Int, Text>> {
+        let mut out: List<Edge<Int, Text>> = List.new();
+        let mut i = 0;
+        while i < self.arcs.len() {
+            if self.arcs[i].src == *v {
+                out.push(self.arcs[i].clone());
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    fn in_edges(&self, v: &Int) -> List<Edge<Int, Text>> {
+        let mut out: List<Edge<Int, Text>> = List.new();
+        let mut i = 0;
+        while i < self.arcs.len() {
+            if self.arcs[i].tgt == *v {
+                out.push(self.arcs[i].clone());
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    fn degree(&self, v: &Int) -> Int{>= 0} {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.arcs.len() {
+            if self.arcs[i].src == *v {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        count
+    }
+}
+
+@test
+fn test_math_graph_protocol_and_edge_queries() {
+    let mut arcs: List<Edge<Int, Text>> = List.new();
+    arcs.push(Edge { src: 1, tgt: 2, label: "a".clone() });
+    arcs.push(Edge { src: 1, tgt: 3, label: "b".clone() });
+    arcs.push(Edge { src: 2, tgt: 3, label: "c".clone() });
+
+    let g = EdgeListGraph { verts: [1, 2, 3], arcs: arcs };
+    assert_eq(g.vertices().len(), 3);
+    assert_eq(g.edges().len(), 3);
+    assert_eq(g.degree(&1), 2);
+    assert_eq(g.degree(&2), 1);
+    assert_eq(g.degree(&3), 0);
+    assert_eq(g.out_edges(&1).len(), 2);
+    assert_eq(g.in_edges(&3).len(), 2);
+    assert_eq(g.in_edges(&1).len(), 0);
+}

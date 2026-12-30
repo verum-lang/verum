@@ -1,0 +1,25 @@
+// =============================================================================
+// database/postgres/async_pgoutput/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_pgoutput — PgoutputChange
+// stream-stop and terminal ADT variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async_pgoutput
+
+mount core.database.common.error.DbError;
+mount core.database.postgres.async_pgoutput.{
+    PgoutputChange, CdcStreamStop, CdcTerminated, CdcClosed,
+};
+
+@test
+fn test_postgres_async_pgoutput_change_variants() {
+    let ev_stop: PgoutputChange = CdcStreamStop;
+    let ev_term: PgoutputChange = CdcTerminated(DbError.Cancelled);
+    let ev_closed: PgoutputChange = CdcClosed;
+    assert(ev_stop is CdcStreamStop);
+    assert(ev_term is CdcTerminated(_));
+    assert(ev_closed is CdcClosed);
+}

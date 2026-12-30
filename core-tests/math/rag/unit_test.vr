@@ -1,0 +1,30 @@
+// =============================================================================
+// math/rag/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.rag — Document constructors, metadata updates,
+// embedding presence predicate, and Clone fidelity.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, rag
+
+mount core.encoding.value.Value;
+mount core.math.rag.Document;
+
+@test
+fn test_math_rag_document_metadata_and_clone() {
+    let mut doc = Document.new("doc-1".clone(), "Verum reference architecture".clone());
+    assert_eq(doc.id, "doc-1");
+    assert_eq(doc.content, "Verum reference architecture");
+    assert(!doc.has_embedding());
+
+    doc.add_metadata("source".clone(), Value.VText("spec".clone()));
+    assert_eq(doc.metadata.len(), 1);
+
+    let cloned = doc.clone();
+    assert_eq(cloned.id, "doc-1");
+    assert_eq(cloned.content, "Verum reference architecture");
+    assert_eq(cloned.metadata.len(), 1);
+    assert(!cloned.has_embedding());
+}

@@ -1,0 +1,36 @@
+// =============================================================================
+// math/s_definable/class_s_s/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.s_definable.class_s_s — SSMembership protocol
+// witnesses for local base depth 0 vs inductive O1-O6 global closure depth.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, s_definable, msfs
+
+mount core.math.s_definable.class_s_s.SSMembership;
+
+type StrataWitness is {
+    local: Bool,
+    depth: Int,
+};
+
+implement SSMembership for StrataWitness {
+    fn is_in_s_s_local(self) -> Bool { self.local }
+    fn is_in_s_s_global(self) -> Bool { true }
+    fn closure_depth(self) -> Int { self.depth }
+}
+
+@test
+fn test_math_s_definable_class_s_s_membership_witnesses() {
+    let base = StrataWitness { local: true, depth: 0 };
+    assert(base.is_in_s_s_local());
+    assert(base.is_in_s_s_global());
+    assert_eq(base.closure_depth(), 0);
+
+    let lifted = StrataWitness { local: false, depth: 2 };
+    assert(!lifted.is_in_s_s_local());
+    assert(lifted.is_in_s_s_global());
+    assert_eq(lifted.closure_depth(), 2);
+}

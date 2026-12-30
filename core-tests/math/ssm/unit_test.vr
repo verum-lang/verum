@@ -1,0 +1,21 @@
+// =============================================================================
+// math/ssm/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.ssm — DiscretizationMethod variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, ssm
+
+mount core.math.ssm.DiscretizationMethod;
+
+@test
+fn test_math_ssm_discretization_methods() {
+    let m1 = DiscretizationMethod.ZeroOrderHold;
+    let m2 = DiscretizationMethod.Bilinear;
+    let m3 = DiscretizationMethod.Euler;
+    assert(m1 is DiscretizationMethod.ZeroOrderHold);
+    assert(m2 is DiscretizationMethod.Bilinear);
+    assert(m3 is DiscretizationMethod.Euler);
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// math/guardrails/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.guardrails — GuardrailResult predicates/effective_text
+// and ClassificationResult label score storage and overwrite semantics.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, guardrails
+
+mount core.math.guardrails.{GuardrailResult, ClassificationResult};
+
+@test
+fn test_math_guardrails_results_and_classification() {
+    let orig = "hello world".clone();
+    let r_pass = GuardrailResult.Pass;
+    assert(r_pass.is_pass());
+    assert(!r_pass.is_blocked());
+    assert(!r_pass.is_modified());
+    assert_eq(r_pass.effective_text(&orig), "hello world");
+
+    let mut cls = ClassificationResult.new();
+    assert(cls.get(&"toxicity".clone()) is None);
+    cls.set_score("toxicity".clone(), 0.15);
+    match cls.get(&"toxicity".clone()) {
+        Some(v) => assert_eq(v, 0.15),
+        None => panic("expected toxicity score"),
+    }
+    cls.set_score("toxicity".clone(), 0.85);
+    match cls.get(&"toxicity".clone()) {
+        Some(v) => assert_eq(v, 0.85),
+        None => panic("expected overwritten toxicity score"),
+    }
+}

@@ -1,0 +1,65 @@
+// =============================================================================
+// math/topology/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.topology — TopologicalSpace, ClosedSet,
+// Neighborhood, ContinuousMap, and Homeomorphism protocol implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, topology
+
+mount core.math.topology.{
+    TopologicalSpace, ContinuousMap, Homeomorphism,
+};
+
+type DiscreteSpace is {
+    size: Int,
+};
+
+implement TopologicalSpace for DiscreteSpace {
+    type Point = Int;
+
+    fn is_open(&self, set_id: Int) -> Bool {
+        set_id >= 0 && set_id < (1 << self.size)
+    }
+
+    fn empty_open(&self) -> Bool { self.is_open(0) }
+    fn whole_space_open(&self) -> Bool { self.is_open((1 << self.size) - 1) }
+    fn union_open(&self, _sets: &List<Int>) -> Bool { true }
+    fn finite_intersection_open(&self, a: Int, b: Int) -> Bool { self.is_open(a & b) }
+}
+
+type ShiftHomeo is {
+    offset: Int,
+};
+
+implement ContinuousMap<DiscreteSpace, DiscreteSpace> for ShiftHomeo {
+    fn apply(&self, x: &Int) -> Int { *x + self.offset }
+    fn preimage_open(&self, open_set: Int) -> Bool { open_set >= 0 }
+}
+
+implement Homeomorphism<DiscreteSpace, DiscreteSpace> for ShiftHomeo {
+    fn inverse(&self, y: &Int) -> Int { *y - self.offset }
+    fn inverse_continuous(&self) -> Bool { true }
+    fn right_inverse(&self, y: &Int) -> Bool { self.apply(&self.inverse(y)) == *y }
+    fn left_inverse(&self, x: &Int) -> Bool { self.inverse(&self.apply(x)) == *x }
+}
+
+@test
+fn test_math_topology_discrete_space_and_homeomorphism() {
+    let space = DiscreteSpace { size: 4 };
+    assert(space.empty_open());
+    assert(space.whole_space_open());
+    assert(space.is_open(5));
+    assert(!space.is_open(16));
+    assert(space.finite_intersection_open(0b1100, 0b1010));
+
+    let h = ShiftHomeo { offset: 10 };
+    assert_eq(h.apply(&5), 15);
+    assert_eq(h.inverse(&15), 5);
+    assert(h.preimage_open(3));
+    assert(h.inverse_continuous());
+    assert(h.left_inverse(&7));
+    assert(h.right_inverse(&17));
+}

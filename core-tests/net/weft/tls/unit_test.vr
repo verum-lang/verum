@@ -1,0 +1,36 @@
+// =============================================================================
+// net/weft/tls/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.tls — TlsHttp1Runner construction and Clone
+// sharing cancellation and draining state.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, tls
+
+mount core.async.cancellation.CancellationToken;
+mount core.sync.atomic.{AtomicBool, MemoryOrdering};
+mount core.net.tls.TlsConfig;
+mount core.net.weft.router.Router;
+mount core.net.weft.connection.ConnectionConfig;
+mount core.net.weft.tls.TlsHttp1Runner;
+
+@test
+fn test_weft_tls_http1_runner_construction_and_clone() {
+    let app = Shared.new(Router.new());
+    let token = CancellationToken.new();
+    let draining = Shared.new(AtomicBool.new(false));
+    let conn_cfg = ConnectionConfig.default();
+    let tls_cfg = TlsConfig.server();
+
+    let runner = TlsHttp1Runner.new(app, token.clone(), draining.clone(), conn_cfg, tls_cfg);
+    let _cloned = runner.clone();
+
+    assert(!token.is_cancelled());
+    assert(!draining.load(MemoryOrdering.Acquire));
+    draining.store(true, MemoryOrdering.Release);
+    token.cancel();
+    assert(token.is_cancelled());
+    assert(draining.load(MemoryOrdering.Acquire));
+}
