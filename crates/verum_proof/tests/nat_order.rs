@@ -147,12 +147,15 @@ impl Hit {
     fn choice(self, d: T, lo: T, hi: T) -> T {
         let left = self.equation(d.clone(), lo);
         let right = self.equation(d, hi);
+        Self::alternatives(self.ordered(left, right))
+    }
+
+    fn alternatives(fields: [T; 2]) -> T {
         T::Data {
             name: "Choice".into(),
             level: Level::Concrete(0),
             indices: [].into(),
-            constructors: self
-                .ordered(left, right)
+            constructors: fields
                 .map(|ty| DataConstructor {
                     fields: [DataField::Value(Box::new(ty))].into(),
                     indices: [].into(),
@@ -537,5 +540,186 @@ fn grant_masks_use_the_same_row_for_witnesses_and_refutations() {
             grant.witness(mask, d),
             Rejected,
         );
+    }
+}
+
+// Canonical signed model. Constructor 0 carries n; constructor 1 carries
+// the predecessor of the magnitude, hence -(n+1). No second zero.
+// No equation identifying this type with a source or machine Int is used.
+fn signed() -> T {
+    let branch = || DataConstructor {
+        fields: [DataField::Value(Box::new(nat()))].into(),
+        indices: [].into(),
+    };
+    T::Data {
+        name: "Signed".into(),
+        level: Level::Concrete(0),
+        indices: [].into(),
+        constructors: [branch(), branch()].into(),
+    }
+}
+
+fn of_nat(n: T) -> T {
+    ctor(signed(), 0, [n].into())
+}
+
+fn neg_succ(n: T) -> T {
+    ctor(signed(), 1, [n].into())
+}
+
+// A closed order, defined for both signs on both sides. In each inner
+// case the locals are the left payload, right operand, right payload.
+fn signed_le(left: T, right: T) -> T {
+    let branch = |nonnegative, negative| {
+        let cases = [T::lam(nat(), nonnegative), T::lam(nat(), negative)];
+        let body = induct(v(0), T::lam(signed(), T::universe(0)), cases.into());
+        T::lam(nat(), T::lam(signed(), body))
+    };
+    let nn = branch(le(v(2), v(0)), empty());
+    let neg = branch(equals_zero(zero()), le(v(0), v(2)));
+    let motive = T::lam(signed(), T::pi(signed(), T::universe(0)));
+    T::app(induct(left, motive, [nn, neg].into()), right)
+}
+
+const N: u8 = 8;
+
+fn signed_hit(d: T) -> T {
+    Hit::alternatives([
+        T::id_ty(signed(), d.clone(), of_nat(numeral(30))),
+        T::id_ty(signed(), d, of_nat(zero())),
+    ])
+}
+
+fn positive_t() -> T {
+    signed_le(of_nat(succ(zero())), of_nat(numeral(30)))
+}
+
+// In context d : Signed. Only the fixed endpoints t=30, r=0 are
+// nonnegative by construction. Compute min on their Nat payloads.
+fn signed_row(mask: u8) -> T {
+    let d = v(mask.count_ones() as usize);
+    let endpoint = of_nat(minimum(numeral(30), zero()));
+    let denial = T::pi(T::id_ty(signed(), d, endpoint), empty());
+    signed_labels(mask, T::sigma(denial, positive_t()))
+}
+
+fn signed_labels(mask: u8, mut row: T) -> T {
+    assert_eq!(mask & !(B | C | N), 0);
+    if mask & N != 0 {
+        let index = (mask & (B | C)).count_ones() as usize;
+        row = T::sigma(signed_le(of_nat(zero()), v(index)), row);
+    }
+    if mask & C != 0 {
+        row = T::sigma(signed_hit(v(usize::from(mask & B != 0))), row);
+    }
+    if mask & B != 0 {
+        row = T::sigma(signed_le(v(0), of_nat(zero())), row);
+    }
+    row
+}
+
+// For every signed d, B and N force d=0, contradicting the fixed denial.
+fn signed_conflict() -> T {
+    let family = || T::lam(signed(), signed_row(B | N));
+    // Locals in either branch: d, payload, row. Transfer payload = 0
+    // through the nonnegative constructor. A negative d violates N.
+    let eq = T::app(T::app(le_zero(), v(1)), T::fst(v(0)));
+    let lift = T::lam(nat(), T::id_ty(signed(), of_nat(v(2)), of_nat(v(0))));
+    let carried = T::j(lift, T::refl(of_nat(v(1))), eq);
+    let denial = T::fst(T::snd(T::snd(v(0))));
+    let nn = T::app(family(), of_nat(v(0)));
+    let neg = T::app(family(), neg_succ(v(0)));
+    let nn_case = T::lam(nat(), T::lam(nn, T::app(denial, carried)));
+    let neg_case = T::lam(nat(), T::lam(neg, T::fst(T::snd(v(0)))));
+    let motive = T::lam(signed(), T::pi(signed_row(B | N), empty()));
+    T::lam(signed(), induct(v(0), motive, [nn_case, neg_case].into()))
+}
+
+// An equality d = 0 transports the given order witness into Empty.
+fn one_label_row(d: T, label: T, fiber: T) -> T {
+    let absurd = T::j(T::lam(signed(), fiber), T::refl(zero()), v(0));
+    let deny = T::lam(T::id_ty(signed(), d, of_nat(zero())), absurd);
+    T::pair(label, T::pair(deny, T::refl(zero())))
+}
+
+#[test]
+fn negative_one_breaks_the_zero_bound_without_nonnegativity() {
+    use ReplayOutcome::{Accepted, Rejected};
+    let models = |mask| T::sigma(signed(), signed_row(mask));
+    let conflict = |mask| T::pi(signed(), T::pi(signed_row(mask), empty()));
+    check(conflict(B | N), signed_conflict(), Accepted);
+    let minus_one = neg_succ(zero());
+    let plus_one = of_nat(succ(zero()));
+    // A hypothetical equality transports reflexive order into the empty
+    // fiber 0 <= -1 or 1 <= 0, respectively.
+    let left = signed_le(v(0), minus_one.clone());
+    let right = signed_le(plus_one.clone(), v(0));
+    for (mask, other, d, fiber) in [(B, N, minus_one, left), (N, B, plus_one, right)] {
+        let row = one_label_row(d.clone(), T::refl(zero()), fiber);
+        let witness = T::pair(d, row.clone());
+        check(models(mask), witness.clone(), Accepted);
+        check(models(other), witness, Rejected);
+        check(models(mask), T::pair(zero(), row), Rejected);
+        check(conflict(mask), signed_conflict(), Rejected);
+    }
+}
+
+// C is the ordered choice d = 30 or d = 0. The first equation
+// transports B to 30 <= 0. The second contradicts the fixed denial.
+// No branch assumes that d is nonnegative.
+fn signed_endpoint_conflict() -> T {
+    // Locals within each case: d, row, equation.
+    let bound = T::fst(v(1));
+    let transport = T::lam(signed(), signed_le(v(0), of_nat(zero())));
+    let high = T::lam(
+        T::id_ty(signed(), v(1), of_nat(numeral(30))),
+        T::j(transport, bound, v(0)),
+    );
+    let denial = T::fst(T::snd(T::snd(v(1))));
+    let low = T::lam(
+        T::id_ty(signed(), v(1), of_nat(zero())),
+        T::app(denial, v(0)),
+    );
+    let motive = T::lam(signed_hit(v(1)), empty());
+    let cases = induct(T::fst(T::snd(v(0))), motive, [high, low].into());
+    T::lam(signed(), T::lam(signed_row(B | C), cases))
+}
+
+#[test]
+fn signed_endpoint_core_preserves_the_order_of_alternatives() {
+    use ReplayOutcome::{Accepted, Rejected};
+    let models = |mask| T::sigma(signed(), signed_row(mask));
+    let conflict = |mask| T::pi(signed(), T::pi(signed_row(mask), empty()));
+    let hit = |d: T, tag| ctor(signed_hit(d.clone()), tag, [T::refl(d)].into());
+    let yes = || T::refl(zero());
+    let positive = |tag| {
+        let row = T::pair(yes(), T::pair(hit(of_nat(zero()), tag), yes()));
+        T::pair(of_nat(zero()), row)
+    };
+    let both = T::sigma(signed(), signed_labels(B | C, positive_t()));
+    check(both.clone(), positive(1), Accepted);
+    check(both, positive(0), Rejected);
+    check(conflict(B | C), signed_endpoint_conflict(), Accepted);
+
+    // Drop B. The left endpoint witnesses C. Transport 1 <= 30
+    // along a hypothetical 30 = 0 into the empty fiber 1 <= 0.
+    let without_b = |tag| {
+        let d = of_nat(numeral(30));
+        let fiber = signed_le(of_nat(succ(zero())), v(0));
+        let row = one_label_row(d.clone(), hit(d.clone(), tag), fiber);
+        T::pair(d, row)
+    };
+    check(models(C), without_b(0), Accepted);
+    check(models(C), without_b(1), Rejected);
+
+    // Drop C. A negative signed witness cannot inhabit the Nat carrier.
+    let d = neg_succ(zero());
+    let row = one_label_row(d.clone(), yes(), signed_le(v(0), d.clone()));
+    check(models(B), T::pair(d.clone(), row.clone()), Accepted);
+    check(models(B), T::pair(zero(), row.clone()), Rejected);
+    let natural = T::sigma(nat(), Grant { t: 30, r: 0 }.row(B));
+    check(natural, T::pair(d, row), Rejected);
+    for mask in [B, C, B | N] {
+        check(conflict(mask), signed_endpoint_conflict(), Rejected);
     }
 }
