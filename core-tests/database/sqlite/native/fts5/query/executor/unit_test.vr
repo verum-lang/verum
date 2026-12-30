@@ -1,0 +1,62 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, query, executor
+// @description: Unit tests for core.database.sqlite.native.fts5.query.executor (execute term, AND, OR, phrase adjacency, NEAR distance, standalone NOT)
+
+module core_tests.database.sqlite.native.fts5.query.executor;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.fts5.posting.posting;
+mount core.database.sqlite.native.fts5.index.index_new;
+mount core.database.sqlite.native.fts5.query.ast.{
+    term, phrase, near, and_op, or_op, not_op,
+};
+mount core.database.sqlite.native.fts5.query.executor.execute;
+
+@test
+fn test_fts5_query_executor_boolean_phrase_and_near() {
+    let mut idx = index_new();
+    // Doc 1: "verum fast engine" at positions 0, 1, 2
+    idx.add_posting("verum".clone(), posting(1_i64, 0, 0));
+    idx.add_posting("fast".clone(), posting(1_i64, 0, 1));
+    idx.add_posting("engine".clone(), posting(1_i64, 0, 2));
+    let _ = idx.flush();
+
+    // Doc 2: "verum ... engine" with gap 5, plus second "verum"
+    idx.add_posting("verum".clone(), posting(2_i64, 0, 0));
+    idx.add_posting("verum".clone(), posting(2_i64, 0, 1));
+    idx.add_posting("engine".clone(), posting(2_i64, 0, 6));
+
+    // Single term collapses tf per rowid
+    let r_verum = execute(&term("verum".clone()), &idx);
+    assert_eq(r_verum.len(), 2);
+    assert_eq(r_verum[0].rowid, 1_i64);
+    assert_eq(r_verum[0].tf, 1);
+    assert_eq(r_verum[1].rowid, 2_i64);
+    assert_eq(r_verum[1].tf, 2);
+
+    // AND matches both docs 1 and 2; OR with missing term preserves docs
+    let r_and = execute(&and_op(term("verum".clone()), term("fast".clone())), &idx);
+    assert_eq(r_and.len(), 1);
+    assert_eq(r_and[0].rowid, 1_i64);
+
+    let r_or = execute(&or_op(term("fast".clone()), term("engine".clone())), &idx);
+    assert_eq(r_or.len(), 2);
+
+    // Phrase "verum fast" matches only Doc 1 (adjacent positions 0 -> 1)
+    let mut pw: List<Text> = List.new();
+    pw.push("verum".clone());
+    pw.push("fast".clone());
+    let r_ph = execute(&phrase(pw), &idx);
+    assert_eq(r_ph.len(), 1);
+    assert_eq(r_ph[0].rowid, 1_i64);
+
+    // NEAR("verum", "engine", 2) matches Doc 1 (distance 2) and excludes Doc 2 (distance 5)
+    let r_near = execute(&near("verum".clone(), "engine".clone(), 2), &idx);
+    assert_eq(r_near.len(), 1);
+    assert_eq(r_near[0].rowid, 1_i64);
+
+    // Standalone NOT yields empty
+    assert_eq(execute(&not_op(term("verum".clone())), &idx).len(), 0);
+}

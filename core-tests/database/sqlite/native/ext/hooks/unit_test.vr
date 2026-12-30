@@ -1,0 +1,42 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, hooks
+// @description: Unit tests for core.database.sqlite.native.ext.hooks (CommitDecision, AuthAction, AuthDecision, ConstantBusyHandler, TraceEvent, UpdateOp)
+
+module core_tests.database.sqlite.native.ext.hooks;
+
+mount core.database.sqlite.native.ext.hooks.{
+    CommitDecision, UpdateOp, op_name,
+    AuthAction, AuthDecision,
+    BusyHandler, constant_busy,
+    TraceEvent,
+};
+
+@test
+fn test_hook_enums_and_constant_busy_handler() {
+    assert(CommitDecision.CdAllow is CommitDecision.CdAllow);
+    assert(CommitDecision.CdAbort("veto".clone()) is CommitDecision.CdAbort(_));
+
+    assert_eq(op_name(&UpdateOp.UoInsert), "INSERT");
+    assert_eq(op_name(&UpdateOp.UoUpdate), "UPDATE");
+    assert_eq(op_name(&UpdateOp.UoDelete), "DELETE");
+
+    let act = AuthAction.AaReadColumn("users".clone(), "email".clone());
+    assert(act is AuthAction.AaReadColumn(_, _));
+    assert(AuthDecision.AdAllow is AuthDecision.AdAllow);
+    assert(AuthDecision.AdDeny is AuthDecision.AdDeny);
+    assert(AuthDecision.AdIgnore is AuthDecision.AdIgnore);
+
+    let ev = TraceEvent.TeStmt("SELECT 1".clone());
+    assert(ev is TraceEvent.TeStmt(_));
+    assert(TraceEvent.TeRow is TraceEvent.TeRow);
+    assert(TraceEvent.TeClose is TraceEvent.TeClose);
+
+    let mut bh = constant_busy(3);
+    assert(bh.on_busy(0));
+    assert(bh.on_busy(1));
+    assert(bh.on_busy(2));
+    assert(!bh.on_busy(3));
+    assert(!bh.on_busy(10));
+}

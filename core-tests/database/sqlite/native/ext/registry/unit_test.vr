@@ -1,0 +1,48 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, registry
+// @description: Unit tests for core.database.sqlite.native.ext.registry (RegistryError, FnRegistry defaults, lookups, drop_scalar, client_data)
+
+module core_tests.database.sqlite.native.ext.registry;
+
+mount core.database.sqlite.native.ext.registry.{
+    RegistryError, registry_new,
+};
+
+@test
+fn test_fn_registry_defaults_lookups_and_error_traits() {
+    let e1 = RegistryError.AlreadyRegistered("my_fn".clone());
+    let e2 = RegistryError.NotFound("other".clone());
+    let e3 = RegistryError.InvalidArity("bad".clone());
+    assert_eq(e1, RegistryError.AlreadyRegistered("my_fn".clone()));
+    assert(e1 != e2);
+    assert(f"{e1}".contains(&"my_fn"));
+    assert(f"{e2}".contains(&"other"));
+    assert(f"{e3}".contains(&"bad"));
+
+    let reg = registry_new();
+    assert_eq(reg.scalar_count(), 0);
+    assert_eq(reg.aggregate_count(), 0);
+    assert(reg.find_scalar(&"missing".clone()).is_none());
+    assert(reg.find_aggregate(&"missing".clone()).is_none());
+    assert(!reg.has_commit_hook());
+    assert(!reg.has_rollback_hook());
+    assert(!reg.has_update_hook());
+    assert(!reg.has_authorizer());
+    assert(!reg.has_busy_handler());
+    assert(!reg.has_progress_handler());
+    assert(!reg.has_trace_hook());
+    assert_eq(reg.client_data().sqlite3_get_clientdata(&"k".clone()), 0_i64);
+}
+
+@test
+fn test_fn_registry_drop_scalar_and_clear_commit_hook_guards() {
+    // Note: chained &mut FnRegistry calls hit E312 (T6841); isolate each mutating call.
+    let absent = "absent".clone();
+    let mut r1 = registry_new();
+    assert(!r1.drop_scalar(&absent));
+
+    let mut r2 = registry_new();
+    r2.clear_commit_hook();
+}

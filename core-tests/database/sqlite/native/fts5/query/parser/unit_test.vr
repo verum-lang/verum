@@ -1,0 +1,58 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, query, parser
+// @description: Unit tests for core.database.sqlite.native.fts5.query.parser (lex, tok_kind_name, parse boolean/phrase/parenthesised queries, Fts5ParseError)
+
+module core_tests.database.sqlite.native.fts5.query.parser;
+
+mount core.database.sqlite.native.fts5.query.ast.{ast_kind_name, collect_terms};
+mount core.database.sqlite.native.fts5.query.parser.{
+    Tok, tok_kind_name, lex, Fts5ParseError, parse,
+};
+
+@test
+fn test_fts5_query_lexer_and_parser() {
+    assert_eq(tok_kind_name(&Tok.TokWord("a".clone())), "word");
+    assert_eq(tok_kind_name(&Tok.TokAnd), "and");
+    assert_eq(tok_kind_name(&Tok.TokOr), "or");
+    assert_eq(tok_kind_name(&Tok.TokNot), "not");
+    assert_eq(tok_kind_name(&Tok.TokQuote), "quote");
+    assert_eq(tok_kind_name(&Tok.TokLParen), "lparen");
+    assert_eq(tok_kind_name(&Tok.TokRParen), "rparen");
+    assert_eq(tok_kind_name(&Tok.TokEof), "eof");
+
+    let toks = lex(&"(alpha OR beta) AND \"quick fox\"".clone());
+    assert(toks.len() >= 10);
+
+    // Boolean precedence: OR at top level, AND inside
+    let q = parse(&"alpha AND beta OR gamma".clone()).unwrap();
+    assert_eq(ast_kind_name(&q), "or");
+    let ts = collect_terms(&q);
+    assert_eq(ts.len(), 3);
+    assert_eq(ts[0], "alpha");
+    assert_eq(ts[1], "beta");
+    assert_eq(ts[2], "gamma");
+
+    // Quoted phrase
+    let ph = parse(&"\"verum sqlite\"".clone()).unwrap();
+    assert_eq(ast_kind_name(&ph), "phrase");
+    assert_eq(collect_terms(&ph).len(), 2);
+
+    // Empty and unclosed quote errors + Display/Eq
+    match parse(&"   ".clone()) {
+        Result.Err(e_empty) => {
+            assert_eq(e_empty, Fts5ParseError.PeEmpty);
+            assert(f"{e_empty}".contains(&"empty"));
+        }
+        Result.Ok(_) => panic("expected PeEmpty"),
+    }
+
+    match parse(&"\"unterminated".clone()) {
+        Result.Err(e_unclosed) => {
+            assert_eq(e_unclosed, Fts5ParseError.PeUnclosedQuote);
+            assert(f"{e_unclosed}".contains(&"unclosed"));
+        }
+        Result.Ok(_) => panic("expected PeUnclosedQuote"),
+    }
+}

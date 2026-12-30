@@ -1,0 +1,25 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, pragmas, extended
+// @description: Unit tests for core.database.sqlite.native.pragmas.extended (extended_catalogue, extended_count, case-insensitive extended_lookup)
+
+module core_tests.database.sqlite.native.pragmas.extended;
+
+mount core.database.sqlite.native.pragmas.extended.{
+    extended_catalogue, extended_lookup, extended_count,
+};
+
+@test
+fn test_extended_pragma_catalogue_and_lookup() {
+    let cat = extended_catalogue();
+    let n = extended_count();
+    assert(n >= 40);
+    assert_eq(cat.len(), n);
+
+    assert(extended_lookup(&"defensive".clone()).is_some());
+    assert(extended_lookup(&"TRUSTED_SCHEMA".clone()).is_some());
+    assert(extended_lookup(&"Enable_Load_Extension".clone()).is_some());
+    assert(extended_lookup(&"rtree_check".clone()).is_some());
+    assert(extended_lookup(&"nonexistent_pragma_xyz".clone()).is_none());
+}

@@ -1,0 +1,49 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, window
+// @description: Unit tests for core.database.sqlite.native.ext.window (WindowFrame, WindowFn, RowNumber, WSum sliding frame forward/back)
+
+module core_tests.database.sqlite.native.ext.window;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.ext.window.{
+    WindowFn, frame_default, row_number, w_sum,
+};
+
+fn row1(v: Int64) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(v));
+    r
+}
+
+@test
+fn test_window_row_number_and_sliding_w_sum() {
+    let frame = frame_default();
+    let empty: List<Register> = List.new();
+
+    // RowNumber
+    let rn = row_number();
+    assert_eq(rn.name(), "row_number");
+    assert_eq(rn.arity(), 0);
+    let mut rst = rn.init(&frame);
+    rn.step_forward(&mut rst, &empty);
+    assert(rn.value(&rst) is Register.RInt(1_i64));
+    rn.step_forward(&mut rst, &empty);
+    assert(rn.finalize(rst) is Register.RInt(2_i64));
+
+    // WSum sliding window: +10, +20 -> 30, then step_back(10) -> 20
+    let ws = w_sum(0);
+    assert_eq(ws.name(), "w_sum");
+    assert_eq(ws.arity(), 1);
+    let mut wst = ws.init(&frame);
+    assert(ws.value(&wst) is Register.RNull);
+    let r10 = row1(10_i64);
+    let r20 = row1(20_i64);
+    ws.step_forward(&mut wst, &r10);
+    ws.step_forward(&mut wst, &r20);
+    assert(ws.value(&wst) is Register.RInt(30_i64));
+    ws.step_back(&mut wst, &r10);
+    assert(ws.finalize(wst) is Register.RInt(20_i64));
+}

@@ -1,0 +1,39 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, merger
+// @description: Unit tests for core.database.sqlite.native.fts5.merger (Fts5MergeAction, default_policy, decide idle/compact, promote)
+
+module core_tests.database.sqlite.native.fts5.merger;
+
+mount core.database.sqlite.native.fts5.posting.posting;
+mount core.database.sqlite.native.fts5.segment.SegmentLevel;
+mount core.database.sqlite.native.fts5.index.index_new;
+mount core.database.sqlite.native.fts5.merger.{
+    Fts5MergeAction, action_kind_name, default_policy, decide, promote,
+};
+
+@test
+fn test_fts5_merger_policy_decisions_and_level_promotion() {
+    assert_eq(action_kind_name(&Fts5MergeAction.MaIdle), "idle");
+    assert_eq(action_kind_name(&Fts5MergeAction.MaCompactLevel(SegmentLevel.L0)), "compact");
+    assert_eq(action_kind_name(&Fts5MergeAction.MaFlushBuffer), "flush_buffer");
+
+    assert(promote(&SegmentLevel.L0) is SegmentLevel.L1);
+    assert(promote(&SegmentLevel.L1) is SegmentLevel.L2);
+    assert(promote(&SegmentLevel.L2) is SegmentLevel.L3);
+    assert(promote(&SegmentLevel.L3) is SegmentLevel.L3);
+
+    let pol = default_policy();
+    let mut idx = index_new();
+    assert(decide(&pol, &idx) is Fts5MergeAction.MaIdle);
+
+    // Flush 4 segments to reach merge_threshold == 4 -> triggers MaCompactLevel(L0)
+    let mut i: Int = 0;
+    while i < 4 {
+        idx.add_posting("term".clone(), posting((i + 1) as Int64, 0, i));
+        let _ = idx.flush();
+        i = i + 1;
+    }
+    assert(decide(&pol, &idx) is Fts5MergeAction.MaCompactLevel(SegmentLevel.L0));
+}

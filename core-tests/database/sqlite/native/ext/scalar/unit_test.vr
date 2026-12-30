@@ -1,0 +1,52 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, scalar
+// @description: Unit tests for core.database.sqlite.native.ext.scalar (ScalarFnError, check_arity, ClosureScalar, ScalarFn)
+
+module core_tests.database.sqlite.native.ext.scalar;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.ext.fn_flags.flags_pure;
+mount core.database.sqlite.native.ext.scalar.{
+    ScalarFnError, ScalarFn, check_arity, closure_scalar,
+};
+
+@test
+fn test_scalar_fn_arity_closure_eval_and_errors() {
+    assert(check_arity(-1, 0).is_ok());
+    assert(check_arity(-1, 5).is_ok());
+    assert(check_arity(1, 1).is_ok());
+    assert(check_arity(1, 2) is Result.Err(ScalarFnError.ArityMismatch(_)));
+
+    let e1 = ScalarFnError.DomainError("neg".clone());
+    let e2 = ScalarFnError.TypeError("text".clone());
+    assert_eq(e1, ScalarFnError.DomainError("neg".clone()));
+    assert(e1 != e2);
+    assert(f"{e1}".contains(&"neg"));
+
+    let f = closure_scalar("double".clone(), 1, flags_pure(), |args: &List<Register>| {
+        match &args[0] {
+            Register.RInt(v) => Result.Ok(Register.RInt(*v * 2_i64)),
+            _ => Result.Err(ScalarFnError.TypeError("expected int".clone())),
+        }
+    });
+    assert_eq(f.name(), "double");
+    assert_eq(f.arity(), 1);
+    assert(f.flags().is_pure());
+
+    let mut ok_args: List<Register> = List.new();
+    ok_args.push(Register.RInt(21_i64));
+    match f.eval(&ok_args).unwrap() {
+        Register.RInt(n) => assert_eq(n, 42_i64),
+        _ => panic("expected RInt(42)"),
+    }
+
+    let empty_args: List<Register> = List.new();
+    assert(f.eval(&empty_args) is Result.Err(ScalarFnError.ArityMismatch(_)));
+
+    let mut bad_args: List<Register> = List.new();
+    bad_args.push(Register.RText("oops".clone()));
+    assert(f.eval(&bad_args) is Result.Err(ScalarFnError.TypeError(_)));
+}

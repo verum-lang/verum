@@ -1,0 +1,68 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, aggregate
+// @description: Unit tests for core.database.sqlite.native.ext.aggregate (AggregateFn, CountAll, SumInt, MaxInt, Concat)
+
+module core_tests.database.sqlite.native.ext.aggregate;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.ext.aggregate.{
+    AggregateFn, count_all, sum_int, max_int, concat_with,
+};
+
+fn arg1(r: Register) -> List<Register> {
+    let mut a: List<Register> = List.new();
+    a.push(r);
+    a
+}
+
+@test
+fn test_builtin_aggregate_fns() {
+    let empty: List<Register> = List.new();
+
+    // CountAll
+    let ca = count_all();
+    assert_eq(ca.name(), "count_all");
+    assert_eq(ca.arity(), 0);
+    let mut cst = ca.init();
+    ca.step(&mut cst, &empty);
+    ca.step(&mut cst, &empty);
+    ca.step(&mut cst, &empty);
+    assert(ca.finalize(cst) is Register.RInt(3_i64));
+
+    // SumInt: empty -> RNull; non-empty ignores NULLs and sums Int/Real
+    let si = sum_int();
+    assert_eq(si.name(), "sum_int");
+    assert(si.finalize(si.init()) is Register.RNull);
+    let mut sst = si.init();
+    si.step(&mut sst, &arg1(Register.RNull));
+    si.step(&mut sst, &arg1(Register.RInt(10_i64)));
+    si.step(&mut sst, &arg1(Register.RInt(32_i64)));
+    assert(si.finalize(sst) is Register.RInt(42_i64));
+
+    // MaxInt: empty -> RNull; tracks maximum
+    let mi = max_int();
+    assert_eq(mi.name(), "max_int");
+    assert(mi.finalize(mi.init()) is Register.RNull);
+    let mut mst = mi.init();
+    mi.step(&mut mst, &arg1(Register.RInt(-5_i64)));
+    mi.step(&mut mst, &arg1(Register.RInt(17_i64)));
+    mi.step(&mut mst, &arg1(Register.RInt(3_i64)));
+    assert(mi.finalize(mst) is Register.RInt(17_i64));
+
+    // Concat: joins non-null text with separator
+    let cc = concat_with(", ".clone());
+    assert_eq(cc.name(), "concat");
+    assert(cc.finalize(cc.init()) is Register.RNull);
+    let mut tc = cc.init();
+    cc.step(&mut tc, &arg1(Register.RText("a".clone())));
+    cc.step(&mut tc, &arg1(Register.RNull));
+    cc.step(&mut tc, &arg1(Register.RText("b".clone())));
+    cc.step(&mut tc, &arg1(Register.RText("c".clone())));
+    match cc.finalize(tc) {
+        Register.RText(s) => assert_eq(s, "a, b, c"),
+        _ => panic("expected RText(a, b, c)"),
+    }
+}

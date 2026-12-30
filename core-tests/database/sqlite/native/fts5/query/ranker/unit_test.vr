@@ -1,0 +1,45 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, query, ranker
+// @description: Unit tests for core.database.sqlite.native.fts5.query.ranker (bm25_default, doc_stats, bm25_score monotonicity, rank)
+
+module core_tests.database.sqlite.native.fts5.query.ranker;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.fts5.query.executor.{MatchedRowid, matched};
+mount core.database.sqlite.native.fts5.query.ranker.{
+    bm25_default, doc_stats, bm25_score, rank,
+};
+
+fn doc_len_lookup(rowid: Int64) -> Int {
+    if rowid == 1_i64 { 20 } else { 80 }
+}
+
+@test
+fn test_bm25_scoring_monotonicity_and_ranking() {
+    let params = bm25_default();
+    let stats = doc_stats(100, 50.0);
+
+    // Higher term frequency yields strictly higher score for identical doc length & df
+    let s_low_tf = bm25_score(1, 50, 10, &stats, &params);
+    let s_high_tf = bm25_score(5, 50, 10, &stats, &params);
+    assert(s_low_tf > 0.0);
+    assert(s_high_tf > s_low_tf);
+
+    // Rarer term (lower df) yields strictly higher IDF & score than common term
+    let s_rare = bm25_score(2, 50, 2, &stats, &params);
+    let s_common = bm25_score(2, 50, 50, &stats, &params);
+    assert(s_rare > s_common);
+
+    // Shorter document scores higher than longer document at equal tf
+    let s_short = bm25_score(2, 20, 10, &stats, &params);
+    let s_long = bm25_score(2, 80, 10, &stats, &params);
+    assert(s_short > s_long);
+
+    let mut rows: List<MatchedRowid> = List.new();
+    rows.push(matched(1_i64, 2));
+    rows.push(matched(2_i64, 2));
+    let ranked_rows = rank(&rows, 10, doc_len_lookup, &stats, &params);
+    assert_eq(ranked_rows.len(), 2);
+}

@@ -1,0 +1,50 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, loadable
+// @description: Unit tests for core.database.sqlite.native.ext.loadable (LoadError, ExtensionInfo, LoadGate, LoadDecision, try_load)
+
+module core_tests.database.sqlite.native.ext.loadable;
+
+mount core.database.sqlite.native.ext.loadable.{
+    LoadError, extension_info, load_gate_default, LoadDecision, try_load,
+};
+
+@test
+fn test_load_gate_enable_disable_dedup_and_errors() {
+    let e_dis: LoadError = LoadError.LoadDisabled;
+    let e_nf = LoadError.EntryNotFound("init".clone());
+    assert_eq(e_dis, LoadError.LoadDisabled);
+    assert(e_dis != e_nf);
+    assert(f"{e_dis}".contains(&"disabled"));
+    assert(f"{e_nf}".contains(&"init"));
+
+    let mut gate = load_gate_default();
+    assert(!gate.is_enabled());
+    assert_eq(gate.loaded_count(), 0);
+
+    let ext1 = extension_info("fts_extra".clone(), "1.0.0".clone(), "extra fts helpers".clone());
+    let ext1_dup = extension_info("fts_extra".clone(), "1.0.0".clone(), "extra fts helpers".clone());
+    let ext2 = extension_info("geo".clone(), "0.2.0".clone(), "spatial".clone());
+
+    // Disabled gate refuses loading
+    assert_eq(try_load(&gate, &ext1), Result.Err(LoadError.LoadDisabled));
+
+    // Enabling allows load; duplicate name returns LdAlreadyLoaded
+    gate.enable();
+    assert(gate.is_enabled());
+    assert(try_load(&gate, &ext1) is Result.Ok(LoadDecision.LdProceed));
+    assert_eq(gate.record_load(ext1), 0);
+    assert_eq(gate.loaded_count(), 1);
+    assert(try_load(&gate, &ext1_dup) is Result.Ok(LoadDecision.LdAlreadyLoaded(_)));
+    assert(try_load(&gate, &ext2) is Result.Ok(LoadDecision.LdProceed));
+    assert_eq(gate.record_load(ext2), 1);
+
+    let names = gate.names();
+    assert_eq(names.len(), 2);
+    assert_eq(names[0], "fts_extra");
+    assert_eq(names[1], "geo");
+
+    gate.disable();
+    assert(!gate.is_enabled());
+}

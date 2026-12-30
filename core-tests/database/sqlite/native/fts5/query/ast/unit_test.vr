@@ -1,0 +1,44 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, query, ast
+// @description: Unit tests for core.database.sqlite.native.fts5.query.ast (MatchAst builders, ast_kind_name, collect_terms)
+
+module core_tests.database.sqlite.native.fts5.query.ast;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.fts5.query.ast.{
+    ast_kind_name, term, phrase, near, and_op, or_op, not_op, collect_terms,
+};
+
+@test
+fn test_fts5_match_ast_builders_names_and_term_collection() {
+    let t = term("verum".clone());
+    assert_eq(ast_kind_name(&t), "term");
+
+    let mut pw: List<Text> = List.new();
+    pw.push("fast".clone());
+    pw.push("safe".clone());
+    let ph = phrase(pw);
+    assert_eq(ast_kind_name(&ph), "phrase");
+
+    let nr = near("sql".clone(), "engine".clone(), 3);
+    assert_eq(ast_kind_name(&nr), "near");
+
+    let neg = not_op(term("legacy".clone()));
+    assert_eq(ast_kind_name(&neg), "not");
+
+    let conj = and_op(ph, nr);
+    assert_eq(ast_kind_name(&conj), "and");
+
+    let disj = or_op(conj, neg);
+    assert_eq(ast_kind_name(&disj), "or");
+
+    let terms = collect_terms(&disj);
+    assert_eq(terms.len(), 5);
+    assert_eq(terms[0], "fast");
+    assert_eq(terms[1], "safe");
+    assert_eq(terms[2], "sql");
+    assert_eq(terms[3], "engine");
+    assert_eq(terms[4], "legacy");
+}

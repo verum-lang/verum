@@ -1,0 +1,35 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, ext, fn_flags
+// @description: Unit tests for core.database.sqlite.native.ext.fn_flags (flags_default, flags_pure, flags_random)
+
+module core_tests.database.sqlite.native.ext.fn_flags;
+
+mount core.database.sqlite.native.result_codes.function.{
+    is_deterministic, is_innocuous, is_direct_only,
+};
+mount core.database.sqlite.native.ext.fn_flags.{
+    flags_default, flags_pure, flags_random,
+};
+
+@test
+fn test_fn_flags_presets() {
+    let def = flags_default();
+    let pure_f = flags_pure();
+    let rnd = flags_random();
+
+    assert(!is_deterministic(&def));
+    assert(!is_innocuous(&def));
+    assert(!is_direct_only(&def));
+    assert(!def.is_pure());
+
+    assert(is_deterministic(&pure_f));
+    assert(is_innocuous(&pure_f));
+    assert(!is_direct_only(&pure_f));
+    assert(pure_f.is_pure());
+
+    assert(!is_deterministic(&rnd));
+    assert(is_direct_only(&rnd));
+    assert(!rnd.is_pure());
+}
