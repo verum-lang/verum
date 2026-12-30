@@ -795,3 +795,6 @@ fn t6832_no_unconsumed_input_on_either_side_of_admission() {
 
 #[path = "intent/ground.rs"]
 mod ground;
+
+#[path = "intent/shared.rs"]
+mod shared;
