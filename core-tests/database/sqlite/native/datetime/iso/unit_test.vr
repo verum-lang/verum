@@ -1,0 +1,70 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, datetime, iso
+// @description: Unit tests for datetime/iso (ISO date/datetime/time/offset parsing, render, IsoParseError taxonomy)
+
+mount core.base.{Result};
+mount core.database.sqlite.native.datetime.iso.{
+    IpeBadFormat, IpeBadDate, IpeBadTime, IpeOutOfRange,
+    parse_error_name, parse, render,
+};
+
+@test
+fn test_iso_parse_and_render_formats() {
+    // Date-only
+    let s1 = "2025-07-04".clone();
+    match parse(&s1) {
+        Result.Ok(inst) => assert_eq(render(&inst), "2025-07-04 00:00:00.000".clone()),
+        Result.Err(_)   => assert(false),
+    }
+
+    // Full ISO with T, fractional seconds, and timezone offset (+02:00 shifts back to UTC)
+    let s2 = "2025-07-04T15:30:45.125+02:00".clone();
+    match parse(&s2) {
+        Result.Ok(inst) => assert_eq(render(&inst), "2025-07-04 13:30:45.125".clone()),
+        Result.Err(_)   => assert(false),
+    }
+
+    // Time-only anchors at 2000-01-01
+    let s3 = "08:15:30Z".clone();
+    match parse(&s3) {
+        Result.Ok(inst) => assert_eq(render(&inst), "2000-01-01 08:15:30.000".clone()),
+        Result.Err(_)   => assert(false),
+    }
+}
+
+@test
+fn test_iso_parse_errors_and_names() {
+    let e_fmt = IpeBadFormat;
+    let e_date = IpeBadDate;
+    let e_time = IpeBadTime;
+    let e_rng = IpeOutOfRange;
+    assert_eq(parse_error_name(&e_fmt), "bad_format".clone());
+    assert_eq(parse_error_name(&e_date), "bad_date".clone());
+    assert_eq(parse_error_name(&e_time), "bad_time".clone());
+    assert_eq(parse_error_name(&e_rng), "out_of_range".clone());
+    assert(IpeBadFormat == IpeBadFormat);
+    assert(IpeBadDate != IpeBadTime);
+
+    let short = "123".clone();
+    match parse(&short) {
+        Result.Err(e) => assert(e == IpeBadFormat),
+        Result.Ok(_)  => assert(false),
+    }
+    let bad_date = "20XX-01-01".clone();
+    match parse(&bad_date) {
+        Result.Err(e) => assert(e == IpeBadDate),
+        Result.Ok(_)  => assert(false),
+    }
+    let bad_time = "2025-01-01 XX:00".clone();
+    match parse(&bad_time) {
+        Result.Err(e) => assert(e == IpeBadTime),
+        Result.Ok(_)  => assert(false),
+    }
+    let bad_range = "2025-13-01".clone();
+    match parse(&bad_range) {
+        Result.Err(e) => assert(e == IpeOutOfRange),
+        Result.Ok(_)  => assert(false),
+    }
+}

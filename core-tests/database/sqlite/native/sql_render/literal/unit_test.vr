@@ -1,0 +1,51 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, sql_render, literal
+// @description: Unit tests for sql_render/literal (literal_kind and render_literal for NULL, INT, REAL, TEXT, BLOB)
+
+mount core.base.{Text};
+mount core.collections.List;
+mount core.database.sqlite.native.sql_render.literal.{
+    RlNull, RlInt, RlReal, RlText, RlBlob,
+    literal_kind, render_literal,
+};
+
+@test
+fn test_render_literal_all_variants() {
+    let l_null = RlNull;
+    let l_int = RlInt(-123_i64);
+    let l_real = RlReal(1.5);
+    let l_text = RlText("it's ok".clone());
+    let mut bytes: List<u8> = List.new();
+    bytes.push(0xDE as u8);
+    bytes.push(0xAD as u8);
+    bytes.push(0x05 as u8);
+    let l_blob = RlBlob(bytes);
+
+    assert_eq(literal_kind(&l_null), "NULL".clone());
+    assert_eq(literal_kind(&l_int), "INTEGER".clone());
+    assert_eq(literal_kind(&l_real), "REAL".clone());
+    assert_eq(literal_kind(&l_text), "TEXT".clone());
+    assert_eq(literal_kind(&l_blob), "BLOB".clone());
+
+    let mut s_null = Text.new();
+    render_literal(&mut s_null, &l_null);
+    assert_eq(s_null, "NULL".clone());
+
+    let mut s_int = Text.new();
+    render_literal(&mut s_int, &l_int);
+    assert_eq(s_int, "-123".clone());
+
+    let mut s_real = Text.new();
+    render_literal(&mut s_real, &l_real);
+    assert_eq(s_real, "REAL?".clone());
+
+    let mut s_text = Text.new();
+    render_literal(&mut s_text, &l_text);
+    assert_eq(s_text, "'it''s ok'".clone());
+
+    let mut s_blob = Text.new();
+    render_literal(&mut s_blob, &l_blob);
+    assert_eq(s_blob, "X'DEAD05'".clone());
+}

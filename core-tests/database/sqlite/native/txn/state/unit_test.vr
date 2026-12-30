@@ -1,0 +1,39 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, txn, state
+// @description: Unit tests for txn/state (TxnState numeric codes, names, has_pending_writes, from_numeric)
+
+mount core.database.sqlite.native.txn.state.{
+    SQLITE_TXN_NONE, SQLITE_TXN_READ, SQLITE_TXN_WRITE,
+    TxNone, TxRead, TxWrite,
+    state_numeric, state_name, has_pending_writes, from_numeric,
+};
+
+@test
+fn test_txn_state_codes_names_and_roundtrip() {
+    let s_none = TxNone;
+    let s_read = TxRead;
+    let s_write = TxWrite;
+
+    assert_eq(state_numeric(&s_none), SQLITE_TXN_NONE);
+    assert_eq(state_numeric(&s_read), SQLITE_TXN_READ);
+    assert_eq(state_numeric(&s_write), SQLITE_TXN_WRITE);
+
+    assert_eq(state_name(&s_none), "none".clone());
+    assert_eq(state_name(&s_read), "read".clone());
+    assert_eq(state_name(&s_write), "write".clone());
+
+    assert(!has_pending_writes(&s_none));
+    assert(!has_pending_writes(&s_read));
+    assert(has_pending_writes(&s_write));
+
+    let r0 = from_numeric(0);
+    let r1 = from_numeric(1);
+    let r2 = from_numeric(2);
+    let r_unk = from_numeric(99);
+    assert_eq(state_numeric(&r0), SQLITE_TXN_NONE);
+    assert_eq(state_numeric(&r1), SQLITE_TXN_READ);
+    assert_eq(state_numeric(&r2), SQLITE_TXN_WRITE);
+    assert_eq(state_numeric(&r_unk), SQLITE_TXN_NONE);
+}

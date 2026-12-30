@@ -1,0 +1,21 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, txn, autocommit
+// @description: Unit tests for txn/autocommit (AutocommitFlag on/off, is_on, as_int)
+
+mount core.database.sqlite.native.txn.autocommit.{
+    on, off, is_on, as_int,
+};
+
+@test
+fn test_autocommit_flag_on_and_off() {
+    let f_on = on();
+    let f_off = off();
+
+    assert(is_on(&f_on));
+    assert_eq(as_int(&f_on), 1);
+
+    assert(!is_on(&f_off));
+    assert_eq(as_int(&f_off), 0);
+}

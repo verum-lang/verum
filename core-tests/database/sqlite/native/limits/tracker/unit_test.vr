@@ -1,0 +1,88 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, limits, tracker
+// @description: Unit tests for limits/tracker (LimitTracker configure, SoftWarn/Strict/Permissive checks, reset, rearm)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.limits.dimension.{
+    LdMemoryBytes, LdRowsScanned, LdAttachedDbs,
+};
+mount core.database.sqlite.native.limits.policy.{
+    LpPermissive, LpSoftWarn, LpStrict,
+    EdAllow, EdAllowOnceWithWarning, EdDeny,
+    policy_config,
+};
+mount core.database.sqlite.native.limits.tracker.{
+    dimension_state, tracker_new,
+};
+
+@test
+fn test_limit_tracker_soft_warn_rearm_and_reset() {
+    let _ds = dimension_state(policy_config(LdAttachedDbs, 10_i64, LpPermissive));
+    let mut tr = tracker_new();
+    assert_eq(tr.dimension_count(), 0);
+    assert_eq(tr.breach_journal_size(), 0);
+
+    tr.configure(policy_config(LdRowsScanned, 100_i64, LpSoftWarn));
+    assert_eq(tr.dimension_count(), 1);
+
+    // Within cap -> Allow
+    let d1 = tr.check(LdRowsScanned, 80_i64, 10_i64, "q1".clone());
+    assert(d1 is EdAllow);
+    assert_eq(tr.breach_journal_size(), 0);
+
+    // First breach -> AllowOnceWithWarning
+    let d2 = tr.check(LdRowsScanned, 150_i64, 20_i64, "q2".clone());
+    assert(d2 is EdAllowOnceWithWarning);
+    let dim_rows = LdRowsScanned;
+    assert_eq(tr.breach_count(&dim_rows), 1);
+    assert_eq(tr.breach_journal_size(), 1);
+    match tr.current_value(&dim_rows) {
+        Maybe.Some(v) => assert_eq(v, 150_i64),
+        Maybe.None    => assert(false),
+    }
+
+    // Second breach -> Deny
+    let d3 = tr.check(LdRowsScanned, 200_i64, 30_i64, "q3".clone());
+    assert(d3 is EdDeny);
+    assert_eq(tr.breach_count(&dim_rows), 2);
+
+    // Reset running values clears current but preserves breach_count
+    tr.reset_running_values();
+    match tr.current_value(&dim_rows) {
+        Maybe.Some(v) => assert_eq(v, 0_i64),
+        Maybe.None    => assert(false),
+    }
+    assert_eq(tr.breach_count(&dim_rows), 2);
+
+    // Rearm resets SoftWarn breach_count so next breach warns once again
+    tr.rearm_soft_warn();
+    assert_eq(tr.breach_count(&dim_rows), 0);
+    let d4 = tr.check(LdRowsScanned, 120_i64, 40_i64, "q4".clone());
+    assert(d4 is EdAllowOnceWithWarning);
+}
+
+@test
+fn test_limit_tracker_default_strict_and_reconfigure() {
+    let mut tr = tracker_new();
+    let dim_att = LdAttachedDbs;
+    assert(tr.current_value(&dim_att) is Maybe.None);
+
+    // Unconfigured dimension defaults to default_limit (10) + LpStrict
+    let d_ok = tr.check(LdAttachedDbs, 10_i64, 1_i64, "attach".clone());
+    assert(d_ok is EdAllow);
+    let d_deny = tr.check(LdAttachedDbs, 11_i64, 2_i64, "attach".clone());
+    assert(d_deny is EdDeny);
+    assert_eq(tr.breach_count(&dim_att), 1);
+
+    // Reconfiguring preserves dimension count & breach count while applying new policy
+    tr.configure(policy_config(LdAttachedDbs, 10_i64, LpPermissive));
+    assert_eq(tr.dimension_count(), 1);
+    let d_perm = tr.check(LdAttachedDbs, 12_i64, 3_i64, "attach".clone());
+    assert(d_perm is EdAllow);
+    assert_eq(tr.breach_count(&dim_att), 2);
+
+    let dim_mem = LdMemoryBytes;
+    assert_eq(tr.breach_count(&dim_mem), 0);
+}

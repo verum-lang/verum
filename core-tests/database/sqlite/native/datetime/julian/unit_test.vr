@@ -1,0 +1,61 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, datetime, julian
+// @description: Unit tests for datetime/julian (julian_day_int, julian_to_gregorian, day fractions, weekday, leap years)
+
+mount core.database.sqlite.native.datetime.julian.{
+    julian_day_int, ymd, julian_to_gregorian,
+    time_to_day_fraction, day_fraction_to_time,
+    weekday_for, is_leap_year, days_in_month,
+};
+
+@test
+fn test_julian_day_roundtrip_and_weekday() {
+    // 1970-01-01 noon UTC = JD 2440588, Thursday (4)
+    let jd_epoch = julian_day_int(1970, 1, 1);
+    assert_eq(jd_epoch, 2440588_i64);
+    assert_eq(weekday_for(jd_epoch), 4);
+
+    let g = julian_to_gregorian(jd_epoch);
+    let (y, mo, d) = g.parts();
+    assert_eq(y, 1970);
+    assert_eq(mo, 1);
+    assert_eq(d, 1);
+
+    // 2000-01-01 was Saturday (6)
+    let jd_2000 = julian_day_int(2000, 1, 1);
+    assert_eq(weekday_for(jd_2000), 6);
+    let g2 = julian_to_gregorian(jd_2000);
+    let (y2, mo2, d2) = g2.parts();
+    assert_eq(y2, 2000);
+    assert_eq(mo2, 1);
+    assert_eq(d2, 1);
+
+    let manual = ymd(2025, 12, 31);
+    let (my, mm, md) = manual.parts();
+    assert_eq(my, 2025);
+    assert_eq(mm, 12);
+    assert_eq(md, 31);
+}
+
+@test
+fn test_day_fraction_leap_years_and_days_in_month() {
+    let frac = time_to_day_fraction(12, 0, 0, 0);
+    let (h, m, s, ms) = day_fraction_to_time(frac);
+    assert_eq(h, 12);
+    assert_eq(m, 0);
+    assert_eq(s, 0);
+    assert_eq(ms, 0);
+
+    assert(is_leap_year(2000));
+    assert(is_leap_year(2024));
+    assert(!is_leap_year(1900));
+    assert(!is_leap_year(2025));
+
+    assert_eq(days_in_month(2024, 2), 29);
+    assert_eq(days_in_month(2025, 2), 28);
+    assert_eq(days_in_month(2025, 4), 30);
+    assert_eq(days_in_month(2025, 7), 31);
+    assert_eq(days_in_month(2025, 13), 0);
+}

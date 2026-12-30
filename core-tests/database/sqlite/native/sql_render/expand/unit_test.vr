@@ -1,0 +1,31 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, sql_render, expand
+// @description: Unit tests for sql_render/expand (positional ? and numbered ?N placeholder substitution, quoted preservation)
+
+mount core.collections.List;
+mount core.database.sqlite.native.sql_render.literal.{
+    RlNull, RlInt, RlText,
+};
+mount core.database.sqlite.native.sql_render.expand.{
+    new_bound, expand,
+};
+
+@test
+fn test_sql_expand_positional_numbered_and_quoted() {
+    let mut bindings = List.new();
+    bindings.push(new_bound(1, RlInt(42_i64)));
+    bindings.push(new_bound(2, RlText("alice".clone())));
+    bindings.push(new_bound(3, RlNull));
+
+    // Positional placeholders + quoted '?' preserved verbatim
+    let sql1 = "SELECT '?' FROM users WHERE id = ? AND name = ? AND note IS ?".clone();
+    let out1 = expand(&sql1, &bindings);
+    assert_eq(out1, "SELECT '?' FROM users WHERE id = 42 AND name = 'alice' AND note IS NULL".clone());
+
+    // Numbered ?2 and ?1 plus unbound ?9 left as '?'
+    let sql2 = "SELECT ?2, ?1, ?9 FROM \"q?tbl\"".clone();
+    let out2 = expand(&sql2, &bindings);
+    assert_eq(out2, "SELECT 'alice', 42, ? FROM \"q?tbl\"".clone());
+}

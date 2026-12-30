@@ -1,0 +1,38 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, limits, dimension
+// @description: Unit tests for limits/dimension (dimension_name and default_limit across all 7 LimitDimension variants)
+
+mount core.database.sqlite.native.limits.dimension.{
+    LdMemoryBytes, LdQueryDurationNs, LdRowsScanned, LdPagesCached,
+    LdRecursionDepth, LdSubprogramCount, LdAttachedDbs,
+    dimension_name, default_limit,
+};
+
+@test
+fn test_limit_dimension_names_and_defaults() {
+    let d_mem = LdMemoryBytes;
+    let d_dur = LdQueryDurationNs;
+    let d_rows = LdRowsScanned;
+    let d_pages = LdPagesCached;
+    let d_rec = LdRecursionDepth;
+    let d_sub = LdSubprogramCount;
+    let d_att = LdAttachedDbs;
+
+    assert_eq(dimension_name(&d_mem), "memory_bytes".clone());
+    assert_eq(dimension_name(&d_dur), "query_duration_ns".clone());
+    assert_eq(dimension_name(&d_rows), "rows_scanned".clone());
+    assert_eq(dimension_name(&d_pages), "pages_cached".clone());
+    assert_eq(dimension_name(&d_rec), "recursion_depth".clone());
+    assert_eq(dimension_name(&d_sub), "subprogram_count".clone());
+    assert_eq(dimension_name(&d_att), "attached_dbs".clone());
+
+    assert_eq(default_limit(&d_mem), 134_217_728_i64);
+    assert_eq(default_limit(&d_dur), 30_000_000_000_i64);
+    assert_eq(default_limit(&d_rows), 100_000_000_i64);
+    assert_eq(default_limit(&d_pages), 32_768_i64);
+    assert_eq(default_limit(&d_rec), 1_000_i64);
+    assert_eq(default_limit(&d_sub), 1_000_i64);
+    assert_eq(default_limit(&d_att), 10_i64);
+}

@@ -1,0 +1,23 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, sql_render, normalize
+// @description: Unit tests for sql_render/normalize (whitespace collapse, string/numeric literal replacement, escaped quotes)
+
+mount core.database.sqlite.native.sql_render.normalize.{normalize};
+
+@test
+fn test_sql_normalize_whitespace_and_literals() {
+    let q1 = "  SELECT   id, name  FROM users\n\tWHERE  age >= 21 AND score < 3.5e-2 AND name = 'O''Reilly'  ".clone();
+    assert_eq(
+        normalize(&q1),
+        "SELECT id, name FROM users WHERE age >= ? AND score < ? AND name = ?".clone(),
+    );
+
+    let q2 = "SELECT 1, 2, 'a' FROM t".clone();
+    let q3 = "SELECT 999, 0.5, 'zzz' FROM t".clone();
+    assert_eq(normalize(&q2), normalize(&q3));
+
+    let empty = "   \t\n  ".clone();
+    assert_eq(normalize(&empty), "".clone());
+}

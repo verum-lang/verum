@@ -1,0 +1,67 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, datetime, instant
+// @description: Unit tests for datetime/instant (Julian/Unix/YMD conversions, weekday, clock_parts, shift bounds)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.datetime.instant.{
+    try_from_julian_real, from_julian_real, instant_at, normalise,
+    try_from_ymd_hms, from_ymd_hms, from_ymd, from_unix_seconds,
+};
+
+@test
+fn test_instant_epoch_ymd_and_clock_parts() {
+    let epoch = from_unix_seconds(0_i64);
+    assert_eq(epoch.unix_seconds(), 0_i64);
+    let (y, mo, d) = epoch.ymd_view().parts();
+    assert_eq(y, 1970);
+    assert_eq(mo, 1);
+    assert_eq(d, 1);
+    // 1970-01-01 was Thursday (4; Sunday = 0)
+    assert_eq(epoch.weekday(), 4);
+    let (h, mi, s, ms) = epoch.clock_parts();
+    assert_eq(h, 0);
+    assert_eq(mi, 0);
+    assert_eq(s, 0);
+    assert_eq(ms, 0);
+
+    let noon = from_ymd_hms(2025, 6, 15, 14, 30, 45, 250);
+    let (nh, nmi, ns, nms) = noon.clock_parts();
+    assert_eq(nh, 14);
+    assert_eq(nmi, 30);
+    assert_eq(ns, 45);
+    assert_eq(nms, 250);
+}
+
+@test
+fn test_instant_shifts_normalise_and_bounds() {
+    let d1 = from_ymd(2024, 2, 28);
+    let d2 = d1.shift_days(2_i64);
+    let (y, mo, d) = d2.ymd_view().parts();
+    // 2024 is a leap year: Feb 28 + 2 days = Mar 1
+    assert_eq(y, 2024);
+    assert_eq(mo, 3);
+    assert_eq(d, 1);
+
+    let s1 = d1.shift_seconds(3661_i64);
+    let (h, mi, s, ms) = s1.clock_parts();
+    assert_eq(h, 1);
+    assert_eq(mi, 1);
+    assert_eq(s, 1);
+    assert_eq(ms, 0);
+
+    let (frac, inst) = normalise(0.5 as Float64, 2440587_i64);
+    assert(frac >= (0.0 as Float64) && frac < (1.0 as Float64));
+    assert_eq(inst.unix_seconds(), 0_i64);
+
+    let _inst2 = instant_at(2440587_i64, 0.5 as Float64);
+    let _inst3 = from_julian_real(2440587.5 as Float64);
+
+    // Out-of-range guards return Maybe.None
+    assert(try_from_julian_real(-1.0 as Float64) is Maybe.None);
+    assert(try_from_julian_real(6000000.0 as Float64) is Maybe.None);
+    assert(try_from_ymd_hms(2025, 13, 1, 0, 0, 0, 0) is Maybe.None);
+    assert(try_from_ymd_hms(2025, 1, 1, 24, 1, 0, 0) is Maybe.None);
+    assert(d1.try_shift_seconds(999_999_999_999_999_i64) is Maybe.None);
+}

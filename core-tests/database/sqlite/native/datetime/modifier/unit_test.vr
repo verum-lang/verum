@@ -1,0 +1,109 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, datetime, modifier
+// @description: Unit tests for datetime/modifier (parsing all modifier shapes and applying calendar/time/weekday shifts)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.datetime.instant.{from_ymd_hms};
+mount core.database.sqlite.native.datetime.iso.{render};
+mount core.database.sqlite.native.datetime.modifier.{
+    MNow, MAddDays, MAddHours, MAddMinutes, MAddSeconds, MAddMonths, MAddYears,
+    MStartOfDay, MStartOfMonth, MStartOfYear, MWeekday, MUnixEpoch, MUtc, MLocaltime,
+    modifier_kind_name, parse, apply,
+};
+
+@test
+fn test_modifier_parse_and_kind_names() {
+    let cases = [
+        ("now", "now"),
+        ("+3 days", "add_days"),
+        ("-2 hours", "add_hours"),
+        ("+15 minutes", "add_minutes"),
+        ("-30 seconds", "add_seconds"),
+        ("+1 month", "add_months"),
+        ("-2 years", "add_years"),
+        ("start of day", "start_of_day"),
+        ("start of month", "start_of_month"),
+        ("start of year", "start_of_year"),
+        ("weekday 0", "weekday"),
+        ("unixepoch", "unixepoch"),
+        ("utc", "utc"),
+        ("localtime", "localtime"),
+    ];
+    let mut i: Int = 0;
+    while i < cases.len() {
+        let (input, want) = cases[i];
+        let inp = input.clone();
+        match parse(&inp) {
+            Maybe.Some(m) => assert_eq(modifier_kind_name(&m), want.clone()),
+            Maybe.None    => assert(false),
+        }
+        i = i + 1;
+    }
+
+    let bad1 = "weekday 9".clone();
+    let bad2 = "+5 centuries".clone();
+    let bad3 = "nonsense".clone();
+    assert(parse(&bad1) is Maybe.None);
+    assert(parse(&bad2) is Maybe.None);
+    assert(parse(&bad3) is Maybe.None);
+}
+
+@test
+fn test_modifier_apply_calendar_and_time_shifts() {
+    // 2025-03-15 14:30:45.000 (Saturday = 6)
+    let base = from_ymd_hms(2025, 3, 15, 14, 30, 45, 0);
+
+    let m_days = MAddDays(5_i64);
+    match apply(&base, &m_days, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-03-20 14:30:45.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    let m_mon = MAddMonths(2);
+    match apply(&base, &m_mon, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-05-15 14:30:45.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    let m_sod = MStartOfDay;
+    match apply(&base, &m_sod, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-03-15 00:00:00.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    let m_som = MStartOfMonth;
+    match apply(&base, &m_som, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-03-01 00:00:00.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    let m_soy = MStartOfYear;
+    match apply(&base, &m_soy, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-01-01 00:00:00.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    // Next Sunday (0) after Saturday 2025-03-15 is 2025-03-16
+    let m_wd = MWeekday(0);
+    match apply(&base, &m_wd, 0_i64) {
+        Maybe.Some(r) => assert_eq(render(&r), "2025-03-16 14:30:45.000".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    // MNow replaces with now_ns (1000 seconds after Unix epoch)
+    let m_now = MNow;
+    match apply(&base, &m_now, 1_000_000_000_000_i64) {
+        Maybe.Some(r) => assert_eq(r.unix_seconds(), 1000_i64),
+        Maybe.None    => assert(false),
+    }
+
+    // Input/timezone modifiers return None in pure instant domain
+    let m_ue = MUnixEpoch;
+    let m_utc = MUtc;
+    let m_loc = MLocaltime;
+    assert(apply(&base, &m_ue, 0_i64) is Maybe.None);
+    assert(apply(&base, &m_utc, 0_i64) is Maybe.None);
+    assert(apply(&base, &m_loc, 0_i64) is Maybe.None);
+}

@@ -1,0 +1,49 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, limits, breach
+// @description: Unit tests for limits/breach (BreachRecord overage/dimension_label, BreachJournal record/by_dimension/last)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.limits.dimension.{
+    LdMemoryBytes, LdRowsScanned, LdAttachedDbs,
+};
+mount core.database.sqlite.native.limits.breach.{
+    breach, journal_new,
+};
+
+@test
+fn test_breach_record_overage_and_journal_queries() {
+    let b1 = breach(LdMemoryBytes, 1000_i64, 1450_i64, 100_i64, "SELECT * FROM big".clone());
+    assert_eq(b1.overage(), 450_i64);
+    assert_eq(b1.dimension_label(), "memory_bytes".clone());
+
+    // Actual <= cap yields 0 overage
+    let b_exact = breach(LdRowsScanned, 500_i64, 500_i64, 200_i64, "scan".clone());
+    assert_eq(b_exact.overage(), 0_i64);
+    assert_eq(b_exact.dimension_label(), "rows_scanned".clone());
+
+    let mut j = journal_new();
+    assert_eq(j.count(), 0);
+    assert(j.last() is Maybe.None);
+
+    j.record(b1);
+    j.record(b_exact);
+    j.record(breach(LdMemoryBytes, 1000_i64, 2000_i64, 300_i64, "sort".clone()));
+
+    assert_eq(j.count(), 3);
+    let d_mem = LdMemoryBytes;
+    let d_rows = LdRowsScanned;
+    let d_att = LdAttachedDbs;
+    assert_eq(j.by_dimension(&d_mem), 2);
+    assert_eq(j.by_dimension(&d_rows), 1);
+    assert_eq(j.by_dimension(&d_att), 0);
+
+    match j.last() {
+        Maybe.Some(last_rec) => {
+            assert_eq(last_rec.overage(), 1000_i64);
+            assert_eq(last_rec.dimension_label(), "memory_bytes".clone());
+        }
+        Maybe.None => assert(false),
+    }
+}

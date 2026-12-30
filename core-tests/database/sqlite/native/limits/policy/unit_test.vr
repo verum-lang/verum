@@ -1,0 +1,35 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, limits, policy
+// @description: Unit tests for limits/policy (LimitPolicy names, decide matrix across prior_breaches, policy_config)
+
+mount core.database.sqlite.native.limits.dimension.{LdMemoryBytes};
+mount core.database.sqlite.native.limits.policy.{
+    LpPermissive, LpSoftWarn, LpStrict,
+    EdAllow, EdAllowOnceWithWarning, EdDeny,
+    policy_name, decide, policy_config,
+};
+
+@test
+fn test_limit_policy_names_and_decide_matrix() {
+    let p_perm = LpPermissive;
+    let p_soft = LpSoftWarn;
+    let p_strict = LpStrict;
+
+    assert_eq(policy_name(&p_perm), "permissive".clone());
+    assert_eq(policy_name(&p_soft), "soft_warn".clone());
+    assert_eq(policy_name(&p_strict), "strict".clone());
+
+    assert(decide(&p_perm, 0) is EdAllow);
+    assert(decide(&p_perm, 5) is EdAllow);
+
+    assert(decide(&p_soft, 0) is EdAllowOnceWithWarning);
+    assert(decide(&p_soft, 1) is EdDeny);
+    assert(decide(&p_soft, 10) is EdDeny);
+
+    assert(decide(&p_strict, 0) is EdDeny);
+    assert(decide(&p_strict, 3) is EdDeny);
+
+    let _cfg = policy_config(LdMemoryBytes, 1024_i64, LpStrict);
+}

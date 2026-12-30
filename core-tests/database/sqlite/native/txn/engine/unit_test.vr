@@ -1,0 +1,55 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, txn, engine
+// @description: Unit tests for txn/engine (TxnEngine per-schema states, attach, read->write->commit/rollback, autocommit)
+
+mount core.database.sqlite.native.txn.state.{
+    SQLITE_TXN_NONE, SQLITE_TXN_READ, SQLITE_TXN_WRITE,
+};
+mount core.database.sqlite.native.txn.engine.{new_engine};
+
+@test
+fn test_txn_engine_schema_transitions_and_autocommit() {
+    let mut eng = new_engine();
+    let s_main = "main".clone();
+    let s_temp = "temp".clone();
+    let s_aux = "aux".clone();
+    let s_missing = "unknown".clone();
+
+    assert_eq(eng.sqlite3_get_autocommit(), 1);
+    assert_eq(eng.sqlite3_txn_state(&s_main), SQLITE_TXN_NONE);
+    assert_eq(eng.sqlite3_txn_state(&s_temp), SQLITE_TXN_NONE);
+    assert_eq(eng.sqlite3_txn_state(&s_missing), -1);
+
+    // Attach third schema
+    eng.attach("aux".clone());
+    assert_eq(eng.sqlite3_txn_state(&s_aux), SQLITE_TXN_NONE);
+
+    // BEGIN READ on main clears autocommit
+    assert(eng.begin_read("main".clone()));
+    assert_eq(eng.sqlite3_txn_state(&s_main), SQLITE_TXN_READ);
+    assert_eq(eng.sqlite3_get_autocommit(), 0);
+
+    // Promote main to WRITE and open READ on aux
+    assert(eng.promote_to_write("main".clone()));
+    assert_eq(eng.sqlite3_txn_state(&s_main), SQLITE_TXN_WRITE);
+    assert(eng.begin_read("aux".clone()));
+    assert_eq(eng.sqlite3_txn_state(&s_aux), SQLITE_TXN_READ);
+
+    // Commit main -> aux still active so autocommit stays 0
+    assert(eng.commit("main".clone()));
+    assert_eq(eng.sqlite3_txn_state(&s_main), SQLITE_TXN_NONE);
+    assert_eq(eng.sqlite3_get_autocommit(), 0);
+
+    // Rollback aux -> all schemas NONE so autocommit restores to 1
+    assert(eng.rollback("aux".clone()));
+    assert_eq(eng.sqlite3_txn_state(&s_aux), SQLITE_TXN_NONE);
+    assert_eq(eng.sqlite3_get_autocommit(), 1);
+
+    // Unknown schema operations return false
+    assert(!eng.begin_read("unknown".clone()));
+    assert(!eng.promote_to_write("unknown".clone()));
+    assert(!eng.commit("unknown".clone()));
+    assert(!eng.rollback("unknown".clone()));
+}
