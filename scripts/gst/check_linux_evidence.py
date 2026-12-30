@@ -125,14 +125,22 @@ def check_job(row, judgment, checker, installed, outcome="accepted", diagnostic=
     worker = dict(requested=dict(admission=gate.ADMISSION, process=process), installed=None if wall else installed)
     report = dict(profile=gate.NATIVE, checker=checker, accepted=outcome == "accepted", outcome=outcome,
                   limits=gate.ADMISSION, worker=worker, diagnostic=diagnostic)
-    # The native supervisor writes a final LF. Wire order matters to every digest.
+    # worker_with_limits writes the complete Report, including its receipt,
+    # without LF. With zero wall time only the supervisor writes a report.
+    body = encode(report)
+    if not wall:
+        require(len(body) <= installed["output_bytes"], "declared output limit below child receipt size")
+    # main appends LF after validating that report. gate.invoke limits and
+    # hashes the supervisor's stdout separately.
+    stdout = body + b"\n"
+    require(len(stdout) <= gate.PROCESS["output_bytes"], "native supervisor output limit")
     expected = dict(judgment_sha256=sha(encode(judgment)), statement_sha256=sha(encode(judgment["statement"])),
-                    exit=gate.EXIT[outcome], report_sha256=sha(encode(report) + b"\n"), report=report)
+                    exit=gate.EXIT[outcome], report_sha256=sha(stdout), report=report)
     if disclose:
         require(encode(row["judgment"]) == encode(judgment), "submitted judgment differs from pinned term or type")
         expected.update(judgment=judgment, term_sha256=sha(encode(judgment["certificate"]["term"])))
     same(row, expected, "supervised native evidence")
-    require(encode(row["report"]) == encode(report), "native report wire order")
+    require(encode(row["report"]) == body, "native report wire order")
 
 
 def compare(report, controls, checker):
@@ -167,11 +175,15 @@ def review(path, report_sha256, gst, pin, pin_sha256, preparation, preparation_s
         require(re.fullmatch("[0-9a-f]{64}", policy_pin[role]), f"invalid {role}")
     require(policy_pin["source_sha256"] != policy_pin["native_sha256"], "duplicate worker identity")
     for abi in record["abi"].values():
+        versions = abi.get("versions")
+        require(isinstance(versions, list) and versions and versions == sorted(set(versions))
+                and all(re.fullmatch(r"GLIBC_\d+\.\d+(?:\.\d+)?", v) for v in versions),
+                "invalid declared ELF version requirements")
+        required = max(tuple(map(int, v[6:].split("."))) for v in versions)
         require(abi["format"] == "ELF" and abi["interpreters"] == [pair.LOADER]
                 and type(abi["bytes"]) is int and 0 < abi["bytes"] <= pair.MAX_WORKER_BYTES
                 and "libc.so.6" in abi["dependencies"] and set(abi["dependencies"]) <= pair.LIBRARIES
-                and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", abi["required_glibc"])
-                and tuple(map(int, abi["required_glibc"].split("."))) <= pair.UBUNTU_GLIBC,
+                and abi["required_glibc"] == ".".join(map(str, required)) and required <= pair.UBUNTU_GLIBC,
                 "unsupported declared ELF metadata")
     controls = pair.gst_controls(gst, pin, policy_pin, elaborator)
     with path.open("rb") as stream:

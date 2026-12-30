@@ -176,6 +176,30 @@ class Attestation(unittest.TestCase):
         limits["address_space_bytes"] = 4096
         with self.assertRaisesRegex(ValueError, "native evidence"):
             self.compare()
+        limits["output_bytes"] = 1
+        with self.assertRaisesRegex(ValueError, "child receipt size"):
+            self.compare()
+
+    def test_child_limit_counts_the_whole_receipt_but_only_supervisor_hash_includes_lf(self):
+        row = self.rows["native"][0]
+        installed = row["report"]["worker"]["installed"]
+        # The bound itself contributes decimal digits to this synthetic wire.
+        for _ in range(2):
+            installed["output_bytes"] = len(gate.encode(row["report"]))
+        child = gate.encode(row["report"])
+        self.assertEqual(len(child), installed["output_bytes"])
+        row["report_sha256"] = gate.sha(child + b"\n")
+        audit.check_job(row, pair.judgment(), policy.CHECKER, installed)
+        row["report_sha256"] = gate.sha(child)
+        with self.assertRaisesRegex(ValueError, "native evidence"):
+            audit.check_job(row, pair.judgment(), policy.CHECKER, installed)
+        installed["output_bytes"] -= 1
+        row["report_sha256"] = gate.sha(gate.encode(row["report"]) + b"\n")
+        with self.assertRaisesRegex(ValueError, "child receipt size"):
+            audit.check_job(row, pair.judgment(), policy.CHECKER, installed)
+        # At wall=0 no child runs and the supervisor explicitly reports installed=null.
+        audit.check_job(self.rows["native"][3], pair.judgment(), policy.CHECKER, None,
+                        *audit.control_cases()[3][1:])
 
     def test_outer_approval_and_exact_delivery_context(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -184,7 +208,7 @@ class Attestation(unittest.TestCase):
         pin = dict(schema="gst-verum-toolchain/1", profile=gate.NATIVE, source_sha256="a" * 64,
                    native_sha256="b" * 64, checker=policy.CHECKER)
         abi = {name: dict(format="ELF", interpreters=[pair.LOADER], bytes=128,
-                          dependencies=["libc.so.6"], required_glibc="2.34")
+                          dependencies=["libc.so.6"], versions=["GLIBC_2.34"], required_glibc="2.34")
                for name in (pair.NATIVE, pair.SOURCE)}
         record = dict(schema=policy.LINUX, target=pair.TARGET, revision=policy.REVISION,
                       qualification="pending", workers_executed=False, versions=fake_versions(pair.TARGET),
