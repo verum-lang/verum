@@ -174,3 +174,25 @@ fn identical_body_and_domain_cannot_authorize_a_different_source_file() {
         Err(Error::ChangedContext),
     );
 }
+
+#[test]
+fn signed_projection_rejects_a_changed_domain_before_testing_the_fragment() {
+    use verum_source_proof::guard_intent::plan::difference::BoundPlan;
+    let source = renew_source(false, true);
+    let narrow = renew_source(true, true);
+    let full = build_integer(&source, OWNER).unwrap();
+    let restricted = build_integer(&narrow, OWNER).unwrap();
+    // has_holder is Bool. Encoding true as the integer 1 must not grant
+    // admission, even when this concrete assignment passes the precondition.
+    let args = [1, 7, 1, 10, 7, 1, 10, 2];
+    for (text, approved, other) in [(&source, &full, &restricted), (&narrow, &restricted, &full)] {
+        assert!(matches!(
+            BoundPlan::bind(text, approved, other, &args),
+            Err(Error::ChangedContext)
+        ));
+        assert!(matches!(
+            BoundPlan::bind(text, approved, approved, &args),
+            Err(Error::Unsupported)
+        ));
+    }
+}

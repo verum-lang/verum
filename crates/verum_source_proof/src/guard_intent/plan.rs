@@ -6,6 +6,7 @@ use super::{
     inspect, location, name, pair, sha256, slot, strip,
 };
 
+pub mod difference;
 pub mod file;
 
 /// Postfix syntax over declaration-order slots. Occurrences and operand
