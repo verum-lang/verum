@@ -1,0 +1,121 @@
+// =============================================================================
+// database/sqlite/native/builtins/registry/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.registry —
+// ScalarKind wire-code bijection (kind_code / kind_from_code), case-insensitive
+// name & alias lookup, Arity validation, and AggregateKind mapping.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, registry
+
+module core_tests.database.sqlite.native.builtins.registry;
+
+mount core.database.sqlite.native.builtins.registry.{
+    ScalarKind,
+    KLength, KLower, KUpper, KConcat, KSubstr, KTrim, KLtrim, KRtrim,
+    KReplace, KInstr, KHex, KUnicode, KChar, KQuote, KConcatWs, KGlob,
+    KLike, KNotLike, KSoundex, KUnhex,
+    KAbs, KRound, KCoalesce, KIfnull, KNullif, KMin, KMax, KIif, KSign,
+    KRandom, KRandomBlob, KZeroBlob, KLikely, KUnlikely, KLikelihood,
+    KPi, KSqrt, KPow, KMod, KCeil, KFloor, KExp, KLn, KLog, KLog2, KLog10,
+    KSin, KCos, KTan, KAsin, KAcos, KAtan, KAtan2, KSinh, KCosh, KTanh,
+    KAsinh, KAcosh, KAtanh, KDegrees, KRadians, KTrunc,
+    KTypeof, KSqliteVersion, KSqliteSourceId, KChanges, KTotalChanges,
+    KLastInsertRowid,
+    KDate, KTime, KDatetime, KJulianday, KUnixepoch, KStrftime, KTimediff,
+    kind_code, kind_from_code, kind_from_name,
+    Arity, arity_unbounded, arity_exact, arity_range, arity_of, arity_accepts,
+    AggregateKind, AggCount, AggSum, AggAvg, AggMin, AggMax, AggTotal,
+    AggGroupConcat, AggStringAgg, agg_kind_code, agg_from_name,
+};
+
+fn assert_code_roundtrip(k: ScalarKind, expected: Int) {
+    assert_eq(kind_code(&k), expected);
+    match kind_from_code(expected) {
+        Maybe.Some(back) => assert_eq(kind_code(&back), expected),
+        Maybe.None => panic("expected kind_from_code hit"),
+    }
+}
+
+@test
+fn test_wire_code_bijection_and_gaps() {
+    // Representative codes across all five families
+    assert_code_roundtrip(KLength, 0);
+    assert_code_roundtrip(KAbs, 1);
+    assert_code_roundtrip(KLike, 10);
+    assert_code_roundtrip(KNotLike, 11);
+    assert_code_roundtrip(KSign, 27);
+    assert_code_roundtrip(KQuote, 30);
+    assert_code_roundtrip(KLikelihood, 40);
+    assert_code_roundtrip(KPi, 50);
+    assert_code_roundtrip(KTrunc, 76);
+    assert_code_roundtrip(KSqliteVersion, 80);
+    assert_code_roundtrip(KLastInsertRowid, 84);
+    assert_code_roundtrip(KDate, 90);
+    assert_code_roundtrip(KTimediff, 96);
+
+    // Reserved legacy gaps and unassigned codes return None
+    assert(kind_from_code(7) is Maybe.None);
+    assert(kind_from_code(8) is Maybe.None);
+    assert(kind_from_code(9) is Maybe.None);
+    assert(kind_from_code(999) is Maybe.None);
+    assert(kind_from_code(-1) is Maybe.None);
+}
+
+@test
+fn test_name_lookup_aliases_arity_and_aggregates() {
+    // Case-insensitive lookup and SQLite aliases
+    assert(kind_from_name(&"LENGTH".clone()) is Maybe.Some(KLength));
+    assert(kind_from_name(&"SubString".clone()) is Maybe.Some(KSubstr));
+    assert(kind_from_name(&"POWER".clone()) is Maybe.Some(KPow));
+    assert(kind_from_name(&"CEILING".clone()) is Maybe.Some(KCeil));
+    assert(kind_from_name(&"sqlite_version".clone()) is Maybe.Some(KSqliteVersion));
+    assert(kind_from_name(&"STRFTIME".clone()) is Maybe.Some(KStrftime));
+    assert(kind_from_name(&"unknown_fn".clone()) is Maybe.None);
+
+    // Arity rules (exact, range, unbounded)
+    let a_pi = arity_of(&KPi);
+    assert(arity_accepts(&a_pi, 0));
+    assert(!arity_accepts(&a_pi, 1));
+
+    let a_substr = arity_of(&KSubstr);
+    assert(!arity_accepts(&a_substr, 1));
+    assert(arity_accepts(&a_substr, 2));
+    assert(arity_accepts(&a_substr, 3));
+    assert(!arity_accepts(&a_substr, 4));
+
+    let a_coalesce = arity_of(&KCoalesce);
+    assert(!arity_accepts(&a_coalesce, 1));
+    assert(arity_accepts(&a_coalesce, 2));
+    assert(arity_accepts(&a_coalesce, 12));
+
+    let a_range = arity_range(1, 2);
+    assert(arity_accepts(&a_range, 1));
+    assert(arity_accepts(&a_range, 2));
+    assert(!arity_accepts(&a_range, 3));
+
+    let a_exact = arity_exact(3);
+    assert(arity_accepts(&a_exact, 3));
+    assert(!arity_accepts(&a_exact, 2));
+
+    let a_unb = arity_unbounded(1);
+    assert(!arity_accepts(&a_unb, 0));
+    assert(arity_accepts(&a_unb, 50));
+
+    // Aggregate kinds
+    assert_eq(agg_kind_code(&AggCount), 0);
+    assert_eq(agg_kind_code(&AggSum), 1);
+    assert_eq(agg_kind_code(&AggAvg), 2);
+    assert_eq(agg_kind_code(&AggMin), 3);
+    assert_eq(agg_kind_code(&AggMax), 4);
+    assert_eq(agg_kind_code(&AggTotal), 5);
+    assert_eq(agg_kind_code(&AggGroupConcat), 6);
+    assert_eq(agg_kind_code(&AggStringAgg), 7);
+
+    assert(agg_from_name(&"COUNT".clone()) is Maybe.Some(AggCount));
+    assert(agg_from_name(&"Group_Concat".clone()) is Maybe.Some(AggGroupConcat));
+    assert(agg_from_name(&"string_agg".clone()) is Maybe.Some(AggStringAgg));
+    assert(agg_from_name(&"median".clone()) is Maybe.None);
+}

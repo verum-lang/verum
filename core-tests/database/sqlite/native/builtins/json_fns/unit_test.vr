@@ -1,0 +1,111 @@
+// =============================================================================
+// database/sqlite/native/builtins/json_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.json_fns —
+// parse_json, serialise, json_valid, json_canonical, json_type,
+// json_array_length, json_extract, json_array, json_object, and json_quote.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, json
+
+module core_tests.database.sqlite.native.builtins.json_fns;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.builtins.json_fns.{
+    SqlJsonValue, JNull, JBool, JNumber, JString, JArray, JObject, JsonField,
+    json_valid, json_canonical, json_type, json_array_length, json_extract,
+    json_array, json_object, json_quote, parse_json, serialise,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_valid_canonical_type_and_array_length() {
+    let valid_doc = RText(" { \"a\" : true , \"b\" : [ \"x\" , null ] } ".clone());
+    assert_eq(expect_int(json_valid(&valid_doc)), 1_i64);
+    assert_eq(expect_int(json_valid(&RText("{bad".clone()))), 0_i64);
+    assert_eq(expect_int(json_valid(&RInt(1_i64))), 0_i64);
+
+    assert_eq(expect_text(json_canonical(&valid_doc)), "{\"a\":true,\"b\":[\"x\",null]}");
+    assert(json_canonical(&RText("{bad".clone())) is RNull);
+
+    let t_null = expect_text(json_type(&RText("null".clone()), &RNull));
+    let t_true = expect_text(json_type(&RText("true".clone()), &RNull));
+    let t_num = expect_text(json_type(&RText("42".clone()), &RNull));
+    let t_str = expect_text(json_type(&RText("\"hi\"".clone()), &RNull));
+    let t_arr = expect_text(json_type(&RText("[1,2,3]".clone()), &RNull));
+    let t_obj = expect_text(json_type(&valid_doc, &RNull));
+    assert_eq(t_null, "null");
+    assert_eq(t_true, "true");
+    assert_eq(t_num, "real");
+    assert_eq(t_str, "text");
+    assert_eq(t_arr, "array");
+    assert_eq(t_obj, "object");
+
+    assert_eq(expect_int(json_array_length(&RText("[10,20,30]".clone()))), 3_i64);
+    assert_eq(expect_int(json_array_length(&RText("{\"k\":1}".clone()))), 0_i64);
+    assert(json_array_length(&RText("invalid".clone())) is RNull);
+}
+
+@test
+fn test_extract_and_constructors() {
+    let doc = RText("{\"user\":{\"name\":\"Ada\",\"scores\":[10,25.5],\"active\":true}}".clone());
+
+    assert_eq(expect_text(json_extract(&doc, &RText("$.user.name".clone()))), "Ada");
+    match json_extract(&doc, &RText("$.user.scores[0]".clone())) {
+        RInt(n) => assert_eq(n, 10_i64),
+        RReal(v) => assert_eq(v, 10.0),
+        _ => panic("expected numeric 10 for scores[0]"),
+    }
+    match json_extract(&doc, &RText("$.user.scores[1]".clone())) {
+        RReal(v) => assert_eq(v, 25.5),
+        _ => panic("expected RReal 25.5"),
+    }
+    assert_eq(expect_int(json_extract(&doc, &RText("$.user.active".clone()))), 1_i64);
+
+    // Missing path, out-of-bounds index, and overflowing index all return NULL
+    assert(json_extract(&doc, &RText("$.user.missing".clone())) is RNull);
+    assert(json_extract(&doc, &RText("$.user.scores[9]".clone())) is RNull);
+    assert(json_extract(&doc, &RText("$.user.scores[99999999999999999999]".clone())) is RNull);
+    assert(json_extract(&doc, &RText("no_dollar".clone())) is RNull);
+
+    // Constructors
+    let mut arr_args: List<Register> = List.new();
+    arr_args.push(RText("a".clone()));
+    arr_args.push(RNull);
+    assert_eq(expect_text(json_array(&arr_args)), "[\"a\",null]");
+
+    let mut obj_args: List<Register> = List.new();
+    obj_args.push(RText("k1".clone()));
+    obj_args.push(RText("v1".clone()));
+    obj_args.push(RText("k2".clone()));
+    obj_args.push(RNull);
+    assert_eq(expect_text(json_object(&obj_args)), "{\"k1\":\"v1\",\"k2\":null}");
+
+    assert_eq(expect_text(json_quote(&RNull)), "null");
+    assert_eq(expect_text(json_quote(&RText("a\"b\nc".clone()))), "\"a\\\"b\\nc\"");
+
+    // parse_json + serialise direct round-trip
+    let s = "[\"hello\",true,null]".clone();
+    match parse_json(&s) {
+        Maybe.Some(v) => assert_eq(serialise(&v), "[\"hello\",true,null]"),
+        Maybe.None => panic("expected valid parse_json"),
+    }
+}

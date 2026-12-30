@@ -1,0 +1,63 @@
+// =============================================================================
+// database/sqlite/native/distribution/features/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.distribution.features —
+// FeatureFlag accessors, loom_features catalogue, case-insensitive lookup,
+// enabled_features filtering, and default security policy.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, distribution, features
+
+module core_tests.database.sqlite.native.distribution.features;
+
+mount core.database.sqlite.native.distribution.features.{
+    FeatureFlag, flag, loom_features, feature_enabled, feature_lookup,
+    feature_count, enabled_features,
+};
+
+@test
+fn test_loom_features_catalogue_and_lookup() {
+    let all = loom_features();
+    assert_eq(all.len(), 20);
+    assert_eq(feature_count(), 20);
+
+    // 19 enabled by default; ENABLE_LOAD_EXTENSION is off for security
+    let enabled = enabled_features();
+    assert_eq(enabled.len(), 19);
+
+    let q_fts = "ENABLE_FTS5".clone();
+    let q_fts_lo = "enable_fts5".clone();
+    let q_load = "ENABLE_LOAD_EXTENSION".clone();
+    let q_missing = "ENABLE_NONEXISTENT".clone();
+
+    assert(feature_enabled(&q_fts));
+    assert(feature_enabled(&q_fts_lo));
+    assert(!feature_enabled(&q_load));
+    assert(!feature_enabled(&q_missing));
+
+    match feature_lookup(&q_fts_lo) {
+        Maybe.Some(f) => {
+            assert_eq(f.name(), "ENABLE_FTS5");
+            assert(f.enabled());
+            assert(f.description().contains("Full-text"));
+        }
+        Maybe.None => panic("expected ENABLE_FTS5"),
+    }
+
+    match feature_lookup(&q_load) {
+        Maybe.Some(f) => {
+            assert_eq(f.name(), "ENABLE_LOAD_EXTENSION");
+            assert(!f.enabled());
+        }
+        Maybe.None => panic("expected ENABLE_LOAD_EXTENSION"),
+    }
+
+    assert(feature_lookup(&q_missing) is Maybe.None);
+
+    let custom = flag("CUSTOM_OPT".clone(), true, "Custom toggle".clone());
+    assert_eq(custom.name(), "CUSTOM_OPT");
+    assert(custom.enabled());
+    assert_eq(custom.description(), "Custom toggle");
+}

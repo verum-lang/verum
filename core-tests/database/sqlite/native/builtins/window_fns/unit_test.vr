@@ -1,0 +1,163 @@
+// =============================================================================
+// database/sqlite/native/builtins/window_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.window_fns —
+// WindowKind codes and WindowState evaluation for ROW_NUMBER, RANK,
+// DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE,
+// LAST_VALUE, and NTH_VALUE.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, window
+
+module core_tests.database.sqlite.native.builtins.window_fns;
+
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.builtins.window_fns.{
+    WindowKind, WRowNumber, WRank, WDenseRank, WPercentRank, WCumeDist,
+    WNtile, WLag, WLead, WFirstValue, WLastValue, WNthValue,
+    window_kind_code, WindowState, window_new,
+    window_set_offset, window_set_default, window_set_n,
+    window_set_partition_size, window_step, window_value,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_window_kind_codes_and_ranking_functions() {
+    assert_eq(window_kind_code(&WRowNumber), 0);
+    assert_eq(window_kind_code(&WRank), 1);
+    assert_eq(window_kind_code(&WDenseRank), 2);
+    assert_eq(window_kind_code(&WPercentRank), 3);
+    assert_eq(window_kind_code(&WCumeDist), 4);
+    assert_eq(window_kind_code(&WNtile), 5);
+    assert_eq(window_kind_code(&WLag), 6);
+    assert_eq(window_kind_code(&WLead), 7);
+    assert_eq(window_kind_code(&WFirstValue), 8);
+    assert_eq(window_kind_code(&WLastValue), 9);
+    assert_eq(window_kind_code(&WNthValue), 10);
+
+    // ROW_NUMBER: 1, 2, 3
+    let mut rn = window_new(0);
+    window_step(&mut rn, &RInt(10_i64), false);
+    assert_eq(expect_int(window_value(&rn)), 1_i64);
+    window_step(&mut rn, &RInt(10_i64), true);
+    assert_eq(expect_int(window_value(&rn)), 2_i64);
+    window_step(&mut rn, &RInt(20_i64), false);
+    assert_eq(expect_int(window_value(&rn)), 3_i64);
+
+    // RANK with tie: 1, 1, 3
+    let mut rk = window_new(1);
+    window_step(&mut rk, &RInt(10_i64), false);
+    assert_eq(expect_int(window_value(&rk)), 1_i64);
+    window_step(&mut rk, &RInt(10_i64), true);
+    assert_eq(expect_int(window_value(&rk)), 1_i64);
+    window_step(&mut rk, &RInt(20_i64), false);
+    assert_eq(expect_int(window_value(&rk)), 3_i64);
+
+    // DENSE_RANK with tie: 1, 1, 2
+    let mut dr = window_new(2);
+    window_step(&mut dr, &RInt(10_i64), false);
+    assert_eq(expect_int(window_value(&dr)), 1_i64);
+    window_step(&mut dr, &RInt(10_i64), true);
+    assert_eq(expect_int(window_value(&dr)), 1_i64);
+    window_step(&mut dr, &RInt(20_i64), false);
+    assert_eq(expect_int(window_value(&dr)), 2_i64);
+
+    // PERCENT_RANK over 3 rows: 0.0, 0.5, 1.0
+    let mut pr = window_new(3);
+    window_set_partition_size(&mut pr, 3_i64);
+    window_step(&mut pr, &RInt(1_i64), false);
+    assert_eq(expect_real(window_value(&pr)), 0.0);
+    window_step(&mut pr, &RInt(2_i64), false);
+    assert_eq(expect_real(window_value(&pr)), 0.5);
+    window_step(&mut pr, &RInt(3_i64), false);
+    assert_eq(expect_real(window_value(&pr)), 1.0);
+
+    // CUME_DIST over 4 rows: 0.25, 0.5
+    let mut cd = window_new(4);
+    window_set_partition_size(&mut cd, 4_i64);
+    window_step(&mut cd, &RInt(1_i64), false);
+    assert_eq(expect_real(window_value(&cd)), 0.25);
+    window_step(&mut cd, &RInt(2_i64), false);
+    assert_eq(expect_real(window_value(&cd)), 0.5);
+
+    // NTILE(2) over 4 rows: buckets 1, 1, 2, 2
+    let mut nt = window_new(5);
+    window_set_n(&mut nt, 2_i64);
+    window_set_partition_size(&mut nt, 4_i64);
+    window_step(&mut nt, &RInt(1_i64), false);
+    assert_eq(expect_int(window_value(&nt)), 1_i64);
+    window_step(&mut nt, &RInt(2_i64), false);
+    assert_eq(expect_int(window_value(&nt)), 1_i64);
+    window_step(&mut nt, &RInt(3_i64), false);
+    assert_eq(expect_int(window_value(&nt)), 2_i64);
+    window_step(&mut nt, &RInt(4_i64), false);
+    assert_eq(expect_int(window_value(&nt)), 2_i64);
+}
+
+@test
+fn test_lag_lead_and_value_window_functions() {
+    // LAG(x, 2, "fallback")
+    let mut lg = window_new(6);
+    window_set_offset(&mut lg, 2);
+    window_set_default(&mut lg, RText("fallback".clone()));
+    window_step(&mut lg, &RText("a".clone()), false);
+    assert_eq(expect_text(window_value(&lg)), "fallback");
+    window_step(&mut lg, &RText("b".clone()), false);
+    assert_eq(expect_text(window_value(&lg)), "fallback");
+    window_step(&mut lg, &RText("c".clone()), false);
+    assert_eq(expect_text(window_value(&lg)), "a");
+
+    // LEAD fallback
+    let mut ld = window_new(7);
+    window_set_default(&mut ld, RInt(-1_i64));
+    window_step(&mut ld, &RInt(10_i64), false);
+    assert_eq(expect_int(window_value(&ld)), -1_i64);
+
+    // FIRST_VALUE / LAST_VALUE / NTH_VALUE
+    let mut fv = window_new(8);
+    let mut lv = window_new(9);
+    let mut nv = window_new(10);
+    window_set_n(&mut nv, 2_i64);
+    assert(window_value(&fv) is RNull);
+    assert(window_value(&lv) is RNull);
+    assert(window_value(&nv) is RNull);
+
+    window_step(&mut fv, &RInt(10_i64), false);
+    window_step(&mut fv, &RInt(20_i64), false);
+    window_step(&mut fv, &RInt(30_i64), false);
+    assert_eq(expect_int(window_value(&fv)), 10_i64);
+
+    window_step(&mut lv, &RInt(10_i64), false);
+    window_step(&mut lv, &RInt(20_i64), false);
+    window_step(&mut lv, &RInt(30_i64), false);
+    assert_eq(expect_int(window_value(&lv)), 30_i64);
+
+    window_step(&mut nv, &RInt(10_i64), false);
+    assert(window_value(&nv) is RNull);
+    window_step(&mut nv, &RInt(20_i64), false);
+    assert_eq(expect_int(window_value(&nv)), 20_i64);
+}

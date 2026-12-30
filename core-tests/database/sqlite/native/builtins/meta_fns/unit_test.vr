@@ -1,0 +1,79 @@
+// =============================================================================
+// database/sqlite/native/builtins/meta_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.meta_fns —
+// typeof_value across all 6 Register tags, version/source_id reporting,
+// and MetaCtx DML / INSERT counter tracking.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, meta
+
+module core_tests.database.sqlite.native.builtins.meta_fns;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText, RBlob, RRowId,
+};
+mount core.database.sqlite.native.builtins.meta_fns.{
+    typeof_value, loom_version, loom_source_id,
+    sqlite_version, sqlite_source_id,
+    MetaCtx, meta_ctx_new, changes, total_changes, last_insert_rowid,
+    meta_record_dml, meta_record_insert,
+};
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+@test
+fn test_typeof_and_version_strings() {
+    let mut blob: List<Byte> = List.new();
+    blob.push(1 as Byte);
+
+    assert_eq(expect_text(typeof_value(&RNull)), "null");
+    assert_eq(expect_text(typeof_value(&RInt(42_i64))), "integer");
+    assert_eq(expect_text(typeof_value(&RRowId(7_i64))), "integer");
+    assert_eq(expect_text(typeof_value(&RReal(3.14))), "real");
+    assert_eq(expect_text(typeof_value(&RText("hi".clone()))), "text");
+    assert_eq(expect_text(typeof_value(&RBlob(blob))), "blob");
+
+    assert(loom_version().contains("3.45.0"));
+    assert(loom_source_id().contains("verum-loom"));
+    assert_eq(expect_text(sqlite_version()), loom_version());
+    assert_eq(expect_text(sqlite_source_id()), loom_source_id());
+}
+
+@test
+fn test_meta_ctx_dml_and_insert_tracking() {
+    let mut ctx = meta_ctx_new();
+    assert_eq(expect_int(changes(&ctx)), 0_i64);
+    assert_eq(expect_int(total_changes(&ctx)), 0_i64);
+    assert_eq(expect_int(last_insert_rowid(&ctx)), 0_i64);
+
+    meta_record_insert(&mut ctx, 101_i64);
+    assert_eq(expect_int(changes(&ctx)), 1_i64);
+    assert_eq(expect_int(total_changes(&ctx)), 1_i64);
+    assert_eq(expect_int(last_insert_rowid(&ctx)), 101_i64);
+
+    meta_record_dml(&mut ctx, 5_i64);
+    assert_eq(expect_int(changes(&ctx)), 5_i64);
+    assert_eq(expect_int(total_changes(&ctx)), 6_i64);
+    assert_eq(expect_int(last_insert_rowid(&ctx)), 101_i64);
+
+    meta_record_insert(&mut ctx, 205_i64);
+    assert_eq(expect_int(changes(&ctx)), 1_i64);
+    assert_eq(expect_int(total_changes(&ctx)), 7_i64);
+    assert_eq(expect_int(last_insert_rowid(&ctx)), 205_i64);
+}

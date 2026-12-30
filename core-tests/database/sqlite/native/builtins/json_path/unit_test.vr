@@ -1,0 +1,138 @@
+// =============================================================================
+// database/sqlite/native/builtins/json_path/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.json_path —
+// parse_path (fields, quoted keys, indices, error variants + Display/Eq),
+// apply_mutation (SmSet/SmInsert/SmReplace), apply_remove, and RFC 7396 apply_patch.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, json, path
+
+module core_tests.database.sqlite.native.builtins.json_path;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.builtins.json_fns.{
+    SqlJsonValue, JNull, JBool, JNumber, JString, JArray, JObject, JsonField,
+    parse_json, serialise,
+};
+mount core.database.sqlite.native.builtins.json_path.{
+    PathSeg, PsField, PsIndex,
+    PathParseError, PpEmpty, PpMissingDollar, PpUnclosedBracket, PpInvalidIndex,
+    parse_path,
+    SetMode, SmSet, SmInsert, SmReplace,
+    apply_mutation, apply_remove, apply_patch,
+};
+
+@test
+fn test_parse_path_valid_and_errors() {
+    let p_root = "$".clone();
+    let segs_root = parse_path(&p_root).unwrap();
+    assert_eq(segs_root.len(), 0);
+
+    let p_mix = "$.user.\"full name\"[2].[0]".clone();
+    let segs = parse_path(&p_mix).unwrap();
+    assert_eq(segs.len(), 4);
+    assert(segs[0] is PsField(_));
+    assert(segs[1] is PsField(_));
+    assert(segs[2] is PsIndex(_));
+    assert(segs[3] is PsIndex(_));
+
+    // Error cases + Eq + non-empty formatting
+    let e_empty = match parse_path(&"".clone()) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected PpEmpty"),
+    };
+    assert_eq(e_empty, PpEmpty);
+    assert(e_empty != PpMissingDollar);
+    assert(f"{e_empty}".len() > 0);
+
+    let e_nodollar = match parse_path(&"a.b".clone()) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected PpMissingDollar"),
+    };
+    assert_eq(e_nodollar, PpMissingDollar);
+    assert(f"{e_nodollar}".len() > 0);
+
+    let e_unclosed = match parse_path(&"$[12".clone()) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected PpUnclosedBracket"),
+    };
+    assert_eq(e_unclosed, PpUnclosedBracket);
+    assert(f"{e_unclosed}".len() > 0);
+
+    let e_bad_idx = match parse_path(&"$[abc]".clone()) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected PpInvalidIndex"),
+    };
+    assert_eq(e_bad_idx, PpInvalidIndex);
+    assert(f"{e_bad_idx}".len() > 0);
+
+    // Overflowing index rejected cleanly
+    let e_ovf = match parse_path(&"$[99999999999999999999]".clone()) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected PpInvalidIndex on overflow"),
+    };
+    assert_eq(e_ovf, PpInvalidIndex);
+}
+
+@test
+fn test_mutations_remove_and_rfc7396_patch() {
+    let base_src = "{\"a\":\"old\",\"arr\":[\"x\",\"y\"]}".clone();
+    let base = match parse_json(&base_src) {
+        Maybe.Some(v) => v,
+        Maybe.None => panic("expected valid base JSON"),
+    };
+
+    let p_a = parse_path(&"$.a".clone()).unwrap();
+    let p_b = parse_path(&"$.b".clone()).unwrap();
+    let p_arr0 = parse_path(&"$.arr[0]".clone()).unwrap();
+    let p_arr9 = parse_path(&"$.arr[9]".clone()).unwrap();
+
+    // SmInsert does NOT overwrite existing $.a, DOES insert missing $.b
+    let ins_existing = apply_mutation(&base, &p_a, &JString("new".clone()), SmInsert);
+    assert_eq(serialise(&ins_existing), "{\"a\":\"old\",\"arr\":[\"x\",\"y\"]}");
+
+    let ins_missing = apply_mutation(&base, &p_b, &JBool(true), SmInsert);
+    assert_eq(serialise(&ins_missing), "{\"a\":\"old\",\"arr\":[\"x\",\"y\"],\"b\":true}");
+
+    // SmReplace overwrites existing $.a, ignores missing $.b
+    let rep_existing = apply_mutation(&base, &p_a, &JString("new".clone()), SmReplace);
+    assert_eq(serialise(&rep_existing), "{\"a\":\"new\",\"arr\":[\"x\",\"y\"]}");
+
+    let rep_missing = apply_mutation(&base, &p_b, &JBool(true), SmReplace);
+    assert_eq(serialise(&rep_missing), "{\"a\":\"old\",\"arr\":[\"x\",\"y\"]}");
+
+    // SmSet updates existing array element and appends on overflow
+    let set_elem = apply_mutation(&base, &p_arr0, &JString("z".clone()), SmSet);
+    assert_eq(serialise(&set_elem), "{\"a\":\"old\",\"arr\":[\"z\",\"y\"]}");
+
+    let set_append = apply_mutation(&base, &p_arr9, &JString("w".clone()), SmSet);
+    assert_eq(serialise(&set_append), "{\"a\":\"old\",\"arr\":[\"x\",\"y\",\"w\"]}");
+
+    // apply_remove
+    let rem_a = apply_remove(&base, &p_a);
+    assert_eq(serialise(&rem_a), "{\"arr\":[\"x\",\"y\"]}");
+
+    let rem_arr0 = apply_remove(&base, &p_arr0);
+    assert_eq(serialise(&rem_arr0), "{\"a\":\"old\",\"arr\":[\"y\"]}");
+
+    let root_segs = parse_path(&"$".clone()).unwrap();
+    assert(apply_remove(&base, &root_segs) is JNull);
+
+    // RFC 7396 json_patch merge: delete via null, recursive object merge, add new key
+    let p_base = match parse_json(&"{\"a\":\"keep\",\"drop\":\"bye\",\"nested\":{\"x\":\"1\",\"y\":\"2\"}}".clone()) {
+        Maybe.Some(v) => v,
+        Maybe.None => panic("expected valid patch base"),
+    };
+    let p_delta = match parse_json(&"{\"drop\":null,\"nested\":{\"y\":\"updated\",\"z\":true},\"added\":\"ok\"}".clone()) {
+        Maybe.Some(v) => v,
+        Maybe.None => panic("expected valid patch delta"),
+    };
+    let merged = apply_patch(&p_base, &p_delta);
+    assert_eq(
+        serialise(&merged),
+        "{\"a\":\"keep\",\"nested\":{\"x\":\"1\",\"y\":\"updated\",\"z\":true},\"added\":\"ok\"}"
+    );
+}

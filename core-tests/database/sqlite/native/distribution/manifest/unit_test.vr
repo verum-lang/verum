@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/distribution/manifest/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.distribution.manifest —
+// BuildManifest defaults, host/profile/source_sha mutators, feature queries,
+// version_text, and one_line_summary formatting.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, distribution, manifest
+
+module core_tests.database.sqlite.native.distribution.manifest;
+
+mount core.database.sqlite.native.distribution.manifest.{
+    BuildManifest, manifest_default, one_line_summary,
+};
+
+@test
+fn test_build_manifest_defaults_and_mutators() {
+    let mut m = manifest_default();
+    assert_eq(m.host_triple(), "unknown");
+    assert_eq(m.profile(), "release");
+    assert_eq(m.source_sha(), "unknown");
+    assert_eq(m.version_text(), "0.1.0-alpha+3.45.0");
+    assert_eq(m.version().major, 0);
+    assert_eq(m.version().minor, 1);
+    assert_eq(m.feature_count(), 19);
+
+    let f_json = "ENABLE_JSON1".clone();
+    let f_load = "ENABLE_LOAD_EXTENSION".clone();
+    let f_absent = "UNKNOWN_FEATURE".clone();
+    assert(m.has_feature(&f_json));
+    assert(!m.has_feature(&f_load));
+    assert(!m.has_feature(&f_absent));
+
+    assert_eq(one_line_summary(&m), "loom 0.1.0-alpha+3.45.0 (release)");
+
+    m.set_host("aarch64-apple-darwin".clone());
+    m.set_profile("debug".clone());
+    m.set_source_sha("deadbeef".clone());
+    assert_eq(m.host_triple(), "aarch64-apple-darwin");
+    assert_eq(m.profile(), "debug");
+    assert_eq(m.source_sha(), "deadbeef");
+    assert_eq(one_line_summary(&m), "loom 0.1.0-alpha+3.45.0 (debug)");
+}

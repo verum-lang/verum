@@ -1,0 +1,166 @@
+// =============================================================================
+// database/sqlite/native/builtins/dispatch/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.dispatch —
+// end-to-end eval_scalar routing across string, numeric, math, metadata,
+// and datetime ScalarKind families (including KNotLike inversion and
+// KAbs overflow error propagation).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, dispatch
+
+module core_tests.database.sqlite.native.builtins.dispatch;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText, RBlob,
+};
+mount core.database.sqlite.native.builtins.registry.{
+    ScalarKind,
+    KLength, KLower, KUpper, KConcat, KConcatWs, KSubstr, KTrim, KLtrim, KRtrim,
+    KReplace, KInstr, KHex, KUnhex, KUnicode, KChar, KQuote, KGlob,
+    KLike, KNotLike, KSoundex,
+    KAbs, KRound, KCoalesce, KIfnull, KNullif, KMin, KMax, KIif, KSign,
+    KRandom, KRandomBlob, KZeroBlob, KLikely, KUnlikely, KLikelihood,
+    KPi, KSqrt, KPow, KMod, KCeil, KFloor, KTrunc, KDegrees, KRadians,
+    KTypeof, KSqliteVersion, KSqliteSourceId, KChanges, KTotalChanges, KLastInsertRowid,
+    KDate, KTime, KDatetime, KJulianday, KUnixepoch, KStrftime, KTimediff,
+};
+mount core.database.sqlite.native.builtins.dispatch.eval_scalar;
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+fn args1(a: Register) -> List<Register> {
+    let mut xs: List<Register> = List.new();
+    xs.push(a);
+    xs
+}
+
+fn args2(a: Register, b: Register) -> List<Register> {
+    let mut xs: List<Register> = List.new();
+    xs.push(a);
+    xs.push(b);
+    xs
+}
+
+fn args3(a: Register, b: Register, c: Register) -> List<Register> {
+    let mut xs: List<Register> = List.new();
+    xs.push(a);
+    xs.push(b);
+    xs.push(c);
+    xs
+}
+
+@test
+fn test_dispatch_string_and_numeric_families() {
+    assert_eq(expect_int(eval_scalar(&KLength, &args1(RText("verum".clone()))).unwrap()), 5_i64);
+    assert_eq(expect_text(eval_scalar(&KLower, &args1(RText("AbC".clone()))).unwrap()), "abc");
+    assert_eq(expect_text(eval_scalar(&KUpper, &args1(RText("AbC".clone()))).unwrap()), "ABC");
+    assert_eq(expect_text(eval_scalar(&KConcat, &args2(RText("a".clone()), RInt(1_i64))).unwrap()), "a1");
+    assert_eq(
+        expect_text(eval_scalar(&KConcatWs, &args3(RText(":".clone()), RText("x".clone()), RText("y".clone()))).unwrap()),
+        "x:y"
+    );
+    assert_eq(expect_text(eval_scalar(&KSubstr, &args2(RText("abcdef".clone()), RInt(3_i64))).unwrap()), "cdef");
+    assert_eq(expect_text(eval_scalar(&KTrim, &args1(RText(" hi ".clone()))).unwrap()), "hi");
+    assert_eq(expect_text(eval_scalar(&KTrim, &args2(RText("xxhixx".clone()), RText("x".clone()))).unwrap()), "hi");
+    assert_eq(expect_text(eval_scalar(&KLtrim, &args2(RText("xxhi".clone()), RText("x".clone()))).unwrap()), "hi");
+    assert_eq(expect_text(eval_scalar(&KRtrim, &args2(RText("hixx".clone()), RText("x".clone()))).unwrap()), "hi");
+    assert_eq(
+        expect_text(eval_scalar(&KReplace, &args3(RText("ababa".clone()), RText("a".clone()), RText("z".clone()))).unwrap()),
+        "zbzbz"
+    );
+    assert_eq(expect_int(eval_scalar(&KInstr, &args2(RText("hello".clone()), RText("ll".clone()))).unwrap()), 3_i64);
+    assert_eq(expect_text(eval_scalar(&KHex, &args1(RText("A".clone()))).unwrap()), "41");
+    assert(eval_scalar(&KUnhex, &args1(RText("41".clone()))).unwrap() is RBlob(_));
+    assert_eq(expect_int(eval_scalar(&KUnicode, &args1(RText("A".clone()))).unwrap()), 65_i64);
+    assert_eq(expect_text(eval_scalar(&KChar, &args2(RInt(65_i64), RInt(66_i64))).unwrap()), "AB");
+    assert_eq(expect_text(eval_scalar(&KQuote, &args1(RText("a'b".clone()))).unwrap()), "'a''b'");
+    assert_eq(expect_int(eval_scalar(&KGlob, &args2(RText("foo.vr".clone()), RText("*.vr".clone()))).unwrap()), 1_i64);
+    assert_eq(expect_int(eval_scalar(&KLike, &args2(RText("Hello".clone()), RText("hel%".clone()))).unwrap()), 1_i64);
+    assert_eq(expect_int(eval_scalar(&KNotLike, &args2(RText("Hello".clone()), RText("hel%".clone()))).unwrap()), 0_i64);
+    assert_eq(expect_int(eval_scalar(&KNotLike, &args2(RText("World".clone()), RText("hel%".clone()))).unwrap()), 1_i64);
+    assert_eq(expect_text(eval_scalar(&KSoundex, &args1(RText("Robert".clone()))).unwrap()), "R163");
+
+    // Numeric family + KAbs overflow error propagation
+    assert_eq(expect_int(eval_scalar(&KAbs, &args1(RInt(-8_i64))).unwrap()), 8_i64);
+    let abs_ovf = eval_scalar(&KAbs, &args1(RInt(Int64.MIN)));
+    assert(abs_ovf.is_err());
+
+    assert_eq(expect_real(eval_scalar(&KRound, &args2(RReal(1.236), RInt(2_i64))).unwrap()), 1.24);
+    assert_eq(expect_int(eval_scalar(&KCoalesce, &args2(RNull, RInt(9_i64))).unwrap()), 9_i64);
+    assert_eq(expect_int(eval_scalar(&KIfnull, &args2(RNull, RInt(4_i64))).unwrap()), 4_i64);
+    assert(eval_scalar(&KNullif, &args2(RInt(5_i64), RInt(5_i64))).unwrap() is RNull);
+    assert_eq(expect_int(eval_scalar(&KMin, &args2(RInt(8_i64), RInt(2_i64))).unwrap()), 2_i64);
+    assert_eq(expect_int(eval_scalar(&KMax, &args2(RInt(8_i64), RInt(2_i64))).unwrap()), 8_i64);
+    assert_eq(expect_int(eval_scalar(&KIif, &args3(RInt(0_i64), RInt(1_i64), RInt(2_i64))).unwrap()), 2_i64);
+    assert_eq(expect_int(eval_scalar(&KSign, &args1(RInt(-5_i64))).unwrap()), -1_i64);
+
+    let empty: List<Register> = List.new();
+    assert(eval_scalar(&KRandom, &empty).unwrap() is RInt(_));
+    assert(eval_scalar(&KRandomBlob, &args1(RInt(4_i64))).unwrap() is RBlob(_));
+    assert(eval_scalar(&KZeroBlob, &args1(RInt(3_i64))).unwrap() is RBlob(_));
+    assert_eq(expect_int(eval_scalar(&KLikely, &args1(RInt(1_i64))).unwrap()), 1_i64);
+    assert_eq(expect_int(eval_scalar(&KUnlikely, &args1(RInt(0_i64))).unwrap()), 0_i64);
+    assert_eq(expect_int(eval_scalar(&KLikelihood, &args2(RInt(1_i64), RReal(0.5))).unwrap()), 1_i64);
+}
+
+@test
+fn test_dispatch_math_meta_and_datetime_families() {
+    let empty: List<Register> = List.new();
+
+    // Math family
+    assert(expect_real(eval_scalar(&KPi, &empty).unwrap()) > 3.14);
+    assert_eq(expect_real(eval_scalar(&KSqrt, &args1(RInt(16_i64))).unwrap()), 4.0);
+    assert_eq(expect_real(eval_scalar(&KCeil, &args1(RReal(2.2))).unwrap()), 3.0);
+    assert_eq(expect_real(eval_scalar(&KFloor, &args1(RReal(2.8))).unwrap()), 2.0);
+    assert_eq(expect_real(eval_scalar(&KTrunc, &args1(RReal(-2.8))).unwrap()), -2.0);
+    assert_eq(expect_real(eval_scalar(&KMod, &args2(RReal(7.0), RReal(4.0))).unwrap()), 3.0);
+    assert(expect_real(eval_scalar(&KPow, &args2(RReal(3.0), RReal(2.0))).unwrap()) > 8.99);
+    assert(expect_real(eval_scalar(&KDegrees, &args1(RReal(3.141592653589793))).unwrap()) > 179.9);
+    assert(expect_real(eval_scalar(&KRadians, &args1(RReal(180.0))).unwrap()) > 3.14);
+
+    // Metadata family
+    assert_eq(expect_text(eval_scalar(&KTypeof, &args1(RText("v".clone()))).unwrap()), "text");
+    assert(expect_text(eval_scalar(&KSqliteVersion, &empty).unwrap()).contains("3.45.0"));
+    assert(expect_text(eval_scalar(&KSqliteSourceId, &empty).unwrap()).contains("verum-loom"));
+    assert_eq(expect_int(eval_scalar(&KChanges, &empty).unwrap()), 0_i64);
+    assert_eq(expect_int(eval_scalar(&KTotalChanges, &empty).unwrap()), 0_i64);
+    assert_eq(expect_int(eval_scalar(&KLastInsertRowid, &empty).unwrap()), 0_i64);
+
+    // Datetime family
+    assert_eq(expect_text(eval_scalar(&KDate, &args1(RText("2025-06-15 09:00:00".clone()))).unwrap()), "2025-06-15");
+    assert_eq(expect_text(eval_scalar(&KTime, &args1(RText("2025-06-15 09:00:00".clone()))).unwrap()), "09:00:00");
+    assert_eq(expect_text(eval_scalar(&KDatetime, &args1(RText("2025-06-15 12:00:00".clone()))).unwrap()), "2025-06-15 12:00:00");
+    assert_eq(expect_real(eval_scalar(&KJulianday, &args1(RText("1970-01-01 00:00:00".clone()))).unwrap()), 2440587.5);
+    assert_eq(expect_int(eval_scalar(&KUnixepoch, &args1(RText("1970-01-02 00:00:00".clone()))).unwrap()), 86400_i64);
+    assert_eq(
+        expect_text(eval_scalar(&KStrftime, &args2(RText("%Y-%m".clone()), RText("2025-06-15".clone()))).unwrap()),
+        "2025-06"
+    );
+    assert_eq(
+        expect_text(eval_scalar(&KTimediff, &args2(RText("2025-01-01 06:00:00".clone()), RText("2025-01-01 03:00:00".clone()))).unwrap()),
+        "+03:00:00"
+    );
+}

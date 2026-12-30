@@ -1,0 +1,127 @@
+// =============================================================================
+// database/sqlite/native/builtins/datetime_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.datetime_fns —
+// Calendar/Julian round-trip, ISO-8601 parsing, date/time/datetime/julianday/
+// unixepoch/strftime/timediff, and date modifiers.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, datetime
+
+module core_tests.database.sqlite.native.builtins.datetime_fns;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.builtins.datetime_fns.{
+    Calendar, cal_zero, cal_to_julian, julian_to_cal, parse_iso,
+    DateTimeClock, clock_unix_epoch, clock_at_julian,
+    julianday, unixepoch, date_fn, time_fn, datetime_fn, strftime, timediff,
+    format_date, format_time, format_datetime,
+};
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+@test
+fn test_calendar_julian_and_iso_parsing() {
+    let epoch = cal_zero();
+    assert_eq(format_date(&epoch), "1970-01-01");
+    assert_eq(format_time(&epoch), "00:00:00");
+    assert_eq(format_datetime(&epoch), "1970-01-01 00:00:00");
+
+    let jd = cal_to_julian(&epoch);
+    assert_eq(jd, 2440587.5);
+
+    let back = julian_to_cal(jd);
+    assert_eq(format_datetime(&back), "1970-01-01 00:00:00");
+
+    let iso = "2024-03-15 14:30:45.250".clone();
+    match parse_iso(&iso) {
+        Maybe.Some(c) => {
+            assert_eq(format_date(&c), "2024-03-15");
+            assert_eq(format_time(&c), "14:30:45");
+        }
+        Maybe.None => panic("expected valid ISO parse"),
+    }
+
+    let bad = "not-a-date".clone();
+    assert(parse_iso(&bad) is Maybe.None);
+}
+
+@test
+fn test_builders_modifiers_strftime_and_timediff() {
+    let clk = clock_unix_epoch();
+
+    // Explicit date + modifiers (dyadic day-fractions avoid IEEE truncation in julian_to_cal)
+    let mut args1: List<Register> = List.new();
+    args1.push(RText("2024-01-15 09:00:00".clone()));
+    assert_eq(expect_text(date_fn(&args1, &clk)), "2024-01-15");
+    assert_eq(expect_text(time_fn(&args1, &clk)), "09:00:00");
+    assert_eq(expect_text(datetime_fn(&args1, &clk)), "2024-01-15 09:00:00");
+
+    // +5 days, +3 hours (12:00:00 = exact integer JD)
+    let mut args_mod: List<Register> = List.new();
+    args_mod.push(RText("2024-01-15 09:00:00".clone()));
+    args_mod.push(RText("+5 days".clone()));
+    args_mod.push(RText("+3 hours".clone()));
+    assert_eq(expect_text(datetime_fn(&args_mod, &clk)), "2024-01-20 12:00:00");
+
+    // start of month / start of year
+    let mut args_som: List<Register> = List.new();
+    args_som.push(RText("2024-07-19 15:00:00".clone()));
+    args_som.push(RText("start of month".clone()));
+    assert_eq(expect_text(datetime_fn(&args_som, &clk)), "2024-07-01 00:00:00");
+
+    let mut args_soy: List<Register> = List.new();
+    args_soy.push(RText("2024-07-19 15:00:00".clone()));
+    args_soy.push(RText("start of year".clone()));
+    assert_eq(expect_text(datetime_fn(&args_soy, &clk)), "2024-01-01 00:00:00");
+
+    // 'now' via custom injected clock
+    let custom_clk = clock_at_julian(2440588.5); // 1970-01-02 00:00:00
+    let mut args_now: List<Register> = List.new();
+    args_now.push(RText("now".clone()));
+    assert_eq(expect_text(date_fn(&args_now, &custom_clk)), "1970-01-02");
+    assert_eq(expect_int(unixepoch(&args_now, &custom_clk)), 86400_i64);
+    assert_eq(expect_real(julianday(&args_now, &custom_clk)), 2440588.5);
+
+    // strftime
+    let mut sf: List<Register> = List.new();
+    sf.push(RText("%Y/%m/%d %H:%M:%S %%".clone()));
+    sf.push(RText("2025-11-05 12:00:00".clone()));
+    assert_eq(expect_text(strftime(&sf, &clk)), "2025/11/05 12:00:00 %");
+
+    // timediff
+    let ta = RText("2024-01-01 06:00:00".clone());
+    let tb = RText("2024-01-01 03:00:00".clone());
+    assert_eq(expect_text(timediff(&ta, &tb, &clk)), "+03:00:00");
+    assert_eq(expect_text(timediff(&tb, &ta, &clk)), "-03:00:00");
+
+    // Unknown modifier returns NULL
+    let mut bad_mod: List<Register> = List.new();
+    bad_mod.push(RText("2024-01-01".clone()));
+    bad_mod.push(RText("bogus modifier".clone()));
+    assert(date_fn(&bad_mod, &clk) is RNull);
+}

@@ -1,0 +1,83 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/locking/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.locking —
+// SQLite 5-state byte-range layout constants, lock_manager_new initial state,
+// monotonic transition preconditions (InvalidArgument from Unlocked),
+// idempotent release_all, and EBADF error mapping on invalid fd.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vfs, locking
+
+module core_tests.database.sqlite.native.l0_vfs.locking;
+
+mount core.sys.common.FileDesc;
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
+    LockKind, VfsError, VfsErrorKind,
+};
+mount core.database.sqlite.native.l0_vfs.locking.{
+    PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST, SHARED_SIZE,
+    SqliteLockManager, lock_manager_new,
+    transition, acquire_shared, acquire_reserved, acquire_pending,
+    acquire_exclusive, release_all, check_reserved,
+};
+
+@test
+fn test_sqlite_locking_byte_layout_constants() {
+    assert_eq(PENDING_BYTE, 0x40000000);
+    assert_eq(RESERVED_BYTE, 0x40000001);
+    assert_eq(SHARED_FIRST, 0x40000002);
+    assert_eq(SHARED_SIZE, 510);
+    assert_eq(PENDING_BYTE + 1, RESERVED_BYTE);
+    assert_eq(RESERVED_BYTE + 1, SHARED_FIRST);
+    assert_eq(SHARED_FIRST + SHARED_SIZE, 0x40000200);
+}
+
+@test
+fn test_lock_manager_preconditions_and_invalid_fd_mapping() {
+    let mut mgr = lock_manager_new(FileDesc.INVALID);
+
+    // Release from Unlocked is an idempotent no-op
+    assert(release_all(&mut mgr).is_ok());
+    assert(transition(&mut mgr, LockKind.Unlocked).is_ok());
+
+    // Monotonicity preconditions reject direct jumps from Unlocked without OS calls
+    let e_res = match acquire_reserved(&mut mgr) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected InvalidArgument for Reserved from Unlocked"),
+    };
+    assert_eq(e_res.kind, VfsErrorKind.InvalidArgument);
+    assert(e_res.message.contains("Shared"));
+
+    let e_pend = match acquire_pending(&mut mgr) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected InvalidArgument for Pending from Unlocked"),
+    };
+    assert_eq(e_pend.kind, VfsErrorKind.InvalidArgument);
+
+    let e_excl = match acquire_exclusive(&mut mgr) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected InvalidArgument for Exclusive from Unlocked"),
+    };
+    assert_eq(e_excl.kind, VfsErrorKind.InvalidArgument);
+
+    // transition() routes the same preconditions
+    assert(transition(&mut mgr, LockKind.Reserved).is_err());
+    assert(transition(&mut mgr, LockKind.Pending).is_err());
+    assert(transition(&mut mgr, LockKind.Exclusive).is_err());
+
+    // Invalid fd fails cleanly with IoFailure rather than silently claiming a lock
+    let e_sh = match acquire_shared(&mut mgr) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected IoFailure on invalid fd"),
+    };
+    assert_eq(e_sh.kind, VfsErrorKind.IoFailure);
+
+    let e_chk = match check_reserved(&mgr) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected IoFailure from check_reserved on invalid fd"),
+    };
+    assert_eq(e_chk.kind, VfsErrorKind.IoFailure);
+}

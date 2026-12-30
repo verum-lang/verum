@@ -1,0 +1,73 @@
+// =============================================================================
+// database/sqlite/native/distribution/version/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.distribution.version —
+// DistributionVersion, loom_version, version_string formatting variants,
+// sqlite_version_compat, precedes, and at_least ordering.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, distribution, version
+
+module core_tests.database.sqlite.native.distribution.version;
+
+mount core.database.sqlite.native.distribution.version.{
+    DistributionVersion, loom_version, version_string,
+    sqlite_version_compat, precedes, at_least,
+};
+
+@test
+fn test_version_formatting_and_ordering() {
+    let v = loom_version();
+    assert_eq(v.major, 0);
+    assert_eq(v.minor, 1);
+    assert_eq(v.patch, 0);
+    assert_eq(v.suffix, "alpha");
+    assert_eq(v.sqlite_compat, "3.45.0");
+    assert_eq(version_string(&v), "0.1.0-alpha+3.45.0");
+    assert_eq(sqlite_version_compat(), "3.45.0");
+
+    // All four suffix / compat formatting combinations
+    let plain = DistributionVersion {
+        major: 1, minor: 2, patch: 3,
+        suffix: "".clone(), sqlite_compat: "".clone(),
+    };
+    assert_eq(version_string(&plain), "1.2.3");
+
+    let with_suffix = DistributionVersion {
+        major: 1, minor: 2, patch: 3,
+        suffix: "rc.1".clone(), sqlite_compat: "".clone(),
+    };
+    assert_eq(version_string(&with_suffix), "1.2.3-rc.1");
+
+    let with_compat = DistributionVersion {
+        major: 1, minor: 2, patch: 3,
+        suffix: "".clone(), sqlite_compat: "3.46.0".clone(),
+    };
+    assert_eq(version_string(&with_compat), "1.2.3+3.46.0");
+
+    // Lexicographic semver precedence across major, minor, patch
+    let v011 = DistributionVersion {
+        major: 0, minor: 1, patch: 1,
+        suffix: "".clone(), sqlite_compat: "".clone(),
+    };
+    let v020 = DistributionVersion {
+        major: 0, minor: 2, patch: 0,
+        suffix: "".clone(), sqlite_compat: "".clone(),
+    };
+    let v100 = DistributionVersion {
+        major: 1, minor: 0, patch: 0,
+        suffix: "".clone(), sqlite_compat: "".clone(),
+    };
+
+    assert(precedes(&v, &v011));
+    assert(precedes(&v011, &v020));
+    assert(precedes(&v020, &v100));
+    assert(!precedes(&v, &v));
+    assert(!precedes(&v100, &v020));
+
+    assert(at_least(&v, &v));
+    assert(at_least(&v100, &v011));
+    assert(!at_least(&v, &v011));
+}

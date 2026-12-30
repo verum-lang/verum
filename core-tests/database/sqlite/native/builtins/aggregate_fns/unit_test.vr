@@ -1,0 +1,113 @@
+// =============================================================================
+// database/sqlite/native/builtins/aggregate_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.aggregate_fns —
+// COUNT, SUM, AVG, MIN, MAX, TOTAL, GROUP_CONCAT, and STRING_AGG across
+// empty, integer, mixed real, text, and NULL-bearing groups.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, aggregate
+
+module core_tests.database.sqlite.native.builtins.aggregate_fns;
+
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.builtins.aggregate_fns.{
+    BuiltinAggregateState, agg_new, agg_step, agg_set_separator, agg_final,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_count_sum_total_and_avg() {
+    // COUNT (kind 0)
+    let mut c = agg_new(0);
+    assert_eq(expect_int(agg_final(&c)), 0_i64);
+    agg_step(&mut c, &RInt(1_i64));
+    agg_step(&mut c, &RNull);
+    agg_step(&mut c, &RText("x".clone()));
+    assert_eq(expect_int(agg_final(&c)), 3_i64);
+
+    // SUM (kind 1) — empty -> NULL, ints -> RInt, mixed -> RReal
+    let mut s = agg_new(1);
+    assert(agg_final(&s) is RNull);
+    agg_step(&mut s, &RInt(10_i64));
+    agg_step(&mut s, &RInt(25_i64));
+    assert_eq(expect_int(agg_final(&s)), 35_i64);
+    agg_step(&mut s, &RReal(0.5));
+    assert_eq(expect_real(agg_final(&s)), 35.5);
+
+    // TOTAL (kind 5) — empty -> 0.0
+    let mut t = agg_new(5);
+    assert_eq(expect_real(agg_final(&t)), 0.0);
+    agg_step(&mut t, &RInt(4_i64));
+    agg_step(&mut t, &RReal(1.5));
+    assert_eq(expect_real(agg_final(&t)), 5.5);
+
+    // AVG (kind 2) — skips NULLs, empty -> NULL
+    let mut a = agg_new(2);
+    assert(agg_final(&a) is RNull);
+    agg_step(&mut a, &RInt(10_i64));
+    agg_step(&mut a, &RNull);
+    agg_step(&mut a, &RInt(20_i64));
+    assert_eq(expect_real(agg_final(&a)), 15.0);
+}
+
+@test
+fn test_min_max_group_concat_and_string_agg() {
+    // MIN (kind 3) and MAX (kind 4)
+    let mut mn = agg_new(3);
+    let mut mx = agg_new(4);
+    assert(agg_final(&mn) is RNull);
+    assert(agg_final(&mx) is RNull);
+
+    agg_step(&mut mn, &RNull);
+    agg_step(&mut mn, &RInt(15_i64));
+    agg_step(&mut mn, &RInt(3_i64));
+    agg_step(&mut mn, &RInt(9_i64));
+    assert_eq(expect_int(agg_final(&mn)), 3_i64);
+
+    agg_step(&mut mx, &RText("beta".clone()));
+    agg_step(&mut mx, &RText("alpha".clone()));
+    agg_step(&mut mx, &RText("gamma".clone()));
+    assert_eq(expect_text(agg_final(&mx)), "gamma");
+
+    // GROUP_CONCAT (kind 6) with default ',' separator
+    let mut gc = agg_new(6);
+    assert(agg_final(&gc) is RNull);
+    agg_step(&mut gc, &RText("a".clone()));
+    agg_step(&mut gc, &RNull);
+    agg_step(&mut gc, &RText("b".clone()));
+    agg_step(&mut gc, &RText("c".clone()));
+    assert_eq(expect_text(agg_final(&gc)), "a,b,c");
+
+    // STRING_AGG (kind 7) with custom separator
+    let mut sa = agg_new(7);
+    let pipe = " | ".clone();
+    agg_set_separator(&mut sa, &pipe);
+    agg_step(&mut sa, &RText("one".clone()));
+    agg_step(&mut sa, &RText("two".clone()));
+    assert_eq(expect_text(agg_final(&sa)), "one | two");
+}

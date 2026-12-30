@@ -1,0 +1,141 @@
+// =============================================================================
+// database/sqlite/native/builtins/numeric_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.numeric_fns —
+// abs (incl. Int64.MIN overflow), round, coalesce, ifnull, nullif,
+// scalar min_var/max_var, iif, sign, deterministic PRNG/blobs, and hints.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, numeric
+
+module core_tests.database.sqlite.native.builtins.numeric_fns;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText, RBlob, RRowId,
+};
+mount core.database.sqlite.native.builtins.numeric_fns.{
+    abs, round, coalesce, ifnull, nullif, min_var, max_var,
+    iif, sign, RngState, rng_new, rng_next, random, random_blob, zero_blob,
+    likely, unlikely, likelihood,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+@test
+fn test_abs_round_and_sign() {
+    assert(abs(&RNull).unwrap() is RNull);
+    assert_eq(expect_int(abs(&RInt(-42_i64)).unwrap()), 42_i64);
+    assert_eq(expect_int(abs(&RInt(17_i64)).unwrap()), 17_i64);
+    assert_eq(expect_int(abs(&RRowId(-9_i64)).unwrap()), 9_i64);
+    assert_eq(expect_real(abs(&RReal(-3.5)).unwrap()), 3.5);
+    assert_eq(expect_real(abs(&RText("  -12.5".clone())).unwrap()), 12.5);
+
+    // Int64.MIN overflow produces an error
+    let ovf = match abs(&RInt(Int64.MIN)) {
+        Result.Err(msg) => msg,
+        Result.Ok(_) => panic("expected overflow error"),
+    };
+    assert(ovf.contains("overflow"));
+
+    // ROUND
+    assert_eq(expect_int(round(&RInt(5_i64), &RNull)), 5_i64);
+    assert_eq(expect_real(round(&RReal(3.14159), &RInt(2_i64))), 3.14);
+    assert_eq(expect_real(round(&RReal(-2.5), &RNull)), -3.0);
+    assert(round(&RNull, &RInt(2_i64)) is RNull);
+
+    // SIGN
+    assert_eq(expect_int(sign(&RInt(-7_i64))), -1_i64);
+    assert_eq(expect_int(sign(&RInt(0_i64))), 0_i64);
+    assert_eq(expect_int(sign(&RInt(9_i64))), 1_i64);
+    assert_eq(expect_int(sign(&RReal(-0.25))), -1_i64);
+    assert_eq(expect_int(sign(&RReal(0.0))), 0_i64);
+    assert_eq(expect_int(sign(&RReal(0.25))), 1_i64);
+    assert(sign(&RNull) is RNull);
+}
+
+@test
+fn test_null_handling_extrema_and_iif() {
+    let mut coal_args: List<Register> = List.new();
+    coal_args.push(RNull);
+    coal_args.push(RNull);
+    coal_args.push(RInt(99_i64));
+    coal_args.push(RInt(100_i64));
+    assert_eq(expect_int(coalesce(&coal_args)), 99_i64);
+
+    let mut all_null: List<Register> = List.new();
+    all_null.push(RNull);
+    assert(coalesce(&all_null) is RNull);
+
+    assert_eq(expect_int(ifnull(&RNull, &RInt(7_i64))), 7_i64);
+    assert_eq(expect_int(ifnull(&RInt(3_i64), &RInt(7_i64))), 3_i64);
+
+    assert(nullif(&RInt(5_i64), &RInt(5_i64)) is RNull);
+    assert_eq(expect_int(nullif(&RInt(5_i64), &RInt(6_i64))), 5_i64);
+    assert(nullif(&RNull, &RInt(5_i64)) is RNull);
+
+    // Scalar MIN / MAX with NULL propagation
+    let mut vals: List<Register> = List.new();
+    vals.push(RInt(10_i64));
+    vals.push(RInt(3_i64));
+    vals.push(RInt(25_i64));
+    assert_eq(expect_int(min_var(&vals)), 3_i64);
+    assert_eq(expect_int(max_var(&vals)), 25_i64);
+
+    vals.push(RNull);
+    assert(min_var(&vals) is RNull);
+    assert(max_var(&vals) is RNull);
+
+    // IIF
+    assert_eq(expect_int(iif(&RInt(1_i64), &RInt(10_i64), &RInt(20_i64))), 10_i64);
+    assert_eq(expect_int(iif(&RInt(0_i64), &RInt(10_i64), &RInt(20_i64))), 20_i64);
+    assert_eq(expect_int(iif(&RNull, &RInt(10_i64), &RInt(20_i64))), 20_i64);
+    assert_eq(expect_int(iif(&RText("nonempty".clone()), &RInt(10_i64), &RInt(20_i64))), 10_i64);
+    assert_eq(expect_int(iif(&RText("".clone()), &RInt(10_i64), &RInt(20_i64))), 20_i64);
+}
+
+@test
+fn test_rng_blobs_and_hints() {
+    let mut r1 = rng_new(0_i64);
+    let mut r2 = rng_new(0_i64);
+    let a = rng_next(&mut r1);
+    let b = rng_next(&mut r2);
+    assert_eq(a, b);
+    assert(a != 0_i64);
+
+    let rval = random(&mut r1);
+    assert(rval is RInt(_));
+
+    match random_blob(&RInt(8_i64), &mut r1) {
+        RBlob(bs) => assert_eq(bs.len(), 8),
+        _ => panic("expected RBlob from random_blob"),
+    }
+
+    match zero_blob(&RInt(4_i64)) {
+        RBlob(bs) => {
+            assert_eq(bs.len(), 4);
+            assert_eq(bs[0], 0 as Byte);
+            assert_eq(bs[3], 0 as Byte);
+        }
+        _ => panic("expected RBlob from zero_blob"),
+    }
+
+    let v = RInt(77_i64);
+    assert_eq(expect_int(likely(&v)), 77_i64);
+    assert_eq(expect_int(unlikely(&v)), 77_i64);
+    assert_eq(expect_int(likelihood(&v, &RReal(0.9))), 77_i64);
+}

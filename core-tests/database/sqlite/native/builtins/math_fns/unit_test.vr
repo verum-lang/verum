@@ -1,0 +1,98 @@
+// =============================================================================
+// database/sqlite/native/builtins/math_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.math_fns —
+// SQLite 3.35+ IEEE math built-ins (constants, powers/logs, trig, hyperbolic,
+// angle conversions, and domain-error NULL semantics).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, math
+
+module core_tests.database.sqlite.native.builtins.math_fns;
+
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.builtins.math_fns.{
+    pi, sqrt, ceil, floor, trunc, exp, ln, log10, log2, log, pow, modulo,
+    sin, cos, tan, asin, acos, atan, atan2,
+    sinh, cosh, tanh, asinh, acosh, atanh,
+    degrees, radians,
+};
+
+fn expect_real(r: Register) -> Float64 {
+    match r {
+        RReal(x) => x,
+        _ => panic("expected RReal"),
+    }
+}
+
+fn assert_close(a: Float64, b: Float64, eps: Float64) {
+    let diff = if a >= b { a - b } else { b - a };
+    assert(diff <= eps);
+}
+
+@test
+fn test_basic_exp_log_and_rounding() {
+    assert_close(expect_real(pi()), 3.141592653589793, 1.0e-12);
+    assert_close(expect_real(sqrt(&RInt(9_i64))), 3.0, 1.0e-9);
+    assert_close(expect_real(sqrt(&RReal(2.0))), 1.41421356237, 1.0e-6);
+    assert(sqrt(&RReal(-1.0)) is RNull);
+    assert(sqrt(&RNull) is RNull);
+    assert(sqrt(&RText("bad".clone())) is RNull);
+
+    assert_eq(expect_real(ceil(&RReal(2.1))), 3.0);
+    assert_eq(expect_real(ceil(&RReal(-2.1))), -2.0);
+    assert_eq(expect_real(floor(&RReal(2.9))), 2.0);
+    assert_eq(expect_real(floor(&RReal(-2.1))), -3.0);
+    assert_eq(expect_real(trunc(&RReal(2.9))), 2.0);
+    assert_eq(expect_real(trunc(&RReal(-2.9))), -2.0);
+
+    assert_close(expect_real(exp(&RReal(0.0))), 1.0, 1.0e-9);
+    assert_close(expect_real(exp(&RReal(1.0))), 2.718281828, 1.0e-6);
+    assert_close(expect_real(ln(&RReal(1.0))), 0.0, 1.0e-9);
+    assert(ln(&RReal(0.0)) is RNull);
+    assert(ln(&RReal(-2.0)) is RNull);
+
+    assert_close(expect_real(log10(&RReal(10.0))), 1.0, 1.0e-5);
+    assert_close(expect_real(log2(&RReal(8.0))), 3.0, 1.0e-5);
+    assert_close(expect_real(log(&RReal(10.0), &RNull)), 1.0, 1.0e-5);
+    assert_close(expect_real(log(&RReal(9.0), &RReal(3.0))), 2.0, 1.0e-5);
+    assert(log(&RReal(8.0), &RReal(1.0)) is RNull);
+
+    assert_close(expect_real(pow(&RReal(2.0), &RReal(3.0))), 8.0, 1.0e-5);
+    assert_close(expect_real(modulo(&RReal(7.5), &RReal(2.0))), 1.5, 1.0e-9);
+    assert(modulo(&RReal(7.5), &RReal(0.0)) is RNull);
+}
+
+@test
+fn test_trig_hyperbolic_and_angles() {
+    assert_close(expect_real(sin(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(cos(&RReal(0.0))), 1.0, 1.0e-9);
+    assert_close(expect_real(tan(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(asin(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(acos(&RReal(1.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(atan(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(atan2(&RReal(1.0), &RReal(0.0))), 1.57079632679, 1.0e-6);
+
+    // Out-of-domain trig returns NULL
+    assert(asin(&RReal(1.5)) is RNull);
+    assert(acos(&RReal(-1.5)) is RNull);
+
+    // Hyperbolic
+    assert_close(expect_real(sinh(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(cosh(&RReal(0.0))), 1.0, 1.0e-9);
+    assert_close(expect_real(tanh(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(asinh(&RReal(0.0))), 0.0, 1.0e-9);
+    assert_close(expect_real(acosh(&RReal(1.0))), 0.0, 1.0e-9);
+    assert(acosh(&RReal(0.5)) is RNull);
+    assert_close(expect_real(atanh(&RReal(0.0))), 0.0, 1.0e-9);
+    assert(atanh(&RReal(1.0)) is RNull);
+    assert(atanh(&RReal(-1.0)) is RNull);
+
+    // Degrees <-> radians
+    assert_close(expect_real(degrees(&RReal(3.141592653589793))), 180.0, 1.0e-6);
+    assert_close(expect_real(radians(&RReal(180.0))), 3.141592653589793, 1.0e-6);
+}

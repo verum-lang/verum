@@ -1,0 +1,132 @@
+// =============================================================================
+// database/sqlite/native/builtins/string_fns/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.builtins.string_fns —
+// length, lower/upper, substr, trim/ltrim/rtrim (1-arg and 2-arg), replace,
+// instr, hex/unhex, unicode/char, concat/concat_ws, sql_quote, like/glob, soundex.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, builtins, string
+
+module core_tests.database.sqlite.native.builtins.string_fns;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText, RBlob,
+};
+mount core.database.sqlite.native.builtins.string_fns.{
+    length, lower, upper, substr,
+    trim, ltrim, rtrim, trim2, ltrim2, rtrim2,
+    replace, instr, hex, unhex, unicode, char_from_codepoints,
+    concat, concat_ws, sql_quote, like, glob, soundex,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_length_case_substr_trim_replace_instr() {
+    assert_eq(expect_int(length(&RText("hello".clone()))), 5_i64);
+    assert_eq(expect_int(length(&RInt(-123_i64))), 4_i64);
+    assert_eq(expect_int(length(&RInt(0_i64))), 1_i64);
+    assert(length(&RNull) is RNull);
+
+    assert_eq(expect_text(lower(&RText("HeLLo 123".clone()))), "hello 123");
+    assert_eq(expect_text(upper(&RText("HeLLo 123".clone()))), "HELLO 123");
+    assert(lower(&RNull) is RNull);
+
+    // 1-indexed SUBSTR including negative start and omitted length
+    let s = RText("abcdef".clone());
+    assert_eq(expect_text(substr(&s, &RInt(2_i64), &RInt(3_i64))), "bcd");
+    assert_eq(expect_text(substr(&s, &RInt(4_i64), &RNull)), "def");
+    assert_eq(expect_text(substr(&s, &RInt(-2_i64), &RNull)), "ef");
+
+    // TRIM / LTRIM / RTRIM (1-arg and 2-arg)
+    let ws = RText("  hi \t\n".clone());
+    assert_eq(expect_text(trim(&ws)), "hi");
+    assert_eq(expect_text(ltrim(&ws)), "hi \t\n");
+    assert_eq(expect_text(rtrim(&ws)), "  hi");
+
+    let custom = RText("xyhelloyx".clone());
+    let chars = RText("xy".clone());
+    assert_eq(expect_text(trim2(&custom, &chars)), "hello");
+    assert_eq(expect_text(ltrim2(&custom, &chars)), "helloyx");
+    assert_eq(expect_text(rtrim2(&custom, &chars)), "xyhello");
+
+    // REPLACE and INSTR
+    assert_eq(
+        expect_text(replace(&RText("foo-bar-foo".clone()), &RText("foo".clone()), &RText("baz".clone()))),
+        "baz-bar-baz"
+    );
+    assert_eq(expect_int(instr(&RText("banana".clone()), &RText("na".clone()))), 3_i64);
+    assert_eq(expect_int(instr(&RText("banana".clone()), &RText("zz".clone()))), 0_i64);
+}
+
+@test
+fn test_hex_unicode_concat_quote_patterns_soundex() {
+    assert_eq(expect_text(hex(&RText("AB".clone()))), "4142");
+    match unhex(&RText("4142".clone())) {
+        RBlob(bs) => {
+            assert_eq(bs.len(), 2);
+            assert_eq(bs[0], 65 as Byte);
+            assert_eq(bs[1], 66 as Byte);
+        }
+        _ => panic("expected RBlob from unhex"),
+    }
+    assert(unhex(&RText("414".clone())) is RNull);
+    assert(unhex(&RText("ZZZZ".clone())) is RNull);
+
+    assert_eq(expect_int(unicode(&RText("A".clone()))), 65_i64);
+    assert(unicode(&RText("".clone())) is RNull);
+
+    let mut cps: List<Register> = List.new();
+    cps.push(RInt(72_i64));
+    cps.push(RInt(105_i64));
+    assert_eq(expect_text(char_from_codepoints(&cps)), "Hi");
+
+    // CONCAT / CONCAT_WS
+    let mut ca: List<Register> = List.new();
+    ca.push(RText("a".clone()));
+    ca.push(RNull);
+    ca.push(RInt(2_i64));
+    ca.push(RText("c".clone()));
+    assert_eq(expect_text(concat(&ca)), "a2c");
+    assert_eq(expect_text(concat_ws(&RText("-".clone()), &ca)), "a-2-c");
+    assert(concat_ws(&RNull, &ca) is RNull);
+
+    // SQL QUOTE
+    assert_eq(expect_text(sql_quote(&RNull)), "NULL");
+    assert_eq(expect_text(sql_quote(&RInt(42_i64))), "42");
+    assert_eq(expect_text(sql_quote(&RText("it's".clone()))), "'it''s'");
+    let mut blob: List<Byte> = List.new();
+    blob.push(10 as Byte);
+    blob.push(255 as Byte);
+    assert_eq(expect_text(sql_quote(&RBlob(blob))), "X'0AFF'");
+
+    // LIKE (case-insensitive + ESCAPE) & GLOB (case-sensitive + char class)
+    assert_eq(expect_int(like(&RText("HelloWorld".clone()), &RText("hello%d".clone()), &RNull)), 1_i64);
+    assert_eq(expect_int(like(&RText("100%".clone()), &RText("100\\%".clone()), &RText("\\".clone()))), 1_i64);
+    assert_eq(expect_int(like(&RText("1000".clone()), &RText("100\\%".clone()), &RText("\\".clone()))), 0_i64);
+
+    assert_eq(expect_int(glob(&RText("file7.txt".clone()), &RText("file[0-9].*".clone()))), 1_i64);
+    assert_eq(expect_int(glob(&RText("File7.txt".clone()), &RText("file[0-9].*".clone()))), 0_i64);
+    assert_eq(expect_int(glob(&RText("filea.txt".clone()), &RText("file[^0-9].*".clone()))), 1_i64);
+
+    // SOUNDEX
+    assert_eq(expect_text(soundex(&RText("Robert".clone()))), "R163");
+    assert_eq(expect_text(soundex(&RText("Rupert".clone()))), "R163");
+    assert_eq(expect_text(soundex(&RNull)), "?000");
+}
