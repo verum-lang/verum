@@ -723,3 +723,24 @@ fn signed_endpoint_core_preserves_the_order_of_alternatives() {
         check(conflict(mask), signed_endpoint_conflict(), Rejected);
     }
 }
+
+#[test]
+fn zero_satisfies_both_bounds_without_denial() {
+    use ReplayOutcome::{Accepted, Rejected};
+    // The target binds d before B. Under B, d is variable 1 in N.
+    let bound = signed_le(v(0), of_nat(zero()));
+    let nonnegative = signed_le(of_nat(zero()), v(1));
+    let row = T::sigma(bound, T::sigma(nonnegative, positive_t()));
+    assert_eq!(row, signed_labels(B | N, positive_t()));
+    let target = T::sigma(signed(), row);
+
+    let yes = || T::refl(zero());
+    let fields = T::pair(yes(), T::pair(yes(), yes()));
+    check(
+        target.clone(),
+        T::pair(of_nat(zero()), fields.clone()),
+        Accepted,
+    );
+    // Change only d to -1. B still holds, but N now reduces to Empty.
+    check(target, T::pair(neg_succ(zero()), fields), Rejected);
+}
