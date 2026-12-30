@@ -1,0 +1,139 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l6_session, sqlite_schema_parser
+// @description: Unit tests for core.database.sqlite.native.l6_session.sqlite_schema_parser (classify_row_type, decode_schema_row, table/index conversion, bulk load)
+
+module core_tests.database.sqlite.native.l6_session.sqlite_schema_parser;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l6_session.schema_cache.schema_cache_new;
+mount core.database.sqlite.native.l6_session.sqlite_schema_parser.{
+    SchemaRowKind, SchemaRowError,
+    classify_row_type, decode_schema_row,
+    schema_row_to_table_meta, schema_row_to_index_meta, load_schema_from_rows,
+};
+
+fn schema_reg_row(kind: Text, name: Text, tbl: Text, root: Int64, sql: Maybe<Text>) -> List<Register> {
+    let mut row: List<Register> = List.new();
+    row.push(Register.RText(kind));
+    row.push(Register.RText(name));
+    row.push(Register.RText(tbl));
+    row.push(Register.RInt(root));
+    match sql {
+        Maybe.Some(s) => row.push(Register.RText(s)),
+        Maybe.None => row.push(Register.RNull),
+    }
+    row
+}
+
+@test
+fn test_classify_row_type() {
+    assert(classify_row_type(&"table".clone()) is SchemaRowKind.SrkTable);
+    assert(classify_row_type(&"index".clone()) is SchemaRowKind.SrkIndex);
+    assert(classify_row_type(&"view".clone()) is SchemaRowKind.SrkView);
+    assert(classify_row_type(&"trigger".clone()) is SchemaRowKind.SrkTrigger);
+    assert(classify_row_type(&"other".clone()) is SchemaRowKind.SrkUnknown(_));
+}
+
+@test
+fn test_decode_schema_row_valid_and_errors() {
+    let ok_row = schema_reg_row(
+        "table".clone(),
+        "users".clone(),
+        "users".clone(),
+        2_i64,
+        Maybe.Some("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)".clone()),
+    );
+    assert(decode_schema_row(&ok_row) is Result.Ok(_));
+
+    // Short row -> MissingColumn
+    let mut short: List<Register> = List.new();
+    short.push(Register.RText("table".clone()));
+    assert(decode_schema_row(&short) is Result.Err(SchemaRowError.MissingColumn(_)));
+
+    // Wrong type for rootpage -> WrongColumnType
+    let mut bad: List<Register> = List.new();
+    bad.push(Register.RText("table".clone()));
+    bad.push(Register.RText("t".clone()));
+    bad.push(Register.RText("t".clone()));
+    bad.push(Register.RText("not-an-int".clone()));
+    bad.push(Register.RNull);
+    assert(decode_schema_row(&bad) is Result.Err(SchemaRowError.WrongColumnType(_, _)));
+}
+
+@test
+fn test_schema_row_to_table_and_index_meta() {
+    let tbl_row = decode_schema_row(&schema_reg_row(
+        "table".clone(),
+        "items".clone(),
+        "items".clone(),
+        4_i64,
+        Maybe.Some("CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT)".clone()),
+    )).unwrap();
+    let meta = schema_row_to_table_meta(&tbl_row, &"main".clone()).unwrap();
+    let mut cache = schema_cache_new();
+    assert(cache.register_table(meta) is Result.Ok(_));
+    assert(cache.has_table(&"main".clone(), &"items".clone()));
+
+    // Table name / CREATE TABLE mismatch is rejected
+    let mismatch_row = decode_schema_row(&schema_reg_row(
+        "table".clone(),
+        "other".clone(),
+        "other".clone(),
+        4_i64,
+        Maybe.Some("CREATE TABLE items (id INTEGER)".clone()),
+    )).unwrap();
+    assert(schema_row_to_table_meta(&mismatch_row, &"main".clone()) is Result.Err(_));
+
+    // Index row conversion
+    let idx_row = decode_schema_row(&schema_reg_row(
+        "index".clone(),
+        "idx_items_sku".clone(),
+        "items".clone(),
+        5_i64,
+        Maybe.Some("CREATE INDEX idx_items_sku ON items (sku)".clone()),
+    )).unwrap();
+    let idx_meta = schema_row_to_index_meta(&idx_row, &"main".clone()).unwrap();
+    assert(cache.register_index(idx_meta) is Result.Ok(_));
+    assert_eq(cache.index_count(), 1);
+    assert(schema_row_to_index_meta(&tbl_row, &"main".clone()) is Result.Err(_));
+}
+
+@test
+fn test_load_schema_from_rows_bulk() {
+    let mut cache = schema_cache_new();
+    let mut rows: List<List<Register>> = List.new();
+    // Put index BEFORE table to exercise deferred index resolution
+    rows.push(schema_reg_row(
+        "index".clone(),
+        "idx_u_name".clone(),
+        "users".clone(),
+        3_i64,
+        Maybe.Some("CREATE INDEX idx_u_name ON users (name)".clone()),
+    ));
+    rows.push(schema_reg_row(
+        "table".clone(),
+        "users".clone(),
+        "users".clone(),
+        2_i64,
+        Maybe.Some("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)".clone()),
+    ));
+    rows.push(schema_reg_row(
+        "trigger".clone(),
+        "trg_u".clone(),
+        "users".clone(),
+        0_i64,
+        Maybe.None,
+    ));
+    // One malformed row (too few columns)
+    let bad: List<Register> = List.new();
+    rows.push(bad);
+
+    let _report = load_schema_from_rows(&mut cache, &"main".clone(), &rows);
+    assert_eq(cache.table_count(), 1);
+    assert_eq(cache.index_count(), 1);
+    assert(cache.has_table(&"main".clone(), &"users".clone()));
+    assert(cache.lookup_index(&"main".clone(), &"idx_u_name".clone()) is Result.Ok(_));
+}

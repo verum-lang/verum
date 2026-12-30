@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, capability
+// @description: Unit tests for core.database.sqlite.native.l7_api.capability (ReadCap, WriteCap, AdminCap lattice and protocol bounds)
+
+module core_tests.database.sqlite.native.l7_api.capability;
+
+mount core.database.common.capability.{
+    Capability, CanRead, CanWrite, CanDdl,
+    CAP_READ, CAP_WRITE, CAP_TX, CAP_ADMIN,
+};
+mount core.database.sqlite.native.l7_api.capability.{
+    ReadCap, WriteCap, AdminCap,
+};
+
+fn probe_read<C: CanRead>() -> Bool { C._cap_can_read() }
+fn probe_write<C: CanWrite>() -> Bool { C._cap_can_write() }
+fn probe_ddl<C: CanDdl>() -> Bool { C._cap_can_ddl() }
+fn cap_info<C: Capability>() -> (Text, Int) { (C.cap_name(), C.cap_mask()) }
+
+@test
+fn test_read_cap_lattice() {
+    let (name, mask) = cap_info<ReadCap>();
+    assert_eq(name, "read");
+    assert_eq(mask, CAP_READ);
+    assert(probe_read<ReadCap>());
+}
+
+@test
+fn test_write_cap_lattice() {
+    let (name, mask) = cap_info<WriteCap>();
+    assert_eq(name, "write");
+    assert_eq(mask, CAP_READ | CAP_WRITE | CAP_TX);
+    assert(probe_read<WriteCap>());
+    assert(probe_write<WriteCap>());
+}
+
+@test
+fn test_admin_cap_lattice() {
+    let (name, mask) = cap_info<AdminCap>();
+    assert_eq(name, "admin");
+    assert_eq(mask, CAP_READ | CAP_WRITE | CAP_TX | CAP_ADMIN);
+    assert(probe_read<AdminCap>());
+    assert(probe_write<AdminCap>());
+    assert(probe_ddl<AdminCap>());
+}

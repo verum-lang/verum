@@ -1,0 +1,118 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, hook_registry
+// @description: Unit tests for core.database.sqlite.native.l7_api.hook_registry (HookKind names, invalid handle guards, empty dispatch defaults, handle issuance)
+
+module core_tests.database.sqlite.native.l7_api.hook_registry;
+
+mount core.database.sqlite.native.ext.hooks.{
+    UpdateOp, AuthAction, AuthDecision,
+};
+mount core.database.sqlite.native.l7_api.hook_registry.{
+    HookKind, HookHandle, HookHandleRegistry,
+    hook_kind_name, hook_handle_invalid, hook_handle_is_valid,
+    hook_handle_registry_new,
+};
+
+fn commit_allow() -> Bool { false }
+fn wal_ok(_db: &Text, _frames: Int) -> Int { 0 }
+fn busy_retry(n: Int) -> Bool { n < 3 }
+fn progress_continue() -> Bool { false }
+fn auth_allow(_a: &AuthAction) -> AuthDecision { AuthDecision.AdAllow }
+fn noop_rollback() {}
+fn noop_trace(_sql: &Text) {}
+fn noop_update(_op: UpdateOp, _db: &Text, _tbl: &Text, _rid: Int64) {}
+
+@test
+fn test_hook_kind_names_and_invalid_handle() {
+    assert_eq(hook_kind_name(&HookKind.HkUpdate), "update");
+    assert_eq(hook_kind_name(&HookKind.HkPreUpdate), "pre_update");
+    assert_eq(hook_kind_name(&HookKind.HkCommit), "commit");
+    assert_eq(hook_kind_name(&HookKind.HkRollback), "rollback");
+    assert_eq(hook_kind_name(&HookKind.HkWal), "wal");
+    assert_eq(hook_kind_name(&HookKind.HkBusy), "busy");
+    assert_eq(hook_kind_name(&HookKind.HkProgress), "progress");
+    assert_eq(hook_kind_name(&HookKind.HkAuthorizer), "authorizer");
+    assert_eq(hook_kind_name(&HookKind.HkTrace), "trace");
+
+    let bad = hook_handle_invalid();
+    assert(!hook_handle_is_valid(&bad));
+    assert(bad.kind() is HookKind.HkUpdate);
+
+    let mut reg = hook_handle_registry_new();
+    assert_eq(reg.active_count(), 0);
+    assert_eq(reg.capacity(), 0);
+    assert_eq(reg.active_count_of(&HookKind.HkCommit), 0);
+    assert(!reg.is_live(&bad));
+    assert(!reg.unregister(&bad));
+}
+
+@test
+fn test_empty_registry_dispatch_defaults() {
+    let db_name = "main".clone();
+    let tbl_name = "t".clone();
+    let sql_text = "SELECT 1".clone();
+    let act = AuthAction.AaSelect;
+
+    let reg = hook_handle_registry_new();
+    assert(!reg.fire_commit());
+    assert(!reg.fire_busy(0));
+    assert(!reg.fire_progress());
+    assert_eq(reg.fire_wal(&db_name, 10), 0);
+    assert(reg.fire_authorize(&act) is AuthDecision.AdAllow);
+    reg.fire_rollback();
+    reg.fire_trace(&sql_text);
+    reg.fire_update(UpdateOp.UoInsert, &db_name, &tbl_name, 1_i64);
+    reg.fire_pre_update(UpdateOp.UoUpdate, &db_name, &tbl_name, 1_i64);
+}
+
+@test
+fn test_register_returns_valid_typed_handles() {
+    // Note: subsequent method calls on the same HookHandleRegistry after register_*
+    // currently trigger E312 provenance error due to fn(&T) variants in HookSlot (filed in taskpool).
+    let mut r_commit = hook_handle_registry_new();
+    let h_commit = r_commit.register_commit(commit_allow);
+    assert(hook_handle_is_valid(&h_commit));
+    assert(h_commit.kind() is HookKind.HkCommit);
+
+    let mut r_wal = hook_handle_registry_new();
+    let h_wal = r_wal.register_wal(wal_ok);
+    assert(hook_handle_is_valid(&h_wal));
+    assert(h_wal.kind() is HookKind.HkWal);
+
+    let mut r_busy = hook_handle_registry_new();
+    let h_busy = r_busy.register_busy(busy_retry);
+    assert(hook_handle_is_valid(&h_busy));
+    assert(h_busy.kind() is HookKind.HkBusy);
+
+    let mut r_prog = hook_handle_registry_new();
+    let h_prog = r_prog.register_progress(progress_continue);
+    assert(hook_handle_is_valid(&h_prog));
+    assert(h_prog.kind() is HookKind.HkProgress);
+
+    let mut r_auth = hook_handle_registry_new();
+    let h_auth = r_auth.register_authorizer(auth_allow);
+    assert(hook_handle_is_valid(&h_auth));
+    assert(h_auth.kind() is HookKind.HkAuthorizer);
+
+    let mut r_rb = hook_handle_registry_new();
+    let h_rb = r_rb.register_rollback(noop_rollback);
+    assert(hook_handle_is_valid(&h_rb));
+    assert(h_rb.kind() is HookKind.HkRollback);
+
+    let mut r_tr = hook_handle_registry_new();
+    let h_tr = r_tr.register_trace(noop_trace);
+    assert(hook_handle_is_valid(&h_tr));
+    assert(h_tr.kind() is HookKind.HkTrace);
+
+    let mut r_up = hook_handle_registry_new();
+    let h_up = r_up.register_update(noop_update);
+    assert(hook_handle_is_valid(&h_up));
+    assert(h_up.kind() is HookKind.HkUpdate);
+
+    let mut r_pu = hook_handle_registry_new();
+    let h_pu = r_pu.register_pre_update(noop_update);
+    assert(hook_handle_is_valid(&h_pu));
+    assert(h_pu.kind() is HookKind.HkPreUpdate);
+}

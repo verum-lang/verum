@@ -1,0 +1,75 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, pragma_api
+// @description: Unit tests for core.database.sqlite.native.l7_api.pragma_api (PragmaValue coercions, pragma_get/set typed helpers, readonly/type-mismatch errors)
+
+module core_tests.database.sqlite.native.l7_api.pragma_api;
+
+mount core.database.sqlite.native.pragmas.registry.PragmaKind;
+mount core.database.sqlite.native.l7_api.database.{SqliteApiDbError, open_admin};
+mount core.database.sqlite.native.l7_api.pragma_api.{
+    PragmaValue,
+    pragma_get, pragma_set,
+    pragma_get_int, pragma_set_int,
+    pragma_get_text, pragma_set_text,
+    pragma_get_bool, pragma_set_bool,
+};
+
+@test
+fn test_pragma_value_coercions() {
+    let null_v = PragmaValue.PvNull;
+    assert(null_v.is_null());
+    assert(null_v.as_int() is Maybe.None);
+    assert(null_v.as_bool() is Maybe.None);
+    assert(null_v.as_text() is Maybe.None);
+
+    let int_v = PragmaValue.PvInt(42_i64);
+    assert(!int_v.is_null());
+    assert(int_v.as_int() == Maybe.Some(42_i64));
+    assert(int_v.as_bool() == Maybe.Some(true));
+    assert(int_v.as_text() is Maybe.None);
+    assert(PragmaValue.PvInt(0_i64).as_bool() == Maybe.Some(false));
+
+    let bool_v = PragmaValue.PvBool(true);
+    assert(bool_v.as_bool() == Maybe.Some(true));
+    assert(bool_v.as_int() == Maybe.Some(1_i64));
+    assert(PragmaValue.PvBool(false).as_int() == Maybe.Some(0_i64));
+
+    let txt_v = PragmaValue.PvText("wal".clone());
+    assert(txt_v.as_text() == Maybe.Some("wal".clone()));
+    assert(txt_v.as_int() is Maybe.None);
+    assert(txt_v.as_bool() is Maybe.None);
+}
+
+@test
+fn test_pragma_get_set_int_bool_text_and_errors() {
+    let mut db = open_admin().unwrap();
+
+    // Int PRAGMA round-trip (cache_size)
+    assert(pragma_set_int(&mut db, PragmaKind.PCacheSize, 2048_i64) is Result.Ok(_));
+    assert_eq(pragma_get_int(&mut db, PragmaKind.PCacheSize).unwrap(), 2048_i64);
+
+    // Bool PRAGMA round-trip (foreign_keys)
+    assert(pragma_set_bool(&mut db, PragmaKind.PForeignKeys, true) is Result.Ok(_));
+    assert(pragma_get_bool(&mut db, PragmaKind.PForeignKeys).unwrap());
+    assert(pragma_set_bool(&mut db, PragmaKind.PForeignKeys, false) is Result.Ok(_));
+    assert(!pragma_get_bool(&mut db, PragmaKind.PForeignKeys).unwrap());
+
+    // Generic pragma_get / pragma_set with PvBool
+    assert(pragma_set(&mut db, PragmaKind.PForeignKeys, PragmaValue.PvBool(true)) is Result.Ok(_));
+    let raw = pragma_get(&mut db, PragmaKind.PForeignKeys).unwrap();
+    assert(raw.as_bool() == Maybe.Some(true));
+
+    // Text PRAGMA read/write (journal_mode)
+    let jm = pragma_get_text(&mut db, PragmaKind.PJournalMode).unwrap();
+    assert(jm.len() > 0);
+    assert(pragma_set_text(&mut db, PragmaKind.PJournalMode, "memory".clone()) is Result.Ok(_));
+
+    // Type mismatch returns DbMisuse
+    assert(pragma_get_int(&mut db, PragmaKind.PJournalMode) is Result.Err(SqliteApiDbError.DbMisuse(_)));
+    assert(pragma_get_text(&mut db, PragmaKind.PCacheSize) is Result.Err(SqliteApiDbError.DbMisuse(_)));
+
+    // Read-only introspection PRAGMA rejects writes with DbReadonly
+    assert(pragma_set(&mut db, PragmaKind.PPragmaList, PragmaValue.PvInt(1_i64)) is Result.Err(SqliteApiDbError.DbReadonly));
+}

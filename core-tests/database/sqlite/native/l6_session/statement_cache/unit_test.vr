@@ -1,0 +1,82 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l6_session, statement_cache
+// @description: Unit tests for core.database.sqlite.native.l6_session.statement_cache (LRU eviction, schema-generation freshness, forget, invalidate_all, metrics)
+
+module core_tests.database.sqlite.native.l6_session.statement_cache;
+
+mount core.base.memory.Heap;
+mount core.database.sqlite.native.l4_vdbe.program.program_new;
+mount core.database.sqlite.native.l6_session.schema_cache.schema_cache_new;
+mount core.database.sqlite.native.l6_session.statement_cache.{
+    StatementCache, statement_cache_new, statement_cache_default,
+};
+
+@test
+fn test_statement_cache_defaults_and_min_capacity() {
+    let def = statement_cache_default();
+    assert_eq(def.capacity(), 64);
+    assert_eq(def.len(), 0);
+    assert_eq(def.hits(), 0);
+    assert_eq(def.misses(), 0);
+    assert_eq(def.evictions(), 0);
+    assert_eq(def.invalidations(), 0);
+    assert_eq(def.hit_ratio(), 0.0);
+
+    let min_cap = statement_cache_new(0);
+    assert_eq(min_cap.capacity(), 1);
+}
+
+@test
+fn test_statement_cache_lru_eviction_and_hit_ratio() {
+    let mut cache = statement_cache_new(2);
+    let schema = schema_cache_new();
+
+    // Initial miss
+    assert(cache.lookup(&"SELECT 1".clone(), &schema) is Maybe.None);
+    assert_eq(cache.misses(), 1);
+
+    cache.insert("SELECT 1".clone(), &schema, Heap.new(program_new("SELECT 1".clone(), 2)));
+    cache.insert("SELECT 2".clone(), &schema, Heap.new(program_new("SELECT 2".clone(), 2)));
+    assert_eq(cache.len(), 2);
+    assert(cache.contains_fresh(&"SELECT 1".clone(), &schema));
+
+    // Touch SELECT 1 so SELECT 2 becomes least recently used
+    assert(cache.lookup(&"SELECT 1".clone(), &schema) is Maybe.Some(_));
+    assert_eq(cache.hits(), 1);
+    assert_eq(cache.hit_ratio(), 0.5);
+
+    // Insert SELECT 3 -> must evict SELECT 2, keep SELECT 1
+    cache.insert("SELECT 3".clone(), &schema, Heap.new(program_new("SELECT 3".clone(), 2)));
+    assert_eq(cache.len(), 2);
+    assert_eq(cache.evictions(), 1);
+    assert(cache.contains_fresh(&"SELECT 1".clone(), &schema));
+    assert(!cache.contains_fresh(&"SELECT 2".clone(), &schema));
+    assert(cache.contains_fresh(&"SELECT 3".clone(), &schema));
+}
+
+@test
+fn test_statement_cache_schema_invalidation_and_forget() {
+    let mut cache = statement_cache_new(4);
+    let mut schema = schema_cache_new();
+
+    cache.insert("SELECT 10".clone(), &schema, Heap.new(program_new("SELECT 10".clone(), 2)));
+    cache.insert("SELECT 20".clone(), &schema, Heap.new(program_new("SELECT 20".clone(), 2)));
+    assert(cache.contains_fresh(&"SELECT 10".clone(), &schema));
+
+    // Schema invalidation makes cached generation stale
+    schema.invalidate();
+    assert(!cache.contains_fresh(&"SELECT 10".clone(), &schema));
+    assert(cache.lookup(&"SELECT 10".clone(), &schema) is Maybe.None);
+
+    // Forget removes a single entry
+    assert(cache.forget(&"SELECT 10".clone()));
+    assert(!cache.forget(&"SELECT 10".clone()));
+    assert_eq(cache.len(), 1);
+
+    // Invalidate all clears the cache and bumps invalidation counter
+    cache.invalidate_all();
+    assert_eq(cache.len(), 0);
+    assert_eq(cache.invalidations(), 1);
+}

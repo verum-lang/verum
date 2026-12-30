@@ -1,0 +1,105 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, program
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.program (ConstantPool, VdbeProgram emit/replace, cursors, result columns, subprograms)
+
+module core_tests.database.sqlite.native.l4_vdbe.program;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.{
+    ConstantEntry, ConstantPool, CursorKind, VdbeProgram,
+    constant_pool_new, program_new,
+};
+
+@test
+fn test_constant_pool_add_get_and_oob() {
+    let mut pool = constant_pool_new();
+    assert_eq(pool.len(), 0);
+
+    let i0 = pool.add(ConstantEntry.KInt(9876543210_i64));
+    let i1 = pool.add(ConstantEntry.KReal(2.5));
+    let i2 = pool.add(ConstantEntry.KText("alpha".clone()));
+    let mut raw: List<Byte> = List.new();
+    raw.push(0xDE_u8);
+    raw.push(0xAD_u8);
+    let i3 = pool.add(ConstantEntry.KBlob(raw));
+    let i4 = pool.add(ConstantEntry.KAffinityStr("DC".clone()));
+
+    assert_eq(i0, 0);
+    assert_eq(i4, 4);
+    assert_eq(pool.len(), 5);
+
+    match pool.get(i0) { ConstantEntry.KInt(v) => assert_eq(v, 9876543210_i64), _ => panic("expected KInt") }
+    match pool.get(i1) { ConstantEntry.KReal(v) => assert_eq(v, 2.5), _ => panic("expected KReal") }
+    match pool.get(i2) { ConstantEntry.KText(s) => assert_eq(s, "alpha"), _ => panic("expected KText") }
+    match pool.get(i3) {
+        ConstantEntry.KBlob(b) => {
+            assert_eq(b.len(), 2);
+            assert_eq(b[0], 0xDE_u8);
+            assert_eq(b[1], 0xAD_u8);
+        }
+        _ => panic("expected KBlob"),
+    }
+    match pool.get(i4) { ConstantEntry.KAffinityStr(s) => assert_eq(s, "DC"), _ => panic("expected KAffinityStr") }
+
+    // Out-of-bounds returns synthetic KInt(0)
+    match pool.get(-1) { ConstantEntry.KInt(v) => assert_eq(v, 0_i64), _ => panic("expected synthetic 0") }
+    match pool.get(99) { ConstantEntry.KInt(v) => assert_eq(v, 0_i64), _ => panic("expected synthetic 0") }
+}
+
+@test
+fn test_program_emit_replace_and_get_opcode() {
+    let mut prog = program_new("SELECT 1".clone(), 4);
+    assert_eq(prog.sql_text().clone(), "SELECT 1");
+    assert_eq(prog.register_count(), 4);
+    assert_eq(prog.instruction_count(), 0);
+    assert(prog.get_opcode(0) is Maybe.None);
+
+    let p0 = prog.emit(Opcode.Init(0));
+    let p1 = prog.emit(Opcode.Integer(1, 0));
+    let p2 = prog.emit(Opcode.ResultRow(0, 1));
+    let p3 = prog.emit(Opcode.Halt(0, -1));
+    assert_eq(p0, 0);
+    assert_eq(p1, 1);
+    assert_eq(p2, 2);
+    assert_eq(p3, 3);
+    assert_eq(prog.instruction_count(), 4);
+
+    // Back-patch jump target
+    prog.replace(p0, Opcode.Init(1));
+    match prog.get_opcode(0) {
+        Maybe.Some(Opcode.Init(t)) => assert_eq(t, 1),
+        _ => panic("expected patched Init(1)"),
+    }
+    // OOB replace is a safe no-op
+    prog.replace(-1, Opcode.Noop);
+    prog.replace(50, Opcode.Noop);
+    assert_eq(prog.instruction_count(), 4);
+}
+
+@test
+fn test_program_cursors_columns_and_subprograms() {
+    let mut prog = program_new("SELECT id, name FROM users".clone(), 8);
+    let c0 = prog.declare_cursor(CursorKind.CkTable, 2, 2);
+    let c1 = prog.declare_cursor(CursorKind.CkIndex, 3, 2);
+    let c2 = prog.declare_cursor(CursorKind.CkEphemeral, 0, 1);
+    assert_eq(c0, 0);
+    assert_eq(c1, 1);
+    assert_eq(c2, 2);
+    assert_eq(prog.cursor_count(), 3);
+
+    assert(prog.get_cursor_decl(1) is Maybe.Some(_));
+    assert(prog.get_cursor_decl(-1) is Maybe.None);
+    assert(prog.get_cursor_decl(9) is Maybe.None);
+
+    prog.declare_result_column("id".clone(), "INTEGER".clone());
+    prog.declare_result_column("name".clone(), "TEXT".clone());
+    assert_eq(prog.result_column_count(), 2);
+
+    let mut trigger_prog = program_new("INSERT INTO audit VALUES (1)".clone(), 2);
+    let _ = trigger_prog.emit(Opcode.Halt(0, -1));
+    let sub_id = prog.attach_subprogram(trigger_prog);
+    assert_eq(sub_id, 0);
+}

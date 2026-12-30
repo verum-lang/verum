@@ -1,0 +1,95 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l6_session, sql_value
+// @description: Unit tests for core.database.sqlite.native.l6_session.sql_value (SqlValue, ColumnType, Register adapters, SQLite coercions, UTF-16)
+
+module core_tests.database.sqlite.native.l6_session.sql_value;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l6_session.sql_value.{
+    SqlValue, ColumnType, column_type_code,
+    sql_value_from_register, register_from_sql_value,
+    value_type, value_to_int, value_to_real, value_to_text, value_to_blob,
+    value_bytes, value_to_text16, value_bytes16,
+    sql_null, sql_int, sql_real, sql_text, sql_blob, sql_text_from_utf16,
+};
+
+@test
+fn test_column_type_codes_and_register_adapters() {
+    assert_eq(column_type_code(&ColumnType.CtInt), 1);
+    assert_eq(column_type_code(&ColumnType.CtReal), 2);
+    assert_eq(column_type_code(&ColumnType.CtText), 3);
+    assert_eq(column_type_code(&ColumnType.CtBlob), 4);
+    assert_eq(column_type_code(&ColumnType.CtNull), 5);
+
+    assert(value_type(&sql_null()) is ColumnType.CtNull);
+    assert(value_type(&sql_int(7_i64)) is ColumnType.CtInt);
+    assert(value_type(&sql_real(1.25)) is ColumnType.CtReal);
+    assert(value_type(&sql_text("hi".clone())) is ColumnType.CtText);
+    let mut raw: List<Byte> = List.new();
+    raw.push(0xAB_u8);
+    assert(value_type(&sql_blob(raw)) is ColumnType.CtBlob);
+
+    // RRowId folds into VInt
+    let lifted = sql_value_from_register(&Register.RRowId(99_i64));
+    match &lifted {
+        SqlValue.VInt(v) => assert_eq(*v, 99_i64),
+        _ => panic("expected VInt(99)"),
+    }
+    match register_from_sql_value(&lifted) {
+        Register.RInt(v) => assert_eq(v, 99_i64),
+        _ => panic("expected RInt(99)"),
+    }
+}
+
+@test
+fn test_value_to_int_and_real_coercions() {
+    assert_eq(value_to_int(&sql_null()), 0_i64);
+    assert_eq(value_to_int(&sql_int(-42_i64)), -42_i64);
+    assert_eq(value_to_int(&sql_real(9.8)), 9_i64);
+    assert_eq(value_to_int(&sql_real(-3.7)), -3_i64);
+    assert_eq(value_to_int(&sql_text("  -123abc".clone())), -123_i64);
+    assert_eq(value_to_int(&sql_text("+45".clone())), 45_i64);
+    assert_eq(value_to_int(&sql_text("xyz".clone())), 0_i64);
+
+    assert_eq(value_to_real(&sql_null()), 0.0);
+    assert_eq(value_to_real(&sql_int(5_i64)), 5.0);
+    assert_eq(value_to_real(&sql_real(2.5)), 2.5);
+    assert_eq(value_to_real(&sql_text("  3.5e2".clone())), 350.0);
+    assert_eq(value_to_real(&sql_text("-2.5e-1".clone())), -0.25);
+    assert_eq(value_to_real(&sql_text("not-a-number".clone())), 0.0);
+}
+
+@test
+fn test_value_to_text_blob_bytes_and_utf16() {
+    assert_eq(value_to_text(&sql_null()), "");
+    assert_eq(value_to_text(&sql_int(1234_i64)), "1234");
+    assert_eq(value_to_text(&sql_real(0.0)), "0.0");
+    assert_eq(value_to_text(&sql_real(-2.5)), "-2.5");
+    assert_eq(value_to_text(&sql_text("verum".clone())), "verum");
+
+    // TEXT -> BLOB produces UTF-8 bytes; INT/NULL -> empty
+    let tb = value_to_blob(&sql_text("AB".clone()));
+    assert_eq(tb.len(), 2);
+    assert_eq(tb[0], 65_u8);
+    assert_eq(tb[1], 66_u8);
+    assert_eq(value_to_blob(&sql_int(1_i64)).len(), 0);
+    assert_eq(value_to_blob(&sql_null()).len(), 0);
+
+    // Byte lengths
+    assert_eq(value_bytes(&sql_null()), 0);
+    assert_eq(value_bytes(&sql_int(10_i64)), 0);
+    assert_eq(value_bytes(&sql_text("hello".clone())), 5);
+    assert_eq(value_bytes(&sql_blob(tb)), 2);
+
+    // UTF-16 roundtrip
+    let u16 = value_to_text16(&sql_text("SQL".clone()));
+    assert_eq(u16.len(), 3);
+    assert_eq(value_bytes16(&sql_text("SQL".clone())), 6);
+    match sql_text_from_utf16(&u16) {
+        SqlValue.VText(s) => assert_eq(s, "SQL"),
+        _ => panic("expected VText(SQL) from UTF-16 roundtrip"),
+    }
+}

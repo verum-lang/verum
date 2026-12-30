@@ -1,0 +1,94 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, affinity_coerce
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.affinity_coerce (Register<->Value bridge, coerce_register, coerce_row)
+
+module core_tests.database.sqlite.native.l4_vdbe.affinity_coerce;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l2_record.affinity.Affinity;
+mount core.database.sqlite.native.l2_record.type_coercion.CoercionSqliteApiValue;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.affinity_coerce.{
+    register_to_value, value_to_register, coerce_register, coerce_row,
+};
+
+@test
+fn test_register_value_roundtrip_and_rowid_fold() {
+    assert(value_to_register(register_to_value(Register.RNull)) is Register.RNull);
+    match value_to_register(register_to_value(Register.RInt(42_i64))) {
+        Register.RInt(v) => assert_eq(v, 42_i64),
+        _ => panic("expected RInt(42)"),
+    }
+    match value_to_register(register_to_value(Register.RReal(1.5))) {
+        Register.RReal(x) => assert_eq(x, 1.5),
+        _ => panic("expected RReal(1.5)"),
+    }
+    match value_to_register(register_to_value(Register.RText("abc".clone()))) {
+        Register.RText(s) => assert_eq(s, "abc"),
+        _ => panic("expected RText(abc)"),
+    }
+    let mut b: List<Byte> = List.new();
+    b.push(9_u8);
+    match value_to_register(register_to_value(Register.RBlob(b))) {
+        Register.RBlob(out) => {
+            assert_eq(out.len(), 1);
+            assert_eq(out[0], 9_u8);
+        }
+        _ => panic("expected RBlob"),
+    }
+    // RRowId folds into VInt and demotes back to RInt
+    let v = register_to_value(Register.RRowId(77_i64));
+    assert(v is CoercionSqliteApiValue.VInt(_));
+    match value_to_register(v) {
+        Register.RInt(i) => assert_eq(i, 77_i64),
+        _ => panic("expected RInt(77) after RRowId fold"),
+    }
+}
+
+@test
+fn test_coerce_register_affinities() {
+    // NULL always passes through unchanged
+    assert(coerce_register(Register.RNull, Affinity.Integer) is Register.RNull);
+    assert(coerce_register(Register.RNull, Affinity.Text) is Register.RNull);
+
+    // INTEGER affinity parses decimal text
+    match coerce_register(Register.RText("123".clone()), Affinity.Integer) {
+        Register.RInt(v) => assert_eq(v, 123_i64),
+        _ => panic("expected RInt(123)"),
+    }
+    // REAL affinity promotes integer to float
+    match coerce_register(Register.RInt(7_i64), Affinity.Real) {
+        Register.RReal(x) => assert_eq(x, 7.0),
+        _ => panic("expected RReal(7.0)"),
+    }
+    // TEXT affinity formats integer as text
+    match coerce_register(Register.RInt(-9_i64), Affinity.Text) {
+        Register.RText(s) => assert_eq(s, "-9"),
+        _ => panic("expected RText(-9)"),
+    }
+    // BLOB affinity leaves values untouched
+    match coerce_register(Register.RText("42".clone()), Affinity.Blob) {
+        Register.RText(s) => assert_eq(s, "42"),
+        _ => panic("expected RText(42) under Affinity.Blob"),
+    }
+}
+
+@test
+fn test_coerce_row_short_affinity_list_preserves_tail() {
+    let mut row: List<Register> = List.new();
+    row.push(Register.RText("55".clone()));
+    row.push(Register.RInt(8_i64));
+    row.push(Register.RText("tail".clone()));
+
+    let mut affs: List<Affinity> = List.new();
+    affs.push(Affinity.Integer);
+    affs.push(Affinity.Real);
+
+    let out = coerce_row(row, &affs);
+    assert_eq(out.len(), 3);
+    match &out[0] { Register.RInt(v) => assert_eq(*v, 55_i64), _ => panic("expected col 0 RInt(55)") }
+    match &out[1] { Register.RReal(x) => assert_eq(*x, 8.0), _ => panic("expected col 1 RReal(8.0)") }
+    match &out[2] { Register.RText(s) => assert_eq(s.clone(), "tail"), _ => panic("expected col 2 untouched") }
+}

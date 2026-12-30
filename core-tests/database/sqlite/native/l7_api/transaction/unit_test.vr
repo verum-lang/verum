@@ -1,0 +1,29 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, transaction
+// @description: Unit tests for core.database.sqlite.native.l7_api.transaction (TxKind, tx_make, started_at_depth, begin_keyword)
+
+module core_tests.database.sqlite.native.l7_api.transaction;
+
+mount core.database.sqlite.native.l7_api.transaction.{
+    TxKind, SqliteTransaction, tx_make,
+};
+
+@test
+fn test_tx_make_and_accessors() {
+    let t_def = tx_make(0, TxKind.TkDeferred);
+    assert_eq(t_def.started_at_depth(), 0);
+    assert(t_def.kind() is TxKind.TkDeferred);
+    assert_eq(t_def.begin_keyword(), "DEFERRED");
+
+    let t_imm = tx_make(1, TxKind.TkImmediate);
+    assert_eq(t_imm.started_at_depth(), 1);
+    assert(t_imm.kind() is TxKind.TkImmediate);
+    assert_eq(t_imm.begin_keyword(), "IMMEDIATE");
+
+    let t_exc = tx_make(2, TxKind.TkExclusive);
+    assert_eq(t_exc.started_at_depth(), 2);
+    assert(t_exc.kind() is TxKind.TkExclusive);
+    assert_eq(t_exc.begin_keyword(), "EXCLUSIVE");
+}

@@ -1,0 +1,129 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, opcode
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.opcode (mnemonics, fall-through, branch, external-effect classification)
+
+module core_tests.database.sqlite.native.l4_vdbe.opcode;
+
+mount core.database.sqlite.native.l4_vdbe.opcode.{
+    Opcode, opcode_name, falls_through, is_branch, has_external_effect,
+};
+
+@test
+fn test_opcode_names_core_categories() {
+    assert_eq(opcode_name(&Opcode.Init(1)), "Init");
+    assert_eq(opcode_name(&Opcode.Halt(0, -1)), "Halt");
+    assert_eq(opcode_name(&Opcode.Goto(4)), "Goto");
+    assert_eq(opcode_name(&Opcode.Gosub(0, 10)), "Gosub");
+    assert_eq(opcode_name(&Opcode.Return(0)), "Return");
+    assert_eq(opcode_name(&Opcode.Once(5)), "Once");
+    assert_eq(opcode_name(&Opcode.Noop), "Noop");
+
+    assert_eq(opcode_name(&Opcode.Integer(7, 1)), "Integer");
+    assert_eq(opcode_name(&Opcode.Int64(0, 1)), "Int64");
+    assert_eq(opcode_name(&Opcode.Real(1, 2)), "Real");
+    assert_eq(opcode_name(&Opcode.String8(2, 3)), "String8");
+    assert_eq(opcode_name(&Opcode.BlobLit(3, 4)), "Blob");
+    assert_eq(opcode_name(&Opcode.Null(0, 2)), "Null");
+    assert_eq(opcode_name(&Opcode.Move(0, 3, 2)), "Move");
+    assert_eq(opcode_name(&Opcode.Copy(0, 3, 2)), "Copy");
+    assert_eq(opcode_name(&Opcode.SCopy(1, 2)), "SCopy");
+
+    assert_eq(opcode_name(&Opcode.Add(0, 1, 2)), "Add");
+    assert_eq(opcode_name(&Opcode.Subtract(0, 1, 2)), "Subtract");
+    assert_eq(opcode_name(&Opcode.Multiply(0, 1, 2)), "Multiply");
+    assert_eq(opcode_name(&Opcode.Divide(0, 1, 2)), "Divide");
+    assert_eq(opcode_name(&Opcode.Remainder(0, 1, 2)), "Remainder");
+    assert_eq(opcode_name(&Opcode.BitAnd(0, 1, 2)), "BitAnd");
+    assert_eq(opcode_name(&Opcode.BitOr(0, 1, 2)), "BitOr");
+    assert_eq(opcode_name(&Opcode.BitNot(0, 1)), "BitNot");
+}
+
+@test
+fn test_opcode_names_cursors_transactions_results() {
+    assert_eq(opcode_name(&Opcode.OpenRead(0, 2, 3)), "OpenRead");
+    assert_eq(opcode_name(&Opcode.OpenWrite(0, 2, 3)), "OpenWrite");
+    assert_eq(opcode_name(&Opcode.OpenIndex(1, 5, 2)), "OpenIndex");
+    assert_eq(opcode_name(&Opcode.Close(0)), "Close");
+    assert_eq(opcode_name(&Opcode.Rewind(0, 9)), "Rewind");
+    assert_eq(opcode_name(&Opcode.Next(0, 3)), "Next");
+    assert_eq(opcode_name(&Opcode.Column(0, 1, 2)), "Column");
+    assert_eq(opcode_name(&Opcode.RowIdOp(0, 1)), "RowId");
+    assert_eq(opcode_name(&Opcode.IdxRowid(1, 2)), "IdxRowid");
+    assert_eq(opcode_name(&Opcode.SeekGE(0, 1, 1, 9)), "SeekGE");
+    assert_eq(opcode_name(&Opcode.IdxGT(1, 9, 2, 1)), "IdxGT");
+    assert_eq(opcode_name(&Opcode.IdxInsert(1, 3)), "IdxInsert");
+    assert_eq(opcode_name(&Opcode.Insert(0, 1, 2, 0)), "Insert");
+    assert_eq(opcode_name(&Opcode.Delete(0)), "Delete");
+    assert_eq(opcode_name(&Opcode.UpdateRow(0, 1)), "UpdateRow");
+    assert_eq(opcode_name(&Opcode.Transaction(1)), "Transaction");
+    assert_eq(opcode_name(&Opcode.Commit), "Commit");
+    assert_eq(opcode_name(&Opcode.RollbackOp(-1)), "Rollback");
+    assert_eq(opcode_name(&Opcode.SavepointOp(0)), "Savepoint");
+    assert_eq(opcode_name(&Opcode.Variable(0, 1)), "Variable");
+    assert_eq(opcode_name(&Opcode.VariableNamed(0, 0)), "VariableNamed");
+    assert_eq(opcode_name(&Opcode.ResultRow(0, 2)), "ResultRow");
+}
+
+@test
+fn test_falls_through_classification() {
+    assert(!falls_through(&Opcode.Halt(0, -1)));
+    assert(!falls_through(&Opcode.Goto(3)));
+    assert(!falls_through(&Opcode.Init(1)));
+    assert(!falls_through(&Opcode.Return(0)));
+
+    assert(falls_through(&Opcode.Noop));
+    assert(falls_through(&Opcode.Integer(1, 0)));
+    assert(falls_through(&Opcode.Once(4)));
+    assert(falls_through(&Opcode.Gosub(0, 5)));
+    assert(falls_through(&Opcode.Eq(0, 1, 6)));
+    assert(falls_through(&Opcode.ResultRow(0, 1)));
+}
+
+@test
+fn test_branch_classification() {
+    assert(is_branch(&Opcode.Goto(2)));
+    assert(is_branch(&Opcode.Gosub(0, 2)));
+    assert(is_branch(&Opcode.Return(0)));
+    assert(is_branch(&Opcode.Once(2)));
+    assert(is_branch(&Opcode.Eq(0, 1, 5)));
+    assert(is_branch(&Opcode.If(0, 5)));
+    assert(is_branch(&Opcode.IfNull(0, 5)));
+    assert(is_branch(&Opcode.Rewind(0, 8)));
+    assert(is_branch(&Opcode.Next(0, 3)));
+    assert(is_branch(&Opcode.SeekGE(0, 1, 1, 9)));
+    assert(is_branch(&Opcode.Found(0, 9, 1, 1)));
+    assert(is_branch(&Opcode.IdxLE(0, 9, 1, 1)));
+    assert(is_branch(&Opcode.SorterNext(0, 4)));
+
+    assert(!is_branch(&Opcode.Init(1)));
+    assert(!is_branch(&Opcode.Halt(0, -1)));
+    assert(!is_branch(&Opcode.Noop));
+    assert(!is_branch(&Opcode.Add(0, 1, 2)));
+    assert(!is_branch(&Opcode.ResultRow(0, 1)));
+}
+
+@test
+fn test_external_effect_classification() {
+    assert(has_external_effect(&Opcode.ResultRow(0, 1)));
+    assert(has_external_effect(&Opcode.Insert(0, 1, 2, 0)));
+    assert(has_external_effect(&Opcode.IdxInsert(1, 2)));
+    assert(has_external_effect(&Opcode.Delete(0)));
+    assert(has_external_effect(&Opcode.UpdateRow(0, 1)));
+    assert(has_external_effect(&Opcode.OpenWrite(0, 2, 2)));
+    assert(has_external_effect(&Opcode.Transaction(1)));
+    assert(has_external_effect(&Opcode.Commit));
+    assert(has_external_effect(&Opcode.RollbackOp(-1)));
+    assert(has_external_effect(&Opcode.SavepointOp(0)));
+    assert(has_external_effect(&Opcode.AutoCommit(1, 0)));
+    assert(has_external_effect(&Opcode.WriteCookie(0, 1)));
+    assert(has_external_effect(&Opcode.Halt(0, -1)));
+
+    assert(!has_external_effect(&Opcode.Noop));
+    assert(!has_external_effect(&Opcode.Integer(1, 0)));
+    assert(!has_external_effect(&Opcode.Add(0, 1, 2)));
+    assert(!has_external_effect(&Opcode.OpenRead(0, 2, 2)));
+    assert(!has_external_effect(&Opcode.ReadCookie(0, 1)));
+    assert(!has_external_effect(&Opcode.Column(0, 0, 1)));
+}

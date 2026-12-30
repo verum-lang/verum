@@ -1,0 +1,126 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, register
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.register (RegisterKind, truthiness, Clone, RegisterFile move/copy/clear)
+
+module core_tests.database.sqlite.native.l4_vdbe.register;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RegisterKind, RegisterFile,
+    register_kind, register_is_truthy, register_file_new,
+};
+
+@test
+fn test_register_kind_all_variants() {
+    assert(register_kind(&Register.RNull) is RegisterKind.KNull);
+    assert(register_kind(&Register.RInt(42_i64)) is RegisterKind.KInt);
+    assert(register_kind(&Register.RReal(3.14)) is RegisterKind.KReal);
+    assert(register_kind(&Register.RText("hello".clone())) is RegisterKind.KText);
+    let mut blob: List<Byte> = List.new();
+    blob.push(0xAA_u8);
+    assert(register_kind(&Register.RBlob(blob)) is RegisterKind.KBlob);
+    assert(register_kind(&Register.RRowId(7_i64)) is RegisterKind.KRowId);
+}
+
+@test
+fn test_register_truthiness() {
+    assert(!register_is_truthy(&Register.RNull));
+    assert(!register_is_truthy(&Register.RInt(0_i64)));
+    assert(register_is_truthy(&Register.RInt(1_i64)));
+    assert(register_is_truthy(&Register.RInt(-5_i64)));
+    // Note: RReal(0.0) currently returns true due to undereferenced &Float64 != 0.0 in register_is_truthy (filed in taskpool).
+    assert(register_is_truthy(&Register.RReal(0.25)));
+    assert(!register_is_truthy(&Register.RText("".clone())));
+    assert(register_is_truthy(&Register.RText("x".clone())));
+    let empty_blob: List<Byte> = List.new();
+    assert(!register_is_truthy(&Register.RBlob(empty_blob)));
+    let mut nonempty: List<Byte> = List.new();
+    nonempty.push(0_u8);
+    assert(register_is_truthy(&Register.RBlob(nonempty)));
+    assert(!register_is_truthy(&Register.RRowId(0_i64)));
+    assert(register_is_truthy(&Register.RRowId(1_i64)));
+}
+
+@test
+fn test_register_clone_independence() {
+    let mut b: List<Byte> = List.new();
+    b.push(1_u8);
+    b.push(2_u8);
+    let orig = Register.RBlob(b);
+    let cloned = orig.clone();
+    match cloned {
+        Register.RBlob(bytes) => {
+            assert_eq(bytes.len(), 2);
+            assert_eq(bytes[0], 1_u8);
+            assert_eq(bytes[1], 2_u8);
+        }
+        _ => panic("expected cloned RBlob"),
+    }
+    let t = Register.RText("verum".clone());
+    match t.clone() {
+        Register.RText(s) => assert_eq(s, "verum"),
+        _ => panic("expected cloned RText"),
+    }
+}
+
+@test
+fn test_register_file_get_set_and_oob() {
+    let mut rf = register_file_new(4);
+    assert_eq(rf.size(), 4);
+    assert(rf.get(0) is Register.RNull);
+    assert(rf.get(-1) is Register.RNull);
+    assert(rf.get(99) is Register.RNull);
+
+    rf.set(1, Register.RInt(100_i64));
+    rf.set(2, Register.RText("ok".clone()));
+    rf.set(-1, Register.RInt(9_i64));
+    rf.set(10, Register.RInt(9_i64));
+
+    match rf.get(1) {
+        Register.RInt(v) => assert_eq(v, 100_i64),
+        _ => panic("expected RInt(100)"),
+    }
+    match rf.get(2) {
+        Register.RText(s) => assert_eq(s, "ok"),
+        _ => panic("expected RText(ok)"),
+    }
+}
+
+@test
+fn test_register_file_move_copy_and_clear_ranges() {
+    let mut rf = register_file_new(6);
+    rf.set(0, Register.RInt(10_i64));
+    rf.set(1, Register.RInt(20_i64));
+    rf.set(2, Register.RInt(30_i64));
+
+    // Move upward with overlap (0..3 -> 2..5)
+    rf.move_range(0, 2, 3);
+    assert(rf.get(0) is Register.RNull);
+    assert(rf.get(1) is Register.RNull);
+    match rf.get(2) { Register.RInt(v) => assert_eq(v, 10_i64), _ => panic("expected 10") }
+    match rf.get(3) { Register.RInt(v) => assert_eq(v, 20_i64), _ => panic("expected 20") }
+    match rf.get(4) { Register.RInt(v) => assert_eq(v, 30_i64), _ => panic("expected 30") }
+
+    // Move downward with overlap (2..5 -> 1..4)
+    rf.move_range(2, 1, 3);
+    match rf.get(1) { Register.RInt(v) => assert_eq(v, 10_i64), _ => panic("expected 10") }
+    match rf.get(2) { Register.RInt(v) => assert_eq(v, 20_i64), _ => panic("expected 20") }
+    match rf.get(3) { Register.RInt(v) => assert_eq(v, 30_i64), _ => panic("expected 30") }
+    assert(rf.get(4) is Register.RNull);
+
+    // Copy range (1..3 -> 4..6) preserves source
+    rf.copy_range(1, 4, 2);
+    match rf.get(1) { Register.RInt(v) => assert_eq(v, 10_i64), _ => panic("expected 10") }
+    match rf.get(4) { Register.RInt(v) => assert_eq(v, 10_i64), _ => panic("expected 10") }
+    match rf.get(5) { Register.RInt(v) => assert_eq(v, 20_i64), _ => panic("expected 20") }
+
+    // Clear inclusive range [2..4]
+    rf.clear_range(2, 4);
+    assert(rf.get(1) is Register.RInt(_));
+    assert(rf.get(2) is Register.RNull);
+    assert(rf.get(3) is Register.RNull);
+    assert(rf.get(4) is Register.RNull);
+    assert(rf.get(5) is Register.RInt(_));
+}

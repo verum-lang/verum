@@ -1,0 +1,126 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, cursor_table
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.cursor_table (open/close, row store CRUD, positioning, key comparison, sort & dedup)
+
+module core_tests.database.sqlite.native.l4_vdbe.cursor_table;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.BtreeKind;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.cursor_table.{
+    CursorSlotKind, CursorTable, CursorTableError, cursor_table_new,
+};
+
+fn make_row(id: Int64, label: Text) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(id));
+    r.push(Register.RText(label));
+    r
+}
+
+@test
+fn test_cursor_open_close_and_error_guards() {
+    let mut ct = cursor_table_new(3, 4096, 0);
+    assert_eq(ct.size(), 3);
+    assert(ct.kind(0) is CursorSlotKind.CskClosed);
+    assert(!ct.is_writable(0));
+
+    // OOB slot returns NoSuchSlot
+    assert(ct.open_read(9, 2, 2, BtreeKind.TableBtree) == Result.Err(CursorTableError.NoSuchSlot(9)));
+
+    // OpenRead is not writable; reopening fails with AlreadyOpen
+    assert(ct.open_read(0, 2, 2, BtreeKind.TableBtree) is Result.Ok(_));
+    assert(ct.kind(0) is CursorSlotKind.CskBtree);
+    assert(!ct.is_writable(0));
+    assert_eq(ct.n_cols_of(0), 2);
+    assert(ct.ensure_writable(0) == Result.Err(CursorTableError.WriteOnReadOnly(0)));
+    assert(ct.open_write(0, 2, 2, BtreeKind.TableBtree) == Result.Err(CursorTableError.AlreadyOpen(0)));
+
+    // OpenWrite, OpenEphemeral, OpenSorter
+    assert(ct.open_write(1, 3, 2, BtreeKind.TableBtree) is Result.Ok(_));
+    assert(ct.is_writable(1));
+    assert(ct.open_ephemeral(2, 2) is Result.Ok(_));
+    assert(ct.kind(2) is CursorSlotKind.CskEphemeral);
+    assert(ct.is_writable(2));
+
+    assert(ct.close(0) is Result.Ok(_));
+    assert(ct.kind(0) is CursorSlotKind.CskClosed);
+    assert(ct.open_sorter(0) is Result.Ok(_));
+    assert(ct.kind(0) is CursorSlotKind.CskSorter);
+}
+
+@test
+fn test_cursor_row_store_crud_and_scan() {
+    let mut ct = cursor_table_new(2, 4096, 0);
+    assert(ct.open_ephemeral(0, 2) is Result.Ok(_));
+    assert_eq(ct.peek_next_rowid(0), 1_i64);
+
+    let r1 = ct.append_row(0, make_row(10_i64, "alice".clone()));
+    let r2 = ct.append_row(0, make_row(20_i64, "bob".clone()));
+    let r3 = ct.append_row(0, make_row(30_i64, "carol".clone()));
+    assert(r1 == Result.Ok(1_i64));
+    assert(r2 == Result.Ok(2_i64));
+    assert(r3 == Result.Ok(3_i64));
+    assert_eq(ct.row_count(0), 3);
+    assert_eq(ct.peek_next_rowid(0), 4_i64);
+
+    assert(ct.rewind(0) is Result.Ok(_));
+    assert(ct.has_more(0));
+    assert_eq(ct.current_position(0), 0);
+    assert_eq(ct.current_rowid(0), 1_i64);
+    match ct.peek_cell(0, 1) { Register.RText(s) => assert_eq(s, "alice"), _ => panic("expected alice") }
+
+    // Key comparison against current row
+    let mut key20: List<Register> = List.new();
+    key20.push(Register.RInt(20_i64));
+    assert(ct.cmp_current_key_to(0, &key20, 1) == Maybe.Some(-1));
+
+    // Advance to bob, compare equal, replace row
+    assert(ct.advance(0));
+    assert_eq(ct.current_rowid(0), 2_i64);
+    assert(ct.cmp_current_key_to(0, &key20, 1) == Maybe.Some(0));
+    assert(ct.replace_current_row(0, make_row(20_i64, "bobby".clone())));
+    match ct.peek_cell(0, 1) { Register.RText(s) => assert_eq(s, "bobby"), _ => panic("expected bobby") }
+
+    // Delete current row (leaves cursor at carol)
+    assert(ct.delete_current(0));
+    assert_eq(ct.row_count(0), 2);
+    match ct.peek_cell(0, 1) { Register.RText(s) => assert_eq(s, "carol"), _ => panic("expected carol") }
+
+    // Advance past end
+    assert(!ct.advance(0));
+    assert(!ct.has_more(0));
+    assert(ct.cmp_current_key_to(0, &key20, 1) is Maybe.None);
+}
+
+@test
+fn test_cursor_sort_and_dedup() {
+    let mut ct = cursor_table_new(1, 4096, 0);
+    assert(ct.open_ephemeral(0, 2) is Result.Ok(_));
+    let mut rows: List<List<Register>> = List.new();
+    rows.push(make_row(3_i64, "c".clone()));
+    rows.push(make_row(1_i64, "a1".clone()));
+    rows.push(make_row(2_i64, "b".clone()));
+    rows.push(make_row(1_i64, "a2".clone()));
+    assert(ct.install_rows(0, rows) is Result.Ok(_));
+
+    // Sort ASC by col 0 (stable: a1 stays before a2)
+    assert(ct.sort_by_prefix(0, 1, 0));
+    match ct.peek_cell_at(0, 0, 1) { Register.RText(s) => assert_eq(s, "a1"), _ => panic("expected a1") }
+    match ct.peek_cell_at(0, 1, 1) { Register.RText(s) => assert_eq(s, "a2"), _ => panic("expected a2") }
+    match ct.peek_cell_at(0, 2, 1) { Register.RText(s) => assert_eq(s, "b"), _ => panic("expected b") }
+    match ct.peek_cell_at(0, 3, 1) { Register.RText(s) => assert_eq(s, "c"), _ => panic("expected c") }
+
+    // Dedup adjacent rows by col 0 -> drops a2, keeps [1, 2, 3]
+    assert(ct.dedup_adjacent(0, 1));
+    assert_eq(ct.row_count(0), 3);
+
+    // Sort DESC by col 0 (dir_bits = 1)
+    assert(ct.sort_by_prefix(0, 1, 1));
+    let snap = ct.snapshot_rows(0);
+    assert_eq(snap.len(), 3);
+    match &snap[0][0] { Register.RInt(v) => assert_eq(*v, 3_i64), _ => panic("expected 3 first") }
+    match &snap[2][0] { Register.RInt(v) => assert_eq(*v, 1_i64), _ => panic("expected 1 last") }
+}
