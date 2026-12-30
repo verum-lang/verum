@@ -67,12 +67,13 @@ use handlers::control_flow::{
     handle_return_unit,
 };
 use handlers::data_movement::{
-    handle_cvt_bi, handle_cvt_bi_narrow, handle_cvt_ci, handle_cvt_fi, handle_cvt_ic,
-    handle_cvt_if, handle_cvt_tof, handle_cvt_toi, handle_load_false, handle_load_false_narrow,
-    handle_load_nil, handle_load_nil_narrow, handle_load_smalli, handle_load_smalli_narrow,
-    handle_load_true, handle_load_true_narrow, handle_load_unit, handle_load_unit_narrow,
-    handle_loadf, handle_loadi, handle_loadi_narrow, handle_loadk, handle_loadt, handle_mov,
-    handle_mov_narrow, handle_nop, handle_nop_narrow,
+    handle_cvt_bi, handle_cvt_bi_narrow, handle_cvt_ci, handle_cvt_ci_narrow, handle_cvt_fi,
+    handle_cvt_fi_narrow, handle_cvt_ic, handle_cvt_ic_narrow, handle_cvt_if,
+    handle_cvt_if_narrow, handle_cvt_tof, handle_cvt_toi, handle_load_false,
+    handle_load_false_narrow, handle_load_nil, handle_load_nil_narrow, handle_load_smalli,
+    handle_load_smalli_narrow, handle_load_true, handle_load_true_narrow, handle_load_unit,
+    handle_load_unit_narrow, handle_loadf, handle_loadf_narrow, handle_loadi, handle_loadi_narrow,
+    handle_loadk, handle_loadt, handle_mov, handle_mov_narrow, handle_nop, handle_nop_narrow,
 };
 use handlers::debug::{
     handle_assert, handle_debug_print, handle_ensures, handle_guard, handle_invariant,
@@ -80,8 +81,8 @@ use handlers::debug::{
 };
 use handlers::float_arith::{
     handle_absf, handle_absf_narrow, handle_addf, handle_addf_narrow, handle_divf,
-    handle_divf_narrow, handle_modf, handle_mulf, handle_mulf_narrow, handle_negf, handle_powf,
-    handle_subf, handle_subf_narrow,
+    handle_divf_narrow, handle_modf, handle_modf_narrow, handle_mulf, handle_mulf_narrow,
+    handle_negf, handle_negf_narrow, handle_powf, handle_subf, handle_subf_narrow,
 };
 use handlers::integer_arith::{
     handle_absi, handle_absi_narrow, handle_addi, handle_addi_narrow, handle_dec,
@@ -270,7 +271,7 @@ define_dispatch_tables! {
     0x00 => handle_mov | narrow handle_mov_narrow,
     0x01 => handle_loadk,
     0x02 => handle_loadi | narrow handle_loadi_narrow,
-    0x03 => handle_loadf,
+    0x03 => handle_loadf | narrow handle_loadf_narrow,
     0x04 => handle_load_true | narrow handle_load_true_narrow,
     0x05 => handle_load_false | narrow handle_load_false_narrow,
     0x06 => handle_load_unit | narrow handle_load_unit_narrow,
@@ -278,10 +279,10 @@ define_dispatch_tables! {
     0x08 => handle_load_smalli | narrow handle_load_smalli_narrow,
     0x09 => handle_load_nil | narrow handle_load_nil_narrow,
     0x0A => handle_nop | narrow handle_nop_narrow,
-    0x0B => handle_cvt_if,
-    0x0C => handle_cvt_fi,
-    0x0D => handle_cvt_ic,
-    0x0E => handle_cvt_ci,
+    0x0B => handle_cvt_if | narrow handle_cvt_if_narrow,
+    0x0C => handle_cvt_fi | narrow handle_cvt_fi_narrow,
+    0x0D => handle_cvt_ic | narrow handle_cvt_ic_narrow,
+    0x0E => handle_cvt_ci | narrow handle_cvt_ci_narrow,
     0x0F => handle_cvt_bi | narrow handle_cvt_bi_narrow,
 
     // Integer Arithmetic (0x10-0x1F)
@@ -305,8 +306,8 @@ define_dispatch_tables! {
     0x21 => handle_subf | narrow handle_subf_narrow,
     0x22 => handle_mulf | narrow handle_mulf_narrow,
     0x23 => handle_divf | narrow handle_divf_narrow,
-    0x24 => handle_modf,
-    0x25 => handle_negf,
+    0x24 => handle_modf | narrow handle_modf_narrow,
+    0x25 => handle_negf | narrow handle_negf_narrow,
     0x26 => handle_absf | narrow handle_absf_narrow,
     0x27 => handle_powf,
     0x28 => handle_cvt_tof,

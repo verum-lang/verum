@@ -178,6 +178,48 @@ pub(super) fn read_reg_i8_fast(state: &mut InterpreterState) -> Option<(Reg, i8)
     None
 }
 
+/// Zero-Result fast decoder for `(1-byte reg, le f64 bits)` (`LoadF`) (T6604).
+#[inline(always)]
+pub(super) fn read_reg_f64_bits_fast(state: &mut InterpreterState) -> Option<(Reg, u64)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 9 <= limit {
+        let b0 = bytes[pc];
+        if b0 & 0x80 == 0 {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pc + 1..pc + 9]);
+            state.call_stack.set_pc((pc + 9) as u32);
+            return Some((Reg(b0 as u16), u64::from_le_bytes(raw)));
+        }
+    }
+    None
+}
+
+/// Zero-Result fast decoder for `(u8 sub_op/mode, 1-byte dst, 1-byte src)` (T6604).
+#[inline(always)]
+pub(super) fn read_u8_reg2_fast(state: &mut InterpreterState) -> Option<(u8, Reg, Reg)> {
+    let frame = state.call_stack.current()?;
+    let func_id = frame.function;
+    let pc = frame.pc as usize;
+    let operand_end = frame.operand_end as usize;
+    let bytes = state.cached_function_bytecode(func_id)?;
+    let limit = operand_end.min(bytes.len());
+    if pc + 3 <= limit {
+        let sub = bytes[pc];
+        let b1 = bytes[pc + 1];
+        let b2 = bytes[pc + 2];
+        if (b1 | b2) & 0x80 == 0 {
+            state.call_stack.set_pc((pc + 3) as u32);
+            return Some((sub, Reg(b1 as u16), Reg(b2 as u16)));
+        }
+    }
+    None
+}
+
 /// Zero-Result fast decoder for `(1-byte reg, 1-byte signed zigzag varint)` (`LoadI`) (T6604).
 #[inline(always)]
 pub(super) fn read_reg_svarint1_fast(state: &mut InterpreterState) -> Option<(Reg, i64)> {

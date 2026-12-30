@@ -467,3 +467,115 @@ pub(in super::super) fn handle_cvt_bi_narrow(state: &mut InterpreterState) -> Di
     }
     slow(state)
 }
+
+pub(in super::super) fn handle_loadf_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !state.grad_recording
+        && let Some((dst, bits)) = read_reg_f64_bits_fast(state)
+    {
+        let f = f64::from_bits(bits);
+        if !f.is_nan() {
+            state.set_reg(dst, Value::from_f64(f));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(9);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_loadf(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_cvt_if_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let n = super::arith_helpers::inline_int_i64(raw);
+            state.set_reg(dst, Value::from_f64(n as f64));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_cvt_if(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_cvt_fi_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((mode_byte, dst, src)) = read_u8_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_float() && !raw.is_nan_float() && mode_byte <= 3 {
+            let f = f64::from_bits(raw.to_bits());
+            let int_val = match mode_byte {
+                0 => f.trunc() as i64,
+                1 => f.floor() as i64,
+                2 => f.ceil() as i64,
+                _ => f.round() as i64,
+            };
+            state.set_reg(dst, Value::from_i64(int_val));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_cvt_fi(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_cvt_ic_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let n = super::arith_helpers::inline_int_i64(raw);
+            if (0..=0x10FFFF).contains(&n)
+                && !(0xD800..=0xDFFF).contains(&n)
+                && let Some(ch) = char::from_u32(n as u32)
+            {
+                state.set_reg(dst, Value::from_char(ch));
+                return DispatchStatus::Continue;
+            }
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_cvt_ic(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_cvt_ci_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if let Some((dst, src)) = read_reg2_fast(state) {
+        let raw = state.get_reg(src);
+        if raw.is_inline_int() {
+            let ch = raw.as_char();
+            state.set_reg(dst, Value::from_i64(ch as i64));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(2);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_cvt_ci(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}

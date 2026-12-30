@@ -306,3 +306,53 @@ pub(in super::super) fn handle_absf_narrow(state: &mut InterpreterState) -> Disp
     }
     slow(state)
 }
+
+pub(in super::super) fn handle_negf_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !state.grad_recording
+        && let Some((sub_op, dst, src)) = read_u8_reg2_fast(state)
+    {
+        if sub_op <= 2
+            && let Some(x) = direct_operand(state.get_reg(src))
+        {
+            let r = match sub_op {
+                0 => -x,
+                1 => x.abs(),
+                _ => x.sqrt(),
+            };
+            state.set_reg(dst, Value::from_f64(r));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_negf(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
+
+pub(in super::super) fn handle_modf_narrow(state: &mut InterpreterState) -> DispatchStatus {
+    if !state.grad_recording
+        && let Some((dst, a, b)) = read_reg3_fast(state)
+    {
+        if let (Some(av), Some(bv)) = (
+            direct_operand(state.get_reg(a)),
+            direct_operand(state.get_reg(b)),
+        ) {
+            state.set_reg(dst, Value::from_f64(av % bv));
+            return DispatchStatus::Continue;
+        }
+        let prev = state.pc().wrapping_sub(3);
+        state.call_stack.set_pc(prev);
+    }
+    #[cold]
+    #[inline(never)]
+    fn slow(state: &mut InterpreterState) -> DispatchStatus {
+        let res = handle_modf(state);
+        state.dispatch_return.record(res)
+    }
+    slow(state)
+}
