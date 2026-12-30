@@ -1731,11 +1731,14 @@ implement<K: Hash + Eq, V> Map<K, V> {
     fn find_index(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
         if self.cap == 0 { return Maybe.None; }
         let mask: Int = self.cap - 1;
+        // Probe with the full hash. Only the bucket index wraps at capacity.
+        // Adding a distance to the raw hash can overflow even for a tiny map.
+        let start: Int = hash & mask;
         let mut probed: Int = 0;
         loop {
             let hit: Int = @intrinsic("map_storage_probe_hash", self, probed, hash);
             if hit < 0 { return Maybe.None; }
-            let index: Int = (hash + hit) & mask;
+            let index: Int = (start + hit) & mask;
             let slot = unsafe { &*self.slot_address(index) };
             if slot.key.eq(key) { return Maybe.Some(index); }
             probed = hit + 1;
