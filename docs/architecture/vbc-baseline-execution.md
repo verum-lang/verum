@@ -164,6 +164,10 @@ certify another emitter.
 
 ## Deployment and memory
 
+The [ownership and loop experiments](vbc-ownership-and-loops.md) specify
+which facts belong to a compiled body, which depend on a particular frame,
+and how to check the two costs independently.
+
 * **T6605, T6608.** Move project-local code and checked references into the
   project cache. Resolve library declarations and bodies from immutable,
   versioned runtime storage. Bind relocations to the owning archive,
