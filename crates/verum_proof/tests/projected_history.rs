@@ -7,6 +7,9 @@
 #[allow(dead_code)]
 mod fixtures;
 
+#[path = "projected_history/clock.rs"]
+mod clock;
+
 use fixtures::{certificate, ctor, induct, nat, succ, zero};
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
@@ -301,21 +304,24 @@ fn empty() -> T {
     }
 }
 
-// Id(1,0) -> Empty by transport along the equality, discriminating Nat's
-// constructors through the native eliminator. No trusted disequality.
-fn refute_one() -> T {
+// Map zero to Empty, all successors to Nat through the native eliminator.
+fn positive_predicate() -> T {
     let positive = T::lam(nat(), T::lam(T::universe(0), nat()));
-    let distinguish = T::lam(
+    T::lam(
         nat(),
         induct(
             v(0),
             T::lam(nat(), T::universe(0)),
             [empty(), positive].into(),
         ),
-    );
+    )
+}
+
+// Id(1,0) -> Empty by transport. No trusted disequality.
+fn refute_one() -> T {
     T::lam(
         invariant(vacant(succ(zero()))),
-        T::j(distinguish, zero(), v(0)),
+        T::j(positive_predicate(), zero(), v(0)),
     )
 }
 
