@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod admission;
 mod binders;
+pub mod clause_intent;
 mod derivation;
 pub mod lean_export;
 pub mod limits;
@@ -11,3 +12,4 @@ pub mod process;
 pub mod projection;
 pub mod proof_checker;
 pub mod proof_checker_nbe;
+pub mod transition_table;
