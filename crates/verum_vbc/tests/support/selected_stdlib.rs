@@ -1,15 +1,23 @@
 use verum_ast::{
     FileId, ItemKind, Module,
-    decl::{ImplItemKind, ImplKind, MountTree, MountTreeKind, ProtocolItem, ProtocolItemKind, TypeDeclBody},
+    decl::{
+        ImplItemKind, ImplKind, MountTree, MountTreeKind, ProtocolItem, ProtocolItemKind,
+        TypeDeclBody,
+    },
     pretty::format_type,
 };
 use verum_fast_parser::FastParser;
 
 /// Isolate a source carrier's data declaration when a fixture supplies its own
 /// protocols and conversion implementations.
+#[allow(
+    dead_code,
+    reason = "Only fixtures replacing implementations use this projection"
+)]
 pub fn nominal_declaration(path: &str, name: &str, index: usize) -> Module {
     let mut unit = source_unit(path, name, index);
-    unit.items.retain(|item| matches!(item.kind, ItemKind::Module(_) | ItemKind::Type(_)));
+    unit.items
+        .retain(|item| matches!(item.kind, ItemKind::Module(_) | ItemKind::Type(_)));
     unit
 }
 
@@ -29,11 +37,16 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
     let selected = |name: &str| symbols.split_whitespace().any(|symbol| symbol == name);
     // Partial source images can select the imports their declarations use.
     // Keep the original paths, aliases and visibility of every selected leaf.
-    let mounts: verum_common::Set<_> = symbols.split_whitespace()
-        .filter_map(|symbol| symbol.strip_prefix("mount:")).collect();
+    let mounts: verum_common::Set<_> = symbols
+        .split_whitespace()
+        .filter_map(|symbol| symbol.strip_prefix("mount:"))
+        .collect();
     let keep_requirement = |owner: &str, item: &ProtocolItem| {
         let prefix = format!("{owner}#");
-        if !symbols.split_whitespace().any(|symbol| symbol.starts_with(&prefix)) {
+        if !symbols
+            .split_whitespace()
+            .any(|symbol| symbol.starts_with(&prefix))
+        {
             return true;
         }
         match &item.kind {
@@ -105,7 +118,10 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
 fn retain_selected_mounts(tree: &mut MountTree, names: &verum_common::Set<&str>) -> bool {
     match &mut tree.kind {
         MountTreeKind::Path(path) => {
-            let binding = tree.alias.as_ref().map_or_else(|| path.last_segment_name(), |alias| alias.as_str());
+            let binding = tree
+                .alias
+                .as_ref()
+                .map_or_else(|| path.last_segment_name(), |alias| alias.as_str());
             names.contains(&binding)
         }
         MountTreeKind::Nested { trees, .. } => {

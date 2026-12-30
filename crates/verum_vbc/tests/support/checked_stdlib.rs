@@ -22,20 +22,49 @@ pub(super) fn check_pure_declarations_for_target(
     let cfg = CfgEvaluator::with_config(target.clone());
     let mut registry = ModuleRegistry::new();
     let mut selected = List::new();
-    let arithmetic: verum_common::Set<_> = units.iter()
-        .filter(|unit| unit.items.iter().any(|item| matches!(&item.kind,
-            ItemKind::Module(m) if m.items.is_none() && m.name.as_str() == "core.intrinsics.arithmetic")))
-        .flat_map(|unit| unit.items.iter())
-        .filter_map(|item| match &item.kind {
-            ItemKind::Function(f) if supplies_purity(f) => Some(f.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    for (index, unit) in units.iter().enumerate() {
-        let Some(owner) = unit.items.iter().find_map(|item| match &item.kind {
+    // Build the import filter from the very same declarations that will be
+    // checked. A partial roster and a complete mounted source must agree on
+    // which suppliers exist, irrespective of the order of compilation units.
+    let keep_function = |owner: &str, f: &verum_ast::FunctionDecl| {
+        supplies_purity(f)
+            || (owner == "core.intrinsics.runtime.text"
+                && matches!(
+                    f.name.as_str(),
+                    "text_copy" | "text_byte_len" | "text_capacity" | "text_as_bytes"
+                ))
+            || (owner == "core.async.executor" && f.name.as_str() == "read_blocking_output")
+    };
+    fn owner_of(unit: &verum_ast::Module) -> verum_common::Maybe<&str> {
+        unit.items.iter().find_map(|item| match &item.kind {
             ItemKind::Module(m) if m.items.is_none() => Some(m.name.as_str()),
             _ => None,
-        }) else {
+        })
+    }
+    let mut suppliers: verum_common::Map<&str, verum_common::Set<&str>> = Default::default();
+    for unit in units.iter() {
+        let Some(owner) = owner_of(unit) else {
+            continue;
+        };
+        if !matches!(
+            owner,
+            "core.intrinsics.memory"
+                | "core.intrinsics.arithmetic"
+                | "core.intrinsics.runtime.text"
+        ) {
+            continue;
+        }
+        let names = suppliers.entry(owner).or_default();
+        for item in &unit.items {
+            if let ItemKind::Function(f) = &item.kind
+                && cfg.should_include_item(item)
+                && keep_function(owner, f)
+            {
+                names.insert(f.name.as_str());
+            }
+        }
+    }
+    for (index, unit) in units.iter().enumerate() {
+        let Some(owner) = owner_of(unit) else {
             continue;
         };
         let types: &[&str] = match owner {
@@ -57,14 +86,21 @@ pub(super) fn check_pure_declarations_for_target(
             "core.time.duration" => &["Duration"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
-            "core.sys.darwin.errno" | "core.sys.linux.errno" | "core.sys.windows.winerror"
+            "core.sys.darwin.errno"
+            | "core.sys.linux.errno"
+            | "core.sys.windows.winerror"
             | "core.intrinsics.platform" => &[],
             _ => continue,
         };
-        let imports_prelude = unit.items.iter().any(|item|
-            verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id));
-        let needs_cause = owner == "core.base.result" && unit.items.iter().any(|item|
-            matches!(&item.kind, ItemKind::Type(t) if t.name.as_str() == "Cause"));
+        let imports_prelude = unit
+            .items
+            .iter()
+            .any(|item| verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id));
+        let needs_cause = owner == "core.base.result"
+            && unit
+                .items
+                .iter()
+                .any(|item| matches!(&item.kind, ItemKind::Type(t) if t.name.as_str() == "Cause"));
         let mut projection = unit.clone();
         projection.items.retain_mut(|item| {
             if imports_prelude && verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id) {
@@ -83,19 +119,7 @@ pub(super) fn check_pure_declarations_for_target(
                             | "core.sys.windows.winerror" | "core.time.duration"
                     ) || (owner == "core.sys.common" && decl.name.as_str() == "PAGE_SIZE"),
                     ItemKind::Type(decl) => types.contains(&decl.name.as_str()),
-                    ItemKind::Function(f) => {
-                        supplies_purity(f)
-                            || (owner == "core.intrinsics.runtime.text"
-                                && matches!(
-                                    f.name.as_str(),
-                                    "text_copy"
-                                        | "text_byte_len"
-                                        | "text_capacity"
-                                        | "text_as_bytes"
-                                ))
-                            || (owner == "core.async.executor"
-                                && f.name.as_str() == "read_blocking_output")
-                    }
+                    ItemKind::Function(f) => keep_function(owner, f),
                     ItemKind::Impl(decl) => {
                         decl.items.retain(|entry| {
                             matches!(&entry.kind,
@@ -118,53 +142,32 @@ pub(super) fn check_pure_declarations_for_target(
                             }
                             return false;
                         }
-                        // Selected UInt64 methods call checked operations imported
-                        // together. Check only the actual selected suppliers.
-                        if owner == "core.base.primitives" {
-                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
-                                if prefix.last_segment_name() == "arithmetic" {
-                                    trees.retain(|child| matches!(&child.kind,
-                                        MountTreeKind::Path(path) if arithmetic.contains(&path.last_segment_name())));
-                                    return !trees.is_empty();
-                                }
-                            }
-                            return false;
-                        }
                         if owner == "core.intrinsics.arithmetic" {
                             return matches!(&m.tree.kind,
                                 MountTreeKind::Path(path) if path.last_segment_name() == "Maybe");
                         }
-                        // [T].is_empty calls [T].len, whose pure body uses
-                        // the slice_len intrinsic from the selected memory unit.
-                        if owner == "core.collections.slice" {
-                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
-                                if prefix.last_segment_name() == "memory" {
-                                    trees.retain(|child| matches!(&child.kind,
-                                        MountTreeKind::Path(path) if path.last_segment_name() == "slice_len"));
-                                    return !trees.is_empty();
-                                }
+                        // Keep original leaves, aliases and source spans. Never
+                        // manufacture an import for a missing body or supplier.
+                        if matches!(owner, "core.base.primitives" | "core.collections.slice" | "core.text.text") {
+                            let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind else {
+                                return false;
+                            };
+                            let Some((&path, names)) = suppliers.iter().find(|(name, _)| {
+                                prefix.segments.iter().map(|segment| match segment {
+                                    verum_ast::ty::PathSegment::Name(id) => id.as_str(),
+                                    _ => "",
+                                }).eq(name.split('.'))
+                            }) else { return false };
+                            let allowed = matches!((owner, path),
+                                ("core.base.primitives", "core.intrinsics.arithmetic")
+                                | ("core.collections.slice" | "core.text.text", "core.intrinsics.memory")
+                                | ("core.text.text", "core.intrinsics.runtime.text"));
+                            if !allowed {
+                                return false;
                             }
-                            return false;
-                        }
-                        // Text pure methods are checked against their imported
-                        // runtime intrinsics, including when reached through Clone.
-                        if owner == "core.text.text" {
-                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
-                                if prefix.last_segment_name() == "text" {
-                                    trees.retain(|child| {
-                                        matches!(&child.kind, MountTreeKind::Path(path)
-                                            if matches!(
-                                                path.last_segment_name(),
-                                                "text_copy"
-                                                    | "text_byte_len"
-                                                    | "text_capacity"
-                                                    | "text_as_bytes"
-                                            ))
-                                    });
-                                    return !trees.is_empty();
-                                }
-                            }
-                            return false;
+                            trees.retain(|child| matches!(&child.kind, MountTreeKind::Path(leaf)
+                                if leaf.is_single() && names.contains(&leaf.last_segment_name())));
+                            return !trees.is_empty();
                         }
                         // OSError.kind returns the separately re-exported type.
                         // Its implementation calls the grouped error helpers.
@@ -192,16 +195,23 @@ pub(super) fn check_pure_declarations_for_target(
     // A roster may mention a module but retain no checked declarations.
     // Resolve implicit imports against the completed projections, so unit
     // order cannot change which method bodies the checker sees.
-    let has_primitives = selected.iter().any(|(_, name, _)| name.as_str() == "core.base.primitives");
+    let has_primitives = selected
+        .iter()
+        .any(|(_, name, _)| name.as_str() == "core.base.primitives");
     let has_maybe = selected.iter().any(|(_, name, module)| {
-        name.as_str() == "core.base.maybe" && module.items.iter().any(|item|
-            matches!(&item.kind, ItemKind::Type(decl) if decl.name.as_str() == "Maybe"))
+        name.as_str() == "core.base.maybe"
+            && module.items.iter().any(
+                |item| matches!(&item.kind, ItemKind::Type(decl) if decl.name.as_str() == "Maybe"),
+            )
     });
     for (index, name, projection) in &mut selected {
         let owner = name.as_str();
         let unit = &units[*index];
         if verum_ast::prelude::implicit_prelude_path(unit).is_some()
-            || unit.items.iter().any(|item| verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id))
+            || unit
+                .items
+                .iter()
+                .any(|item| verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id))
         {
             // Duration saturation uses the selected Int bound methods.
             if owner == "core.time.duration" && has_primitives {
@@ -219,11 +229,16 @@ pub(super) fn check_pure_declarations_for_target(
                     .expect("prelude protocol import");
                 projection.items.extend(header.items);
             }
-            if has_maybe && matches!(
-                owner,
-                "core.text.text" | "core.collections.list" | "core.collections.slice"
-                    | "core.base.primitives" | "core.time.duration"
-            ) {
+            if has_maybe
+                && matches!(
+                    owner,
+                    "core.text.text"
+                        | "core.collections.list"
+                        | "core.collections.slice"
+                        | "core.base.primitives"
+                        | "core.time.duration"
+                )
+            {
                 let header = verum_fast_parser::FastParser::new()
                     .parse_module_str("mount core.base.maybe.Maybe;", unit.file_id)
                     .expect("prelude Maybe import");
@@ -239,8 +254,7 @@ pub(super) fn check_pure_declarations_for_target(
             unit.file_id,
             Text::new(),
         );
-        info.exports =
-            extract_exports_from_module(projection, id, &path).expect("fixture exports");
+        info.exports = extract_exports_from_module(projection, id, &path).expect("fixture exports");
         registry.register(info);
     }
 
