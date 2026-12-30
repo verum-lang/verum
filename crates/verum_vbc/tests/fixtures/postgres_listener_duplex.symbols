@@ -1,4 +1,4 @@
-async/executor.vr AsyncRuntime.drain_all_tasks AsyncRuntime.drive_main AsyncRuntime.enter_main AsyncRuntime.wait_for_events AsyncRuntime.wait_for_events_or_timers AsyncRuntime.wake_task AsyncRuntimeConfig.configured_worker_threads AsyncRuntimeConfig.worker_threads Drop@IoEngineScope.drop EngineDuration Future@JoinedTask<F>.poll IoEngineScope SLOT_IO_ENGINE create_io_engine drive_worker_future state_poll_budget
+async/executor.vr AsyncRuntime.drain_all_tasks AsyncRuntime.drive_main AsyncRuntime.enter_main AsyncRuntime.wait_for_events AsyncRuntime.wait_for_events_or_timers AsyncRuntime.wake_task AsyncRuntimeConfig.configured_worker_threads AsyncRuntimeConfig.worker_threads Drop@IoEngineScope.drop EngineDuration Future@JoinedTask<F>.poll IoEngineScope SLOT_IO_ENGINE create_io_engine drive_worker_future state_poll_budget create_current_io_engine attach_io_engine record_main_tick mark_main_not_running drive_main_pending_step AsyncRuntime.wait_for_events_on
 async/task.vr Future@WorkerStart<J>.poll Send@WorkerStart<J> WorkerOperation WorkerOperation.run WorkerStart execute_worker_future spawn_worker_future spawn_worker_operation
 base/iterator.vr FromIterator#from_iter
 base/maybe.vr PartialEq@Maybe<T>.eq
@@ -25,11 +25,11 @@ intrinsics/runtime/text.vr text_release_storage
 intrinsics/runtime/time.vr sleep_ms
 io/mod.vr IoErrorKind IoResult
 net/tls.vr TlsStream.set_read_timeout
-sys/common.vr IOVec OSErrorKind PollDescriptor low_flag_byte poll_flags poll_readable probe_descriptor
+sys/common.vr IOVec OSErrorKind PollDescriptor low_flag_byte poll_flags poll_readable probe_descriptor poll_flags_events
 sys/darwin/io.vr DarwinIoCqe DarwinIoDriverError DarwinIoDriverError.from_errno DarwinIoToken Drop@KqueueDriver.drop IOEngine@KqueueDriver.submit IOEngine@KqueueDriver.submit_one IOEngine@KqueueDriver.wait KqueueDriver KqueueDriver.add_event KqueueDriver.add_event_with_data KqueueDriver.add_read_oneshot KqueueDriver.add_timer KqueueDriver.add_write_oneshot KqueueDriver.close KqueueDriver.fd KqueueDriver.flush_changes KqueueDriver.get_event KqueueDriver.new KqueueDriver.poll KqueueDriver.poll_batch KqueueDriver.poll_nowait KqueueDriver.queue_completion KqueueDriver.remove_read KqueueDriver.remove_write KqueueDriver.submit_completion MAX_EVENTS WAKE_IDENT convert_error
 sys/darwin/libsystem.vr EINVAL EVFILT_READ EVFILT_TIMER EVFILT_USER EVFILT_VNODE EVFILT_WRITE EV_ADD EV_CLEAR EV_DELETE EV_ENABLE EV_ERROR EV_ONESHOT KEvent NOTE_TRIGGER ioctl kevent kevent_zeroed kqueue read_terminal_window receive_kevent sched_yield
 sys/darwin/thread.vr yield_now
-sys/io_engine.vr BytesTransferred CompletionOp CompletionResult.bytes_transferred CompletionResult.from_native CompletionResult.user_data EngineDuration EngineDuration.as_nanos EngineDuration.from_micros EngineDuration.from_millis EngineDuration.to_timespec EngineIoError Fd Fd.as_raw IOEngine IOEngine#submit IOEngine#submit_one IOEngine#wait MsgHdr PlatformIoEngine Port RawSocketAddr TimeSpec ValidFd ValidFd.as_raw WAKE_TOKEN create_io_engine create_platform_io_engine op_poll op_timeout
+sys/io_engine.vr BytesTransferred CompletionOp CompletionResult.bytes_transferred CompletionResult.from_native CompletionResult.user_data EngineDuration EngineDuration.as_nanos EngineDuration.from_micros EngineDuration.from_millis EngineDuration.to_timespec EngineIoError Fd Fd.as_raw IOEngine IOEngine#submit IOEngine#submit_one IOEngine#wait MsgHdr PlatformIoEngine Port RawSocketAddr TimeSpec ValidFd ValidFd.as_raw WAKE_TOKEN create_io_engine create_platform_io_engine op_poll op_timeout ReadyQueue ReadyQueue<T>.new ReadyQueue<T>.len ReadyQueue<T>.is_empty ReadyQueue<T>.clear ReadyQueue<T>.push_back ReadyQueue<T>.pop_front
 sys/mod.vr FileDesc OSError
 sys/time_ops.vr sleep_ms
 text/text.vr Add@Text.add Drop@Text.drop Eq@Text Ord@Text.cmp ParseError PartialOrd@Text.partial_cmp
