@@ -39,10 +39,27 @@ fn release_generic_dynamic_protocol_declarations() {
     let Some(verum_types::Type::Record(fields)) = checker.resolved_type("__struct_fields_core.math.infinity_topos.Site") else {
         panic!("registered Site fields missing: {admission:?}");
     };
-    let verum_types::Type::DynProtocol { bounds } = &fields[&Text::from("topology")] else { panic!("dynamic topology"); };
-    let [bound] = bounds.as_slice() else { panic!("single topology application"); };
-    assert_eq!(bound.protocol, verum_types::protocol::ProtocolBound::object("core.math.infinity_topos.GrothendieckTopology").protocol);
-    assert_eq!(bound.args.as_slice(), std::slice::from_ref(&fields[&Text::from("underlying_category")]));
+    // The sieve is dynamic, but the site owns an independent topology carrier.
+    let site_category = &fields[&Text::from("underlying_category")];
+    let site_topology = &fields[&Text::from("topology")];
+    assert_ne!(site_category, site_topology);
+    assert!(!matches!(site_topology, verum_types::Type::DynProtocol { .. }));
+
+    // Check the actual public projections, independently of the internal
+    // representation used for variables in a stored record declaration.
+    let client = "module site_client;
+        mount core.math.infinity_category.InfinityCategory;
+        mount core.math.infinity_topos.{Site, GrothendieckTopology};
+        fn category<C:InfinityCategory,J:GrothendieckTopology<C>>(s:&Site<C,J>)->&C { s.category() }
+        fn topology<C:InfinityCategory,J:GrothendieckTopology<C>>(s:&Site<C,J>)->&J { s.topology() }";
+    let check = |text: &str| {
+        let module = Parser::new(text).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "site_client", &module, &registry)
+    };
+    check(client).expect("the two projections preserve the supplied carriers");
+    let wrong = client.replace("->&J { s.topology()", "->&C { s.topology()");
+    let errors = check(&wrong).expect_err("a topology is not its category");
+    assert!(errors.iter().any(|e| e.message().to_ascii_lowercase().contains("mismatch")), "{errors:?}");
 }
 
 #[test]
@@ -58,7 +75,7 @@ fn presheaf_restriction_uses_the_given_arrow_and_presheaf() {
         let source = format!("module presheaf_client;
             mount core.math.infinity_category.InfinityCategory;
             mount core.math.infinity_topos.{{InfPresheaf, SheafInfinityTopos, Site, construct_sheaf_topos}};
-            fn from_site<C:InfinityCategory,X:SheafInfinityTopos<C>>(site:Site<C>)->X {{
+            fn from_site<C:InfinityCategory,X:SheafInfinityTopos<C>>(site:Site<C,X.Topology>)->X {{
                 construct_sheaf_topos<C,X>(site)
             }}
             fn pull<C:InfinityCategory,F:InfPresheaf<C>>(p:&F, q:&F, f:C.Arrow, g:C.Arrow,
@@ -67,6 +84,15 @@ fn presheaf_restriction_uses_the_given_arrow_and_presheaf() {
         let result = check_source_module(&mut phase.configured_checker(), "presheaf_client", &module, &registry);
         if accepted {
             result.unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
+            // The supplied site must carry this model's topology, even when
+            // both candidates are topologies on the same category.
+            let wrong = source
+                .replace("X:SheafInfinityTopos<C>>", "X:SheafInfinityTopos<C>,Y:SheafInfinityTopos<C>>")
+                .replace("site:Site<C,X.Topology>", "site:Site<C,Y.Topology>");
+            let other = Parser::new(&wrong).parse_module().unwrap();
+            let errors = check_source_module(&mut phase.configured_checker(), "presheaf_client", &other, &registry)
+                .expect_err("an unrelated topology must not inhabit X.Topology");
+            assert!(errors.iter().any(|e| e.message().to_ascii_lowercase().contains("mismatch")), "{errors:?}");
         } else {
             let errors = result.expect_err(body);
             assert!(errors.iter().any(|error| error.message().to_ascii_lowercase().contains("mismatch")), "{body}: {errors:?}");
