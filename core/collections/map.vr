@@ -491,7 +491,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// assert_eq(m.get(99).unwrap_or(0), 0);   // explicit fallback
     /// ```
     public fn get(&self, key: K) -> Maybe<V> {
-        let hash = self.make_hash_val(&key);
+        let raw_hash: Int = key.hash_value() & Int.MAX;
+        let hash: Int = if raw_hash == EMPTY { 1 } else { raw_hash };
         match self.find_index(&key, hash) {
             Maybe.Some(index) => {
                 let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
@@ -603,8 +604,14 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // Panics on allocation failure (when growth is required). For a
     // fallible counterpart see `try_insert`.
     public fn insert(@noescape &mut self, key: K, value: V) -> Maybe<V> {
-        let hash = self.make_hash_val(&key);
-        self.insert_internal(key, value, hash)
+        let raw_hash: Int = key.hash_value() & Int.MAX;
+        let hash: Int = if raw_hash == EMPTY { 1 } else { raw_hash };
+        if let Maybe.Some(index) = self.find_index(&key, hash) {
+            return Maybe.Some(unsafe { @intrinsic("map_storage_replace_value", self, index, value) });
+        }
+        self.ensure_capacity();
+        self.insert_vacant(key, value, hash);
+        Maybe.None
     }
 
     fn from_pair_list(mut pairs: List<(K, V)>) -> Map<K, V> {

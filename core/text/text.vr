@@ -1061,7 +1061,9 @@ implement Text {
     public fn push_str(&mut self, s: &Text) {
         let n = text_byte_len(s);
         if n == 0 { return; }
-        self.reserve(n);
+        if self.len + n > self.cap {
+            self.reserve(n);
+        }
         text_append_reserved(self, s);
     }
 
@@ -2810,13 +2812,33 @@ implement Text {
 
     /// Reserve capacity for at least `additional` more bytes beyond current length.
     public fn reserve(&mut self, additional: Int) {
+        if additional <= 0 {
+            return;
+        }
         let needed = self.len + additional;
         if needed <= self.cap {
             return;
         }
-        while self.cap < needed {
-            self.grow();
+        let mut new_cap = if self.cap == 0 { 16 } else { self.cap };
+        while new_cap < needed {
+            if new_cap > Int.MAX / 2 {
+                new_cap = needed;
+                break;
+            }
+            new_cap = new_cap * 2;
         }
+        let new_ptr = unsafe { alloc(new_cap + 1, 1) };  // +1 for null terminator
+        if is_null(new_ptr) {
+            panic(f"Text.reserve: allocator returned null for {new_cap + 1} bytes (old_cap={self.cap})");
+        }
+        if self.len > 0 && !is_null(self.ptr) {
+            unsafe {
+                memcpy_addr(new_ptr as Int, self.ptr as Int, self.len);
+            }
+        }
+        // Replacement uses ordinary owned-value cleanup. The new allocation's
+        // producer supplies its lifetime authority; capacity is only a bound.
+        *self = unsafe { text_adopt_owned(new_ptr, self.len, new_cap) };
     }
 
     /// Shrink capacity to fit current length as closely as possible.
