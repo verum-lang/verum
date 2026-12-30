@@ -743,7 +743,7 @@ fn retiring_a_literal_kills_only_that_version_and_never_extends_the_frame() {
 }
 
 #[test]
-fn a_conditional_after_a_literal_and_drop_remains_on_ordinary_dispatch() {
+fn a_conditional_after_a_literal_and_drop_requires_a_new_definition() {
     use crate::instruction::CompareOp;
 
     // A Float literal followed by a matching retirement is independently
@@ -778,13 +778,13 @@ fn a_conditional_after_a_literal_and_drop_remains_on_ordinary_dispatch() {
             ],
         );
         let mut vm = cold(m);
-        // This starts with LoadK, not the comparison required by the
-        // selection path. Neither version can currently be lowered.
         let f = vm.state.module.get_function(ROOT).unwrap();
-        assert!(super::Plan::build(&vm.state, f).is_none());
+        let plan = super::Plan::build(&vm.state, f);
         if stale {
+            assert!(plan.is_none());
             continue;
         }
+        assert!(plan.unwrap().selection.is_some());
         for (x, expected, cost) in [(23., 23., 7), (20., 21., 7), (-4., -3., 7)] {
             let before = vm.state.global_instruction_count;
             let value = vm.execute_function_with_args(ROOT, &[Value::from_f64(x)]).unwrap();
@@ -1450,4 +1450,216 @@ fn nested_canonical_abs_retires_only_with_full_fuel_and_replays_under_jvp() {
     assert_eq!(derivative.try_as_f64(), Some(-2.0));
     assert_eq!(fast.state.global_instruction_count - before, steps + 5);
     assert!(!fast.state.grad_recording && fast.state.scalar_recording.is_none());
+}
+
+fn conditional_module(literal: f64) -> VbcModule {
+    use crate::instruction::CompareOp;
+    let mut m = VbcModule::new("typed_join".into());
+    let high = m.add_constant(Constant::Float(20.0));
+    let low = m.add_constant(Constant::Float(literal));
+    let ty = TypeId::FLOAT;
+    let drop = || I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(ty) };
+    function(
+        &mut m, "select", ty, ty, WIDTH,
+        &[
+            I::LoadK { dst: Reg(2), const_id: high.0 },
+            I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
+            drop(),
+            I::JmpNot { cond: Reg(3), offset: 3 },
+            I::Mov { dst: Reg(1), src: Reg(0) },
+            I::Jmp { offset: 4 },
+            I::LoadK { dst: Reg(2), const_id: low.0 },
+            I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(1), a: Reg(0), b: Reg(2) },
+            drop(),
+            I::Ret { value: Reg(1) },
+        ],
+    );
+    function(
+        &mut m, "caller", ty, ty, CALLER_WIDTH,
+        &[
+            I::Call { dst: Reg(0), func_id: ROOT.0, args: RegRange::new(Reg(0), 1) },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    m
+}
+
+#[test]
+fn conditional_frame_pays_only_executed_drops_and_rejects_partial_fuel() {
+    for x in [21.0, 20.0, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY] {
+        let input = Value::from_f64(x);
+        let m = conditional_module(1.0);
+        let mut fast = cold(m.clone());
+        let mut slow = cold(m);
+        let a = enter(&mut fast, input);
+        let b = enter(&mut slow, input);
+        let (steps, expected) = sequential(b);
+        assert_eq!(steps, if x > 20.0 { 7 } else { 8 });
+        let before = a.registers.get_generation_epoch(2);
+        assert!(terminal_return(a, ROOT).is_none());
+        for budget in 1..steps {
+            a.config.max_instructions = budget;
+            assert!(terminal_return(a, ROOT).is_none());
+            assert_eq!((a.pc(), a.global_instruction_count), (0, 1));
+            assert_eq!(a.registers.get_generation_epoch(2), before);
+            assert!(a.get_reg(Reg(2)).is_unit());
+            assert_eq!(a.get_reg(Reg(0)).bits(), input.bits());
+        }
+        a.config.max_instructions = 0;
+        a.global_instruction_count = POLL_MASK - 1;
+        a.config.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert!(terminal_return(a, ROOT).is_none());
+        assert_eq!((a.pc(), a.global_instruction_count), (0, POLL_MASK - 1));
+        assert_eq!(a.registers.get_generation_epoch(2), before);
+        a.config.cancel_flag = None;
+        a.global_instruction_count = u64::MAX - 1;
+        assert!(terminal_return(a, ROOT).is_none());
+        assert_eq!((a.pc(), a.global_instruction_count), (0, u64::MAX - 1));
+        a.global_instruction_count = 1;
+        a.config.max_instructions = steps;
+        a.config.trace_enabled = true;
+        assert!(terminal_return(a, ROOT).is_none());
+        a.config.trace_enabled = false;
+        let (site, result) = terminal_return(a, ROOT).expect("admitted complete path");
+        assert_eq!(a.module.bytecode[site], Opcode::Ret as u8);
+        let DispatchResult::FinalReturn(result) = result.unwrap() else {
+            panic!("expected complete return");
+        };
+        assert_eq!(result.bits(), expected.bits());
+        assert_eq!(a.global_instruction_count, steps);
+        a.registers.push_frame(WIDTH);
+        b.registers.push_frame(WIDTH);
+        for slot in 0..u32::from(WIDTH) {
+            assert_eq!(a.registers.get_generation_epoch(slot), b.registers.get_generation_epoch(slot));
+        }
+    }
+}
+
+#[test]
+fn conditional_private_call_rechecks_the_path_and_the_paid_handler_matches_dispatch() {
+    let m = conditional_module(1.0);
+    let mut fast = instantiate(m.clone());
+    let mut slow = instantiate(m);
+    for vm in [&mut fast, &mut slow] {
+        // instantiate ran the first input. This second path prepares the
+        // callee plan. start_edge checks the caller's convention below.
+        vm.execute_function_with_args(ROOT, &[Value::from_f64(21.0)]).unwrap();
+        assert_eq!(vm.state.transient.leaves.terminal.plans.len(), 1);
+    }
+    let input = Value::from_f64(20.0);
+    let a = start_edge(&mut fast, FLOAT_CALLER, input);
+    let b = start_edge(&mut slow, FLOAT_CALLER, input);
+    b.config.count_instructions = true;
+    let args = RegRange::new(Reg(0), 1);
+    a.config.max_instructions = 9;
+    {
+        // The private graph has not yet paid for Call. Only the shorter
+        // branch fits. Reuse the same binding but read the active input.
+        let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
+        assert!(binding.evaluate(|_| input).is_none());
+        assert!(binding.evaluate(|_| Value::from_bool(false)).is_none());
+        let (dst, value, extra, delta) = binding.evaluate(|_| Value::from_f64(21.)).unwrap();
+        assert_eq!((dst, value.bits(), extra), (Reg(0), Value::from_f64(21.).bits(), 7));
+        delta.with_delta(|d| assert_eq!(d, &[2, 2, 3, 2, 2, 2]));
+    }
+    a.config.max_instructions = 10;
+    let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
+    let (_, result, extra, delta) = binding.evaluate(|_| input).unwrap();
+    assert_eq!((result.bits(), extra), (Value::from_f64(21.).bits(), 8));
+    delta.with_delta(|d| assert_eq!(d, &[2, 2, 4, 2, 2, 2]));
+    assert_eq!((a.pc(), a.global_instruction_count, a.get_reg(Reg(0)).bits()), (1, 1, input.bits()));
+
+    a.config.max_instructions = 9;
+    for s in [&mut *a, &mut *b] {
+        assert!(matches!(DISPATCH_TABLE[Opcode::Call as usize](s), Ok(DispatchResult::Continue)));
+    }
+    assert_eq!(a.call_stack.depth(), 1);
+    assert_eq!(b.call_stack.depth(), 2);
+    assert_eq!(a.global_instruction_count, 9);
+    let (left, actual) = sequential(a);
+    let (right, expected) = sequential(b);
+    assert_eq!((left, right), (1, 9));
+    assert_eq!(actual.bits(), expected.bits());
+    let width = CALLER_WIDTH + WIDTH;
+    a.registers.push_frame(width);
+    b.registers.push_frame(width);
+    for slot in 0..u32::from(width) {
+        assert_eq!(a.registers.get_generation_epoch(slot), b.registers.get_generation_epoch(slot));
+    }
+}
+
+#[test]
+fn conditional_does_not_speculate_the_other_arms_load_or_publish_failed_drops() {
+    let literal = f64::from_bits(0x7ff9_0000_0000_0042);
+    assert!(Value::try_from_f64_bits(literal.to_bits()).is_none());
+    let mut vm = cold(conditional_module(literal));
+    let s = enter(&mut vm, Value::from_f64(20.0));
+    let initial = s.registers.get_generation_epoch(2);
+    assert!(terminal_return(s, ROOT).is_none());
+    assert!(terminal_return(s, ROOT).is_none());
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+    assert_eq!(s.registers.get_generation_epoch(2), initial);
+    assert!(s.get_reg(Reg(1)).is_unit() && s.get_reg(Reg(2)).is_unit());
+    let x = Value::from_f64(21.0);
+    s.set_reg(Reg(0), x);
+    let (_, result) = terminal_return(s, ROOT).expect("unselected constant is not read");
+    assert!(matches!(result, Ok(DispatchResult::FinalReturn(v)) if v.bits() == x.bits()));
+    assert_eq!(s.global_instruction_count, 7);
+}
+
+#[test]
+fn conditional_join_requires_matching_live_definitions_on_every_predecessor() {
+    use crate::instruction::CompareOp;
+    let vm = cold(conditional_module(1.));
+    for src in [3, 4] {
+        // The second incoming path supplies either a Bool or nothing.
+        // Both are incompatible with the Float returned by the first.
+        let mut code = VbcModule::new("invalid_join".into());
+        encode_instructions_with_fixup(&[
+            I::CmpF { op: CompareOp::Eq, dst: Reg(3), a: Reg(0), b: Reg(0) },
+            I::JmpNot { cond: Reg(3), offset: 3 },
+            I::Mov { dst: Reg(1), src: Reg(0) },
+            I::Jmp { offset: 2 },
+            I::Mov { dst: Reg(1), src: Reg(src) },
+            I::Ret { value: Reg(1) },
+        ], &mut code.bytecode);
+        let mut plan = super::Plan { width: WIDTH, inputs: 1, ..Default::default() };
+        assert!(super::selection::Graph::build(&vm.state, &code.bytecode, &mut plan).is_none());
+    }
+}
+
+#[test]
+fn conditional_requires_forward_instruction_boundaries_and_bounded_work() {
+    use crate::bytecode::encode_instruction;
+    use crate::instruction::CompareOp;
+    let vm = cold(conditional_module(1.0));
+    let valid = |code: &[u8]| {
+        let mut plan = super::Plan { width: WIDTH, inputs: 1, ..Default::default() };
+        super::selection::Graph::build(&vm.state, code, &mut plan).is_some()
+    };
+    let compare = || I::CmpF { op: CompareOp::Ge, dst: Reg(3), a: Reg(0), b: Reg(0) };
+    for offset in [-7, -1, 1, 2] {
+        let mut m = VbcModule::new("bad_target".into());
+        encode_instruction(&compare(), &mut m.bytecode);
+        encode_instruction(&I::JmpIf { cond: Reg(3), offset }, &mut m.bytecode);
+        encode_instruction(&I::Ret { value: Reg(0) }, &mut m.bytecode);
+        assert!(!valid(&m.bytecode));
+    }
+    // Fifteen diamonds create many paths but only 46 instructions.
+    let mut ops = verum_common::List::new();
+    for _ in 0..15 {
+        ops.push(compare());
+        ops.push(I::JmpNot { cond: Reg(3), offset: 2 });
+        ops.push(I::Mov { dst: Reg(1), src: Reg(0) });
+    }
+    ops.push(I::Ret { value: Reg(0) });
+    let mut m = VbcModule::new("joins".into());
+    encode_instructions_with_fixup(ops.as_slice(), &mut m.bytecode);
+    assert!(valid(&m.bytecode));
+    let mut too_long = VbcModule::new("over_budget".into());
+    for _ in 0..3 {
+        encode_instruction(&compare(), &mut too_long.bytecode);
+    }
+    too_long.bytecode.extend_from_slice(&m.bytecode);
+    assert!(!valid(&too_long.bytecode));
 }

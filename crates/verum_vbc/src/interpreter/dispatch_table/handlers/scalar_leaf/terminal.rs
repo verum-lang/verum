@@ -69,14 +69,49 @@ impl Lane {
     }
 }
 
+// The linear expression and a conditional block use the same typed
+// arithmetic. Neither can populate the literal cache during speculation.
+#[derive(Clone, Copy)]
+enum FloatOp {
+    Constant(ConstId),
+    Binary(Opcode, u8, u8),
+    Unary(UnaryFloatOp, u8),
+}
+
+impl FloatOp {
+    #[inline]
+    fn evaluate(self, state: &InterpreterState, read: impl Fn(u8) -> Maybe<Value>) -> Maybe<Value> {
+        use super::super::float_arith;
+        match self {
+            Self::Constant(id) => {
+                if matches!(state.literal_cache.get(id.0 as usize), Some(Some(_))) {
+                    return None;
+                }
+                let Constant::Float(n) = state.module.get_constant(id)? else {
+                    return None;
+                };
+                Value::try_from_f64_bits(n.to_bits())
+            }
+            Self::Binary(op, a, b) => float_arith::direct_binary(op, read(a)?, read(b)?),
+            Self::Unary(op, src) => {
+                let input = float_arith::direct_operand(read(src)?)?;
+                Value::try_from_f64_bits(float_arith::unary(op, input).to_bits())
+            }
+        }
+    }
+}
+
 enum Op {
     Constant(ConstId),
-    FloatConstant(ConstId),
-    Binary(Opcode, u8, u8),
+    Float(FloatOp),
     Literal(u64),
     Bitwise(BitwiseOp, u8, u8),
     ExactFloat(u8),
-    Unary(UnaryFloatOp, u8),
+}
+
+enum Lowered {
+    Linear(Lane),
+    Control,
 }
 
 #[derive(Default)]
@@ -93,7 +128,7 @@ struct Plan {
     // children. An already entered outer frame retires only the suffix.
     increments: List<u16>,
     drops: List<Reg>,
-    selection: Maybe<verum_common::Heap<selection::Tree>>,
+    selection: Maybe<verum_common::Heap<selection::Graph>>,
     transfer: Maybe<owner::Transfer>,
 }
 
@@ -178,7 +213,7 @@ impl Plan {
         f: &FunctionDescriptor,
         mut frame: Frame,
         outer: bool,
-    ) -> Maybe<Lane> {
+    ) -> Maybe<Lowered> {
         let start = f.bytecode_offset as usize;
         let code = state
             .module
@@ -215,6 +250,11 @@ impl Plan {
                 | Opcode::Bor
                 | Opcode::Bxor
                 | Opcode::Call => decode_instruction(code, &mut pc).ok()?,
+                // A branch may follow any number of pure definitions.
+                // Rebuild the whole body against a single set of CFG joins.
+                _ if outer && self.calls.is_empty() && selection::control(op) => {
+                    return Some(Lowered::Control);
+                }
                 _ => return None,
             };
             self.steps += 1;
@@ -230,7 +270,7 @@ impl Plan {
                 }
                 I::UnaryF { op, dst, src } => {
                     let arg = frame.get(src)?.float()?;
-                    (dst, Lane::Float(self.emit(Op::Unary(op, arg))))
+                    (dst, Lane::Float(self.emit(Op::Float(FloatOp::Unary(op, arg)))))
                 }
                 I::MathExtended { sub_op, operands } => {
                     let mut pos = 0;
@@ -241,14 +281,14 @@ impl Plan {
                     }
                     let arg = frame.get(src)?.float()?;
                     let op = closed::unary(sub_op)?;
-                    (dst, Lane::Float(self.emit(Op::Unary(op, arg))))
+                    (dst, Lane::Float(self.emit(Op::Float(FloatOp::Unary(op, arg)))))
                 }
                 I::Mov { dst, src } => (dst, frame.get(src)?),
                 I::LoadK { dst, const_id } => {
                     let id = ConstId(const_id);
                     let lane = match state.module.get_constant(id)? {
                         Constant::Int(_) => Lane::Word(self.emit(Op::Constant(id))),
-                        Constant::Float(_) => Lane::Float(self.emit(Op::FloatConstant(id))),
+                        Constant::Float(_) => Lane::Float(self.emit(Op::Float(FloatOp::Constant(id)))),
                         _ => return None,
                     };
                     (dst, lane)
@@ -257,7 +297,7 @@ impl Plan {
                 I::BinaryF { dst, a, b, .. } => {
                     let left = frame.get(a)?.float()?;
                     let right = frame.get(b)?.float()?;
-                    (dst, Lane::Float(self.emit(Op::Binary(op, left, right))))
+                    (dst, Lane::Float(self.emit(Op::Float(FloatOp::Binary(op, left, right)))))
                 }
                 I::Bitwise { dst, op, a, b } => {
                     let left = frame.get(a)?.word()?;
@@ -351,7 +391,10 @@ impl Plan {
                     for delta in &mut self.increments.as_mut_slice()[start..end] {
                         *delta += 2;
                     }
-                    (dst, self.lower(state, child, next, false)?)
+                    let Lowered::Linear(lane) = self.lower(state, child, next, false)? else {
+                        return None;
+                    };
+                    (dst, lane)
                 }
                 I::Ret { value } => {
                     let lane = frame.get(value)?;
@@ -372,7 +415,7 @@ impl Plan {
                         self.return_pc = origin as u32;
                         self.end = pc as u32;
                     }
-                    return Some(lane);
+                    return Some(Lowered::Linear(lane));
                 }
                 _ => return None,
             };
@@ -397,25 +440,28 @@ impl Plan {
         {
             return None;
         }
-        let start = f.bytecode_offset as usize;
-        let code = state
-            .module
-            .bytecode
-            .get(start..start.checked_add(f.bytecode_length as usize)?)?;
-        if selection::candidate(*code.first()?) {
-            // Every leaf selects a Float parameter. A scalar signature
-            // alone would also admit a word-valued result.
-            if f.return_type != TypeRef::Concrete(TypeId::FLOAT) {
-                return None;
+        match plan.lower(state, f, frame, true)? {
+            Lowered::Linear(result) => {
+                plan.output = result.float()?;
+                (!plan.ops.is_empty()).then_some(plan)
             }
-            let (tree, ret) = selection::Tree::build(code, plan.inputs, plan.width)?;
-            plan.selection = Some(verum_common::Heap::new(tree));
-            plan.return_pc = ret;
-            plan.end = f.bytecode_length;
-            return Some(plan);
+            Lowered::Control => {
+                if f.return_type != TypeRef::Concrete(TypeId::FLOAT) {
+                    return None;
+                }
+                // The prefix was never executed. A conditional plan accounts
+                // for every operation, including drops before the first test.
+                let start = f.bytecode_offset as usize;
+                let code = state.module.bytecode.get(start..start.checked_add(f.bytecode_length as usize)?)?;
+                plan.steps = 0;
+                plan.ops.clear();
+                plan.drops.clear();
+                plan.increments.as_mut_slice().fill(2);
+                let graph = selection::Graph::build(state, code, &mut plan)?;
+                plan.selection = Some(verum_common::Heap::new(graph));
+                Some(plan)
+            }
         }
-        plan.output = plan.lower(state, f, frame, true)?.float()?;
-        (!plan.ops.is_empty()).then_some(plan)
     }
 
     // Validate every conversion, even when a later Mov discards it.
@@ -440,22 +486,10 @@ impl Plan {
                     *n as u64
                 }
                 Op::Literal(n) => n,
-                Op::FloatConstant(id) => {
-                    if matches!(state.literal_cache.get(id.0 as usize), Some(Some(_))) {
-                        return None;
-                    }
-                    let Constant::Float(n) = state.module.get_constant(id)? else {
-                        return None;
-                    };
-                    Value::try_from_f64_bits(n.to_bits())?;
-                    n.to_bits()
-                }
-                Op::Binary(op, a, b) => {
-                    let value = |i: u8| Value::try_from_f64_bits(lanes[usize::from(i)]);
-                    super::super::float_arith::direct_binary(op, value(a)?, value(b)?)?
-                        .try_as_f64()?
-                        .to_bits()
-                }
+                Op::Float(op) => op
+                    .evaluate(state, |i| Value::try_from_f64_bits(lanes[usize::from(i)]))?
+                    .try_as_f64()?
+                    .to_bits(),
                 Op::Bitwise(op, a, b) => {
                     let (a, b) = (lanes[usize::from(a)], lanes[usize::from(b)]);
                     match op {
@@ -464,14 +498,6 @@ impl Plan {
                         BitwiseOp::Xor => a ^ b,
                         _ => return None,
                     }
-                }
-                Op::Unary(op, a) => {
-                    // Boxed NaNs and indirect operands need full resolution.
-                    let input = Value::try_from_f64_bits(lanes[usize::from(a)])?;
-                    let x = super::super::float_arith::direct_operand(input)?;
-                    let raw = super::super::float_arith::unary(op, x).to_bits();
-                    Value::try_from_f64_bits(raw)?;
-                    raw
                 }
                 Op::ExactFloat(a) => {
                     let raw = lanes[usize::from(a)];
@@ -548,6 +574,37 @@ enum Entry {
     OwnerMethod(Reg),
 }
 
+// Static plans already contain their complete generation deltas. A
+// conditional plan stores only push/pop, plus one bit per executed drop.
+// Borrow the linear slice unchanged. Only a path with drops needs scratch.
+pub(in crate::interpreter::dispatch_table::handlers) struct Retirement<'a>(&'a Plan, u64);
+
+impl Retirement<'_> {
+    #[inline]
+    pub(in crate::interpreter::dispatch_table::handlers) fn with_delta<R>(
+        self,
+        consume: impl FnOnce(&[u16]) -> R,
+    ) -> R {
+        if self.1 == 0 {
+            return consume(&self.0.increments);
+        }
+        self.conditional(consume)
+    }
+
+    fn conditional<R>(self, consume: impl FnOnce(&[u16]) -> R) -> R {
+        let Self(plan, mut mask) = self;
+        // The conditional graph owns one frame, with at most STEPS drops.
+        debug_assert!(plan.selection.is_some() && plan.calls.is_empty());
+        let mut delta = [2u16; SLOTS];
+        while mask != 0 {
+            let reg = plan.drops[mask.trailing_zeros() as usize];
+            delta[usize::from(reg.0)] += 1;
+            mask &= mask - 1;
+        }
+        consume(&delta[..usize::from(plan.width)])
+    }
+}
+
 impl Plan {
     fn complete(
         &self,
@@ -555,15 +612,28 @@ impl Plan {
         id: FunctionId,
         entry: Entry,
         input: impl Fn(u16) -> Value,
-    ) -> Maybe<(Value, u64)> {
+    ) -> Maybe<(Value, u64, u64)> {
         let count = state.global_instruction_count;
         let entered = matches!(entry, Entry::Frame);
-        let selected = match &self.selection {
-            Some(_) if state.transient.observes_branch() => return None,
-            Some(tree) => Some(tree.select(self.inputs, &input)?),
-            None => None,
+        let selected = if let Some(graph) = &self.selection {
+            let caller = state.call_stack.depth().checked_sub(usize::from(entered))?;
+            if state.transient.observes_branch()
+                || (caller != 0 && !state.transient.local_lists.permits_direct_return(caller, None))
+                || state.pending_deref_receiver.is_some()
+                || state.method_profile.is_some()
+                || env_flags::dispatch_trace_mask() != 0
+                || env_flags::is_set(Flag::TraceCalls)
+                || env_flags::is_set(Flag::TraceCallmEq)
+                || env_flags::is_set(Flag::TraceTcp)
+                || env_flags::is_set(Flag::TrapSelfref)
+            {
+                return None;
+            }
+            Some(graph.select(state, self.inputs, &input)?)
+        } else {
+            None
         };
-        let executed = selected.map_or(self.steps, |(_, steps)| steps);
+        let executed = selected.map_or(self.steps, |(_, steps, _)| steps);
         let steps =
             u64::from(executed) + u64::from(matches!(entry, Entry::Graph)) - u64::from(entered);
         let end = count.checked_add(steps)?;
@@ -592,7 +662,7 @@ impl Plan {
                 let arg = input(0);
                 owner.accepts(state, arg).then_some(arg)?
             }
-            (_, Some((v, _))) => v,
+            (_, Some((v, _, _))) => v,
             _ => self.evaluate(state, input)?,
         };
         // Never skip a mutable cancellation poll. An expired deadline
@@ -613,7 +683,7 @@ impl Plan {
         ) {
             return None;
         }
-        Some((value, end))
+        Some((value, end, selected.map_or(0, |(_, _, drops)| drops)))
     }
 }
 
@@ -807,7 +877,7 @@ impl<'a> PrivateCall<'a> {
     pub(in crate::interpreter::dispatch_table::handlers) fn evaluate(
         &self,
         read: impl Fn(Reg) -> Value,
-    ) -> Maybe<(Reg, Value, u64, &[u16])> {
+    ) -> Maybe<(Reg, Value, u64, Retirement<'_>)> {
         // Only the selected edge is stable across iterations. The shadow
         // register can change its carrier, even on a receiver/dst alias.
         let (start, receiver) = match self.inputs {
@@ -821,10 +891,10 @@ impl<'a> PrivateCall<'a> {
             }
         };
         let input = |i| receiver.unwrap_or_else(|| read(Reg(start.0 + i)));
-        let (value, end) = self.plan.complete(self.state, self.target, Entry::Graph, input)?;
+        let (value, end, drops) = self.plan.complete(self.state, self.target, Entry::Graph, input)?;
         // The loop path already includes the Call or CallM instruction.
         let extra = end.checked_sub(self.state.global_instruction_count)?.checked_sub(1)?;
-        Some((self.dst, value, extra, &self.plan.increments))
+        Some((self.dst, value, extra, Retirement(self.plan, drops)))
     }
 }
 
@@ -857,12 +927,11 @@ fn call(
         }
         state.get_reg(Reg(args.start.0 + (i - has_receiver)))
     };
-    let Some((value, end)) = plan.complete(state, id, entry, read) else {
+    let Some((value, end, drops)) = plan.complete(state, id, entry, read) else {
         return false;
     };
-    if !state
-        .registers
-        .try_retire_scalar_frames(base, &plan.increments)
+    if !Retirement(plan, drops)
+        .with_delta(|delta| state.registers.try_retire_scalar_frames(base, delta))
     {
         return false;
     }
@@ -928,7 +997,7 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     {
         return None;
     }
-    let (value, end) = plan.complete(state, id, Entry::Frame, |i| state.get_reg(Reg(i)))?;
+    let (value, end, drops) = plan.complete(state, id, Entry::Frame, |i| state.get_reg(Reg(i)))?;
     if !state.registers.try_retire_scalar_frames(
         child,
         &plan.increments.as_slice()[usize::from(plan.width)..],
@@ -939,8 +1008,10 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     // have escaped and no poll, callback or recoverable exit remains.
     // Preserve all generations; only the scalar result crosses the return.
     state.context_stack.end_scope(depth + 1);
-    for &reg in &plan.drops {
-        cbgr::retire_register(&mut state.registers, base, reg);
+    for (i, &reg) in plan.drops.iter().enumerate() {
+        if plan.selection.is_none() || drops & (1u64 << i) != 0 {
+            cbgr::retire_register(&mut state.registers, base, reg);
+        }
     }
     let site = plan.return_pc as usize;
     state.global_instruction_count = end;
@@ -995,7 +1066,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn preview_method(
     {
         return None;
     }
-    let (value, end) = plan.complete(state, id, Entry::Graph, |_| receiver)?;
+    let (value, end, _) = plan.complete(state, id, Entry::Graph, |_| receiver)?;
     Some((
         value,
         end.checked_sub(state.global_instruction_count)?,

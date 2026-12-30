@@ -212,7 +212,7 @@ fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
             s.global_instruction_count + 1 + extra,
             other.global_instruction_count
         );
-        assert_eq!(delta, &[2, 2]);
+        delta.with_delta(|increments| assert_eq!(increments, &[2, 2]));
     }
     let nan = Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a));
     assert!(nan.is_nan_float());

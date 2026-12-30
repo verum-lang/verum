@@ -303,7 +303,7 @@ impl Flow {
                         if missing.get() {
                             return None;
                         }
-                        image.add_frame(delta)?;
+                        delta.with_delta(|increments| image.add_frame(increments))?;
                         steps = steps.checked_add(extra)?;
                         fresh |= image.write_graph(dst, result)?;
                         #[cfg(feature = "heap_census")]
