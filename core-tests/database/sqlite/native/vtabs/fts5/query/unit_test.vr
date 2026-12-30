@@ -1,0 +1,97 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/query/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.query —
+// tokenise_query, MATCH grammar parser (term, phrase, AND, OR, NOT, NEAR,
+// grouping, empty error + ParseError traits), execute, and BM25 ranking.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, query
+
+module core_tests.database.sqlite.native.vtabs.fts5.query;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default, simple_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.index.index_new;
+mount core.database.sqlite.native.vtabs.fts5.query.{
+    MatchExpr, MeTerm, MePhrase, MeAnd, MeOr, MeNot, MeNear,
+    Fts5VtabParseError, PeUnexpectedEnd, PeUnexpectedToken,
+    tokenise_query, parse, execute,
+};
+mount core.database.sqlite.native.vtabs.fts5.functions.bm25_for_row;
+
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_fts5_query_parse_and_execute_with_bm25() {
+    // Error Eq & Display
+    let e_end: Fts5VtabParseError = PeUnexpectedEnd;
+    let e_tok = PeUnexpectedToken(")".clone());
+    assert_eq(e_end, PeUnexpectedEnd);
+    assert(e_end != e_tok);
+    assert(f"{e_tok}".len() > 0);
+
+    // Empty query fails with PeUnexpectedEnd
+    assert_eq(parse(&"   ".clone()), Result.Err(PeUnexpectedEnd));
+
+    // Tokeniser splits parens, quoted phrases, and case-folds words
+    let q_toks = tokenise_query(&"(Verum AND \"full text\") OR sqlite".clone());
+    assert_eq(q_toks.len(), 7);
+
+    // Grammar shapes
+    assert(parse(&"verum".clone()).unwrap() is MeTerm(_));
+    assert(parse(&"\"full text\"".clone()).unwrap() is MePhrase(_));
+    assert(parse(&"a AND b".clone()).unwrap() is MeAnd(_, _));
+    assert(parse(&"a OR b".clone()).unwrap() is MeOr(_, _));
+    assert(parse(&"NOT draft".clone()).unwrap() is MeNot(_));
+    assert(parse(&"fast NEAR (2) search".clone()).unwrap() is MeNear(_, 2, _));
+
+    // Populate a 5-doc index so IDF = ln((5 - df + 0.5) / (df + 0.5)) > 0
+    let simple = simple_tokenizer();
+    let opts = options_default();
+    let mut idx = index_new();
+    idx.add_document(1_i64, 0, tok_run(&simple, &"verum fast native search engine".clone(), &opts));
+    idx.add_document(2_i64, 0, tok_run(&simple, &"verum verum search".clone(), &opts));
+    idx.add_document(3_i64, 0, tok_run(&simple, &"sqlite storage layer".clone(), &opts));
+    idx.add_document(4_i64, 0, tok_run(&simple, &"btree pager journal".clone(), &opts));
+    idx.add_document(5_i64, 0, tok_run(&simple, &"parser planner codegen".clone(), &opts));
+
+    // Single-term query matches docs 1 & 2, with higher tf doc 2 scoring above doc 1
+    let q_verum = parse(&"verum".clone()).unwrap();
+    let m_verum = execute(&q_verum, &idx);
+    assert_eq(m_verum.len(), 2);
+    let s1 = bm25_for_row(1_i64, &m_verum);
+    let s2 = bm25_for_row(2_i64, &m_verum);
+    assert(s1 > 0.0);
+    assert(s2 > s1);
+
+    // AND intersection matches only doc 1
+    let q_and = parse(&"verum AND native".clone()).unwrap();
+    let m_and = execute(&q_and, &idx);
+    assert_eq(m_and.len(), 1);
+    assert(bm25_for_row(1_i64, &m_and) > 0.0);
+    assert_eq(bm25_for_row(2_i64, &m_and), 0.0);
+
+    // Phrase query matches exact adjacent tokens in doc 1 only
+    let q_phrase = parse(&"\"native search\"".clone()).unwrap();
+    assert_eq(execute(&q_phrase, &idx).len(), 1);
+    let q_phrase_miss = parse(&"\"search native\"".clone()).unwrap();
+    assert_eq(execute(&q_phrase_miss, &idx).len(), 0);
+
+    // NEAR query within distance 2 matches "fast" (pos 1) and "search" (pos 3) in doc 1
+    let q_near_hit = parse(&"fast NEAR (2) search".clone()).unwrap();
+    assert_eq(execute(&q_near_hit, &idx).len(), 1);
+    let q_near_miss = parse(&"fast NEAR (1) search".clone()).unwrap();
+    assert_eq(execute(&q_near_miss, &idx).len(), 0);
+
+    // OR union across docs 1, 2, 3
+    let q_or = parse(&"native OR storage".clone()).unwrap();
+    assert_eq(execute(&q_or, &idx).len(), 2);
+}

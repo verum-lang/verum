@@ -1,0 +1,117 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/ast/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.ast —
+// SqlLiteral, BinOp, UnOp, Expr tree construction & deep clone via clone_expr,
+// plus JoinKind, OrderDirection, CompoundOp, SqlOnConflict, and DropTargetKind.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, ast
+
+module core_tests.database.sqlite.native.l5_sql.ast;
+
+mount core.base.maybe.Maybe;
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.ast.{
+    SqlLiteral, LNull, LInt, LReal, LText, LBlob, LTrue, LFalse,
+    LCurrentDate, LCurrentTime, LCurrentTimestamp, LStar,
+    BinOp, BAnd, BOr, BEq, BNeq, BLt, BLe, BGt, BGe,
+    BAdd, BSub, BMul, BDiv, BMod, BConcat, BBitAnd, BBitOr, BShl, BShr, BIs, BIsNot,
+    UnOp, UNot, UNeg, UPlus, UBitNot,
+    Expr,
+    SqlJoinKind, JInner, JLeftOuter, JRightOuter, JFullOuter, JCross,
+    OrderDirection, OdAsc, OdDesc,
+    CompoundOp, CoUnion, CoUnionAll, CoIntersect, CoExcept,
+    SqlOnConflict, OcAbort, OcFail, OcIgnore, OcReplace, OcRollback,
+    DropTargetKind, DtkTable, DtkIndex, DtkView, DtkTrigger,
+};
+mount core.database.sqlite.native.l5_sql.planner.clone_expr;
+
+@test
+fn test_sql_ast_expression_trees_and_deep_clone() {
+    // Literals across all SQL storage classes (including deep-copied blob payload)
+    let mut blob: List<Byte> = List.new();
+    blob.push(0xCA as Byte);
+    blob.push(0xFE as Byte);
+    let e_lit = Expr.ELit(LBlob(blob));
+    match clone_expr(&e_lit) {
+        Expr.ELit(LBlob(bs)) => {
+            assert_eq(bs.len(), 2);
+            assert_eq(bs[0], 0xCA as Byte);
+            assert_eq(bs[1], 0xFE as Byte);
+        }
+        _ => assert(false),
+    }
+
+    // Function call deep clone preserves name, argument count, and distinct flag
+    let mut fn_args: List<Expr> = List.new();
+    fn_args.push(Expr.EVar("name".clone()));
+    fn_args.push(Expr.EPositional(1));
+    let fn_expr = Expr.EFunc("coalesce".clone(), fn_args, false);
+    match clone_expr(&fn_expr) {
+        Expr.EFunc(name, args, distinct) => {
+            assert_eq(name, "coalesce");
+            assert_eq(args.len(), 2);
+            assert(!distinct);
+        }
+        _ => assert(false),
+    }
+
+    // Nested binary + unary expression tree clones cleanly
+    let lhs = Expr.EBinary(
+        BAdd,
+        Heap.new(Expr.ELit(LInt(10_i64))),
+        Heap.new(Expr.EUnary(UNeg, Heap.new(Expr.ELit(LReal(2.5))))),
+    );
+    let expr = Expr.EBinary(BEq, Heap.new(lhs), Heap.new(fn_expr));
+    assert(clone_expr(&expr) is Expr.EBinary(BEq, _, _));
+
+    // Additional expression constructors: CASE, IN, BETWEEN, LIKE, CAST, COLLATE, NULLIF, COALESCE, ColumnRef
+    let mut arms: List<(Expr, Expr)> = List.new();
+    arms.push((Expr.ELit(LTrue), Expr.ELit(LText("yes".clone()))));
+    let e_case = Expr.ECase(Maybe.None, arms, Maybe.Some(Heap.new(Expr.ELit(LText("no".clone())))));
+    assert(clone_expr(&e_case) is Expr.ECase(_, _, Maybe.Some(_)));
+
+    let mut in_opts: List<Expr> = List.new();
+    in_opts.push(Expr.ELit(LInt(1_i64)));
+    in_opts.push(Expr.ELit(LInt(2_i64)));
+    let e_in = Expr.EIn(Heap.new(Expr.EColumnRef(0, 1)), in_opts, true);
+    assert(clone_expr(&e_in) is Expr.EIn(_, _, true));
+
+    let e_bet = Expr.EBetween(
+        Heap.new(Expr.EColumnRef(0, 2)),
+        Heap.new(Expr.ELit(LInt(1_i64))),
+        Heap.new(Expr.ELit(LInt(10_i64))),
+        false,
+    );
+    assert(clone_expr(&e_bet) is Expr.EBetween(_, _, _, false));
+
+    let e_like = Expr.ELike(
+        Heap.new(Expr.ELit(LText("hello".clone()))),
+        Heap.new(Expr.ELit(LText("he%".clone()))),
+        Maybe.None,
+        false,
+    );
+    assert(clone_expr(&e_like) is Expr.ELike(_, _, Maybe.None, false));
+
+    assert(clone_expr(&Expr.ECast(Heap.new(Expr.ELit(LNull)), "INTEGER".clone())) is Expr.ECast(_, _));
+    assert(clone_expr(&Expr.ECollate(Heap.new(Expr.ELit(LText("a".clone()))), "NOCASE".clone())) is Expr.ECollate(_, _));
+    assert(clone_expr(&Expr.ENullIf(Heap.new(Expr.ELit(LInt(0_i64))), Heap.new(Expr.ELit(LInt(0_i64))))) is Expr.ENullIf(_, _));
+    let mut c_args: List<Expr> = List.new();
+    c_args.push(Expr.ELit(LNull));
+    c_args.push(Expr.ELit(LFalse));
+    assert(clone_expr(&Expr.ECoalesce(c_args)) is Expr.ECoalesce(_));
+
+    // Auxiliary AST taxonomy enums
+    let _lits = [LCurrentDate, LCurrentTime, LCurrentTimestamp, LStar];
+    let _bops = [BAnd, BOr, BNeq, BLt, BLe, BGt, BGe, BSub, BMul, BDiv, BMod, BConcat, BBitAnd, BBitOr, BShl, BShr, BIs, BIsNot];
+    let _uops = [UNot, UPlus, UBitNot];
+    let _joins = [JInner, JLeftOuter, JRightOuter, JFullOuter, JCross];
+    let _ords = [OdAsc, OdDesc];
+    let _comps = [CoUnion, CoUnionAll, CoIntersect, CoExcept];
+    let _confs = [OcAbort, OcFail, OcIgnore, OcReplace, OcRollback];
+    let _drops = [DtkTable, DtkIndex, DtkView, DtkTrigger];
+}

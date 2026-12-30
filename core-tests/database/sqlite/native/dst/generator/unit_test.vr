@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/dst/generator/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.generator —
+// deterministic op-stream generation from DstSeed + default_mix, live-key
+// tracking, and reproducible prefix/commit layout across identical seeds.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, generator
+
+module core_tests.database.sqlite.native.dst.generator;
+
+mount core.database.sqlite.native.dst.seed.seed_from_u64;
+mount core.database.sqlite.native.dst.op.op_kind_name;
+mount core.database.sqlite.native.dst.generator.{
+    default_mix, generator_new, DstGenerator,
+};
+
+@test
+fn test_dst_generator_emits_deterministic_mixed_streams() {
+    let mut g1: DstGenerator = generator_new(seed_from_u64(2026_i64), default_mix());
+    let mut g2: DstGenerator = generator_new(seed_from_u64(2026_i64), default_mix());
+
+    assert_eq(g1.live_count(), 0);
+    let s1 = g1.emit(40);
+    let s2 = g2.emit(40);
+
+    assert_eq(s1.len(), 40);
+    assert_eq(s2.len(), 40);
+    assert_eq(g1.live_count(), g2.live_count());
+    assert(g1.live_count() > 0);
+    assert_eq(s1.last_durable_index(40), s2.last_durable_index(40));
+
+    // Verify exact op-kind reproducibility element by element via prefix()
+    let p1 = s1.prefix(40);
+    let p2 = s2.prefix(40);
+    let mut i: Int = 0;
+    let mut saw_insert = false;
+    while i < 40 {
+        let k1 = op_kind_name(&p1[i]);
+        let k2 = op_kind_name(&p2[i]);
+        assert_eq(k1, k2);
+        if k1 == "insert" { saw_insert = true; }
+        i = i + 1;
+    }
+    assert(saw_insert);
+
+    // Zero-length emission produces empty stream
+    let mut g3 = generator_new(seed_from_u64(7_i64), default_mix());
+    assert_eq(g3.emit(0).len(), 0);
+}

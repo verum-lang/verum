@@ -1,0 +1,65 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/parser/dml/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.parser.dml —
+// parse_insert (VALUES, SELECT, DEFAULT VALUES, OR conflict, REPLACE INTO,
+// ON CONFLICT upsert, RETURNING), parse_update (SET, WHERE, OR conflict,
+// RETURNING), parse_delete (WHERE, RETURNING), and syntax error rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, parser, dml
+
+module core_tests.database.sqlite.native.l5_sql.parser.dml;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.stream_new;
+mount core.database.sqlite.native.l5_sql.parser.dml.{
+    parse_insert, parse_update, parse_delete,
+};
+mount core.database.sqlite.native.l5_sql.ast.{InsertStmt, UpdateStmt, DeleteStmt};
+
+fn run_insert(sql: Text) -> Result<InsertStmt, Text> {
+    let tokens = match lex(&sql) { Result.Ok(t) => t, Result.Err(_) => return Result.Err("lex".clone()) };
+    let mut ts = stream_new(tokens);
+    match parse_insert(&mut ts) { Result.Ok(s) => Result.Ok(s), Result.Err(_) => Result.Err("parse".clone()) }
+}
+
+fn run_update(sql: Text) -> Result<UpdateStmt, Text> {
+    let tokens = match lex(&sql) { Result.Ok(t) => t, Result.Err(_) => return Result.Err("lex".clone()) };
+    let mut ts = stream_new(tokens);
+    match parse_update(&mut ts) { Result.Ok(s) => Result.Ok(s), Result.Err(_) => Result.Err("parse".clone()) }
+}
+
+fn run_delete(sql: Text) -> Result<DeleteStmt, Text> {
+    let tokens = match lex(&sql) { Result.Ok(t) => t, Result.Err(_) => return Result.Err("lex".clone()) };
+    let mut ts = stream_new(tokens);
+    match parse_delete(&mut ts) { Result.Ok(s) => Result.Ok(s), Result.Err(_) => Result.Err("parse".clone()) }
+}
+
+@test
+fn test_parse_insert_update_delete_forms_and_errors() {
+    // INSERT variants
+    assert(run_insert("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'bob')".clone()).is_ok());
+    assert(run_insert("INSERT OR IGNORE INTO users VALUES (3, 'c')".clone()).is_ok());
+    assert(run_insert("REPLACE INTO users (id, name) VALUES (1, 'ada2')".clone()).is_ok());
+    assert(run_insert("INSERT INTO archive SELECT id, name FROM users".clone()).is_ok());
+    assert(run_insert("INSERT INTO logs DEFAULT VALUES".clone()).is_ok());
+    assert(run_insert("INSERT INTO kv (k, v) VALUES ('a', 1) ON CONFLICT (k) DO UPDATE SET v = 2 RETURNING k, v".clone()).is_ok());
+    assert(run_insert("INSERT INTO kv (k, v) VALUES ('a', 1) ON CONFLICT DO NOTHING".clone()).is_ok());
+
+    // UPDATE variants
+    assert(run_update("UPDATE users SET name = 'grace' WHERE id = 1".clone()).is_ok());
+    assert(run_update("UPDATE OR REPLACE users SET name = 'lin', active = 1 WHERE id = 2 RETURNING id".clone()).is_ok());
+
+    // DELETE variants
+    assert(run_delete("DELETE FROM users WHERE active = 0".clone()).is_ok());
+    assert(run_delete("DELETE FROM users RETURNING id".clone()).is_ok());
+
+    // Malformed DML rejected
+    assert(run_insert("INSERT users VALUES (1)".clone()).is_err());
+    assert(run_update("UPDATE users WHERE id = 1".clone()).is_err());
+    assert(run_delete("DELETE users WHERE id = 1".clone()).is_err());
+}

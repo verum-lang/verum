@@ -1,0 +1,70 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/parser/ddl/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.parser.ddl —
+// parse_create (TABLE with column/table constraints, WITHOUT ROWID, STRICT,
+// UNIQUE INDEX, TEMP VIEW) and parse_drop (TABLE/INDEX/VIEW/TRIGGER with
+// IF EXISTS), plus syntax error and unsupported trigger error handling.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, parser, ddl
+
+module core_tests.database.sqlite.native.l5_sql.parser.ddl;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.stream_new;
+mount core.database.sqlite.native.l5_sql.parser.ddl.{parse_create, parse_drop};
+mount core.database.sqlite.native.l5_sql.ast.{
+    SqlStatement, SCreateTable, SCreateIndex, SCreateView,
+    SDropTable, SDropIndex, SDropView, SDropTrigger,
+};
+
+fn run_create(sql: Text) -> Result<SqlStatement, Text> {
+    let tokens = match lex(&sql) { Result.Ok(t) => t, Result.Err(_) => return Result.Err("lex".clone()) };
+    let mut ts = stream_new(tokens);
+    match parse_create(&mut ts) { Result.Ok(s) => Result.Ok(s), Result.Err(_) => Result.Err("parse".clone()) }
+}
+
+fn run_drop(sql: Text) -> Result<SqlStatement, Text> {
+    let tokens = match lex(&sql) { Result.Ok(t) => t, Result.Err(_) => return Result.Err("lex".clone()) };
+    let mut ts = stream_new(tokens);
+    match parse_drop(&mut ts) { Result.Ok(s) => Result.Ok(s), Result.Err(_) => Result.Err("parse".clone()) }
+}
+
+@test
+fn test_parse_create_and_drop_statements() {
+    let ct = run_create(
+        "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, balance REAL DEFAULT 0.0 CHECK (balance >= 0), org_id INTEGER REFERENCES orgs(id) ON DELETE CASCADE) STRICT".clone()
+    ).unwrap();
+    assert(ct is SCreateTable(_));
+
+    let ct_wo = run_create(
+        "CREATE TEMP TABLE kv (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID".clone()
+    ).unwrap();
+    assert(ct_wo is SCreateTable(_));
+
+    let ci = run_create(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_email ON accounts (email)".clone()
+    ).unwrap();
+    assert(ci is SCreateIndex(_));
+
+    let cv = run_create(
+        "CREATE TEMP VIEW active_accounts AS SELECT id, email FROM accounts".clone()
+    ).unwrap();
+    assert(cv is SCreateView(_));
+
+    // DROP statements with and without IF EXISTS
+    assert(run_drop("DROP TABLE IF EXISTS accounts".clone()).unwrap() is SDropTable(true, _));
+    assert(run_drop("DROP TABLE accounts".clone()).unwrap() is SDropTable(false, _));
+    assert(run_drop("DROP INDEX IF EXISTS idx_email".clone()).unwrap() is SDropIndex(true, _));
+    assert(run_drop("DROP VIEW active_accounts".clone()).unwrap() is SDropView(false, _));
+    assert(run_drop("DROP TRIGGER IF EXISTS trg_audit".clone()).unwrap() is SDropTrigger(true, _));
+
+    // Unsupported / invalid DDL forms return Err
+    assert(run_create("CREATE TRIGGER t AFTER INSERT ON accounts BEGIN SELECT 1; END".clone()).is_err());
+    assert(run_create("CREATE UNKNOWN foo".clone()).is_err());
+    assert(run_drop("DROP UNKNOWN foo".clone()).is_err());
+}

@@ -1,0 +1,65 @@
+// =============================================================================
+// database/sqlite/native/dst/seed/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.seed —
+// SplitMix64 seeding, deterministic xoshiro256** stream reproducibility,
+// distinct-seed divergence, next_below range/guard, next_bool, and bernoulli.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, seed
+
+module core_tests.database.sqlite.native.dst.seed;
+
+mount core.database.sqlite.native.dst.seed.{DstSeed, seed_from_u64};
+
+@test
+fn test_dst_seed_reproducibility_and_bounds() {
+    let mut a: DstSeed = seed_from_u64(0x12345678_i64);
+    let mut b: DstSeed = seed_from_u64(0x12345678_i64);
+    let mut c: DstSeed = seed_from_u64(0x87654321_i64);
+
+    // Same seed yields bit-identical u64 stream
+    let mut i: Int = 0;
+    let mut diff_from_c = false;
+    while i < 16 {
+        let va = a.next_u64();
+        let vb = b.next_u64();
+        let vc = c.next_u64();
+        assert_eq(va, vb);
+        if va != vc { diff_from_c = true; }
+        i = i + 1;
+    }
+    assert(diff_from_c);
+
+    // Zero seed expands via SplitMix64 to non-degenerate output
+    let mut z = seed_from_u64(0_i64);
+    assert(z.next_u64() != 0_i64 || z.next_u64() != 0_i64);
+
+    // next_below guards non-positive bounds and stays in [0, n)
+    assert_eq(a.next_below(0), 0);
+    assert_eq(a.next_below(-5), 0);
+    let mut k: Int = 0;
+    while k < 32 {
+        let r = a.next_below(7);
+        assert(r >= 0 && r < 7);
+        k = k + 1;
+    }
+
+    // bernoulli edge cases: denominator <= 0, p=0, p=1
+    assert(!a.bernoulli(1, 0));
+    assert(!a.bernoulli(1, -10));
+    assert(!a.bernoulli(0, 100));
+    assert(a.bernoulli(100, 100));
+
+    // next_bool yields both true and false over a run
+    let mut saw_t = false;
+    let mut saw_f = false;
+    let mut m: Int = 0;
+    while m < 64 {
+        if a.next_bool() { saw_t = true; } else { saw_f = true; }
+        m = m + 1;
+    }
+    assert(saw_t && saw_f);
+}

@@ -1,0 +1,65 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/merger/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.merger —
+// compact_step and compact_to_fixpoint level promotion, idempotency when no
+// level exceeds threshold, and lookup equivalence before/after compaction.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, merger
+
+module core_tests.database.sqlite.native.vtabs.fts5.merger;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default, simple_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.index.index_new;
+mount core.database.sqlite.native.vtabs.fts5.merger.{
+    merger_report_zero, compact_step, compact_to_fixpoint,
+};
+
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_fts5_merger_compacts_levels_and_preserves_postings() {
+    let _zero = merger_report_zero();
+    let simple = simple_tokenizer();
+    let opts = options_default();
+    let mut idx = index_new();
+
+    // Below threshold: compact_step is a no-op
+    idx.add_document(1_i64, 0, tok_run(&simple, &"alpha shared".clone(), &opts));
+    idx.add_document(2_i64, 0, tok_run(&simple, &"beta shared".clone(), &opts));
+    let _r0 = compact_step(&mut idx);
+    assert_eq(idx.segments_at_level(0), 2);
+    assert_eq(idx.level_count(), 1);
+
+    // Reach threshold (4 segments at level 0)
+    idx.add_document(3_i64, 0, tok_run(&simple, &"gamma shared".clone(), &opts));
+    idx.add_document(4_i64, 0, tok_run(&simple, &"delta shared".clone(), &opts));
+    assert(idx.needs_merge());
+    assert_eq(idx.lookup(&"shared".clone()).len(), 4);
+
+    // compact_step promotes all 4 level-0 segments into 1 level-1 segment
+    let _r1 = compact_step(&mut idx);
+    assert_eq(idx.segments_at_level(0), 0);
+    assert_eq(idx.segments_at_level(1), 1);
+    assert_eq(idx.segment_count(), 1);
+    assert(!idx.needs_merge());
+
+    // All postings remain intact after compaction
+    assert_eq(idx.lookup(&"shared".clone()).len(), 4);
+    assert_eq(idx.lookup(&"alpha".clone()).len(), 1);
+    assert_eq(idx.lookup(&"delta".clone()).len(), 1);
+
+    // compact_to_fixpoint on an already-compacted index is idempotent
+    let _r2 = compact_to_fixpoint(&mut idx, 8);
+    assert_eq(idx.segments_at_level(0), 0);
+    assert_eq(idx.segments_at_level(1), 1);
+    assert_eq(idx.lookup(&"shared".clone()).len(), 4);
+}

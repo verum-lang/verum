@@ -1,0 +1,81 @@
+// =============================================================================
+// database/sqlite/native/dst/bridge/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.bridge —
+// op_to_sql materialisation across all 9 DbOp variants, drive() execution over
+// a mock step_runner with mixed Ok/Err outcomes and PowerLoss truncation,
+// and report_summary diagnostics.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, bridge
+
+module core_tests.database.sqlite.native.dst.bridge;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.database.sqlite.native.dst.op.{
+    DbOp, OpInsert, OpUpdate, OpDelete, OpSelectById,
+    OpBegin, OpCommit, OpRollback, OpCheckpoint, OpVacuum,
+    op_stream_empty,
+};
+mount core.database.sqlite.native.dst.fault.{
+    FaultDiskFull, FaultPowerLoss, scheduled, schedule_empty,
+};
+mount core.database.sqlite.native.dst.harness.harness_from_stream;
+mount core.database.sqlite.native.dst.bridge.{
+    op_to_sql, drive, report_summary,
+};
+
+@test
+fn test_op_to_sql_all_variants() {
+    assert_eq(
+        op_to_sql(&OpInsert(7, "ada".clone())),
+        Maybe.Some("INSERT INTO t (id, name) VALUES (7, 'ada')".clone()),
+    );
+    assert_eq(
+        op_to_sql(&OpUpdate(7, "grace".clone())),
+        Maybe.Some("UPDATE t SET name = 'grace' WHERE id = 7".clone()),
+    );
+    assert_eq(
+        op_to_sql(&OpDelete(7)),
+        Maybe.Some("DELETE FROM t WHERE id = 7".clone()),
+    );
+    assert_eq(
+        op_to_sql(&OpSelectById(7)),
+        Maybe.Some("SELECT id, name FROM t WHERE id = 7".clone()),
+    );
+    assert_eq(op_to_sql(&OpBegin), Maybe.Some("BEGIN".clone()));
+    assert_eq(op_to_sql(&OpCommit), Maybe.Some("COMMIT".clone()));
+    assert_eq(op_to_sql(&OpRollback), Maybe.Some("ROLLBACK".clone()));
+    assert_eq(op_to_sql(&OpCheckpoint), Maybe.Some("PRAGMA wal_checkpoint(PASSIVE)".clone()));
+    assert_eq(op_to_sql(&OpVacuum), Maybe.Some("VACUUM".clone()));
+}
+
+@test
+fn test_drive_and_report_summary_with_faults_and_errors() {
+    let mut stream = op_stream_empty();
+    stream.push(OpBegin);                         // 0 -> ok
+    stream.push(OpInsert(1, "x".clone()));        // 1 -> ok + DiskFull fault
+    stream.push(OpVacuum);                        // 2 -> error
+    stream.push(OpCommit);                        // 3 -> ok + PowerLoss crash
+    stream.push(OpDelete(1));                     // 4 -> unexecuted after crash
+
+    let mut sched = schedule_empty();
+    sched.push(scheduled(1, FaultDiskFull));
+    sched.push(scheduled(3, FaultPowerLoss));
+
+    let mut h = harness_from_stream(stream, sched);
+    let rep = drive(&mut h, |op: &DbOp| -> Result<(), Text> {
+        match op {
+            OpVacuum => Result.Err("vacuum disabled".clone()),
+            _ => Result.Ok(()),
+        }
+    });
+
+    assert_eq(
+        report_summary(&rep),
+        "DstReport(steps=4 applied=3 errored=1 faulted=2 crashed=true)",
+    );
+}

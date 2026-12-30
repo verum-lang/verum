@@ -1,0 +1,125 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/parser/misc/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.parser.misc —
+// parse_pragma (bare, schema-qualified, = value, (arg)), parse_explain
+// (plain and QUERY PLAN), transaction statements (BEGIN/COMMIT/ROLLBACK/
+// SAVEPOINT/RELEASE), VACUUM, REINDEX, ATTACH, DETACH, and ANALYZE.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, parser, misc
+
+module core_tests.database.sqlite.native.l5_sql.parser.misc;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.{SqlTokenStream, stream_new};
+mount core.database.sqlite.native.l5_sql.parser.stmt.parse_one;
+mount core.database.sqlite.native.l5_sql.parser.misc.{
+    parse_pragma, parse_explain, parse_begin, parse_commit, parse_rollback,
+    parse_savepoint, parse_release, parse_vacuum, parse_reindex,
+    parse_attach, parse_detach, parse_analyze,
+};
+mount core.database.sqlite.native.l5_sql.ast.{
+    SqlStatement, SPragma, SExplain, SBeginTransaction, SCommit, SRollback,
+    SSavepoint, SRelease, SVacuum, SReindex, SAttach, SDetach, SAnalyze,
+};
+
+fn make_stream(sql: Text) -> SqlTokenStream {
+    stream_new(lex(&sql).unwrap())
+}
+
+@test
+fn test_parse_pragma_explain_and_transactions() {
+    // PRAGMA forms: bare, schema-qualified, = expr, (expr)
+    let mut ts1 = make_stream("PRAGMA journal_mode".clone());
+    match parse_pragma(&mut ts1).unwrap() {
+        SPragma(name, val) => {
+            assert_eq(name, "journal_mode");
+            assert(val is Maybe.None);
+        }
+        _ => assert(false),
+    }
+
+    let mut ts2 = make_stream("PRAGMA main.user_version = 7".clone());
+    match parse_pragma(&mut ts2).unwrap() {
+        SPragma(name, val) => {
+            assert_eq(name, "main.user_version");
+            assert(val is Maybe.Some(_));
+        }
+        _ => assert(false),
+    }
+
+    let mut ts3 = make_stream("PRAGMA table_info(users)".clone());
+    match parse_pragma(&mut ts3).unwrap() {
+        SPragma(name, val) => {
+            assert_eq(name, "table_info");
+            assert(val is Maybe.Some(_));
+        }
+        _ => assert(false),
+    }
+
+    // EXPLAIN and EXPLAIN QUERY PLAN (both direct parse_explain and full statement parse_one)
+    let mut ts4 = make_stream("EXPLAIN COMMIT".clone());
+    assert(parse_explain(&mut ts4, |_: &mut SqlTokenStream| Result.Ok(SCommit)).unwrap() is SExplain(_, false));
+    let mut ts5 = make_stream("EXPLAIN QUERY PLAN COMMIT".clone());
+    assert(parse_explain(&mut ts5, |_: &mut SqlTokenStream| Result.Ok(SCommit)).unwrap() is SExplain(_, true));
+    assert(parse_one(&"EXPLAIN PRAGMA cache_size".clone()).unwrap() is SExplain(_, false));
+    assert(parse_one(&"EXPLAIN QUERY PLAN BEGIN IMMEDIATE".clone()).unwrap() is SExplain(_, true));
+
+    // Transactions and savepoints
+    let mut tb = make_stream("BEGIN DEFERRED TRANSACTION".clone());
+    assert(parse_begin(&mut tb).unwrap() is SBeginTransaction);
+    let mut tb2 = make_stream("BEGIN EXCLUSIVE".clone());
+    assert(parse_begin(&mut tb2).unwrap() is SBeginTransaction);
+
+    let mut tc = make_stream("COMMIT TRANSACTION".clone());
+    assert(parse_commit(&mut tc).unwrap() is SCommit);
+
+    let mut tr1 = make_stream("ROLLBACK".clone());
+    assert(parse_rollback(&mut tr1).unwrap() is SRollback(Maybe.None));
+    let mut tr2 = make_stream("ROLLBACK TO SAVEPOINT sp1".clone());
+    assert_eq(parse_rollback(&mut tr2).unwrap() is SRollback(Maybe.Some(_)), true);
+
+    let mut tsp = make_stream("SAVEPOINT sp1".clone());
+    match parse_savepoint(&mut tsp).unwrap() {
+        SSavepoint(name) => assert_eq(name, "sp1"),
+        _ => assert(false),
+    }
+
+    let mut trel = make_stream("RELEASE SAVEPOINT sp1".clone());
+    match parse_release(&mut trel).unwrap() {
+        SRelease(name) => assert_eq(name, "sp1"),
+        _ => assert(false),
+    }
+}
+
+@test
+fn test_parse_vacuum_reindex_attach_detach_and_analyze() {
+    let mut tv1 = make_stream("VACUUM".clone());
+    assert(parse_vacuum(&mut tv1).unwrap() is SVacuum(Maybe.None));
+    let mut tv2 = make_stream("VACUUM INTO 'backup.db'".clone());
+    assert(parse_vacuum(&mut tv2).unwrap() is SVacuum(Maybe.Some(_)));
+
+    let mut tri1 = make_stream("REINDEX".clone());
+    assert(parse_reindex(&mut tri1).unwrap() is SReindex(Maybe.None));
+    let mut tri2 = make_stream("REINDEX users".clone());
+    assert(parse_reindex(&mut tri2).unwrap() is SReindex(Maybe.Some(_)));
+
+    let mut tat = make_stream("ATTACH DATABASE 'aux.db' AS aux".clone());
+    assert(parse_attach(&mut tat).unwrap() is SAttach(_, _));
+
+    let mut tdt = make_stream("DETACH DATABASE aux".clone());
+    match parse_detach(&mut tdt).unwrap() {
+        SDetach(name) => assert_eq(name, "aux"),
+        _ => assert(false),
+    }
+
+    let mut tan1 = make_stream("ANALYZE".clone());
+    assert(parse_analyze(&mut tan1).unwrap() is SAnalyze(Maybe.None));
+    let mut tan2 = make_stream("ANALYZE main.users".clone());
+    assert(parse_analyze(&mut tan2).unwrap() is SAnalyze(Maybe.Some(_)));
+}

@@ -1,0 +1,94 @@
+// =============================================================================
+// database/sqlite/native/dst/fault/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.fault —
+// Fault taxonomy names & terminal predicate, FaultSchedule binary-search
+// insertion, collision precedence (PowerLoss overrides; first non-terminal
+// wins), terminal_at lookup, and deterministic generate_schedule.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, fault
+
+module core_tests.database.sqlite.native.dst.fault;
+
+mount core.base.maybe.Maybe;
+mount core.database.sqlite.native.dst.seed.seed_from_u64;
+mount core.database.sqlite.native.dst.fault.{
+    Fault, FaultPowerLoss, FaultDiskFull, FaultIoError,
+    FaultSlowFsync, FaultPartialWrite, FaultClockSkew,
+    fault_kind_name, is_terminal,
+    scheduled, schedule_empty, FaultSchedule,
+    FaultDensity, default_density, generate_schedule,
+};
+
+@test
+fn test_fault_taxonomy_schedule_ordering_and_precedence() {
+    assert_eq(fault_kind_name(&FaultPowerLoss), "power_loss");
+    assert_eq(fault_kind_name(&FaultDiskFull), "disk_full");
+    assert_eq(fault_kind_name(&FaultIoError("EIO".clone())), "io_error");
+    assert_eq(fault_kind_name(&FaultSlowFsync(1000_i64)), "slow_fsync");
+    assert_eq(fault_kind_name(&FaultPartialWrite(512)), "partial_write");
+    assert_eq(fault_kind_name(&FaultClockSkew(-50_i64)), "clock_skew");
+
+    assert(is_terminal(&FaultPowerLoss));
+    assert(!is_terminal(&FaultDiskFull));
+    assert(!is_terminal(&FaultIoError("EIO".clone())));
+    assert(!is_terminal(&FaultSlowFsync(10_i64)));
+    assert(!is_terminal(&FaultPartialWrite(64)));
+    assert(!is_terminal(&FaultClockSkew(0_i64)));
+
+    // Out-of-order insertion maintains sorted lookup
+    let mut sched: FaultSchedule = schedule_empty();
+    assert_eq(sched.len(), 0);
+    assert(sched.terminal_at() is Maybe.None);
+    assert(sched.fault_at(0) is Maybe.None);
+
+    sched.push(scheduled(10, FaultDiskFull));
+    sched.push(scheduled(3, FaultPartialWrite(128)));
+    sched.push(scheduled(7, FaultSlowFsync(500_i64)));
+    assert_eq(sched.len(), 3);
+    assert(sched.terminal_at() is Maybe.None);
+
+    // Non-terminal collision retains the first supplied event
+    sched.push(scheduled(3, FaultIoError("ignored".clone())));
+    assert_eq(sched.len(), 3);
+    match sched.fault_at(3) {
+        Maybe.Some(f) => assert_eq(fault_kind_name(&f), "partial_write"),
+        Maybe.None => assert(false),
+    }
+
+    // PowerLoss overrides an existing non-terminal event at the same index
+    sched.push(scheduled(7, FaultPowerLoss));
+    assert_eq(sched.len(), 3);
+    assert_eq(sched.terminal_at(), Maybe.Some(7));
+    match sched.fault_at(7) {
+        Maybe.Some(f) => assert(is_terminal(&f)),
+        Maybe.None => assert(false),
+    }
+
+    // Earlier PowerLoss moves terminal_at earlier
+    sched.push(scheduled(2, FaultPowerLoss));
+    assert_eq(sched.terminal_at(), Maybe.Some(2));
+}
+
+@test
+fn test_generate_schedule_determinism_and_density() {
+    let mut s1 = seed_from_u64(42_i64);
+    let mut s2 = seed_from_u64(42_i64);
+    let d = default_density();
+    let sc1 = generate_schedule(&mut s1, 50, &d);
+    let sc2 = generate_schedule(&mut s2, 50, &d);
+
+    assert_eq(sc1.len(), sc2.len());
+    assert_eq(sc1.terminal_at(), sc2.terminal_at());
+    assert(sc1.terminal_at() is Maybe.Some(_));
+
+    // Zero-density schedule with include_terminal = false produces empty schedule
+    let quiet = FaultDensity { site_per_mille: 0, include_terminal: false };
+    let mut s3 = seed_from_u64(99_i64);
+    let empty_sc = generate_schedule(&mut s3, 40, &quiet);
+    assert_eq(empty_sc.len(), 0);
+    assert(empty_sc.terminal_at() is Maybe.None);
+}

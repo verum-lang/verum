@@ -1,0 +1,58 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/index/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.index —
+// index_new initialization, add_document/add_segment, cross-segment lookup
+// unioning, level_count/segments_at_level bounds, and needs_merge threshold.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, index
+
+module core_tests.database.sqlite.native.vtabs.fts5.index;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default, simple_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.segment.segment_from_tokens;
+mount core.database.sqlite.native.vtabs.fts5.index.{Fts5Index, index_new};
+
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_fts5_index_documents_lookup_and_merge_threshold() {
+    let simple = simple_tokenizer();
+    let opts = options_default();
+    let mut idx: Fts5Index = index_new();
+
+    assert_eq(idx.segment_count(), 0);
+    assert_eq(idx.level_count(), 1);
+    assert_eq(idx.segments_at_level(0), 0);
+    assert_eq(idx.segments_at_level(-1), 0);
+    assert_eq(idx.segments_at_level(5), 0);
+    assert(!idx.needs_merge());
+    assert_eq(idx.lookup(&"verum".clone()).len(), 0);
+
+    // Add 3 documents -> below default merge_threshold (4)
+    idx.add_document(1_i64, 0, tok_run(&simple, &"verum memory safety".clone(), &opts));
+    idx.add_document(2_i64, 0, tok_run(&simple, &"verum sqlite engine".clone(), &opts));
+    idx.add_segment(segment_from_tokens(3_i64, 0, tok_run(&simple, &"sqlite btree pager".clone(), &opts)));
+    assert_eq(idx.segment_count(), 3);
+    assert_eq(idx.segments_at_level(0), 3);
+    assert(!idx.needs_merge());
+
+    // 4th segment reaches threshold -> needs_merge becomes true
+    idx.add_document(4_i64, 0, tok_run(&simple, &"verum fts5 search".clone(), &opts));
+    assert_eq(idx.segment_count(), 4);
+    assert(idx.needs_merge());
+
+    // Lookup unions postings across all segments
+    assert_eq(idx.lookup(&"verum".clone()).len(), 3);
+    assert_eq(idx.lookup(&"sqlite".clone()).len(), 2);
+    assert_eq(idx.lookup(&"pager".clone()).len(), 1);
+    assert_eq(idx.lookup(&"absent".clone()).len(), 0);
+}

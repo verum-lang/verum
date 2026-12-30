@@ -1,0 +1,75 @@
+// =============================================================================
+// database/sqlite/native/dst/oracle/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.oracle —
+// Oracle direct mutations (insert/update/delete), oracle_replay durability &
+// atomicity semantics across autocommit, committed tx, rolled-back tx, and
+// uncommitted trailing tx truncated at committed_until, plus matches() checks.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, oracle
+
+module core_tests.database.sqlite.native.dst.oracle;
+
+mount core.base.maybe.Maybe;
+mount core.database.sqlite.native.dst.op.{
+    OpInsert, OpUpdate, OpDelete, OpSelectById,
+    OpBegin, OpCommit, OpRollback, OpCheckpoint,
+    op_stream_empty,
+};
+mount core.database.sqlite.native.dst.oracle.{
+    Oracle, oracle_empty, oracle_replay,
+};
+
+@test
+fn test_oracle_replay_durability_atomicity_and_matching() {
+    let mut stream = op_stream_empty();
+    // Autocommit insert (0)
+    stream.push(OpInsert(1, "alpha".clone()));
+    // Committed transaction (1..4): insert id=2, update id=1
+    stream.push(OpBegin);
+    stream.push(OpInsert(2, "beta".clone()));
+    stream.push(OpUpdate(1, "alpha_v2".clone()));
+    stream.push(OpCommit);
+    // Rolled-back transaction (5..7): must not affect state
+    stream.push(OpBegin);
+    stream.push(OpDelete(1));
+    stream.push(OpInsert(3, "rolled_back".clone()));
+    stream.push(OpRollback);
+    // Read + checkpoint no-ops (9..10)
+    stream.push(OpSelectById(2));
+    stream.push(OpCheckpoint);
+    // Uncommitted trailing transaction (11..12): truncated before commit
+    stream.push(OpBegin);
+    stream.push(OpInsert(4, "uncommitted".clone()));
+
+    let replayed: Oracle = oracle_replay(&stream, stream.len());
+    assert_eq(replayed.row_count(), 2);
+    assert_eq(replayed.lookup(1), Maybe.Some("alpha_v2".clone()));
+    assert_eq(replayed.lookup(2), Maybe.Some("beta".clone()));
+    assert(replayed.lookup(3) is Maybe.None);
+    assert(replayed.lookup(4) is Maybe.None);
+
+    // Independent Oracle built via direct apply() matches replayed state regardless of insertion order
+    let mut manual = oracle_empty();
+    manual.apply(&OpInsert(2, "beta".clone()));
+    manual.apply(&OpInsert(1, "alpha_v2".clone()));
+    assert(replayed.matches(&manual));
+    assert(manual.matches(&replayed));
+
+    // Diverging value or row count breaks matches()
+    manual.apply(&OpUpdate(2, "gamma".clone()));
+    assert(!replayed.matches(&manual));
+
+    manual.apply(&OpDelete(2));
+    assert_eq(manual.row_count(), 1);
+    assert(!replayed.matches(&manual));
+
+    // Prefix replay cut before OpCommit excludes in-flight tx mutations
+    let early = oracle_replay(&stream, 4);
+    assert_eq(early.row_count(), 1);
+    assert_eq(early.lookup(1), Maybe.Some("alpha".clone()));
+    assert(early.lookup(2) is Maybe.None);
+}

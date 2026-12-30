@@ -1,0 +1,73 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/segment/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.segment —
+// segment_empty, segment_from_tokens, segment_lookup (hit/miss & multi-hit
+// term frequency), and k-way segment_merge across shared and disjoint terms.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, segment
+
+module core_tests.database.sqlite.native.vtabs.fts5.segment;
+
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default, simple_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.segment.{
+    posting_list_new, segment_empty, segment_from_tokens, segment_lookup, segment_merge,
+};
+
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_segment_build_lookup_and_merge() {
+    let empty_pl = posting_list_new();
+    assert_eq(empty_pl.len(), 0);
+    assert_eq(empty_pl.iter().len(), 0);
+
+    let empty_seg = segment_empty();
+    assert(segment_lookup(&empty_seg, &"anything".clone()) is Maybe.None);
+
+    let simple = simple_tokenizer();
+    let opts = options_default();
+
+    // Doc 1 has "verum" twice and "sqlite" once
+    let seg1 = segment_from_tokens(1_i64, 0, tok_run(&simple, &"verum native sqlite verum".clone(), &opts));
+    match segment_lookup(&seg1, &"verum".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 2),
+        Maybe.None => assert(false),
+    }
+    match segment_lookup(&seg1, &"sqlite".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 1),
+        Maybe.None => assert(false),
+    }
+    assert(segment_lookup(&seg1, &"missing".clone()) is Maybe.None);
+
+    // Doc 2 shares "verum" and adds "fts5"
+    let seg2 = segment_from_tokens(2_i64, 0, tok_run(&simple, &"verum fts5 index".clone(), &opts));
+
+    // Merge combines shared term postings and retains disjoint terms from both sides
+    let merged = segment_merge(&seg1, &seg2);
+    match segment_lookup(&merged, &"verum".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 3),
+        Maybe.None => assert(false),
+    }
+    match segment_lookup(&merged, &"sqlite".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 1),
+        Maybe.None => assert(false),
+    }
+    match segment_lookup(&merged, &"fts5".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 1),
+        Maybe.None => assert(false),
+    }
+    match segment_lookup(&merged, &"index".clone()) {
+        Maybe.Some(pl) => assert_eq(pl.len(), 1),
+        Maybe.None => assert(false),
+    }
+}

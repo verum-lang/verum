@@ -1,0 +1,84 @@
+// =============================================================================
+// database/sqlite/native/dst/op/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.op —
+// DbOp variant classification (op_kind_name, is_mutation, is_tx_boundary)
+// and DstOpStream push, prefix clamping, and last_durable_index scanning.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, op
+
+module core_tests.database.sqlite.native.dst.op;
+
+mount core.database.sqlite.native.dst.op.{
+    DbOp, OpInsert, OpUpdate, OpDelete, OpSelectById,
+    OpBegin, OpCommit, OpRollback, OpCheckpoint, OpVacuum,
+    op_kind_name, is_mutation, is_tx_boundary,
+    DstOpStream, op_stream_empty,
+};
+
+@test
+fn test_db_op_classification_and_stream_queries() {
+    let ins = OpInsert(1, "alice".clone());
+    let upd = OpUpdate(1, "bob".clone());
+    let del = OpDelete(1);
+    let sel = OpSelectById(1);
+    let beg = OpBegin;
+    let com = OpCommit;
+    let rb  = OpRollback;
+    let ck  = OpCheckpoint;
+    let vac = OpVacuum;
+
+    assert_eq(op_kind_name(&ins), "insert");
+    assert_eq(op_kind_name(&upd), "update");
+    assert_eq(op_kind_name(&del), "delete");
+    assert_eq(op_kind_name(&sel), "select");
+    assert_eq(op_kind_name(&beg), "begin");
+    assert_eq(op_kind_name(&com), "commit");
+    assert_eq(op_kind_name(&rb), "rollback");
+    assert_eq(op_kind_name(&ck), "checkpoint");
+    assert_eq(op_kind_name(&vac), "vacuum");
+
+    assert(is_mutation(&ins));
+    assert(is_mutation(&upd));
+    assert(is_mutation(&del));
+    assert(!is_mutation(&sel));
+    assert(!is_mutation(&beg));
+    assert(!is_mutation(&com));
+    assert(!is_mutation(&ck));
+
+    assert(is_tx_boundary(&beg));
+    assert(is_tx_boundary(&com));
+    assert(is_tx_boundary(&rb));
+    assert(!is_tx_boundary(&ins));
+    assert(!is_tx_boundary(&ck));
+    assert(!is_tx_boundary(&vac));
+
+    // Stream operations
+    let mut st: DstOpStream = op_stream_empty();
+    assert_eq(st.len(), 0);
+    assert_eq(st.last_durable_index(10), -1);
+
+    st.push(OpBegin);                         // 0
+    st.push(OpInsert(1, "a".clone()));        // 1
+    st.push(OpCommit);                        // 2
+    st.push(OpBegin);                         // 3
+    st.push(OpUpdate(1, "b".clone()));        // 4
+    st.push(OpCommit);                        // 5
+    st.push(OpDelete(1));                     // 6
+    assert_eq(st.len(), 7);
+
+    // Prefix slicing + clamping
+    assert_eq(st.prefix(0).len(), 0);
+    assert_eq(st.prefix(3).len(), 3);
+    assert_eq(st.prefix(100).len(), 7);
+
+    // Exclusive durability cut index
+    assert_eq(st.last_durable_index(2), -1);
+    assert_eq(st.last_durable_index(3), 2);
+    assert_eq(st.last_durable_index(5), 2);
+    assert_eq(st.last_durable_index(6), 5);
+    assert_eq(st.last_durable_index(99), 5);
+}

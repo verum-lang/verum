@@ -1,0 +1,84 @@
+// =============================================================================
+// database/sqlite/native/dst/harness/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.dst.harness —
+// harness_from_stream stepping, PowerLoss early termination, durability_cut &
+// expected_state oracle calculation, and harness_from_seed determinism.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, dst, harness
+
+module core_tests.database.sqlite.native.dst.harness;
+
+mount core.base.maybe.Maybe;
+mount core.database.sqlite.native.dst.op.{
+    OpInsert, OpBegin, OpCommit, op_stream_empty,
+};
+mount core.database.sqlite.native.dst.fault.{
+    FaultPowerLoss, FaultDiskFull, scheduled, schedule_empty,
+};
+mount core.database.sqlite.native.dst.harness.{
+    DstHarness, StepPlan, harness_from_stream, harness_from_seed,
+};
+
+@test
+fn test_harness_from_stream_stepping_and_durability_cut() {
+    let mut stream = op_stream_empty();
+    stream.push(OpBegin);                         // 0
+    stream.push(OpInsert(10, "kept".clone()));    // 1
+    stream.push(OpCommit);                        // 2  <-- last commit before crash
+    stream.push(OpBegin);                         // 3
+    stream.push(OpInsert(20, "lost".clone()));    // 4  <-- PowerLoss fires here
+    stream.push(OpCommit);                        // 5  <-- never reached
+
+    let mut sched = schedule_empty();
+    sched.push(scheduled(1, FaultDiskFull));
+    sched.push(scheduled(4, FaultPowerLoss));
+
+    let mut h: DstHarness = harness_from_stream(stream, sched);
+    assert_eq(h.total_ops(), 6);
+    assert_eq(h.current_op(), 0);
+    assert(!h.is_terminated());
+
+    // Durability cut is exclusive end after OpCommit at index 2 => 3
+    assert_eq(h.durability_cut(), 3);
+    let expected = h.expected_state();
+    assert_eq(expected.row_count(), 1);
+    assert_eq(expected.lookup(10), Maybe.Some("kept".clone()));
+    assert(expected.lookup(20) is Maybe.None);
+
+    // Step until terminal PowerLoss at op_idx 4
+    let mut steps: Int = 0;
+    let mut saw_terminal = false;
+    while !h.is_terminated() {
+        let plan: StepPlan = h.next_step().unwrap();
+        assert_eq(plan.op_idx, steps);
+        if plan.op_idx == 1 {
+            assert(plan.fault is Maybe.Some(_));
+            assert(!plan.terminate);
+        }
+        if plan.op_idx == 4 {
+            assert(plan.terminate);
+            saw_terminal = true;
+        }
+        h.advance();
+        steps = steps + 1;
+    }
+    assert(saw_terminal);
+    assert_eq(steps, 5);
+    assert(h.next_step() is Maybe.None);
+    // Advancing after termination is a no-op
+    h.advance();
+    assert_eq(h.current_op(), 5);
+}
+
+@test
+fn test_harness_from_seed_is_reproducible() {
+    let h1 = harness_from_seed(777_i64, 25);
+    let h2 = harness_from_seed(777_i64, 25);
+    assert_eq(h1.total_ops(), 25);
+    assert_eq(h1.durability_cut(), h2.durability_cut());
+    assert(h1.expected_state().matches(&h2.expected_state()));
+}

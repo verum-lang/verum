@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/dml/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.dml —
+// TombstoneSet deduplication and lookup, delete_row marking, and optimize()
+// tombstone reclamation against an Fts5Index.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, dml
+
+module core_tests.database.sqlite.native.vtabs.fts5.dml;
+
+mount core.database.sqlite.native.vtabs.fts5.index.index_new;
+mount core.database.sqlite.native.vtabs.fts5.dml.{
+    TombstoneSet, tombstones_new, delete_row, optimize,
+};
+
+@test
+fn test_fts5_dml_tombstones_delete_and_optimize() {
+    let mut tombs: TombstoneSet = tombstones_new();
+    assert_eq(tombs.count(), 0);
+    assert(!tombs.contains(1_i64));
+
+    // Marking rowids deduplicates repeated tombstones
+    tombs.mark(10_i64);
+    tombs.mark(20_i64);
+    tombs.mark(10_i64);
+    assert_eq(tombs.count(), 2);
+    assert(tombs.contains(10_i64));
+    assert(tombs.contains(20_i64));
+    assert(!tombs.contains(30_i64));
+
+    // delete_row records additional tombstone idempotently
+    delete_row(&mut tombs, 30_i64);
+    delete_row(&mut tombs, 20_i64);
+    assert_eq(tombs.count(), 3);
+    assert(tombs.contains(30_i64));
+
+    // optimize returns dropped count and clears the tombstone ledger
+    let mut idx = index_new();
+    let dropped = optimize(&mut idx, &mut tombs);
+    assert_eq(dropped, 3);
+    assert_eq(tombs.count(), 0);
+    assert(!tombs.contains(10_i64));
+
+    // Subsequent optimize on empty tombstone set drops 0
+    assert_eq(optimize(&mut idx, &mut tombs), 0);
+}

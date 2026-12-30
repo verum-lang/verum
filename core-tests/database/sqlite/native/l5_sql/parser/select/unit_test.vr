@@ -1,0 +1,69 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/parser/select/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.parser.select —
+// simple SELECT, DISTINCT, FROM + JOIN clauses, WHERE/GROUP BY/HAVING,
+// ORDER BY + LIMIT/OFFSET, compound UNION/UNION ALL/INTERSECT/EXCEPT, and errors.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, parser, select
+
+module core_tests.database.sqlite.native.l5_sql.parser.select;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.stream_new;
+mount core.database.sqlite.native.l5_sql.parser.select.parse_select;
+mount core.database.sqlite.native.l5_sql.ast.SelectStmt;
+
+fn parse_sql_select(sql: Text) -> Result<SelectStmt, Text> {
+    let tokens = match lex(&sql) {
+        Result.Ok(ts) => ts,
+        Result.Err(_) => return Result.Err("lex error".clone()),
+    };
+    let mut stream = stream_new(tokens);
+    match parse_select(&mut stream) {
+        Result.Ok(s) => Result.Ok(s),
+        Result.Err(_) => Result.Err("parse error".clone()),
+    }
+}
+
+@test
+fn test_parse_select_simple_joins_aggregates_and_compounds() {
+    // Simple constant projection
+    assert(parse_sql_select("SELECT 1, 'ok' AS label".clone()).is_ok());
+
+    // DISTINCT + FROM + WHERE + GROUP BY + HAVING + ORDER BY + LIMIT/OFFSET
+    assert(parse_sql_select(
+        "SELECT DISTINCT dept, count(*) AS n FROM emp WHERE active = 1 GROUP BY dept HAVING count(*) > 2 ORDER BY n DESC LIMIT 10 OFFSET 5".clone()
+    ).is_ok());
+
+    // Multi-table JOINs (INNER, LEFT OUTER, CROSS)
+    assert(parse_sql_select(
+        "SELECT u.id, o.total FROM users AS u INNER JOIN orders AS o ON u.id = o.user_id LEFT OUTER JOIN coupons AS c ON o.coupon_id = c.id".clone()
+    ).is_ok());
+    assert(parse_sql_select(
+        "SELECT * FROM a CROSS JOIN b".clone()
+    ).is_ok());
+
+    // Comma-separated FROM list (implicit CROSS JOIN) and table.* + USING
+    assert(parse_sql_select("SELECT a.*, b.val FROM main.a, main.b".clone()).is_ok());
+    assert(parse_sql_select("SELECT id FROM a JOIN b USING (id)".clone()).is_ok());
+
+    // Subquery in FROM is not yet supported in L5.3 initial cut
+    assert(parse_sql_select("SELECT sub.x FROM (SELECT 42 AS x) AS sub".clone()).is_err());
+
+    // Compound SELECTs: UNION, UNION ALL, INTERSECT, EXCEPT
+    assert(parse_sql_select("SELECT 1 UNION SELECT 2".clone()).is_ok());
+    assert(parse_sql_select("SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 1".clone()).is_ok());
+    assert(parse_sql_select("SELECT id FROM a INTERSECT SELECT id FROM b".clone()).is_ok());
+    assert(parse_sql_select("SELECT id FROM a EXCEPT SELECT id FROM b".clone()).is_ok());
+
+    // Invalid SELECT syntax rejected
+    assert(parse_sql_select("FROM users".clone()).is_err());
+    assert(parse_sql_select("SELECT FROM users".clone()).is_err());
+    assert(parse_sql_select("SELECT 1 ORDER BY".clone()).is_err());
+    assert(parse_sql_select("SELECT 1 LIMIT".clone()).is_err());
+}

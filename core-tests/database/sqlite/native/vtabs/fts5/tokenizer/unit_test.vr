@@ -1,0 +1,75 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/tokenizer/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.tokenizer —
+// Simple, Porter, Unicode61, and Trigram Fts5VtabTokenizer implementations,
+// case-folding, punctuation splitting, stemming, and 3-gram generation.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, tokenizer
+
+module core_tests.database.sqlite.native.vtabs.fts5.tokenizer;
+
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default,
+    simple_tokenizer, porter_tokenizer, unicode61_tokenizer, trigram_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.segment.{
+    segment_from_tokens, segment_lookup,
+};
+
+fn tok_name<T: Fts5VtabTokenizer>(t: &T) -> Text { t.name() }
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_all_four_fts5_tokenizers() {
+    let opts = options_default();
+
+    // Simple tokenizer: ASCII split + lowercase
+    let simple = simple_tokenizer();
+    assert_eq(tok_name(&simple), "simple");
+    let s_toks = tok_run(&simple, &"Hello, Verum-World! 42".clone(), &opts);
+    assert_eq(s_toks.len(), 4);
+    let s_seg = segment_from_tokens(1_i64, 0, s_toks);
+    assert(segment_lookup(&s_seg, &"hello".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&s_seg, &"verum".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&s_seg, &"world".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&s_seg, &"42".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&s_seg, &"Hello".clone()) is Maybe.None);
+
+    // Porter tokenizer: suffix stemming (classes -> class, running -> runn, cats -> cat)
+    let porter = porter_tokenizer();
+    assert_eq(tok_name(&porter), "porter");
+    let p_toks = tok_run(&porter, &"Classes Jumping Cats".clone(), &opts);
+    assert_eq(p_toks.len(), 3);
+    let p_seg = segment_from_tokens(2_i64, 0, p_toks);
+    assert(segment_lookup(&p_seg, &"class".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&p_seg, &"jump".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&p_seg, &"cat".clone()) is Maybe.Some(_));
+
+    // Unicode61 tokenizer: preserves UTF-8 multi-byte tokens and splits ASCII punctuation
+    let uni = unicode61_tokenizer();
+    assert_eq(tok_name(&uni), "unicode61");
+    let u_toks = tok_run(&uni, &"Alpha, Beta!".clone(), &opts);
+    assert_eq(u_toks.len(), 2);
+    let u_seg = segment_from_tokens(3_i64, 0, u_toks);
+    assert(segment_lookup(&u_seg, &"alpha".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&u_seg, &"beta".clone()) is Maybe.Some(_));
+
+    // Trigram tokenizer: overlapping 3-grams; inputs < 3 bytes yield empty list
+    let tri = trigram_tokenizer();
+    assert_eq(tok_name(&tri), "trigram");
+    assert_eq(tok_run(&tri, &"ab".clone(), &opts).len(), 0);
+    let t_toks = tok_run(&tri, &"AbCdE".clone(), &opts);
+    assert_eq(t_toks.len(), 3);
+    let t_seg = segment_from_tokens(4_i64, 0, t_toks);
+    assert(segment_lookup(&t_seg, &"abc".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&t_seg, &"bcd".clone()) is Maybe.Some(_));
+    assert(segment_lookup(&t_seg, &"cde".clone()) is Maybe.Some(_));
+}

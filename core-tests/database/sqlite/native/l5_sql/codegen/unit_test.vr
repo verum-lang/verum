@@ -1,0 +1,79 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/codegen/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.codegen —
+// CodegenError Eq/Display/Debug, lowering planned SELECT/transaction/DDL
+// PlanNodes into executable VdbePrograms, and end-to-end execution of
+// codegen'd expressions on the L4 VDBE interpreter.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, codegen
+
+module core_tests.database.sqlite.native.l5_sql.codegen;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l4_vdbe.register.{RInt, RText};
+mount core.database.sqlite.native.l4_vdbe.interpreter.{
+    vdbe_state_new, step, StepResult,
+};
+mount core.database.sqlite.native.l5_sql.parser.parse_one;
+mount core.database.sqlite.native.l5_sql.planner.{plan_statement, PlanNode, PnNoop};
+mount core.database.sqlite.native.l5_sql.codegen.{
+    CodegenError, Unsupported, InvalidPlan, codegen,
+};
+
+@test
+fn test_codegen_select_values_runs_on_vdbe() {
+    let sql = "SELECT 1 + 2 * 3, 'verum'".clone();
+    let stmt = parse_one(&sql).unwrap();
+    let plan = plan_statement(&stmt).unwrap();
+    let prog = codegen(&plan, sql).unwrap();
+    assert(prog.instruction_count() > 0);
+    assert(prog.register_count() >= 2);
+
+    let mut vm = vdbe_state_new(&prog);
+    let mut rows_seen: Int = 0;
+    let mut steps: Int = 0;
+    while steps < 50 {
+        match step(&mut vm, &prog) {
+            StepResult.Yield => {}
+            StepResult.Row(start, n_cols) => {
+                rows_seen = rows_seen + 1;
+                assert_eq(n_cols, 2);
+                assert_eq(vm.reg(start), RInt(7_i64));
+                assert_eq(vm.reg(start + 1), RText("verum".clone()));
+            }
+            StepResult.Done => { break; }
+            StepResult.ExecError(_, msg) => panic(msg),
+        }
+        steps = steps + 1;
+    }
+    assert_eq(rows_seen, 1);
+    assert(vm.is_halted());
+}
+
+@test
+fn test_codegen_transaction_noop_and_error_traits() {
+    // Transaction plan compiles cleanly
+    let begin_sql = "BEGIN".clone();
+    let begin_stmt = parse_one(&begin_sql).unwrap();
+    let begin_plan = plan_statement(&begin_stmt).unwrap();
+    let begin_prog = codegen(&begin_plan, begin_sql).unwrap();
+    assert(begin_prog.instruction_count() >= 2);
+
+    // PnNoop compiles cleanly to minimal Halt program
+    let noop_plan: PlanNode = PnNoop;
+    let noop_prog = codegen(&noop_plan, "".clone()).unwrap();
+    assert(noop_prog.instruction_count() >= 1);
+
+    // CodegenError Eq and Display formatting
+    let e1: CodegenError = Unsupported("window".clone());
+    let e2: CodegenError = Unsupported("window".clone());
+    let e3: CodegenError = InvalidPlan("bad root".clone());
+    assert_eq(e1, e2);
+    assert(e1 != e3);
+    assert(f"{e1}".len() > 0);
+    assert(f"{e3}".len() > 0);
+}

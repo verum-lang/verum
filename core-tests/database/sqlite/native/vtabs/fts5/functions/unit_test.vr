@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/vtabs/fts5/functions/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.fts5.functions —
+// bm25_for_row lookup over ranked RowMatch lists (present rows preserve
+// positive BM25 ordering, absent rows and empty lists return 0.0).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, fts5, functions
+
+module core_tests.database.sqlite.native.vtabs.fts5.functions;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.fts5.tokenizer.{
+    Fts5VtabToken, Fts5VtabTokenizer, TokenizerOptions, options_default, simple_tokenizer,
+};
+mount core.database.sqlite.native.vtabs.fts5.index.index_new;
+mount core.database.sqlite.native.vtabs.fts5.query.{RowMatch, parse, execute};
+mount core.database.sqlite.native.vtabs.fts5.functions.bm25_for_row;
+
+fn tok_run<T: Fts5VtabTokenizer>(t: &T, s: &Text, o: &TokenizerOptions) -> List<Fts5VtabToken> {
+    t.tokenise(s, o)
+}
+
+@test
+fn test_bm25_for_row_ranked_and_missing_lookups() {
+    // Empty ranked list returns 0.0
+    let empty_ranked: List<RowMatch> = List.new();
+    assert_eq(bm25_for_row(1_i64, &empty_ranked), 0.0);
+
+    // Build 5-doc corpus so IDF is strictly positive for rare term "cbgr"
+    let simple = simple_tokenizer();
+    let opts = options_default();
+    let mut idx = index_new();
+    idx.add_document(10_i64, 0, tok_run(&simple, &"cbgr reference safety".clone(), &opts));
+    idx.add_document(20_i64, 0, tok_run(&simple, &"cbgr cbgr cbgr tier".clone(), &opts));
+    idx.add_document(30_i64, 0, tok_run(&simple, &"btree page cache".clone(), &opts));
+    idx.add_document(40_i64, 0, tok_run(&simple, &"wal frame recovery".clone(), &opts));
+    idx.add_document(50_i64, 0, tok_run(&simple, &"sql planner cost".clone(), &opts));
+
+    let q = parse(&"cbgr".clone()).unwrap();
+    let ranked = execute(&q, &idx);
+    assert_eq(ranked.len(), 2);
+
+    let score_10 = bm25_for_row(10_i64, &ranked);
+    let score_20 = bm25_for_row(20_i64, &ranked);
+    assert(score_10 > 0.0);
+    assert(score_20 > score_10);
+    assert_eq(bm25_for_row(30_i64, &ranked), 0.0);
+    assert_eq(bm25_for_row(999_i64, &ranked), 0.0);
+}

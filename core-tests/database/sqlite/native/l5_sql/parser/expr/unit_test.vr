@@ -1,0 +1,81 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/parser/expr/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.parser.expr —
+// precedence climbing (OR < AND < NOT < comparison < add < mul < unary),
+// IN/BETWEEN/LIKE/IS NULL/CASE/CAST/COALESCE/NULLIF/function parsing, and
+// malformed expression error rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l5_sql, parser, expr
+
+module core_tests.database.sqlite.native.l5_sql.parser.expr;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.stream_new;
+mount core.database.sqlite.native.l5_sql.parser.expr.parse_expr;
+mount core.database.sqlite.native.l5_sql.ast.{
+    Expr,
+    BOr, BAnd, BAdd, BMul, BEq, BIs, BIsNot, BConcat,
+    UNot, UNeg,
+};
+
+fn parse_sql_expr(sql: Text) -> Result<Expr, Text> {
+    let tokens = match lex(&sql) {
+        Result.Ok(ts) => ts,
+        Result.Err(_) => return Result.Err("lex error".clone()),
+    };
+    let mut stream = stream_new(tokens);
+    match parse_expr(&mut stream) {
+        Result.Ok(e) => Result.Ok(e),
+        Result.Err(_) => Result.Err("parse error".clone()),
+    }
+}
+
+@test
+fn test_expr_precedence_and_operators() {
+    // Multiplication binds tighter than addition: root is BAdd; parens flip root to BMul
+    assert(parse_sql_expr("1 + 2 * 3".clone()).unwrap() is Expr.EBinary(BAdd, _, _));
+    assert(parse_sql_expr("(1 + 2) * 3".clone()).unwrap() is Expr.EBinary(BMul, _, _));
+
+    // AND binds tighter than OR: root is BOr; parens flip root to BAnd
+    assert(parse_sql_expr("a OR b AND c".clone()).unwrap() is Expr.EBinary(BOr, _, _));
+    assert(parse_sql_expr("(a OR b) AND c".clone()).unwrap() is Expr.EBinary(BAnd, _, _));
+
+    // NOT binds tighter than AND: root is BAnd; parens flip root to UNot
+    assert(parse_sql_expr("NOT a AND b".clone()).unwrap() is Expr.EBinary(BAnd, _, _));
+    assert(parse_sql_expr("NOT (a AND b)".clone()).unwrap() is Expr.EUnary(UNot, _));
+
+    // Concat binds tighter than equality; unary negation & IS NULL / IS NOT NULL
+    assert(parse_sql_expr("'a' || 'b' = 'ab'".clone()).unwrap() is Expr.EBinary(BEq, _, _));
+    assert(parse_sql_expr("-42".clone()).unwrap() is Expr.EUnary(UNeg, _));
+    assert(parse_sql_expr("'a' || 'b'".clone()).unwrap() is Expr.EBinary(BConcat, _, _));
+    assert(parse_sql_expr("x IS NULL".clone()).unwrap() is Expr.EBinary(BIs, _, _));
+    assert(parse_sql_expr("x IS NOT NULL".clone()).unwrap() is Expr.EBinary(BIsNot, _, _));
+}
+
+@test
+fn test_expr_special_forms_and_errors() {
+    assert(parse_sql_expr("x IN (1, 2, 3)".clone()).unwrap() is Expr.EIn(_, _, false));
+    assert(parse_sql_expr("x NOT IN (1, 2)".clone()).unwrap() is Expr.EIn(_, _, true));
+    assert(parse_sql_expr("x BETWEEN 1 AND 10".clone()).unwrap() is Expr.EBetween(_, _, _, false));
+    assert(parse_sql_expr("name LIKE 'a%'".clone()).unwrap() is Expr.ELike(_, _, _, false));
+    assert(parse_sql_expr("CAST(x AS INTEGER)".clone()).unwrap() is Expr.ECast(_, _));
+    assert(parse_sql_expr("name COLLATE NOCASE".clone()).unwrap() is Expr.ECollate(_, _));
+    assert(parse_sql_expr("CASE WHEN x > 0 THEN 'pos' ELSE 'nonpos' END".clone()).unwrap() is Expr.ECase(_, _, _));
+    assert(parse_sql_expr("NULLIF(a, b)".clone()).unwrap() is Expr.EFunc(_, _, false));
+    assert(parse_sql_expr("COALESCE(a, b, 0)".clone()).unwrap() is Expr.EFunc(_, _, false));
+    assert(parse_sql_expr("count(DISTINCT id)".clone()).unwrap() is Expr.EFunc(_, _, true));
+    assert(parse_sql_expr("main.users.id".clone()).unwrap() is Expr.EColumn(_, _));
+    assert(parse_sql_expr(":user_id".clone()).unwrap() is Expr.EVar(_));
+    assert(parse_sql_expr("?".clone()).unwrap() is Expr.EPositional(_));
+
+    // Malformed / unsupported expressions produce errors
+    assert(parse_sql_expr("".clone()).is_err());
+    assert(parse_sql_expr("(1 + 2".clone()).is_err());
+    assert(parse_sql_expr("1 +".clone()).is_err());
+    assert(parse_sql_expr("EXISTS (SELECT 1)".clone()).is_err());
+}
