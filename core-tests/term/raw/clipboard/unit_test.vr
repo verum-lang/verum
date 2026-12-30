@@ -1,0 +1,59 @@
+// =============================================================================
+// term/raw/clipboard/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.raw.clipboard — OSC 52 clipboard_set (base64) and
+// clipboard_get ("c;?") escape sequences over a mock EscapeWriter.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, raw, clipboard
+
+mount core.io.{Write, IoResult};
+mount core.term.raw.escape.{EscapeWriter, ClearMode};
+mount core.term.raw.clipboard.{clipboard_set, clipboard_get};
+
+type MockEscWriter is {
+    osc_codes: List<Int>,
+    osc_data: List<Text>,
+};
+
+implement MockEscWriter {
+    fn new() -> MockEscWriter {
+        MockEscWriter { osc_codes: List.new(), osc_data: List.new() }
+    }
+}
+
+implement Write for MockEscWriter {
+    fn write(&mut self, buf: &[Byte]) -> IoResult<Int> { Ok(buf.len()) }
+    fn flush(&mut self) -> IoResult<()> { Ok(()) }
+}
+
+implement EscapeWriter for MockEscWriter {
+    fn write_sequence(&mut self, _sequence: Text) -> IoResult<()> { Ok(()) }
+    fn write_csi(&mut self, _params: List<Int>, _final_byte: Byte) -> IoResult<()> { Ok(()) }
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> {
+        self.osc_codes.push(code);
+        self.osc_data.push(data);
+        Ok(())
+    }
+    fn write_dcs(&mut self, _data: Text) -> IoResult<()> { Ok(()) }
+    fn move_to(&mut self, _col: Int, _row: Int) -> IoResult<()> { Ok(()) }
+    fn clear(&mut self, _mode: ClearMode) -> IoResult<()> { Ok(()) }
+    fn begin_sync(&mut self) -> IoResult<()> { Ok(()) }
+    fn end_sync(&mut self) -> IoResult<()> { Ok(()) }
+}
+
+@test
+fn test_term_raw_clipboard_osc52_set_and_get() {
+    let mut w = MockEscWriter.new();
+    let payload = "hello".clone();
+    assert(clipboard_set(&mut w as &mut (dyn EscapeWriter), &payload) is Ok(()));
+    assert(clipboard_get(&mut w as &mut (dyn EscapeWriter)) is Ok(()));
+
+    assert_eq(w.osc_codes.len(), 2);
+    assert_eq(w.osc_codes[0], 52);
+    assert_eq(w.osc_data[0], "c;aGVsbG8=");
+    assert_eq(w.osc_codes[1], 52);
+    assert_eq(w.osc_data[1], "c;?");
+}

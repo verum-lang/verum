@@ -1,0 +1,17 @@
+// =============================================================================
+// term/render/frame/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.render.frame — Viewport mode variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, render, frame
+
+mount core.term.render.frame.{Viewport};
+
+@test
+fn test_term_render_frame_viewport_fullscreen() {
+    let vp = Viewport.Fullscreen;
+    assert(vp is Viewport.Fullscreen);
+}

@@ -1,0 +1,49 @@
+// =============================================================================
+// database/postgres/extended/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.extended — PipelineBatch framing and
+// single-Sync flattening for cached and uncached extended-protocol batches.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, extended
+
+mount core.database.postgres.extended.{PipelineBatch};
+
+@test
+fn test_postgres_extended_pipeline_batch_flatten() {
+    let mut batch = PipelineBatch.new();
+    assert_eq(batch.len(), 0);
+
+    // Empty batch still emits the trailing Sync ('S', len=4).
+    let sync_only = batch.flatten();
+    assert_eq(sync_only.len(), 5);
+    assert_eq(sync_only[0] as Int, 0x53);
+    assert_eq(sync_only[4] as Int, 4);
+
+    // First entry: uncached Parse + Bind + Execute.
+    let p1: List<Byte> = [0x50_u8, 0x01_u8];
+    let b1: List<Byte> = [0x42_u8, 0x02_u8];
+    let e1: List<Byte> = [0x45_u8, 0x03_u8];
+    batch.push(p1, b1, e1);
+    assert_eq(batch.len(), 1);
+
+    // Second entry: cache-hit re-bind (empty parse_bytes) + Bind + Execute.
+    let p2: List<Byte> = List.new();
+    let b2: List<Byte> = [0x42_u8, 0x04_u8];
+    let e2: List<Byte> = [0x45_u8, 0x05_u8];
+    batch.push(p2, b2, e2);
+    assert_eq(batch.len(), 2);
+
+    let flat = batch.flatten();
+    // 2 + 2 + 2 + 0 + 2 + 2 + 5 (Sync) = 15 bytes in exact wire order.
+    assert_eq(flat.len(), 15);
+    assert_eq(flat[0] as Int, 0x50);
+    assert_eq(flat[2] as Int, 0x42);
+    assert_eq(flat[4] as Int, 0x45);
+    assert_eq(flat[6] as Int, 0x42);
+    assert_eq(flat[8] as Int, 0x45);
+    assert_eq(flat[10] as Int, 0x53);
+    assert_eq(flat[14] as Int, 4);
+}

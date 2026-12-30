@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/pool/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.pool — SqlitePool launch, acquire,
+// healthy release, stats snapshot, and drain over an in-memory SQLite config.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, pool
+
+mount core.database.common.error.AdapterId;
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.sqlite.adapter.SqliteConfig;
+mount core.database.sqlite.pool.SqlitePool;
+
+@test
+fn test_sqlite_pool_launch_acquire_release_and_drain() {
+    let scfg = SqliteConfig.in_memory_readwrite();
+    let pcfg = PoolConfig.default(AdapterId.AdSqlite).with_min(1).with_max(2);
+
+    let pool = match SqlitePool.launch(scfg, pcfg) {
+        Ok(p) => p,
+        Err(_) => panic("expected SqlitePool.launch to succeed"),
+    };
+
+    let conn = match pool.acquire() {
+        Ok(c) => c,
+        Err(_) => panic("expected SqlitePool.acquire to succeed"),
+    };
+    conn.release_healthy();
+
+    let _stats = pool.stats();
+    let _cfg_ref = pool.config();
+    assert(pool.drain(1_000) is Ok(()));
+}

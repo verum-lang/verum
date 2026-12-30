@@ -1,0 +1,21 @@
+// =============================================================================
+// term/event/stream/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.event.stream — EventStream construction and zero-ms
+// non-blocking poll on an invalid descriptor returning None cleanly.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, event, stream
+
+mount core.sys.common.FileDesc;
+mount core.time.duration.Duration;
+mount core.term.event.stream.EventStream;
+
+@test
+fn test_term_event_stream_construct_and_poll_invalid_fd() {
+    let _stdin_stream = EventStream.stdin();
+    let mut invalid_stream = EventStream.new(FileDesc(-1));
+    assert(invalid_stream.poll(Duration.from_millis(0)) is None);
+}

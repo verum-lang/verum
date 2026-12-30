@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/error/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.error — dberr_from_loom mapping from
+// native SQLite error tags to unified DbError categories and SQLSTATE codes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, error
+
+mount core.database.common.error.{DbError, AdapterId, SqlState};
+mount core.database.sqlite.native.l7_api.SqliteApiDbError;
+mount core.database.sqlite.error.dberr_from_loom;
+
+@test
+fn test_sqlite_dberr_from_loom_mappings() {
+    // Busy and Locked map to retryable AdSqlite AdapterSpecific errors.
+    let busy_err = dberr_from_loom(SqliteApiDbError.DbBusy);
+    assert(busy_err.is_retryable());
+    assert(busy_err is DbError.Adapter(_));
+
+    let locked_err = dberr_from_loom(SqliteApiDbError.DbLocked);
+    assert(locked_err.is_retryable());
+    assert(locked_err is DbError.Adapter(_));
+
+    // Interrupted maps to DbError.Cancelled.
+    assert(dberr_from_loom(SqliteApiDbError.DbInterrupted) is DbError.Cancelled);
+
+    // Constraint maps to QueryFailed with integrity SQLSTATE 23000.
+    let c_err = dberr_from_loom(SqliteApiDbError.DbConstraint("UNIQUE failed".clone()));
+    assert(c_err.is_constraint_violation());
+    assert(c_err is DbError.QueryFailed { .. });
+
+    // Readonly, Corrupt, Full, DataTypeMismatch, NotADatabase map to QueryFailed.
+    assert(dberr_from_loom(SqliteApiDbError.DbReadonly) is DbError.QueryFailed { .. });
+    assert(dberr_from_loom(SqliteApiDbError.DbCorrupt("bad page".clone())) is DbError.QueryFailed { .. });
+    assert(dberr_from_loom(SqliteApiDbError.DbFull) is DbError.QueryFailed { .. });
+    assert(dberr_from_loom(SqliteApiDbError.DbDataTypeMismatch) is DbError.QueryFailed { .. });
+    assert(dberr_from_loom(SqliteApiDbError.DbNotADatabase) is DbError.QueryFailed { .. });
+
+    // AuthDenied -> AuthFailed; BindRange -> EncodeFailed; Unsupported -> non-retryable Adapter.
+    assert(dberr_from_loom(SqliteApiDbError.DbAuthDenied) is DbError.AuthFailed { .. });
+    assert(dberr_from_loom(SqliteApiDbError.DbBindRange(4)) is DbError.EncodeFailed { .. });
+    let unsup_err = dberr_from_loom(SqliteApiDbError.DbUnsupported("fts5".clone()));
+    assert(!unsup_err.is_retryable());
+    assert(unsup_err is DbError.Adapter(_));
+}

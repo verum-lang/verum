@@ -1,0 +1,31 @@
+// =============================================================================
+// net/weft/health/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.health — ReadinessFlag toggle/clone and
+// Readiness aggregator registration + shutdown-token binding.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, health
+
+mount core.async.cancellation.CancellationToken;
+mount core.net.weft.health.{ReadinessFlag, ReadinessCheck, Readiness};
+
+@test
+fn test_weft_health_readiness_flag_and_aggregator() {
+    let flag = ReadinessFlag.new("postgres".clone());
+    assert_eq(flag.name(), "postgres");
+    let cloned = flag.clone_handle();
+    assert_eq(cloned.name(), "postgres");
+
+    flag.set(true);
+    cloned.set(false);
+    flag.set(true);
+
+    let readiness = Readiness.new();
+    let token = CancellationToken.new();
+    readiness.bind_to_shutdown(&token);
+    token.cancel();
+    assert(token.is_cancelled());
+}

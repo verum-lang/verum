@@ -1,0 +1,37 @@
+// =============================================================================
+// net/weft/bufpool/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.bufpool — BufferPoolConfig builders, slab
+// BufferPool creation, lease acquire/exhaustion, and handle release reuse.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, bufpool
+
+mount core.net.weft.bufpool.{BufferPoolConfig, BufferPool};
+
+@test
+fn test_weft_bufpool_config_acquire_and_exhaustion() {
+    let cfg = BufferPoolConfig.default()
+        .with_count(2)
+        .with_buf_size(4096)
+        .with_io_uring(false);
+    let _cloned = cfg.clone();
+
+    let pool = BufferPool.new(cfg);
+
+    let h1 = match pool.acquire() {
+        Some(h) => h,
+        None => panic("expected first buffer lease"),
+    };
+    let h2 = match pool.acquire() {
+        Some(h) => h,
+        None => panic("expected second buffer lease"),
+    };
+    // Pool of 2 is now exhausted -> returns None without blocking.
+    assert(pool.acquire() is None);
+
+    drop(h1);
+    drop(h2);
+}

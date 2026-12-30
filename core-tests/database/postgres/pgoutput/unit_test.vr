@@ -1,0 +1,80 @@
+// =============================================================================
+// database/postgres/pgoutput/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.pgoutput — binary pgoutput decoding
+// for Begin, Commit, StreamStart, StreamStop, StreamCommit, StreamAbort,
+// PgoUnknown, and malformed/empty/trailing-bytes rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, pgoutput
+
+mount core.database.postgres.pgoutput.{
+    PG_EPOCH_OFFSET_US, PgoMessage, decode_pgoutput,
+};
+
+fn push_u32_be(buf: &mut List<Byte>, v: Int) {
+    buf.push(((v >> 24) & 0xFF) as Byte);
+    buf.push(((v >> 16) & 0xFF) as Byte);
+    buf.push(((v >> 8) & 0xFF) as Byte);
+    buf.push((v & 0xFF) as Byte);
+}
+
+fn push_i64_be(buf: &mut List<Byte>, v: Int) {
+    let mut shift = 56;
+    while shift >= 0 {
+        buf.push(((v >> shift) & 0xFF) as Byte);
+        shift = shift - 8;
+    }
+}
+
+@test
+fn test_postgres_pgoutput_decode_protocol_messages() {
+    assert_eq(PG_EPOCH_OFFSET_US, 946684800_000_000);
+
+    // 1. Begin ('B'): final_lsn (8) + commit_ts (8) + xid (4)
+    let mut begin_buf: List<Byte> = List.new();
+    begin_buf.push(b'B');
+    push_i64_be(&mut begin_buf, 0x1020);
+    push_i64_be(&mut begin_buf, 5_000_000);
+    push_u32_be(&mut begin_buf, 777);
+    assert(decode_pgoutput(begin_buf) is Ok(PgoMessage.PgoBegin(_)));
+
+    // 2. Commit ('C'): flags (1) + commit_lsn (8) + end_lsn (8) + ts (8)
+    let mut commit_buf: List<Byte> = List.new();
+    commit_buf.push(b'C');
+    commit_buf.push(0_u8);
+    push_i64_be(&mut commit_buf, 0x2000);
+    push_i64_be(&mut commit_buf, 0x2040);
+    push_i64_be(&mut commit_buf, 9_000_000);
+    assert(decode_pgoutput(commit_buf) is Ok(PgoMessage.PgoCommit(_)));
+
+    // 3. StreamStart ('S') & StreamStop ('E')
+    let mut ss_buf: List<Byte> = List.new();
+    ss_buf.push(b'S');
+    push_u32_be(&mut ss_buf, 901);
+    ss_buf.push(1_u8);
+    assert(decode_pgoutput(ss_buf) is Ok(PgoMessage.PgoStreamStart(_)));
+
+    let stop_buf: List<Byte> = [b'E'];
+    assert(decode_pgoutput(stop_buf) is Ok(PgoMessage.PgoStreamStop));
+
+    // 4. StreamAbort ('A') proto v2
+    let mut sa_buf: List<Byte> = List.new();
+    sa_buf.push(b'A');
+    push_u32_be(&mut sa_buf, 901);
+    push_u32_be(&mut sa_buf, 902);
+    assert(decode_pgoutput(sa_buf) is Ok(PgoMessage.PgoStreamAbort(_)));
+
+    // 5. Unknown tag surfaces as PgoUnknown
+    let unk_buf: List<Byte> = [b'Z', 0xAA_u8, 0xBB_u8];
+    assert(decode_pgoutput(unk_buf) is Ok(PgoMessage.PgoUnknown { .. }));
+
+    // 6. Empty payload and trailing garbage bytes rejected cleanly
+    let empty: List<Byte> = List.new();
+    assert(decode_pgoutput(empty) is Err(_));
+
+    let stop_trailing: List<Byte> = [b'E', 0x00_u8];
+    assert(decode_pgoutput(stop_trailing) is Err(_));
+}

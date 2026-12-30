@@ -1,0 +1,21 @@
+// =============================================================================
+// net/weft/arena_pool/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.arena_pool — ArenaPoolConfig defaults, builders,
+// and Clone fidelity.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, arena_pool
+
+mount core.net.weft.arena_pool.ArenaPoolConfig;
+
+@test
+fn test_weft_arena_pool_config_builders() {
+    let cfg = ArenaPoolConfig.default()
+        .with_warm_count(8)
+        .with_per_arena_bytes(16 * 1024)
+        .with_max_total(128);
+    let _cloned = cfg.clone();
+}

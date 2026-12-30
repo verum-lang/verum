@@ -1,0 +1,38 @@
+// =============================================================================
+// net/quic/connection/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.quic.connection — ConnectionEvent ADT variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, quic, connection
+
+mount core.net.quic.error.{ApplicationErrorCode};
+mount core.net.quic.connection.{ConnectionEvent};
+
+@test
+fn test_quic_connection_event_variants() {
+    let ev_hs = ConnectionEvent.HandshakeCompleted;
+    let ev_closed = ConnectionEvent.Closed;
+    assert(ev_hs is ConnectionEvent.HandshakeCompleted);
+    assert(ev_closed is ConnectionEvent.Closed);
+
+    let dgram: List<Byte> = [0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8];
+    let ev_dg = ConnectionEvent.DatagramReceived(dgram);
+    match ev_dg {
+        ConnectionEvent.DatagramReceived(buf) => assert_eq(buf.len(), 4),
+        _ => panic("expected DatagramReceived"),
+    }
+
+    let ev_peer = ConnectionEvent.PeerClosed {
+        code: ApplicationErrorCode.new(0x0100_u64),
+        reason: "going away".clone(),
+    };
+    match ev_peer {
+        ConnectionEvent.PeerClosed { code: _, reason } => {
+            assert_eq(reason, "going away");
+        }
+        _ => panic("expected PeerClosed"),
+    }
+}

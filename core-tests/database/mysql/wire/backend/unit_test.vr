@@ -1,0 +1,64 @@
+// =============================================================================
+// database/mysql/wire/backend/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.wire.backend — parse_initial_handshake,
+// parse_ok, and malformed packet header/truncation rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, wire
+
+mount core.database.mysql.wire.types.{CAP_PROTOCOL_41, CAP_PLUGIN_AUTH, PKT_OK};
+mount core.database.mysql.wire.backend.{parse_initial_handshake, parse_ok};
+
+@test
+fn test_mysql_wire_backend_handshake_ok_and_errors() {
+    // 1. Minimal MySQL protocol v10 Initial Handshake packet
+    let mut hs: List<Byte> = List.new();
+    hs.push(10_u8); // protocol version 10
+    // server version "8.0\0"
+    hs.push(b'8'); hs.push(b'.'); hs.push(b'0'); hs.push(0_u8);
+    // connection_id = 7 (u32 LE)
+    hs.push(7_u8); hs.push(0_u8); hs.push(0_u8); hs.push(0_u8);
+    // auth_plugin_data part 1 (8 bytes)
+    let mut i = 0;
+    while i < 8 { hs.push((0x30 + i) as Byte); i = i + 1; }
+    hs.push(0_u8); // filler
+    // caps_lo = CAP_PROTOCOL_41 (0x0200) -> 0x00, 0x02
+    hs.push(0x00_u8); hs.push(0x02_u8);
+    hs.push(45_u8); // utf8mb4 charset
+    hs.push(0x02_u8); hs.push(0x00_u8); // status_flags
+    // caps_hi = CAP_PLUGIN_AUTH (0x00080000 >> 16 = 0x0008) -> 0x08, 0x00
+    hs.push(0x08_u8); hs.push(0x00_u8);
+    hs.push(21_u8); // auth_plugin_data_len = 21
+    // 10 reserved zero bytes
+    let mut r = 0;
+    while r < 10 { hs.push(0_u8); r = r + 1; }
+    // auth_plugin_data part 2 (12 bytes + NUL = 13 bytes)
+    let mut j = 0;
+    while j < 12 { hs.push((0x41 + j) as Byte); j = j + 1; }
+    hs.push(0_u8);
+    // auth_plugin_name "caching_sha2_password\0"
+    let plugin: Text = "caching_sha2_password".clone();
+    let plugin_bytes = plugin.as_bytes();
+    let mut k = 0;
+    while k < plugin_bytes.len() { hs.push(plugin_bytes[k]); k = k + 1; }
+    hs.push(0_u8);
+
+    assert(parse_initial_handshake(hs.as_slice()) is Ok(_));
+
+    // Wrong protocol header rejected.
+    let bad_hs: List<Byte> = [9_u8, 0_u8];
+    assert(parse_initial_handshake(bad_hs.as_slice()) is Err(_));
+    let empty_hs: List<Byte> = List.new();
+    assert(parse_initial_handshake(empty_hs.as_slice()) is Err(_));
+
+    // 2. OK packet: 0x00, affected_rows=1, last_insert_id=5, status=2, warnings=0
+    let ok_pkt: List<Byte> = [PKT_OK, 1_u8, 5_u8, 0x02_u8, 0x00_u8, 0x00_u8, 0x00_u8];
+    assert(parse_ok(ok_pkt.as_slice(), CAP_PROTOCOL_41 | CAP_PLUGIN_AUTH) is Ok(_));
+
+    // Non-OK header rejected.
+    let not_ok: List<Byte> = [0xFF_u8, 0_u8, 0_u8];
+    assert(parse_ok(not_ok.as_slice(), CAP_PROTOCOL_41) is Err(_));
+}

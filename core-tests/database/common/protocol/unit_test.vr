@@ -1,0 +1,51 @@
+// =============================================================================
+// database/common/protocol/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.common.protocol — implementing the Row, Params,
+// and AdapterConfig protocols against Spindle wire types.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, common, protocol
+
+mount core.database.common.error.{DbError, AdapterId};
+mount core.database.common.types.{WireRow, WireBuf, RowSchema, TypeOid};
+mount core.database.common.protocol.{Row, Params, AdapterConfig};
+
+type SampleRow is { id: Int };
+
+implement Row for SampleRow {
+    fn from_wire(_wire: &WireRow, _schema: &RowSchema) -> Result<SampleRow, DbError> {
+        Ok(SampleRow { id: 1 })
+    }
+    fn column_count() -> Int { 1 }
+    fn column_name(i: Int) -> Text {
+        if i == 0 { "id".clone() } else { "".clone() }
+    }
+}
+
+type EmptyParams is ();
+
+implement Params for EmptyParams {
+    fn encode(&self, _buf: &mut WireBuf, _adapter: AdapterId) -> Result<(), DbError> {
+        Ok(())
+    }
+    fn type_oids(_adapter: AdapterId) -> List<TypeOid> { List.new() }
+}
+
+type SampleCfg is ();
+
+implement AdapterConfig for SampleCfg {
+    fn adapter_id() -> AdapterId { AdapterId.AdPostgres }
+    fn target_label() -> Text { "localhost:5432/app".clone() }
+}
+
+@test
+fn test_database_common_protocols_row_params_config() {
+    assert_eq(SampleRow.column_count(), 1);
+    assert_eq(SampleRow.column_name(0), "id");
+    assert_eq(EmptyParams.type_oids(AdapterId.AdPostgres).len(), 0);
+    assert(SampleCfg.adapter_id() is AdapterId.AdPostgres);
+    assert_eq(SampleCfg.target_label(), "localhost:5432/app");
+}

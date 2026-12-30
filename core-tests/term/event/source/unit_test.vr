@@ -1,0 +1,19 @@
+// =============================================================================
+// term/event/source/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.event.source — non-blocking has_data check on an
+// invalid descriptor safely returns false without blocking or panicking.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, event, source
+
+mount core.sys.common.FileDesc;
+mount core.term.event.source.has_data;
+
+@test
+fn test_term_event_source_has_data_invalid_fd() {
+    let invalid = FileDesc(-1);
+    assert(!has_data(invalid));
+}

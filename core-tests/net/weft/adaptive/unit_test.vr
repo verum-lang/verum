@@ -1,0 +1,29 @@
+// =============================================================================
+// net/weft/adaptive/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.adaptive — TCP Vegas AdaptiveConcurrencyLayer
+// default limits, initial clamping to [min, max], and initial inflight = 0.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, adaptive
+
+mount core.net.weft.adaptive.AdaptiveConcurrencyLayer;
+
+@test
+fn test_weft_adaptive_concurrency_vegas_clamping_and_defaults() {
+    let def = AdaptiveConcurrencyLayer.default();
+    assert_eq(def.current_limit(), 10);
+    assert_eq(def.current_inflight(), 0);
+
+    let clamped_lo = AdaptiveConcurrencyLayer.vegas(0, 4, 64);
+    assert_eq(clamped_lo.current_limit(), 4);
+    assert_eq(clamped_lo.current_inflight(), 0);
+
+    let clamped_hi = AdaptiveConcurrencyLayer.vegas(500, 4, 64);
+    assert_eq(clamped_hi.current_limit(), 64);
+
+    let mid = AdaptiveConcurrencyLayer.vegas(24, 4, 64);
+    assert_eq(mid.current_limit(), 24);
+}

@@ -1,0 +1,40 @@
+// =============================================================================
+// net/weft/h3_priority/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.h3_priority — RFC 9218 PrioritySlot defaults,
+// Structured-Field header parsing, fallback on malformed headers, and ordering.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, h3_priority
+
+mount core.net.weft.h3_priority.{PrioritySlot};
+
+@test
+fn test_weft_h3_priority_slot_parsing_and_ordering() {
+    let def = PrioritySlot.default();
+    assert(!def.is_explicit());
+
+    let high = PrioritySlot.from_header_value("u=0".as_bytes());
+    assert(high.is_explicit());
+
+    let inc = PrioritySlot.from_header_value("u=3, i".as_bytes());
+    assert(inc.is_explicit());
+
+    let low = PrioritySlot.from_header_value("u=7".as_bytes());
+    assert(low.is_explicit());
+
+    // Lower urgency beats higher urgency; non-incremental beats incremental on ties.
+    assert(high.before(&def));
+    assert(!def.before(&high));
+    assert(def.before(&inc));
+    assert(inc.before(&low));
+
+    // Malformed header falls back conservatively to default (explicit = false).
+    let bad = PrioritySlot.from_header_value("u=99".as_bytes());
+    assert(!bad.is_explicit());
+    assert(!bad.before(&def));
+    assert(!def.before(&bad));
+    assert(bad.before(&inc));
+}

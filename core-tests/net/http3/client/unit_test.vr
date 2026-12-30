@@ -1,0 +1,32 @@
+// =============================================================================
+// net/http3/client/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.http3.client — Http3Response carrier fields.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, http3, client
+
+mount core.net.http.{StatusCode};
+mount core.net.http2.hpack.{HeaderField};
+mount core.net.http3.client.{Http3Response};
+
+@test
+fn test_http3_response_carrier() {
+    let mut headers: List<HeaderField> = List.new();
+    headers.push(HeaderField.new("content-type".clone(), "application/json".clone()));
+    let body: List<Byte> = [0x7B_u8, 0x7D_u8];
+    let trailers: List<HeaderField> = List.new();
+
+    let resp = Http3Response {
+        status: StatusCode.new(200),
+        headers: headers,
+        body: body,
+        trailers: trailers,
+    };
+    assert_eq(resp.status.code(), 200);
+    assert_eq(resp.headers.len(), 1);
+    assert_eq(resp.body.len(), 2);
+    assert_eq(resp.trailers.len(), 0);
+}

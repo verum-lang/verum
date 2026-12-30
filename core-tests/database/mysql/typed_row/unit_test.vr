@@ -1,0 +1,88 @@
+// =============================================================================
+// database/mysql/typed_row/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.typed_row — MysqlTypedRow scalar,
+// Maybe<T>, tuple decoders, decode_field indexing, and mismatch/OOB rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, typed_row
+
+mount core.database.common.error.DbError;
+mount core.database.mysql.binlog_rows.{
+    RowValue, RvNull, RvInt, RvUInt, RvFloat, RvText, RvBytes,
+};
+mount core.database.mysql.typed_row.{MysqlTypedRow, decode_field};
+
+@test
+fn test_mysql_typed_row_scalars_maybe_and_decode_field() {
+    let raw_bytes: List<Byte> = [0xAA_u8, 0xBB_u8];
+    let multi: List<RowValue> = [
+        RvInt(42),
+        RvUInt(0),
+        RvFloat(3.5),
+        RvText("verum".clone()),
+        RvBytes(raw_bytes),
+        RvNull,
+    ];
+
+    let r0: Result<Int, DbError> = decode_field(multi.as_slice(), 0);
+    match r0 {
+        Ok(v) => assert_eq(v, 42),
+        Err(_) => panic("expected Int 42"),
+    }
+    let r0_bool: Result<Bool, DbError> = decode_field(multi.as_slice(), 0);
+    match r0_bool {
+        Ok(b) => assert(b),
+        Err(_) => panic("expected Bool true"),
+    }
+    let r0_bad_text: Result<Text, DbError> = decode_field(multi.as_slice(), 0);
+    assert(r0_bad_text is Err(_));
+
+    let r1_int: Result<Int, DbError> = decode_field(multi.as_slice(), 1);
+    match r1_int {
+        Ok(v) => assert_eq(v, 0),
+        Err(_) => panic("expected Int 0"),
+    }
+    let r1_bool: Result<Bool, DbError> = decode_field(multi.as_slice(), 1);
+    match r1_bool {
+        Ok(b) => assert(!b),
+        Err(_) => panic("expected Bool false"),
+    }
+
+    let r2: Result<Float, DbError> = decode_field(multi.as_slice(), 2);
+    match r2 {
+        Ok(v) => assert_eq(v, 3.5),
+        Err(_) => panic("expected Float 3.5"),
+    }
+
+    let r3: Result<Text, DbError> = decode_field(multi.as_slice(), 3);
+    match r3 {
+        Ok(s) => assert_eq(s, "verum"),
+        Err(_) => panic("expected Text verum"),
+    }
+
+    let r4: Result<List<Byte>, DbError> = decode_field(multi.as_slice(), 4);
+    match r4 {
+        Ok(bs) => assert_eq(bs.len(), 2),
+        Err(_) => panic("expected 2 bytes"),
+    }
+
+    let r5_opt: Result<Maybe<Text>, DbError> = decode_field(multi.as_slice(), 5);
+    match r5_opt {
+        Ok(None) => {}
+        _ => panic("expected Ok(None) for RvNull"),
+    }
+    let r0_opt: Result<Maybe<Int>, DbError> = decode_field(multi.as_slice(), 0);
+    match r0_opt {
+        Ok(Some(v)) => assert_eq(v, 42),
+        _ => panic("expected Ok(Some(42))"),
+    }
+
+    // Out-of-range indices rejected cleanly.
+    let oob_neg: Result<Int, DbError> = decode_field(multi.as_slice(), -1);
+    let oob_hi: Result<Int, DbError> = decode_field(multi.as_slice(), 6);
+    assert(oob_neg is Err(_));
+    assert(oob_hi is Err(_));
+}

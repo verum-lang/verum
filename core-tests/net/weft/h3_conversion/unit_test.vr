@@ -1,0 +1,56 @@
+// =============================================================================
+// net/weft/h3_conversion/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.h3_conversion — h3_to_weft_request (path,
+// query split, :authority -> host header, unsupported method rejection),
+// weft_to_h3_response, and error_to_h3_response.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, h3_conversion
+
+mount core.net.h3.request.H3Request;
+mount core.net.http.{Method, Response, StatusCode};
+mount core.net.weft.response_ext.resp_text;
+mount core.net.weft.error.WeftError;
+mount core.net.weft.h3_conversion.{
+    h3_to_weft_request, weft_to_h3_response, error_to_h3_response,
+};
+
+@test
+fn test_weft_h3_request_and_response_conversion() {
+    let h3_req = H3Request.get("api.example.com".clone(), "/v1/users?limit=10".clone());
+    match h3_to_weft_request(h3_req) {
+        Ok(wreq) => {
+            match wreq.query_param(&"limit") {
+                Some(q) => assert_eq(q, "10"),
+                None => panic("expected query param limit=10"),
+            }
+            match wreq.header(&"host") {
+                Some(h) => assert_eq(h.clone(), "api.example.com"),
+                None => panic("expected host header from :authority"),
+            }
+            assert_eq(wreq.body_bytes().len(), 0);
+        }
+        Err(_) => panic("expected Ok(WeftRequest) from h3_to_weft_request"),
+    }
+
+    let h3_no_query = H3Request.get("example.com".clone(), "/health".clone());
+    match h3_to_weft_request(h3_no_query) {
+        Ok(wreq) => {
+            assert(wreq.query_param(&"limit") is None);
+            match wreq.header(&"host") {
+                Some(h) => assert_eq(h.clone(), "example.com"),
+                None => panic("expected host header"),
+            }
+        }
+        Err(_) => panic("expected Ok(WeftRequest) without query"),
+    }
+
+    let resp = resp_text("hello h3".clone()).header("x-verum".clone(), "1".clone());
+    let _h3_resp = weft_to_h3_response(resp);
+    let _h3_created = weft_to_h3_response(Response.new(StatusCode.new(201)));
+    let _h3_404 = error_to_h3_response(WeftError.RouteNotFound);
+    let _h3_405 = error_to_h3_response(WeftError.MethodNotAllowed);
+}
