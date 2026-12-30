@@ -1178,17 +1178,23 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if matches!(instruction, I::Call { .. } | I::CallM { .. } | I::CallG { .. }) {
                 state.sums.clear();
             }
-            let reads_text_extent = matches!(instruction, I::TextExtended { sub_op, .. }
-                if matches!(TextSubOpcode::from_byte(*sub_op),
-                    Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)));
-            let reads_text_object = reads_text_extent
-                || matches!(instruction, I::TextExtended { sub_op, .. }
-                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(
-                        TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved
-                        | TextSubOpcode::Slice | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix
-                        | TextSubOpcode::Trim | TextSubOpcode::Split | TextSubOpcode::FxHash
-                        | TextSubOpcode::Eq | TextSubOpcode::Cmp
-                    )))
+            let text_op = match instruction {
+                I::TextExtended { sub_op, .. } => TextSubOpcode::from_byte(*sub_op),
+                _ => None,
+            };
+            let reads_text_extent = matches!(text_op,
+                Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity));
+            // Both inputs require independent descriptor receipts. Trim also has
+            // three registers, but its last operand is a scalar mode.
+            let reads_two_texts = matches!(text_op, Some(
+                TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix | TextSubOpcode::Split
+                | TextSubOpcode::Eq | TextSubOpcode::Cmp
+            ));
+            let reads_text_object = reads_text_extent || reads_two_texts
+                || matches!(text_op, Some(
+                    TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved
+                    | TextSubOpcode::Slice | TextSubOpcode::Trim | TextSubOpcode::FxHash
+                ))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instruction, I::Extended { sub_op, .. }
                     if *sub_op == verum_vbc::instruction::ExtendedSubOpcode::WriteStderr.to_byte());
@@ -1743,19 +1749,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(end, 8, &state);
                     write = Some((dst, R::Value));
                 }
-                I::TextExtended { sub_op, operands }
-                    if matches!(
-                        TextSubOpcode::from_byte(*sub_op),
-                        Some(TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix)
-                    ) =>
-                {
-                    let Ok([dst, text, affix]) = verum_vbc::encoding::decode_text_ternary(operands, "Text affix") else {
+                I::TextExtended { operands, .. } if reads_two_texts => {
+                    let Ok([dst, lhs, rhs]) = verum_vbc::encoding::decode_text_ternary(operands, "binary Text") else {
                         return BodyFacts::unknown(instructions.len());
                     };
-                    if [dst, text, affix].iter().any(|r| r.0 >= fd.register_count) {
+                    if [dst, lhs, rhs].iter().any(|r| r.0 >= fd.register_count) {
                         return BodyFacts::unknown(instructions.len());
                     }
-                    for reg in [text, affix] {
+                    for reg in [lhs, rhs] {
                         let descriptor = sites.get(&pc).is_some_and(|site|
                             site.contains(&ReferenceSiteKind::ValueInput(reg.0)));
                         use_input(reg, if descriptor { 1 } else { 8 }, &state);

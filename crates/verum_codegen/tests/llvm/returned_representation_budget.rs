@@ -175,6 +175,84 @@ fn iteration_forgets_both_destinations_but_keeps_unrelated_parameter_origins() {
 }
 
 #[test]
+fn binary_text_reads_preserve_both_inputs_only_for_exact_operands_and_receipts() {
+    use verum_vbc::module::ParamDescriptor;
+    let mut module = VbcModule::new("binary_text".into());
+    let mut f = FunctionDescriptor::new(module.intern_string("compare"));
+    for _ in 0..2 {
+        f.params.push(ParamDescriptor {
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+            ..Default::default()
+        });
+    }
+    // r128 exercises the canonical two-byte encoding. r129 is outside the frame.
+    f.register_count = 129;
+    let id = module.add_function(f);
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let site = |instruction, kind| ReferenceSite { instruction, kind, anchor: None };
+    for op in [
+        TextSubOpcode::HasPrefix, TextSubOpcode::HasSuffix, TextSubOpcode::Split,
+        TextSubOpcode::Eq, TextSubOpcode::Cmp,
+    ] {
+        let operation = |operands| I::TextExtended { sub_op: op as u8, operands };
+        let ret = I::Ret { value: Reg(128) };
+        let f = module.get_function_mut(id).unwrap();
+        f.return_type = match op {
+            TextSubOpcode::Split => TypeRef::Instantiated {
+                base: TypeId::LIST,
+                args: vec![TypeRef::Concrete(TypeId::TEXT)],
+            },
+            TextSubOpcode::Cmp => TypeRef::Concrete(TypeId::INT),
+            _ => TypeRef::Concrete(TypeId::BOOL),
+        };
+        f.instructions = Some(vec![operation(vec![0x80, 128, 1, 0]), ret.clone()]);
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut markers = List::new();
+            if first { markers.push(site(0, ReferenceSiteKind::ValueInput(0))); }
+            if second { markers.push(site(0, ReferenceSiteKind::ValueInput(1))); }
+            let sites = Map::from_iter([(id.0, markers)]);
+            let facts = Analysis::new(&module, &calls, &sites).body(id);
+            assert_eq!(facts.parameter_uses.as_slice(),
+                [if first { 1 } else { 8 }, if second { 1 } else { 8 }], "{op:?}");
+            assert_eq!(facts.result, R::Value, "{op:?}");
+            assert!(!facts.may_write, "{op:?}");
+        }
+
+        // A shared local may be loaded as an object only at the marked input.
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::Ref { dst: Reg(2), src: Reg(0) },
+            I::Ref { dst: Reg(3), src: Reg(1) },
+            operation(vec![0x80, 128, 2, 3]),
+            ret.clone(),
+        ]);
+        for marked in [2, 3] {
+            let sites = Map::from_iter([(id.0, List::from_iter([
+                site(0, ReferenceSiteKind::SlotOutput(2)),
+                site(1, ReferenceSiteKind::SlotOutput(3)),
+                site(2, ReferenceSiteKind::ValueInput(marked)),
+            ]))]);
+            let facts = Analysis::new(&module, &calls, &sites).body(id);
+            assert_eq!(facts.value_inputs.get(&2), Some(&Map::from_iter([(marked, false)])), "{op:?}");
+        }
+
+        for bad in [
+            vec![0x80, 128, 0],              // missing second input
+            vec![0x80, 128, 0, 1, 2],        // trailing input
+            vec![0x80, 128, 0, 0x80, 1],     // overlong r1
+            vec![0x80, 129, 0, 1],           // invalid destination
+            vec![0x80, 128, 0x80, 129, 1],   // invalid first input
+            vec![0x80, 128, 0, 0x80, 129],   // invalid second input
+        ] {
+            module.get_function_mut(id).unwrap().instructions =
+                Some(vec![operation(bad.clone()), ret.clone()]);
+            let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+            assert_eq!(facts.result, R::Unknown, "{op:?} {bad:?}");
+            assert!(facts.parameter_uses.is_empty() && facts.value_inputs.is_empty() && facts.may_write);
+        }
+    }
+}
+
+#[test]
 fn adopting_text_storage_preserves_the_independent_owner_and_tracks_the_buffer() {
     let source = "fn replace(owner: Int, buffer: Int, len: Int, cap: Int) -> Int { owner }";
     let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
