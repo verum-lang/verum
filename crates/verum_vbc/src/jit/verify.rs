@@ -1953,6 +1953,33 @@ enum OsrEntryKind {
     },
 }
 
+/// An incoming value may survive to an OSR exit without ever being read
+/// inside the region. Keep that fact separate from the kind lattice, where
+/// Unknown joined with an Int backedge would otherwise silently become Int.
+/// This is verifier scratch only. No dirty bits in the native loop.
+#[derive(Clone, Copy, Default)]
+struct EntrySlots([u64; (MAX_JIT_REGISTERS as usize).div_ceil(64)]);
+
+impl EntrySlots {
+    fn contains(&self, r: usize) -> bool {
+        self.0[r / 64] & (1 << (r % 64)) != 0
+    }
+
+    fn define(&mut self, r: Reg) {
+        let i = usize::from(r.0);
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
+
+    fn merge(&mut self, incoming: Self) -> bool {
+        let mut changed = false;
+        for (word, other) in self.0.iter_mut().zip(incoming.0) {
+            changed |= other & !*word != 0;
+            *word |= other;
+        }
+        changed
+    }
+}
+
 fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
     match instr {
         Instruction::Mov { dst, .. }
@@ -2972,6 +2999,8 @@ pub fn verify_osr_loop_regions(
             vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); total_region_len];
         let mut visited = vec![false; total_region_len];
         let mut in_wl = vec![false; total_region_len];
+        let mut inherited = List::from_elem(EntrySlots::default(), total_region_len);
+        inherited[0].0.fill(u64::MAX);
         states[0] = entry_state;
         visited[0] = true;
         in_wl[0] = true;
@@ -3266,19 +3295,24 @@ pub fn verify_osr_loop_regions(
                 verify_ok = false;
                 break;
             }
+            let mut surviving = inherited[idx];
+            if let Some(dst) = osr_instr_def(&item.instr) {
+                surviving.define(dst);
+            }
             let mut prop = |succ: usize| {
                 if succ >= total_region_len {
                     return;
                 }
                 if !visited[succ] {
                     visited[succ] = true;
+                    inherited[succ] = surviving;
                     states[succ] = out.clone();
                     if !in_wl[succ] {
                         in_wl[succ] = true;
                         wl.push(succ);
                     }
                 } else {
-                    let mut ch = false;
+                    let mut ch = inherited[succ].merge(surviving);
                     for r in 0..n_regs {
                         let joined = ScalarSlotKind::join(states[succ][r], out[r]);
                         if joined != states[succ][r] {
@@ -3303,19 +3337,49 @@ pub fn verify_osr_loop_regions(
             continue 'interval;
         }
 
-        // Reject if any written register reaches a reachable exit or deopt PC as
-        // `Dead` (ambiguous across branches) so exit materialization is lossless.
+        // Verify every transfer back to the VM, including a fault before
+        // a destination is written and a fuel stop on a taken backedge.
+        // An ambiguous word must be seeded from the actual guest register.
+        // Decline incompatible kinds instead of inventing a zero or a view.
         let written_regs: List<u16> = (0..n_regs)
             .filter(|&r| written_mask[r])
             .map(|r| r as u16)
             .collect();
-        for exit_idx in body_len..total_region_len {
-            if !visited[exit_idx] {
+        let mut seeds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
+        for &(r, kind) in &live_in_scalars {
+            seeds[usize::from(r)] = kind;
+        }
+        for (idx, item) in region_instrs.iter().enumerate() {
+            if !visited[idx] {
                 continue;
             }
-            for &wr in written_regs.iter() {
-                if states[exit_idx][usize::from(wr)] == ScalarSlotKind::Dead {
+            let resume = if item.deopt_to_tier0 || matches!(
+                item.instr,
+                Instruction::GetE { .. } | Instruction::SetE { .. }
+                    | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. }
+            ) {
+                idx
+            } else if let Some((target, _, true)) = item.branch_target {
+                // Fuel is checked at the branch and resumes at its target.
+                target
+            } else {
+                continue;
+            };
+            for &wr in &written_regs {
+                let r = usize::from(wr);
+                let kind = states[resume][r];
+                if kind == ScalarSlotKind::Dead {
                     continue 'interval;
+                }
+                if kind == ScalarSlotKind::Unknown || !inherited[idx].contains(r) {
+                    continue;
+                }
+                if !kind.is_live_value() || ScalarSlotKind::join(seeds[r], kind) != kind {
+                    continue 'interval;
+                }
+                if seeds[r] == ScalarSlotKind::Unknown {
+                    seeds[r] = kind;
+                    live_in_scalars.push((wr, kind));
                 }
             }
         }

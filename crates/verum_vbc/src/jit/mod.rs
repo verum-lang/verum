@@ -926,7 +926,7 @@ pub(crate) enum LiveJitStep {
 
 fn unbox_arg(val: Value, rep: ValueRep) -> Option<i64> {
     match rep {
-        ValueRep::UnboxedI64 => (val.is_int() && !val.is_boxed_i128()).then(|| val.as_i64()),
+        ValueRep::UnboxedI64 => val.try_as_u64_bits().map(|bits| bits as i64),
         ValueRep::UnboxedF64 => val.is_float().then(|| val.as_f64().to_bits() as i64),
         ValueRep::UnboxedBool => val.is_bool().then(|| i64::from(val.as_bool())),
         _ => None,
@@ -944,6 +944,28 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
             Ok(Value::try_from_i64(raw)?)
         }
     }
+}
+
+/// OSR and frame deoptimization can both return a wide integer untouched.
+/// Keep its table entry instead of allocating a duplicate on each transfer.
+#[inline]
+fn restore_scalar(
+    state: &mut InterpreterState,
+    base: u32,
+    reg: Reg,
+    raw: i64,
+    kind: ScalarSlotKind,
+) -> InterpreterResult<()> {
+    use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
+
+    if kind == ScalarSlotKind::Int && !(MIN_SMALL_INT..=MAX_SMALL_INT).contains(&raw) {
+        let old = state.registers.get(base, reg);
+        if old.try_as_u64_bits() == Some(raw as u64) {
+            return Ok(());
+        }
+    }
+    state.registers.set(base, reg, box_slot_value(raw, kind)?);
+    Ok(())
 }
 
 fn box_return_value(raw: i64, entry: &CompiledEntry) -> InterpreterResult<Value> {
@@ -1152,7 +1174,7 @@ pub(crate) fn try_execute_live_frame(
 
 fn unbox_slot_kind(val: Value, kind: ScalarSlotKind) -> Option<i64> {
     match kind {
-        ScalarSlotKind::Int => (val.is_int() && !val.is_boxed_i128()).then(|| val.as_i64()),
+        ScalarSlotKind::Int => val.try_as_u64_bits().map(|bits| bits as i64),
         ScalarSlotKind::Float => val.is_float().then(|| val.as_f64().to_bits() as i64),
         ScalarSlotKind::Bool => val.is_bool().then(|| i64::from(val.as_bool())),
         ScalarSlotKind::Unit => val.is_unit().then_some(0),
@@ -1324,8 +1346,7 @@ pub(crate) fn try_execute_live_osr_loop(
             if !kind.is_live_value() {
                 continue;
             }
-            let boxed = box_slot_value(buf[i], kind)?;
-            state.registers.set(reg_base, Reg(wr), boxed);
+            restore_scalar(state, reg_base, Reg(wr), buf[i], kind)?;
         }
         state.call_stack.set_pc(vbc_pc);
         clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
@@ -1395,8 +1416,7 @@ fn materialize_live_regs(
             // Never clobber registers untouched or dead at this PC.
             continue;
         }
-        let boxed = box_slot_value(raw, kind)?;
-        state.registers.set(reg_base, Reg(i as u16), boxed);
+        restore_scalar(state, reg_base, Reg(i as u16), raw, kind)?;
     }
     Ok(())
 }

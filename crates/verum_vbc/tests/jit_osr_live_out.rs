@@ -1,0 +1,254 @@
+//! T6895. A register written somewhere in a loop is not necessarily
+//! initialized on the path taken by a given OSR activation.
+use verum_vbc::{
+    Value,
+    bytecode::encode_instructions_with_fixup,
+    instruction::{BinaryIntOp, CompareOp, Instruction as I, Reg, UnaryIntOp},
+    interpreter::{Interpreter, InterpreterConfig, InterpreterError, InterpreterImage},
+    jit::{
+        JitCache, JitPolicy,
+        verify::{ScalarSlotKind, verify_osr_loop_regions},
+    },
+    module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
+    typed_facts::TypedExecutionFacts,
+    types::{TypeId, TypeRef},
+};
+
+const ENTRY: FunctionId = FunctionId(0);
+const LIMIT: Reg = Reg(0);
+const OUTPUT: Reg = Reg(1);
+const WRITE_AT: Reg = Reg(2);
+const INDEX: Reg = Reg(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Replace,
+    Conditional,
+    Divide,
+    Increment,
+}
+
+fn module(update: Update) -> VbcModule {
+    let mut m = VbcModule::new("osr_live_out".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("loop_result"));
+    f.id = ENTRY;
+    f.register_count = 5;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    for name in ["limit", "seed", "write_at"] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    // NewList excludes whole-frame compilation. There are no callees,
+    // so only an OSR loop can account for a successful native return.
+    let body = [
+        I::LoadI {
+            dst: INDEX,
+            value: 0,
+        },
+        I::NewList {
+            dst: Reg(4),
+            capacity_hint: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: LIMIT,
+            offset: 5,
+        },
+        if matches!(update, Update::Conditional | Update::Divide) {
+            I::JmpCmp {
+                op: CompareOp::Ne,
+                a: INDEX,
+                b: WRITE_AT,
+                offset: 2,
+            }
+        } else {
+            I::Nop
+        },
+        match update {
+            Update::Increment => I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: OUTPUT,
+                src: OUTPUT,
+            },
+            Update::Divide => I::BinaryI {
+                op: BinaryIntOp::Div,
+                dst: OUTPUT,
+                a: LIMIT,
+                b: WRITE_AT,
+            },
+            Update::Replace | Update::Conditional => I::LoadI {
+                dst: OUTPUT,
+                value: 41,
+            },
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: INDEX,
+            src: INDEX,
+        },
+        I::Jmp { offset: -4 },
+        I::Ret { value: OUTPUT },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    m
+}
+
+#[test]
+fn a_backedge_does_not_initialize_the_first_exit() {
+    for update in [
+        Update::Replace,
+        Update::Conditional,
+        Update::Divide,
+        Update::Increment,
+    ] {
+        let m = module(update);
+        let loops = verify_osr_loop_regions(&m, ENTRY, &m.typed_facts);
+        // A conservative refusal is safe for a write-only output. The
+        // increment control explicitly reads its seed on the loop path.
+        if loops.is_empty() && update != Update::Increment {
+            continue;
+        }
+        assert_eq!(loops.len(), 1, "{update:?}");
+        let plan = &loops[0];
+        assert_eq!(plan.exit_pcs.len(), 1);
+        let exit = plan.region.slot_kinds_at_pc(plan.exit_pcs[0]);
+        assert!(plan.written_regs.contains(&OUTPUT.0));
+        assert_eq!(exit[usize::from(OUTPUT.0)], ScalarSlotKind::Int);
+        // The same exit publishes r1 on zero and nonzero trips. Its
+        // initial word must come from the VM even if only Ret reads it.
+        assert!(
+            plan.live_in_scalars
+                .contains(&(OUTPUT.0, ScalarSlotKind::Int)),
+            "{update:?}"
+        );
+    }
+}
+
+fn machine(update: Update, policy: JitPolicy) -> Interpreter {
+    InterpreterImage::from_linked(module(update).into())
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: policy,
+            timeout_ms: 0,
+            max_instructions: 0,
+            count_instructions: false,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn check(update: Update, cases: &[(i64, i64, i64, i64)]) {
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = machine(update, policy);
+        let require_native = update == Update::Increment
+            && policy == JitPolicy::AllowNative
+            && cfg!(all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos")
+            ));
+        // Reuse the same VM and compiled loop, including across different seeds.
+        for &(limit, seed, write_at, expected) in cases {
+            let args = [limit, seed, write_at].map(Value::from_i64);
+            let before = vm.state.baseline_jit().map(JitCache::live_frame_exits);
+            let result = vm.execute_function_with_args(ENTRY, &args).unwrap();
+            assert_eq!(
+                result.try_as_i64(),
+                Some(expected),
+                "{update:?} {policy:?} {args:?}"
+            );
+            if require_native && limit > 1 {
+                let after = vm.state.baseline_jit().unwrap().live_frame_exits();
+                assert_eq!(after.returned, before.unwrap().returned + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn skipped_loop_preserves_the_seed_before_and_after_a_write() {
+    check(
+        Update::Replace,
+        &[
+            (0, 73, 0, 73),
+            (1, 73, 0, 41),
+            (5, 73, 0, 41),
+            (0, -9, 0, -9),
+        ],
+    );
+}
+
+#[test]
+fn skipped_store_reuses_the_original_wide_word_without_boxing() {
+    use verum_vbc::value::{BoxedIntegerCapacityGuard, ValueTableUsage};
+
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        for (update, limit) in [(Update::Replace, 0), (Update::Conditional, 3)] {
+            let mut vm = machine(update, policy);
+            let seed = Value::from_i64(i64::MAX);
+            let before = ValueTableUsage::current_thread();
+            // The input already has a valid handle. Even a transient second
+            // box would turn a skipped store into an allocation failure.
+            let _guard = BoxedIntegerCapacityGuard::with_max_entries(
+                before.boxed_i64.entries as u64,
+                before.boxed_i128.entries as u64,
+            );
+            for (turns, write_at, expected) in [
+                (limit, limit, seed),
+                (1, 0, Value::from_i64(41)),
+                (limit, limit, seed),
+            ] {
+                let args = [Value::from_i64(turns), seed, Value::from_i64(write_at)];
+                let value = vm.execute_function_with_args(ENTRY, &args).unwrap();
+                assert_eq!(value.to_bits(), expected.to_bits(), "{update:?} {policy:?}");
+            }
+            assert_eq!(
+                ValueTableUsage::current_thread().boxed_i64,
+                before.boxed_i64
+            );
+        }
+    }
+}
+
+#[test]
+fn skipped_store_preserves_the_seed_or_a_previous_turns_write() {
+    check(
+        Update::Conditional,
+        &[(1, 73, 1, 73), (5, 73, 2, 41), (5, -9, 5, -9)],
+    );
+}
+
+#[test]
+fn failing_conditional_division_keeps_the_old_destination() {
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = machine(Update::Divide, policy);
+        // First run the same instruction successfully on turn two.
+        let args = [6, 13, 2].map(Value::from_i64);
+        let result = vm.execute_function_with_args(ENTRY, &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(3));
+
+        // Turn zero reaches the division but exits before its store.
+        // The failing VM frame must still contain this invocation's seed.
+        let args = [6, 73, 0].map(Value::from_i64);
+        assert!(matches!(
+            vm.execute_function_with_args(ENTRY, &args),
+            Err(InterpreterError::DivisionByZero)
+        ));
+        assert_eq!(vm.state.get_reg(OUTPUT).try_as_i64(), Some(73));
+        assert_eq!(vm.state.get_reg(INDEX).try_as_i64(), Some(0));
+    }
+}
+
+#[test]
+fn explicit_loop_carried_input_remains_native() {
+    check(
+        Update::Increment,
+        &[(0, 73, 0, 73), (1, 73, 0, 74), (5, -9, 0, -4)],
+    );
+}
