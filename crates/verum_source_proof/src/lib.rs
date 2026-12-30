@@ -6,6 +6,7 @@
 //! The wire protocol and binder IR deliberately use the portable native checker's
 //! Rust ownership types. They are not language-runtime values or a second checker.
 pub mod finite;
+pub mod guard_intent;
 pub mod modules;
 mod profile;
 pub mod scoped;

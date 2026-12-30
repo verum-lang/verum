@@ -5136,6 +5136,7 @@ dependencies = [
  "verum_ast",
  "verum_common",
  "verum_fast_parser",
+ "verum_lexer",
  "verum_proof",
 ]
 
