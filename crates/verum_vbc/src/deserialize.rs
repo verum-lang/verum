@@ -90,6 +90,7 @@ struct ExtensionsData {
         std::collections::HashMap<String, Vec<String>>,
         u32,
     )>,
+    typed_facts: crate::typed_facts::TypedExecutionFacts,
 }
 
 /// Deserializes a VBC module from binary data.
@@ -591,6 +592,7 @@ impl<'a> Deserializer<'a> {
  // mount_aliases record in the extensions region, or empty
  // for legacy archives that predate the record.
  mount_aliases: extensions.mount_aliases,
+ typed_facts: extensions.typed_facts,
  })
  }
 
@@ -2534,6 +2536,10 @@ impl<'a> Deserializer<'a> {
          self.offset += len;
      }
  }
+ let has_typed_facts_flag = self
+     .header
+     .as_ref()
+     .is_some_and(|header| header.flags.contains(crate::format::VbcFlags::HAS_TYPED_FACTS));
  if self.header.as_ref().is_some_and(|header| header.version_minor >= 32) && self.offset < extensions_end {
      if extensions_end - self.offset < 4 {
          return Err(VbcError::eof(self.offset, 4));
@@ -2542,14 +2548,36 @@ impl<'a> Deserializer<'a> {
      if len > crate::declaration_bindings_codec::MAX_BYTES || len > extensions_end - self.offset {
          return Err(VbcError::Deserialization("declaration type bindings exceed extension bounds".into()));
      }
-     result.declaration_type_bindings = crate::declaration_bindings_codec::decode(
-         &self.data[self.offset..self.offset + len],
-         self.header.as_ref().map_or(0, |header| header.version_minor),
-     )?;
-     self.offset += len;
+     if len > 0 || !has_typed_facts_flag {
+         result.declaration_type_bindings = crate::declaration_bindings_codec::decode(
+             &self.data[self.offset..self.offset + len],
+             self.header.as_ref().map_or(0, |header| header.version_minor),
+         )?;
+         self.offset += len;
+     }
+     if has_typed_facts_flag {
+         if extensions_end - self.offset < 4 {
+             return Err(VbcError::eof(self.offset, 4));
+         }
+         let facts_len = decode_u32(self.data, &mut self.offset)? as usize;
+         if facts_len > extensions_end - self.offset {
+             return Err(VbcError::Deserialization(
+                 "typed execution facts exceed extension bounds".into(),
+             ));
+         }
+         result.typed_facts = crate::typed_facts::TypedExecutionFacts::from_bytes(
+             &self.data[self.offset..self.offset + facts_len],
+         )
+         .map_err(|e| VbcError::Deserialization(e.to_string()))?;
+         self.offset += facts_len;
+     }
      if self.offset != extensions_end {
          return Err(VbcError::Deserialization("trailing declaration type binding data".into()));
      }
+ } else if has_typed_facts_flag {
+     return Err(VbcError::Deserialization(
+         "HAS_TYPED_FACTS flag set without trailing VBTF payload".into(),
+     ));
  }
  Ok(result)
  }

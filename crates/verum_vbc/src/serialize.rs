@@ -1184,6 +1184,7 @@ impl Serializer {
             || !module.theorems.is_empty()
             || !module.discharge_receipts.is_empty();
         let has_declaration_bindings = !module.declaration_type_bindings.is_empty();
+        let has_typed_facts = !module.typed_facts.is_empty();
 
         if !has_shapes
             && !has_device_hints
@@ -1197,6 +1198,7 @@ impl Serializer {
             && !has_module_tables
             && !has_module_tables2
             && !has_declaration_bindings
+            && !has_typed_facts
         {
             // No extensions, return zeros
             return Ok((0, 0, VbcFlags::empty()));
@@ -1330,7 +1332,12 @@ impl Serializer {
         // ends right after `external_function_names`).
         //
         // Wire form: `u32 byte_len + bincode(Vec<(StringId, FunctionId)>)`.
-        if !module.mount_aliases.is_empty() || has_module_tables || has_module_tables2 || has_declaration_bindings {
+        if !module.mount_aliases.is_empty()
+            || has_module_tables
+            || has_module_tables2
+            || has_declaration_bindings
+            || has_typed_facts
+        {
             // The slot is written even when EMPTY once a further record
             // follows it: these trailing records are positional, so a reader
             // would otherwise take the next record's length prefix for this
@@ -1348,7 +1355,7 @@ impl Serializer {
         // field_id_to_name, type_field_layouts, user_function_start))`.
         // Present iff at least one of them is non-default; readers that
         // predate it simply stop at the end of the previous record.
-        if has_module_tables || has_module_tables2 || has_declaration_bindings {
+        if has_module_tables || has_module_tables2 || has_declaration_bindings || has_typed_facts {
             // Sort once before bincode's sizing and writing passes. An archive
             // member omits both program tables without traversing either.
             let mut layouts = List::new();
@@ -1378,7 +1385,7 @@ impl Serializer {
         // sets, theorems, discharge receipts. Written whenever EITHER this
         // record or the previous one has content, so the pair stays
         // positionally unambiguous.
-        if has_module_tables || has_module_tables2 || has_declaration_bindings {
+        if has_module_tables || has_module_tables2 || has_declaration_bindings || has_typed_facts {
             let payload = (
                 &module.cfg_keys,
                 &module.function_variants,
@@ -1398,6 +1405,22 @@ impl Serializer {
             let data = crate::declaration_bindings_codec::encode(&module.declaration_type_bindings)?;
             encode_u32(data.len() as u32, &mut self.output);
             self.output.extend_from_slice(&data);
+        } else if has_typed_facts {
+            // Preserve positional slot 4 (empty) ahead of slot 5 (`VBTF`).
+            encode_u32(0, &mut self.output);
+        }
+
+        // T6604: fifth trailing record — verified `VBTF` typed execution facts,
+        // gated by `VbcFlags::HAS_TYPED_FACTS` so legacy/v127 archives without
+        // the flag keep their exact wire format unchanged.
+        if has_typed_facts {
+            let data = module.typed_facts.to_bytes();
+            let len = u32::try_from(data.len()).map_err(|_| {
+                crate::error::VbcError::Serialization("typed_facts exceed u32 wire limit".into())
+            })?;
+            encode_u32(len, &mut self.output);
+            self.output.extend_from_slice(&data);
+            extra_flags |= VbcFlags::HAS_TYPED_FACTS;
         }
 
         Ok((

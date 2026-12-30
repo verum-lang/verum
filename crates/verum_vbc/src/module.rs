@@ -945,6 +945,12 @@ pub struct VbcModule {
     /// DIFFERENT entry (every cross-subtree re-export) is unmappable
     /// by fid alone.
     pub mount_aliases: Vec<(StringId, FunctionId, StringId)>,
+
+    /// Compiler-supplied, digest-bound typed execution facts (`VBTF v1`, T6604).
+    /// Carried across VBC/VEX1 wire serialization when [`VbcFlags::HAS_TYPED_FACTS`]
+    /// is set and verified fail-closed by [`crate::validate::Validator`].
+    #[serde(skip)]
+    pub typed_facts: crate::typed_facts::TypedExecutionFacts,
 }
 
 impl Default for VbcModule {
@@ -1054,6 +1060,7 @@ impl VbcModule {
             clone_method_sid: verum_common::Maybe::None,
             type_identities: Default::default(),
             mount_aliases: Vec::new(),
+            typed_facts: crate::typed_facts::TypedExecutionFacts::new(),
         }
     }
 

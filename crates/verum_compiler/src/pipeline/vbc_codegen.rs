@@ -706,6 +706,11 @@ impl<'s> CompilationPipeline<'s> {
 
         vbc_module.source_dir = Some(self.session.execution_source_dir().to_string_lossy().into_owned());
 
+        // T6604: derive verified, digest-bound TypedExecutionFacts (`VBTF v1`)
+        // on the finalized executable assembly before dispatch synthesis.
+        vbc_module.typed_facts =
+            verum_vbc::typed_facts::TypedExecutionFacts::derive_for_module(&vbc_module);
+
         // T0103 LEG-2b: this is an EXECUTION assembly (the module the
         // interpreter runs and the AOT pipeline lowers) — materialize
         // registry-intrinsic wrapper bodies for band names the ranked
@@ -779,6 +784,8 @@ impl<'s> CompilationPipeline<'s> {
                     // residue (same discipline as the source-driven
                     // path above).
                     let _ = merged.resolve_external_bands();
+                    merged.typed_facts =
+                        verum_vbc::typed_facts::TypedExecutionFacts::derive_for_module(&merged);
                     let _ = merged.synthesize_intrinsic_band_wrappers();
                     let _ = merged.resolve_protocol_dispatch();
                     trace_module_fingerprint(&merged, "merged");

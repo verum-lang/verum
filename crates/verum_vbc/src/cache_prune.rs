@@ -446,6 +446,25 @@ pub fn prune_for_interpreter_cache_with_stats(
         });
     }
 
+    // Remap surviving `typed_facts` entries and re-stamp bytecode digests.
+    if !module.typed_facts.is_empty() {
+        let mut remapped_facts = crate::typed_facts::TypedExecutionFacts::new();
+        for (&old_fid, &new_fid) in &old_to_new {
+            if let Some(orig_fact) = module.typed_facts.get(FunctionId(old_fid)) {
+                let mut f = orig_fact.clone();
+                f.function_id = FunctionId(new_fid);
+                if let Ok(digest) = crate::typed_facts::TypedExecutionFacts::function_bytecode_digest(
+                    &pruned,
+                    f.function_id,
+                ) {
+                    f.bytecode_digest = digest;
+                    let _ = remapped_facts.insert(f);
+                }
+            }
+        }
+        pruned.typed_facts = remapped_facts;
+    }
+
     pruned.strip_compile_only_metadata();
     pruned.finalize_header();
     pruned.prepare_decoded_ids();
@@ -460,6 +479,9 @@ pub fn prune_for_interpreter_cache_with_stats(
     }
     let mut contexts = ContextIds::default();
     if crate::validate::validate_for_interpreter(&pruned, &mut contexts).is_err() {
+        return None;
+    }
+    if !pruned.typed_facts.is_empty() && pruned.typed_facts.verify_against(&pruned).is_err() {
         return None;
     }
 

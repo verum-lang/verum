@@ -323,6 +323,14 @@ impl<'a> Validator<'a> {
             self.validate_bytecode();
         }
 
+        // 8. Verified typed execution facts (`VBTF v1`, T6604): fail closed on
+        // any digest, arity, or function-identity drift before admission.
+        if !self.module.typed_facts.is_empty() {
+            if let Err(err) = self.module.typed_facts.verify_against(self.module) {
+                self.errors.push(VbcError::Deserialization(err.to_string()));
+            }
+        }
+
         // Return errors
         if self.errors.is_empty() {
             Ok(())

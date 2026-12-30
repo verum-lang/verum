@@ -373,4 +373,243 @@ impl TypedExecutionFacts {
         }
         Ok(table)
     }
+
+    /// Derive conservative, digest-bound [`TypedExecutionFacts`] for every
+    /// eligible concrete function in a linked executable [`VbcModule`] (T6604).
+    ///
+    /// Purely consumes declaration-owned `FunctionDescriptor` types and
+    /// canonical VBC bytecode decoding (preserving the non-cyclic `verum_vbc`
+    /// boundary with `verum_types`). Generic, closure, generator, context-using,
+    /// intrinsic, and body-less stub functions are omitted.
+    pub fn derive_for_module(module: &VbcModule) -> Self {
+        use crate::bytecode::decode_instruction;
+        use crate::instruction::{BinaryIntOp, Instruction};
+        use crate::module::Constant;
+        use crate::types::{Mutability, TypeRef};
+
+        fn classify_type_ref(ty: &TypeRef) -> (ValueRep, OwnershipFact) {
+            match ty {
+                TypeRef::Concrete(id) if *id == TypeId::INT => {
+                    (ValueRep::UnboxedI64, OwnershipFact::UniqueOwned)
+                }
+                TypeRef::Concrete(id) if *id == TypeId::FLOAT => {
+                    (ValueRep::UnboxedF64, OwnershipFact::UniqueOwned)
+                }
+                TypeRef::Concrete(id) if *id == TypeId::BOOL => {
+                    (ValueRep::UnboxedBool, OwnershipFact::UniqueOwned)
+                }
+                TypeRef::Concrete(id) if *id == TypeId::UNIT => {
+                    (ValueRep::TaggedValue, OwnershipFact::UniqueOwned)
+                }
+                TypeRef::Concrete(id) if *id == TypeId::BYTE_SLICE => {
+                    (ValueRep::ByteSliceRef, OwnershipFact::Borrowed)
+                }
+                TypeRef::Reference {
+                    inner,
+                    mutability: Mutability::Immutable,
+                    ..
+                } => match inner.as_ref() {
+                    TypeRef::Slice(elem) if matches!(elem.as_ref(), TypeRef::Concrete(id) if *id == TypeId::U8) => {
+                        (ValueRep::ByteSliceRef, OwnershipFact::Borrowed)
+                    }
+                    _ => (ValueRep::TaggedValue, OwnershipFact::Borrowed),
+                },
+                TypeRef::Reference { .. } => (ValueRep::TaggedValue, OwnershipFact::Borrowed),
+                TypeRef::Concrete(id) if id.0 >= TypeId::FIRST_USER => {
+                    (ValueRep::HeapObject(*id), OwnershipFact::Escaped)
+                }
+                _ => (ValueRep::TaggedValue, OwnershipFact::Escaped),
+            }
+        }
+
+        fn is_trivial_scalar_type(ty: &TypeRef) -> bool {
+            matches!(
+                ty,
+                TypeRef::Concrete(id)
+                    if *id == TypeId::INT
+                        || *id == TypeId::FLOAT
+                        || *id == TypeId::BOOL
+                        || *id == TypeId::UNIT
+            )
+        }
+
+        let func_count = module.functions.len();
+        let mut eligible = vec![false; func_count];
+        let mut local_pure = vec![false; func_count];
+        let mut local_may_throw = vec![true; func_count];
+        let mut direct_callees: Vec<Vec<usize>> = vec![Vec::new(); func_count];
+        let mut digests: Vec<[u8; 32]> = vec![[0u8; 32]; func_count];
+
+        for (idx, desc) in module.functions.iter().enumerate() {
+            if desc.id.0 as usize != idx
+                || desc.func_id_base != 0
+                || desc.bytecode_length == 0
+                || desc.is_generic
+                || !desc.type_params.is_empty()
+                || desc.invocation_type_params != 0
+                || desc.closure_capture_count.is_some()
+                || desc.is_generator
+                || !desc.contexts.is_empty()
+                || desc.intrinsic_name.is_some()
+            {
+                continue;
+            }
+            let start = desc.bytecode_offset as usize;
+            let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
+                continue;
+            };
+            let Some(body) = module.bytecode.get(start..end) else {
+                continue;
+            };
+            eligible[idx] = true;
+            digests[idx] = *blake3::hash(body).as_bytes();
+
+            let mut is_pure = true;
+            let mut throws = false;
+            let mut cursor = 0usize;
+            while cursor < body.len() {
+                let Ok(instr) = decode_instruction(body, &mut cursor) else {
+                    is_pure = false;
+                    throws = true;
+                    break;
+                };
+                match &instr {
+                    Instruction::Nop
+                    | Instruction::Mov { .. }
+                    | Instruction::LoadI { .. }
+                    | Instruction::LoadSmallI { .. }
+                    | Instruction::LoadF { .. }
+                    | Instruction::LoadTrue { .. }
+                    | Instruction::LoadFalse { .. }
+                    | Instruction::LoadUnit { .. }
+                    | Instruction::UnaryI { .. }
+                    | Instruction::BinaryF { .. }
+                    | Instruction::UnaryF { .. }
+                    | Instruction::Bitwise { .. }
+                    | Instruction::CmpI { .. }
+                    | Instruction::CmpF { .. }
+                    | Instruction::CvtIF { .. }
+                    | Instruction::CvtFI { .. }
+                    | Instruction::CvtBI { .. }
+                    | Instruction::Jmp { .. }
+                    | Instruction::JmpIf { .. }
+                    | Instruction::JmpNot { .. }
+                    | Instruction::JmpCmp { .. }
+                    | Instruction::Ret { .. }
+                    | Instruction::RetV => {}
+                    Instruction::BinaryI { op, .. } => {
+                        if matches!(op, BinaryIntOp::Div | BinaryIntOp::Mod) {
+                            throws = true;
+                        }
+                    }
+                    Instruction::LoadK { const_id, .. } => {
+                        match module.constants.get(*const_id as usize) {
+                            Some(Constant::Int(_) | Constant::Float(_)) => {}
+                            _ => {
+                                is_pure = false;
+                            }
+                        }
+                    }
+                    Instruction::DropTyped { type_ref, .. }
+                    | Instruction::CloneTyped { type_ref, .. } => {
+                        if !is_trivial_scalar_type(type_ref) {
+                            is_pure = false;
+                            throws = true;
+                        }
+                    }
+                    Instruction::Call { func_id, .. } => {
+                        let target = *func_id as usize;
+                        if target < func_count {
+                            direct_callees[idx].push(target);
+                        } else {
+                            is_pure = false;
+                            throws = true;
+                        }
+                    }
+                    _ => {
+                        is_pure = false;
+                        throws = true;
+                    }
+                }
+            }
+            local_pure[idx] = is_pure;
+            local_may_throw[idx] = throws;
+        }
+
+        // Fixed-point propagation: a function stays `pure_no_alloc` only if
+        // every direct callee is also `eligible && pure_no_alloc`.
+        let mut pure = local_pure;
+        let mut may_throw = local_may_throw;
+        loop {
+            let mut changed = false;
+            for idx in 0..func_count {
+                if !eligible[idx] {
+                    continue;
+                }
+                if pure[idx] {
+                    for &callee in &direct_callees[idx] {
+                        if !eligible[callee] || !pure[callee] {
+                            pure[idx] = false;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if !may_throw[idx] {
+                    for &callee in &direct_callees[idx] {
+                        if !eligible[callee] || may_throw[callee] {
+                            may_throw[idx] = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut facts = Self::new();
+        for (idx, desc) in module.functions.iter().enumerate() {
+            if !eligible[idx] {
+                continue;
+            }
+            let mut param_reps = List::with_capacity(desc.params.len());
+            let mut param_ownership = List::with_capacity(desc.params.len());
+            for (p_idx, p) in desc.params.iter().enumerate() {
+                let (mut rep, mut own) = classify_type_ref(&p.type_ref);
+                if let Some(sem_params) = &desc.semantic_params
+                    && let Some(Some(sem_ty)) = sem_params.get(p_idx)
+                {
+                    let (sem_rep, sem_own) = classify_type_ref(sem_ty);
+                    if sem_rep != rep {
+                        rep = ValueRep::TaggedValue;
+                        own = sem_own;
+                    }
+                }
+                param_reps.push(rep);
+                param_ownership.push(own);
+            }
+            let (mut return_rep, mut return_ownership) = classify_type_ref(&desc.return_type);
+            if let Some(sem_ret) = &desc.semantic_return {
+                let (sem_rep, sem_own) = classify_type_ref(sem_ret);
+                if sem_rep != return_rep {
+                    return_rep = ValueRep::TaggedValue;
+                    return_ownership = sem_own;
+                }
+            }
+            let _ = facts.insert(FunctionExecutionFact {
+                function_id: desc.id,
+                param_reps,
+                param_ownership,
+                return_rep,
+                return_ownership,
+                pure_no_alloc: pure[idx],
+                may_throw: may_throw[idx],
+                bytecode_digest: digests[idx],
+            });
+        }
+        facts
+    }
 }

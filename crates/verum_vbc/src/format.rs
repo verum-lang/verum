@@ -558,6 +558,11 @@ bitflags! {
         /// - No async runtime
         /// - Static CBGR only
         const EMBEDDED_TARGET = 0b1000_0000_0000_0000;
+
+        /// Module extensions carry a verified `VBTF` (`TypedExecutionFacts`)
+        /// trailing record (T6604). Backward-compatible with `v127` archives
+        /// whose bit 16 is zero.
+        const HAS_TYPED_FACTS = 0b1_0000_0000_0000_0000;
     }
 }
 
