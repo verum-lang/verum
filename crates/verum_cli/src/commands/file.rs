@@ -1092,7 +1092,7 @@ fn run_script_interpreted(
         && ctx.matches_entry(input)
         && let Some(deps) = script_cache_deps(&session, project.membership)
     {
-        match verum_vbc::serialize::serialize_interpreter_cache(std::sync::Arc::make_mut(&mut vbc)) {
+        match verum_vbc::serialize::serialize_pruned_interpreter_cache(std::sync::Arc::make_mut(&mut vbc)) {
             Ok(bytes) => {
                 let publish_start = observation.start_instant();
                 if let Err(e) = ctx.cache_store(c, &bytes, deps.into()) {

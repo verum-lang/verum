@@ -11,6 +11,19 @@ use crate::{
 use verum_ast::{decl::ImplItemKind, source_implementation::AssociatedImplementationSource};
 use verum_common::{List, Set, Text};
 
+/// Conservatively prune unreachable functions/types (T6605) and write a
+/// strict `VEX1` interpreter cache image. Falls back transparently to
+/// [`serialize_interpreter_cache`] whenever pruning is skipped or fails strict
+/// validation.
+pub fn serialize_pruned_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>> {
+    if let Some(mut pruned) = crate::cache_prune::prune_for_interpreter_cache(module) {
+        if let Ok(bytes) = serialize_interpreter_cache(&mut pruned) {
+            return Ok(bytes);
+        }
+    }
+    serialize_interpreter_cache(module)
+}
+
 /// Write a linked program for strict interpreter replay. Applies
 /// `strip_compile_only_metadata` to the caller's disposable module. Only
 /// the output omits unneeded inherent declarations. The executable uses

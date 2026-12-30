@@ -60,6 +60,7 @@ pub mod archive;
 pub mod associated_types;
 pub mod array_storage;
 pub mod bytecode_remap;
+pub mod cache_prune;
 pub mod cfg_key;
 pub mod callable_identity;
 pub mod linker;

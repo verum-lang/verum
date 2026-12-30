@@ -25,7 +25,7 @@ use serde::Serialize;
 use verum_common::List;
 
 mod cache;
-pub use cache::serialize_interpreter_cache;
+pub use cache::{serialize_interpreter_cache, serialize_pruned_interpreter_cache};
 
 use crate::compression::{CompressionOptions, compress};
 use crate::encoding::*;
