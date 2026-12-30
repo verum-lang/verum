@@ -1,9 +1,10 @@
 # GST V0 replay qualification
 
 Run from the Verum checkout with Python 3.11 or newer. The offline tests
-exercise the validators with wire doubles. Live checks need the GST Git
+exercise the validators with wire doubles. Live corpus checks need the GST Git
 object database and the reviewed macOS arm64 binaries. Set `GST` to the
 GST checkout and `BIN` to the directory containing the pinned executables.
+The [Linux pair check](#checking-the-linux-x86_64-gnu-pair) runs separately.
 
 ```sh
 python3 -B scripts/ci/tests/test_check_gst_replay.py
@@ -346,3 +347,40 @@ replay before accepting a saved record. Preserve the outer goal outcome
 and inner input failure separately. An incomplete transport or a caller
 deadline cannot establish a refutation. A batch can use one source process
 and up to 32 sequential native processes, each with its own deadline.
+
+## Checking the Linux x86_64 GNU pair
+
+Use a Linux x86_64 glibc runner with `readelf` and an executable temporary
+filesystem. Set `BIN` to the directory containing `verum-source-replay` and
+`verum-proof` as regular executable files. To build them from a reviewed
+checkout, set a private absolute `CARGO_TARGET_DIR` and run the following.
+
+```sh
+cargo build --locked --release -p verum_proof --features process --bin verum-proof
+cargo build --locked --release -p verum_source_proof --bin verum-source-replay
+BIN="$CARGO_TARGET_DIR/release"
+```
+
+Obtain `PIN` and `ELABORATOR` from an independent review of this Linux build.
+`PIN` names a JSON file with exactly five fields, `schema` set to
+`gst-verum-toolchain/1`, `profile` set to `verum-native/1`, `checker` set to the
+native checker identity, and `source_sha256` and `native_sha256` set to the
+respective executable digests. `ELABORATOR` is the source elaborator identity.
+Use lowercase hexadecimal for all four identities. Keep the reviewed
+revision, toolchain and lockfile digest with the approval.
+
+```sh
+python3 -B scripts/ci/tests/test_gst_linux_pair.py
+python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
+  --elaborator "$ELABORATOR" --stage "$NEW_DIR" > linux-pair.json
+```
+
+The first command checks synthetic controls only. The second checks ELF
+and host ABI, runs both workers, verifies the closed identity proof and an
+imported proof, and checks the reported limits, including Linux address
+space. It requires separate refusals for a changed term or statement,
+unsupported Int input, missing import, unavailable worker and zero deadline.
+Require exit zero and the `verum-linux-pair-smoke/1` report. Optional
+`--stage` retains the checked pair in a new directory under an existing
+writable parent. This covers the current host and these fixtures. Other
+glibc baselines, the CLI, stdlib and GST corpus need separate qualification.
