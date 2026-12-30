@@ -1,0 +1,50 @@
+// =============================================================================
+// math/frameworks/owl2_fs/count/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.owl2_fs.count — E_OWL2_UNBOUNDED_COUNT,
+// bounded count_o, count_o_unbounded (Some vs None), and assert_finite_domain.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, owl2_fs, count
+
+mount core.math.frameworks.owl2_fs.types.Individual;
+mount core.math.frameworks.owl2_fs.count.{
+    E_OWL2_UNBOUNDED_COUNT, count_o, count_o_unbounded, assert_finite_domain,
+};
+
+@derive(Clone)
+type NamedEntity is {
+    named: Bool,
+    id: Int,
+};
+
+implement Individual for NamedEntity {
+    fn is_named(self) -> Bool { self.named }
+}
+
+@test
+fn test_math_frameworks_owl2_count_o_and_unbounded() {
+    assert_eq(E_OWL2_UNBOUNDED_COUNT, "E_OWL2_UNBOUNDED_COUNT");
+
+    let domain: List<NamedEntity> = [
+        NamedEntity { named: true, id: 1 },
+        NamedEntity { named: false, id: 2 },
+        NamedEntity { named: true, id: 3 },
+        NamedEntity { named: true, id: 4 },
+    ];
+
+    let named_count = count_o(domain.clone(), |e: NamedEntity| e.is_named());
+    assert_eq(named_count, 3);
+
+    let some_res = count_o_unbounded(Maybe.Some(domain.clone()), |e: NamedEntity| e.id >= 3);
+    assert_eq(some_res.unwrap(), 2);
+
+    let none_domain: Maybe<List<NamedEntity>> = Maybe.None;
+    let none_res = count_o_unbounded(none_domain, |e: NamedEntity| e.is_named());
+    assert(none_res.is_none());
+
+    let confirmed = assert_finite_domain(Maybe.Some(domain));
+    assert_eq(confirmed.len(), 4);
+}

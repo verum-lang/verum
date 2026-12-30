@@ -1,0 +1,53 @@
+// =============================================================================
+// verify/kernel_v0/core_term/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.core_term — CoreTerm constructors
+// (type_universe, variable, universe, product, abstraction, application),
+// syntactic equality same_term, and de Bruijn substitution substitute.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, core_term
+
+mount core.verify.kernel_v0.core_term.{
+    CoreTerm, type_universe, variable, universe,
+    product, abstraction, application, same_term, substitute,
+};
+
+@test
+fn test_kernel_v0_core_term_constructors_equality_and_subst() {
+    let t0 = type_universe();
+    let u0 = universe(0);
+    let u1 = universe(1);
+    assert(same_term(&t0, &u0));
+    assert(!same_term(&t0, &u1));
+
+    let v0 = variable(0);
+    let v1 = variable(1);
+    assert(same_term(&v0, &variable(0)));
+    assert(!same_term(&v0, &v1));
+
+    // Identity lambda: λ(_: Type). Var(0)
+    let id_lam = abstraction(type_universe(), variable(0));
+    let id_pi = product(type_universe(), variable(0));
+    assert(same_term(&id_lam, &abstraction(universe(0), variable(0))));
+    assert(!same_term(&id_lam, &id_pi));
+
+    // Application: (λ(_: Type). Var(0)) Universe(1)
+    let app = application(id_lam.clone(), universe(1));
+    assert(same_term(&app, &application(abstraction(universe(0), variable(0)), universe(1))));
+
+    // Substitute index 0 with Universe(1) in Var(0) -> Universe(1)
+    let sub0 = substitute(&variable(0), 0, &universe(1)).unwrap();
+    assert(same_term(&sub0, &universe(1)));
+
+    // Substitute index 0 in Var(1) shifts down to Var(0)
+    let sub_shift = substitute(&variable(1), 0, &universe(1)).unwrap();
+    assert(same_term(&sub_shift, &variable(0)));
+
+    // Substitute under binder: (λ(_: Type). Var(1))[0 := Universe(1)] -> λ(_: Type). Universe(1)
+    let under = abstraction(type_universe(), variable(1));
+    let sub_under = substitute(&under, 0, &universe(1)).unwrap();
+    assert(same_term(&sub_under, &abstraction(type_universe(), universe(1))));
+}

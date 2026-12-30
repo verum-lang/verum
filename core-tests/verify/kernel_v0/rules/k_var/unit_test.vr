@@ -1,0 +1,29 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_var/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_var — T-Var rule via
+// introduce_var (valid shifted lookup and out-of-bounds rejection).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_var
+
+mount core.verify.kernel_v0.core_term.{universe, variable, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{extend_context, introduce_univ, term_of, type_of};
+mount core.verify.kernel_v0.rules.k_var.introduce_var;
+
+@test
+fn test_kernel_v0_rule_k_var_lookup_and_bounds() {
+    assert(introduce_var(empty(), 0).is_none());
+
+    let d_u0 = introduce_univ(empty(), 0).unwrap();
+    let ctx1 = extend_context(&empty(), &d_u0).unwrap();
+    let d_v0 = introduce_var(ctx1, 0).unwrap();
+    assert(same_term(&term_of(&d_v0).unwrap(), &variable(0)));
+    assert(same_term(&type_of(&d_v0).unwrap(), &universe(0)));
+
+    let ctx1_b = extend_context(&empty(), &d_u0).unwrap();
+    assert(introduce_var(ctx1_b, 1).is_none());
+}

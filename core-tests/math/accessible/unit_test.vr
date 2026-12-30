@@ -1,0 +1,34 @@
+// =============================================================================
+// math/accessible/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.accessible — RegularCardinal protocol witnesses
+// for ω, κ₁, κ₂ ordinal ranks.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, accessible, category
+
+mount core.math.accessible.RegularCardinal;
+
+type FiniteRankCardinal is {
+    rank: Int,
+};
+
+implement RegularCardinal for FiniteRankCardinal {
+    fn is_regular(&self) -> Bool { self.rank >= 0 }
+    fn ordinal_rank(&self) -> Int { self.rank }
+}
+
+@test
+fn test_math_accessible_regular_cardinal_protocol() {
+    let omega = FiniteRankCardinal { rank: 0 };
+    let kappa1 = FiniteRankCardinal { rank: 1 };
+    let kappa2 = FiniteRankCardinal { rank: 2 };
+
+    assert(omega.is_regular());
+    assert(kappa1.is_regular());
+    assert(kappa2.is_regular());
+    assert(omega.ordinal_rank() < kappa1.ordinal_rank());
+    assert(kappa1.ordinal_rank() < kappa2.ordinal_rank());
+}

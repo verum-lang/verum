@@ -1,0 +1,29 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_eta/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_eta — T-Eta conversion rule
+// replaying reflexivity witnesses and rejecting β-only witnesses.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_eta
+
+mount core.verify.kernel_v0.core_term.{universe, variable, type_universe, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{introduce_univ, reflexivity, beta_step, type_of};
+mount core.verify.kernel_v0.rules.k_eta.introduce_eta;
+
+@test
+fn test_kernel_v0_rule_k_eta_conversion_and_beta_rejection() {
+    let converted = introduce_eta(
+        empty(),
+        introduce_univ(empty(), 0).unwrap(),
+        reflexivity(universe(1)),
+        universe(1),
+    ).unwrap();
+    assert(same_term(&type_of(&converted).unwrap(), &universe(1)));
+
+    let beta_only = beta_step(type_universe(), variable(0), universe(1)).unwrap();
+    assert(introduce_eta(empty(), introduce_univ(empty(), 0).unwrap(), beta_only, universe(1)).is_none());
+}

@@ -1,0 +1,28 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_sub/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_sub — T-Sub universe
+// cumulativity rule (Γ ⊢ t : Universe(n) with n <= m yields Universe(m),
+// rejecting downcast m < n).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_sub
+
+mount core.verify.kernel_v0.core_term.{universe, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{introduce_univ, type_of};
+mount core.verify.kernel_v0.rules.k_sub.introduce_sub;
+
+@test
+fn test_kernel_v0_rule_k_sub_cumulativity_and_downcast_rejection() {
+    let d_same = introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 1, 1).unwrap();
+    assert(same_term(&type_of(&d_same).unwrap(), &universe(1)));
+
+    let d_lift = introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 1, 3).unwrap();
+    assert(same_term(&type_of(&d_lift).unwrap(), &universe(3)));
+
+    assert(introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 1, 0).is_none());
+    assert(introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 0, 2).is_none());
+}

@@ -1,0 +1,45 @@
+// =============================================================================
+// math/nn/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.nn — Module protocol implementation over a scalar
+// affine layer (forward, parameters, parameters_mut).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, nn
+
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type ScaleLayer is {
+    factor: Float,
+};
+
+implement Module<Float, Float> for ScaleLayer {
+    fn forward(&self, input: Float) -> Float {
+        input * self.factor
+    }
+
+    fn parameters(&self) -> List<&DynTensor<Float>> {
+        List.new()
+    }
+
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
+        List.new()
+    }
+}
+
+fn abs_diff(a: Float, b: Float) -> Float {
+    let d = a - b;
+    if d < 0.0 { -d } else { d }
+}
+
+@test
+fn test_math_nn_module_protocol_forward_and_parameters() {
+    let mut layer = ScaleLayer { factor: 2.5 };
+    assert(abs_diff(layer.forward(4.0), 10.0) < 1e-12);
+    assert(abs_diff(layer.forward(-2.0), -5.0) < 1e-12);
+    assert_eq(layer.parameters().len(), 0);
+    assert_eq(layer.parameters_mut().len(), 0);
+}

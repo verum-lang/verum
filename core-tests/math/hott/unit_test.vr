@@ -1,0 +1,32 @@
+// =============================================================================
+// math/hott/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.hott — cubical interval endpoints (i0, i1),
+// refl, sym, trans, ap, cong, concat, and identity equivalence (equiv_id).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, hott, cubical
+
+mount core.math.hott.{i0, i1, refl, sym, trans, ap, cong, concat, equiv_id, id_equiv};
+mount core.math.cubical.interval_eq;
+
+fn add_one(n: Int) -> Int { n + 1 }
+
+@test
+fn test_math_hott_endpoints_paths_and_identity_equiv() {
+    assert(interval_eq(i0, i0));
+    assert(interval_eq(i1, i1));
+    assert(!interval_eq(i0, i1));
+
+    let p = refl(42);
+    let _p_sym = sym(42, 42, p);
+    let _p_trans = trans(42, 42, 42, refl(42), refl(42));
+    let _p_concat = concat(42, 42, 42, refl(42), refl(42));
+    let _p_ap = ap(add_one, 42, 42, refl(42));
+    let _p_cong = cong(add_one, 42, 42, refl(42));
+
+    let _id1 = equiv_id<Int>();
+    let _id2 = id_equiv<Int>();
+}

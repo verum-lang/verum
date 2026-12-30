@@ -1,0 +1,29 @@
+// =============================================================================
+// math/giry/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.giry — SigmaAlgebra constructor, membership queries,
+// empty-set membership, and closure predicates.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, giry, probability
+
+mount core.math.giry.SigmaAlgebra;
+
+fn power_set_3(mask: Int) -> Bool {
+    mask >= 0 && mask < 8
+}
+
+@test
+fn test_math_giry_sigma_algebra_membership() {
+    let sigma = SigmaAlgebra.new(3, power_set_3);
+    assert(sigma.contains_empty());
+    assert(sigma.contains(0));
+    assert(sigma.contains(5));
+    assert(sigma.contains(7));
+    assert(!sigma.contains(-1));
+    assert(!sigma.contains(8));
+    assert(sigma.closed_under_complement(3));
+    assert(sigma.closed_under_countable_union(&[1, 2, 4]));
+}

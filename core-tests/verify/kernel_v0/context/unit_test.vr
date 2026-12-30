@@ -1,0 +1,22 @@
+// =============================================================================
+// verify/kernel_v0/context/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.context — Context.empty(), depth(),
+// and out-of-bounds lookup / lookup_shifted returning Maybe.None.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, context
+
+mount core.verify.kernel_v0.context.empty;
+
+@test
+fn test_kernel_v0_empty_context_depth_and_lookup() {
+    let ctx = empty();
+    assert_eq(ctx.depth(), 0);
+    assert(ctx.lookup(0).is_none());
+    assert(ctx.lookup(5).is_none());
+    assert(ctx.lookup_shifted(0).is_none());
+    assert(ctx.lookup_shifted(3).is_none());
+}

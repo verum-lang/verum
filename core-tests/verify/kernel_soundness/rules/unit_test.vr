@@ -1,0 +1,30 @@
+// =============================================================================
+// verify/kernel_soundness/rules/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_soundness.rules — rule_category projection
+// across all seven RuleCategory fragments (Structural, Cubical, Refinement,
+// Quotient, Inductive, SmtAxiom, Diakrisis).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_soundness, rules
+
+mount core.verify.kernel_soundness.judgment.KernelRule;
+mount core.verify.kernel_soundness.rules.{RuleCategory, rule_category};
+
+@test
+fn test_verify_kernel_soundness_rule_categories() {
+    assert(rule_category(KernelRule.KVar) is RuleCategory.CatStructural);
+    assert(rule_category(KernelRule.KUniv) is RuleCategory.CatStructural);
+    assert(rule_category(KernelRule.KPiForm) is RuleCategory.CatStructural);
+    assert(rule_category(KernelRule.KReflIntro) is RuleCategory.CatCubical);
+    assert(rule_category(KernelRule.KHComp) is RuleCategory.CatCubical);
+    assert(rule_category(KernelRule.KRefine) is RuleCategory.CatRefinement);
+    assert(rule_category(KernelRule.KQuotForm) is RuleCategory.CatQuotient);
+    assert(rule_category(KernelRule.KPos) is RuleCategory.CatInductive);
+    assert(rule_category(KernelRule.KSmt) is RuleCategory.CatSmtAxiom);
+    assert(rule_category(KernelRule.KFwAx) is RuleCategory.CatSmtAxiom);
+    assert(rule_category(KernelRule.KUniverseAscent) is RuleCategory.CatDiakrisis);
+    assert(rule_category(KernelRule.KSharp) is RuleCategory.CatDiakrisis);
+}

@@ -1,0 +1,33 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_beta/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_beta — T-Beta conversion rule
+// replaying reflexivity witnesses and rejecting mismatched target types.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_beta
+
+mount core.verify.kernel_v0.core_term.{universe, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{introduce_univ, reflexivity, type_of};
+mount core.verify.kernel_v0.rules.k_beta.introduce_beta;
+
+@test
+fn test_kernel_v0_rule_k_beta_conversion_and_rejection() {
+    let converted = introduce_beta(
+        empty(),
+        introduce_univ(empty(), 0).unwrap(),
+        reflexivity(universe(1)),
+        universe(1),
+    ).unwrap();
+    assert(same_term(&type_of(&converted).unwrap(), &universe(1)));
+
+    assert(introduce_beta(
+        empty(),
+        introduce_univ(empty(), 0).unwrap(),
+        reflexivity(universe(1)),
+        universe(2),
+    ).is_none());
+}

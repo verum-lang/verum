@@ -1,0 +1,52 @@
+// =============================================================================
+// math/epistemic/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.epistemic — EpistemicStatus lattice ordering
+// (rank, from_rank, label, is_active, meet, join, Eq, Ord).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, epistemic, lattice
+
+mount core.base.ordering.{Ordering};
+mount core.math.epistemic.EpistemicStatus;
+
+@test
+fn test_math_epistemic_status_lattice_and_order() {
+    let statuses: List<EpistemicStatus> = [
+        EpistemicStatus.Retracted,
+        EpistemicStatus.Interpretation,
+        EpistemicStatus.Postulate,
+        EpistemicStatus.Hypothesis,
+        EpistemicStatus.Definition,
+        EpistemicStatus.Conditional,
+        EpistemicStatus.Theorem,
+    ];
+
+    let mut i = 0;
+    while i < statuses.len() {
+        assert_eq(statuses[i].rank(), i);
+        let round = EpistemicStatus.from_rank(i).unwrap();
+        assert(round == statuses[i]);
+        i = i + 1;
+    }
+    assert(EpistemicStatus.from_rank(-1).is_none());
+    assert(EpistemicStatus.from_rank(7).is_none());
+
+    assert(!EpistemicStatus.Retracted.is_active());
+    assert(EpistemicStatus.Hypothesis.is_active());
+    assert(EpistemicStatus.Theorem.is_active());
+    assert_eq(EpistemicStatus.Theorem.label(), "Theorem");
+    assert_eq(EpistemicStatus.Retracted.label(), "Retracted");
+
+    // Lattice meet and join
+    assert(EpistemicStatus.Hypothesis.meet(&EpistemicStatus.Theorem) == EpistemicStatus.Hypothesis);
+    assert(EpistemicStatus.Hypothesis.join(&EpistemicStatus.Theorem) == EpistemicStatus.Theorem);
+    assert(EpistemicStatus.Definition.meet(&EpistemicStatus.Postulate) == EpistemicStatus.Postulate);
+    assert(EpistemicStatus.Definition.join(&EpistemicStatus.Postulate) == EpistemicStatus.Definition);
+
+    assert(EpistemicStatus.Postulate.cmp(&EpistemicStatus.Theorem) is Ordering.Less);
+    assert(EpistemicStatus.Theorem.cmp(&EpistemicStatus.Theorem) is Ordering.Equal);
+    assert(EpistemicStatus.Conditional.cmp(&EpistemicStatus.Hypothesis) is Ordering.Greater);
+}

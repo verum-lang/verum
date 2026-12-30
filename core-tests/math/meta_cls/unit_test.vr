@@ -1,0 +1,37 @@
+// =============================================================================
+// math/meta_cls/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.meta_cls — MetaClsWitness protocol saturating
+// MSFS Definition 9.1 conditions (M1)-(M5).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, meta_cls, msfs
+
+mount core.math.meta_cls.MetaClsWitness;
+
+type CanonicalMetaCls is {
+    non_gen: Bool,
+};
+
+implement MetaClsWitness for CanonicalMetaCls {
+    fn m1_locally_small_2_category(self) -> Bool { true }
+    fn m2_classification_functor_into_M_stack(self) -> Bool { true }
+    fn m3_accessible_reflection(self) -> Bool { true }
+    fn m4_non_generative(self) -> Bool { self.non_gen }
+    fn m5_S_parametrized(self) -> Bool { true }
+}
+
+@test
+fn test_math_meta_cls_witness_conditions() {
+    let ok = CanonicalMetaCls { non_gen: true };
+    assert(ok.m1_locally_small_2_category());
+    assert(ok.m2_classification_functor_into_M_stack());
+    assert(ok.m3_accessible_reflection());
+    assert(ok.m4_non_generative());
+    assert(ok.m5_S_parametrized());
+
+    let bad = CanonicalMetaCls { non_gen: false };
+    assert(!bad.m4_non_generative());
+}

@@ -1,0 +1,68 @@
+// =============================================================================
+// verify/kernel_v0/judgment/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.judgment — bidirectional CoC derivation
+// rules (introduce_univ, extend_context, introduce_var, introduce_lam,
+// introduce_sub, reflexivity, beta_step, eta_step, then_step, introduce_beta,
+// introduce_eta, introduce_pos, term_of, type_of).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, judgment
+
+mount core.verify.kernel_v0.core_term.{
+    type_universe, universe, variable, product, abstraction, application, same_term,
+};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{
+    term_of, type_of, extend_context,
+    introduce_univ, introduce_var, introduce_lam,
+    introduce_sub, introduce_pos,
+    reflexivity, beta_step, eta_step, then_step,
+    introduce_beta, introduce_eta,
+};
+
+@test
+fn test_kernel_v0_judgment_derivations_and_conversions() {
+    // T-Univ: ⊢ Type : Type1
+    let d_u0 = introduce_univ(empty(), 0).unwrap();
+    assert(same_term(&term_of(&d_u0).unwrap(), &universe(0)));
+    assert(same_term(&type_of(&d_u0).unwrap(), &universe(1)));
+
+    // Extend context: (x : Type) and T-Var
+    let ctx1 = extend_context(&empty(), &d_u0).unwrap();
+    assert_eq(ctx1.depth(), 1);
+    let d_v0 = introduce_var(ctx1, 0).unwrap();
+    assert(same_term(&term_of(&d_v0).unwrap(), &variable(0)));
+    assert(same_term(&type_of(&d_v0).unwrap(), &universe(0)));
+
+    // T-Lam-Intro: ⊢ (λ(x : Type). x) : Π(x : Type). Type
+    let id_ty = product(universe(0), universe(0));
+    let d_lam = introduce_lam(empty(), d_u0, d_v0, id_ty.clone()).unwrap();
+    assert(same_term(&type_of(&d_lam).unwrap(), &id_ty));
+    assert(same_term(&term_of(&d_lam).unwrap(), &abstraction(universe(0), variable(0))));
+
+    // T-Sub: lift Type : Type1 to Type : Type2, reject downcast
+    let d_sub = introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 1, 2).unwrap();
+    assert(same_term(&type_of(&d_sub).unwrap(), &universe(2)));
+    assert(introduce_sub(empty(), introduce_univ(empty(), 0).unwrap(), 1, 0).is_none());
+
+    // T-Beta & T-Eta with reflexivity witness
+    let d_beta = introduce_beta(empty(), introduce_univ(empty(), 0).unwrap(), reflexivity(universe(1)), universe(1)).unwrap();
+    assert(same_term(&type_of(&d_beta).unwrap(), &universe(1)));
+    let d_eta = introduce_eta(empty(), introduce_univ(empty(), 0).unwrap(), reflexivity(universe(1)), universe(1)).unwrap();
+    assert(same_term(&type_of(&d_eta).unwrap(), &universe(1)));
+
+    // Step builders & composition
+    let bstep = beta_step(type_universe(), variable(0), universe(1)).unwrap();
+    let _estep = eta_step(type_universe(), variable(0)).unwrap();
+    let redex = application(abstraction(type_universe(), variable(0)), universe(1));
+    assert(then_step(&redex, bstep, reflexivity(universe(1))).is_some());
+
+    // T-Pos: strictly positive constructor (Type -> Var(1)) succeeds
+    let ctor = product(type_universe(), variable(1));
+    let d_pos = introduce_pos(empty(), 0, [ctor]).unwrap();
+    assert(term_of(&d_pos).is_none());
+    assert(type_of(&d_pos).is_none());
+}

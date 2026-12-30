@@ -1,0 +1,22 @@
+// =============================================================================
+// verify/kernel_soundness/theorem/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_soundness.theorem — corpus_row,
+// corpus_rows (38 canonical kernel rules), and proved_rule_count.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_soundness, theorem
+
+mount core.verify.kernel_soundness.judgment.KernelRule;
+mount core.verify.kernel_soundness.theorem.{corpus_row, corpus_rows, proved_rule_count};
+
+@test
+fn test_verify_kernel_soundness_theorem_corpus_inventory() {
+    let rows = corpus_rows();
+    assert_eq(rows.len(), 38);
+    let _r = corpus_row(KernelRule.KVar);
+    let proved = proved_rule_count();
+    assert(proved >= 0 && proved <= 38);
+}

@@ -1,0 +1,26 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_univ/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_univ — T-Univ rule
+// (Γ ⊢ Universe(n) : Universe(n+1)) via introduce_univ.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_univ
+
+mount core.verify.kernel_v0.core_term.{universe, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{term_of, type_of};
+mount core.verify.kernel_v0.rules.k_univ.introduce_univ;
+
+@test
+fn test_kernel_v0_rule_k_univ_stratification() {
+    let d0 = introduce_univ(empty(), 0).unwrap();
+    assert(same_term(&term_of(&d0).unwrap(), &universe(0)));
+    assert(same_term(&type_of(&d0).unwrap(), &universe(1)));
+
+    let d3 = introduce_univ(empty(), 3).unwrap();
+    assert(same_term(&term_of(&d3).unwrap(), &universe(3)));
+    assert(same_term(&type_of(&d3).unwrap(), &universe(4)));
+}

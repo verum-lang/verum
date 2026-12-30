@@ -1,0 +1,39 @@
+// =============================================================================
+// math/infinity_category/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.infinity_category — InfinityFunctor protocol
+// preserving simplex dimension, faces, and degeneracies.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, infinity_category, simplicial
+
+mount core.math.simplicial.Simplex;
+mount core.math.infinity_category.InfinityFunctor;
+
+type ConstantInfFunctor is {};
+
+implement InfinityFunctor<Int, Int> for ConstantInfFunctor {
+    fn map_simplex(s: &Simplex) -> Simplex {
+        Simplex.at_vertex(s.dimension(), 9)
+    }
+
+    fn preserves_faces(s: &Simplex, _i: Int{>= 0}) -> Bool {
+        s.dimension() >= 0
+    }
+
+    fn preserves_degeneracies(s: &Simplex, _i: Int{>= 0}) -> Bool {
+        s.dimension() >= 0
+    }
+}
+
+@test
+fn test_math_infinity_category_infinity_functor_protocol() {
+    let s = Simplex.at_vertex(2, 1);
+    let mapped = ConstantInfFunctor.map_simplex(&s);
+    assert_eq(mapped.dimension(), 2);
+    assert(mapped.is_at_vertex(9));
+    assert(ConstantInfFunctor.preserves_faces(&s, 0));
+    assert(ConstantInfFunctor.preserves_degeneracies(&s, 0));
+}

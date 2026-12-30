@@ -1,0 +1,32 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_pi_form/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_pi_form — T-Pi-Form rule
+// (Γ ⊢ Pi(A, B) : Universe(max(n, m))) via introduce_pi_form.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_pi_form
+
+mount core.verify.kernel_v0.core_term.{universe, product, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{extend_context, introduce_univ, term_of, type_of};
+mount core.verify.kernel_v0.rules.k_pi_form.introduce_pi_form;
+
+@test
+fn test_kernel_v0_rule_k_pi_form_universe_max() {
+    let dom = introduce_univ(empty(), 0).unwrap();
+    let ctx1 = extend_context(&empty(), &dom).unwrap();
+    let cod = introduce_univ(ctx1, 1).unwrap();
+
+    let pi_d = introduce_pi_form(empty(), dom, cod, 1, 2).unwrap();
+    assert(same_term(&term_of(&pi_d).unwrap(), &product(universe(0), universe(1))));
+    assert(same_term(&type_of(&pi_d).unwrap(), &universe(2)));
+
+    // Mismatched declared level rejected
+    let dom2 = introduce_univ(empty(), 0).unwrap();
+    let ctx1_b = extend_context(&empty(), &dom2).unwrap();
+    let cod2 = introduce_univ(ctx1_b, 1).unwrap();
+    assert(introduce_pi_form(empty(), dom2, cod2, 0, 2).is_none());
+}

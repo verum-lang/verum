@@ -1,0 +1,21 @@
+// =============================================================================
+// verify/kernel_soundness/model/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_soundness.model — UniverseLevel.Prop,
+// universe_is_prop, and universe_concrete_level.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_soundness, model
+
+mount core.verify.kernel_soundness.model.{
+    UniverseLevel, universe_is_prop, universe_concrete_level,
+};
+
+@test
+fn test_verify_kernel_soundness_model_universe_levels() {
+    let prop = UniverseLevel.Prop;
+    assert(universe_is_prop(&prop));
+    assert(universe_concrete_level(&prop).is_none());
+}

@@ -1,0 +1,39 @@
+// =============================================================================
+// math/stack_model/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.stack_model — Universe κ-tower variants (Truncated,
+// Kappa1, Kappa2), universe_as_text, universe_eq, and strict order universe_lt.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, stack_model, universe
+
+mount core.math.stack_model.{
+    Universe, Truncated, Kappa1, Kappa2,
+    universe_as_text, universe_eq, universe_lt,
+};
+
+@test
+fn test_math_stack_model_universe_tower_and_order() {
+    assert_eq(universe_as_text(Truncated), "truncated");
+    assert_eq(universe_as_text(Kappa1), "κ_1");
+    assert_eq(universe_as_text(Kappa2), "κ_2");
+
+    assert(universe_eq(Truncated, Truncated));
+    assert(universe_eq(Kappa1, Kappa1));
+    assert(universe_eq(Kappa2, Kappa2));
+    assert(!universe_eq(Truncated, Kappa1));
+    assert(!universe_eq(Kappa1, Kappa2));
+
+    // Strict order: Truncated < Kappa1 < Kappa2
+    assert(universe_lt(Truncated, Kappa1));
+    assert(universe_lt(Truncated, Kappa2));
+    assert(universe_lt(Kappa1, Kappa2));
+    assert(!universe_lt(Truncated, Truncated));
+    assert(!universe_lt(Kappa1, Truncated));
+    assert(!universe_lt(Kappa1, Kappa1));
+    assert(!universe_lt(Kappa2, Truncated));
+    assert(!universe_lt(Kappa2, Kappa1));
+    assert(!universe_lt(Kappa2, Kappa2));
+}

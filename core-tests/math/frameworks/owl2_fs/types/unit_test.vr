@@ -1,0 +1,34 @@
+// =============================================================================
+// math/frameworks/owl2_fs/types/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.owl2_fs.types — Individual and
+// OwlLiteral carrier sort protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, owl2_fs, types
+
+mount core.math.frameworks.owl2_fs.types.{Individual, OwlLiteral};
+
+type BlankNode is { named: Bool };
+implement Individual for BlankNode {
+    fn is_named(self) -> Bool { self.named }
+}
+
+type XsdString is { value: Text };
+implement OwlLiteral for XsdString {
+    fn datatype_iri(self) -> Text { "xsd:string".clone() }
+    fn lexical_form(self) -> Text { self.value }
+}
+
+@test
+fn test_math_frameworks_owl2_individual_and_literal_sorts() {
+    assert(BlankNode { named: true }.is_named());
+    assert(!BlankNode { named: false }.is_named());
+
+    let lit1 = XsdString { value: "verum".clone() };
+    assert_eq(lit1.datatype_iri(), "xsd:string");
+    let lit2 = XsdString { value: "verum".clone() };
+    assert_eq(lit2.lexical_form(), "verum");
+}

@@ -1,0 +1,26 @@
+// =============================================================================
+// verify/kernel_soundness/theorems/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_soundness.theorems — lemma_status and
+// LemmaStatus classification across Proved, ModelUnavailable, and Unsupported
+// kernel rules.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_soundness, theorems
+
+mount core.verify.kernel_soundness.judgment.KernelRule;
+mount core.verify.kernel_soundness.theorems.{LemmaStatus, lemma_status};
+
+@test
+fn test_verify_kernel_soundness_theorems_status_classification() {
+    assert(lemma_status(KernelRule.KVar) is LemmaStatus.Proved);
+    assert(lemma_status(KernelRule.KUniv) is LemmaStatus.Proved);
+    assert(lemma_status(KernelRule.KRefine) is LemmaStatus.Proved);
+    assert(lemma_status(KernelRule.KReflIntro) is LemmaStatus.Proved);
+    assert(lemma_status(KernelRule.KRefineOmega) is LemmaStatus.ModelUnavailable { .. });
+    assert(lemma_status(KernelRule.KPos) is LemmaStatus.ModelUnavailable { .. });
+    assert(lemma_status(KernelRule.KHComp) is LemmaStatus.Unsupported { .. });
+    assert(lemma_status(KernelRule.KGlue) is LemmaStatus.Unsupported { .. });
+}

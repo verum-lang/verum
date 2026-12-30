@@ -1,0 +1,33 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_pos/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_pos — Berardi strict
+// positivity checker (occurs_in, is_strictly_positive, introduce_pos)
+// accepting positive inductive constructors and rejecting contravariant ones.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_pos
+
+mount core.verify.kernel_v0.core_term.{type_universe, variable, product};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.rules.k_pos.{occurs_in, is_strictly_positive, introduce_pos};
+
+@test
+fn test_kernel_v0_rule_k_pos_strict_positivity_and_contravariant_rejection() {
+    let v0 = variable(0);
+    let ty = type_universe();
+
+    assert(occurs_in(&v0, 0));
+    assert(!occurs_in(&v0, 1));
+    assert(!occurs_in(&ty, 0));
+
+    let pos_ctor = product(type_universe(), variable(1));
+    assert(is_strictly_positive(&pos_ctor, 0));
+    assert(introduce_pos(empty(), 0, [pos_ctor]).is_some());
+
+    let neg_ctor = product(variable(0), variable(1));
+    assert(!is_strictly_positive(&neg_ctor, 0));
+    assert(introduce_pos(empty(), 0, [neg_ctor]).is_none());
+}

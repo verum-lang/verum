@@ -1,0 +1,52 @@
+// =============================================================================
+// math/model_category/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.model_category — WeakEquivalenceClass,
+// CofibrationClass, and FibrationClass protocol implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, model_category, homotopy
+
+mount core.math.model_category.{
+    WeakEquivalenceClass, CofibrationClass, FibrationClass,
+};
+
+type IsoClass is {};
+
+implement WeakEquivalenceClass<Int> for IsoClass {
+    fn is_weak_equiv(f: &Int) -> Bool { *f == 0 }
+    fn two_out_of_three(f: &Int, g: &Int) -> Bool {
+        let a = *f == 0;
+        let b = *g == 0;
+        let c = (*f + *g) == 0;
+        !(a && b && !c) && !(a && c && !b) && !(b && c && !a)
+    }
+}
+
+implement CofibrationClass<Int> for IsoClass {
+    fn is_cofibration(f: &Int) -> Bool { *f >= 0 }
+    fn llp_vs_trivial_fibrations(_f: &Int, _p: &Int) -> Bool { true }
+}
+
+implement FibrationClass<Int> for IsoClass {
+    fn is_fibration(f: &Int) -> Bool { *f <= 0 }
+    fn rlp_vs_trivial_cofibrations(_f: &Int, _i: &Int) -> Bool { true }
+}
+
+@test
+fn test_math_model_category_weak_equiv_cofibration_fibration() {
+    assert(IsoClass.is_weak_equiv(&0));
+    assert(!IsoClass.is_weak_equiv(&1));
+    assert(IsoClass.two_out_of_three(&0, &0));
+    assert(IsoClass.two_out_of_three(&1, &2));
+
+    assert(IsoClass.is_cofibration(&0));
+    assert(IsoClass.is_cofibration(&3));
+    assert(!IsoClass.is_cofibration(&-1));
+
+    assert(IsoClass.is_fibration(&0));
+    assert(IsoClass.is_fibration(&-2));
+    assert(!IsoClass.is_fibration(&4));
+}

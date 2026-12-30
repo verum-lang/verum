@@ -1,0 +1,37 @@
+// =============================================================================
+// math/fibration/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.fibration — CartesianMorphism and
+// CoCartesianMorphism protocol implementations.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, fibration, category
+
+mount core.math.fibration.{CartesianMorphism, CoCartesianMorphism};
+
+type TrivialProj is {};
+
+implement CartesianMorphism<Int, Int> for TrivialProj {
+    fn is_cartesian(&self, f: &Int) -> Bool { (*f % 2) == 0 }
+    fn universal_factorisation(_f: &Int, _g: &Int) -> Bool { true }
+}
+
+implement CoCartesianMorphism<Int, Int> for TrivialProj {
+    fn is_cocartesian(&self, f: &Int) -> Bool { (*f % 2) == 0 }
+    fn universal_cofactorisation(_f: &Int, _g: &Int) -> Bool { true }
+}
+
+@test
+fn test_math_fibration_cartesian_and_cocartesian_protocols() {
+    let p = TrivialProj {};
+    assert(p.is_cartesian(&0));
+    assert(p.is_cartesian(&4));
+    assert(!p.is_cartesian(&3));
+    assert(TrivialProj.universal_factorisation(&2, &4));
+
+    assert(p.is_cocartesian(&6));
+    assert(!p.is_cocartesian(&5));
+    assert(TrivialProj.universal_cofactorisation(&2, &6));
+}

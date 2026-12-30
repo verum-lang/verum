@@ -1,0 +1,46 @@
+// =============================================================================
+// math/open_question/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.open_question — OpenQuestionStatus.OqOpen,
+// open_question_is_closed_status / open_question_is_open_status projections,
+// and OpenQuestion protocol implementation.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, open_question, msfs
+
+mount core.math.open_question.{
+    OpenQuestionStatus, OpenQuestion,
+    open_question_is_closed_status,
+    open_question_is_open_status,
+};
+
+type SampleQuestion is {
+    id: Text,
+    summary: Text,
+};
+
+implement OpenQuestion for SampleQuestion {
+    fn identifier(self) -> Text { self.id }
+    fn question_text(self) -> Text { self.summary }
+    fn status(self) -> OpenQuestionStatus { OpenQuestionStatus.OqOpen }
+    fn is_closed(self) -> Bool { false }
+    fn is_open(self) -> Bool { true }
+}
+
+@test
+fn test_math_open_question_status_and_protocol() {
+    let open = OpenQuestionStatus.OqOpen;
+    assert(!open_question_is_closed_status(open.clone()));
+    assert(open_question_is_open_status(open));
+
+    let q1 = SampleQuestion { id: "Q2".clone(), summary: "standing open question".clone() };
+    assert_eq(q1.identifier(), "Q2");
+    let q2 = SampleQuestion { id: "Q2".clone(), summary: "standing open question".clone() };
+    assert(q2.is_open());
+    let q3 = SampleQuestion { id: "Q2".clone(), summary: "standing open question".clone() };
+    assert(!q3.is_closed());
+    let q4 = SampleQuestion { id: "Q2".clone(), summary: "standing open question".clone() };
+    assert(open_question_is_open_status(q4.status()));
+}

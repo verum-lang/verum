@@ -1,0 +1,33 @@
+// =============================================================================
+// verify/kernel_v0/rules/k_lam_intro/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.rules.k_lam_intro — T-Lam-Intro rule
+// (Γ ⊢ Lam(A, body) : Pi(A, T)) and type-mismatch rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, rules, k_lam_intro
+
+mount core.verify.kernel_v0.core_term.{universe, variable, product, abstraction, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.judgment.{extend_context, introduce_univ, introduce_var, term_of, type_of};
+mount core.verify.kernel_v0.rules.k_lam_intro.introduce_lam;
+
+@test
+fn test_kernel_v0_rule_k_lam_intro_identity_and_mismatch() {
+    let dom = introduce_univ(empty(), 0).unwrap();
+    let ctx1 = extend_context(&empty(), &dom).unwrap();
+    let body = introduce_var(ctx1, 0).unwrap();
+
+    let expected = product(universe(0), universe(0));
+    let lam_d = introduce_lam(empty(), dom, body, expected.clone()).unwrap();
+    assert(same_term(&term_of(&lam_d).unwrap(), &abstraction(universe(0), variable(0))));
+    assert(same_term(&type_of(&lam_d).unwrap(), &expected));
+
+    let dom2 = introduce_univ(empty(), 0).unwrap();
+    let ctx1_b = extend_context(&empty(), &dom2).unwrap();
+    let body2 = introduce_var(ctx1_b, 0).unwrap();
+    let wrong = product(universe(0), universe(1));
+    assert(introduce_lam(empty(), dom2, body2, wrong).is_none());
+}

@@ -1,0 +1,34 @@
+// =============================================================================
+// math/frameworks/msfs/strcat/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.msfs.strcat — StrCat protocol witness
+// (categorical_level, is_locally_kappa_1_accessible, admits_pointing_construction).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, msfs, strcat
+
+mount core.math.frameworks.msfs.strcat.StrCat;
+
+type ConcreteStrCat is {
+    level: Int,
+};
+
+implement StrCat for ConcreteStrCat {
+    fn categorical_level(self) -> Int { self.level }
+    fn is_locally_kappa_1_accessible(self) -> Bool { true }
+    fn admits_pointing_construction(self) -> Bool { true }
+}
+
+@test
+fn test_math_frameworks_msfs_strcat_protocol() {
+    let s1 = ConcreteStrCat { level: 1 };
+    assert_eq(s1.categorical_level(), 1);
+    let s2 = ConcreteStrCat { level: -1 };
+    assert_eq(s2.categorical_level(), -1);
+    let s3 = ConcreteStrCat { level: 2 };
+    assert(s3.is_locally_kappa_1_accessible());
+    let s4 = ConcreteStrCat { level: 2 };
+    assert(s4.admits_pointing_construction());
+}

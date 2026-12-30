@@ -1,0 +1,49 @@
+// =============================================================================
+// math/frameworks/msfs/key_symbols/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.msfs.key_symbols — TwoCategory,
+// InfinityNCat, TwoFunctor, TwoStack, and TwoGroup carrier protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, msfs, key_symbols
+
+mount core.math.frameworks.msfs.key_symbols.{
+    TwoCategory, InfinityNCat, TwoFunctor, TwoStack, TwoGroup,
+};
+
+type SampleTwoCat is {};
+implement TwoCategory for SampleTwoCat {
+    fn is_locally_kappa_1_small(self) -> Bool { true }
+}
+
+type SampleInfCat is { level: Int };
+implement InfinityNCat for SampleInfCat {
+    fn n_level(self) -> Int { self.level }
+}
+
+type SampleTwoFunctor is {};
+implement TwoFunctor for SampleTwoFunctor {
+    fn preserves_identities(self) -> Bool { true }
+}
+
+type SampleTwoStack is {};
+implement TwoStack for SampleTwoStack {
+    fn has_gauge_quotient(self) -> Bool { true }
+}
+
+type SampleTwoGroup is {};
+implement TwoGroup for SampleTwoGroup {
+    fn is_nontrivial(self) -> Bool { true }
+}
+
+@test
+fn test_math_frameworks_msfs_key_symbols_protocols() {
+    assert(SampleTwoCat {}.is_locally_kappa_1_small());
+    assert_eq(SampleInfCat { level: 2 }.n_level(), 2);
+    assert_eq(SampleInfCat { level: -1 }.n_level(), -1);
+    assert(SampleTwoFunctor {}.preserves_identities());
+    assert(SampleTwoStack {}.has_gauge_quotient());
+    assert(SampleTwoGroup {}.is_nontrivial());
+}
