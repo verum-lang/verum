@@ -194,9 +194,13 @@ fn at(s: &InterpreterState, r: u16, index: i64) -> i64 {
 }
 
 fn snapshot(s: &InterpreterState) -> List<u64> {
+    snapshot_lists(s, [s.get_reg(Reg(5)), s.get_reg(Reg(17))])
+}
+
+fn snapshot_lists(s: &InterpreterState, lists: [Value; 2]) -> List<u64> {
     let mut values = List::new();
-    for r in [5, 17] {
-        let owner = DirectList::borrow(s, s.get_reg(Reg(r))).unwrap();
+    for list in lists {
+        let owner = DirectList::borrow(s, list).unwrap();
         for i in 0..owner.len() {
             values.push(owner.get(i as i64).unwrap().bits());
         }
@@ -205,7 +209,12 @@ fn snapshot(s: &InterpreterState) -> List<u64> {
 }
 
 fn refuse(s: &mut InterpreterState) {
-    let old = snapshot(s);
+    let owners = [s.get_reg(Reg(5)), s.get_reg(Reg(17))];
+    refuse_lists(s, owners);
+}
+
+fn refuse_lists(s: &mut InterpreterState, lists: [Value; 2]) {
+    let old = snapshot_lists(s, lists);
     #[cfg(feature = "heap_census")]
     let visits = terminal_visits(s);
     let slots = |s: &InterpreterState| {
@@ -221,7 +230,7 @@ fn refuse(s: &mut InterpreterState) {
     check_physical_new(s);
     #[cfg(feature = "heap_census")]
     assert_eq!(terminal_visits(s), visits);
-    assert_eq!(snapshot(s), old);
+    assert_eq!(snapshot_lists(s, lists), old);
     assert_eq!(slots(s), regs);
 }
 
@@ -407,6 +416,12 @@ fn call_journal(scatter: bool) -> (Interpreter, u32, Value, Value) {
 }
 
 fn call_journal_at(index: u16) -> (Interpreter, u32, Value, Value) {
+    let (mut vm, resume, short, overlaps, _) = call_journal_image(index);
+    warm_call_journal(&mut vm.state, resume);
+    (vm, resume, short, overlaps)
+}
+
+fn call_journal_image(index: u16) -> (Interpreter, u32, Value, Value, Value) {
     let (m, resume) = program(false, SLOTS, true, |_, code| {
         code[21] = I::SetE {
             arr: Reg(17),
@@ -436,12 +451,15 @@ fn call_journal_at(index: u16) -> (Interpreter, u32, Value, Value) {
     if index == 13 {
         s.set_reg(Reg(13), three);
     }
+    (vm, resume, short, overlaps, data)
+}
+
+fn warm_call_journal(s: &mut InterpreterState, resume: u32) {
     for _ in 0..4 {
         prepare(s);
         finish_call_journal(s, resume);
     }
     prepare(s);
-    (vm, resume, short, overlaps)
 }
 
 fn finish_call_journal(s: &mut InterpreterState, resume: u32) {
@@ -503,6 +521,142 @@ fn scalar_call_stores_abort_on_late_bounds_changed_target_and_earlier_descriptor
             _ => s.set_reg(Reg(17), overlaps),
         }
         refuse(s);
+    }
+}
+
+// Allocate every alternate descriptor before warming. Allocating a List
+// afterwards could consume the vacant owner slot and mask an alias failure.
+fn borrowed_call_journal(index: u16) -> (Interpreter, u32, [Value; 5]) {
+    let (mut vm, resume, _, _, data) = call_journal_image(index);
+    let s = &mut vm.state;
+    let four = Value::from_i64(4);
+    let three = Value::from_i64(3);
+    let a = words(s, TypeId::UNIT, &[5., 7., 11., 13.].map(Value::from_f64));
+    let b = words(s, TypeId::UNIT, &[1., 2., 3., 4.].map(Value::from_f64));
+    let first = words(s, TypeId::LIST, &[four, four, a]);
+    let second = words(s, TypeId::LIST, &[four, four, b]);
+    let short = words(s, TypeId::LIST, &[three, four, a]);
+    let descriptor = words(s, TypeId::LIST, &[three, three, first]);
+    let address = data.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
+    let payload = words(s, TypeId::LIST, &[four, four, Value::from_ptr(address)]);
+    warm_call_journal(s, resume);
+    (vm, resume, [first, second, short, descriptor, payload])
+}
+
+#[test]
+fn scalar_call_store_reads_a_live_older_list_and_rebinds_without_a_generation_change() {
+    let run = |closed: bool| {
+        let (mut vm, resume, [first, second, ..]) = borrowed_call_journal(4);
+        let s = &mut vm.state;
+        let clock = s.registers.get_generation_epoch(5);
+        let loan = Value::cbgr_regref(5, clock.0, false);
+        let output = s.get_reg(Reg(17));
+        s.set_reg(Reg(5), loan);
+        let mut results = List::new();
+        for (input, data, expected) in [
+            (first, [5., 7., 11., 13.], [20., 24., 32., 36.]),
+            (second, [1., 2., 3., 4.], [4., 6., 8., 10.]),
+        ] {
+            prepare(s);
+            s.registers.set_absolute(5, input);
+            s.config.max_instructions = 160 + WITH_CALL;
+            if closed {
+                let elided = s.heap.stats().elided_allocs;
+                #[cfg(feature = "heap_census")]
+                let visits = terminal_visits(s);
+                step(s);
+                assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + WITH_CALL));
+                assert_eq!(s.heap.stats().elided_allocs - elided, 6);
+                #[cfg(feature = "heap_census")]
+                assert_eq!(terminal_visits(s), [visits[0] + 4, visits[1]]);
+            } else {
+                s.config.max_instructions -= 1;
+                refuse_lists(s, [input, output]);
+                s.config.max_instructions = 0;
+            }
+            finish_call_journal(s, resume);
+            assert_eq!(s.get_reg(Reg(5)).bits(), loan.bits());
+            assert_eq!(s.get_reg(Reg(17)).bits(), output.bits());
+            assert_eq!(s.registers.get_absolute(5).bits(), input.bits());
+            assert_eq!(s.registers.get_generation_epoch(5), clock);
+            let words = snapshot_lists(s, [input, output]);
+            let bits = |n| Value::from_f64(n).bits();
+            assert_eq!(&words.as_slice()[..4], &data.map(bits));
+            assert_eq!(&words.as_slice()[4..], &expected.map(bits));
+            assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(expected[3]));
+            assert_eq!(s.get_reg(Reg(10)).try_as_f64(), Some(-expected[3]));
+            for i in 0..SLOTS {
+                let value = (!matches!(i, 5 | 17)).then(|| s.get_reg(Reg(i)).bits());
+                let generation = s.registers.get_generation_epoch(s.reg_base() + u32::from(i));
+                results.push((value, generation));
+            }
+        }
+        results
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn scalar_call_store_rechecks_loan_authority_extent_and_storage_before_any_write() {
+    use crate::interpreter::dispatch_table::handlers::cbgr_helpers::CBGR_NO_CHECK_GENERATION;
+    enum Loss {
+        Stale, Mutable, SameFrame, NoCheck, OutOfScope, Disabled, Nested, OutputLoan,
+        LateBounds, DescriptorAsBacking, PayloadAlias,
+    }
+    for loss in [
+        Loss::Stale, Loss::Mutable, Loss::SameFrame, Loss::NoCheck, Loss::OutOfScope,
+        Loss::Disabled,
+        Loss::Nested, Loss::OutputLoan, Loss::LateBounds, Loss::DescriptorAsBacking,
+        Loss::PayloadAlias,
+    ] {
+        // Repeatedly writing output[0] also keeps a three-word descriptor
+        // in bounds. Aliasing must independently prevent the first store.
+        let (mut vm, _, [first, _, short, descriptor, payload]) = borrowed_call_journal(7);
+        let s = &mut vm.state;
+        let generation = s.registers.get_generation(5);
+        let mut loan = Value::cbgr_regref(5, generation, false);
+        let mut input = first;
+        let mut output = s.get_reg(Reg(17));
+        s.registers.set_absolute(5, input);
+        match loss {
+            Loss::Stale => s.registers.bump_generation(5),
+            Loss::Mutable => loan = Value::cbgr_regref(5, generation, true),
+            Loss::SameFrame => {
+                let here = s.reg_base() + 18;
+                s.registers.set_absolute(here, input);
+                loan = Value::cbgr_regref(here, s.registers.get_generation(here), false);
+            }
+            Loss::NoCheck => loan = Value::cbgr_regref(5, CBGR_NO_CHECK_GENERATION, false),
+            Loss::OutOfScope => {
+                loan = Value::cbgr_regref(s.registers.top() as u32, generation, false);
+            }
+            Loss::Disabled => s.config.cbgr_enabled = false,
+            Loss::Nested => {
+                s.registers.set_absolute(7, input);
+                let inner = Value::cbgr_regref(7, s.registers.get_generation(7), false);
+                s.registers.set_absolute(5, inner);
+            }
+            Loss::OutputLoan => {
+                s.registers.set_absolute(7, output);
+                let write = Value::cbgr_regref(7, s.registers.get_generation(7), false);
+                s.set_reg(Reg(17), write);
+            }
+            Loss::LateBounds | Loss::PayloadAlias => {
+                input = if matches!(loss, Loss::LateBounds) { short } else { payload };
+                s.registers.set_absolute(5, input);
+            }
+            Loss::DescriptorAsBacking => {
+                output = descriptor;
+                s.set_reg(Reg(17), output);
+            }
+        }
+        s.set_reg(Reg(5), loan);
+        let older = |s: &InterpreterState| [5, 7].map(|r| {
+            (s.registers.get_absolute(r).bits(), s.registers.get_generation_epoch(r))
+        });
+        let before = older(s);
+        refuse_lists(s, [input, output]);
+        assert_eq!(older(s), before);
     }
 }
 

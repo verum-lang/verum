@@ -1,7 +1,7 @@
 //! Evaluate all indexed reads against private register versions. Publish
 //! only after the producer, both returns and the allocator have committed.
 use super::{
-    DirectStores, InterpreterState, Maybe, Owner, Plan, ReadRoots, Reg, VALUES, Value, ValueDef,
+    DirectStores, InterpreterState, Maybe, Plan, ReadRoots, ReadScope, Reg, VALUES, Value, ValueDef,
     cbgr_helpers, transient,
 };
 use crate::interpreter::registers::{FrameSlots, GEN_MAX, SlotSet};
@@ -11,8 +11,9 @@ const MAX_TURNS: usize = 64;
 
 impl Plan {
     // The producer and its cursor have no physical lifetime in this scope.
-    // Direct list roots and immutable field receivers in older frames are
-    // independent of that cursor. Validate actual liveness in read_roots.
+    // Reads from older frames must be immutable. read_roots validates the
+    // live generation and protects both halves of each borrowed List
+    // against stores here and in subsequent call continuations.
     pub(super) fn closed_roots<'a>(
         &self,
         state: &'a InterpreterState,
@@ -23,8 +24,7 @@ impl Plan {
             if v.is_regular_ptr() {
                 continue;
             }
-            if !matches!(owner, Owner::Field(..))
-                || !state.registers.direct_access()
+            if !state.registers.direct_access()
                 || !cbgr_helpers::is_cbgr_ref(&v)
                 || cbgr_helpers::is_cbgr_ref_mutable(v)
             {
@@ -35,7 +35,7 @@ impl Plan {
                 return None;
             }
         }
-        self.read_roots(state, base, None)
+        self.read_roots(state, base, ReadScope::Closed)
     }
 }
 

@@ -575,26 +575,27 @@ impl<'a> DirectList<'a> {
         })
     }
 
-    /// Borrow only for this block. A register loan carries no write access.
+    /// Borrow only for this preview. A register loan carries no write access.
     /// The caller must protect both the descriptor and the backing allocation,
     /// even if a second descriptor names the payload instead of the header.
+    /// Only an elided producer may omit its cursor.
     pub(super) fn borrow_frame_input(
         state: &'a InterpreterState,
         owner: Value,
-        cursor: Value,
+        cursor: verum_common::Maybe<Value>,
     ) -> Option<(Self, usize)> {
         let list = Self::borrow(state, owner)?;
         let fields = owner.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
         let descriptor = state.heap.get_object(fields)?;
         let buffer = state.heap.get_object(list.data.as_ptr().cast())?;
-        if !cursor.is_regular_ptr()
+        if cursor.is_some_and(|value| !value.is_regular_ptr())
             || descriptor.as_ptr() == buffer.as_ptr()
             || descriptor.size() as usize != 3 * size_of::<Value>()
             || !matches!(buffer.type_id(), crate::TypeId::LIST | crate::TypeId::UNIT)
         {
             return None;
         }
-        let cursor = cursor.as_ptr::<u8>().addr();
+        let cursor = cursor.map(|value| value.as_ptr::<u8>().addr());
         for object in [&descriptor, &buffer] {
             let addr = object.as_ptr().addr();
             let data = object.data_ptr().addr();
@@ -603,7 +604,7 @@ impl<'a> DirectList<'a> {
                 || state.heap.has_projections(addr)
                 || state.cbgr_mutable_ptrs.contains(&addr)
                 || state.cbgr_mutable_ptrs.contains(&data)
-                || cursor == addr || cursor == data
+                || cursor == Some(addr) || cursor == Some(data)
             {
                 return None;
             }

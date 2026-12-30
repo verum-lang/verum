@@ -112,6 +112,14 @@ struct ReadRoots<'a> {
     guarded: usize,
 }
 
+// A physical cursor may alias a list and may have reusable read receipts.
+// A closed producer has no physical cursor. Its old receiver slot contains
+// an unrelated value and must not be used to validate a borrow.
+enum ReadScope<'a> {
+    Physical(Maybe<&'a mut RepeatedReads>),
+    Closed,
+}
+
 #[derive(Default)]
 struct Plan {
     values: List<ValueDef>,
@@ -394,6 +402,7 @@ impl Plan {
         state: &'s InterpreterState,
         slot: usize,
         reference: Value,
+        scope: &ReadScope<'_>,
     ) -> Maybe<(Value, DirectList<'s>, usize)> {
         let cursor = self.cursor?;
         if self.store_owners & (1 << slot) != 0
@@ -409,7 +418,11 @@ impl Plan {
             return None;
         }
         let owner = state.registers.get_absolute(absolute);
-        let (list, backing) = DirectList::borrow_frame_input(state, owner, state.get_reg(cursor))?;
+        let physical = match scope {
+            ReadScope::Physical(_) => Some(state.get_reg(cursor)),
+            ReadScope::Closed => None,
+        };
+        let (list, backing) = DirectList::borrow_frame_input(state, owner, physical)?;
         Some((owner, list, backing))
     }
 
@@ -438,7 +451,7 @@ impl Plan {
         ready: u64,
         writes: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<()> {
-        let roots = self.read_roots(state, base, reads)?;
+        let roots = self.read_roots(state, base, ReadScope::Physical(reads))?;
         self.evaluate_bound(state, base, values, ready, writes, &roots)
     }
 
@@ -446,7 +459,7 @@ impl Plan {
         &self,
         state: &'a InterpreterState,
         base: u32,
-        mut reads: Maybe<&mut RepeatedReads>,
+        mut scope: ReadScope<'_>,
     ) -> Maybe<ReadRoots<'a>> {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
@@ -463,9 +476,9 @@ impl Plan {
                         if base != state.reg_base() {
                             return None;
                         }
-                        // Never issue a cross-turn receipt for a register loan.
-                        // Re-read its referent even if the generation is unchanged.
-                        let (owner, list, backing) = self.frame_input(state, slot, value)?;
+                        // Re-read the referent on each entry even if its
+                        // generation is unchanged. Do not cache the loan.
+                        let (owner, list, backing) = self.frame_input(state, slot, value, &scope)?;
                         fields[slot] = owner;
                         lists[slot] = Some(list);
                         sources[slot] = slot;
@@ -495,7 +508,10 @@ impl Plan {
                         state,
                         value,
                         slot,
-                        reads.as_deref_mut(),
+                        match &mut scope {
+                            ReadScope::Physical(reads) => reads.as_deref_mut(),
+                            ReadScope::Closed => None,
+                        },
                     )?);
                     slot
                 }
