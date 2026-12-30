@@ -835,3 +835,130 @@ image digest and decoded size, entry point and output for every repetition.
 Run `cargo test -p verum_vbc --lib word_poll_` for the five poll controls
 and `cargo test -p verum_vbc --test vm_exact_roots --test vm_safepoint_crossing`
 for the collection controls.
+
+## Full archive and repeated calls on VBC 2.162
+
+### Separating the register layout from method lookup (T6652, T6767)
+
+A private iterator result can require fresh registers. Reserving the
+whole free list whenever a method had used any free slot in the function
+also changed the layout of **later, unrelated loops**. M1 exposed the
+problem only after a fresh compile. Comparing builds 137 and 138 on the
+same inputs, only two application bodies changed, `Density7.from_cholesky`
+and `tariff.main`. An additional 5,570,065 logical instructions per
+invocation matched the new Unit writes counted over the loop trips.
+One indexed loop lost coverage of 3,360,000 turns. Per additional entry,
+30,012 pairs of array headers and storage, plus one variant, remained
+in the VM. This accounts for the full increase of 60,025 objects and
+17,527,040 bytes. The extra 490,000 Range publications on the second
+entry all retired. Counting publications alone blamed the wrong sites.
+
+The register allocator now bounds this *layout heuristic* at the
+preceding unconditional transfer or end of a protected region. The
+whole-path checks still apply to ownership. For a record returned to
+the root, the VM queries the actual receiving slot's loan history.
+The ordinary collision mask remains conservative where exact information
+is unavailable. The tests exercise two distinct slots sharing a bit
+and a real loan of the destination, in linked and wire execution.
+
+A second experiment fixed the image and measured **declared instance**
+cache misses on large routes. `Text.split` and `Maybe.unwrap_or` mapped
+to one primary position. Paired slots in the same capacity reduced
+38,678 misses to 37 for 1,808,735 queries and 37 keys on build 137's
+image. Both runs executed 59,031,764 logical instructions and produced
+identical output. A separate six-pair comparison with the same build
+138 image and just the cache change gave a median CPU change of
+−0.54% with three wins. The miss count is reproducible. These timings
+do not establish a throughput gain or explain the full CLI regression.
+
+In build 139 (`098ec41e3`), M1 again executed 349,193,557 of
+554,018,650 logical instructions in closed loops on entry one.
+Nested observer returns could also rejoin a producer on a backedge.
+Counting 909,997 such transitions as additional instructions would
+double-count work. Two of the loops with calls still accounted for
+980,000 turns outside the closed-loop path. Keeping their existing
+checked projection alive across another call was tested on the same
+images in separate processes. Across six pairs per application, the
+experimental change increased median paired execution CPU by 0.64%
+for M1, 0.40% for routes and 1.40% for outlines. It was discarded.
+A new plan must amortize validation across turns, carry versions and
+ownership through the call, and preserve the precise exit and poll
+position. More backedges alone are insufficient evidence.
+
+### Detecting a leak outside the object heap (T6780)
+
+There are two distinct budgets. The VM object heap includes headers and
+storage. Per-thread value tables can acquire entries even when every
+managed object allocated by a call has already retired. Both the used
+entry count and reserved bytes matter. Neither budget is process RSS.
+
+In build 139 routes retained the same objects after every call, but the
+wide-integer table grew from 38,700 entries to 308,249 in eight calls.
+Each extra call added 38,507 entries. On this input there are 19,321
+records and 135 groups. A group of size *n* accounts for *2n − 1*
+successful probes. The old index calculation added the distance to the
+**full** hash before masking, and even adding zero could allocate an
+integer outside the inline range. A distance of one at the maximum
+signed integer also risked overflowing before applying the mask.
+
+Build 140 (`71628895b`) passes the full hash unchanged to the probe.
+Only the address calculation uses `((hash & mask) + hit) & mask`.
+The bucket and successful distance are bounded by the power-of-two
+capacity. The key equality check still distinguishes full collisions.
+The regression constructs the table before freezing both integer
+budgets, then performs 64 rounds for each of two wide hashes, including
+the signed maximum. It checks wraparound, a missing key and the same
+low bits with a different full hash in source and decoded execution.
+Restoring the old expression fails on an additional eight-byte request.
+
+
+### Memory versus throughput (T6369, T6516, T6534, T6761, T6767)
+
+Build 140 used the default macOS arm64 release profile, a fresh 587-module
+archive, 53,881 functions, and VBC 2.162. The packaged CLI was 348,901,792
+bytes. The following numbers are from the execution probe on the verified
+CLI-produced images, after returning from each of eight calls in a single
+VM. The four counters stayed at the first return's values. The process
+benchmarks used the packaged CLI with no census logging.
+
+| Workload | Live objects | Heap bytes | Wide integers | Reserved integer bytes |
+|---|---:|---:|---:|---:|
+| Eight-file UHM M1 | 115 | 16,853 | 6 | 64 |
+| Large routes | 897 | 51,285 | 193 | 2,048 |
+| 129 documents | 895 | 51,135 | 1 | 32 |
+
+The separate all-slices and KMP controls now return 236,544 and 7,680
+correct answers respectively across 256 calls each without growth. The
+broader memory goal remains open. A protocol workload retains two
+40-byte `Some` objects per call from `Range.next` in `Map.drop` (16
+published, 14 retired). A separate search retains 37 objects and 2,674
+bytes per call, with another CBGR record each time. Both balances repeat
+on builds 139 and 140. A positive result on the all-slices test does
+not generalize to the second search workload.
+
+The paired CLI series alternated the two builds in six warm pairs per
+input, each in a new process. The median of pairwise changes can differ
+from the change between the two medians. The machine also ran tests
+during the series. Keep the two orderings visible.
+
+| 139 to 140 | Wall time | CPU time | Wall wins | Median AB | Median BA |
+|---|---:|---:|---:|---:|---:|
+| UHM M1 | −2.02% | −1.12% | 4/6 | +1.37% | −2.64% |
+| Large routes | +1.81% | +0.58% | 2/6 | +2.97% | −3.63% |
+| 129 documents | −1.71% | −0.92% | 4/6 | −2.68% | +4.23% |
+
+The sign of the wall-time comparison depends on execution order for
+all three. The shortest script regressed in both orders (+5.92% and
++5.81%). These timings do not justify a speedup claim. A separate UHM
+M1 comparison used five warm process launches per runtime with matching
+outputs. Median wall times were 2,447.21 ms for Verum, 1,095.04 ms for
+CPython, 628.30 ms for Node.js with JIT disabled, 55.79 ms for Node.js,
+39.77 ms for Deno, and 34.25 ms for Bun. This comparison includes
+loading, execution and shutdown. It cannot isolate dispatch cost.
+
+On the two UHM loops above, 420,000 calls to `sqrt` and 980,000
+calls to `abs` already have private numeric results. Neither loop runs
+a complete turn on the closed graph. The missing fact is whether the
+caller can retain its live cursor and outstanding loans across all
+calls and all exits of a turn, including the branch that skips a call.
+The step count alone gives no wall-time estimate for such a change.
