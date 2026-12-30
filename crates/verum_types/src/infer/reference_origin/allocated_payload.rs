@@ -2,11 +2,14 @@
 //! Caller observations supply all loans, including those in closure captures.
 //! A pointer's nominal type alone does not establish what was written to it.
 use super::{TypeChecker, unparen};
-use crate::infer::callable_properties::{MAX_SOURCE_CALL_STEPS, has_explicit_source_semantics};
+use crate::infer::callable_properties::{
+    MAX_SOURCE_CALL_STEPS, has_explicit_source_semantics, intrinsic_operation_name,
+};
 use crate::ty::{RecordReceiver, Type};
 use verum_ast::{Expr, ExprKind, FunctionBody, FunctionParamKind, Pattern, PatternKind, Span, StmtKind, VariantPatternData};
 use verum_ast::expr::TypeProperty;
 use verum_common::{List, Map, Set, Shared, Text};
+use verum_common::well_known_types::WellKnownType;
 use verum_vbc::intrinsics::{lookup_intrinsic, registry::{CodegenStrategy, InlineSequenceId}};
 
 fn binding(pattern: &Pattern) -> Option<&Text> {
@@ -24,6 +27,13 @@ fn field_input(field: &verum_ast::expr::FieldInit) -> Option<&Text> {
         Some(value) => variable(value),
         None => Some(&field.name.name),
     }
+}
+
+/// A raw store uses the typed pointer published in the handle. Shared slot
+/// initialization uses the same allocation base cast to the payload type.
+enum StoreAddress<'a> {
+    Published(&'a Text),
+    SharedBase(&'a Text),
 }
 
 // A diverging branch cannot construct another result. Check its operands as
@@ -97,7 +107,8 @@ impl TypeChecker {
         let Type::Function { params, contexts, .. } = self.type_registry.explicit_input_target(site)? else { return None };
         let [input] = params.as_slice() else { return None };
         let [parameter] = constructor.params.as_slice() else { return None };
-        if !self.declared_runtime_storage_carrier(&name)?.is_smart_pointer()
+        let carrier = self.declared_runtime_storage_carrier(&name)?;
+        if !carrier.is_smart_pointer()
             || name.rsplit_once('.')?.0 != owner.as_str()
             || !has_explicit_source_semantics(constructor) || !parameter.attributes.is_empty()
             || contexts.as_ref().is_some_and(|scope| !scope.is_empty())
@@ -114,29 +125,39 @@ impl TypeChecker {
         let ExprKind::Unsafe(write) = &unparen(expr).kind else { return None };
         let ([statement], None) = (write.stmts.as_slice(), write.expr.as_ref()) else { return None };
         let StmtKind::Expr { expr: store, .. } = &statement.kind else { return None };
-        let ExprKind::Call { func, args: operands, .. } = &store.kind else { return None };
         let ExprKind::Record { fields, base: None, .. } = &unparen(block.expr.as_deref()?).kind else { return None };
-        if !last.attributes.is_empty() || !statement.attributes.is_empty() || !matches!(func.kind, ExprKind::Path(_))
-            || operands.len() != 2 || operands.iter().any(|op| variable(op).is_none())
-        {
-            return None;
-        }
+        if !last.attributes.is_empty() || !statement.attributes.is_empty() { return None; }
         let mut budget = MAX_SOURCE_CALL_STEPS.checked_sub(prefix.len())?.checked_sub(fields.len())?;
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         let checked = self.checked_projection_owner(site, &graph, &mut budget, false)?;
-        let (operation, order) = checked.direct_slot_operation(store.span, 2)?;
-        let [destination, payload] = order.as_slice() else { return None };
-        if !operation.is_raw_pointer_store() || operands.iter().any(|op| checked.deref_adjustments.contains_key(&op.span)) {
-            return None;
-        }
-        let pointer = variable(operands.get(*destination)?)?;
-        let stored = variable(operands.get(*payload)?)?;
+        let adjusted = |value: &Expr| checked.deref_adjustments.contains_key(&value.span);
+        let (destination, stored) = match &store.kind {
+            ExprKind::Call { func, args, .. } if matches!(func.kind, ExprKind::Path(_)) && args.len() == 2 => {
+                let (operation, order) = checked.direct_slot_operation(store.span, 2)?;
+                let [pointer, payload] = order.as_slice() else { return None };
+                if !operation.is_raw_pointer_store() || args.iter().any(adjusted) { return None; }
+                (StoreAddress::Published(variable(args.get(*pointer)?)?), variable(args.get(*payload)?)?)
+            }
+            ExprKind::MetaFunction { name, args, parenthesized: true } if carrier == WellKnownType::Shared => {
+                let [_, slot, payload] = args.as_slice() else { return None };
+                let op = intrinsic_operation_name(name.as_str(), args)?;
+                let ExprKind::Cast { expr: base, .. } = &unparen(slot).kind else { return None };
+                if !matches!(lookup_intrinsic(&op)?.intrinsic.strategy,
+                    CodegenStrategy::InlineSequence(InlineSequenceId::SharedSlotInit))
+                    || adjusted(slot) || adjusted(base) || adjusted(payload) || variable(payload)? != formal
+                {
+                    return None;
+                }
+                (StoreAddress::SharedBase(variable(base)?), formal)
+            }
+            _ => return None,
+        };
         let mut names = Set::new();
         names.insert(formal.clone());
         let mut dimensions = Map::new();
         let mut metadata = Set::new();
         let mut address = None;
-        let mut typed = false;
+        let mut typed = None;
         let mut enclosed = stored == formal;
         for statement in prefix {
             if !statement.attributes.is_empty() { return None; }
@@ -171,11 +192,19 @@ impl TypeChecker {
                 ExprKind::TypeProperty { property: property @ (TypeProperty::Size | TypeProperty::Alignment), .. } => {
                     dimensions.insert(id.clone(), *property);
                 }
-                ExprKind::Cast { expr, .. } if id == pointer && variable(expr)? == address? => typed = true,
+                ExprKind::Cast { expr, .. } if typed.is_none() && variable(expr)? == address? => {
+                    match destination {
+                        StoreAddress::Published(pointer) if pointer == id => {}
+                        StoreAddress::SharedBase(base) if base == address? => {}
+                        _ => return None,
+                    }
+                    typed = Some(id);
+                }
                 _ => return None,
             }
         }
-        if !enclosed || !typed { return None; }
+        if !enclosed { return None; }
+        let pointer = typed?;
         let mut published = false;
         for field in fields {
             if !field.attributes.is_empty() { return None; }

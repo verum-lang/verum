@@ -1088,6 +1088,11 @@ fn scoped_smart_pointer_projection_retains_payload_loans() {
             let controller = Controller { owner: Shared.new(Publisher { value: reference }) };
             controller.obtain()
         }
+        fn allocated_capture(input: &Int) -> fn() {
+            let handler: fn() = move || { let value = *input; };
+            let holder = Controller { owner: Shared.new(Publisher { value: handler }) };
+            holder.obtain()
+        }
         fn forward(reference: &Int) -> &Int { read(Shared.new(Publisher { value: reference })) }
         fn callback(handler: fn()) -> fn() { read(Shared.new(Publisher { value: handler })) }
     "#)).expect("an owned result can keep an incoming loan or callable");
@@ -1101,6 +1106,11 @@ fn scoped_smart_pointer_projection_retains_payload_loans() {
     };
     reject("mount core.net.shutdown.GracefulShutdown;
         fn bad() -> &GracefulShutdown { let shutdown = GracefulShutdown.new(); &shutdown }", "shutdown");
+    reject(&format!("{shared} {}", "
+        fn bad(input: &Int) -> &Shared<Publisher<&Int>> {
+            let holder = Controller { owner: Shared.new(Publisher { value: input }) };
+            &holder.owner
+        }"), "holder");
     for body in [
         "fn bad() -> &Int {
             let local = 24;
