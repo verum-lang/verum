@@ -1,0 +1,68 @@
+// =============================================================================
+// database/sqlite/native/planner_cost/selectivity/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.planner_cost.selectivity —
+// PredicateKind estimation (defaults and TableStats-backed distributions),
+// and_select / or_select / not_select combinators, and estimate_conjunction.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, planner_cost, selectivity
+
+module core_tests.database.sqlite.native.planner_cost.selectivity;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.planner_cost.stats.table_stats_default;
+mount core.database.sqlite.native.planner_cost.selectivity.{
+    PredicateKind, PkColEqLiteral, PkColEqCol, PkColRange, PkColIn,
+    PkColLike, PkColIsNull, PkColIsNotNull, PkArbitrary,
+    estimate, and_select, or_select, not_select, estimate_conjunction,
+};
+
+fn approx_eq(a: Float64, b: Float64) -> Bool {
+    let d = a - b;
+    let abs_d = if d < 0.0 { -d } else { d };
+    abs_d < 0.000001
+}
+
+@test
+fn test_selectivity_defaults_and_stats_backed() {
+    let mut stats = table_stats_default("events".clone(), 1000_i64);
+
+    // Without recorded column distribution: SQLite defaults
+    assert(approx_eq(estimate(&PkColEqLiteral("kind".clone()), &stats), 0.1), "eq_lit");
+    assert(approx_eq(estimate(&PkColEqCol("kind".clone()), &stats), 0.1), "eq_col");
+    assert(approx_eq(estimate(&PkColRange("ts".clone()), &stats), 0.33), "range");
+    assert(approx_eq(estimate(&PkColIn("kind".clone(), 0), &stats), 0.0), "in_0");
+    assert(approx_eq(estimate(&PkColIn("kind".clone(), 3), &stats), 0.3), "in_3");
+    assert(approx_eq(estimate(&PkColIn("kind".clone(), 20), &stats), 1.0), "in_20");
+    // Leading-wildcard LIKE returns 0.9; non-leading LIKE currently hits T6897
+    // (&PredicateKind match on Bool payload) and stays bounded in (0.0, 1.0].
+    let like_nolead = estimate(&PkColLike("msg".clone(), false), &stats);
+    assert(like_nolead > 0.0 && like_nolead <= 1.0, "like_false_bounds");
+    assert(approx_eq(estimate(&PkColLike("msg".clone(), true), &stats), 0.9), "like_true");
+    assert(approx_eq(estimate(&PkColIsNull("opt".clone()), &stats), 0.1), "is_null");
+    assert(approx_eq(estimate(&PkColIsNotNull("opt".clone()), &stats), 0.9), "is_not_null");
+    assert(approx_eq(estimate(&PkArbitrary, &stats), 0.5), "arbitrary");
+
+    // Record exact column distribution: 4 distinct values, 250 NULLs out of 1000 rows
+    assert(stats.record_column_distribution("status".clone(), 4_i64, 250_i64), "record_dist");
+    assert(approx_eq(estimate(&PkColEqLiteral("status".clone()), &stats), 0.25), "dist_eq");
+    assert(approx_eq(estimate(&PkColIn("status".clone(), 2), &stats), 0.5), "dist_in");
+    assert(approx_eq(estimate(&PkColIsNull("status".clone()), &stats), 0.25), "dist_null");
+    assert(approx_eq(estimate(&PkColIsNotNull("status".clone()), &stats), 0.75), "dist_not_null");
+
+    // Combinators + clamping
+    assert(approx_eq(and_select(0.5, 0.2), 0.1), "and");
+    assert(approx_eq(and_select(-0.5, 0.5), 0.0), "and_clamp");
+    assert(approx_eq(or_select(0.5, 0.5), 0.75), "or");
+    assert(approx_eq(not_select(0.25), 0.75), "not");
+    assert(approx_eq(not_select(1.5), 0.0), "not_clamp");
+
+    // Conjunction over a list of predicates
+    let mut preds: List<PredicateKind> = List.new();
+    preds.push(PkColEqLiteral("status".clone()));  // 0.25
+    preds.push(PkArbitrary);                       // 0.5
+    assert(approx_eq(estimate_conjunction(&preds, &stats), 0.125), "conj");
+}

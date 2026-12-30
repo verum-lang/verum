@@ -1,0 +1,69 @@
+// =============================================================================
+// database/sqlite/native/backup/progress/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.backup.progress —
+// ProgressTracker snapshot lifecycle, terminal detection, non-positive elapsed
+// time guard, reread regression accounting, and single-line render formatting.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, backup, progress
+
+module core_tests.database.sqlite.native.backup.progress;
+
+mount core.database.sqlite.native.backup.state.{
+    handle_new, BeSourceClosed,
+};
+mount core.database.sqlite.native.backup.progress.{
+    tracker_new, render,
+};
+
+@test
+fn test_progress_tracker_lifecycle_and_render() {
+    let mut h = handle_new("main->dest".clone(), 100, 4096);
+    let mut tr = tracker_new(1000000000_i64);
+
+    // Initial snapshot before any pages copied (same timestamp guards /0)
+    assert(!tr.is_terminal(&h));
+    let s0 = tr.snapshot(&h, 1000000000_i64);
+    assert_eq(render(&s0), "main->dest 0%/100pp (initialised)");
+
+    // Non-monotonic timestamp (now_ns < started_ns) falls back safely
+    let s_back = tr.snapshot(&h, 500000000_i64);
+    assert_eq(render(&s_back), "main->dest 0%/100pp (initialised)");
+
+    // Mid-stream snapshot after 40 pages copied over 2 seconds
+    let _ = h.step(40);
+    assert(!tr.is_terminal(&h));
+    let s1 = tr.snapshot(&h, 3000000000_i64);
+    assert_eq(render(&s1), "main->dest 40%/100pp (streaming)");
+
+    // Concurrent write invalidates a page -> percentage rolls back by 1%
+    h.record_reread();
+    let s2 = tr.snapshot(&h, 4000000000_i64);
+    assert_eq(render(&s2), "main->dest 39%/100pp (streaming)");
+
+    // Completion reaches terminal state at 100%
+    let _ = h.step(100);
+    assert(tr.is_terminal(&h));
+    let s3 = tr.snapshot(&h, 5000000000_i64);
+    assert_eq(render(&s3), "main->dest 100%/100pp (done)");
+}
+
+@test
+fn test_progress_tracker_failed_and_empty_backups() {
+    let mut h_fail = handle_new("src->err".clone(), 20, 4096);
+    let mut tr = tracker_new(0_i64);
+    let _ = h_fail.step(5);
+    h_fail.fail(BeSourceClosed);
+    assert(tr.is_terminal(&h_fail));
+    let sf = tr.snapshot(&h_fail, 1000000000_i64);
+    assert_eq(render(&sf), "src->err 25%/20pp (failed)");
+
+    // Zero-page database renders 100%/0pp immediately
+    let h_empty = handle_new("empty->dst".clone(), 0, 4096);
+    assert(!tr.is_terminal(&h_empty));
+    let se = tr.snapshot(&h_empty, 2000000000_i64);
+    assert_eq(render(&se), "empty->dst 100%/0pp (initialised)");
+}

@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/planner_cost/join_order/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.planner_cost.join_order —
+// greedy and dp_choose empty-relation boundary behavior.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, planner_cost, join_order
+
+module core_tests.database.sqlite.native.planner_cost.join_order;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.planner_cost.join_order.{
+    Relation, PlanJoinPair, JoinPlan, DpResult, greedy, dp_choose,
+};
+
+@test
+fn test_join_order_empty_relations() {
+    let empty: List<Relation> = List.new();
+    let _g: JoinPlan = greedy(&empty, |_: Int, _: Int| -> PlanJoinPair { loop {} });
+    let _d: DpResult = dp_choose(&empty, |_: Int, _: Int| -> PlanJoinPair { loop {} });
+}

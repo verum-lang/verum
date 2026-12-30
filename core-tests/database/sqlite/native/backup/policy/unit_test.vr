@@ -1,0 +1,68 @@
+// =============================================================================
+// database/sqlite/native/backup/policy/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.backup.policy —
+// ThrottlePolicy implementations: Unlimited, Bounded (incl. clamping),
+// and AdaptiveLoad EMA backoff + sleep capping + quiet recovery.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, backup, policy
+
+module core_tests.database.sqlite.native.backup.policy;
+
+mount core.database.sqlite.native.backup.policy.{
+    ThrottlePolicy, unlimited, bounded, adaptive_load,
+};
+
+fn policy_name<P: ThrottlePolicy>(p: &P) -> Text { p.name() }
+fn policy_next_pages<P: ThrottlePolicy>(p: &mut P) -> Int { p.pages_for_next_step() }
+fn policy_sleep<P: ThrottlePolicy>(p: &P) -> Int64 { p.sleep_ns() }
+fn policy_observe<P: ThrottlePolicy>(p: &mut P, n: Int) { p.observe_source_writes(n); }
+
+@test
+fn test_unlimited_bounded_and_adaptive_load_policies() {
+    let mut u = unlimited();
+    assert_eq(policy_name(&u), "unlimited");
+    assert_eq(policy_next_pages(&mut u), 0x7fffffff);
+    assert_eq(policy_sleep(&u), 0_i64);
+    policy_observe(&mut u, 500);
+    assert_eq(policy_sleep(&u), 0_i64);
+
+    // Bounded with normal values and clamped non-positive inputs
+    let mut b = bounded(64, 5_000_000_i64);
+    assert_eq(policy_name(&b), "bounded");
+    assert_eq(policy_next_pages(&mut b), 64);
+    assert_eq(policy_sleep(&b), 5_000_000_i64);
+
+    let mut b_clamped = bounded(0, -100_i64);
+    assert_eq(policy_next_pages(&mut b_clamped), 1);
+    assert_eq(policy_sleep(&b_clamped), 0_i64);
+
+    // AdaptiveLoad backs off under heavy writes and recovers when quiet
+    let mut a = adaptive_load(16, 1_000_000_i64, 8);
+    assert_eq(policy_name(&a), "adaptive_load");
+    assert_eq(policy_sleep(&a), 1_000_000_i64);
+
+    // Push EMA past threshold (>= 8) -> pages halve and sleep doubles
+    policy_observe(&mut a, 100);
+    assert(policy_sleep(&a) > 1_000_000_i64);
+
+    // Sustained bursts cap sleep at 1_000_000_000 ns (1 second)
+    let mut i: Int = 0;
+    while i < 15 {
+        policy_observe(&mut a, 1000);
+        i = i + 1;
+    }
+    assert_eq(policy_sleep(&a), 1_000_000_000_i64);
+
+    // Quiet steps decay EMA and restore base_pages / base_sleep_ns
+    let mut k: Int = 0;
+    while k < 12 {
+        let _ = policy_next_pages(&mut a);
+        k = k + 1;
+    }
+    assert_eq(policy_next_pages(&mut a), 16);
+    assert_eq(policy_sleep(&a), 1_000_000_i64);
+}

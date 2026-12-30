@@ -1,0 +1,66 @@
+// =============================================================================
+// database/sqlite/native/hooks_api/dispatcher/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.hooks_api.dispatcher —
+// public dispatch façade re-exporting all 8 typed hook fire_* entry points.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, hooks_api, dispatcher
+
+module core_tests.database.sqlite.native.hooks_api.dispatcher;
+
+mount core.prelude.*;
+mount core.database.sqlite.native.ext.hooks.{
+    CdAllow, AdAllow,
+    AaSelect, AaTransaction, AaPragma,
+    TeStmt, TeRow, TeClose,
+};
+mount core.database.sqlite.native.hooks_api.op.{UoInsert, UoDelete};
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.hooks_api.callback_registry.hook_callbacks_new;
+mount core.database.sqlite.native.hooks_api.dispatcher.{
+    fire_commit_hook,
+    fire_rollback_hook,
+    fire_update_hook,
+    fire_pre_update_hook,
+    fire_authorizer,
+    fire_busy_handler,
+    fire_progress_handler,
+    fire_trace_hook,
+};
+
+@test
+fn test_dispatcher_reexports_all_eight_fire_entrypoints() {
+    let mut reg = hook_callbacks_new();
+
+    let db = "main".clone();
+    let tbl = "orders".clone();
+    let rows_before: List<Register> = List.new();
+    let rows_after: List<Register> = List.new();
+    let act_sel = AaSelect;
+    let act_tx = AaTransaction;
+    let act_pragma = AaPragma("journal_mode".clone());
+    let ev_stmt = TeStmt("COMMIT".clone());
+    let ev_row = TeRow;
+    let ev_close = TeClose;
+
+    assert(fire_commit_hook(&mut reg) is CdAllow);
+    fire_rollback_hook(&mut reg);
+
+    fire_update_hook(&mut reg, UoInsert, "main".clone(), "orders".clone(), 1_i64);
+    fire_update_hook(&mut reg, UoDelete, "main".clone(), "orders".clone(), 1_i64);
+    fire_pre_update_hook(&mut reg, UoDelete, &db, &tbl, &rows_before, &rows_after);
+
+    assert(fire_authorizer(&mut reg, &act_sel) is AdAllow);
+    assert(fire_authorizer(&mut reg, &act_tx) is AdAllow);
+    assert(fire_authorizer(&mut reg, &act_pragma) is AdAllow);
+
+    assert(!fire_busy_handler(&mut reg, 1));
+    assert(!fire_progress_handler(&mut reg));
+
+    fire_trace_hook(&mut reg, &ev_stmt);
+    fire_trace_hook(&mut reg, &ev_row);
+    fire_trace_hook(&mut reg, &ev_close);
+}

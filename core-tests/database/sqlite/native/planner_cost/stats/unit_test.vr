@@ -1,0 +1,62 @@
+// =============================================================================
+// database/sqlite/native/planner_cost/stats/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.planner_cost.stats —
+// TableStats distribution validation & updates, IndexStats stat1 selectivity,
+// and StatsRegistry table/index storage & lookup.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, planner_cost, stats
+
+module core_tests.database.sqlite.native.planner_cost.stats;
+
+mount core.database.sqlite.native.planner_cost.stats.{
+    IndexStats, index_stats_default,
+    TableStats, table_stats_default,
+    StatsRegistry, stats_registry_new,
+};
+
+@test
+fn test_table_index_stats_and_registry() {
+    let mut ts = table_stats_default("users".clone(), 100_i64);
+
+    // Valid column distribution insert and overwrite
+    assert(ts.record_column_distribution("country".clone(), 10_i64, 5_i64));
+    assert(ts.record_column_distribution("country".clone(), 20_i64, 0_i64));
+
+    // Out-of-range distinct or null counts are rejected cleanly
+    assert(!ts.record_column_distribution("bad1".clone(), -1_i64, 0_i64));
+    assert(!ts.record_column_distribution("bad2".clone(), 0_i64, -1_i64));
+    assert(!ts.record_column_distribution("bad3".clone(), 0_i64, 101_i64));
+    assert(!ts.record_column_distribution("bad4".clone(), 91_i64, 10_i64));
+
+    // IndexStats defaults
+    let idx = index_stats_default("idx_users_country".clone(), "users".clone(), 100_i64);
+    assert_eq(idx.equality_selectivity(0), 1.0);
+    assert_eq(idx.equality_selectivity(1), 1.0);
+    assert_eq(idx.estimated_rows_after_eq(1), 100.0);
+
+    let empty_idx = index_stats_default("idx_empty".clone(), "users".clone(), 0_i64);
+    assert_eq(empty_idx.equality_selectivity(1), 1.0);
+    assert_eq(empty_idx.estimated_rows_after_eq(1), 0.0);
+
+    // StatsRegistry recording & lookup
+    let mut reg = stats_registry_new();
+    assert_eq(reg.table_count(), 0);
+    assert_eq(reg.index_count(), 0);
+
+    reg.record_table(ts);
+    reg.record_index(idx);
+    reg.record_index(empty_idx);
+    reg.record_index(index_stats_default("idx_other".clone(), "orders".clone(), 50_i64));
+
+    assert_eq(reg.table_count(), 1);
+    assert_eq(reg.index_count(), 3);
+    assert(reg.table_for(&"users".clone()).is_some());
+    assert(reg.table_for(&"missing".clone()).is_none());
+    assert_eq(reg.indexes_on(&"users".clone()).len(), 2);
+    assert_eq(reg.indexes_on(&"orders".clone()).len(), 1);
+    assert_eq(reg.indexes_on(&"none".clone()).len(), 0);
+}

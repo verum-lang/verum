@@ -1,0 +1,99 @@
+// =============================================================================
+// database/sqlite/native/hooks_api/callback_registry/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.hooks_api.callback_registry —
+// empty HookCallbacks initialization, presence queries, idempotent clearers,
+// and default pass-through dispatch semantics across all 8 hook slots.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, hooks_api, callback_registry
+
+module core_tests.database.sqlite.native.hooks_api.callback_registry;
+
+mount core.prelude.*;
+mount core.database.sqlite.native.ext.hooks.{
+    CdAllow, AdAllow,
+    AaSelect, AaInsert, AaDropTable,
+    TeStmt, TeProfile, TeRow, TeClose,
+};
+mount core.database.sqlite.native.hooks_api.op.{UoInsert, UoUpdate};
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.hooks_api.callback_registry.{
+    hook_callbacks_new,
+    clear_commit_callback, clear_rollback_callback,
+    clear_update_callback, clear_pre_update_callback,
+    clear_authorizer_callback, clear_busy_callback,
+    clear_progress_callback, clear_trace_callback,
+    fire_commit_hook, fire_rollback_hook,
+    fire_update_hook, fire_pre_update_hook,
+    fire_authorizer, fire_busy_handler,
+    fire_progress_handler, fire_trace_hook,
+};
+
+@test
+fn test_empty_callback_registry_queries_and_clearers() {
+    let reg = hook_callbacks_new();
+    assert(!reg.has_commit());
+    assert(!reg.has_rollback());
+    assert(!reg.has_update());
+    assert(!reg.has_pre_update());
+    assert(!reg.has_authorizer());
+    assert(!reg.has_busy());
+    assert(!reg.has_progress());
+    assert(!reg.has_trace());
+    assert(!reg.any_installed());
+
+    // Clearing already-empty slots is idempotent and leaves default dispatch intact
+    let mut cleared = hook_callbacks_new();
+    clear_commit_callback(&mut cleared);
+    clear_rollback_callback(&mut cleared);
+    clear_update_callback(&mut cleared);
+    clear_pre_update_callback(&mut cleared);
+    clear_authorizer_callback(&mut cleared);
+    clear_busy_callback(&mut cleared);
+    clear_progress_callback(&mut cleared);
+    clear_trace_callback(&mut cleared);
+    assert(fire_commit_hook(&mut cleared) is CdAllow);
+    assert(!fire_busy_handler(&mut cleared, 0));
+    assert(!fire_progress_handler(&mut cleared));
+}
+
+@test
+fn test_default_fire_decisions_without_callbacks() {
+    let mut reg = hook_callbacks_new();
+
+    // Pre-bind borrowed inputs so every referent outlives `&mut reg`
+    let act_sel = AaSelect;
+    let act_ins = AaInsert("users".clone());
+    let act_drop = AaDropTable("users".clone());
+    let db = "main".clone();
+    let tbl = "items".clone();
+    let empty_old: List<Register> = List.new();
+    let empty_new: List<Register> = List.new();
+    let ev_stmt = TeStmt("SELECT 1".clone());
+    let ev_prof = TeProfile(250_i64);
+    let ev_row = TeRow;
+    let ev_close = TeClose;
+
+    // Commit and authorizer default to allow when uninstalled
+    assert(fire_commit_hook(&mut reg) is CdAllow);
+    assert(fire_authorizer(&mut reg, &act_sel) is AdAllow);
+    assert(fire_authorizer(&mut reg, &act_ins) is AdAllow);
+    assert(fire_authorizer(&mut reg, &act_drop) is AdAllow);
+
+    // Busy handler defaults to false (do not retry); progress defaults to false (continue)
+    assert(!fire_busy_handler(&mut reg, 0));
+    assert(!fire_busy_handler(&mut reg, 10));
+    assert(!fire_progress_handler(&mut reg));
+
+    // Notification hooks succeed as no-ops when uninstalled
+    fire_rollback_hook(&mut reg);
+    fire_update_hook(&mut reg, UoInsert, "main".clone(), "items".clone(), 7_i64);
+    fire_pre_update_hook(&mut reg, UoUpdate, &db, &tbl, &empty_old, &empty_new);
+    fire_trace_hook(&mut reg, &ev_stmt);
+    fire_trace_hook(&mut reg, &ev_prof);
+    fire_trace_hook(&mut reg, &ev_row);
+    fire_trace_hook(&mut reg, &ev_close);
+}

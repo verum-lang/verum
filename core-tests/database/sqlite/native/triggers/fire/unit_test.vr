@@ -1,0 +1,97 @@
+// =============================================================================
+// database/sqlite/native/triggers/fire/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.triggers.fire —
+// RowBinding constructors and NEW/OLD lookup (incl. OOB RNull),
+// validate_binding_for_event, and decide_fire (FdSkip vs FdRun).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, triggers, fire
+
+module core_tests.database.sqlite.native.triggers.fire;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RText,
+};
+mount core.database.sqlite.native.triggers.spec.{
+    TtAfter, TeInsert, TeDelete, TeUpdate, RbNew, RbOld, trigger_def_new,
+};
+mount core.database.sqlite.native.triggers.store.store_new;
+mount core.database.sqlite.native.triggers.fire.{
+    RowBinding, binding_new, binding_for_insert, binding_for_delete,
+    binding_for_update, validate_binding_for_event,
+    FireDecision, FdSkip, FdRun, decide_fire,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_row_binding_lookup_validation_and_fire_decision() {
+    let empty_b = binding_new();
+    assert(empty_b.lookup(&RbNew, 0) is RNull);
+    assert(empty_b.lookup(&RbOld, 0) is RNull);
+
+    // INSERT binding: NEW populated, OLD empty
+    let mut new_row: List<Register> = List.new();
+    new_row.push(RInt(1_i64));
+    new_row.push(RText("ada".clone()));
+    let b_ins = binding_for_insert(new_row);
+    assert_eq(expect_int(b_ins.lookup(&RbNew, 0)), 1_i64);
+    assert_eq(expect_text(b_ins.lookup(&RbNew, 1)), "ada");
+    assert(b_ins.lookup(&RbNew, -1) is RNull);
+    assert(b_ins.lookup(&RbNew, 5) is RNull);
+    assert(b_ins.lookup(&RbOld, 0) is RNull);
+    assert(validate_binding_for_event(&b_ins, &TeInsert));
+    assert(!validate_binding_for_event(&b_ins, &TeDelete));
+
+    // DELETE binding: OLD populated, NEW empty
+    let mut old_row: List<Register> = List.new();
+    old_row.push(RInt(9_i64));
+    let b_del = binding_for_delete(old_row);
+    assert_eq(expect_int(b_del.lookup(&RbOld, 0)), 9_i64);
+    assert(b_del.lookup(&RbNew, 0) is RNull);
+    assert(validate_binding_for_event(&b_del, &TeDelete));
+    assert(!validate_binding_for_event(&b_del, &TeInsert));
+
+    // UPDATE binding: both NEW and OLD populated
+    let mut upd_new: List<Register> = List.new();
+    upd_new.push(RInt(20_i64));
+    let mut upd_old: List<Register> = List.new();
+    upd_old.push(RInt(10_i64));
+    let b_upd = binding_for_update(upd_new, upd_old);
+    assert_eq(expect_int(b_upd.lookup(&RbNew, 0)), 20_i64);
+    assert_eq(expect_int(b_upd.lookup(&RbOld, 0)), 10_i64);
+    let cols: List<Text> = List.new();
+    assert(validate_binding_for_event(&b_upd, &TeUpdate(cols)));
+
+    // Unregistered trigger has no subprogram -> always FdSkip
+    let unbound = trigger_def_new("tr_unbound".clone(), "items".clone(), TtAfter, TeInsert);
+    assert(decide_fire(&unbound, true) is FdSkip);
+    assert(decide_fire(&unbound, false) is FdSkip);
+
+    // Registered trigger fires with its assigned subprogram ID when WHEN is truthy
+    let mut store = store_new();
+    let sub_id = store.add(unbound);
+    let matched = store.matching(&"items".clone(), &TtAfter, &TeInsert);
+    assert_eq(matched.len(), 1);
+    assert(decide_fire(&matched[0], false) is FdSkip);
+    match decide_fire(&matched[0], true) {
+        FdRun(id) => assert_eq(id, sub_id),
+        FdSkip => panic("expected FdRun"),
+    }
+}

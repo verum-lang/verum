@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/hooks_api/registration/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.hooks_api.registration —
+// EngineHookKind symbolic names and HookRegistration installed/empty predicates.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, hooks_api, registration
+
+module core_tests.database.sqlite.native.hooks_api.registration;
+
+mount core.database.sqlite.native.hooks_api.registration.{
+    EngineHookKind,
+    EhCommit, EhRollback, EhUpdate, EhPreupdate, EhWal, EhAutovacuumPages,
+    kind_name, HookRegistration, new_registration, is_installed,
+};
+
+@test
+fn test_engine_hook_kind_names_and_registration_predicates() {
+    assert_eq(kind_name(&EhCommit), "commit");
+    assert_eq(kind_name(&EhRollback), "rollback");
+    assert_eq(kind_name(&EhUpdate), "update");
+    assert_eq(kind_name(&EhPreupdate), "preupdate");
+    assert_eq(kind_name(&EhWal), "wal");
+    assert_eq(kind_name(&EhAutovacuumPages), "autovacuum-pages");
+
+    let empty = new_registration(EhCommit, "".clone(), 0_i64);
+    assert(!is_installed(&empty));
+
+    let active_pos = new_registration(EhUpdate, "audit-log".clone(), 42_i64);
+    assert(is_installed(&active_pos));
+
+    let active_neg = new_registration(EhWal, "wal-sync".clone(), -1_i64);
+    assert(is_installed(&active_neg));
+
+    let cleared = new_registration(EhAutovacuumPages, "none".clone(), 0_i64);
+    assert(!is_installed(&cleared));
+}

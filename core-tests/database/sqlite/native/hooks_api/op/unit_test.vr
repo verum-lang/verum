@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/hooks_api/op/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.hooks_api.op —
+// SQLite C-API update operation constants, numeric round-tripping, names,
+// unknown code fallback, and write classification.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, hooks_api, op
+
+module core_tests.database.sqlite.native.hooks_api.op;
+
+mount core.database.sqlite.native.hooks_api.op.{
+    UpdateOp, UoInsert, UoUpdate, UoDelete,
+    SQLITE_INSERT, SQLITE_UPDATE, SQLITE_DELETE,
+    op_numeric, op_name, from_numeric, is_write,
+};
+
+@test
+fn test_update_op_constants_names_and_roundtrip() {
+    assert_eq(SQLITE_INSERT, 18);
+    assert_eq(SQLITE_UPDATE, 23);
+    assert_eq(SQLITE_DELETE, 9);
+
+    assert_eq(op_numeric(&UoInsert), 18);
+    assert_eq(op_numeric(&UoUpdate), 23);
+    assert_eq(op_numeric(&UoDelete), 9);
+
+    assert_eq(op_name(&UoInsert), "INSERT");
+    assert_eq(op_name(&UoUpdate), "UPDATE");
+    assert_eq(op_name(&UoDelete), "DELETE");
+
+    assert(from_numeric(SQLITE_INSERT) is UoInsert);
+    assert(from_numeric(SQLITE_UPDATE) is UoUpdate);
+    assert(from_numeric(SQLITE_DELETE) is UoDelete);
+
+    // Unknown codes normalize to UoDelete
+    assert(from_numeric(0) is UoDelete);
+    assert(from_numeric(99) is UoDelete);
+    assert(from_numeric(-1) is UoDelete);
+
+    assert(is_write(&UoInsert));
+    assert(is_write(&UoUpdate));
+    assert(is_write(&UoDelete));
+}

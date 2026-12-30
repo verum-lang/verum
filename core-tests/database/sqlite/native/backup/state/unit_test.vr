@@ -1,0 +1,85 @@
+// =============================================================================
+// database/sqlite/native/backup/state/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.backup.state —
+// BackupError traits, BackupPhase transitions (Initialised -> Streaming ->
+// Done / Failed), step pacing, record_reread accounting, and terminal no-ops.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, backup, state
+
+module core_tests.database.sqlite.native.backup.state;
+
+mount core.database.sqlite.native.backup.state.{
+    BackupError, BeSourceClosed, BeTargetReadOnly, BeIoError,
+    BeSchemaChanged, BeNotEnoughSpace,
+    BackupPhase, BpInitialised, BpStreaming, BpDone, BpFailed,
+    phase_name, phase_is_terminal,
+    BackupEngineHandle, handle_new,
+};
+
+@test
+fn test_backup_error_phases_and_state_machine() {
+    // Error Eq & formatting
+    let e_closed: BackupError = BeSourceClosed;
+    let e_ro: BackupError = BeTargetReadOnly;
+    let e_io = BeIoError("disk full".clone());
+    let e_sc = BeSchemaChanged("table altered".clone());
+    let e_sp = BeNotEnoughSpace(4096_i64);
+    assert_eq(e_closed, BeSourceClosed);
+    assert_eq(e_ro, BeTargetReadOnly);
+    assert_eq(e_io, BeIoError("disk full".clone()));
+    assert_eq(e_sc, BeSchemaChanged("table altered".clone()));
+    assert_eq(e_sp, BeNotEnoughSpace(4096_i64));
+    assert(e_closed != e_ro);
+    assert(f"{e_io}".len() > 0);
+    assert(f"{e_sp}".len() > 0);
+
+    // Phase names and terminal predicate
+    assert_eq(phase_name(&BpInitialised), "initialised");
+    assert_eq(phase_name(&BpStreaming), "streaming");
+    assert_eq(phase_name(&BpDone), "done");
+    assert_eq(phase_name(&BpFailed(BeSourceClosed)), "failed");
+    assert(!phase_is_terminal(&BpInitialised));
+    assert(!phase_is_terminal(&BpStreaming));
+    assert(phase_is_terminal(&BpDone));
+    assert(phase_is_terminal(&BpFailed(BeSourceClosed)));
+
+    // Normal progression to Done with reread rollback
+    let mut h = handle_new("main->dest".clone(), 10, 4096);
+    assert(h.phase_ref() is BpInitialised);
+    assert_eq(h.pages_remaining(), 10);
+    assert_eq(h.percent_done(), 0);
+
+    // Non-positive step is a no-op
+    assert(h.step(0) is BpInitialised);
+    assert_eq(h.pages_remaining(), 10);
+
+    assert(h.step(4) is BpStreaming);
+    assert_eq(h.pages_remaining(), 6);
+    assert_eq(h.percent_done(), 40);
+
+    // Dirtied page forces reread -> remaining goes back up by 1
+    h.record_reread();
+    assert_eq(h.pages_remaining(), 7);
+    assert_eq(h.percent_done(), 30);
+
+    // Oversized step clamps cleanly to total_pages and reaches BpDone
+    assert(h.step(20) is BpDone);
+    assert_eq(h.pages_remaining(), 0);
+    assert_eq(h.percent_done(), 100);
+    assert(h.step(5) is BpDone);
+
+    // Zero-page database reports 100% done immediately
+    let z = handle_new("empty->dest".clone(), 0, 4096);
+    assert_eq(z.percent_done(), 100);
+
+    // Abort via fail() enters terminal BpFailed
+    let mut h2 = handle_new("main->fail".clone(), 8, 4096);
+    let _ = h2.step(2);
+    h2.fail(BeTargetReadOnly);
+    assert(h2.phase_ref() is BpFailed(BeTargetReadOnly));
+    assert(h2.step(4) is BpFailed(BeTargetReadOnly));
+}

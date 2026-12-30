@@ -1,0 +1,63 @@
+// =============================================================================
+// database/sqlite/native/triggers/store/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.triggers.store —
+// TriggerStore add (monotonic subprogram IDs), matching by (table, timing, event),
+// names listing, drop_named, and drop_for_table cascade removal.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, triggers, store
+
+module core_tests.database.sqlite.native.triggers.store;
+
+mount core.database.sqlite.native.triggers.spec.{
+    TtBefore, TtAfter, TeInsert, TeDelete, trigger_def_new,
+};
+mount core.database.sqlite.native.triggers.store.{
+    TriggerStore, store_new,
+};
+
+@test
+fn test_trigger_store_add_match_and_drop() {
+    let mut store = store_new();
+    assert_eq(store.count(), 0);
+    assert_eq(store.names().len(), 0);
+
+    let t1 = trigger_def_new("tr_u_ins".clone(), "users".clone(), TtAfter, TeInsert);
+    let t2 = trigger_def_new("tr_u_del".clone(), "users".clone(), TtBefore, TeDelete);
+    let t3 = trigger_def_new("tr_o_ins".clone(), "orders".clone(), TtAfter, TeInsert);
+
+    let id1 = store.add(t1);
+    let id2 = store.add(t2);
+    let id3 = store.add(t3);
+    assert_eq(id1, 1);
+    assert_eq(id2, 2);
+    assert_eq(id3, 3);
+    assert_eq(store.count(), 3);
+
+    let ns = store.names();
+    assert_eq(ns.len(), 3);
+    assert_eq(ns[0], "tr_u_ins");
+    assert_eq(ns[2], "tr_o_ins");
+
+    // Matching by (table, timing, event)
+    let u = "users".clone();
+    let o = "orders".clone();
+    assert_eq(store.matching(&u, &TtAfter, &TeInsert).len(), 1);
+    assert_eq(store.matching(&u, &TtBefore, &TeInsert).len(), 0);
+    assert_eq(store.matching(&u, &TtBefore, &TeDelete).len(), 1);
+    assert_eq(store.matching(&o, &TtAfter, &TeInsert).len(), 1);
+
+    // drop_named
+    assert(store.drop_named(&"tr_u_del".clone()));
+    assert(!store.drop_named(&"tr_u_del".clone()));
+    assert_eq(store.count(), 2);
+
+    // drop_for_table removes all triggers on that table only
+    assert_eq(store.drop_for_table(&u), 1);
+    assert_eq(store.count(), 1);
+    assert_eq(store.matching(&o, &TtAfter, &TeInsert).len(), 1);
+    assert_eq(store.drop_for_table(&u), 0);
+}

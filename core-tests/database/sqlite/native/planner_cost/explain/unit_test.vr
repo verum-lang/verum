@@ -1,0 +1,63 @@
+// =============================================================================
+// database/sqlite/native/planner_cost/explain/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.planner_cost.explain —
+// EXPLAIN QUERY PLAN detail formatters, detail_for across all AccessMethod
+// variants, and ExplainBuilder root/child tree assembly.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, planner_cost, explain
+
+module core_tests.database.sqlite.native.planner_cost.explain;
+
+mount core.database.sqlite.native.planner_cost.cost.{
+    AmFullScan, AmRowidLookup, AmIndexSeek, AmIndexRangeScan,
+    AmCoveringIndexScan, AmEphemeralScan,
+};
+mount core.database.sqlite.native.planner_cost.explain.{
+    explain_row, scan_table, search_index, search_rowid, covering_index,
+    use_temp_btree_for, correlated_subquery, list_subquery, detail_for,
+    ExplainBuilder, builder_new,
+};
+
+@test
+fn test_explain_formatters_and_builder() {
+    let tbl = "users".clone();
+    let idx = "idx_users_email".clone();
+    let ord = "ORDER BY".clone();
+
+    assert_eq(scan_table(&tbl), "SCAN TABLE users");
+    assert_eq(search_index(&tbl, &idx), "SEARCH users USING INDEX idx_users_email");
+    assert_eq(search_rowid(&tbl), "SEARCH users USING INTEGER PRIMARY KEY");
+    assert_eq(covering_index(&tbl, &idx), "SCAN users USING COVERING INDEX idx_users_email");
+    assert_eq(use_temp_btree_for(&ord), "USE TEMP B-TREE FOR ORDER BY");
+    assert_eq(correlated_subquery(), "CORRELATED SCALAR SUBQUERY");
+    assert_eq(list_subquery(), "LIST SUBQUERY");
+
+    // detail_for dispatch
+    assert_eq(detail_for(&AmFullScan, &tbl, Maybe.None), "SCAN TABLE users");
+    assert_eq(detail_for(&AmRowidLookup, &tbl, Maybe.None), "SEARCH users USING INTEGER PRIMARY KEY");
+    assert_eq(detail_for(&AmIndexSeek(1), &tbl, Maybe.Some(idx.clone())), "SEARCH users USING INDEX idx_users_email");
+    assert_eq(detail_for(&AmIndexSeek(1), &tbl, Maybe.None), "SEARCH users USING INTEGER PRIMARY KEY");
+    assert_eq(detail_for(&AmIndexRangeScan(1), &tbl, Maybe.Some(idx.clone())), "SEARCH users USING INDEX idx_users_email");
+    assert_eq(detail_for(&AmIndexRangeScan(1), &tbl, Maybe.None), "SCAN TABLE users");
+    assert_eq(detail_for(&AmCoveringIndexScan(1), &tbl, Maybe.Some(idx.clone())), "SCAN users USING COVERING INDEX idx_users_email");
+    assert_eq(detail_for(&AmCoveringIndexScan(1), &tbl, Maybe.None), "SCAN TABLE users");
+    assert_eq(detail_for(&AmEphemeralScan, &tbl, Maybe.None), "SCAN TEMP");
+
+    // ExplainRow + ExplainBuilder tree construction
+    let _r0 = explain_row(0, 0, "SCAN TABLE users".clone());
+    let mut b = builder_new();
+    assert_eq(b.row_count(), 0);
+    let root = b.add_root(scan_table(&tbl));
+    let child1 = b.add_child(root, use_temp_btree_for(&ord));
+    let child2 = b.add_child(root, list_subquery());
+    assert_eq(root, 0);
+    assert_eq(child1, 1);
+    assert_eq(child2, 2);
+    assert_eq(b.row_count(), 3);
+    let rows = b.finish();
+    assert_eq(rows.len(), 3);
+}

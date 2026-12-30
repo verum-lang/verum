@@ -1,0 +1,67 @@
+// =============================================================================
+// database/sqlite/native/planner_cost/cost/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.planner_cost.cost —
+// Cost algebra (cost_zero, cost_total, cost_combine, cost_concat, cost_less),
+// AccessMethod names, estimate_access across all 6 access paths,
+// estimate_sort_cost, and estimate_aggregate_cost.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, planner_cost, cost
+
+module core_tests.database.sqlite.native.planner_cost.cost;
+
+mount core.database.sqlite.native.planner_cost.stats.table_stats_default;
+mount core.database.sqlite.native.planner_cost.cost.{
+    Cost, cost_zero, cost_total, cost_combine, cost_concat, cost_less,
+    AccessMethod, AmFullScan, AmRowidLookup, AmIndexSeek, AmIndexRangeScan,
+    AmCoveringIndexScan, AmEphemeralScan,
+    access_name, estimate_access, estimate_sort_cost, estimate_aggregate_cost,
+};
+
+@test
+fn test_access_names_and_cost_estimates() {
+    assert_eq(access_name(&AmFullScan), "SCAN");
+    assert_eq(access_name(&AmRowidLookup), "SEARCH ROWID");
+    assert_eq(access_name(&AmIndexSeek(2)), "SEARCH USING INDEX");
+    assert_eq(access_name(&AmIndexRangeScan(1)), "SCAN USING INDEX (range)");
+    assert_eq(access_name(&AmCoveringIndexScan(1)), "SCAN USING COVERING INDEX");
+    assert_eq(access_name(&AmEphemeralScan), "SCAN TEMP");
+
+    let z = cost_zero();
+    assert_eq(cost_total(&z), 0.0);
+
+    let stats = table_stats_default("orders".clone(), 10000_i64);
+    let c_scan = estimate_access(&AmFullScan, &stats, 1.0);
+    let c_rowid = estimate_access(&AmRowidLookup, &stats, 0.0001);
+    let c_seek = estimate_access(&AmIndexSeek(1), &stats, 0.01);
+    let c_range = estimate_access(&AmIndexRangeScan(1), &stats, 0.1);
+    let c_cover = estimate_access(&AmCoveringIndexScan(1), &stats, 0.01);
+    let c_temp = estimate_access(&AmEphemeralScan, &stats, 0.1);
+
+    // Rowid lookup and covering index seek beat full table scan
+    assert(cost_less(&c_rowid, &c_scan));
+    assert(cost_less(&c_cover, &c_scan));
+    assert(cost_less(&c_seek, &c_scan));
+    assert(cost_less(&c_cover, &c_seek));
+    assert(cost_total(&c_range) > cost_total(&c_seek));
+    assert(cost_total(&c_temp) > 0.0);
+
+    // Cost combination and concatenation grow monotonically
+    let comb = cost_combine(&c_rowid, &c_seek);
+    let cat = cost_concat(&c_rowid, &c_seek);
+    assert(cost_total(&comb) > cost_total(&c_rowid));
+    assert(cost_total(&cat) > cost_total(&c_rowid));
+
+    // Sort & aggregate costs
+    assert_eq(cost_total(&estimate_sort_cost(0.0)), 0.0);
+    let sort_small = estimate_sort_cost(16.0);
+    let sort_big = estimate_sort_cost(1024.0);
+    assert(cost_less(&sort_small, &sort_big));
+
+    let agg_plain = estimate_aggregate_cost(1000.0, 0);
+    let agg_grouped = estimate_aggregate_cost(1000.0, 2);
+    assert(cost_less(&agg_plain, &agg_grouped));
+}

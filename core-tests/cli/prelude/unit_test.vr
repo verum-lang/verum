@@ -1,0 +1,100 @@
+// =============================================================================
+// core-tests/cli/prelude/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.prelude`:
+//   * Single-import wildcard ergonomics (`mount core.cli.prelude.*;`)
+//   * Builder + spec + help + error + runtime re-export surface
+//   * End-to-end `App.from_spec` + `try_run` parsing, short-circuit, and errors
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: cli, prelude
+
+module core_tests.cli.prelude;
+
+mount core.prelude.*;
+mount core.cli.prelude.*;
+
+@test
+fn test_cli_prelude_builder_help_and_runtime_dispatch() {
+    let spec: CommandSpec = AppBuilder.new("greet".to_text(), "Greeting CLI".to_text())
+        .version("1.0.0".to_text())
+        .arg(
+            ArgBuilder.new("target".to_text(), "Recipient name".to_text())
+                .completion(CompletionSource.Static(List.from(["world".to_text(), "team".to_text()])))
+                .interactive(InteractivePolicy.Never)
+                .build()
+        )
+        .flag(
+            FlagBuilder.switch("loud".to_text(), "Shout greeting".to_text())
+                .short('l')
+                .build()
+        )
+        .flag(
+            FlagBuilder.value("lang".to_text(), "Language code".to_text())
+                .arity(Arity.optional())
+                .build()
+        )
+        .group(ArgGroup.exclusive("mode".to_text(), List.from(["loud".to_text(), "lang".to_text()])))
+        .example(Example.new("greet world --loud".to_text(), "Shout hello".to_text()))
+        .build();
+
+    let help = render_help(&spec, &HelpStyle.plain());
+    assert(help.contains(&"greet"), "help_name");
+    assert(help.contains(&"--loud"), "help_flag");
+    assert(help.contains(&"Shout hello"), "help_example");
+
+    assert(Arity.AtLeast(1).is_required(), "arity_req");
+    assert(!Arity.optional().is_required(), "arity_opt");
+
+    let app = App.from_spec(spec).with_help_style(HelpStyle.plain());
+
+    // Valid invocation parses cleanly and succeeds with ExitCode.Ok (0)
+    let ok_res = app.try_run(List.from(["greet".to_text(), "world".to_text(), "--loud".to_text()]));
+    match ok_res {
+        Result.Ok(code) => assert_eq(code.code(), 0),
+        Result.Err(_) => assert(false, "ok_res_err"),
+    }
+
+    // Mutually exclusive flags in the same ArgGroup produce Result.Err
+    let conflict_res = app.try_run(List.from([
+        "greet".to_text(),
+        "world".to_text(),
+        "--loud".to_text(),
+        "--lang=fr".to_text(),
+    ]));
+    assert(conflict_res is Result.Err(_), "exclusive_conflict");
+
+    // Built-in --help and --version short-circuits succeed with code 0
+    let help_res = app.try_run(List.from(["greet".to_text(), "--help".to_text()]));
+    assert(help_res is Result.Ok(_), "help_short_circuit");
+    let ver_res = app.try_run(List.from(["greet".to_text(), "--version".to_text()]));
+    assert(ver_res is Result.Ok(_), "version_short_circuit");
+
+    // Unknown flag surfaces Result.Err(ParseError)
+    let err_res = app.try_run(List.from(["greet".to_text(), "--unknown-flag".to_text()]));
+    assert(err_res is Result.Err(_), "unknown_flag");
+}
+
+@test
+fn test_cli_prelude_exit_codes_and_diagnostics() {
+    assert_eq(ExitCode.ok().code(), 0);
+    assert_eq(ExitCode.fail().code(), 1);
+    assert_eq(ExitCode.usage().code(), 2);
+    assert_eq(ExitCode.ConfigErr.code(), 78);
+    assert_eq(ExitCode.SigInt.code(), 130);
+    assert_eq(ExitCode.Custom(7).code(), 7);
+
+    let d1 = ParseDiagnostic.DidYouMean("--loud".to_text());
+    assert(d1.to_text().contains(&"--loud"));
+    let d2 = ParseDiagnostic.Note("try --help".to_text());
+    assert(d2.to_text().contains(&"--help"));
+
+    let _cc = ColorChoice.AutoColor;
+    let _ef = ErrorFormat.HumanError;
+    let _ts = TopicSeparator.SpaceSep;
+    let _is = InvocationStyle.GitStyle;
+    let _gk = GroupKind.Exclusive;
+    let _ak = ArgKind.TextKind;
+}

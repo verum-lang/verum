@@ -1,0 +1,79 @@
+// =============================================================================
+// database/sqlite/native/triggers/spec/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.triggers.spec —
+// SqlTriggerTiming/SqlTriggerEvent names, TriggerDef builders and
+// fires_on_event column-overlap matching, and NEW/OLD RowBindingKind rules.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, triggers, spec
+
+module core_tests.database.sqlite.native.triggers.spec;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.triggers.spec.{
+    SqlTriggerTiming, TtBefore, TtAfter, TtInsteadOf,
+    SqlTriggerEvent, TeInsert, TeDelete, TeUpdate,
+    timing_name, event_name,
+    TriggerDef, trigger_def_new,
+    RowBindingKind, RbNew, RbOld,
+    row_binding_name, row_binding_available_for_event,
+};
+
+@test
+fn test_trigger_spec_matching_and_row_bindings() {
+    assert_eq(timing_name(&TtBefore), "BEFORE");
+    assert_eq(timing_name(&TtAfter), "AFTER");
+    assert_eq(timing_name(&TtInsteadOf), "INSTEAD OF");
+
+    let empty_cols: List<Text> = List.new();
+    assert_eq(event_name(&TeInsert), "INSERT");
+    assert_eq(event_name(&TeDelete), "DELETE");
+    assert_eq(event_name(&TeUpdate(empty_cols)), "UPDATE");
+
+    // INSERT trigger
+    let mut t_ins = trigger_def_new("tr_ins".clone(), "items".clone(), TtAfter, TeInsert);
+    t_ins.set_schema("main".clone());
+    t_ins.set_when("NEW.price > 0".clone());
+    t_ins.add_body_stmt("INSERT INTO audit VALUES (NEW.id)".clone());
+    assert(t_ins.fires_on_event(&TeInsert));
+    assert(!t_ins.fires_on_event(&TeDelete));
+
+    // UPDATE OF (price, qty) trigger fires only on overlapping column updates
+    let mut watch_cols: List<Text> = List.new();
+    watch_cols.push("price".clone());
+    watch_cols.push("qty".clone());
+    let t_upd = trigger_def_new("tr_upd".clone(), "items".clone(), TtBefore, TeUpdate(watch_cols));
+
+    let mut hit_cols: List<Text> = List.new();
+    hit_cols.push("qty".clone());
+    let mut miss_cols: List<Text> = List.new();
+    miss_cols.push("title".clone());
+    let no_cols: List<Text> = List.new();
+
+    assert(t_upd.fires_on_event(&TeUpdate(hit_cols)));
+    assert(!t_upd.fires_on_event(&TeUpdate(miss_cols)));
+    assert(!t_upd.fires_on_event(&TeUpdate(no_cols)));
+    assert(!t_upd.fires_on_event(&TeInsert));
+
+    // UPDATE (any column) trigger fires on any UPDATE event
+    let any_cols: List<Text> = List.new();
+    let t_upd_any = trigger_def_new("tr_upd_any".clone(), "items".clone(), TtAfter, TeUpdate(any_cols));
+    let mut one_col: List<Text> = List.new();
+    one_col.push("title".clone());
+    assert(t_upd_any.fires_on_event(&TeUpdate(one_col)));
+
+    // NEW / OLD availability by event
+    assert_eq(row_binding_name(&RbNew), "NEW");
+    assert_eq(row_binding_name(&RbOld), "OLD");
+    assert(row_binding_available_for_event(&RbNew, &TeInsert));
+    assert(!row_binding_available_for_event(&RbOld, &TeInsert));
+    assert(!row_binding_available_for_event(&RbNew, &TeDelete));
+    assert(row_binding_available_for_event(&RbOld, &TeDelete));
+    let upd_any: List<Text> = List.new();
+    assert(row_binding_available_for_event(&RbNew, &TeUpdate(upd_any)));
+    let upd_any2: List<Text> = List.new();
+    assert(row_binding_available_for_event(&RbOld, &TeUpdate(upd_any2)));
+}

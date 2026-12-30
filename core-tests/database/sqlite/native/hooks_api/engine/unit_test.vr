@@ -1,0 +1,75 @@
+// =============================================================================
+// database/sqlite/native/hooks_api/engine/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.hooks_api.engine —
+// HooksEngine slot isolation, install/replace return-previous-handle semantics,
+// uninstall via zero handle, and any_installed aggregate state across all 6 kinds.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, hooks_api, engine
+
+module core_tests.database.sqlite.native.hooks_api.engine;
+
+mount core.database.sqlite.native.hooks_api.registration.{
+    EhCommit, EhRollback, EhUpdate, EhPreupdate, EhWal, EhAutovacuumPages,
+    new_registration,
+};
+mount core.database.sqlite.native.hooks_api.engine.{
+    HooksEngine, new_engine,
+};
+
+@test
+fn test_hooks_engine_install_replace_and_clear_all_slots() {
+    let mut eng: HooksEngine = new_engine();
+    assert(!eng.any_installed());
+    assert(!eng.has_registration(EhCommit));
+    assert(!eng.has_registration(EhRollback));
+    assert(!eng.has_registration(EhUpdate));
+    assert(!eng.has_registration(EhPreupdate));
+    assert(!eng.has_registration(EhWal));
+    assert(!eng.has_registration(EhAutovacuumPages));
+
+    // Installing into empty slots returns previous handle 0 and isolates sibling slots
+    assert_eq(eng.install(new_registration(EhCommit, "c1".clone(), 101_i64)), 0_i64);
+    assert(eng.any_installed());
+    assert(eng.has_registration(EhCommit));
+    assert(!eng.has_registration(EhRollback));
+
+    assert_eq(eng.install(new_registration(EhRollback, "r1".clone(), 102_i64)), 0_i64);
+    assert_eq(eng.install(new_registration(EhUpdate, "u1".clone(), 103_i64)), 0_i64);
+    assert_eq(eng.install(new_registration(EhPreupdate, "p1".clone(), 104_i64)), 0_i64);
+    assert_eq(eng.install(new_registration(EhWal, "w1".clone(), 105_i64)), 0_i64);
+    assert_eq(eng.install(new_registration(EhAutovacuumPages, "a1".clone(), 106_i64)), 0_i64);
+
+    assert(eng.has_registration(EhRollback));
+    assert(eng.has_registration(EhUpdate));
+    assert(eng.has_registration(EhPreupdate));
+    assert(eng.has_registration(EhWal));
+    assert(eng.has_registration(EhAutovacuumPages));
+
+    // Replacing returns previous handle while preserving active state
+    assert_eq(eng.install(new_registration(EhCommit, "c2".clone(), 201_i64)), 101_i64);
+    assert_eq(eng.install(new_registration(EhUpdate, "u2".clone(), 203_i64)), 103_i64);
+    assert(eng.has_registration(EhCommit));
+    assert(eng.has_registration(EhUpdate));
+
+    // Clearing slots via handle 0 returns prior handles and clears flags
+    assert_eq(eng.install(new_registration(EhCommit, "".clone(), 0_i64)), 201_i64);
+    assert(!eng.has_registration(EhCommit));
+    assert(eng.any_installed());
+
+    assert_eq(eng.install(new_registration(EhRollback, "".clone(), 0_i64)), 102_i64);
+    assert_eq(eng.install(new_registration(EhUpdate, "".clone(), 0_i64)), 203_i64);
+    assert_eq(eng.install(new_registration(EhPreupdate, "".clone(), 0_i64)), 104_i64);
+    assert_eq(eng.install(new_registration(EhWal, "".clone(), 0_i64)), 105_i64);
+    assert(eng.any_installed());
+
+    assert_eq(eng.install(new_registration(EhAutovacuumPages, "".clone(), 0_i64)), 106_i64);
+    assert(!eng.has_registration(EhAutovacuumPages));
+    assert(!eng.any_installed());
+
+    // Clearing an already-empty slot returns 0
+    assert_eq(eng.install(new_registration(EhCommit, "".clone(), 0_i64)), 0_i64);
+}
