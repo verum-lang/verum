@@ -1,0 +1,49 @@
+// =============================================================================
+// database/postgres/transaction/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.transaction — transaction option
+// builders and BEGIN SQL clause rendering.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, transaction
+
+mount core.database.postgres.transaction.{
+    PgTxKind, PgTkReadCommitted, PgTkRepeatableRead, PgTkSerializable,
+    PgAccessMode, PgAmReadWrite, PgAmReadOnly,
+    PgDeferrable, PgDfNone, PgDfDeferrable, PgDfNotDeferrable,
+    PgTxOpts, pg_tx_opts_default,
+};
+
+@test
+fn test_postgres_tx_opts_render_sql() {
+    let def = pg_tx_opts_default();
+    assert_eq(def.render_sql(), " ISOLATION LEVEL READ COMMITTED READ WRITE");
+
+    let ser_ro_def = pg_tx_opts_default()
+        .with_isolation(PgTkSerializable)
+        .with_mode(PgAmReadOnly)
+        .with_deferrable(PgDfDeferrable);
+    assert_eq(
+        ser_ro_def.render_sql(),
+        " ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+    );
+
+    let rr_rw_nodef = pg_tx_opts_default()
+        .with_isolation(PgTkRepeatableRead)
+        .with_mode(PgAmReadWrite)
+        .with_deferrable(PgDfNotDeferrable);
+    assert_eq(
+        rr_rw_nodef.render_sql(),
+        " ISOLATION LEVEL REPEATABLE READ READ WRITE NOT DEFERRABLE",
+    );
+
+    let back_to_default = rr_rw_nodef
+        .with_isolation(PgTkReadCommitted)
+        .with_deferrable(PgDfNone);
+    assert_eq(
+        back_to_default.render_sql(),
+        " ISOLATION LEVEL READ COMMITTED READ WRITE",
+    );
+}

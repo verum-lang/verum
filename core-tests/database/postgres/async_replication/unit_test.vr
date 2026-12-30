@@ -1,0 +1,28 @@
+// =============================================================================
+// database/postgres/async_replication/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_replication — replication actor
+// tunables and ReplActorEvent terminal variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async_replication
+
+mount core.database.common.error.DbError;
+mount core.database.postgres.async_replication.{
+    DEFAULT_RECV_TIMEOUT_MS, DEFAULT_MSG_CAPACITY, DEFAULT_STATUS_CAPACITY,
+    ReplActorEvent, ReaTerminated, ReaClosed,
+};
+
+@test
+fn test_postgres_async_replication_defaults_and_events() {
+    assert_eq(DEFAULT_RECV_TIMEOUT_MS, 1_000);
+    assert_eq(DEFAULT_MSG_CAPACITY, 256);
+    assert_eq(DEFAULT_STATUS_CAPACITY, 16);
+
+    let ev_closed: ReplActorEvent = ReaClosed;
+    let ev_term: ReplActorEvent = ReaTerminated(DbError.Cancelled);
+    assert(ev_closed is ReaClosed);
+    assert(ev_term is ReaTerminated(_));
+}

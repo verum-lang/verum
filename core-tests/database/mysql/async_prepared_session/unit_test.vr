@@ -1,0 +1,12 @@
+// =============================================================================
+// core-tests/database/mysql/async_prepared_session/unit_test.vr
+// =============================================================================
+
+mount core.database.mysql.async_prepared_session.{AsyncMysqlPreparedSession};
+
+@test
+fn test_mysql_async_prepared_session_constructors() {
+    let _s1 = AsyncMysqlPreparedSession.new();
+    let _s2 = AsyncMysqlPreparedSession.with_cache_cap(16);
+    assert(true);
+}

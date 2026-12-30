@@ -1,0 +1,48 @@
+// =============================================================================
+// database/postgres/async_pgoutput_buffered/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_pgoutput_buffered — row cap
+// constant, SpillOutcome / NoSpillSink overflow policy, and BufferedChange ADT.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async_pgoutput_buffered
+
+mount core.database.common.error.DbError;
+mount core.database.postgres.async_pgoutput.PgoutputChange;
+mount core.database.postgres.async_pgoutput_buffered.{
+    DEFAULT_TX_ROW_CAP, BufferedChange, BcStreamedAbort, BcTerminated, BcClosed,
+    SpillOutcome, SoSpilled, SoDrop, SoFail, SpillSink, NoSpillSink,
+};
+
+@test
+fn test_postgres_async_pgoutput_buffered_spill_policy_and_events() {
+    assert_eq(DEFAULT_TX_ROW_CAP, 100_000);
+
+    let sink = NoSpillSink {};
+    let empty_changes: List<PgoutputChange> = List.new();
+    let outcome = sink.on_overflow(42, empty_changes, 1024);
+    assert(outcome is SoFail);
+
+    let o_spilled: SpillOutcome = SoSpilled;
+    let o_drop: SpillOutcome = SoDrop;
+    let o_fail: SpillOutcome = SoFail;
+    assert(o_spilled is SoSpilled);
+    assert(o_drop is SoDrop);
+    assert(o_fail is SoFail);
+
+    let ev_abort = BufferedChange.BcStreamedAbort { xid: 77, subtxn_xid: 88 };
+    match ev_abort {
+        BufferedChange.BcStreamedAbort { xid, subtxn_xid } => {
+            assert_eq(xid, 77);
+            assert_eq(subtxn_xid, 88);
+        }
+        _ => panic("expected BcStreamedAbort"),
+    }
+
+    let ev_term: BufferedChange = BcTerminated(DbError.Cancelled);
+    let ev_closed: BufferedChange = BcClosed;
+    assert(ev_term is BcTerminated(_));
+    assert(ev_closed is BcClosed);
+}

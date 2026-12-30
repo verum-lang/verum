@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/database/mysql/config/unit_test.vr — MysqlTlsMode & MysqlConfig
+// =============================================================================
+
+mount core.database.mysql.config.{MysqlTlsMode, MysqlConfig};
+
+@test
+fn test_mysql_tls_mode_and_config_builder() {
+    assert_eq(MysqlTlsMode.MtmDisable.name(), "disable");
+    assert(!MysqlTlsMode.MtmDisable.is_encrypted());
+    assert(!MysqlTlsMode.MtmDisable.requires_ca_check());
+    assert(!MysqlTlsMode.MtmDisable.requires_hostname_match());
+    assert(MysqlTlsMode.MtmDisable.permits_plaintext_fallback());
+
+    assert_eq(MysqlTlsMode.MtmPreferred.name(), "preferred");
+    assert(MysqlTlsMode.MtmPreferred.is_encrypted());
+    assert(MysqlTlsMode.MtmPreferred.permits_plaintext_fallback());
+
+    assert_eq(MysqlTlsMode.MtmRequired.name(), "required");
+    assert(MysqlTlsMode.MtmRequired.is_encrypted());
+    assert(!MysqlTlsMode.MtmRequired.requires_ca_check());
+    assert(!MysqlTlsMode.MtmRequired.permits_plaintext_fallback());
+
+    assert_eq(MysqlTlsMode.MtmVerifyCa.name(), "verify-ca");
+    assert(MysqlTlsMode.MtmVerifyCa.requires_ca_check());
+    assert(!MysqlTlsMode.MtmVerifyCa.requires_hostname_match());
+
+    assert_eq(MysqlTlsMode.MtmVerifyIdentity.name(), "verify-identity");
+    assert(MysqlTlsMode.MtmVerifyIdentity.requires_ca_check());
+    assert(MysqlTlsMode.MtmVerifyIdentity.requires_hostname_match());
+    assert(!MysqlTlsMode.MtmVerifyIdentity.permits_plaintext_fallback());
+
+    let _dev = MysqlConfig.local_dev();
+    let _prod = MysqlConfig.new("db.internal", 3306, "app", "pw", "prod")
+        .with_character_set(255)
+        .with_tls(MysqlTlsMode.MtmVerifyIdentity);
+    assert(true);
+}

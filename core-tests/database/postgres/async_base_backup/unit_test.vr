@@ -1,0 +1,51 @@
+// =============================================================================
+// database/postgres/async_base_backup/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_base_backup — event capacity
+// constant and BackupStreamEvent ADT variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async_base_backup
+
+mount core.database.common.error.DbError;
+mount core.database.postgres.async_base_backup.{
+    DEFAULT_EVENT_CAPACITY, BackupStreamEvent, BseTsChunk, BseTsEnd,
+    BseManifestChunk, BseManifestEnd, BseFinished, BseFailed,
+};
+
+@test
+fn test_postgres_async_base_backup_events_and_capacity() {
+    assert_eq(DEFAULT_EVENT_CAPACITY, 64);
+
+    let chunk_bytes: List<Byte> = [0x01_u8, 0x02_u8, 0x03_u8];
+    let ev_ts = BackupStreamEvent.BseTsChunk { ts_idx: 2, bytes: chunk_bytes };
+    match ev_ts {
+        BackupStreamEvent.BseTsChunk { ts_idx, bytes } => {
+            assert_eq(ts_idx, 2);
+            assert_eq(bytes.len(), 3);
+        }
+        _ => panic("expected BseTsChunk"),
+    }
+
+    let ev_end = BackupStreamEvent.BseTsEnd { ts_idx: 2 };
+    match ev_end {
+        BackupStreamEvent.BseTsEnd { ts_idx } => assert_eq(ts_idx, 2),
+        _ => panic("expected BseTsEnd"),
+    }
+
+    let manifest_bytes: List<Byte> = [0x7B_u8, 0x7D_u8];
+    let ev_mc = BackupStreamEvent.BseManifestChunk { bytes: manifest_bytes };
+    match ev_mc {
+        BackupStreamEvent.BseManifestChunk { bytes } => assert_eq(bytes.len(), 2),
+        _ => panic("expected BseManifestChunk"),
+    }
+
+    let ev_me: BackupStreamEvent = BseManifestEnd;
+    let ev_fin: BackupStreamEvent = BseFinished;
+    let ev_fail: BackupStreamEvent = BseFailed(DbError.Cancelled);
+    assert(ev_me is BseManifestEnd);
+    assert(ev_fin is BseFinished);
+    assert(ev_fail is BseFailed(_));
+}

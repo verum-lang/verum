@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/sni_resolver/unit_test.vr — SNI resolver
+// =============================================================================
+
+mount core.net.tls13.handshake.sni_resolver.{
+    SniResolveError, ExactMatchResolver, ServerNameResolver,
+};
+
+@test
+fn test_tls13_sni_resolver_errors_and_empty_resolution() {
+    assert(SniResolveError.NoSniProvided == SniResolveError.NoSniProvided);
+    assert(SniResolveError.NoMatch("a.example") == SniResolveError.NoMatch("a.example"));
+    assert(SniResolveError.NoMatch("a.example") != SniResolveError.NoMatch("b.example"));
+    assert(SniResolveError.NoSniProvided != SniResolveError.NoMatch("a.example"));
+    assert(f"{SniResolveError.NoMatch("api.verum.dev")}".contains("api.verum.dev"));
+
+    let resolver = ExactMatchResolver.new();
+    match resolver.resolve(Maybe.None) {
+        Result.Err(SniResolveError.NoSniProvided) => {},
+        _ => panic("expected NoSniProvided on empty resolver"),
+    }
+    let host = "unknown.example";
+    match resolver.resolve(Maybe.Some(&host)) {
+        Result.Err(SniResolveError.NoMatch(name)) => assert_eq(name, "unknown.example"),
+        _ => panic("expected NoMatch on empty resolver"),
+    }
+}

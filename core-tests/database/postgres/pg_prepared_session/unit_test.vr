@@ -1,0 +1,12 @@
+// =============================================================================
+// core-tests/database/postgres/pg_prepared_session/unit_test.vr
+// =============================================================================
+
+mount core.database.postgres.pg_prepared_session.{PgPreparedSession};
+
+@test
+fn test_postgres_prepared_session_constructors() {
+    let _s1 = PgPreparedSession.new();
+    let _s2 = PgPreparedSession.with_cache_cap(64);
+    assert(true);
+}

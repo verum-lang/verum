@@ -1,0 +1,42 @@
+// =============================================================================
+// core-tests/math/coding/unit_test.vr — Perfect [7,4,3] Hamming code
+// =============================================================================
+
+mount core.math.coding.{
+    HAMMING7_H1, HAMMING7_H2, HAMMING7_H3,
+    hamming_weight, word_parity, hamming_syndrome,
+    hamming_is_codeword, hamming_correct, hamming_encode, hamming_decode_data,
+};
+
+@test
+fn test_math_coding_hamming74_exhaustive_single_bit_correction() {
+    assert_eq(HAMMING7_H1, 0b1010101);
+    assert_eq(HAMMING7_H2, 0b1100110);
+    assert_eq(HAMMING7_H3, 0b1111000);
+
+    assert_eq(hamming_weight(0), 0);
+    assert_eq(hamming_weight(0b1011011), 5);
+    assert_eq(word_parity(0b1011011), 1);
+    assert_eq(word_parity(0b1010), 0);
+
+    // Exhaustively verify all 16 4-bit data nibbles and all 7 single-bit error positions.
+    let mut data = 0;
+    while data < 16 {
+        let cw = hamming_encode(data);
+        assert(hamming_is_codeword(cw));
+        assert_eq(hamming_syndrome(cw), 0);
+        assert_eq(hamming_correct(cw), cw);
+        assert_eq(hamming_decode_data(cw), data);
+
+        let mut coord = 1;
+        while coord <= 7 {
+            let flipped = cw ^ (1 << (coord - 1));
+            assert(!hamming_is_codeword(flipped));
+            assert_eq(hamming_syndrome(flipped), coord);
+            assert_eq(hamming_correct(flipped), cw);
+            assert_eq(hamming_decode_data(hamming_correct(flipped)), data);
+            coord = coord + 1;
+        }
+        data = data + 1;
+    }
+}

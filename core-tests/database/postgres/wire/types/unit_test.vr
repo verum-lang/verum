@@ -1,0 +1,89 @@
+// =============================================================================
+// database/postgres/wire/types/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.wire.types — PostgreSQL v3.0 wire
+// frontend/backend message tags, authentication codes, and tx status bytes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, wire
+
+mount core.database.postgres.wire.types.{
+    FE_QUERY, FE_PARSE, FE_BIND, FE_DESCRIBE, FE_EXECUTE, FE_FLUSH, FE_SYNC,
+    FE_TERMINATE, FE_CLOSE, FE_PASSWORD, FE_COPY_DATA, FE_COPY_DONE,
+    FE_COPY_FAIL, FE_FUNCTION_CALL,
+    BE_AUTH_REQUEST, BE_PARAMETER_STATUS, BE_BACKEND_KEY_DATA,
+    BE_READY_FOR_QUERY, BE_ROW_DESCRIPTION, BE_DATA_ROW, BE_COMMAND_COMPLETE,
+    BE_EMPTY_QUERY_RES, BE_ERROR_RESPONSE, BE_NOTICE_RESPONSE, BE_NOTIFICATION,
+    BE_PARSE_COMPLETE, BE_BIND_COMPLETE, BE_CLOSE_COMPLETE, BE_PARAMETER_DESC,
+    BE_NO_DATA, BE_PORTAL_SUSPEND, BE_COPY_IN, BE_COPY_OUT, BE_COPY_BOTH,
+    BE_COPY_DATA, BE_COPY_DONE, BE_FUNCTION_RESULT, BE_NEGOTIATE_PROTO,
+    AUTH_OK, AUTH_KERBEROS_V5, AUTH_CLEARTEXT_PASSWORD, AUTH_MD5_PASSWORD,
+    AUTH_SCM_CREDENTIAL, AUTH_GSS, AUTH_GSS_CONTINUE, AUTH_SSPI, AUTH_SASL,
+    AUTH_SASL_CONTINUE, AUTH_SASL_FINAL,
+    TX_IDLE, TX_IN_TX, TX_FAILED, PROTO_V3_0,
+};
+
+@test
+fn test_postgres_wire_message_tags_and_constants() {
+    // Frontend tags match PostgreSQL v3.0 ASCII discriminators.
+    assert_eq(FE_QUERY as Int, 0x51);
+    assert_eq(FE_PARSE as Int, 0x50);
+    assert_eq(FE_BIND as Int, 0x42);
+    assert_eq(FE_DESCRIBE as Int, 0x44);
+    assert_eq(FE_EXECUTE as Int, 0x45);
+    assert_eq(FE_FLUSH as Int, 0x48);
+    assert_eq(FE_SYNC as Int, 0x53);
+    assert_eq(FE_TERMINATE as Int, 0x58);
+    assert_eq(FE_CLOSE as Int, 0x43);
+    assert_eq(FE_PASSWORD as Int, 0x70);
+    assert_eq(FE_COPY_DATA as Int, 0x64);
+    assert_eq(FE_COPY_DONE as Int, 0x63);
+    assert_eq(FE_COPY_FAIL as Int, 0x66);
+    assert_eq(FE_FUNCTION_CALL as Int, 0x46);
+
+    // Backend tags.
+    assert_eq(BE_AUTH_REQUEST as Int, 0x52);
+    assert_eq(BE_PARAMETER_STATUS as Int, 0x53);
+    assert_eq(BE_BACKEND_KEY_DATA as Int, 0x4B);
+    assert_eq(BE_READY_FOR_QUERY as Int, 0x5A);
+    assert_eq(BE_ROW_DESCRIPTION as Int, 0x54);
+    assert_eq(BE_DATA_ROW as Int, 0x44);
+    assert_eq(BE_COMMAND_COMPLETE as Int, 0x43);
+    assert_eq(BE_EMPTY_QUERY_RES as Int, 0x49);
+    assert_eq(BE_ERROR_RESPONSE as Int, 0x45);
+    assert_eq(BE_NOTICE_RESPONSE as Int, 0x4E);
+    assert_eq(BE_NOTIFICATION as Int, 0x41);
+    assert_eq(BE_PARSE_COMPLETE as Int, 0x31);
+    assert_eq(BE_BIND_COMPLETE as Int, 0x32);
+    assert_eq(BE_CLOSE_COMPLETE as Int, 0x33);
+    assert_eq(BE_PARAMETER_DESC as Int, 0x74);
+    assert_eq(BE_NO_DATA as Int, 0x6E);
+    assert_eq(BE_PORTAL_SUSPEND as Int, 0x73);
+    assert_eq(BE_COPY_IN as Int, 0x47);
+    assert_eq(BE_COPY_OUT as Int, 0x48);
+    assert_eq(BE_COPY_BOTH as Int, 0x57);
+    assert_eq(BE_COPY_DATA as Int, FE_COPY_DATA as Int);
+    assert_eq(BE_COPY_DONE as Int, FE_COPY_DONE as Int);
+    assert_eq(BE_FUNCTION_RESULT as Int, 0x56);
+    assert_eq(BE_NEGOTIATE_PROTO as Int, 0x76);
+
+    // Auth sub-codes & transaction-status bytes & protocol version 3.0.
+    assert_eq(AUTH_OK, 0);
+    assert_eq(AUTH_KERBEROS_V5, 2);
+    assert_eq(AUTH_CLEARTEXT_PASSWORD, 3);
+    assert_eq(AUTH_MD5_PASSWORD, 5);
+    assert_eq(AUTH_SCM_CREDENTIAL, 6);
+    assert_eq(AUTH_GSS, 7);
+    assert_eq(AUTH_GSS_CONTINUE, 8);
+    assert_eq(AUTH_SSPI, 9);
+    assert_eq(AUTH_SASL, 10);
+    assert_eq(AUTH_SASL_CONTINUE, 11);
+    assert_eq(AUTH_SASL_FINAL, 12);
+
+    assert_eq(TX_IDLE as Int, 0x49);
+    assert_eq(TX_IN_TX as Int, 0x54);
+    assert_eq(TX_FAILED as Int, 0x45);
+    assert_eq(PROTO_V3_0, 0x00030000);
+}

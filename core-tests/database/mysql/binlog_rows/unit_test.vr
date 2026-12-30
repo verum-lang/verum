@@ -1,0 +1,14 @@
+// =============================================================================
+// core-tests/database/mysql/binlog_rows/unit_test.vr — MySQL column type codes
+// =============================================================================
+
+mount core.database.mysql.binlog_rows.{
+    COL_TYPE_DECIMAL, COL_TYPE_TINY, COL_TYPE_SHORT,
+};
+
+@test
+fn test_mysql_binlog_rows_column_type_constants() {
+    assert_eq(COL_TYPE_DECIMAL, 0x00);
+    assert_eq(COL_TYPE_TINY, 0x01);
+    assert_eq(COL_TYPE_SHORT, 0x02);
+}

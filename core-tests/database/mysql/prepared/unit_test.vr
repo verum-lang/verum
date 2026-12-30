@@ -1,0 +1,12 @@
+// =============================================================================
+// core-tests/database/mysql/prepared/unit_test.vr — PreparedSession constructors
+// =============================================================================
+
+mount core.database.mysql.prepared.{PreparedSession};
+
+@test
+fn test_mysql_prepared_session_constructors() {
+    let _s1 = PreparedSession.new();
+    let _s2 = PreparedSession.with_cache_cap(32);
+    assert(true);
+}

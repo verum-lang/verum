@@ -1,0 +1,55 @@
+// =============================================================================
+// database/postgres/stmt_cache/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.stmt_cache — LRU statement cache,
+// recency refresh on lookup, eviction, single-entry & full invalidation.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, stmt_cache
+
+mount core.database.postgres.stmt_cache.{StmtCache};
+
+@test
+fn test_postgres_stmt_cache_lru_and_invalidation() {
+    let def = StmtCache.default();
+    assert_eq(def.cap(), 256);
+    assert_eq(def.len(), 0);
+
+    let mut cache = StmtCache.new(2);
+    assert_eq(cache.cap(), 2);
+    assert(cache.lookup(100) is None);
+
+    assert(cache.insert(100, "s_100".clone()) is None);
+    assert(cache.insert(200, "s_200".clone()) is None);
+    assert_eq(cache.len(), 2);
+
+    // Touch 100 so 200 becomes least-recently-used.
+    match cache.lookup(100) {
+        Some(name) => assert_eq(name, "s_100"),
+        None => panic("expected hit for fingerprint 100"),
+    }
+
+    // Inserting 300 must evict 200, not 100.
+    match cache.insert(300, "s_300".clone()) {
+        Some(evicted) => assert_eq(evicted, "s_200"),
+        None => panic("expected LRU eviction of s_200"),
+    }
+    assert_eq(cache.len(), 2);
+    assert(cache.lookup(200) is None);
+    assert(cache.lookup(100) is Some(_));
+    assert(cache.lookup(300) is Some(_));
+
+    // Invalidate a single entry, then miss on second attempt.
+    assert(cache.invalidate(100));
+    assert(!cache.invalidate(100));
+    assert_eq(cache.len(), 1);
+    assert(cache.lookup(100) is None);
+
+    // Full invalidation returns remaining server names and empties the cache.
+    let drained = cache.invalidate_all();
+    assert_eq(drained.len(), 1);
+    assert_eq(drained[0], "s_300");
+    assert_eq(cache.len(), 0);
+}

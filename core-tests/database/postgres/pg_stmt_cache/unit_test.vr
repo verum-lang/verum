@@ -1,0 +1,43 @@
+// =============================================================================
+// database/postgres/pg_stmt_cache/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.pg_stmt_cache — capacity bounds,
+// SQL fingerprinting, empty lookup/invalidation/drain, and hit-ratio metrics.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, pg_stmt_cache
+
+mount core.database.postgres.pg_stmt_cache.{
+    DEFAULT_PG_STMT_CACHE_CAP, PgStmtCache, fingerprint,
+};
+
+@test
+fn test_postgres_pg_stmt_cache_defaults_and_fingerprint() {
+    assert_eq(DEFAULT_PG_STMT_CACHE_CAP, 128);
+
+    let mut def = PgStmtCache.new();
+    assert_eq(def.cap(), 128);
+    assert_eq(def.len(), 0);
+    assert_eq(def.metrics().hit_ratio_per_mille(), 0);
+
+    let clamped = PgStmtCache.with_cap(0);
+    assert_eq(clamped.cap(), 1);
+    let clamped_neg = PgStmtCache.with_cap(-5);
+    assert_eq(clamped_neg.cap(), 1);
+
+    let mut small = PgStmtCache.with_cap(8);
+    assert_eq(small.cap(), 8);
+    let q1 = "SELECT id FROM users WHERE email = $1".clone();
+    let q2 = "SELECT id FROM orders WHERE user_id = $1".clone();
+    assert(small.lookup(&q1) is None);
+    assert(small.invalidate(&q1) is None);
+    assert_eq(small.drain().len(), 0);
+
+    let fp1a = fingerprint(&q1);
+    let fp1b = fingerprint(&q1);
+    let fp2 = fingerprint(&q2);
+    assert_eq(fp1a, fp1b);
+    assert(fp1a != fp2);
+}

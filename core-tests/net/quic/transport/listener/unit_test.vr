@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/net/quic/transport/listener/unit_test.vr — ListenerError
+// =============================================================================
+
+mount core.net.quic.transport.abstraction.{TransportError};
+mount core.net.quic.transport.listener.{ListenerError};
+
+@test
+fn test_quic_transport_listener_errors() {
+    let e_bind = ListenerError.Bind(TransportError.Closed);
+    let e_many = ListenerError.TooManyConnections(1024_u64);
+    let e_init = ListenerError.MalformedInitial("short header");
+    let e_tr = ListenerError.Transport(TransportError.TooLarge(2000));
+    let e_closed = ListenerError.Closed;
+
+    assert(e_many == ListenerError.TooManyConnections(1024_u64));
+    assert(e_many != ListenerError.TooManyConnections(2048_u64));
+    assert(e_init == ListenerError.MalformedInitial("short header"));
+    assert(e_closed == ListenerError.Closed);
+    assert(e_bind != e_closed);
+    assert(e_tr != e_bind);
+
+    assert(f"{e_many}".contains("1024"));
+    assert(f"{e_init}".contains("short header"));
+    assert(!f"{e_closed}".is_empty());
+}

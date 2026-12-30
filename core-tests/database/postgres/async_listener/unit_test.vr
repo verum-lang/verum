@@ -1,0 +1,22 @@
+// =============================================================================
+// database/postgres/async_listener/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_listener — listener timeout and
+// subscriber channel capacity defaults.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async_listener
+
+mount core.database.postgres.async_listener.{
+    DEFAULT_RECV_TIMEOUT_MS, DEFAULT_SUBSCRIBER_CAPACITY,
+};
+
+@test
+fn test_postgres_async_listener_defaults() {
+    assert_eq(DEFAULT_RECV_TIMEOUT_MS, 1_000);
+    assert_eq(DEFAULT_SUBSCRIBER_CAPACITY, 128);
+    assert(DEFAULT_RECV_TIMEOUT_MS > 0);
+    assert(DEFAULT_SUBSCRIBER_CAPACITY > 0);
+}

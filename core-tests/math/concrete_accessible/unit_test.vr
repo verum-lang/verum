@@ -1,0 +1,22 @@
+// =============================================================================
+// core-tests/math/concrete_accessible/unit_test.vr — Terminal category model
+// =============================================================================
+
+mount core.math.concrete_accessible.{
+    terminal_category, terminal_identity, terminal_compose,
+    terminal_source, terminal_target,
+    terminal_left_identity, terminal_right_identity, terminal_associativity,
+};
+
+@test
+fn test_math_terminal_category_axioms() {
+    let _cat = terminal_category();
+    let u = ();
+    let _id = terminal_identity(&u);
+    let _comp = terminal_compose(&u, &u);
+    let _src = terminal_source(&u);
+    let _tgt = terminal_target(&u);
+    assert(terminal_left_identity(&u));
+    assert(terminal_right_identity(&u));
+    assert(terminal_associativity(&u, &u, &u));
+}

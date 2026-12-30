@@ -1,0 +1,16 @@
+// =============================================================================
+// core-tests/database/postgres/pipeline/unit_test.vr — PG pipeline bounds
+// =============================================================================
+
+mount core.database.postgres.pipeline.{
+    MAX_INFLIGHT, INITIAL_BATCH_SIZE, MAX_BATCH_SIZE,
+};
+
+@test
+fn test_postgres_pipeline_batch_constants() {
+    assert_eq(MAX_INFLIGHT, 256);
+    assert_eq(INITIAL_BATCH_SIZE, 16);
+    assert_eq(MAX_BATCH_SIZE, 64);
+    assert(INITIAL_BATCH_SIZE <= MAX_BATCH_SIZE);
+    assert(MAX_BATCH_SIZE <= MAX_INFLIGHT);
+}

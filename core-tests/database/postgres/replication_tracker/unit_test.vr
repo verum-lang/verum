@@ -1,0 +1,70 @@
+// =============================================================================
+// database/postgres/replication_tracker/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.replication_tracker — LSN position
+// snapshots, tracker config/metrics defaults, StoreOutcome, and MemoryPositionStore.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, replication_tracker
+
+mount core.database.postgres.replication.Lsn;
+mount core.database.postgres.replication_tracker.{
+    DEFAULT_INTERVAL_MS, TrackedPosition, StoreOutcome, SoStored, SoSkipped,
+    SoFailed, PositionStore, MemoryPositionStore, LsnTrackerConfig,
+    LsnTrackerMetrics,
+};
+
+@test
+fn test_postgres_replication_tracker_types_and_memory_store() {
+    assert_eq(DEFAULT_INTERVAL_MS, 10_000);
+
+    let z = TrackedPosition.zero();
+    assert_eq(z.write.raw(), 0);
+    assert_eq(z.flush.raw(), 0);
+    assert_eq(z.apply.raw(), 0);
+
+    let pos = TrackedPosition {
+        write: Lsn.from_int(300),
+        flush: Lsn.from_int(200),
+        apply: Lsn.from_int(100),
+    };
+    let cloned = pos.clone();
+    assert_eq(cloned.write.raw(), 300);
+    assert_eq(cloned.flush.raw(), 200);
+    assert_eq(cloned.apply.raw(), 100);
+
+    let cfg = LsnTrackerConfig.default();
+    assert_eq(cfg.interval_ms, 10_000);
+    assert(cfg.persist_on_flush);
+
+    let m = LsnTrackerMetrics.zero();
+    let mc = m.clone();
+    assert_eq(mc.status_writes, 0);
+    assert_eq(mc.flushes_persisted, 0);
+    assert_eq(mc.save_failures, 0);
+    assert_eq(mc.flushes_skipped, 0);
+    assert_eq(mc.last_status_us, 0);
+
+    let o_stored: StoreOutcome = SoStored;
+    let o_skipped: StoreOutcome = SoSkipped;
+    let o_failed: StoreOutcome = SoFailed("io error".clone());
+    assert(o_stored is SoStored);
+    assert(o_skipped is SoSkipped);
+    assert(o_failed is SoFailed(_));
+
+    let store = MemoryPositionStore.new();
+    let store_clone = store.clone();
+    assert(store.load() is None);
+    let saved = store.save(&pos);
+    assert(saved is SoStored);
+    match store_clone.load() {
+        Some(loaded) => {
+            assert_eq(loaded.write.raw(), 300);
+            assert_eq(loaded.flush.raw(), 200);
+            assert_eq(loaded.apply.raw(), 100);
+        }
+        None => panic("expected saved TrackedPosition from shared MemoryPositionStore"),
+    }
+}

@@ -1,0 +1,21 @@
+// =============================================================================
+// core-tests/net/quic/transport/pump/unit_test.vr — PumpError & Display
+// =============================================================================
+
+mount core.net.quic.transport.abstraction.{TransportError};
+mount core.net.quic.transport.pump.{PumpError};
+
+@test
+fn test_quic_transport_pump_errors() {
+    let e_tr = PumpError.Transport(TransportError.Closed);
+    let e_crypto = PumpError.Crypto("missing handshake keys");
+    let e_hs = PumpError.Handshake("alpn mismatch");
+    let e_frame = PumpError.QuicFrame("truncated ack");
+    let e_cancel = PumpError.Cancelled;
+
+    assert(f"{e_crypto}".contains("missing handshake keys"));
+    assert(f"{e_hs}".contains("alpn mismatch"));
+    assert(f"{e_frame}".contains("truncated ack"));
+    assert(!f"{e_tr}".is_empty());
+    assert(!f"{e_cancel}".is_empty());
+}
