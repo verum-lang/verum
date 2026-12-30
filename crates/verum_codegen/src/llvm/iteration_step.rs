@@ -5,7 +5,7 @@ use super::{
     NativeCallAuthority, NativeCallReceipt, ReferenceSite, ReferenceSiteKind as Site, ResultView,
     preserves_address_word,
 };
-use crate::llvm::object_storage;
+use crate::llvm::{object_storage, vbc_lowering::LoweringBody};
 use verum_common::{
     List, Map, Maybe, Set, Text,
     layout::{
@@ -23,7 +23,7 @@ use verum_llvm::{
     },
 };
 use verum_vbc::{
-    FunctionDescriptor, FunctionId, Instruction as I, TypeId, VbcFunction, VbcModule,
+    FunctionDescriptor, FunctionId, Instruction as I, TypeId, VbcModule,
     iteration_step::{PrivateScalarStep, private_scalar_step},
 };
 
@@ -60,10 +60,10 @@ pub(in crate::llvm) struct Emission(Positions);
 impl Emission {
     pub(in crate::llvm) fn begin(
         module: &VbcModule,
-        source: &VbcFunction,
+        source: &LoweringBody<'_>,
         mirror: Maybe<usize>,
     ) -> Maybe<Self> {
-        let code = source.instructions.as_slice();
+        let code: &[I] = source.instructions.as_ref();
         if mirror.is_some() || code.len() > 2048 {
             return None;
         }

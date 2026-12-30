@@ -36,6 +36,7 @@
 //! - **Tier 1**: Compiler-proven safe (zero overhead)
 //! - **Tier 2**: Manually marked unsafe (zero overhead)
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -53,7 +54,7 @@ use verum_llvm::values::{BasicValue, BasicValueEnum, FunctionValue};
 use verum_llvm::IntPredicate;
 use verum_vbc::instruction::Instruction;
 use verum_vbc::module::{
-    CallingConvention, InlineHint, OptLevel, OptimizationHints, VbcFunction,
+    CallingConvention, FunctionDescriptor, InlineHint, OptLevel, OptimizationHints,
     VbcModule,
 };
 use verum_vbc::types::{TypeId, TypeRef};
@@ -62,6 +63,21 @@ use super::context::{CaptureKind, FunctionContext};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
 use super::instruction::{integer_branch_condition, lower_instruction_with_producers};
 mod freestanding;
+
+/// One emission borrows the selected declaration, including its source metadata.
+/// The caller owns synthesized opcode wrappers too. Only a verified CallR rewrite
+/// needs private instructions. InstructionFlow builds the executable CFG once.
+pub(super) struct LoweringBody<'a> {
+    pub(super) descriptor: &'a FunctionDescriptor,
+    pub(super) instructions: Cow<'a, [Instruction]>,
+}
+
+impl<'a> LoweringBody<'a> {
+    fn new(descriptor: &'a FunctionDescriptor, instructions: &'a [Instruction]) -> Self {
+        Self { descriptor, instructions: Cow::Borrowed(instructions) }
+    }
+}
+
 #[path = "instruction_flow.rs"]
 pub(in crate::llvm) mod instruction_flow;
 use instruction_flow::InstructionFlow;
@@ -1587,7 +1603,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         .ok_or_else(|| LlvmLoweringError::internal("missing registered opcode expansion"))?;
                     let mut desc = func_desc.clone();
                     desc.register_count = body.register_count;
-                    self.lower_vbc_function(vbc_module, &mut VbcFunction::new(desc, body.instructions))?;
+                    self.lower_vbc_function(vbc_module, &mut LoweringBody::new(&desc, &body.instructions))?;
                     opcode_declarations.insert(func_desc.id);
                 }
                 continue;
@@ -1643,7 +1659,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     callable_defaults.push(func_desc);
                     continue;
                 }
-                let mut vbc_func = VbcFunction::new(func_desc.clone(), instructions.clone());
+                let mut vbc_func = LoweringBody::new(func_desc, instructions);
                 self.lower_vbc_function(vbc_module, &mut vbc_func)?;
                 if is_tracked {
                     let bb_count = self
@@ -1682,7 +1698,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             if let Some((id, inputs, places, target)) = self.callable_entries.get_mut().pending.pop() {
                 let desc = vbc_module.get_function(id).or_internal("checked callable body is absent")?;
                 let instructions = desc.instructions.as_ref().or_internal("checked callable instructions are absent")?;
-                self.lower_vbc_function_as(vbc_module, &mut VbcFunction::new(desc.clone(), instructions.clone()),
+                self.lower_vbc_function_as(vbc_module, &mut LoweringBody::new(desc, instructions),
                     Some(target), &inputs, &places)?;
                 continue;
             }
@@ -1703,9 +1719,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             } else {
                 let instructions = desc
                     .instructions
-                    .clone()
+                    .as_deref()
                     .or_internal("default callable instructions are absent")?;
-                self.lower_vbc_function(vbc_module, &mut VbcFunction::new(desc.clone(), instructions))?;
+                self.lower_vbc_function(vbc_module, &mut LoweringBody::new(desc, instructions))?;
             }
         }
         if skipped_unreachable > 0 {
@@ -2874,14 +2890,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         Ok(())
     }
 
-    fn lower_vbc_function(&mut self, vbc_module: &VbcModule, vbc_func: &mut VbcFunction) -> Result<()> {
+    fn lower_vbc_function(&mut self, vbc_module: &VbcModule, vbc_func: &mut LoweringBody<'_>) -> Result<()> {
         self.lower_vbc_function_as(vbc_module, vbc_func, None, &[], &[])
     }
 
     fn lower_vbc_function_as(
         &mut self,
         vbc_module: &VbcModule,
-        vbc_func: &mut VbcFunction,
+        vbc_func: &mut LoweringBody<'_>,
         selected: Option<FunctionValue<'ctx>>,
         inputs: &[(verum_vbc::Reg, usize)],
         places: &[verum_vbc::Reg],
@@ -3221,8 +3237,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
         flow.check_variant_borrows(vbc_module, &vbc_func.instructions)?;
-        // CallR and Call have identical CFG edges. Resolve the private decoded
-        // copy before frame, ownership and physical argument analysis.
+        // CallR and Call have identical CFG edges. Detach on the first rewrite
+        // before frame, ownership and physical argument analysis.
         let bare_sites = flow.resolve_bare_calls(&ctx, &mut vbc_func.instructions)?;
         let mut field_inputs = super::array_storage::ContainerInputs::new();
         let field_body = vbc_module.get_function(vbc_func.descriptor.id).filter(|declaration| {
@@ -3231,7 +3247,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 && declaration.intrinsic_name.is_none() && declaration.closure_capture_count.is_none()
                 && declaration.contexts.is_empty() && !declaration.is_generator && !declaration.is_gpu_only
                 && declaration.invocation_type_params == 0 && declaration.suspend_point_count == 0
-                && declaration.instructions.as_deref() == Some(vbc_func.instructions.as_slice())
+                && declaration.instructions.as_deref() == Some(vbc_func.instructions.as_ref())
         });
         let field_reads = field_body.map(|declaration|
             instruction_flow::parameter_fields::requirements(
@@ -3282,7 +3298,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
         ctx.array_storage.has_projection_slots |= !projection_slots.is_empty();
-        ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
+        ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
         let block_starts = &flow.starts;
@@ -3376,7 +3392,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
         let mut copies: Map<u16, verum_common::List<u16>> = Map::new();
-        for instr in &vbc_func.instructions {
+        for instr in vbc_func.instructions.iter() {
             match instr {
                 Instruction::LoadK { dst, const_id } => {
                     if matches!(vbc_module.constants.get(*const_id as usize),
@@ -3462,7 +3478,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
         ctx.initialize_integer_width_flags(&width_flags)?;
         let type_tests = instruction_flow::type_tests::TypeTests::prepare(
-            &flow, vbc_module, &vbc_func.descriptor, &vbc_func.instructions, &ctx,
+            &flow, vbc_module, vbc_func.descriptor, &vbc_func.instructions, &ctx,
         )?;
         ctx.initialize_addressed_scalars(vbc_module, &vbc_func.instructions)?;
 
@@ -4387,7 +4403,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             for iteration in 0..4 {
                 let prev_count = reg_types.len();
 
-                for instr in &vbc_func.instructions {
+                for instr in vbc_func.instructions.iter() {
                     match instr {
                         Instruction::New { dst, type_id, .. } => {
                             reg_types.insert(dst.0, TypeRef::Concrete(TypeId(*type_id)));
@@ -4675,7 +4691,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
             // Also handle instructions that produce known types not covered by the
             // fixpoint pre-pass (e.g., NewRange, BinaryF, LoadTrue/LoadFalse, etc.)
-            for instr in &vbc_func.instructions {
+            for instr in vbc_func.instructions.iter() {
                 match instr {
                     Instruction::NewRange { dst, .. } => {
                         ctx.reg_types_mut().set(
@@ -4813,7 +4829,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
 
-        ctx.forward_tangents = super::forward_tangents::Frame::prepare(&ctx, &vbc_func.descriptor)?;
+        ctx.forward_tangents = super::forward_tangents::Frame::prepare(&ctx, vbc_func.descriptor)?;
 
         // Pre-scan: mark registers used as BinaryF/UnaryF/CmpF operands as float.
         // This ensures GetVariantData-extracted float fields are known before ToString.
@@ -5246,7 +5262,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     let bare_target = bare_sites.get(&instr_idx).copied();
                     lower_instruction_with_producers(&mut ctx, instr, &reaching_callables, bare_target)
                         .map_err(|error| {
-                            let descriptor = &vbc_func.descriptor;
+                            let descriptor = vbc_func.descriptor;
                             let wire = vbc_module.bytecode.get(descriptor.bytecode_offset as usize..)
                                 .and_then(|tail| tail.get(..descriptor.bytecode_length as usize));
                             selection.explain(
@@ -6193,6 +6209,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/llvm/borrowed_lowering.rs"]
+mod borrowed_lowering;
 
 #[cfg(test)]
 #[path = "../../tests/llvm/native_call_authority.rs"]

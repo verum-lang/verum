@@ -1,6 +1,7 @@
 //! A raw function reference is neither a closure object nor an arbitrary word.
 //! Select an exact declaration before lowering the call through its native ABI.
 use super::InstructionFlow;
+use std::borrow::Cow;
 use crate::llvm::{LlvmLoweringError, Result, context::FunctionContext};
 use verum_common::{Map, Set};
 use verum_vbc::{
@@ -13,7 +14,7 @@ impl InstructionFlow {
     pub(in crate::llvm) fn resolve_bare_calls(
         &self,
         ctx: &FunctionContext<'_, '_>,
-        body: &mut [I],
+        body: &mut Cow<'_, [I]>,
     ) -> Result<Map<usize, FunctionId>> {
         let mut targets = Map::new();
         if !body.iter().any(|op| matches!(op, I::CallR { .. })) {
@@ -91,8 +92,8 @@ impl InstructionFlow {
             },
         )?;
 
-        for (pc, op) in body.iter_mut().enumerate() {
-            let I::CallR { dst, func, argc } = *op else {
+        for pc in 0..body.len() {
+            let I::CallR { dst, func, argc } = body[pc] else {
                 continue;
             };
             if !self.reachable[pc] {
@@ -165,7 +166,9 @@ impl InstructionFlow {
                 return Err(refuse("generator forward has no independent bare body"));
             }
             let start = if argc == 0 { Reg(0) } else { Reg(func.0 + 1) };
-            *op = I::Call {
+            // A dead CallR or a rejected first target must leave the input
+            // borrowed. Later rewrites reuse this same private instruction list.
+            body.to_mut()[pc] = I::Call {
                 dst,
                 func_id,
                 args: RegRange::new(start, argc),

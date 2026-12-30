@@ -1,6 +1,7 @@
 //! The VBC register contains a word. The declared storage type determines the
 //! width, sign and float encoding at a persistent native address.
 use super::error::{BuildExt, LlvmLoweringError, OptionExt, Result};
+use super::vbc_lowering::LoweringBody;
 use verum_common::List;
 use verum_llvm::{
     IntPredicate,
@@ -11,7 +12,7 @@ use verum_llvm::{
     values::{BasicMetadataValueEnum, FunctionValue, IntValue, MetadataValue, PointerValue},
 };
 use verum_vbc::{
-    TypeId, VbcFunction,
+    TypeId,
     module::{CType, SourceStaticDeclaration},
 };
 
@@ -65,7 +66,7 @@ pub(super) fn for_slot(module: &Module<'_>, slot: u16) -> Option<Layout> {
     CType::native_scalar(TypeId(tag(module, &format!("verum.static.narrow.{slot}"))?))
 }
 
-pub(super) fn legacy_mirror(module: &Module<'_>, function: &VbcFunction) -> Option<usize> {
+pub(super) fn legacy_mirror(module: &Module<'_>, function: &LoweringBody<'_>) -> Option<usize> {
     if !matches!(
         function.instructions.last(),
         Some(verum_vbc::Instruction::Ret { .. })
