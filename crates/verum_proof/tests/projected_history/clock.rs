@@ -6,6 +6,9 @@ use super::{
     positive_predicate, proof, reviewed, state, succ, v, vacant, zero,
 };
 
+#[path = "decisions.rs"]
+mod decisions;
+
 #[derive(Clone, Copy)]
 enum Clock {
     Before,
