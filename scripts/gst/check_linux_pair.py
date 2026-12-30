@@ -2,13 +2,12 @@
 """Offline Linux x86_64 GNU smoke gate for two already built proof workers.
 
 python3 -B scripts/gst/check_linux_pair.py BIN_DIR --pin APPROVED.json \
-    --elaborator APPROVED_HEX [--stage NEW_DIR]
+    --pin-sha256 PIN_HEX --elaborator ELABORATOR_HEX [--stage NEW_DIR] \
+    [--require-gst-policy GST_GIT]
 
-Supply gst-verum-toolchain/1 and the elaborator digest from independent
-review. This command never learns pins from worker output. Requires Python
-3.11+, readelf and an executable temporary filesystem. Only the workers and
-these small reviewed probes are in scope. A pass covers the current host,
-not older libc versions, the compiler, stdlib or a GST checkout.
+Supply the exact manifest digest and the elaborator from independent review.
+Requires Python 3.11+, readelf and an executable temporary filesystem on
+Ubuntu 24.04 x86_64. This checks the pair and the selected probes only.
 """
 
 import argparse
@@ -32,6 +31,9 @@ from check_aot_dependencies import InspectionError, parse_elf, run_inspector
 from check_release_assets import binary_identity
 
 TARGET = "x86_64-unknown-linux-gnu"
+UBUNTU_GLIBC = (2, 39)
+MAX_WORKER_BYTES = 32 << 20
+MAX_PIN_BYTES = 64 << 10
 SOURCE = "verum-source-replay"
 NATIVE = "verum-proof"
 LOADER = "/lib64/ld-linux-x86-64.so.2"
@@ -44,9 +46,48 @@ def host_version():
             and struct.calcsize("P") == 8 and sys.byteorder == "little", f"requires {TARGET}")
     require(not any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH")),
             "requires unmodified system loader paths")
+    release = platform.freedesktop_os_release()
+    require(release.get("ID") == "ubuntu" and release.get("VERSION_ID") == "24.04",
+            "requires Ubuntu 24.04")
     value = os.confstr("CS_GNU_LIBC_VERSION") or ""
-    require(re.fullmatch(r"glibc \d+\.\d+", value), "GNU libc host required")
+    require(value == "glibc " + ".".join(map(str, UBUNTU_GLIBC)), "Ubuntu 24.04 GNU libc required")
     return value.split()[1]
+
+
+def load_pin(path, expected):
+    require(re.fullmatch("[0-9a-f]{64}", expected), "invalid manifest SHA-256")
+    require(path.is_file(), "expected a regular manifest file")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_PIN_BYTES + 1)
+    require(len(raw) <= MAX_PIN_BYTES, "manifest exceeds 64 KiB")
+    require(sha(raw) == expected, "manifest SHA-256 mismatch")
+    return gate.decode(raw)
+
+
+def glibc_requirement(text, dependencies):
+    # The version-symbol table alone may contain definitions. Require a
+    # complete set of imports, including a versioned libc dependency.
+    section = re.search(r"^Version needs section .* contains (\d+) entr(?:y|ies):", text, re.M)
+    require(section is not None and "(VERNEED)" in text
+            and re.findall(r"\(VERNEEDNUM\)\s+(\d+)", text) == [section[1]],
+            "missing or inconsistent ELF version needs")
+    records = re.split(r"^\s*\S+:\s+Version:\s+1\s+File:\s+", text[section.end():], flags=re.M)[1:]
+    require(len(records) == int(section[1]), "incomplete ELF version needs")
+    versions = set()
+    for record in records:
+        library = re.match(r"(\S+)\s+Cnt:\s+(\d+)", record)
+        names = re.findall(r"\bName:\s+(\S+)", record)
+        require(library and library[1] in dependencies and names and len(names) == int(library[2]),
+                "incomplete ELF import versions")
+        prefix = "GCC_" if library[1] == "libgcc_s.so.1" else "GLIBC_"
+        for name in names:
+            require(re.fullmatch(prefix + r"\d+\.\d+(?:\.\d+)?", name),
+                    f"unsupported import version {name}")
+            if prefix == "GLIBC_":
+                versions.add(name)
+    require(versions and any(r.startswith("libc.so.6 ") for r in records),
+            "missing versioned libc imports")
+    return versions
 
 
 def inspect(path, host):
@@ -61,11 +102,13 @@ def inspect(path, host):
     libs = set(abi["dependencies"])
     require("libc.so.6" in libs and libs <= LIBRARIES, f"unexpected host libraries: {sorted(libs)}")
     require(not re.search(r"\((?:RPATH|RUNPATH)\)", text), "embedded loader path")
-    versions = abi["versions"]
-    require(versions and all(re.fullmatch(r"GLIBC_\d+\.\d+(?:\.\d+)?", v) for v in versions),
-            "expected versioned GNU libc imports")
+    versions = glibc_requirement(text, libs)
+    same(sorted(versions), abi["versions"], "ELF version requirements")
     needed = max(tuple(map(int, v[6:].split("."))) for v in versions)
+    require(needed <= UBUNTU_GLIBC, "requires newer glibc than Ubuntu 24.04")
     require(needed <= tuple(map(int, host.split("."))), "requires newer glibc than runner")
+    abi["required_glibc"] = ".".join(map(str, needed))
+    abi["bytes"] = path.stat().st_size
     return abi
 
 
@@ -79,6 +122,8 @@ def check_inputs(directory, pin, elaborator):
         path = directory / name
         require(not path.is_symlink() and path.is_file() and os.access(path, os.X_OK),
                 f"expected regular executable {name}")
+        require(0 < path.stat().st_size <= MAX_WORKER_BYTES,
+                f"{name} must be nonempty and at most 32 MiB")
     gate.verify_pair(directory / SOURCE, pin)
 
 
@@ -192,9 +237,56 @@ def check_modules(source, checker, elaborator, scratch):
     return dict(goal=review["goal"], cases=traces)
 
 
-def qualify(directory, pin, elaborator, stage=None):
+def gst_controls(root, manifest, pin, elaborator):
+    """Read four fixed legacy vectors from reviewed blobs without running corpus code."""
+    policy = "canon/verum-toolchain.json"
+    require(not manifest.samefile(root / policy), "supply a separate Linux manifest")
+
+    def read(path):
+        return gate.read(root, path, gate.MODULE_GST)
+
+    canonical = gate.decode(read(policy))
+    for key in ("schema", "profile", "checker"):
+        same(pin[key], canonical[key], f"GST {key}")
+    same(elaborator, gate.GST_ELABORATOR, "GST elaborator")
+    name = "balance_excess"
+    source = read("tests/Bridges.vr").decode("utf-8")
+    controls = []
+    for positive, suffix in ((True, "original"), (False, "mutant")):
+        fixture = gate.decode(read(f"tests/fixtures/verum/{name}.{suffix}.json"))
+        query = dict(profile=gate.PI, declaration=name, source=source)
+        controls.append((query, gate.expected_report(fixture, canonical, None), positive))
+        if positive:
+            source = gate.mutate_declaration(source, name, fixture["source"],
+                                             gate.CORPORA[gate.MODULE_GST][name])
+    for body in ("x", "false"):
+        fixture = gate.decode(read(f"noesis/crates/noesis-core/tests/fixtures/finite-{body}.json"))
+        source = "fn bounded(x: Bool) -> Bool requires x ensures result { " + body + " }"
+        query = dict(profile=gate.FINITE, declaration="bounded", source=source)
+        controls.append((query, gate.expected_report(fixture, canonical, None), body == "x"))
+    return controls
+
+
+def check_legacy(source, checker, controls):
+    traces = []
+    for query, expected, positive in controls:
+        mode = "--worker" if query["profile"] == gate.PI else "--check-requires"
+        status, report, digest = gate.invoke([source, mode], query, 4 * gate.ADMISSION["max_bytes"])
+        require(status == 0, f"source worker exited {status}")
+        jobs = gate.check_direct(query, report, expected, positive, checker)
+        traces.append(dict(mode=mode, status=report["status"], request_sha256=sha(encode(query)),
+                           receipt_sha256=digest, supervised_native={
+                               role: gate.replay(source.with_name(NATIVE), checker, proof)
+                               for role, proof in jobs.items()
+                           }))
+    return traces
+
+
+def qualify(directory, manifest, pin_sha256, elaborator, stage=None, gst=None):
+    pin = load_pin(manifest, pin_sha256)
     host = host_version()
     check_inputs(directory, pin, elaborator)
+    controls = gst_controls(gst, manifest, pin, elaborator) if gst else None
     if stage:
         require(not os.path.lexists(stage), "stage destination already exists")
     with tempfile.TemporaryDirectory(dir=stage.parent if stage else None) as tmp:
@@ -207,7 +299,10 @@ def qualify(directory, pin, elaborator, stage=None):
         check_inputs(pair, pin, elaborator)
         abi = {name: inspect(pair / name, host) for name in (SOURCE, NATIVE)}
         checker = pin["checker"]
-        sources = check_source(pair / SOURCE, checker, elaborator)
+        if controls is not None:
+            sources = check_legacy(pair / SOURCE, checker, controls)
+        else:
+            sources = check_source(pair / SOURCE, checker, elaborator)
         positive = judgment()
         invalid = dict(positive, certificate=dict(positive["certificate"], term=TYPE))
         native = [gate.replay(pair / NATIVE, checker, positive),
@@ -215,12 +310,16 @@ def qualify(directory, pin, elaborator, stage=None):
                   gate.replay(pair / NATIVE, checker, dict(positive, statement=TYPE),
                               "rejected", "statement_mismatch"),
                   gate.replay(pair / NATIVE, checker, positive, "resource_exhausted", "wall_limit", wall=0)]
-        modules = check_modules(pair / SOURCE, checker, elaborator, scratch)
+        modules = None if gst else check_modules(pair / SOURCE, checker, elaborator, scratch)
         check_inputs(pair, pin, elaborator)
         check_inputs(directory, pin, elaborator)
+        load_pin(manifest, pin_sha256)
         if stage:
             pair.rename(stage)
     return dict(schema="verum-linux-pair-smoke/1", target=TARGET, host_glibc=host, abi=abi,
+                host_os="ubuntu-24.04", manifest_sha256=pin_sha256,
+                scope="gst-direct-controls" if gst else "supervised-and-modules",
+                gst_revision=gate.MODULE_GST if gst else None,
                 pin=pin, elaborator=elaborator, source=sources, native=native, modules=modules)
 
 
@@ -228,11 +327,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--pin", type=Path, required=True)
+    parser.add_argument("--pin-sha256", required=True, help="independently approved SHA-256 of the raw manifest")
     parser.add_argument("--elaborator", required=True)
+    parser.add_argument("--require-gst-policy", type=Path, metavar="GST_GIT",
+                        help="check the pinned GST direct protocol and four fixtures instead of newer modules")
     parser.add_argument("--stage", type=Path, help="retain the two checked executables in a new directory")
     args = parser.parse_args()
     try:
-        result = qualify(args.directory, gate.decode(args.pin.read_bytes()), args.elaborator, args.stage)
+        result = qualify(args.directory, args.pin, args.pin_sha256, args.elaborator,
+                         args.stage, args.require_gst_policy)
         print(json.dumps(result, allow_nan=False))
     except (InspectionError, OSError, ValueError, TypeError, KeyError, RecursionError,
             subprocess.SubprocessError) as error:

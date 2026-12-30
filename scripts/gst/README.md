@@ -350,10 +350,12 @@ and up to 32 sequential native processes, each with its own deadline.
 
 ## Checking the Linux x86_64 GNU pair
 
-Use a Linux x86_64 glibc runner with `readelf` and an executable temporary
-filesystem. Set `BIN` to the directory containing `verum-source-replay` and
-`verum-proof` as regular executable files. To build them from a reviewed
-checkout, set a private absolute `CARGO_TARGET_DIR` and run the following.
+Use a clean Ubuntu 24.04 x86_64 runner with glibc 2.39, GNU `readelf` and
+an executable temporary filesystem. Set `BIN` to the directory containing
+`verum-source-replay` and `verum-proof` as regular executable files.
+Each file must fit the Noesis limit of 32 MiB. To build a current candidate
+from a reviewed checkout, set a private absolute `CARGO_TARGET_DIR` and run
+the following.
 
 ```sh
 cargo build --locked --release -p verum_proof --features process --bin verum-proof
@@ -361,18 +363,25 @@ cargo build --locked --release -p verum_source_proof --bin verum-source-replay
 BIN="$CARGO_TARGET_DIR/release"
 ```
 
-Obtain `PIN` and `ELABORATOR` from an independent review of this Linux build.
-`PIN` names a JSON file with exactly five fields, `schema` set to
+Obtain `PIN_SHA256` and `ELABORATOR` from independent review **before**
+accepting the delivery. `PIN` names a separate Linux manifest, at most
+64 KiB. The gate compares its exact bytes with the approved `PIN_SHA256`
+before parsing JSON and again before retaining the pair. An added newline
+changes the digest. Computing the expected digest from the arriving file
+would let someone replace both workers and the manifest together.
+
+The manifest has exactly five fields, `schema` set to
 `gst-verum-toolchain/1`, `profile` set to `verum-native/1`, `checker` set to the
 native checker identity, and `source_sha256` and `native_sha256` set to the
 respective executable digests. `ELABORATOR` is the source elaborator identity.
-Use lowercase hexadecimal for all four identities. Keep the reviewed
+Use lowercase hexadecimal for all identities. Keep the reviewed
 revision, toolchain and lockfile digest with the approval.
 
 ```sh
 python3 -B scripts/ci/tests/test_gst_linux_pair.py
 python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
-  --elaborator "$ELABORATOR" --stage "$NEW_DIR" > linux-pair.json
+  --pin-sha256 "$PIN_SHA256" --elaborator "$ELABORATOR" \
+  --stage "$NEW_DIR" > linux-pair.json
 ```
 
 The first command checks synthetic controls only. The second checks ELF
@@ -380,7 +389,36 @@ and host ABI, runs both workers, verifies the closed identity proof and an
 imported proof, and checks the reported limits, including Linux address
 space. It requires separate refusals for a changed term or statement,
 unsupported Int input, missing import, unavailable worker and zero deadline.
-Require exit zero and the `verum-linux-pair-smoke/1` report. Optional
+Require exit zero, `verum-linux-pair-smoke/1`, the approved `manifest_sha256`
+and `scope=supervised-and-modules`. Both files must pass ELF, loader,
+dependency and versioned-import checks before either runs. Missing ABI
+evidence or a glibc requirement above 2.39 stops the check. Optional
 `--stage` retains the checked pair in a new directory under an existing
-writable parent. This covers the current host and these fixtures. Other
-glibc baselines, the CLI, stdlib and GST corpus need separate qualification.
+writable parent.
+
+### Checking the fixed GST worker policy
+
+To test a Linux rebuild against the established direct protocol, use
+`--require-gst-policy` with the GST Git checkout. This separate mode requires
+the reviewed checker and elaborator identities, which a newer checkout may
+have changed. Both binaries still require independent Linux digests.
+
+```sh
+python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
+  --pin-sha256 "$PIN_SHA256" --elaborator "$ELABORATOR" \
+  --require-gst-policy "$GST" > linux-gst-direct.json
+```
+
+Require `scope=gst-direct-controls` and `gst_revision` equal to
+`f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481`.
+The command reads the policy, `Bridges.vr` and four expected reports from
+those Git objects. It compares the complete `balance_excess` original and
+mutation under `--worker`, and the finite `x` and `false` cases under
+`--check-requires`. The native process rechecks the two positive judgments,
+the requires witness and the counterexample. The direct protocol has no
+module check, so this report carries `modules=null`.
+
+Both modes cover these probes on this host only. GST still needs its own
+Noesis run under `bwrap`, full fixture and snapshot checks, and separate
+review of changed checker or elaborator identities. CLI, stdlib and other
+glibc baselines require separate qualification.
