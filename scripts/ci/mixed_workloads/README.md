@@ -145,6 +145,7 @@ and evidence. The directory's parent must already exist.
 
 ```sh
 python3 -B scripts/ci/check_byte_ranges.py "$verum" "$measure" "$work/ranges"
+python3 -B scripts/ci/check_byte_ranges.py "$verum" "$measure" "$work/kmp" --case kmp
 ```
 
 The [fixture](ranges.vr) visits every half-open slice of a 20-byte text
@@ -152,6 +153,11 @@ containing embedded NULs. An independent byte oracle checks prefix, suffix,
 first match and last match for all 231 slices. The driver checks output once
 through the interpreter CLI and then over eight entries in a single VM using
 the image from that invocation. Use `--entries N` for 2 to 256 entries.
+
+The [periodic search fixture](kmp.vr) checks `find`, `rfind` and the sign
+of `cmp` on ten pairs. It exercises a match after seven false anchors, the
+transition to KMP after eight, a miss, overlapping matches, embedded NULs
+and UTF-8 byte offsets. Both workloads use the same retention budgets.
 
 Exit 0 means that live heap bytes, object count, thread table entries and
 table capacity stayed at or below their first return values. Exit 1 means

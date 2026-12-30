@@ -12,7 +12,7 @@ import check_vm_retention as vm
 from measure_script_runtime import child_environment, digest, validate_route
 
 
-SOURCE = Path(__file__).with_name("mixed_workloads") / "ranges.vr"
+FIXTURES = Path(__file__).with_name("mixed_workloads")
 
 
 def oracle():
@@ -26,16 +26,41 @@ def oracle():
     return "".join(f"{item}\n".lower() for item in lines).encode("ascii")
 
 
-def run(verum, probe, output, entries):
+def kmp_oracle():
+    # The periodic prefix supplies seven or eight failed anchors before
+    # the first match. UTF-8 offsets and lexicographic order are bytewise.
+    examples = (
+        (b"", b""),
+        (b"x", b"xx"),
+        (b"ababa", b"a"),
+        (b"aaaaa", b"aaa"),
+        (b"a" * 11 + b"b", b"aaaab"),
+        (b"a" * 12 + b"b", b"aaaab"),
+        (b"a" * 12, b"aaaab"),
+        (b"a" * 15 + b"baaaab", b"aaaab"),
+        (("у" * 12 + "я").encode(), "ууууя".encode()),
+        (b"a" * 12 + b"\0b", b"aaaa\0b"),
+    )
+    lines = []
+    for text, part in examples:
+        lines.extend((text.find(part), text.rfind(part), (text > part) - (text < part)))
+    return "".join(f"{item}\n" for item in lines).encode("ascii")
+
+
+CASES = {"ranges": oracle, "kmp": kmp_oracle}
+
+
+def run(verum, probe, output, entries, case="ranges"):
     vm.unsigned("entries", entries, 2, 256)
-    files = dict(verum=verum, probe=probe, source=SOURCE)
+    expected = CASES[case]()
+    fixture = FIXTURES / f"{case}.vr"
+    files = dict(verum=verum, probe=probe, source=fixture)
     pins = {k: digest(f) for k, f in files.items()}
     output.mkdir()
     home = output / "home"
     home.mkdir()
-    source = output / SOURCE.name
-    shutil.copyfile(SOURCE, source)
-    expected = oracle()
+    source = output / fixture.name
+    shutil.copyfile(fixture, source)
     (output / "expected").write_bytes(expected)
 
     def capture(label, command):
@@ -85,9 +110,10 @@ def main():
     parser.add_argument("probe", type=Path, help="measure_project_image without heap_census")
     parser.add_argument("output", type=Path, help="new directory for raw logs, cache and report")
     parser.add_argument("--entries", type=int, default=8)
+    parser.add_argument("--case", choices=CASES, default="ranges")
     args = parser.parse_args()
     try:
-        report = run(args.verum.resolve(), args.probe.resolve(), args.output.resolve(), args.entries)
+        report = run(args.verum.resolve(), args.probe.resolve(), args.output.resolve(), args.entries, args.case)
         result = json.dumps(report, indent=2)
         (args.output / "report.json").write_text(result + "\n", encoding="utf-8")
     except (ValueError, KeyError, OSError, RuntimeError, TypeError, subprocess.TimeoutExpired) as exc:

@@ -1,0 +1,26 @@
+mount core.text.Text;
+mount core.base.ordering.Ordering;
+
+fn probe(a: Text, b: Text) {
+    print(a.find(&b).unwrap_or(-1));
+    print(a.rfind(&b).unwrap_or(-1));
+    let sign = match a.cmp(&b) {
+        Ordering.Less => -1,
+        Ordering.Equal => 0,
+        Ordering.Greater => 1,
+    };
+    print(sign);
+}
+
+fn main() {
+    probe("", "");
+    probe("x", "xx");
+    probe("ababa", "a");
+    probe("aaaaa", "aaa");
+    probe("aaaaaaaaaaab", "aaaab");
+    probe("aaaaaaaaaaaab", "aaaab");
+    probe("aaaaaaaaaaaa", "aaaab");
+    probe("aaaaaaaaaaaaaaabaaaab", "aaaab");
+    probe("ууууууууууууя", "ууууя");
+    probe("aaaaaaaaaaaa\0b", "aaaa\0b");
+}

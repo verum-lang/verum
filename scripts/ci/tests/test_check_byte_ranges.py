@@ -33,17 +33,29 @@ class ByteRanges(unittest.TestCase):
         self.assertEqual(lines[80:84], [b"true", b"true", b"0", b"0"])  # [0,20)
         self.assertEqual(lines[168:172], [b"false", b"false", b"2", b"16"])  # [2,3)
 
-    def invoke(self, *, meta=None, route=b"interpreter", wrong=False, mutate=False, fail=False, flat=False):
+    def test_kmp_matches_at_the_boundary_and_an_absent_needle(self):
+        lines = gate.kmp_oracle().splitlines()
+        self.assertEqual(len(lines), 30)
+        self.assertEqual(lines[12:21], [b"7", b"7", b"-1", b"8", b"8", b"-1", b"-1", b"-1", b"-1"])
+        self.assertEqual(lines[21:], [b"11", b"16", b"-1", b"16", b"16", b"-1", b"8", b"8", b"1"])
+        self.assertEqual(self.invoke(case="kmp", flat=True), (0, 2))
+        self.assertEqual(self.invoke(case="kmp"), (1, 2))
+        self.assertEqual(self.invoke(case="kmp", flat=True, false_hit=True), (2, 2))
+        self.assertFalse((self.out / "report.json").exists())
+
+    def invoke(self, *, meta=None, route=b"interpreter", wrong=False, mutate=False, fail=False, flat=False,
+               case="ranges", false_hit=False):
         self.out = self.root / str(len(list(self.root.iterdir())))
         home = self.out / "home"
         image = home / ".verum/script-cache/item/cog.vbc"
-        answer = gate.oracle()
+        answer = gate.CASES[case]()
+        entry = case + ".main"
 
         def capture(cmd, *, cwd, env, **kwargs):
             self.assertEqual((cwd, Path(env["HOME"])), (self.out, home))
             if cmd[0] == self.cli:
-                self.assertEqual(cmd[1:], ["run", "--interp", "ranges.vr"])
-                source = cwd / "ranges.vr"
+                self.assertEqual(cmd[1:], ["run", "--interp", case + ".vr"])
+                source = cwd / (case + ".vr")
                 image.parent.mkdir(parents=True)
                 image.write_bytes(b"\x01\0\0\0\x10a")
                 data = dict(source_path=str(source), source_len=source.stat().st_size,
@@ -51,19 +63,26 @@ class ByteRanges(unittest.TestCase):
                 data.update(meta or {})
                 image.with_name("meta.toml").write_text("".join(f"{k}={json.dumps(v)}\n" for k, v in data.items()))
                 return subprocess.CompletedProcess(cmd, 0, answer[:-1] if wrong else answer,
-                                                   b"Running ranges.vr (" + route + b")\n")
-            self.assertEqual(cmd, [self.probe, "--entries", "2", image, fixture.PAYLOAD, "6", "1", "ranges.main"])
+                                                   f"Running {case}.vr (".encode() + route + b")\n")
+            self.assertEqual(cmd, [self.probe, "--entries", "2", image, fixture.PAYLOAD, "6", "1", entry])
             if fail:
                 return subprocess.CompletedProcess(cmd, 3, b"", b"probe stopped")
             if mutate:
                 image.write_bytes(b"\x01\0\0\0\x10b")
-            rows = [dict(fixture.measurement(i), entry="ranges.main", entries=2,
+            rows = [dict(fixture.measurement(i), entry=entry, entries=2,
                          vbc_len=6, decoded_len=1) for i in range(2)]
             if flat:
                 rows[1]["vm_heap"] = rows[0]["vm_heap"]
-            return subprocess.CompletedProcess(cmd, 0, answer * 2, fixture.encoded(rows))
+            second = answer.splitlines(keepends=True)
+            if false_hit:
+                # Keep the byte count unchanged. Only the second invocation
+                # claims a match for the absent needle.
+                second[18] = b"10\n"
+            return subprocess.CompletedProcess(cmd, 0, answer + b"".join(second), fixture.encoded(rows))
 
         argv = ["check_byte_ranges", str(self.cli), str(self.probe), str(self.out), "--entries", "2"]
+        if case != "ranges":
+            argv.extend(["--case", case])
         with (patch.object(gate.subprocess, "run", side_effect=capture) as calls, patch.object(sys, "argv", argv),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             return gate.main(), calls.call_count
