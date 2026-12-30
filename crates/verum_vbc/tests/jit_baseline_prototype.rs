@@ -421,7 +421,8 @@ fn scalar_bitwise_unary_and_compare_ops_match_tier0() {
     encode_instruction(&I::Bitwise { op: BitwiseOp::And, dst: Reg(5), a: Reg(3), b: Reg(1) }, &mut bc);
     encode_instruction(&I::Bitwise { op: BitwiseOp::Or, dst: Reg(5), a: Reg(5), b: Reg(2) }, &mut bc);
     encode_instruction(&I::CmpI { op: CompareOp::Lt, dst: Reg(6), a: Reg(0), b: Reg(1) }, &mut bc);
-    encode_instruction(&I::BinaryI { op: BinaryIntOp::Add, dst: Reg(5), a: Reg(5), b: Reg(6) }, &mut bc);
+    encode_instruction(&I::CvtBI { dst: Reg(7), src: Reg(6) }, &mut bc);
+    encode_instruction(&I::BinaryI { op: BinaryIntOp::Add, dst: Reg(5), a: Reg(5), b: Reg(7) }, &mut bc);
     encode_instruction(&I::UnaryI { op: UnaryIntOp::Dec, dst: Reg(5), src: Reg(5) }, &mut bc);
     encode_instruction(&I::Ret { value: Reg(5) }, &mut bc);
 
@@ -432,7 +433,7 @@ fn scalar_bitwise_unary_and_compare_ops_match_tier0() {
         id: FunctionId(0),
         name,
         params: vec![ParamDescriptor::default(), ParamDescriptor::default()].into(),
-        register_count: 7,
+        register_count: 8,
         bytecode_offset: 0,
         bytecode_length: bc_len,
         ..Default::default()
@@ -560,4 +561,283 @@ fn default_policy_is_disabled_and_unverified_regions_fail_closed_to_portable_fal
             JitRejectReason::UnsupportedInstruction { .. }
         ))
     ));
+}
+
+#[test]
+fn oscillator_binary64_kernel_exact_parity_fuel_deopt_and_nan_compares() {
+    use verum_vbc::instruction::{BinaryFloatOp, FloatToIntMode, UnaryFloatOp};
+    use verum_vbc::jit::{native_result_to_value, resume_typed_in_tier0};
+
+    // Euler-Cromer symplectic harmonic oscillator (exact 9-workload `oscillator` kernel!):
+    //   x = 1.0, v = 0.0, dt = 0.001, k = 1.0
+    //   for step in 0..steps:
+    //     v = v - k * x * dt
+    //     x = x + v * dt
+    //   return x + v
+    let mut module = VbcModule::new("jit_oscillator".to_string());
+    let mut bc = Vec::new();
+    // r0 = steps (Int)
+    // r1 = i (Int = 0)
+    // r2 = x (Float = 1.0)
+    // r3 = v (Float = 0.0)
+    // r4 = dt (Float = 0.001)
+    // r5 = tmp (Float)
+    // r6 = cond (Bool)
+    encode_instruction(&I::LoadSmallI { dst: Reg(1), value: 0 }, &mut bc);
+    encode_instruction(&I::LoadF { dst: Reg(2), value: 1.0 }, &mut bc);
+    encode_instruction(&I::LoadF { dst: Reg(3), value: 0.0 }, &mut bc);
+    encode_instruction(&I::LoadF { dst: Reg(4), value: 0.001 }, &mut bc);
+
+    let loop_hdr = bc.len();
+    encode_instruction(
+        &I::CmpI { op: CompareOp::Lt, dst: Reg(6), a: Reg(1), b: Reg(0) },
+        &mut bc,
+    );
+    let jmp_exit_pos = bc.len();
+    encode_instruction(&I::JmpNot { cond: Reg(6), offset: 0 }, &mut bc);
+    let jmp_exit_after = bc.len();
+
+    // v = v - x * dt
+    encode_instruction(&I::BinaryF { op: BinaryFloatOp::Mul, dst: Reg(5), a: Reg(2), b: Reg(4) }, &mut bc);
+    encode_instruction(&I::BinaryF { op: BinaryFloatOp::Sub, dst: Reg(3), a: Reg(3), b: Reg(5) }, &mut bc);
+    // x = x + v * dt
+    encode_instruction(&I::BinaryF { op: BinaryFloatOp::Mul, dst: Reg(5), a: Reg(3), b: Reg(4) }, &mut bc);
+    encode_instruction(&I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(2), a: Reg(2), b: Reg(5) }, &mut bc);
+    // i += 1
+    encode_instruction(&I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) }, &mut bc);
+    // Backedge to loop_hdr
+    let back_pos = bc.len();
+    encode_instruction(&I::Jmp { offset: -64 }, &mut bc);
+    let back_after = bc.len();
+    let back_rel = (loop_hdr as i32) - (back_after as i32);
+    let mut back_fixed = Vec::new();
+    encode_instruction(&I::Jmp { offset: back_rel }, &mut back_fixed);
+    assert_eq!(back_fixed.len(), back_after - back_pos);
+    bc[back_pos..back_after].copy_from_slice(&back_fixed);
+
+    let exit_pos = bc.len();
+    let exit_rel = (exit_pos as i32) - (jmp_exit_after as i32);
+    let mut exit_fixed = Vec::new();
+    encode_instruction(&I::JmpNot { cond: Reg(6), offset: exit_rel }, &mut exit_fixed);
+    assert_eq!(exit_fixed.len(), jmp_exit_after - jmp_exit_pos);
+    bc[jmp_exit_pos..jmp_exit_after].copy_from_slice(&exit_fixed);
+
+    // Return x + v (exercise UnaryF::Abs + UnaryF::Neg + Sqrt on a checkable path too? Keep pure oscillator!)
+    encode_instruction(&I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(5), a: Reg(2), b: Reg(3) }, &mut bc);
+    encode_instruction(&I::Ret { value: Reg(5) }, &mut bc);
+
+    let bc_len = bc.len() as u32;
+    module.bytecode = bc;
+    let name = module.intern_string("euler_cromer");
+    let fid = module.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name,
+        params: vec![ParamDescriptor::default()].into(),
+        register_count: 7,
+        bytecode_offset: 0,
+        bytecode_length: bc_len,
+        ..Default::default()
+    });
+    let digest = TypedExecutionFacts::function_bytecode_digest(&module, fid).unwrap();
+    let mut facts = TypedExecutionFacts::new();
+    facts
+        .insert(FunctionExecutionFact {
+            function_id: fid,
+            param_reps: List::from(vec![ValueRep::UnboxedI64]),
+            param_ownership: List::from(vec![OwnershipFact::UniqueOwned]),
+            return_rep: ValueRep::UnboxedF64,
+            return_ownership: OwnershipFact::UniqueOwned,
+            pure_no_alloc: true,
+            may_throw: false,
+            bytecode_digest: digest,
+        })
+        .unwrap();
+    let module = Arc::new(module);
+
+    // Exact IEEE-754 reference calculation.
+    let ref_osc = |steps: i64| -> f64 {
+        let mut x = 1.0_f64;
+        let mut v = 0.0_f64;
+        let dt = 0.001_f64;
+        for _ in 0..steps {
+            v -= x * dt;
+            x += v * dt;
+        }
+        x + v
+    };
+
+    let steps = 100_000i64;
+    let expected = ref_osc(steps);
+    let t0 = Instant::now();
+    let tier0_val = execute_tier0_with_args(Arc::clone(&module), fid, &[steps])
+        .unwrap()
+        .as_f64();
+    let tier0_ns = t0.elapsed().as_nanos();
+    assert_eq!(tier0_val.to_bits(), expected.to_bits());
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        let compiled =
+            CompiledScalarRegion::compile(JitPolicy::AllowNative, &module, fid, &facts).unwrap();
+        let tj = Instant::now();
+        let exit = compiled.execute(&[steps], 1_000_000).unwrap();
+        let jit_ns = tj.elapsed().as_nanos();
+        match exit {
+            NativeExit::Returned { value, remaining_fuel } => {
+                let got = native_result_to_value(value, ValueRep::UnboxedF64)
+                    .unwrap()
+                    .as_f64();
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "AArch64 binary64 oscillator must be bit-identical to IEEE-754 reference"
+                );
+                assert_eq!(remaining_fuel, 1_000_000 - steps as u64);
+                eprintln!(
+                    "[T6607 oscillator({steps})] bits={:#018x} compile={}us code={}B tier0={}us jit={}us speedup={:.2}x",
+                    got.to_bits(),
+                    compiled.compile_ns() / 1_000,
+                    compiled.code_bytes(),
+                    tier0_ns / 1_000,
+                    jit_ns / 1_000,
+                    (tier0_ns as f64) / (jit_ns.max(1) as f64),
+                );
+            }
+            other => panic!("expected Returned, got {other:?}"),
+        }
+
+        // Mid-loop fuel exhaustion at fuel=25_000 deopts at exact loop_hdr and resumes
+        // losslessly in Tier-0 with exact IEEE-754 float bits preserved!
+        let partial = compiled.execute(&[steps], 25_000).unwrap();
+        match partial {
+            NativeExit::FuelExhausted { vbc_pc, regs } => {
+                assert_eq!(vbc_pc, loop_hdr as u32);
+                let resumed = resume_typed_in_tier0(
+                    Arc::clone(&module),
+                    fid,
+                    vbc_pc,
+                    regs.as_slice(),
+                    compiled.region().slot_kinds.as_slice(),
+                )
+                .unwrap()
+                .as_f64();
+                assert_eq!(
+                    resumed.to_bits(),
+                    expected.to_bits(),
+                    "FP deopt + Tier-0 resumption must stay bit-exact"
+                );
+            }
+            other => panic!("expected FuelExhausted, got {other:?}"),
+        }
+
+        // Exercise UnaryF (Neg, Abs, Sqrt), CvtIF, CvtFI (Trunc/Ceil), and IEEE-754 NaN CmpF!
+        let mut fp_mod = VbcModule::new("jit_fp_ops".to_string());
+        let mut fbc = Vec::new();
+        // r0 = Int(9), r1 = CvtIF(r0)=9.0, r2 = Sqrt(r1)=3.0, r3 = Neg(r2)=-3.0,
+        // r4 = Abs(r3)=3.0, r5 = LoadF(0.7), r6 = r4 + r5 = 3.7,
+        // r7 = CvtFI(Trunc, 3.7)=3, r8 = CvtFI(Ceil, 3.7)=4,
+        // r9 = LoadF(NaN), r10 = CmpF(Lt, r9, r4)=false, r11 = CmpF(Ne, r9, r4)=true
+        // Return r7 * 100 + r8 * 10 + (if r10 { -1 } else { 0 }) + (if r11 { 1 } else { 0 }) = 341
+        verum_vbc::bytecode::encode_instructions_with_fixup(
+            &[
+                I::CvtIF { dst: Reg(1), src: Reg(0) },
+                I::UnaryF { op: UnaryFloatOp::Sqrt, dst: Reg(2), src: Reg(1) },
+                I::UnaryF { op: UnaryFloatOp::Neg, dst: Reg(3), src: Reg(2) },
+                I::UnaryF { op: UnaryFloatOp::Abs, dst: Reg(4), src: Reg(3) },
+                I::LoadF { dst: Reg(5), value: 0.7 },
+                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(6), a: Reg(4), b: Reg(5) },
+                I::CvtFI { mode: FloatToIntMode::Trunc, dst: Reg(7), src: Reg(6) },
+                I::CvtFI { mode: FloatToIntMode::Ceil, dst: Reg(8), src: Reg(6) },
+                I::LoadF { dst: Reg(9), value: f64::NAN },
+                I::CmpF { op: CompareOp::Lt, dst: Reg(10), a: Reg(9), b: Reg(4) },
+                I::CmpF { op: CompareOp::Ne, dst: Reg(11), a: Reg(9), b: Reg(4) },
+                I::LoadSmallI { dst: Reg(12), value: 100 },
+                I::BinaryI { op: BinaryIntOp::Mul, dst: Reg(13), a: Reg(7), b: Reg(12) },
+                I::LoadSmallI { dst: Reg(12), value: 10 },
+                I::BinaryI { op: BinaryIntOp::Mul, dst: Reg(14), a: Reg(8), b: Reg(12) },
+                I::BinaryI { op: BinaryIntOp::Add, dst: Reg(13), a: Reg(13), b: Reg(14) },
+                I::JmpNot { cond: Reg(10), offset: 2 },
+                I::UnaryI { op: UnaryIntOp::Dec, dst: Reg(13), src: Reg(13) },
+                I::JmpNot { cond: Reg(11), offset: 2 },
+                I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(13), src: Reg(13) },
+                I::Ret { value: Reg(13) },
+            ],
+            &mut fbc,
+        );
+        let fbc_len = fbc.len() as u32;
+        fp_mod.bytecode = fbc;
+        let fname = fp_mod.intern_string("fp_ops");
+        let ffid = fp_mod.add_function(FunctionDescriptor {
+            id: FunctionId(0),
+            name: fname,
+            params: vec![ParamDescriptor::default()].into(),
+            register_count: 15,
+            bytecode_offset: 0,
+            bytecode_length: fbc_len,
+            ..Default::default()
+        });
+        let fdig = TypedExecutionFacts::function_bytecode_digest(&fp_mod, ffid).unwrap();
+        let mut ffacts = TypedExecutionFacts::new();
+        ffacts
+            .insert(FunctionExecutionFact {
+                function_id: ffid,
+                param_reps: List::from(vec![ValueRep::UnboxedI64]),
+                param_ownership: List::from(vec![OwnershipFact::UniqueOwned]),
+                return_rep: ValueRep::UnboxedI64,
+                return_ownership: OwnershipFact::UniqueOwned,
+                pure_no_alloc: true,
+                may_throw: false,
+                bytecode_digest: fdig,
+            })
+            .unwrap();
+        let fp_mod = Arc::new(fp_mod);
+        let t0_fp = execute_tier0_with_args(Arc::clone(&fp_mod), ffid, &[9])
+            .unwrap()
+            .try_as_i64()
+            .unwrap();
+        assert_eq!(t0_fp, 341);
+        let compiled_fp =
+            CompiledScalarRegion::compile(JitPolicy::AllowNative, &fp_mod, ffid, &ffacts).unwrap();
+        assert_eq!(
+            compiled_fp.execute(&[9], 100).unwrap(),
+            NativeExit::Returned { value: 341, remaining_fuel: 100 }
+        );
+
+        // Negative control: mixing Float and Int in the same register MUST fail closed!
+        let mut mixed_mod = VbcModule::new("jit_mixed_slot".to_string());
+        let mut mbc = Vec::new();
+        encode_instruction(&I::LoadF { dst: Reg(0), value: 1.5 }, &mut mbc);
+        encode_instruction(&I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(0), b: Reg(0) }, &mut mbc);
+        encode_instruction(&I::Ret { value: Reg(0) }, &mut mbc);
+        let mlen = mbc.len() as u32;
+        mixed_mod.bytecode = mbc;
+        let mname = mixed_mod.intern_string("mixed");
+        let mfid = mixed_mod.add_function(FunctionDescriptor {
+            id: FunctionId(0),
+            name: mname,
+            params: Default::default(),
+            register_count: 1,
+            bytecode_offset: 0,
+            bytecode_length: mlen,
+            ..Default::default()
+        });
+        let mdig = TypedExecutionFacts::function_bytecode_digest(&mixed_mod, mfid).unwrap();
+        let mut mfacts = TypedExecutionFacts::new();
+        mfacts
+            .insert(FunctionExecutionFact {
+                function_id: mfid,
+                param_reps: List::new(),
+                param_ownership: List::new(),
+                return_rep: ValueRep::UnboxedI64,
+                return_ownership: OwnershipFact::UniqueOwned,
+                pure_no_alloc: true,
+                may_throw: false,
+                bytecode_digest: mdig,
+            })
+            .unwrap();
+        assert!(matches!(
+            CompiledScalarRegion::compile(JitPolicy::AllowNative, &mixed_mod, mfid, &mfacts),
+            Err(JitCompileError::Rejected(JitRejectReason::UnsupportedInstruction { .. }))
+        ));
+    }
 }

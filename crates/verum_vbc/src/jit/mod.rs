@@ -26,7 +26,7 @@ use aarch64::{
 use exec_mem::{ExecCodeBuffer, ExecMemError};
 use std::sync::Arc;
 use std::time::Instant;
-use verify::{JitRejectReason, VerifiedScalarRegion, verify_scalar_region};
+use verify::{JitRejectReason, ScalarSlotKind, VerifiedScalarRegion, verify_scalar_region};
 use verum_common::{List, Text};
 
 /// Execution policy controlling whether native JIT compilation is permitted.
@@ -222,6 +222,18 @@ pub fn resume_in_tier0(
     vbc_pc: u32,
     regs: &[i64],
 ) -> InterpreterResult<Value> {
+    resume_typed_in_tier0(module, func_id, vbc_pc, regs, &[])
+}
+
+/// Resume a deoptimized scalar frame using exact per-slot [`ScalarSlotKind`]s
+/// (`Int`, `Float`, `Bool`) so IEEE-754 doubles marshal losslessly into Tier-0.
+pub fn resume_typed_in_tier0(
+    module: Arc<VbcModule>,
+    func_id: FunctionId,
+    vbc_pc: u32,
+    regs: &[i64],
+    slot_kinds: &[ScalarSlotKind],
+) -> InterpreterResult<Value> {
     let mut vm = Interpreter::new(module);
     let reg_count = vm
         .state
@@ -241,9 +253,13 @@ pub fn resume_in_tier0(
         .call_stack
         .push_frame(func_id, reg_count, reg_base, Reg(0))?;
     for (i, &val) in regs.iter().enumerate().take(usize::from(reg_count)) {
-        vm.state
-            .registers
-            .set(reg_base, Reg(i as u16), Value::try_from_i64(val)?);
+        let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Int);
+        let boxed = match kind {
+            ScalarSlotKind::Float => Value::from_f64(f64::from_bits(val as u64)),
+            ScalarSlotKind::Bool => Value::from_bool(val != 0),
+            ScalarSlotKind::Int | ScalarSlotKind::Unknown => Value::try_from_i64(val)?,
+        };
+        vm.state.registers.set(reg_base, Reg(i as u16), boxed);
     }
     vm.state.set_pc(vbc_pc);
     crate::interpreter::dispatch_loop_table(&mut vm.state)
@@ -315,6 +331,7 @@ pub fn execute_tier0_with_args(
 pub fn native_result_to_value(val: i64, rep: ValueRep) -> InterpreterResult<Value> {
     match rep {
         ValueRep::UnboxedBool => Ok(Value::from_bool(val != 0)),
+        ValueRep::UnboxedF64 => Ok(Value::from_f64(f64::from_bits(val as u64))),
         _ => Ok(Value::try_from_i64(val)?),
     }
 }

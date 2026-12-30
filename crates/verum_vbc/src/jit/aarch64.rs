@@ -21,7 +21,10 @@
 //! - `2` = `DivisionByZero`
 
 use super::verify::VerifiedScalarRegion;
-use crate::instruction::{BinaryIntOp, BitwiseOp, CompareOp, Instruction, UnaryIntOp};
+use crate::instruction::{
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
+    UnaryIntOp,
+};
 use verum_common::List;
 
 pub const STATUS_NORMAL_RETURN: u32 = 0;
@@ -59,9 +62,16 @@ const X29: u32 = 29; // FP
 const X30: u32 = 30; // LR
 const SP: u32 = 31;
 
+// Scratch FP registers (caller-saved d0..d2):
+const D0: u32 = 0;
+const D1: u32 = 1;
+const D2: u32 = 2;
+
 // AArch64 condition codes:
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
+const COND_MI: u32 = 0x4; // N == 1 (IEEE-754 ordered < after FCMP)
+const COND_LS: u32 = 0x9; // C == 0 || Z == 1 (IEEE-754 ordered <= after FCMP)
 const COND_GE: u32 = 0xA;
 const COND_LT: u32 = 0xB;
 const COND_GT: u32 = 0xC;
@@ -73,6 +83,20 @@ fn cmp_to_cond(op: CompareOp) -> u32 {
         CompareOp::Ne => COND_NE,
         CompareOp::Lt => COND_LT,
         CompareOp::Le => COND_LE,
+        CompareOp::Gt => COND_GT,
+        CompareOp::Ge => COND_GE,
+    }
+}
+
+/// IEEE-754 ordered/unordered condition codes following `FCMP Dn, Dm`:
+/// NaN produces `N=0, Z=0, C=1, V=1`, making `Eq`/`Lt`/`Le`/`Gt`/`Ge` false
+/// and `Ne` true.
+fn fcmp_to_cond(op: CompareOp) -> u32 {
+    match op {
+        CompareOp::Eq => COND_EQ,
+        CompareOp::Ne => COND_NE,
+        CompareOp::Lt => COND_MI,
+        CompareOp::Le => COND_LS,
         CompareOp::Gt => COND_GT,
         CompareOp::Ge => COND_GE,
     }
@@ -284,6 +308,71 @@ impl AArch64Assembler {
         self.emit(0x9A9F_07E0 | (((cond ^ 1) & 0xF) << 12) | rd);
     }
 
+    // ---- IEEE-754 binary64 FP instructions ----
+    fn emit_ldr_d(&mut self, rt: u32, rn: u32, slot_index: u16) {
+        let imm12 = u32::from(slot_index);
+        debug_assert!(imm12 < 4096);
+        self.emit(0xFD40_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    fn emit_str_d(&mut self, rt: u32, rn: u32, slot_index: u16) {
+        let imm12 = u32::from(slot_index);
+        debug_assert!(imm12 < 4096);
+        self.emit(0xFD00_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    fn emit_fadd_d(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x1E60_2800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_fsub_d(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x1E60_3800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_fmul_d(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x1E60_0800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_fdiv_d(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x1E60_1800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_fabs_d(&mut self, rd: u32, rn: u32) {
+        self.emit(0x1E60_C000 | (rn << 5) | rd);
+    }
+
+    fn emit_fneg_d(&mut self, rd: u32, rn: u32) {
+        self.emit(0x1E61_4000 | (rn << 5) | rd);
+    }
+
+    fn emit_fsqrt_d(&mut self, rd: u32, rn: u32) {
+        self.emit(0x1E61_C000 | (rn << 5) | rd);
+    }
+
+    fn emit_fcmp_d(&mut self, rn: u32, rm: u32) {
+        self.emit(0x1E60_2000 | (rm << 16) | (rn << 5));
+    }
+
+    fn emit_scvtf_dx(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9E62_0000 | (rn << 5) | rd);
+    }
+
+    fn emit_fcvtzs_xd(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9E78_0000 | (rn << 5) | rd);
+    }
+
+    fn emit_fcvtms_xd(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9E70_0000 | (rn << 5) | rd);
+    }
+
+    fn emit_fcvtps_xd(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9E68_0000 | (rn << 5) | rd);
+    }
+
+    fn emit_fcvtas_xd(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9E64_0000 | (rn << 5) | rd);
+    }
+
     fn emit_ret(&mut self) {
         self.emit(0xD65F_03C0);
     }
@@ -350,6 +439,31 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             }
             Instruction::LoadSmallI { dst, value } => {
                 asm.emit_mov_i64(X10, i64::from(*value));
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadF { dst, value } => {
+                asm.emit_mov_i64(X10, value.to_bits() as i64);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::CvtIF { dst, src } => {
+                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_scvtf_dx(D0, X10);
+                asm.emit_str_d(D0, X19, dst.0);
+            }
+            Instruction::CvtBI { dst, src } => {
+                asm.emit_ldr_x(X10, X19, src.0);
+                asm.emit_cmp_zero(X10);
+                asm.emit_cset_x(X10, COND_NE);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::CvtFI { mode, dst, src } => {
+                asm.emit_ldr_d(D0, X19, src.0);
+                match mode {
+                    FloatToIntMode::Trunc => asm.emit_fcvtzs_xd(X10, D0),
+                    FloatToIntMode::Floor => asm.emit_fcvtms_xd(X10, D0),
+                    FloatToIntMode::Ceil => asm.emit_fcvtps_xd(X10, D0),
+                    FloatToIntMode::Round => asm.emit_fcvtas_xd(X10, D0),
+                }
                 asm.emit_str_x(X10, X19, dst.0);
             }
             Instruction::LoadTrue { dst } => {
@@ -431,6 +545,35 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 asm.emit_ldr_x(X11, X19, b.0);
                 asm.emit_cmp_x(X10, X11);
                 asm.emit_cset_x(X12, cmp_to_cond(*op));
+                asm.emit_str_x(X12, X19, dst.0);
+            }
+            Instruction::BinaryF { op, dst, a, b } => {
+                asm.emit_ldr_d(D0, X19, a.0);
+                asm.emit_ldr_d(D1, X19, b.0);
+                match op {
+                    BinaryFloatOp::Add => asm.emit_fadd_d(D2, D0, D1),
+                    BinaryFloatOp::Sub => asm.emit_fsub_d(D2, D0, D1),
+                    BinaryFloatOp::Mul => asm.emit_fmul_d(D2, D0, D1),
+                    BinaryFloatOp::Div => asm.emit_fdiv_d(D2, D0, D1),
+                    _ => unreachable!("verified scalar region rejected BinaryFloatOp"),
+                }
+                asm.emit_str_d(D2, X19, dst.0);
+            }
+            Instruction::UnaryF { op, dst, src } => {
+                asm.emit_ldr_d(D0, X19, src.0);
+                match op {
+                    UnaryFloatOp::Neg => asm.emit_fneg_d(D1, D0),
+                    UnaryFloatOp::Abs => asm.emit_fabs_d(D1, D0),
+                    UnaryFloatOp::Sqrt => asm.emit_fsqrt_d(D1, D0),
+                    _ => unreachable!("verified scalar region rejected UnaryFloatOp"),
+                }
+                asm.emit_str_d(D1, X19, dst.0);
+            }
+            Instruction::CmpF { op, dst, a, b } => {
+                asm.emit_ldr_d(D0, X19, a.0);
+                asm.emit_ldr_d(D1, X19, b.0);
+                asm.emit_fcmp_d(D0, D1);
+                asm.emit_cset_x(X12, fcmp_to_cond(*op));
                 asm.emit_str_x(X12, X19, dst.0);
             }
             Instruction::Jmp { .. } => {

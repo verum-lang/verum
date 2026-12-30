@@ -8,7 +8,10 @@
 //! unverified code can never reach native emission.
 
 use crate::bytecode::decode_instruction;
-use crate::instruction::{BinaryIntOp, BitwiseOp, CompareOp, Instruction, UnaryIntOp};
+use crate::instruction::{
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
+    UnaryIntOp,
+};
 use crate::module::{FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, TypedFactsError, ValueRep};
 use verum_common::{List, Map, Text};
@@ -35,13 +38,25 @@ pub struct VerifiedInstruction {
     pub branch_target: Option<(usize, u32, bool)>,
 }
 
+/// Statically verified scalar representation of a VBC register slot inside a
+/// [`VerifiedScalarRegion`], enabling exact deopt-to-Tier-0 `Value` marshaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarSlotKind {
+    Unknown,
+    Int,
+    Float,
+    Bool,
+}
+
 /// Verified, pure-scalar VBC function ready for native baseline emission.
 #[derive(Debug, Clone)]
 pub struct VerifiedScalarRegion {
     pub func_id: FunctionId,
     pub register_count: u16,
     pub param_count: usize,
+    pub param_reps: List<ValueRep>,
     pub return_rep: ValueRep,
+    pub slot_kinds: List<ScalarSlotKind>,
     pub bytecode_digest: [u8; 32],
     pub bytecode_len: usize,
     pub instructions: List<VerifiedInstruction>,
@@ -145,7 +160,19 @@ impl std::fmt::Display for JitRejectReason {
 impl std::error::Error for JitRejectReason {}
 
 fn is_scalar_rep(rep: ValueRep) -> bool {
-    matches!(rep, ValueRep::UnboxedI64 | ValueRep::UnboxedBool)
+    matches!(
+        rep,
+        ValueRep::UnboxedI64 | ValueRep::UnboxedF64 | ValueRep::UnboxedBool
+    )
+}
+
+fn rep_to_slot_kind(rep: ValueRep) -> ScalarSlotKind {
+    match rep {
+        ValueRep::UnboxedI64 => ScalarSlotKind::Int,
+        ValueRep::UnboxedF64 => ScalarSlotKind::Float,
+        ValueRep::UnboxedBool => ScalarSlotKind::Bool,
+        _ => ScalarSlotKind::Unknown,
+    }
 }
 
 /// Verify that `func_id` in `module` satisfies every precondition of the
@@ -227,9 +254,18 @@ pub fn verify_scalar_region(
         .get(start..end)
         .ok_or(JitRejectReason::EmptyOrMissingBody(func_id))?;
 
-    // Pass 1: decode every instruction linearly, check opcodes & register bounds.
+    // Pass 1: decode every instruction linearly, check opcodes, register bounds,
+    // and unambiguous per-register scalar slot kinds (`Int` / `Float` / `Bool`).
     let mut instructions: List<VerifiedInstruction> = List::new();
     let mut pc_to_index: Map<u32, usize> = Map::new();
+    let mut slot_kinds: List<ScalarSlotKind> =
+        List::from_elem(ScalarSlotKind::Unknown, usize::from(desc.register_count));
+    for (idx, &rep) in fact.param_reps.iter().enumerate() {
+        if idx < slot_kinds.len() {
+            slot_kinds[idx] = rep_to_slot_kind(rep);
+        }
+    }
+    let mut mov_edges: List<(u32, usize, usize)> = List::new();
     let mut offset = 0usize;
     let reg_limit = desc.register_count;
     let check_reg = |pc: u32, r: crate::instruction::Reg| -> Result<(), JitRejectReason> {
@@ -241,6 +277,28 @@ pub fn verify_scalar_region(
             })
         } else {
             Ok(())
+        }
+    };
+    let unify_slot = |kinds: &mut List<ScalarSlotKind>,
+                      pc: u32,
+                      r: crate::instruction::Reg,
+                      expected: ScalarSlotKind|
+     -> Result<(), JitRejectReason> {
+        let cur = kinds[usize::from(r.0)];
+        if cur == ScalarSlotKind::Unknown {
+            kinds[usize::from(r.0)] = expected;
+            Ok(())
+        } else if cur == expected {
+            Ok(())
+        } else {
+            Err(JitRejectReason::UnsupportedInstruction {
+                pc,
+                detail: format!(
+                    "mixed register representation on r{}: {:?} vs {:?}",
+                    r.0, cur, expected
+                )
+                .into(),
+            })
         }
     };
 
@@ -265,12 +323,43 @@ pub fn verify_scalar_region(
             Instruction::Mov { dst, src } => {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
+                mov_edges.push((pc, usize::from(dst.0), usize::from(src.0)));
             }
-            Instruction::LoadI { dst, .. }
-            | Instruction::LoadSmallI { dst, .. }
-            | Instruction::LoadTrue { dst }
-            | Instruction::LoadFalse { dst } => {
+            Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
                 check_reg(pc, *dst)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+            }
+            Instruction::LoadF { dst, .. } => {
+                check_reg(pc, *dst)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
+            }
+            Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
+                check_reg(pc, *dst)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Bool)?;
+            }
+            Instruction::CvtIF { dst, src } => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
+            }
+            Instruction::CvtBI { dst, src } => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Bool)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+            }
+            Instruction::CvtFI { mode, dst, src } => {
+                match mode {
+                    FloatToIntMode::Trunc
+                    | FloatToIntMode::Floor
+                    | FloatToIntMode::Ceil
+                    | FloatToIntMode::Round => {}
+                }
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Float)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
             }
             Instruction::BinaryI { op, dst, a, b } => {
                 match op {
@@ -289,6 +378,9 @@ pub fn verify_scalar_region(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Int)?;
             }
             Instruction::UnaryI { op, dst, src } => {
                 match op {
@@ -296,6 +388,43 @@ pub fn verify_scalar_region(
                 }
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Int)?;
+            }
+            Instruction::BinaryF { op, dst, a, b } => {
+                match op {
+                    BinaryFloatOp::Add
+                    | BinaryFloatOp::Sub
+                    | BinaryFloatOp::Mul
+                    | BinaryFloatOp::Div => {}
+                    other => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("BinaryFloatOp::{other:?}").into(),
+                        });
+                    }
+                }
+                check_reg(pc, *dst)?;
+                check_reg(pc, *a)?;
+                check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Float)?;
+                unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Float)?;
+            }
+            Instruction::UnaryF { op, dst, src } => {
+                match op {
+                    UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt => {}
+                    other => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("UnaryFloatOp::{other:?}").into(),
+                        });
+                    }
+                }
+                check_reg(pc, *dst)?;
+                check_reg(pc, *src)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Float)?;
+                unify_slot(&mut slot_kinds, pc, *src, ScalarSlotKind::Float)?;
             }
             Instruction::Bitwise { op, dst, a, b } => {
                 match op {
@@ -310,6 +439,11 @@ pub fn verify_scalar_region(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Int)?;
+                if !matches!(op, BitwiseOp::Not) {
+                    unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Int)?;
+                }
             }
             Instruction::CmpI { op, dst, a, b } => {
                 match op {
@@ -323,17 +457,45 @@ pub fn verify_scalar_region(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Bool)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Int)?;
+            }
+            Instruction::CmpF { op, dst, a, b } => {
+                match op {
+                    CompareOp::Eq
+                    | CompareOp::Ne
+                    | CompareOp::Lt
+                    | CompareOp::Le
+                    | CompareOp::Gt
+                    | CompareOp::Ge => {}
+                }
+                check_reg(pc, *dst)?;
+                check_reg(pc, *a)?;
+                check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *dst, ScalarSlotKind::Bool)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Float)?;
+                unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Float)?;
             }
             Instruction::Jmp { .. } => {}
             Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
                 check_reg(pc, *cond)?;
+                if slot_kinds[usize::from(cond.0)] == ScalarSlotKind::Float {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "branch condition cannot be Float".into(),
+                    });
+                }
             }
             Instruction::JmpCmp { a, b, .. } => {
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
+                unify_slot(&mut slot_kinds, pc, *a, ScalarSlotKind::Int)?;
+                unify_slot(&mut slot_kinds, pc, *b, ScalarSlotKind::Int)?;
             }
             Instruction::Ret { value } => {
                 check_reg(pc, *value)?;
+                unify_slot(&mut slot_kinds, pc, *value, rep_to_slot_kind(fact.return_rep))?;
             }
             other => {
                 return Err(JitRejectReason::UnsupportedInstruction {
@@ -351,6 +513,34 @@ pub fn verify_scalar_region(
             instr,
             branch_target: None,
         });
+    }
+
+    // Propagate scalar kinds across Mov edges to a fixed point and fail closed on conflicts.
+    loop {
+        let mut changed = false;
+        for &(pc, dst, src) in mov_edges.iter() {
+            match (slot_kinds[dst], slot_kinds[src]) {
+                (ScalarSlotKind::Unknown, ScalarSlotKind::Unknown) => {}
+                (ScalarSlotKind::Unknown, k) => {
+                    slot_kinds[dst] = k;
+                    changed = true;
+                }
+                (k, ScalarSlotKind::Unknown) => {
+                    slot_kinds[src] = k;
+                    changed = true;
+                }
+                (a, b) if a != b => {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("Mov connects incompatible scalar slots: {a:?} vs {b:?}").into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     // Pass 2: resolve and validate every branch target against exact instruction boundaries.
@@ -386,7 +576,9 @@ pub fn verify_scalar_region(
         func_id,
         register_count: desc.register_count,
         param_count: desc.params.len(),
+        param_reps: fact.param_reps.clone(),
         return_rep: fact.return_rep,
+        slot_kinds,
         bytecode_digest: actual_digest,
         bytecode_len: body.len(),
         instructions,
