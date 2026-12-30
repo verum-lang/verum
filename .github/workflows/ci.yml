@@ -333,6 +333,7 @@ jobs:
           python3 -B scripts/ci/tests/test_gst_projection.py
           python3 -B scripts/ci/tests/test_gst_transfers.py
           python3 -B scripts/ci/tests/test_check_gst_grounding.py
+          python3 -B scripts/ci/tests/test_gst_horn_closure.py
 
       # verum_codegen + verum_integration_tests tier: measured green
       # locally 2026-08-07 (85 tests across 7 targets, 12.5s wall).
