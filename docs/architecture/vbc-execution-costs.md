@@ -640,3 +640,198 @@ were +1.66%, +1.82% and +0.77%. None shipped. T6761 tracks eliminating
 the temporary descriptor when the backing storage and every observer
 are accounted for. A possible escape or interruption still needs the
 original materialization and validation semantics.
+
+## Whole-loop execution and ownership on VBC 2.161 (T6534, T6516, T6652, T6369)
+
+The register graph can now account for the lifetime of the cursor as
+well as the projected step. Starting at construction, a closed plan
+covers the by-value receiver, loop body, backedge, empty case and final
+cleanup. An indexed read still needs a checked owner. Flow admits a
+bounded branch graph with versioned scalar values and numeric drops.
+Generation advances and the caller-visible result are committed after
+validation. A refusal keeps the original entry and its exact diagnostics.
+
+Nested calls have a separate contract. A checked numeric method can
+consume the first receiver grant on the selected path. Counting it as
+a closed loop as well would double-count work. An arbitrary body with
+calls, stores or externally observable exits remains outside this
+closed projection. Only M1 exercised this whole-loop path in the three
+large applications below.
+
+### Paired release measurements
+
+All four macOS arm64 releases used LLVM 23.1.8 and a fresh default host
+archive. The bake covered 587 modules and 53,881 functions. The producer
+reported zero unavailable operation sites. The archive scan found no
+compiler panic stubs. Five implementation notices remain for manual
+review. The host excludes the embedded and no-runtime inputs. These
+gates do not check every proof obligation in the library.
+
+A row compares the release CLI with build 133 (VBC 2.160). The programs
+use their own cached images. Exclude the initial cold pair.
+Use the median of six warm paired ratios. Negative time deltas mean
+faster execution.
+Separate engine runs keep the image fixed and permute all six orderings
+of the baseline engine, the previous stage and the current stage. The
+execution CPU column isolates that last transition. Baseline engines
+and release executables have distinct builds. Do not chain the percentages.
+
+| Build | Runtime commit | Workload | CLI wall | CLI CPU | Peak RSS | Engine CPU vs prior stage |
+|---|---|---|---:|---:|---:|---:|
+| 134 | `1ee85045a` | M1 | -0.67% | -0.59% | -0.04% | -0.96% |
+| 134 | `1ee85045a` | Routes | +2.93% | +2.62% | -0.42% | +0.11% |
+| 134 | `1ee85045a` | 129 documents | -1.87% | -1.97% | +0.12% | -6.36% |
+| 134 | `1ee85045a` | Small routes | -0.73% | +0.24% | +0.07% | — |
+| 134 | `1ee85045a` | Small outline | +1.37% | +0.34% | +0.04% | — |
+| 134 | `1ee85045a` | Hello | -1.90% | -0.96% | +0.16% | — |
+| 135 | `04765685c` | M1 | -9.13% | -9.35% | -0.12% | -9.60% |
+| 135 | `04765685c` | Routes | +3.07% | +3.22% | +0.33% | -1.09% |
+| 135 | `04765685c` | 129 documents | -0.61% | -1.64% | +0.20% | -1.27% |
+| 135 | `04765685c` | Small routes | +3.35% | +1.45% | -0.13% | — |
+| 135 | `04765685c` | Small outline | -1.35% | +0.61% | -0.12% | — |
+| 135 | `04765685c` | Hello | +1.88% | +0.33% | +0.28% | — |
+| 136 | `1263acdeb` | M1 | -9.15% | -9.60% | +0.26% | +0.11% |
+| 136 | `1263acdeb` | Routes | +3.15% | +2.84% | +0.21% | +1.86% |
+| 136 | `1263acdeb` | 129 documents | -2.40% | -2.81% | +0.09% | +1.29% |
+| 136 | `1263acdeb` | Small routes | +0.58% | +0.68% | -0.15% | — |
+| 136 | `1263acdeb` | Small outline | +0.70% | +0.21% | +0.14% | — |
+| 136 | `1263acdeb` | Hello | -0.30% | +0.85% | +0.02% | — |
+| 137 | `f6cb98651` | M1 | -8.72% | -9.20% | -0.13% | +0.03% |
+| 137 | `f6cb98651` | Routes | +3.86% | +3.52% | -0.19% | +0.59% |
+| 137 | `f6cb98651` | 129 documents | -3.90% | -3.42% | -0.25% | +0.34% |
+| 137 | `f6cb98651` | Small routes | +2.01% | +1.53% | +0.03% | — |
+| 137 | `f6cb98651` | Small outline | +0.31% | -0.92% | -0.12% | — |
+| 137 | `f6cb98651` | Hello | +4.02% | +5.92% | +0.05% | — |
+
+The previous engine for 134 is the intermediate closed-loop change
+`eeeab9226`. For 135 through 137 the previous engine is the preceding
+release's source. The common baseline is `a9194bed9`. On the same
+build 137 images, median paired execution CPU changed by −11.95% on
+M1, −0.25% on routes and −9.04% on outlines against that baseline.
+The UHM workload is one M1 tariff project. It does not represent the entire corpus.
+
+For the separate cross-runtime M1 comparison, use five warm processes
+per runtime after a cold run. Validate all 31 fields, including exact
+aggregate values, and require a maximum normalized error below 1e-13.
+The Python and JavaScript ports reproduce the same computations. These
+process timings include startup. They cannot isolate VM execution or
+predict how the runtimes compare on another project.
+
+| M1, build 137 | Warm process median, ms |
+|---|---:|
+| Verum | 2,344.00 |
+| CPython | 992.51 |
+| Node without JIT | 607.85 |
+| Node | 51.54 |
+| Deno | 33.94 |
+| Bun | 29.76 |
+
+In a separate diagnostic series, four release CLIs ran the large routes
+application in eight balanced orders with `VERUM_TRACE_PHASES=startup`.
+Build 137 took longer than 133 on all eight warm pairs, with a median
+paired increase of 2.96%. The mean process difference was 77.53 ms.
+Lookup through preparation added 1.15 ms, the entry call including
+argument setup added 75.72 ms and other work added 0.66 ms. Releases
+133 and 137 produced distinct images. The observation localizes the
+regression to a phase. It cannot identify a single instruction or
+separate the release executable's layout from changes in the image.
+
+The median paired delay of Hello was 0.82 ms in this series. Across the
+six pairs 5.51 of 6.04 ms additional wall time fell outside CachedVbc.
+Ordering mattered. The median delay was 1.63 ms with 133 first and
+0.26 ms with 137 first. Do not infer a dispatch cost from this test.
+
+The publication columns compare the baseline engine and the final
+engine on the same build 137 image. Count new managed heap objects
+published during entry two by subtracting the counters after entry one.
+The live columns show totals at the second return in the final engine.
+
+| Build 137, second entry | Published objects before | Published objects after | Live bytes | Live objects |
+|---|---:|---:|---:|---:|
+| M1 | 1,465,001 | 831,461 | 16,853 | 115 |
+| Routes | 1,411,177 | 1,372,697 | 51,285 | 897 |
+| 129 documents | 796,318 | 549,776 | 51,135 | 895 |
+
+Each application retained the same managed object count and bytes after
+each of eight entries with constructors run once. The four zero-growth
+budgets for live bytes, object count, thread-local table entries and
+capacity all passed relative to the first return. This checks neither
+an unbounded duration nor all process allocations. On M1 the second
+diagnostic entry attributed 349,196,832 of 554,018,650 logical
+instructions (63.03%) to closed regions. Another
+28,316,012 ran in complete batches with physical owners. The graph
+avoided 633,540 Range allocations, leaving 395,460.
+A physical allocation that is later retired still costs work.
+
+Two inner loops in `Density7.integration_l1` and `Density7.is_hermitian`
+account for 140,000 physical Range owners. They already use 1,400,000
+graph method calls, including 1,395,111 private results. The second
+entry also records 111,800 direct graph calls. A method call in a loop
+does not establish execution of the entire loop in the graph. Extending
+these regions requires preserving the outer deferred result, checking
+every intervening read and write, and committing neither register
+updates nor generation advances until the whole turn is admissible.
+
+### What still escapes (T6761)
+
+The byte-view graph can keep a nonescaping descriptor in a verified
+scalar program. It tracks its original owner and checks epochs, bounds,
+and possible observations. On a separate all-slices search over a
+20-byte text with embedded NULs, all 924 answers match for each entry.
+Nevertheless the application retains 1,398 objects and 79,424 bytes
+per additional entry. The two-entry allocation trace on build 134
+attributes 36,960 bytes to 924 byte views from find and rfind, 31,680
+to 200 table backings, and 10,784 to 274 Range.next results. The search
+methods' own return values do retire. This is a balance of allocations
+and retirements, without a claim that every object is reachable.
+
+On build 137 all 236,544 answers matched over 256 entries. Each of
+255 transitions retained the same extra bytes and objects, a total
+of 20,253,120 bytes. The thread tables did not grow. The default
+managed heap peaked at 20,336,887 bytes. Repeating on the same image
+with the experimental sweep threshold of 1,024 gave a peak of 59,511
+bytes across 381 collections. The highest return still exceeded the
+first by 26,848 bytes. Both runs exceeded the zero-growth budget.
+
+The tag and payload slots can carry a receiver loan from an earlier use.
+A Unit write leaves that loan's generation valid. Moving only the step
+result to a fresh slot does not establish a private three-slot window.
+The empty edge must preserve cursor cleanup. Regression tests cover both
+conditions. T6761 stays open. Reproduce with the [single-VM range
+check](../../scripts/ci/mixed_workloads/README.md#check-text-search-and-nested-range-iteration).
+
+### Managed roots and polling (T6762, T6763, T6764)
+
+Value arrays and raw buffers can both carry UNIT. Array producers must
+mark the slot layout, preserve it on growth, clear a popped private slot
+and consume the layout marker on transfer to LIST. A stale marker in an
+intermediate build prevented the retirement of 21,004 record/backing
+pairs on M1, an exact excess of 12,266,336 bytes. After reallocation,
+Clone copies the slot layout of an untyped backing without inheriting
+loan flags. Tests trace children again after sweeping. The same bits in
+a raw byte buffer must never keep objects alive.
+
+Collection remains opt-in. With `VERUM_SAFEPOINT_GC_THRESHOLD=1024`,
+two traced entries of both text workloads preserved all three groups of
+256 objects at the copy site. A separate comparison on images from 135
+used engines `1263acdeb` and `6283a2d2e`. A numeric program that
+cannot increase the managed object count can cross a poll while the
+live count is strictly below the next threshold. The opposite decision
+had forced wide intermediate words into the thread-local table. After
+eight entries on M1, 402,250 entries became six, with all 21 collections
+preserved. The default already held six. A pending collection, a mutable
+cancellation source or an expired deadline still forces ordinary dispatch.
+No issued index is reused. On a fresh 137 image the same threshold
+kept six boxed words across eight M1 entries and 21 collections. The
+managed heap varied across entries, ending at 223,813 bytes. This is
+one reason to keep the collection experiment separate from default
+measurements.
+
+Build with `cargo build --release --locked -p verum_cli --bin verum`.
+Use `measure_project_image` with compression, table dispatch, FFI and
+codegen for timing. Enable heap census and dispatch samples only in the
+separate diagnostic probe. The execution protocol above requires matching
+image digest and decoded size, entry point and output for every repetition.
+Run `cargo test -p verum_vbc --lib word_poll_` for the five poll controls
+and `cargo test -p verum_vbc --test vm_exact_roots --test vm_safepoint_crossing`
+for the collection controls.
