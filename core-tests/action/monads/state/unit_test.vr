@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/action/monads/state/unit_test.vr — State monad combinators
+// =============================================================================
+
+mount core.action.monads.state.{
+    state_unit, state_get, state_put, state_strength, state_run,
+};
+
+@test
+fn test_action_state_unit_get_put_strength() {
+    let (v1, s1) = state_run(state_unit<Int, Text>("ok"), 10);
+    assert_eq(v1, "ok");
+    assert_eq(s1, 10);
+
+    let (v2, s2) = state_run(state_get<Int>(), 25);
+    assert_eq(v2, 25);
+    assert_eq(s2, 25);
+
+    let (_, s3) = state_run(state_put<Int>(99), 1);
+    assert_eq(s3, 99);
+
+    let ((tag, cur), s4) = state_run(state_strength<Int, Text, Int>("cur", state_get<Int>()), 77);
+    assert_eq(tag, "cur");
+    assert_eq(cur, 77);
+    assert_eq(s4, 77);
+}

@@ -1,0 +1,21 @@
+// =============================================================================
+// core-tests/action/monads/reader/unit_test.vr — Reader monad combinators
+// =============================================================================
+
+mount core.action.monads.reader.{
+    reader_unit, reader_ask, reader_strength, reader_run,
+};
+
+@test
+fn test_action_reader_unit_ask_strength() {
+    let m_unit = reader_unit<Int, Int>(42);
+    assert_eq(reader_run(m_unit, 99), 42);
+
+    let m_ask = reader_ask<Int>();
+    assert_eq(reader_run(m_ask, 123), 123);
+
+    let m_str = reader_strength<Int, Text, Int>("env", reader_ask<Int>());
+    let (label, env_val) = reader_run(m_str, 7);
+    assert_eq(label, "env");
+    assert_eq(env_val, 7);
+}

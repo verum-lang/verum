@@ -1,0 +1,20 @@
+// =============================================================================
+// core-tests/cache/adapters/memory/unit_test.vr — In-memory cache adapter
+// =============================================================================
+
+mount core.cache.adapters.memory.{MemoryCache};
+
+@test
+fn test_cache_memory_adapter_lifecycle() {
+    let unbounded = MemoryCache.new();
+    assert(unbounded.is_empty());
+    assert_eq(unbounded.len(), 0);
+    assert(unbounded.capacity().is_none());
+    assert_eq(unbounded.purge_expired(), 0);
+    unbounded.clear();
+
+    let bounded = MemoryCache.with_capacity(64);
+    assert(bounded.is_empty());
+    assert_eq(bounded.capacity(), Maybe.Some(64));
+    assert_eq(bounded.purge_expired(), 0);
+}

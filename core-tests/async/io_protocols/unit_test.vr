@@ -1,0 +1,16 @@
+// =============================================================================
+// core-tests/async/io_protocols/unit_test.vr — Async I/O future constructors
+// =============================================================================
+
+mount core.io.protocols.{EmptyReader, Sink};
+mount core.async.io_protocols.{ReadFuture, WriteFuture, FlushFuture};
+
+@test
+fn test_async_io_protocols_future_constructors() {
+    let rbuf: List<Byte> = [0_u8, 0_u8, 0_u8, 0_u8];
+    let _rf: ReadFuture<EmptyReader> = ReadFuture.new(EmptyReader(), rbuf);
+    let wbuf: List<Byte> = [0x41_u8, 0x42_u8];
+    let _wf: WriteFuture<Sink> = WriteFuture.new(Sink(), wbuf);
+    let _ff: FlushFuture<Sink> = FlushFuture.new(Sink());
+    assert(true);
+}

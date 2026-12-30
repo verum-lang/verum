@@ -1,0 +1,11 @@
+// =============================================================================
+// core-tests/search/meilisearch/client/unit_test.vr — MeiliConfig builder
+// =============================================================================
+
+mount core.search.meilisearch.client.{MeiliConfig, meili_config};
+
+@test
+fn test_meilisearch_client_config_construction() {
+    let _cfg: MeiliConfig = meili_config("http://127.0.0.1:7700", "master-key", "verum_docs");
+    assert(true);
+}

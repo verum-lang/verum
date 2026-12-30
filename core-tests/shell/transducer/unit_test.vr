@@ -1,0 +1,14 @@
+// =============================================================================
+// core-tests/shell/transducer/unit_test.vr — Shell streaming reducers
+// =============================================================================
+
+mount core.shell.transducer.{counter, drain};
+
+@test
+fn test_shell_transducer_counter_and_drain() {
+    let c1 = counter<Text>(0, "line-1");
+    let _c2 = counter<Int>(1, 42);
+    let _d = drain<Text>((), "discarded");
+    let _ = c1;
+    assert(true);
+}

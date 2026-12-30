@@ -1,0 +1,11 @@
+// =============================================================================
+// core-tests/runtime/executor/unit_test.vr — RuntimeExecutor & NoopExecutor
+// =============================================================================
+
+mount core.runtime.executor.{NoopExecutor};
+
+@test
+fn test_runtime_noop_executor_marker() {
+    let _exec: NoopExecutor = NoopExecutor();
+    assert(true);
+}

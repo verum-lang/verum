@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/redis/client/unit_test.vr — RedisConfig builder & RedisError
+// =============================================================================
+
+mount core.redis.client.{RedisConfig, RedisError, redis_config_default};
+
+@test
+fn test_redis_client_config_and_errors() {
+    let _cfg: RedisConfig = redis_config_default()
+        .with_address("127.0.0.1:6379")
+        .with_username("default")
+        .with_password("secret")
+        .with_db(2)
+        .with_pool_size(16);
+
+    let e1 = RedisError.NotFound("session:1");
+    let e2 = RedisError.Network("connection refused");
+    let e3 = RedisError.Auth("NOAUTH");
+    let e4 = RedisError.TypeMismatch { expected: "integer", found: "bulk" };
+    let e5 = RedisError.RedirectLoop { hops: 6 };
+
+    assert(f"{e1}".contains("session:1"));
+    assert(!f"{e2}".is_empty());
+    assert(!f"{e3}".is_empty());
+    assert(!f"{e4}".is_empty());
+    assert(!f"{e5}".is_empty());
+}
