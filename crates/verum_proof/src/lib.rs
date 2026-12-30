@@ -6,6 +6,7 @@ mod binders;
 pub mod clause_intent;
 mod derivation;
 pub mod difference;
+pub mod difference_branch;
 pub mod ground;
 pub mod lean_export;
 pub mod limits;
