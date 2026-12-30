@@ -114,6 +114,7 @@ pub mod validate;
 pub mod disassemble;
 
 pub mod interpreter;
+pub mod jit;
 
 /// VBC monomorphization for generic function specialization.
 ///

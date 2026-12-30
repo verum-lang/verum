@@ -1,0 +1,602 @@
+#![allow(missing_docs)]
+//! Compact, Verum-owned AArch64 baseline machine-code emitter (T6607).
+//!
+//! Zero external compiler/JIT crates (no Cranelift, no LLVM). Emits verified
+//! 32-bit AArch64 instructions directly from a [`VerifiedScalarRegion`],
+//! producing an explicit [`PcMapEntry`] table and exact recoverable deopt stubs
+//! for backedge fuel exhaustion and division-by-zero.
+//!
+//! Native entry ABI:
+//! ```c
+//! uint32_t entry(
+//!     int64_t  *regs,     // x0 -> x19: VBC register window [0..register_count]
+//!     uint64_t *fuel,     // x1 -> x20: in/out remaining backedge fuel
+//!     int64_t  *out_val,  // x2 -> x21: out return value (status == 0)
+//!     uint32_t *deopt_pc, // x3 -> x22: out exact VBC byte PC (status != 0)
+//! );
+//! ```
+//! Status codes:
+//! - `0` = `NormalReturn`
+//! - `1` = `FuelExhausted`
+//! - `2` = `DivisionByZero`
+
+use super::verify::VerifiedScalarRegion;
+use crate::instruction::{BinaryIntOp, BitwiseOp, CompareOp, Instruction, UnaryIntOp};
+use verum_common::List;
+
+pub const STATUS_NORMAL_RETURN: u32 = 0;
+pub const STATUS_FUEL_EXHAUSTED: u32 = 1;
+pub const STATUS_DIVISION_BY_ZERO: u32 = 2;
+
+/// One entry mapping a VBC bytecode PC to its emitted native code byte offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcMapEntry {
+    pub vbc_pc: u32,
+    pub native_offset: u32,
+}
+
+/// Output of the AArch64 baseline emitter before W^X mapping.
+#[derive(Debug, Clone)]
+pub struct EmittedAArch64 {
+    pub code: List<u8>,
+    pub pc_map: List<PcMapEntry>,
+}
+
+// Callee-saved ABI frame registers + scratch registers:
+const X0: u32 = 0;
+const X1: u32 = 1;
+const X2: u32 = 2;
+const X3: u32 = 3;
+const X9: u32 = 9; // remaining fuel counter in register
+const X10: u32 = 10; // scratch A
+const X11: u32 = 11; // scratch B
+const X12: u32 = 12; // scratch C
+const X19: u32 = 19; // regs: *mut i64
+const X20: u32 = 20; // fuel: *mut u64
+const X21: u32 = 21; // out_val: *mut i64
+const X22: u32 = 22; // deopt_pc: *mut u32
+const X29: u32 = 29; // FP
+const X30: u32 = 30; // LR
+const SP: u32 = 31;
+
+// AArch64 condition codes:
+const COND_EQ: u32 = 0x0;
+const COND_NE: u32 = 0x1;
+const COND_GE: u32 = 0xA;
+const COND_LT: u32 = 0xB;
+const COND_GT: u32 = 0xC;
+const COND_LE: u32 = 0xD;
+
+fn cmp_to_cond(op: CompareOp) -> u32 {
+    match op {
+        CompareOp::Eq => COND_EQ,
+        CompareOp::Ne => COND_NE,
+        CompareOp::Lt => COND_LT,
+        CompareOp::Le => COND_LE,
+        CompareOp::Gt => COND_GT,
+        CompareOp::Ge => COND_GE,
+    }
+}
+
+enum PatchKind {
+    B,
+    BCond(u32),
+    Cbz(u32),
+    Cbnz(u32),
+}
+
+struct Patch {
+    word_index: usize,
+    target_instr: usize,
+    kind: PatchKind,
+}
+
+struct EpiloguePatch {
+    word_index: usize,
+}
+
+struct DeoptStub {
+    branch_word_index: usize,
+    branch_kind: PatchKind,
+    status: u32,
+    vbc_pc: u32,
+}
+
+struct AArch64Assembler {
+    words: List<u32>,
+}
+
+impl AArch64Assembler {
+    fn new() -> Self {
+        Self { words: List::new() }
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline]
+    fn byte_pos(&self) -> u32 {
+        (self.words.len() * 4) as u32
+    }
+
+    #[inline]
+    fn emit(&mut self, word: u32) {
+        self.words.push(word);
+    }
+
+    fn emit_stp_pre(&mut self, rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) {
+        debug_assert!(imm_bytes % 8 == 0);
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(0xA980_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    fn emit_stp_off(&mut self, rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) {
+        debug_assert!(imm_bytes % 8 == 0);
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(0xA900_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    fn emit_ldp_off(&mut self, rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) {
+        debug_assert!(imm_bytes % 8 == 0);
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(0xA940_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    fn emit_ldp_post(&mut self, rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) {
+        debug_assert!(imm_bytes % 8 == 0);
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(0xA8C0_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    fn emit_mov_reg(&mut self, rd: u32, rm: u32) {
+        self.emit(0xAA00_03E0 | (rm << 16) | rd);
+    }
+
+    fn emit_ldr_x(&mut self, rt: u32, rn: u32, slot_index: u16) {
+        let imm12 = u32::from(slot_index);
+        debug_assert!(imm12 < 4096);
+        self.emit(0xF940_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    fn emit_str_x(&mut self, rt: u32, rn: u32, slot_index: u16) {
+        let imm12 = u32::from(slot_index);
+        debug_assert!(imm12 < 4096);
+        self.emit(0xF900_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    fn emit_str_w(&mut self, rt: u32, rn: u32) {
+        self.emit(0xB900_0000 | (rn << 5) | rt);
+    }
+
+    fn emit_movz_x(&mut self, rd: u32, imm16: u16, hw: u32) {
+        self.emit(0xD280_0000 | (hw << 21) | (u32::from(imm16) << 5) | rd);
+    }
+
+    fn emit_movn_x(&mut self, rd: u32, imm16: u16, hw: u32) {
+        self.emit(0x9280_0000 | (hw << 21) | (u32::from(imm16) << 5) | rd);
+    }
+
+    fn emit_movk_x(&mut self, rd: u32, imm16: u16, hw: u32) {
+        self.emit(0xF280_0000 | (hw << 21) | (u32::from(imm16) << 5) | rd);
+    }
+
+    fn emit_mov_i64(&mut self, rd: u32, val: i64) {
+        let u = val as u64;
+        if u <= 0xFFFF {
+            self.emit_movz_x(rd, u as u16, 0);
+            return;
+        }
+        let inv = !u;
+        if inv <= 0xFFFF {
+            self.emit_movn_x(rd, inv as u16, 0);
+            return;
+        }
+        self.emit_movz_x(rd, (u & 0xFFFF) as u16, 0);
+        let h1 = ((u >> 16) & 0xFFFF) as u16;
+        let h2 = ((u >> 32) & 0xFFFF) as u16;
+        let h3 = ((u >> 48) & 0xFFFF) as u16;
+        if h1 != 0 {
+            self.emit_movk_x(rd, h1, 1);
+        }
+        if h2 != 0 {
+            self.emit_movk_x(rd, h2, 2);
+        }
+        if h3 != 0 {
+            self.emit_movk_x(rd, h3, 3);
+        }
+    }
+
+    fn emit_add_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x8B00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_sub_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0xCB00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_add_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        self.emit(0x9100_0000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd);
+    }
+
+    fn emit_sub_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        self.emit(0xD100_0000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd);
+    }
+
+    fn emit_mul_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9B00_7C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_sdiv_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9AC0_0C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_msub_x(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) {
+        self.emit(0x9B00_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+    }
+
+    fn emit_neg_x(&mut self, rd: u32, rm: u32) {
+        self.emit(0xCB00_03E0 | (rm << 16) | rd);
+    }
+
+    fn emit_csneg_x(&mut self, rd: u32, rn: u32, rm: u32, cond: u32) {
+        self.emit(0xDA80_0400 | (rm << 16) | ((cond & 0xF) << 12) | (rn << 5) | rd);
+    }
+
+    fn emit_and_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x8A00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_orr_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0xAA00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_eor_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0xCA00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_mvn_x(&mut self, rd: u32, rm: u32) {
+        self.emit(0xAA20_03E0 | (rm << 16) | rd);
+    }
+
+    fn emit_lslv_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9AC0_2000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_asrv_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9AC0_2800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_lsrv_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9AC0_2400 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    fn emit_cmp_x(&mut self, rn: u32, rm: u32) {
+        self.emit(0xEB00_001F | (rm << 16) | (rn << 5));
+    }
+
+    fn emit_cmp_zero(&mut self, rn: u32) {
+        self.emit(0xF100_001F | (rn << 5));
+    }
+
+    fn emit_cset_x(&mut self, rd: u32, cond: u32) {
+        self.emit(0x9A9F_07E0 | (((cond ^ 1) & 0xF) << 12) | rd);
+    }
+
+    fn emit_ret(&mut self) {
+        self.emit(0xD65F_03C0);
+    }
+
+    fn encode_branch(kind: &PatchKind, delta_words: i32) -> u32 {
+        match kind {
+            PatchKind::B => 0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF),
+            PatchKind::BCond(cond) => {
+                0x5400_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (cond & 0xF)
+            }
+            PatchKind::Cbz(rt) => {
+                0xB400_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (rt & 0x1F)
+            }
+            PatchKind::Cbnz(rt) => {
+                0xB500_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (rt & 0x1F)
+            }
+        }
+    }
+
+    fn patch_branch(&mut self, word_index: usize, target_word: usize, kind: &PatchKind) {
+        let delta = target_word as i32 - word_index as i32;
+        self.words[word_index] = Self::encode_branch(kind, delta);
+    }
+}
+
+/// Emit AArch64 native machine code and exact VBC-to-native PC map for `region`.
+pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
+    let mut asm = AArch64Assembler::new();
+
+    // Prologue: save FP/LR and callee-saved x19..x22 (48-byte 16-aligned frame).
+    asm.emit_stp_pre(X29, X30, SP, -48);
+    asm.emit_stp_off(X19, X20, SP, 16);
+    asm.emit_stp_off(X21, X22, SP, 32);
+    asm.emit_mov_reg(X19, X0); // regs
+    asm.emit_mov_reg(X20, X1); // fuel ptr
+    asm.emit_mov_reg(X21, X2); // out_val ptr
+    asm.emit_mov_reg(X22, X3); // deopt_pc ptr
+    asm.emit_ldr_x(X9, X20, 0); // x9 = *fuel
+
+    let mut instr_word_offsets: List<usize> = List::with_capacity(region.instructions.len());
+    let mut pc_map: List<PcMapEntry> = List::with_capacity(region.instructions.len());
+    let mut patches: List<Patch> = List::new();
+    let mut epilogue_patches: List<EpiloguePatch> = List::new();
+    let mut deopt_stubs: List<DeoptStub> = List::new();
+
+    for item in region.instructions.iter() {
+        instr_word_offsets.push(asm.pos());
+        pc_map.push(PcMapEntry {
+            vbc_pc: item.pc,
+            native_offset: asm.byte_pos(),
+        });
+
+        match &item.instr {
+            Instruction::Nop => {}
+            Instruction::Mov { dst, src } => {
+                if dst != src {
+                    asm.emit_ldr_x(X10, X19, src.0);
+                    asm.emit_str_x(X10, X19, dst.0);
+                }
+            }
+            Instruction::LoadI { dst, value } => {
+                asm.emit_mov_i64(X10, *value);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadSmallI { dst, value } => {
+                asm.emit_mov_i64(X10, i64::from(*value));
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadTrue { dst } => {
+                asm.emit_movz_x(X10, 1, 0);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::LoadFalse { dst } => {
+                asm.emit_movz_x(X10, 0, 0);
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::BinaryI { op, dst, a, b } => {
+                asm.emit_ldr_x(X10, X19, a.0);
+                asm.emit_ldr_x(X11, X19, b.0);
+                match op {
+                    BinaryIntOp::Add => asm.emit_add_x(X12, X10, X11),
+                    BinaryIntOp::Sub => asm.emit_sub_x(X12, X10, X11),
+                    BinaryIntOp::Mul => asm.emit_mul_x(X12, X10, X11),
+                    BinaryIntOp::Div => {
+                        let cbz_idx = asm.pos();
+                        asm.emit(0); // patched to deopt stub if divisor == 0
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: cbz_idx,
+                            branch_kind: PatchKind::Cbz(X11),
+                            status: STATUS_DIVISION_BY_ZERO,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_sdiv_x(X12, X10, X11);
+                    }
+                    BinaryIntOp::Mod => {
+                        let cbz_idx = asm.pos();
+                        asm.emit(0); // patched to deopt stub if divisor == 0
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: cbz_idx,
+                            branch_kind: PatchKind::Cbz(X11),
+                            status: STATUS_DIVISION_BY_ZERO,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_sdiv_x(X12, X10, X11);
+                        asm.emit_msub_x(X12, X12, X11, X10);
+                    }
+                    _ => unreachable!("verified scalar region rejected other BinaryIntOp"),
+                }
+                asm.emit_str_x(X12, X19, dst.0);
+            }
+            Instruction::UnaryI { op, dst, src } => {
+                asm.emit_ldr_x(X10, X19, src.0);
+                match op {
+                    UnaryIntOp::Neg => asm.emit_neg_x(X10, X10),
+                    UnaryIntOp::Abs => {
+                        asm.emit_cmp_zero(X10);
+                        asm.emit_csneg_x(X10, X10, X10, COND_GE);
+                    }
+                    UnaryIntOp::Inc => asm.emit_add_imm(X10, X10, 1),
+                    UnaryIntOp::Dec => asm.emit_sub_imm(X10, X10, 1),
+                }
+                asm.emit_str_x(X10, X19, dst.0);
+            }
+            Instruction::Bitwise { op, dst, a, b } => {
+                asm.emit_ldr_x(X10, X19, a.0);
+                match op {
+                    BitwiseOp::Not => asm.emit_mvn_x(X12, X10),
+                    other => {
+                        asm.emit_ldr_x(X11, X19, b.0);
+                        match other {
+                            BitwiseOp::And => asm.emit_and_x(X12, X10, X11),
+                            BitwiseOp::Or => asm.emit_orr_x(X12, X10, X11),
+                            BitwiseOp::Xor => asm.emit_eor_x(X12, X10, X11),
+                            BitwiseOp::Shl => asm.emit_lslv_x(X12, X10, X11),
+                            BitwiseOp::Shr => asm.emit_asrv_x(X12, X10, X11),
+                            BitwiseOp::Ushr => asm.emit_lsrv_x(X12, X10, X11),
+                            BitwiseOp::Not => unreachable!(),
+                        }
+                    }
+                }
+                asm.emit_str_x(X12, X19, dst.0);
+            }
+            Instruction::CmpI { op, dst, a, b } => {
+                asm.emit_ldr_x(X10, X19, a.0);
+                asm.emit_ldr_x(X11, X19, b.0);
+                asm.emit_cmp_x(X10, X11);
+                asm.emit_cset_x(X12, cmp_to_cond(*op));
+                asm.emit_str_x(X12, X19, dst.0);
+            }
+            Instruction::Jmp { .. } => {
+                let (target_idx, target_pc, is_backedge) =
+                    item.branch_target.expect("verified Jmp target");
+                if is_backedge {
+                    let fuel_idx = asm.pos();
+                    asm.emit(0); // cbz x9, fuel_deopt
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: fuel_idx,
+                        branch_kind: PatchKind::Cbz(X9),
+                        status: STATUS_FUEL_EXHAUSTED,
+                        vbc_pc: target_pc,
+                    });
+                    asm.emit_sub_imm(X9, X9, 1);
+                }
+                let b_idx = asm.pos();
+                asm.emit(0);
+                patches.push(Patch {
+                    word_index: b_idx,
+                    target_instr: target_idx,
+                    kind: PatchKind::B,
+                });
+            }
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                let (target_idx, target_pc, is_backedge) =
+                    item.branch_target.expect("verified cond branch target");
+                let take_on_nonzero = matches!(item.instr, Instruction::JmpIf { .. });
+                asm.emit_ldr_x(X10, X19, cond.0);
+                if !is_backedge {
+                    let b_idx = asm.pos();
+                    asm.emit(0);
+                    patches.push(Patch {
+                        word_index: b_idx,
+                        target_instr: target_idx,
+                        kind: if take_on_nonzero {
+                            PatchKind::Cbnz(X10)
+                        } else {
+                            PatchKind::Cbz(X10)
+                        },
+                    });
+                } else {
+                    // Fall-through skip over fuel check when branch is NOT taken.
+                    let skip_idx = asm.pos();
+                    asm.emit(0);
+                    let fuel_idx = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: fuel_idx,
+                        branch_kind: PatchKind::Cbz(X9),
+                        status: STATUS_FUEL_EXHAUSTED,
+                        vbc_pc: target_pc,
+                    });
+                    asm.emit_sub_imm(X9, X9, 1);
+                    let b_idx = asm.pos();
+                    asm.emit(0);
+                    patches.push(Patch {
+                        word_index: b_idx,
+                        target_instr: target_idx,
+                        kind: PatchKind::B,
+                    });
+                    let after = asm.pos();
+                    asm.patch_branch(
+                        skip_idx,
+                        after,
+                        &if take_on_nonzero {
+                            PatchKind::Cbz(X10)
+                        } else {
+                            PatchKind::Cbnz(X10)
+                        },
+                    );
+                }
+            }
+            Instruction::JmpCmp { op, a, b, .. } => {
+                let (target_idx, target_pc, is_backedge) =
+                    item.branch_target.expect("verified JmpCmp target");
+                asm.emit_ldr_x(X10, X19, a.0);
+                asm.emit_ldr_x(X11, X19, b.0);
+                asm.emit_cmp_x(X10, X11);
+                let cond = cmp_to_cond(*op);
+                if !is_backedge {
+                    let b_idx = asm.pos();
+                    asm.emit(0);
+                    patches.push(Patch {
+                        word_index: b_idx,
+                        target_instr: target_idx,
+                        kind: PatchKind::BCond(cond),
+                    });
+                } else {
+                    let skip_idx = asm.pos();
+                    asm.emit(0);
+                    let fuel_idx = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: fuel_idx,
+                        branch_kind: PatchKind::Cbz(X9),
+                        status: STATUS_FUEL_EXHAUSTED,
+                        vbc_pc: target_pc,
+                    });
+                    asm.emit_sub_imm(X9, X9, 1);
+                    let b_idx = asm.pos();
+                    asm.emit(0);
+                    patches.push(Patch {
+                        word_index: b_idx,
+                        target_instr: target_idx,
+                        kind: PatchKind::B,
+                    });
+                    let after = asm.pos();
+                    asm.patch_branch(skip_idx, after, &PatchKind::BCond(cond ^ 1));
+                }
+            }
+            Instruction::Ret { value } => {
+                asm.emit_ldr_x(X10, X19, value.0);
+                asm.emit_str_x(X10, X21, 0);
+                asm.emit_str_x(X9, X20, 0);
+                asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
+                let ep_idx = asm.pos();
+                asm.emit(0);
+                epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+            }
+            _ => unreachable!("verified scalar region rejected instruction"),
+        }
+    }
+
+    // Fall-off-end safety return (0).
+    asm.emit_movz_x(X10, 0, 0);
+    asm.emit_str_x(X10, X21, 0);
+    asm.emit_str_x(X9, X20, 0);
+    asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
+    let fallthrough_ep = asm.pos();
+    asm.emit(0);
+    epilogue_patches.push(EpiloguePatch {
+        word_index: fallthrough_ep,
+    });
+
+    // Emit cold deopt stubs (exact recoverable VBC PC + live fuel writeback).
+    for stub in deopt_stubs.iter() {
+        let stub_pos = asm.pos();
+        asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind);
+        asm.emit_str_x(X9, X20, 0);
+        asm.emit_mov_i64(X10, i64::from(stub.vbc_pc));
+        asm.emit_str_w(X10, X22);
+        asm.emit_movz_x(X0, stub.status as u16, 0);
+        let ep_idx = asm.pos();
+        asm.emit(0);
+        epilogue_patches.push(EpiloguePatch { word_index: ep_idx });
+    }
+
+    // Shared epilogue: restore callee-saved registers and return status in w0.
+    let epilogue_pos = asm.pos();
+    asm.emit_ldp_off(X21, X22, SP, 32);
+    asm.emit_ldp_off(X19, X20, SP, 16);
+    asm.emit_ldp_post(X29, X30, SP, 48);
+    asm.emit_ret();
+
+    for patch in patches.iter() {
+        let target_word = instr_word_offsets[patch.target_instr];
+        asm.patch_branch(patch.word_index, target_word, &patch.kind);
+    }
+    for ep in epilogue_patches.iter() {
+        asm.patch_branch(ep.word_index, epilogue_pos, &PatchKind::B);
+    }
+
+    let mut code = List::with_capacity(asm.words.len() * 4);
+    for &w in asm.words.iter() {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    EmittedAArch64 { code, pc_map }
+}
