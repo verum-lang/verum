@@ -122,10 +122,13 @@ impl Step {
             I::MathExtended {
                 sub_op,
                 ref operands,
-            } if vocabulary == Vocabulary::Record => {
-                // A reader may compute on a projected element. Preserve its
-                // exact input so borrowing the record or array here fails.
-                let (_, dst, src) = crate::jit::verify::decode_unary_math_f64(sub_op, operands)?;
+            } if matches!(vocabulary, Vocabulary::Record | Vocabulary::RecordCaller) => {
+                // A record caller or reader may compute a pure unary scalar
+                // math operation (sqrt/abs/exp/ln) without borrowing or
+                // escaping any address. Preserve its exact input so borrowing
+                // the record or array here fails.
+                let (_, dst, src) =
+                    crate::jit::verify::decode_pure_unary_math_f64(sub_op, operands)?;
                 if dst.0 > Reg::MAX
                     || src.0 > Reg::MAX
                     || operands.len() != reg_size(dst) + reg_size(src)

@@ -499,7 +499,8 @@ impl TypedExecutionFacts {
                     | Instruction::Ret { .. }
                     | Instruction::RetV => {}
                     Instruction::MathExtended { sub_op, operands }
-                        if crate::jit::verify::decode_unary_math_f64(*sub_op, operands).is_some() => {}
+                        if crate::jit::verify::decode_pure_unary_math_f64(*sub_op, operands)
+                            .is_some() => {}
                     Instruction::BinaryI { op, .. } => {
                         if matches!(op, BinaryIntOp::Div | BinaryIntOp::Mod) {
                             throws = true;

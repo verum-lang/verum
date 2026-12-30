@@ -18,16 +18,18 @@ use crate::typed_facts::{OwnershipFact, TypedExecutionFacts, TypedFactsError, Va
 use crate::types::{TypeId, TypeRef};
 use verum_common::{List, Map, Set, Text};
 
-/// Decode a pure unary f64 `MathExtended` instruction (`SqrtF64` or `AbsF64`)
-/// with exact `[dst, src]` register operands, failing closed on trailing bytes
-/// or unsupported sub-opcodes.
-pub(crate) fn decode_unary_math_f64(
+/// Decode a pure unary f64 `MathExtended` instruction (`SqrtF64`, `AbsF64`,
+/// `ExpF64`, or `LogF64`) with exact `[dst, src]` register operands, failing
+/// closed on trailing bytes or unsupported sub-opcodes.
+pub(crate) fn decode_pure_unary_math_f64(
     sub_op: u8,
     operands: &[u8],
-) -> Option<(UnaryFloatOp, Reg, Reg)> {
+) -> Option<(MathSubOpcode, Reg, Reg)> {
     let op = match MathSubOpcode::from_byte(sub_op)? {
-        MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
-        MathSubOpcode::AbsF64 => UnaryFloatOp::Abs,
+        op @ (MathSubOpcode::SqrtF64
+        | MathSubOpcode::AbsF64
+        | MathSubOpcode::ExpF64
+        | MathSubOpcode::LogF64) => op,
         _ => return None,
     };
     let mut cursor = 0usize;
@@ -36,6 +38,23 @@ pub(crate) fn decode_unary_math_f64(
     if cursor != operands.len() {
         return None;
     }
+    Some((op, dst, src))
+}
+
+/// Decode a pure unary f64 `MathExtended` instruction supported directly by the
+/// AArch64 baseline JIT (`SqrtF64` or `AbsF64`) with exact `[dst, src]`
+/// register operands, failing closed on trailing bytes or unsupported
+/// sub-opcodes.
+pub(crate) fn decode_unary_math_f64(
+    sub_op: u8,
+    operands: &[u8],
+) -> Option<(UnaryFloatOp, Reg, Reg)> {
+    let (sub, dst, src) = decode_pure_unary_math_f64(sub_op, operands)?;
+    let op = match sub {
+        MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
+        MathSubOpcode::AbsF64 => UnaryFloatOp::Abs,
+        _ => return None,
+    };
     Some((op, dst, src))
 }
 
@@ -2176,6 +2195,14 @@ fn compute_function_liveness(
                         def = Some(usize::from(dst.0));
                         extra_uses.push(usize::from(a.0));
                         extra_uses.push(usize::from(b.0));
+                    }
+                    Instruction::MathExtended { sub_op, operands } => {
+                        if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
+                            def = Some(usize::from(dst.0));
+                            extra_uses.push(usize::from(src.0));
+                        } else {
+                            use_all = true;
+                        }
                     }
                     Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
                         extra_uses.push(usize::from(cond.0));

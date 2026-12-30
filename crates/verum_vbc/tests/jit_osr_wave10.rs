@@ -372,3 +372,148 @@ fn user_methods_untouched() -> Float {
     let u_res = vm.execute_function(u_id).unwrap().as_f64();
     assert!((u_res - 307.0).abs() < 1e-12, "got {u_res}");
 }
+
+#[test]
+fn record_caller_and_reader_retire_returned_arrays_and_keep_osr_liveness_across_exp_and_ln() {
+    let source = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+implement Density7 {
+    fn make_pair(seed: Float) -> Density7 {
+        let mut re = [0.0; 49];
+        let mut im = [0.0; 49];
+        for i in 0..49 {
+            re[i] = seed + (i as Float) * 0.01;
+            im[i] = seed * 0.5 - (i as Float) * 0.005;
+        }
+        Density7 { re: re, im: im }
+    }
+
+    fn decayed_norm(&self) -> Float {
+        let m = (-0.1).exp();
+        let mut acc = 0.0;
+        for i in 0..49 {
+            acc = acc + (self.re[i] * self.re[i] + self.im[i] * self.im[i]) * m;
+        }
+        acc
+    }
+}
+
+fn decay_inplace(rho: &mut Density7, gamma: Float, dt: Float) {
+    let m = (0.0 - gamma * dt).exp();
+    for i in 0..49 {
+        rho.re[i] = rho.re[i] * m;
+        rho.im[i] = rho.im[i] * m;
+    }
+}
+
+fn driver(iters: Int) -> Float {
+    let tau = 1.5 * (3.0).ln();
+    let mut rng_acc = 0;
+    for k in 0..100 {
+        rng_acc = rng_acc + k;
+    }
+    let mut sum = tau + (rng_acc as Float) * 0.0001;
+    let mut n = 0;
+    while n < iters {
+        let mut rho = Density7.make_pair(0.25 + (n as Float) * 0.001);
+        decay_inplace(&mut rho, 1.0, tau);
+        sum = sum + rho.decayed_norm();
+        n = n + 1;
+    }
+    sum
+}
+"#;
+    let module = Arc::new(compile_source(source));
+    let driver_id = find_fn(&module, "driver");
+    let decayed_id = find_fn(&module, "decayed_norm");
+
+    // Verify `driver` lowered `(3.0).ln()` directly and `decayed_norm` lowered `.exp()` directly.
+    let d_fn = module.get_function(driver_id).unwrap();
+    let d_bc = &module.bytecode[d_fn.bytecode_offset as usize
+        ..d_fn.bytecode_offset as usize + d_fn.bytecode_length as usize];
+    let d_ops = decode_instructions(d_bc).expect("decode driver");
+    assert!(
+        d_ops.iter().any(|op| matches!(
+            op,
+            Instruction::MathExtended { sub_op, .. } if *sub_op == MathSubOpcode::LogF64 as u8
+        )),
+        "expected LogF64 in driver"
+    );
+    let r_fn = module.get_function(decayed_id).unwrap();
+    let r_bc = &module.bytecode[r_fn.bytecode_offset as usize
+        ..r_fn.bytecode_offset as usize + r_fn.bytecode_length as usize];
+    let r_ops = decode_instructions(r_bc).expect("decode decayed_norm");
+    assert!(
+        r_ops.iter().any(|op| matches!(
+            op,
+            Instruction::MathExtended { sub_op, .. } if *sub_op == MathSubOpcode::ExpF64 as u8
+        )),
+        "expected ExpF64 in decayed_norm"
+    );
+
+    // 1. OSR liveness in `driver` must NOT be poisoned by `(3.0).ln()` (the RNG loop must verify
+    //    with clean minimal live-in registers).
+    let osr_loops =
+        verum_vbc::jit::verify::verify_osr_loop_regions(&module, driver_id, &module.typed_facts);
+    assert!(
+        !osr_loops.is_empty(),
+        "driver RNG loop must still verify for OSR when driver also calls (3.0).ln()"
+    );
+    assert!(
+        osr_loops[0].live_in_scalars.len() <= 4,
+        "driver RNG loop live_in_scalars must not be poisoned by use_all: {:?}",
+        osr_loops[0].live_in_scalars
+    );
+
+    // 2. Returned Density7 records and their `[Float; 49]` fields must be retired on every
+    //    iteration in a verified VEX1 cache image (flat heap object count from 10 iterations
+    //    to 120 iterations, in BOTH Tier-0 and baseline JIT, with bit-exact numeric parity).
+    let mut owned_module = (*module).clone();
+    let vex = verum_vbc::serialize::serialize_interpreter_cache(&mut owned_module)
+        .expect("serialize VEX1")
+        .to_vec();
+    let run_case = |jit: bool, iters: i64| -> (f64, usize) {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = if jit {
+            JitPolicy::AllowNative
+        } else {
+            JitPolicy::Disabled
+        };
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut image = InterpreterImage::decode_cache(&vex).unwrap();
+        image.prepare_dispatch();
+        let mut vm = image.instantiate(cfg).unwrap();
+        let val = vm
+            .execute_function_with_args(driver_id, &[verum_vbc::Value::from_i64(iters)])
+            .unwrap()
+            .as_f64();
+        (val, vm.state.heap.object_count())
+    };
+
+    let (t0_10, objs_t0_10) = run_case(false, 10);
+    let (t0_120, objs_t0_120) = run_case(false, 120);
+    let (jit_120, objs_jit_120) = run_case(true, 120);
+    assert_eq!(
+        t0_120.to_bits(),
+        jit_120.to_bits(),
+        "Tier-0 ({t0_120}) and JIT ({jit_120}) must match bit-for-bit"
+    );
+    assert!(
+        (t0_10 - 0.0).abs() > 1.0 && (t0_120 - t0_10).abs() > 10.0,
+        "non-trivial accumulated norm expected"
+    );
+    assert_eq!(
+        objs_t0_10, objs_t0_120,
+        "Tier-0 must retire returned Density7 arrays across direct exp/ln: 10 iters={objs_t0_10}, 120 iters={objs_t0_120}"
+    );
+    assert_eq!(
+        objs_t0_10, objs_jit_120,
+        "JIT must retire returned Density7 arrays across direct exp/ln: 10 iters={objs_t0_10}, 120 iters={objs_jit_120}"
+    );
+}
