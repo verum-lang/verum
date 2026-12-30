@@ -660,17 +660,24 @@ mod scope {
 
     #[test]
     fn joint_generation_budget_includes_the_overlapping_call_tail() {
-        use crate::interpreter::{RegisterFile, registers::GEN_MAX};
-        for (slot, required) in [(0, 18 + 12), (1, 18 + 8), (2, 4)] {
+        use crate::interpreter::{RegisterFile, registers::{GEN_MAX, LoopFrames}};
+        let frames = LoopFrames {
+            transfer: 1,
+            width: 2,
+            turns: 4,
+            step_drop: Some(Reg(0)),
+            exit_drop: Some(Reg(0)),
+        };
+        for (slot, required) in [(0, 2 + 15 + 12), (1, 10 + 8), (2, 4)] {
             for short in [false, true] {
                 let mut file = RegisterFile::with_capacity(4);
                 file.seed_observer_generation(slot, GEN_MAX - required + u32::from(short));
                 file.prepare_entry();
-                assert!(file.can_repeat_frame(0, 2, 6));
-                assert_eq!(
-                    file.can_repeat_with_calls(0, 2, 6, &[12, 8, 4]),
-                    !short,
-                );
+                assert_eq!(file.can_retire_loop(0, frames, &[12, 8, 4]), !short);
+                if !short {
+                    file.retire_loop(frames, &[12, 8, 4]);
+                    assert_eq!(file.inactive_generation_epochs::<3>(0)[usize::from(slot)].0, GEN_MAX);
+                }
                 assert_eq!(file.global_epoch(), 0);
             }
         }
@@ -880,7 +887,7 @@ mod scope {
             Direct,
             DirectStore,
             NestedStore,
-            ConditionalStore,
+            ConditionalStore { generic_slots: u16 },
             Pair,
             DeferredPair,
             Guarded { rejoin: bool, jump_if: bool },
@@ -897,7 +904,7 @@ mod scope {
                     Self::NestedStore => (68., NESTED_COST),
                     // The caller reads its prior SetE. The sums 2, 4, 7, 18
                     // take the short arm twice and the nested arm twice.
-                    Self::ConditionalStore => (36., STEPS + 2 * 6 + 2 * 14),
+                    Self::ConditionalStore { .. } => (36., STEPS + 2 * 6 + 2 * 14),
                     // Four times (first + current), plus current.
                     Self::Pair | Self::DeferredPair => (24., STEPS + 4 * 2 * 3),
                     Self::Guarded { .. } => (24., STEPS + 4 * 2 * (3 + 4)),
@@ -1021,7 +1028,7 @@ mod scope {
                 };
                 match body {
                     Body::Direct => {}
-                    Body::DirectStore | Body::NestedStore | Body::ConditionalStore => {
+                    Body::DirectStore | Body::NestedStore | Body::ConditionalStore { .. } => {
                         ops[21] = I::SetE {
                             arr: Reg(5),
                             idx: Reg(7),
@@ -1120,7 +1127,7 @@ mod scope {
                     ],
                 ));
             });
-            if matches!(body, Body::ConditionalStore) {
+            if matches!(body, Body::ConditionalStore { .. }) {
                 let limit = m.add_constant(Constant::Float(4.));
                 let selector = m.intern_string("Float.scale");
                 let f = &mut m.functions[DOUBLE.0 as usize];
@@ -1198,7 +1205,7 @@ mod scope {
                 &mut m.bytecode,
             ) as u32;
             assert_eq!(m.add_function(entry), ENTRY);
-            if matches!(body, Body::ConditionalStore) {
+            if let Body::ConditionalStore { generic_slots } = body {
                 use crate::types::{TypeParamDescriptor, TypeParamId};
                 const GENERIC: FunctionId = FunctionId(6);
 
@@ -1235,7 +1242,7 @@ mod scope {
                 });
                 child.params[0].type_ref = TypeRef::Generic(TypeParamId(0));
                 child.return_type = TypeRef::Generic(TypeParamId(0));
-                child.register_count = 2;
+                child.register_count = generic_slots;
                 child.bytecode_offset = m.bytecode.len() as u32;
                 child.bytecode_length = encode_instructions_with_fixup(
                     &[
@@ -1487,7 +1494,7 @@ mod scope {
         fn conditional_method_store_closes_both_arms_and_replays_the_last_nested_call() {
             use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
 
-            let body = Body::ConditionalStore;
+            let body = Body::ConditionalStore { generic_slots: 2 };
             let (value, steps) = body.expected();
             // Before the fourth Call, two 40-step turns and one 48-step turn.
             // The last turn pays Call, LoadK, CmpF, Drop, JmpNot, CallM,
@@ -1542,6 +1549,150 @@ mod scope {
                         b.registers.get_generation_epoch(slot),
                         "budget={budget} slot={slot}"
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn conditional_store_shares_the_producer_window_and_reserves_only_the_taken_tail() {
+            use crate::interpreter::{
+                dispatch_table::handlers::list_storage::DirectList, registers::GEN_MAX,
+            };
+
+            const BASE: usize = 2 + 16; // ENTRY and CALLER stay live.
+            let observe = |s: &InterpreterState| s.registers.inactive_generation_epochs::<14>(BASE);
+            let refusals = |s: &InterpreterState, reason: &str| {
+                s.heap
+                    .census()
+                    .iteration_probes
+                    .iter()
+                    .filter(|(p, _)| {
+                        p.caller == CALLER && p.target == FunctionId(0) && p.reason == reason
+                    })
+                    .map(|(_, count)| *count)
+                    .sum::<u64>()
+            };
+            for generic_slots in [2, 6] {
+                let body = Body::ConditionalStore { generic_slots };
+                let (value, steps) = body.expected();
+                // Only the generic declaration's width changes. Two turns
+                // call the wrapper alone, two visit all 4 + 4 + N slots.
+                // Transfer: 2 slots once. Producer: 12 slots five times,
+                // with four drops at +5. Wrapper drops +1, generic drops +8.
+                let mut expected = [20, 24, 18, 18, 14, 18, 14, 14, 16, 14, 10, 10, 0, 0];
+                if generic_slots == 6 {
+                    expected[10..].copy_from_slice(&[14, 14, 4, 4]);
+                }
+                // Establish the physical reference with the public entry.
+                let (mut counted, _) = run(body, true, false);
+                let initial = observe(&counted.state);
+                let start = counted.state.global_instruction_count;
+                assert_eq!(invoke(&mut counted).unwrap().try_as_f64(), Some(value));
+                assert_eq!(
+                    counted.state.global_instruction_count - start,
+                    BEFORE + steps + AFTER
+                );
+                let physical = observe(&counted.state);
+                for i in 0..expected.len() {
+                    assert_eq!(
+                        physical[i],
+                        (initial[i].0 + expected[i], initial[i].1),
+                        "slot {i}"
+                    );
+                }
+
+                // The overlapping slot +8 receives ten producer and six
+                // callee increments. The wide call alone reaches +13.
+                for (offset, spare, short_fuel, commit) in [
+                    (8, 16, false, true),
+                    (8, 15, false, false),
+                    (10, expected[10], false, true),
+                    (10, expected[10] - 1, false, false),
+                    (13, 4, false, true),
+                    (13, 3, false, generic_slots == 2),
+                    (8, 16, true, false),
+                ] {
+                    let (mut vm, warm) = run(body, false, false);
+                    assert_eq!(warm, [1, 4, steps]);
+                    let s = &mut vm.state;
+                    s.registers
+                        .seed_observer_generation((BASE + offset) as u16, GEN_MAX - spare);
+                    let items = inputs(s, 4.);
+                    assert!(!s.transient.enter(0, &s.module));
+                    s.call_stack.push_frame(ENTRY, 2, 0, Reg(0)).unwrap();
+                    s.registers.push_frame(2);
+                    s.set_reg(Reg(0), items);
+                    let start = s.global_instruction_count;
+                    let seal = start + BEFORE + steps;
+                    s.config.max_instructions = seal - u64::from(short_fuel);
+                    for _ in 0..BEFORE {
+                        step(s);
+                    }
+                    assert_eq!(s.call_stack.current().unwrap().function, CALLER);
+                    assert_eq!(s.registers.top(), BASE);
+                    // These slots are reached only by the wide virtual call.
+                    // Neither publication nor refusal may clear their physical bits.
+                    for r in [12, 13] {
+                        s.registers.set(BASE as u32, Reg(r), Value::from_i64(i64::from(r)));
+                    }
+                    let before = observe(s);
+                    let epoch = s.registers.global_epoch();
+                    let owner = |s: &InterpreterState| {
+                        (
+                            s.registers.get_generation_epoch(s.reg_base()),
+                            s.call_stack.current_receiver_may_be_borrowed(Reg(0)),
+                        )
+                    };
+                    let receiver = owner(s);
+                    let owners = closed_counts(s);
+                    let visits = terminal_visits(s);
+                    let reason = if short_fuel {
+                        "closed_refuse_budget"
+                    } else {
+                        "closed_refuse_generation"
+                    };
+                    let rejected = refusals(s, reason);
+                    let allocs = s.heap.stats().total_allocs;
+                    step(s); // Real New handler. Inspect before any fallback transfer.
+                    let after = observe(s);
+                    for r in [12, 13] {
+                        let marker = s.registers.get(BASE as u32, Reg(r));
+                        assert_eq!(marker.bits(), Value::from_i64(i64::from(r)).bits());
+                    }
+                    assert_eq!(s.registers.global_epoch(), epoch);
+                    assert_eq!(s.registers.top(), BASE);
+                    assert_eq!(s.call_stack.depth(), 2);
+                    assert!(s.exception_handlers.is_empty());
+                    let first = DirectList::borrow(s, items)
+                        .unwrap()
+                        .get(0)
+                        .unwrap()
+                        .try_as_f64();
+                    if !commit {
+                        assert_eq!(s.global_instruction_count, start + BEFORE + 1);
+                        assert_eq!(refusals(s, reason), rejected + 1);
+                        assert_eq!(after, before);
+                        assert_eq!(owner(s), receiver);
+                        assert_eq!(closed_counts(s), owners);
+                        assert_eq!(terminal_visits(s), visits);
+                        assert_eq!(s.heap.stats().total_allocs, allocs + 1);
+                        assert!(s.get_reg(Reg(1)).is_regular_ptr());
+                        assert_eq!(first, Some(1.));
+                        continue;
+                    }
+                    assert_eq!(refusals(s, reason), rejected);
+                    assert_eq!(s.global_instruction_count, seal);
+                    let counts = closed_counts(s);
+                    assert_eq!(std::array::from_fn(|i| counts[i] - owners[i]), warm);
+                    assert_eq!(terminal_visits(s), [visits[0] + 4, visits[1]]);
+                    assert_eq!(first, Some(value));
+                    for i in 0..after.len() {
+                        assert_eq!(
+                            after[i],
+                            (before[i].0 + expected[i], before[i].1),
+                            "width={generic_slots} offset={offset} spare={spare} slot={i}"
+                        );
+                    }
                 }
             }
         }

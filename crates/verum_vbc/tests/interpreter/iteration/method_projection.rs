@@ -184,28 +184,42 @@ fn only_taken_methods_charge_the_wire_and_retire_caller_and_callee_slots() {
         (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 9)
     );
     assert_eq!(body.frame_increments(), &[6, 4]);
+    use crate::interpreter::registers::LoopFrames;
+    let frames = LoopFrames {
+        transfer: 2,
+        width: SLOTS,
+        turns: 3,
+        step_drop: Some(Reg(0)),
+        exit_drop: Some(Reg(0)),
+    };
     assert!(body.accepts_slots());
     assert!(
         a.registers
-            .can_repeat_with_calls(u32::from(WIDTH), SLOTS, 5, body.frame_increments())
+            .can_retire_loop(u32::from(WIDTH), frames, body.frame_increments())
     );
-    // The first inactive slot needs 3 * 5 producer reservations and six
+    // The first inactive slot needs 2 + 4 * 3 producer reservations and six
     // method increments. Either reservation in isolation would miss this.
-    for spare in [20, 21] {
+    for spare in [19, 20] {
         use crate::interpreter::{RegisterFile, registers::GEN_MAX};
         let mut copy = RegisterFile::with_capacity(32);
         copy.seed_observer_generation(WIDTH, GEN_MAX - spare);
         copy.push_frame(WIDTH);
         copy.prepare_entry();
         assert_eq!(
-            copy.can_repeat_with_calls(u32::from(WIDTH), SLOTS, 5, body.frame_increments()),
-            spare == 21
+            copy.can_retire_loop(u32::from(WIDTH), frames, body.frame_increments()),
+            spare == 20
         );
     }
     assert_eq!(snapshot(a), before);
     // Publish just the tested body. Neither VM enters a production owner
     // commit here. The counted reference starts at the same projection Mov.
-    let publish = body.seal();
+    let publish = body.seal(LoopFrames {
+        width: 0,
+        transfer: 0,
+        turns: 0,
+        step_drop: None,
+        exit_drop: None,
+    });
     publish(&mut a.registers);
     for item in items {
         wire(b, item);

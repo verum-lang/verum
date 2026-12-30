@@ -399,14 +399,11 @@ impl ClosedBody<'_> {
     // survive the preflight, only values and an exact retirement schedule.
     pub(in crate::interpreter) fn seal(
         self,
+        frames: crate::interpreter::registers::LoopFrames,
     ) -> impl FnOnce(&mut crate::interpreter::RegisterFile) + use<> {
         let Self { base, image, .. } = self;
         move |registers| {
-            if image.width != 0 {
-                // The joint preflight includes every iterator and call lifetime.
-                let top = registers.top() as u32;
-                assert!(registers.try_retire_scalar_frames(top, &image.increments[..image.width]));
-            }
+            registers.retire_loop(frames, &image.increments[..image.width]);
             image.publish(registers, base)
         }
     }

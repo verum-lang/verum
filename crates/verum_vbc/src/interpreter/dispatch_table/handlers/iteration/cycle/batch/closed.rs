@@ -11,7 +11,7 @@ use crate::{
 use crate::{
     interpreter::dispatch_table::handlers::{cbgr, cbgr_helpers, list_storage::DirectStores, memory_collections::Locals},
     interpreter::{
-        bound_cache::prefix::Plan as Call, dispatch_table::may_publish, registers::GEN_MAX,
+        bound_cache::prefix::Plan as Call, dispatch_table::may_publish, registers::{GEN_MAX, LoopFrames},
     },
     module::FunctionId,
 };
@@ -334,6 +334,13 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         let first = plan.first;
         let caller = frame.reg_base;
         let base = state.registers.top() as u32;
+        let frames = LoopFrames {
+            transfer: transfer_width,
+            width: call.registers,
+            turns,
+            step_drop: step.retirement,
+            exit_drop: exit.retirement,
+        };
         let place = caller + u32::from(call.receiver.0);
         let generation = state.registers.get_generation(place);
         phase!("receiver_generation");
@@ -385,11 +392,8 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                 let end = overhead.checked_add(body.steps())?;
                 if phase!("owner_conflict", !body.permits_owner(s, writes))
                     || phase!("slots", !body.accepts_slots())
-                    || phase!("generation", !s.registers.can_repeat_with_calls(
-                        base,
-                        call.registers,
-                        turns.checked_add(2)?,
-                        body.frame_increments(),
+                    || phase!("generation", !s.registers.can_retire_loop(
+                        base, frames, body.frame_increments(),
                     ))
                     || phase!("budget", s.config.max_instructions != 0 && end > s.config.max_instructions)
                     || phase!("poll", !may_publish(s, s.global_instruction_count, end))
@@ -400,7 +404,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                 {
                     terminal_calls = body.terminal_calls();
                 }
-                Some((body.seal(), end))
+                Some((body.seal(frames), end))
             },
         )?;
         if depth == 1 {
@@ -411,12 +415,9 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             Locals::issuing_receiver(state, call.receiver, None);
         }
         let registers = &mut state.registers;
-        // Transfer, productive calls and the empty call all reuse the same
-        // dead window. Charge all lifetimes independently, even when the
-        // last frame overwrites a narrower transfer's visible bits.
-        registers.retire_repeated_frame(base, transfer_width, 1, None);
-        registers.retire_repeated_frame(base, call.registers, turns, step.retirement);
-        registers.retire_repeated_frame(base, call.registers, 1, exit.retirement);
+        // The caller and inactive window are disjoint. Publish the loop
+        // before installing the terminal frame and its caller-side outputs.
+        publish(registers);
         registers.set(base, Reg(0), receiver);
         for (reg, value) in first.into_iter().zip([inputs[0], inputs[1], flag]) {
             registers.set(base, reg, value);
@@ -431,7 +432,6 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         if let Some(reg) = exit.retirement {
             registers.set(base, reg, Value::unit());
         }
-        publish(registers);
         // The empty result discharges IsVar, takes the cleanup edge and
         // drops the sole owner. No handler or temporary survives TryEnd.
         registers.set(caller, call.dst, Value::unit());

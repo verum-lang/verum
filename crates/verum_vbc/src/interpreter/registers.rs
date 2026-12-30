@@ -119,6 +119,38 @@ impl Default for RegisterFile {
     }
 }
 
+/// Lifetimes sharing the inactive register window of a closed loop.
+/// Transfer and exit run once each. Only taken calls contribute to the tail.
+#[derive(Clone, Copy)]
+pub(super) struct LoopFrames {
+    pub transfer: u16,
+    pub width: u16,
+    pub turns: u16,
+    pub step_drop: Maybe<Reg>,
+    pub exit_drop: Maybe<Reg>,
+}
+
+impl LoopFrames {
+    /// Charge each push and pop and just the actual slot of each Drop.
+    /// The productive and exit paths may retire the same register.
+    #[inline]
+    fn increments(self, calls: &[u16]) -> impl Iterator<Item = u32> {
+        let width = usize::from(self.width);
+        let step = self.step_drop.map(|r| usize::from(r.0));
+        let exit = self.exit_drop.map(|r| usize::from(r.0));
+        let turns = u32::from(self.turns);
+        (0..width.max(calls.len())).map(move |i| {
+            let callee = u32::from(calls.get(i).copied().unwrap_or_default());
+            if i >= width {
+                return callee;
+            }
+            let transfer = 2 * u32::from(i < usize::from(self.transfer));
+            let drops = turns * u32::from(step == Some(i)) + u32::from(exit == Some(i));
+            callee + transfer + 2 * (turns + 1) + drops
+        })
+    }
+}
+
 impl RegisterFile {
     /// Creates a new register file with default capacity.
     pub fn new() -> Self {
@@ -272,28 +304,35 @@ impl RegisterFile {
                 .all(|&g| g <= GEN_MAX - 3 * u32::from(turns))
     }
 
-    /// Virtual callees and the iterator reuse overlapping slots. Checking
-    /// them separately could let the second retirement cross an epoch.
-    pub(super) fn can_repeat_with_calls(
-        &self,
-        base: u32,
-        width: u16,
-        turns: u16,
-        calls: &[u16],
-    ) -> bool {
-        if calls.is_empty() {
-            return self.can_repeat_frame(base, width, turns);
-        }
-        let width = usize::from(width);
-        let end = self.top + width.max(calls.len());
+    /// Check the entire schedule before publishing an owner, store or loan.
+    /// Every delta is nonnegative, so the final sum bounds every prefix.
+    #[inline]
+    pub(super) fn can_retire_loop(&self, base: u32, frames: LoopFrames, calls: &[u16]) -> bool {
+        let end = self.top + usize::from(frames.width).max(calls.len());
         self.direct_access()
             && base as usize == self.top
+            && frames.transfer <= frames.width
+            && frames.step_drop.is_none_or(|r| r.0 < frames.width)
+            && frames.exit_drop.is_none_or(|r| r.0 < frames.width)
             && end <= self.registers.len().min(MAX_SIZE)
-            && self.slot_generations[self.top..end].iter().enumerate().all(|(i, &g)| {
-                let producer = if i < width { 3 * u32::from(turns) } else { 0 };
-                let callee = u32::from(calls.get(i).copied().unwrap_or_default());
-                g <= GEN_MAX - producer - callee
-            })
+            && self.slot_generations[self.top..end]
+                .iter()
+                .zip(frames.increments(calls))
+                .all(|(&g, delta)| g <= GEN_MAX - delta)
+    }
+
+    /// The same sealed schedule was checked immediately before committing
+    /// the store journal. No reentry or register growth can intervene.
+    #[inline]
+    pub(super) fn retire_loop(&mut self, frames: LoopFrames, calls: &[u16]) {
+        debug_assert!(self.can_retire_loop(self.top as u32, frames, calls));
+        let slots = &mut self.slot_generations[self.top..];
+        for (generation, delta) in slots.iter_mut().zip(frames.increments(calls)) {
+            *generation += delta;
+        }
+        // Only the producer publishes a final frame. A wider virtual callee
+        // invalidates old references but never writes physical values.
+        self.registers[self.top..self.top + usize::from(frames.width)].fill(Value::unit());
     }
 
     /// Publish the inactive window once, before any dispatch or reentry.
