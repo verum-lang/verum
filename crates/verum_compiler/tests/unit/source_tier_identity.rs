@@ -109,6 +109,46 @@ fn equal_offsets_and_ambiguous_producers_cannot_remove_a_check() {
 }
 
 #[test]
+fn untracked_parentheses_and_method_bodies_cannot_share_a_read_proof() {
+    use verum_ast::decl::{FunctionBody, ImplItemKind, ItemKind};
+    use verum_ast::expr::{Expr, ExprKind};
+
+    let file = FileId::new(8);
+    let original = parse(SOURCE, file);
+    let body = original.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Function(f) if f.name.name.as_str() == "main" => f.body.clone(),
+        _ => None,
+    }).unwrap();
+    for method in [false, true] {
+        let mut module = original.clone();
+        let mut extra = parse(if method {
+            "type Marker is (); implement Marker { fn peer() -> Int { 0 } }"
+        } else {
+            "fn peer() -> Int { 0 }"
+        }, file);
+        let peer = match &mut extra.items.last_mut().unwrap().kind {
+            ItemKind::Function(peer) => peer,
+            ItemKind::Impl(block) => {
+                let ImplItemKind::Function(peer) = &mut block.items[0].kind else { panic!() };
+                peer
+            }
+            _ => panic!(),
+        };
+        peer.body = Some(body.clone());
+        if !method {
+            let Some(FunctionBody::Block(block)) = &mut peer.body else { panic!() };
+            let read = block.expr.as_mut().unwrap();
+            **read = Expr::new(ExprKind::Paren(read.clone()), read.span);
+        }
+        module.items.extend(extra.items);
+        for parallel in [false, true] {
+            let tiers = analyze_source_tiers(&module, &TierAnalysisConfig::minimal(), parallel);
+            emit(&module, tiers, false, true);
+        }
+    }
+}
+
+#[test]
 fn a_packed_tier_or_mutable_grant_does_not_prove_a_direct_read() {
     let file = FileId::new(8);
     let source = parse(SOURCE, file);

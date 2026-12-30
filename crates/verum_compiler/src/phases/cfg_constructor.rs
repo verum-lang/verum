@@ -56,6 +56,7 @@ use verum_ast::{
     decl::{FunctionBody, FunctionDecl, ItemKind},
     expr::{Block, Expr, ExprKind, UnOp},
     stmt::{Stmt, StmtKind},
+    visitor::{IterativeCallbacks, IterativeVisitor, VisitControl, WorkItem},
 };
 use verum_cbgr::analysis::{
     BasicBlock, BlockId, CfgBuilder, ControlFlowGraph, DefSite, FunctionId, RefId, UseeSite,
@@ -101,6 +102,7 @@ pub struct FunctionCfg {
 pub struct CfgConstructor {
     /// TierAnalysisResult keys omit the file. A repeated key is diagnostic only.
     unique_ranges: Map<(u32, u32), bool>,
+    complete_ranges: bool,
     direct_reads: Map<verum_ast::Span, verum_ast::Span>,
     /// Internal CFG builder.
     builder: CfgBuilder,
@@ -136,6 +138,7 @@ impl CfgConstructor {
     pub fn new() -> Self {
         Self {
             unique_ranges: Map::new(),
+            complete_ranges: true,
             direct_reads: Map::new(),
             builder: CfgBuilder::new(),
             next_function_id: 0,
@@ -161,11 +164,23 @@ impl CfgConstructor {
 
         for item in module.items.iter() {
             if let ItemKind::Function(func) = &item.kind {
+                for param in &func.params {
+                    if let verum_ast::decl::FunctionParamKind::Regular {
+                        default_value: Some(value), ..
+                    } = &param.kind {
+                        constructor.observe_untracked(WorkItem::Expr(value), &[]);
+                    }
+                }
+                for expr in func.requires.iter().chain(&func.ensures).chain(&func.decreases) {
+                    constructor.observe_untracked(WorkItem::Expr(expr), &[]);
+                }
                 if let Some(function_cfg) = constructor.build_function_cfg(func) {
                     let func_id = FunctionId(constructor.next_function_id);
                     constructor.next_function_id += 1;
                     functions.insert(func_id, function_cfg);
                 }
+            } else {
+                constructor.observe_untracked(WorkItem::Item(item), &[]);
             }
         }
 
@@ -175,7 +190,8 @@ impl CfgConstructor {
             ref_to_span: constructor.builder.ref_span_map().clone(),
         };
         let unique = |span: &verum_ast::Span| {
-            constructor.unique_ranges.get(&(span.start, span.end)) == Some(&true)
+            constructor.complete_ranges
+                && constructor.unique_ranges.get(&(span.start, span.end)) == Some(&true)
         };
         constructor.direct_reads.retain(|read, borrow| unique(read) && unique(borrow));
         (cfg, constructor.direct_reads)
@@ -271,9 +287,7 @@ impl CfgConstructor {
             StmtKind::Expr { expr, has_semi: _ } => {
                 self.process_expr(expr);
             }
-            StmtKind::Item(_) => {
-                // Nested items don't affect control flow
-            }
+            StmtKind::Item(item) => self.observe_untracked(WorkItem::Item(item), &[]),
             StmtKind::Defer(expr) => {
                 self.process_expr(expr);
             }
@@ -297,6 +311,32 @@ impl CfgConstructor {
                 self.process_expr(block);
             }
             StmtKind::Empty => {}
+        }
+    }
+
+    // Syntax outside this CFG can still be lowered with the same tier context.
+    // It may invalidate a candidate but cannot supply a proof. Prune children
+    // already handled by process_expr, using node identity even for equal spans.
+    fn observe_untracked(&mut self, root: WorkItem<'_>, handled: &[&Expr]) {
+        struct Outside<'a> {
+            cfg: &'a mut CfgConstructor,
+            handled: &'a [&'a Expr],
+        }
+        impl IterativeCallbacks for Outside<'_> {
+            fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+                if self.handled.iter().any(|child| std::ptr::eq(*child, expr)) {
+                    return VisitControl::Prune;
+                }
+                if let ExprKind::Unary { op: UnOp::Ref | UnOp::Deref, .. } = &expr.kind {
+                    self.cfg.unique_ranges.insert((expr.span.start, expr.span.end), false);
+                }
+                VisitControl::Descend
+            }
+        }
+        if self.complete_ranges
+            && IterativeVisitor::new(Outside { cfg: self, handled }).traverse(root).is_err()
+        {
+            self.complete_ranges = false;
         }
     }
 
@@ -464,6 +504,7 @@ impl CfgConstructor {
                 try_block,
                 recover: _,
             } => {
+                self.observe_untracked(WorkItem::Expr(expr), &[try_block]);
                 self.process_expr(try_block);
             }
 
@@ -482,6 +523,7 @@ impl CfgConstructor {
                 recover: _,
                 finally_block,
             } => {
+                self.observe_untracked(WorkItem::Expr(expr), &[try_block, finally_block]);
                 self.process_expr(try_block);
                 self.process_expr(finally_block);
             }
@@ -511,6 +553,7 @@ impl CfgConstructor {
                 expr: inner,
                 clauses: _,
             } => {
+                self.observe_untracked(WorkItem::Expr(expr), &[inner]);
                 self.process_expr(inner);
             }
 
@@ -519,6 +562,7 @@ impl CfgConstructor {
                 expr: inner,
                 clauses: _,
             } => {
+                self.observe_untracked(WorkItem::Expr(expr), &[inner]);
                 self.process_expr(inner);
             }
 
@@ -789,11 +833,7 @@ impl CfgConstructor {
                 self.process_block(block, self.current_block);
             }
 
-            // Other expression kinds that don't affect CFG structure
-            _ => {
-                // For other expressions, recursively process any subexpressions
-                // This handles cases like Record, Select, Nursery, etc.
-            }
+            _ => self.observe_untracked(WorkItem::Expr(expr), &[]),
         }
     }
 
