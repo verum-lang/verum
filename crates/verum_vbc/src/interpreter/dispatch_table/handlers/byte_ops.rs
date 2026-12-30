@@ -17,6 +17,9 @@ use crate::instruction::Reg;
 use crate::value::Value;
 use std::cmp::Ordering;
 
+mod borrowed;
+pub(super) use borrowed::BorrowedBytes;
+
 fn invalid(message: &str) -> InterpreterError {
     InterpreterError::InvalidOperand {
         message: message.into(),
@@ -235,11 +238,12 @@ pub(in super::super) fn eval_find_byte(
     let len = as_nonneg_usize(len_val, "bytes_find_byte len")?;
     let needle = as_byte(needle_val, "bytes_find_byte needle")?;
     let view = resolve_checked_subrange(state, haystack, start, len, "bytes_find_byte")?;
-    let found = view.as_bytes().iter().position(|&b| b == needle);
-    match found {
-        Some(rel) => Ok((start + rel) as i64),
-        None => Ok(-1),
-    }
+    Ok(find(view.as_bytes(), start, needle))
+}
+
+pub(super) fn find(view: &[u8], start: usize, needle: u8) -> i64 {
+    view.iter().position(|&b| b == needle)
+        .map_or(-1, |rel| (start + rel) as i64)
 }
 
 /// Direct callable entry for `bytes_cmp(lhs, lhs_start, lhs_len, rhs, rhs_start, rhs_len) -> Int`.
@@ -260,12 +264,15 @@ pub(in super::super) fn eval_cmp(
     // out-of-bounds range fails closed consistently.
     let lhs_view = resolve_checked_subrange(state, lhs, lhs_start, lhs_len, "bytes_cmp lhs")?;
     let rhs_view = resolve_checked_subrange(state, rhs, rhs_start, rhs_len, "bytes_cmp rhs")?;
-    let ord = match lhs_view.as_bytes().cmp(rhs_view.as_bytes()) {
+    Ok(compare(lhs_view.as_bytes(), rhs_view.as_bytes()))
+}
+
+pub(super) fn compare(lhs: &[u8], rhs: &[u8]) -> i64 {
+    match lhs.cmp(rhs) {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
-    };
-    Ok(ord)
+    }
 }
 
 pub(in super::super) fn execute_find_byte(

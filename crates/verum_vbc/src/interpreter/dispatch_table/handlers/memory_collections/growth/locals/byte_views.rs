@@ -1,6 +1,7 @@
 //! A ticket owns one fresh descriptor, including its optional inline bytes.
 //! It never owns the source Text, borrowed or sliced storage.
-//! Issuance, errors and scalar execution remain on the ordinary VM path.
+//! Only an entirely private scalar tail may skip issuance. Every side exit
+//! re-enters the ordinary VM before the first descriptor.
 
 use super::super::super::direct_record;
 use super::{
@@ -11,6 +12,8 @@ use crate::{
     TypeId,
     interpreter::{heap, transient::ViewPlan},
 };
+
+mod execute;
 
 const MAX_PLANS: usize = 64;
 
@@ -127,7 +130,13 @@ impl Locals {
         // A negative verdict is as stable as a positive one for the life
         // of this admitted image. Do not move the ownership ledger or
         // rebuild the CFG for a view passed to an opaque consumer.
-        let Some(index) = Views::plan(state) else {
+        let Some(index) = state
+            .call_stack
+            .current()
+            .is_some_and(|frame| frame.pc == frame.operand_end)
+            .then(|| Views::plan(state))
+            .flatten()
+        else {
             if state.transient.local_lists.views.current.active.is_some() {
                 state.transient.local_lists.views.interrupt();
             }
@@ -210,9 +219,7 @@ impl Views {
 
     fn plan(state: &mut InterpreterState) -> Maybe<usize> {
         let frame = state.call_stack.current()?;
-        // The text handler still owns the length-prefixed operand envelope.
         if state.call_stack.depth() <= state.transient.local_lists.views.exposed_depth
-            || frame.pc != frame.operand_end
             || !checked_frame(state, frame.function)
         {
             return None;
@@ -277,13 +284,7 @@ impl Views {
             // No address of a local slot can be made in this body. Even
             // stale incoming references to physical frame slots disqualify
             // it. direct_access guarantees unmapped register indices.
-            let top = state.registers.top();
-            if top > 1024
-                || (0..top as u32).any(|slot| {
-                    let v = state.registers.get_absolute(slot);
-                    v.is_cbgr_regref() && v.cbgr_regref_abs() >= frame.reg_base
-                })
-            {
+            if !private_frame(state, frame.reg_base) {
                 return None;
             }
             for &reg in &plan.slots {
@@ -440,6 +441,14 @@ impl Views {
         }
         Some(())
     }
+}
+
+fn private_frame(state: &InterpreterState, base: u32) -> bool {
+    let top = state.registers.top();
+    top <= 1024 && !(0..top as u32).any(|slot| {
+        let v = state.registers.get_absolute(slot);
+        v.is_cbgr_regref() && v.cbgr_regref_abs() >= base
+    })
 }
 
 fn checked_frame(state: &InterpreterState, function: FunctionId) -> bool {

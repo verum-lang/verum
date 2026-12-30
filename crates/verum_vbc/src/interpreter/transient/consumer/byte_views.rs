@@ -11,6 +11,7 @@ use crate::{
 
 mod borrowed;
 mod builder;
+pub(in crate::interpreter) mod executable;
 mod method;
 mod scans;
 
@@ -166,6 +167,7 @@ impl Analysis {
 
 pub(in crate::interpreter) struct ViewPlan {
     pub slots: List<Reg>,
+    pub scalar: Maybe<executable::Program>,
     pub arguments: Maybe<Reg>,
     pub reader_window: u16,
     pub reader_depth: u8,
@@ -228,6 +230,7 @@ impl ViewPlan {
     pub fn prove(module: &VbcModule, id: FunctionId) -> Maybe<Self> {
         let mut plan = Self {
             slots: List::new(),
+            scalar: None,
             arguments: None,
             reader_window: 0,
             reader_depth: 0,
@@ -611,6 +614,11 @@ impl ViewPlan {
         {
             plan.confined_receiver = true;
             plan.forwarded_receiver = forward;
+        }
+        if !builder && !lender && plan.arguments.is_none() && plan.reader_depth == 0
+            && !plan.length_only
+        {
+            plan.scalar = executable::Program::lower(&body, &ops, &rows);
         }
         for ((op, pc), row) in ops.into_iter().zip(rows) {
             if matches!(op, Transfer::Return | Transfer::ReturnUnit)

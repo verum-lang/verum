@@ -252,6 +252,29 @@ impl TextStorage {
         Ok(Self { object, data, len, capacity, inline })
     }
 
+    /// The Text record and a separately allocated byte buffer can have
+    /// different epochs. Only an exact owned-buffer receipt can admit a
+    /// bridge allocation. append_extent rechecks its full capacity, rights,
+    /// generation, revocation and outstanding projections.
+    pub(super) fn private_read(&self, state: &InterpreterState) -> bool {
+        let epoch = state.heap.current_epoch();
+        if self.object.epoch() != epoch || state.cbgr_mutable_ptrs.contains(&self.data.addr()) {
+            return false;
+        }
+        let receipt = self.object.header().flags & heap::ObjectFlags::TEXT_STORAGE;
+        let valid = if receipt == heap::ObjectFlags::TEXT_OWNED_BUFFER {
+            super::ffi_extended::cbgr_user_header_generation(state, self.data.addr() as i64)
+                .is_some_and(|(generation, issued)| {
+                    generation != verum_common::cbgr::GEN_UNALLOCATED && issued == epoch
+                })
+        } else {
+            (self.inline || self.len == 0)
+                && (state.cbgr_bridge_extents.is_empty()
+                    || super::cbgr::bridge_extent_room(state, self.data.addr()).is_none())
+        };
+        valid && self.append_extent(state, Capabilities::READ).is_ok()
+    }
+
     /// Validate both the descriptor and its backing allocation. Bounds and
     /// receipt alone do not grant access to a retired or restricted buffer.
     fn append_extent(&self, state: &InterpreterState, access: u16) -> InterpreterResult<usize> {

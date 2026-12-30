@@ -27,6 +27,17 @@ use crate::value::Value;
 pub(in super::super) fn handle_text_extended(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    // A successful commit consumes complete validated envelopes. Never
+    // reposition the PC from inside the ordinary envelope body.
+    if let Some(frame) = state.call_stack.current() {
+        let (function, at) = (frame.function, frame.pc as usize);
+        if state.cached_function_bytecode(function).and_then(|code| code.get(at))
+            == Some(&(crate::instruction::TextSubOpcode::AsBytes as u8))
+            && super::memory_collections::Locals::execute_views(state)
+        {
+            return Ok(DispatchResult::Continue);
+        }
+    }
     dispatch_enveloped(state, text_extended_body)
 }
 

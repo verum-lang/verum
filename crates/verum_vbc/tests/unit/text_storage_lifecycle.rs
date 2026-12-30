@@ -20,6 +20,55 @@ fn owned(vm: &mut Interpreter, bytes: &[u8], capacity: usize) -> Value {
 }
 
 #[test]
+fn private_reads_revalidate_the_owned_buffer_even_for_empty_text() {
+    use super::super::{byte_ops::BorrowedBytes, ffi_extended::cbgr_user_invalidate};
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use verum_common::layout::{ALLOCATION_HEADER_CAPABILITIES_OFFSET, ALLOCATION_HEADER_SIZE};
+
+    let mut vm = vm();
+    for bytes in [b"".as_slice(), b"real\0bytes"] {
+        let value = owned(&mut vm, bytes, 24);
+        let storage = TextStorage::checked(&vm.state, value).unwrap();
+        let address = storage.data.addr();
+        let view = |vm: &Interpreter| {
+            BorrowedBytes::from_text(&vm.state, value).map(|v| {
+                assert_eq!(v.bytes(), bytes);
+                v.charge()
+            })
+        };
+        assert_eq!(view(&vm), Some(heap::OBJECT_HEADER_SIZE + 16));
+        // A shorter extent still holds all used bytes, but no longer
+        // authenticates the complete allocation including its terminator.
+        assert_eq!(vm.state.cbgr_bridge_extents.get(&address), Some(&25));
+        vm.state.cbgr_bridge_extents.insert(address, 24);
+        assert_eq!(view(&vm), None);
+        vm.state.cbgr_bridge_extents.insert(address, 25);
+        vm.state.cbgr_mutable_ptrs.insert(address);
+        assert_eq!(view(&vm), None);
+        vm.state.cbgr_mutable_ptrs.remove(&address);
+
+        let header = address - ALLOCATION_HEADER_SIZE as usize;
+        assert!(vm.state.cbgr_allocations.contains(&header));
+        let caps = header + ALLOCATION_HEADER_CAPABILITIES_OFFSET as usize;
+        // SAFETY: the allocator above owns this live aligned header until
+        // destroy. Use the same atomic capability field as bridge readers.
+        let caps = unsafe { &*(caps as *const AtomicU16) };
+        let saved = caps.swap(Capabilities::WRITE, Ordering::SeqCst);
+        assert_eq!(view(&vm), None);
+        caps.store(saved, Ordering::SeqCst);
+        assert_eq!(view(&vm), Some(heap::OBJECT_HEADER_SIZE + 16));
+
+        assert!(cbgr_user_invalidate(&mut vm.state, address as i64).is_some());
+        // Invalidation revokes reads but keeps the release receipt live.
+        assert!(storage.validate_release(&vm.state).is_ok());
+        assert_eq!(view(&vm), None);
+        storage.destroy(&mut vm.state).unwrap();
+        assert_eq!(view(&vm), None);
+        assert!(!vm.state.cbgr_allocations.contains(&header));
+    }
+}
+
+#[test]
 fn owned_buffer_and_descriptor_are_retired_exactly_once() {
     let mut vm = vm();
     let initial = (vm.state.heap.object_count(), vm.state.cbgr_bridge_extents.len());

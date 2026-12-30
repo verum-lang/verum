@@ -2,7 +2,7 @@
 use super::*;
 use verum_vbc::instruction::MemSubOpcode::{BytesCmp, BytesFindByte};
 
-fn spans(find: bool, replace_alias: bool) -> List<I> {
+pub(super) fn spans(find: bool, replace_alias: bool) -> List<I> {
     let dst = if replace_alias { 5 } else { 9 };
     let mut code = List::from(vec![
         text(TextSubOpcode::ByteLen, 2, 0),
@@ -79,6 +79,22 @@ fn span_reads_retire_both_views_except_on_live_alias_reuse() {
                     assert_eq!(*steps.get_or_insert(count), count);
                     let after = vm.state.heap.stats();
                     assert_eq!(after.total_allocs - before.total_allocs, 2);
+                    let charged = 2 * (verum_common::layout::OBJECT_HEADER_SIZE as u64 + 16)
+                        + args
+                            .iter()
+                            .filter(|s| s.is_small_string())
+                            .map(|s| s.as_small_string().len() as u64)
+                            .sum::<u64>();
+                    let private = verified && !replace;
+                    assert_eq!(after.total_bytes - before.total_bytes, charged);
+                    assert_eq!(
+                        after.elided_allocs - before.elided_allocs,
+                        if private { 2 } else { 0 }
+                    );
+                    assert_eq!(
+                        after.elided_bytes - before.elided_bytes,
+                        if private { charged } else { 0 }
+                    );
                     assert_eq!(
                         after.total_frees - before.total_frees,
                         if verified && !replace { 2 } else { 0 },
@@ -117,6 +133,8 @@ fn invalid_span_keeps_both_descriptors_and_original_diagnostic() {
                 .unwrap_err();
             let after = vm.state.heap.stats();
             assert_eq!(after.total_allocs - before.total_allocs, 2);
+            assert_eq!(after.elided_allocs, before.elided_allocs);
+            assert_eq!(after.elided_bytes, before.elided_bytes);
             assert_eq!(after.total_frees, before.total_frees);
             for (reg, src) in [(5, args[0]), (7, args[1])] {
                 let view = vm.state.registers.get(0, Reg(reg));
