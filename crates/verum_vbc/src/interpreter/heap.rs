@@ -735,6 +735,25 @@ impl ObjectHeader {
         }
     }
 
+    /// UNIT is also the tag of untyped bytes. Only array, hash and
+    /// iterator producers identify their storage as initialized Value slots.
+    #[inline]
+    pub(super) fn has_unit_slots(&self) -> bool {
+        self.type_id == TypeId::UNIT
+            && self.flags.intersects(
+                ObjectFlags::HAS_REFS | ObjectFlags::HASH_BUCKETS | ObjectFlags::NATIVE_ITERATOR,
+            )
+    }
+
+    /// An unadorned allocation or the same storage with an explicit
+    /// Value-array layout. All ownership, alias and lifetime flags still
+    /// disqualify the object from direct storage access.
+    #[inline]
+    pub(super) fn is_plain_storage(&self) -> bool {
+        self.flags.is_empty()
+            || (self.type_id == TypeId::UNIT && self.flags == ObjectFlags::HAS_REFS)
+    }
+
     /// Returns true if the object is valid (not freed).
     pub fn is_valid(&self) -> bool {
         !self.flags.contains(ObjectFlags::FREED)
@@ -1513,8 +1532,30 @@ impl Heap {
         element_type: TypeId,
         length: usize,
     ) -> InterpreterResult<Object> {
-        let size = length * std::mem::size_of::<Value>();
-        self.alloc(element_type, size)
+        self.alloc_array_with_init(element_type, length, |_| {})
+    }
+
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    fn alloc_array_with_init(
+        &mut self,
+        element_type: TypeId,
+        length: usize,
+        init: impl FnOnce(&mut [u8]),
+    ) -> InterpreterResult<Object> {
+        let size = length.checked_mul(std::mem::size_of::<Value>()).ok_or(
+            InterpreterError::AllocationTooLarge {
+                requested: usize::MAX,
+                max_allowed: MAX_ALLOCATION_SIZE,
+            },
+        )?;
+        let mut object = self.alloc_with_init(element_type, size, init)?;
+        if element_type == TypeId::UNIT {
+            // A grown generic backing and raw byte storage can both
+            // carry UNIT. Only the producer knows these are Value slots.
+            // SAFETY: sole owner of a fresh, initialized slot array.
+            unsafe { object.header_mut() }.flags.insert(ObjectFlags::HAS_REFS);
+        }
+        Ok(object)
     }
 
     /// Allocates a BYTE_SLICE byte-view object (ARCH-P5) over an

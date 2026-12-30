@@ -51,7 +51,7 @@ impl Allocation {
             && h.epoch == self.epoch
             && h.type_id == self.kind
             && h.size as usize == bytes
-            && h.flags.is_empty()
+            && h.is_plain_storage()
             && h.refcount == 1)
             .then_some(object)
     }

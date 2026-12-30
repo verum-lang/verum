@@ -2697,7 +2697,12 @@ pub(in super::super) fn handle_list_pop(
     let dst = read_reg(state)?;
     let list_reg = read_reg(state)?;
 
-    let ptr = checked_collection_ptr(state.get_reg(list_reg), "List pointer", "ListPop")?;
+    let owner = state.get_reg(list_reg);
+    let ptr = checked_collection_ptr(owner, "List pointer", "ListPop")?;
+    if let Some(value) = super::list_storage::take_private_last(state, owner) {
+        state.set_reg(dst, value);
+        return Ok(DispatchResult::Continue);
+    }
 
     let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
     let is_byte_list = header.type_id == TypeId::BYTE_LIST;
@@ -3580,6 +3585,8 @@ pub(crate) fn copy_container_spine(
         unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
     let backing = if matches!(type_id, TypeId::MAP | TypeId::SET) {
         state.heap.alloc_hash_buckets(backing_alloc / 2)?
+    } else if backing_type == TypeId::UNIT {
+        state.heap.alloc_array(backing_type, backing_alloc)?
     } else {
         state.heap.alloc(backing_type, allocation_bytes)?
     };

@@ -10,7 +10,7 @@ use crate::{
     instruction::{ExtendedSubOpcode, Instruction as I, Opcode},
     interpreter::{
         dispatch_table::{handlers::cbgr, may_publish},
-        heap::OBJECT_HEADER_SIZE,
+        heap::{OBJECT_HEADER_SIZE, ObjectFlags},
     },
     types::{TypeId, TypeKind, TypeRef},
 };
@@ -302,8 +302,12 @@ impl Locals {
             // no intervening dispatch. New just allocated all record fields.
             unsafe {
                 owner.header_mut().generation = next;
-                backing.header_mut().generation = next + 1;
-                backing.header_mut().type_id = TypeId::LIST;
+                let header = backing.header_mut();
+                header.generation = next + 1;
+                // Match the physical layout of a copied list. LIST already
+                // denotes slots, so discard only the UNIT layout receipt.
+                header.type_id = TypeId::LIST;
+                header.flags.remove(ObjectFlags::HAS_REFS);
                 record.data_ptr().cast::<Value>().add(index).write(value);
             }
             #[cfg(feature = "heap_census")]

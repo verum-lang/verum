@@ -113,7 +113,7 @@ impl InterpreterState {
                 return false;
             };
             let len = obj.size() as usize;
-            if !ObjectFlags::VARIANT.contains(obj.header().flags)
+            if !(obj.header().is_plain_storage() || obj.header().flags == ObjectFlags::VARIANT)
                 || !len.is_multiple_of(size_of::<Value>())
                 || len / size_of::<Value>() > remaining
                 || self.heap.has_projections(ptr.addr())

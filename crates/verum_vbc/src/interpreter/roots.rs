@@ -168,7 +168,13 @@ impl ShadowMarkReport {
     }
 }
 
-fn is_packed_scalar_type(tid: TypeId) -> bool {
+fn is_packed_scalar(header: &ObjectHeader) -> bool {
+    let tid = header.type_id;
+    // A nominal UNIT does not specify an element layout. Follow only
+    // producer-declared slots, never pointer-like bits in raw UNIT bytes.
+    if tid == TypeId::UNIT {
+        return !header.has_unit_slots() && !header.flags.contains(ObjectFlags::VARIANT);
+    }
     matches!(
         tid,
         TypeId::U8
@@ -183,7 +189,6 @@ fn is_packed_scalar_type(tid: TypeId) -> bool {
             | TypeId::F64
             | TypeId::BOOL
             | TypeId::CHAR
-            | TypeId::UNIT
     )
 }
 
@@ -581,7 +586,7 @@ impl<'a> ShadowTracer<'a> {
             let tid = header.type_id;
 
             // 1. Opaque Rust tensor handles and packed scalar arrays contain NO Value slots.
-            if header.has_tensor_payload() || is_packed_scalar_type(tid) {
+            if header.has_tensor_payload() || is_packed_scalar(header) {
                 self.packed_objects_skipped += 1;
                 continue;
             }

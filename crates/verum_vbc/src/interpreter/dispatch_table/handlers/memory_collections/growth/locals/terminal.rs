@@ -73,7 +73,7 @@ fn private(state: &InterpreterState, v: Value) -> Maybe<Object> {
         .heap
         .get_object(ptr.wrapping_add(OBJECT_HEADER_SIZE))?;
     (obj.refcount() == 1
-        && obj.header().flags.is_empty()
+        && obj.header().is_plain_storage()
         && !state.heap.has_projections(ptr.addr()))
     .then_some(obj)
 }

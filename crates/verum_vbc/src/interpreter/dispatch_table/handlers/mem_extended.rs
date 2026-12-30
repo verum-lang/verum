@@ -852,20 +852,26 @@ fn mem_extended_body(
             // authority rather than testing a single spelling.
             let backing = state.heap.backing_view(ptr);
             if let Some(ptr) = backing.owner {
-                let is_byte = {
-                    let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
-                    header.type_id == TypeId::BYTE_LIST
-                };
-                let elem_size = if is_byte {
-                    1usize
+                // SAFETY: backing_view returned a live managed owner. Read
+                // the layout before allocating a replacement of that kind.
+                let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
+                let stride = std::mem::size_of::<Value>();
+                let new_backing = if header.type_id == TypeId::BYTE_LIST {
+                    state.heap.alloc(TypeId::BYTE_LIST, new_size)?
+                } else if matches!(header.type_id, TypeId::LIST | TypeId::ARRAY)
+                    || header.has_unit_slots()
+                {
+                    state.heap.alloc_array(TypeId::UNIT, new_size.div_ceil(stride))?
                 } else {
-                    std::mem::size_of::<Value>()
-                };
-                let new_cap_slots = new_size.div_ceil(elem_size);
-                let new_backing = if is_byte {
-                    state.heap.alloc(TypeId::BYTE_LIST, new_cap_slots)?
-                } else {
-                    state.heap.alloc_array(TypeId::UNIT, new_cap_slots)?
+                    // Preserve word rounding without granting raw bits a
+                    // Value layout just because the buffer was resized.
+                    let bytes = new_size.checked_next_multiple_of(stride).ok_or(
+                        InterpreterError::AllocationTooLarge {
+                            requested: new_size,
+                            max_allowed: heap::MAX_ALLOCATION_SIZE,
+                        },
+                    )?;
+                    state.heap.alloc(TypeId::UNIT, bytes)?
                 };
                 state.record_allocation();
                 let new_ptr = new_backing.as_ptr() as *mut u8;

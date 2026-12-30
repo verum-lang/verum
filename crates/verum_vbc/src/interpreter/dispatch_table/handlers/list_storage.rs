@@ -515,7 +515,7 @@ impl<'a> DirectList<'a> {
         for object in [&descriptor, &buffer] {
             let addr = object.as_ptr().addr();
             let data = object.data_ptr().addr();
-            if !object.header().flags.is_empty()
+            if !object.header().is_plain_storage()
                 || !object.has_capability(Capabilities::READ)
                 || state.heap.has_projections(addr)
                 || state.cbgr_mutable_ptrs.contains(&addr)
@@ -547,15 +547,20 @@ impl<'a> DirectList<'a> {
 }
 
 impl Storage {
-    /// Common physical owner and backing proof for non-growing scalar writes.
-    /// Only valid inside the exclusive state loan of DirectAppend or DirectStores.
+    /// Grouped stores must yield to instruction-level tracing.
     fn writable(state: &InterpreterState, owner: Value) -> Option<Self> {
-        use crate::TypeId;
         use crate::interpreter::env_flags;
-        if !owner.is_regular_ptr()
-            || state.config.trace_enabled
-            || env_flags::is_set(env_flags::Flag::TraceListrepr)
-        {
+        if state.config.trace_enabled || env_flags::is_set(env_flags::Flag::TraceListrepr) {
+            return None;
+        }
+        Self::exclusive_storage(state, owner)
+    }
+
+    /// Check both physical allocations. The caller must keep exclusive
+    /// access until the write completes, without reentering the VM.
+    fn exclusive_storage(state: &InterpreterState, owner: Value) -> Option<Self> {
+        use crate::TypeId;
+        if !owner.is_regular_ptr() {
             return None;
         }
         let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
@@ -577,7 +582,7 @@ impl Storage {
         }
         for object in [&list, &buffer] {
             let addr = object.as_ptr().addr();
-            if !object.header().flags.is_empty()
+            if !object.header().is_plain_storage()
                 || object.refcount() != 1
                 || !object.has_capability(Capabilities::READ | Capabilities::WRITE)
                 || state.heap.has_projections(addr)
@@ -588,6 +593,27 @@ impl Storage {
             }
         }
         Some(storage)
+    }
+}
+
+/// A collector walks the initialized capacity of a Value array. Release
+/// a removed reference only when we can write the backing exclusively.
+/// Projected and shared storage keep the ordinary logical pop behavior.
+pub(super) fn take_private_last(state: &mut InterpreterState, owner: Value) -> Option<Value> {
+    let storage = Storage::exclusive_storage(state, owner)?;
+    let last = storage.len.checked_sub(1)?;
+    let length = owner
+        .as_ptr::<u8>()
+        .wrapping_add(heap::OBJECT_HEADER_SIZE)
+        .cast::<Value>();
+    // SAFETY: writable checked distinct, unprojected allocations, rights,
+    // strides and extents. No reentry between the reads and writes.
+    unsafe {
+        let slot = storage.data.cast::<Value>().add(last);
+        let value = slot.read_unaligned();
+        slot.write_unaligned(Value::unit());
+        length.write_unaligned(Value::from_i64(last as i64));
+        Some(value)
     }
 }
 

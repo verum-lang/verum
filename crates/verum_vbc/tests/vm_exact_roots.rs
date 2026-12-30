@@ -470,3 +470,166 @@ fn cbgr_bridge_buffer_roots_preserve_stored_heap_objects_until_deallocated() {
     assert!(!state.heap.contains(stored_addr as *const ObjectHeader));
     drop(backing);
 }
+
+#[test]
+fn grown_value_list_retains_transitive_fields_only_while_rooted() {
+    check_list_children(false, false);
+}
+
+#[test]
+fn popped_slots_do_not_retain_their_transitive_children() {
+    check_list_children(true, false);
+    check_list_children(true, true);
+}
+
+fn check_list_children(pop: bool, tracing: bool) {
+    use verum_vbc::{
+        FunctionDescriptor, Instruction, bytecode::encode_instruction, interpreter::Interpreter,
+    };
+
+    // Trigger both the first allocation and a replacement backing, then
+    // leave only the static root. No active register holds a list element.
+    const ITEMS: usize = 33;
+    let mut module = VbcModule::new("grown_list".into());
+    let mut emit = |instr| encode_instruction(&instr, &mut module.bytecode);
+    emit(Instruction::NewList {
+        dst: Reg(0),
+        capacity_hint: 0,
+    });
+    for _ in 0..ITEMS {
+        emit(Instruction::New {
+            dst: Reg(1),
+            type_id: 50100,
+            field_count: 1,
+        });
+        emit(Instruction::New {
+            dst: Reg(2),
+            type_id: 50101,
+            field_count: 1,
+        });
+        emit(Instruction::SetF {
+            obj: Reg(2),
+            field_idx: 0,
+            value: Reg(1),
+        });
+        emit(Instruction::ListPush {
+            list: Reg(0),
+            val: Reg(2),
+        });
+    }
+    if pop {
+        emit(Instruction::ListPop {
+            dst: Reg(1),
+            list: Reg(0),
+        });
+    }
+    emit(Instruction::Ret { value: Reg(0) });
+    let name = module.intern_string("build");
+    let id = module.add_function(FunctionDescriptor {
+        name,
+        register_count: 3,
+        bytecode_length: module.bytecode.len() as u32,
+        ..Default::default()
+    });
+    let mut vm = Interpreter::new(Arc::new(module));
+    vm.state.config.trace_enabled = tracing;
+    let list = vm.execute_function(id).unwrap();
+    let state = &mut vm.state;
+    state
+        .static_mut_cells
+        .insert(91, Box::new(UnsafeCell::new(list.to_bits())));
+    let live = 2 + 2 * (ITEMS - usize::from(pop));
+    let marked = state.shadow_mark();
+    assert_eq!(marked.reachable_objects.len(), live);
+    let excluded = ShadowMarkFilter::all().without(RootCategory::StaticMutMirrors);
+    assert!(
+        state
+            .shadow_mark_with(&excluded)
+            .reachable_objects
+            .is_empty()
+    );
+    assert_eq!(state.collect_unreachable_at_safepoint().live_after, live);
+    assert_eq!(
+        state.shadow_mark().reachable_objects,
+        marked.reachable_objects
+    );
+    state.static_mut_cells.clear();
+    assert_eq!(state.collect_unreachable_at_safepoint().live_after, 0);
+}
+
+#[test]
+fn raw_unit_payload_is_not_a_value_array() {
+    let mut state = new_state();
+    let (addr, value) = alloc_record(&mut state, &[Value::unit()]);
+    let bytes = value.to_bits().to_ne_bytes();
+    let raw = state
+        .heap
+        .alloc_with_init(TypeId::UNIT, bytes.len(), |data| {
+            data.copy_from_slice(&bytes);
+        })
+        .unwrap();
+    state
+        .literal_cache
+        .push(Some(Value::from_ptr(raw.as_ptr())));
+    let report = state.shadow_mark();
+    assert!(report.is_reachable(raw.as_ptr().addr()));
+    assert!(report.is_unreachable(addr));
+}
+
+#[test]
+fn reallocation_preserves_the_distinction_between_words_and_raw_bits() {
+    use verum_vbc::{
+        FunctionDescriptor, Instruction, bytecode::encode_instruction, instruction::MemSubOpcode,
+        interpreter::Interpreter, module::ParamDescriptor,
+    };
+
+    let mut module = VbcModule::new("array_resize".into());
+    let name = module.intern_string("resize");
+    for op in [
+        Instruction::LoadI {
+            dst: Reg(1),
+            value: 8,
+        },
+        Instruction::LoadI {
+            dst: Reg(2),
+            value: 24,
+        },
+        Instruction::MemExtended {
+            sub_op: MemSubOpcode::Realloc as u8,
+            operands: vec![3, 0, 1, 2, 1],
+        },
+        Instruction::Ret { value: Reg(3) },
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    let id = module.add_function(FunctionDescriptor {
+        name,
+        params: [ParamDescriptor::default()].into_iter().collect(),
+        register_count: 4,
+        bytecode_length: module.bytecode.len() as u32,
+        ..Default::default()
+    });
+    let module = Arc::new(module);
+    for slots in [false, true] {
+        let mut vm = Interpreter::new(module.clone());
+        let (child, value) = alloc_record(&mut vm.state, &[Value::unit()]);
+        let bits = value.to_bits().to_ne_bytes();
+        let src = if slots {
+            vm.state.heap.alloc_array(TypeId::UNIT, 1).unwrap()
+        } else {
+            vm.state.heap.alloc(TypeId::UNIT, bits.len()).unwrap()
+        };
+        // SAFETY: newly allocated exclusive storage of exactly one word.
+        unsafe {
+            src.data_ptr()
+                .copy_from_nonoverlapping(bits.as_ptr(), bits.len())
+        };
+        let result = vm
+            .execute_function_with_args(id, &[Value::from_ptr(src.as_ptr())])
+            .unwrap();
+        vm.state.literal_cache.push(Some(result));
+        let marked = vm.state.shadow_mark();
+        assert!(!marked.is_reachable(src.as_ptr().addr()));
+        assert_eq!(marked.is_reachable(child), slots);
+    }
+}

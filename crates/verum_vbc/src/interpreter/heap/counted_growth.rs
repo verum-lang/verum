@@ -54,7 +54,7 @@ impl Heap {
         // Retry via ordinary pushes so an error exposes the exact prefix.
         let first = self.generation;
         self.generation = last;
-        let backing = self.alloc_with_init(TypeId::UNIT, cap * size_of::<Value>(), |data| {
+        let backing = self.alloc_array_with_init(TypeId::UNIT, cap, |data| {
             let bits = value.to_bits().to_ne_bytes();
             for slot in data.chunks_exact_mut(size_of::<Value>()).take(length) {
                 slot.copy_from_slice(&bits);
