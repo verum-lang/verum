@@ -9,3 +9,4 @@ text/text.vr Text.starts_with Text.concat Text.from Clone@Text.clone Drop@Text.d
 base/protocols.vr Drop Drop#drop
 base/iterator.vr IntoIterator@Range<Int>.into_iter
 intrinsics/runtime/text.vr text_copy text_release_storage
+intrinsics/memory.vr bytes_cmp

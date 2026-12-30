@@ -561,6 +561,12 @@ jobs:
             --test linux_tls_layout \
             --test generic_method_witness_forwarding
 
+      - name: Check selected standard library imports and their source and wire clients
+        timeout-minutes: 10
+        run: |
+          cargo test --locked -p verum_vbc --features codegen \
+            --test checked_stdlib_imports --test weft_timeout --test sqlite_filenames
+
       - name: Map cursor lengths and checked lookup through mutable slots
         timeout-minutes: 10
         run: |
