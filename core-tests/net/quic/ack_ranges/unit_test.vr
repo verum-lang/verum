@@ -1,0 +1,33 @@
+// =============================================================================
+// core-tests/net/quic/ack_ranges/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.ack_ranges`: RFC 9000 ACK range
+// insertion, coalescing, membership, validity, and largest packet tracking.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.ack_ranges.AckRanges;
+
+@test
+fn test_ack_ranges_insert_coalesce_and_queries() {
+    let r0 = AckRanges.empty();
+    assert(r0.is_empty());
+    assert_eq(r0.len(), 0);
+    assert(r0.largest().is_none());
+    assert(r0.is_valid());
+
+    // Insert non-contiguous packets, then bridge the gap to coalesce.
+    let r1 = r0.insert_pn(10_u64).insert_pn(12_u64);
+    assert(!r1.is_empty());
+    assert_eq(r1.len(), 2);
+    assert(r1.contains(10_u64));
+    assert(!r1.contains(11_u64));
+    assert(r1.contains(12_u64));
+    assert_eq(r1.largest(), Maybe.Some(12_u64));
+
+    let r2 = r1.insert_pn(11_u64);
+    assert_eq(r2.len(), 1);
+    assert(r2.contains(11_u64));
+    assert(r2.is_valid());
+    assert_eq(r2.into_list().len(), 1);
+}

@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/early_data/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.early_data`: `EarlyDataBudget`
+// accounting (`new`, `try_consume`, `remaining`, `exceeded`) and PSK early-secret
+// derivation.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.handshake.early_data.{
+    EarlyDataBudget, early_secret_from_psk,
+};
+
+@test
+fn test_early_data_budget_and_psk_early_secret() {
+    let mut budget = EarlyDataBudget.new(1024_u32);
+    assert_eq(budget.remaining(), 1024_u32);
+    assert(!budget.exceeded());
+
+    let taken = budget.try_consume(600_u32);
+    assert_eq(taken, 600_u32);
+    assert_eq(budget.remaining(), 424_u32);
+    assert(!budget.exceeded());
+
+    let psk: [Byte; 32] = [0x33_u8; 32];
+    let es = early_secret_from_psk(&CipherSuite.TlsAes128GcmSha256, &psk[..]);
+    assert(es.is_ok());
+}

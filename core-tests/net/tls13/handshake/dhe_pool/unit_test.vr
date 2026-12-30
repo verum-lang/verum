@@ -1,0 +1,25 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/dhe_pool/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.dhe_pool`: `DheKeyPair`,
+// `LocalDhePool`, and `generate_client_keyshares`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.handshake.dhe_pool.{
+    DheKeyPair, DhePool, LocalDhePool, generate_client_keyshares,
+};
+
+@test
+fn test_dhe_pool_x25519_keypair_and_client_keyshares() {
+    let secret: [Byte; 32] = [0x5a_u8; 32];
+    let kp = DheKeyPair.from_x25519_secret(&secret);
+    let _ = kp;
+
+    let mut pool = LocalDhePool.new();
+    let groups: List<NamedGroup> = [NamedGroup.X25519];
+    let (shares, privs) = generate_client_keyshares(&mut pool as &mut dyn DhePool, &groups).unwrap();
+    assert_eq(shares.len(), 1);
+    assert_eq(privs.len(), 1);
+}

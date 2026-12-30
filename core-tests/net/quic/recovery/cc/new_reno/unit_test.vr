@@ -1,0 +1,20 @@
+// =============================================================================
+// core-tests/net/quic/recovery/cc/new_reno/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.recovery.cc.new_reno`: RFC 9002
+// `NewReno` initial congestion window invariant and recovery-exit safety.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.instant.Instant;
+mount core.net.quic.recovery.cc.new_reno.NewReno;
+
+@test
+fn test_new_reno_initial_window_and_recovery_exit() {
+    let mut cc = NewReno.new();
+    assert(cc.window_min_ok());
+
+    let now = Instant.now();
+    cc.exit_recovery_if_appropriate(now);
+    assert(cc.window_min_ok());
+}

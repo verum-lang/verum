@@ -1,0 +1,52 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/resumption/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.resumption`: `SessionTicketKey`,
+// `ServerTicketPlaintext`, AEAD `issue_ticket` / `decrypt_ticket` round-trip,
+// wrong-key rejection, and `ClientSessionStore`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.handshake.resumption.{
+    SessionTicketKey, ServerTicketPlaintext, TicketError,
+    ClientSessionStore, issue_ticket, decrypt_ticket,
+};
+
+@test
+fn test_session_ticket_seal_decrypt_roundtrip_and_store() {
+    let stek = SessionTicketKey.generate();
+    let other_stek = SessionTicketKey.generate();
+
+    let master: [Byte; 32] = [0x77_u8; 32];
+    let nonce: [Byte; 4] = [0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8];
+    let alpn: [Byte; 2] = [0x68_u8, 0x33_u8];
+    let pt = ServerTicketPlaintext.new(
+        CipherSuite.TlsAes128GcmSha256,
+        &master[..],
+        &nonce[..],
+        3600_u32,
+        12345_u32,
+        16384_u32,
+        1_700_000_000_u64,
+        &alpn[..],
+    ).unwrap();
+
+    let wire = issue_ticket(&stek, &pt).unwrap();
+    assert(wire.len() >= 36);
+
+    let restored = decrypt_ticket(&stek, wire.as_slice());
+    assert(restored.is_ok());
+
+    let wrong = decrypt_ticket(&other_stek, wire.as_slice());
+    assert(wrong.is_err());
+
+    let short_wire: [Byte; 4] = [0_u8; 4];
+    match decrypt_ticket(&stek, &short_wire[..]) {
+        Result.Err(e) => assert_eq(e, TicketError.MalformedTicket),
+        Result.Ok(_) => panic("expected MalformedTicket"),
+    }
+
+    let store = ClientSessionStore.new(16);
+    assert_eq(store.len(), 0);
+}

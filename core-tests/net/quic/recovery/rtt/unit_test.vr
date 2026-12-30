@@ -1,0 +1,28 @@
+// =============================================================================
+// core-tests/net/quic/recovery/rtt/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.recovery.rtt`: RFC 9002 `RttEstimator`
+// initial state, first sample, min_rtt tracking, and smoothed RTT updates.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.recovery.rtt.RttEstimator;
+
+@test
+fn test_rtt_estimator_initial_and_samples() {
+    let mut est = RttEstimator.new();
+    assert(!est.has_first_sample());
+    assert(est.smoothed().as_micros() > 0);
+
+    est.on_rtt_sample(50_000_u64, 0_u64);
+    assert(est.has_first_sample());
+    assert_eq(est.latest().as_micros(), 50_000);
+    assert_eq(est.min_rtt().as_micros(), 50_000);
+    assert_eq(est.smoothed().as_micros(), 50_000);
+    assert_eq(est.rttvar().as_micros(), 25_000);
+
+    // Lower sample updates min_rtt and pulls smoothed RTT downward.
+    est.on_rtt_sample(30_000_u64, 5_000_u64);
+    assert_eq(est.min_rtt().as_micros(), 30_000);
+    assert(est.smoothed().as_micros() < 50_000);
+}

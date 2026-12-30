@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/net/quic/crypto/initial/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.crypto.initial`: RFC 9001 Initial secret
+// derivation and client/server packet key generation.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.crypto.initial.{derive_initial_secrets, derive_initial_keys};
+
+@test
+fn test_quic_initial_secrets_and_packet_keys() {
+    // RFC 9001 Appendix A.1 DCID: 0x8394c8f03e515708
+    let dcid: [Byte; 8] = [
+        0x83_u8, 0x94_u8, 0xc8_u8, 0xf0_u8,
+        0x3e_u8, 0x51_u8, 0x57_u8, 0x08_u8,
+    ];
+    let secrets = derive_initial_secrets(&dcid[..]).unwrap();
+    let client_keys = secrets.client_packet_keys();
+    let server_keys = secrets.server_packet_keys();
+    assert(client_keys.is_ok());
+    assert(server_keys.is_ok());
+
+    let raw_secret: [Byte; 32] = [0x42_u8; 32];
+    let derived = derive_initial_keys(&raw_secret[..]);
+    assert(derived.is_ok());
+}

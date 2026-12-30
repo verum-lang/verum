@@ -1,0 +1,24 @@
+// =============================================================================
+// core-tests/net/quic/stats_prometheus/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.stats_prometheus`: Prometheus text
+// exposition rendering for connection and endpoint statistics.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.stats.{QuicCounter, QuicStats, EndpointCounter, EndpointStats};
+mount core.net.quic.stats_prometheus.{render_connection, render_endpoint};
+
+@test
+fn test_prometheus_stats_rendering() {
+    let mut s = QuicStats.new();
+    s.set_counter(QuicCounter.DatagramsSent, 7_u64);
+    let conn_out = render_connection(&s, &"conn-1".to_text());
+    assert(conn_out.len() > 0);
+    assert(conn_out.contains("conn-1"));
+
+    let mut ep = EndpointStats.new();
+    ep.set_counter(EndpointCounter.ConnectionsOpened, 2_u64);
+    let ep_out = render_endpoint(&ep);
+    assert(ep_out.len() > 0);
+}

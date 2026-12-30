@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/psk/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.psk`: `PskIdentity`,
+// `OfferedPsks`, wire encoding (`encode_offered_psks`), `BinderFlavor`, and
+// `obfuscated_ticket_age`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.handshake.psk.{
+    PskIdentity, OfferedPsks, BinderFlavor,
+    encode_identities, encode_binders, encode_offered_psks, obfuscated_ticket_age,
+};
+
+@test
+fn test_psk_identity_offered_psks_and_ticket_age() {
+    let age = obfuscated_ticket_age(1000_u64, 500_u32);
+    assert_eq(age, 1500_u32);
+
+    assert(BinderFlavor.ResumptionBinder.label().len() > 0);
+    assert(BinderFlavor.ExternalBinder.label().len() > 0);
+
+    let id = PskIdentity.new([0xaa_u8, 0xbb_u8, 0xcc_u8], age).unwrap();
+    let mut id_wire: List<Byte> = [];
+    assert(encode_identities(&[id.clone()], &mut id_wire).is_ok());
+    assert(id_wire.len() > 0);
+
+    let binder: List<Byte> = [0x11_u8; 32].to_list();
+    let mut b_wire: List<Byte> = [];
+    assert(encode_binders(&[binder.clone()], &mut b_wire).is_ok());
+    assert(b_wire.len() > 32);
+
+    let offered = OfferedPsks.new([id], [binder]).unwrap();
+    let mut out: List<Byte> = [];
+    assert(encode_offered_psks(&offered, &mut out).is_ok());
+    assert(out.len() > 32);
+}

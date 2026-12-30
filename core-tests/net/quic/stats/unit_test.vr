@@ -1,0 +1,36 @@
+// =============================================================================
+// core-tests/net/quic/stats/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.stats`: `QuicStats` counters/gauges/merge
+// and `EndpointStats` aggregation.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.stats.{
+    QuicCounter, QuicGauge, QuicStats, EndpointCounter, EndpointStats,
+};
+
+@test
+fn test_quic_stats_and_endpoint_aggregation() {
+    let mut s1 = QuicStats.new();
+    s1.set_counter(QuicCounter.DatagramsSent, 10_u64);
+    s1.set_counter(QuicCounter.BytesSent, 12000_u64);
+    s1.set_gauge(QuicGauge.RttSmoothedUs, 25000_u64);
+    assert_eq(s1.counter(QuicCounter.DatagramsSent), 10_u64);
+    assert_eq(s1.gauge(QuicGauge.RttSmoothedUs), 25000_u64);
+
+    let mut s2 = QuicStats.new();
+    s2.set_counter(QuicCounter.DatagramsSent, 5_u64);
+    s2.set_counter(QuicCounter.BytesSent, 6000_u64);
+    s1.merge(&s2);
+    assert_eq(s1.counter(QuicCounter.DatagramsSent), 15_u64);
+    assert_eq(s1.counter(QuicCounter.BytesSent), 18000_u64);
+
+    let mut ep = EndpointStats.new();
+    ep.set_counter(EndpointCounter.ConnectionsOpened, 3_u64);
+    ep.set_active_connections(2_u64);
+    ep.merge_connection(&s1);
+    assert_eq(ep.counter(EndpointCounter.ConnectionsOpened), 3_u64);
+    assert_eq(ep.active_connections(), 2_u64);
+    assert_eq(ep.aggregate().counter(QuicCounter.DatagramsSent), 15_u64);
+}

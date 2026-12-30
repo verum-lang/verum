@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/net/quic/crypto/retry/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.crypto.retry`: RFC 9001 Retry integrity
+// tag computation, verification, and tamper rejection.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.crypto.retry.{
+    RETRY_INTEGRITY_KEY_V1, RETRY_INTEGRITY_NONCE_V1,
+    compute_retry_integrity_tag, verify_retry_integrity_tag,
+};
+
+@test
+fn test_quic_retry_integrity_tag_and_tamper_rejection() {
+    assert_eq(RETRY_INTEGRITY_KEY_V1[0], 0xbe_u8);
+    assert_eq(RETRY_INTEGRITY_NONCE_V1[0], 0x46_u8);
+
+    let pseudo: [Byte; 16] = [
+        0x08_u8, 0x83_u8, 0x94_u8, 0xc8_u8, 0xf0_u8, 0x3e_u8, 0x51_u8, 0x57_u8,
+        0x08_u8, 0xf0_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8,
+    ];
+    let tag = compute_retry_integrity_tag(&pseudo[..]);
+    assert(verify_retry_integrity_tag(&pseudo[..], &tag));
+
+    let mut tampered = tag;
+    tampered[0] = tampered[0] ^ 0x01_u8;
+    assert(!verify_retry_integrity_tag(&pseudo[..], &tampered));
+}

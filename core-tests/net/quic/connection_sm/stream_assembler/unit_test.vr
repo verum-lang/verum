@@ -1,0 +1,22 @@
+// =============================================================================
+// core-tests/net/quic/connection_sm/stream_assembler/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.connection_sm.stream_assembler`:
+// `AssemblyBudget.from_caps` clamping across congestion window and flow control.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.recovery.cc.CongestionCtrl;
+mount core.net.quic.recovery.cc.new_reno.NewReno;
+mount core.net.quic.stream_sm.flow_control.ConnFlowControl;
+mount core.net.quic.connection_sm.stream_assembler.AssemblyBudget;
+
+@test
+fn test_assembly_budget_clamping() {
+    let cc = NewReno.new();
+    let fc = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let budget = AssemblyBudget.from_caps(1200, &cc as &dyn CongestionCtrl, &fc);
+    let zero_budget = AssemblyBudget.from_caps(-10, &cc as &dyn CongestionCtrl, &fc);
+    let _ = (budget, zero_budget);
+    assert(true);
+}

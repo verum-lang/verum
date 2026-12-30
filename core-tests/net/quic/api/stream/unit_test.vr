@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/net/quic/api/stream/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.api.stream`: `QuicStreamError` variants
+// and `Display` formatting across all 5 error classes.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.api.stream.QuicStreamError;
+
+@test
+fn test_quic_stream_error_variants_and_display() {
+    let e_closed = QuicStreamError.Closed;
+    let e_reset = QuicStreamError.Reset(42_u64);
+    let e_fc = QuicStreamError.FlowControl;
+    let e_to = QuicStreamError.Timeout;
+    let e_tr = QuicStreamError.Transport("io".to_text());
+
+    assert(e_closed is QuicStreamError.Closed);
+    assert(e_reset is QuicStreamError.Reset(_));
+    assert(e_fc is QuicStreamError.FlowControl);
+    assert(e_to is QuicStreamError.Timeout);
+    assert(e_tr is QuicStreamError.Transport(_));
+    assert(f"{e_reset}".contains("42"));
+    assert(f"{e_tr}".contains("io"));
+}

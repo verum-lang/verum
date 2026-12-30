@@ -1,0 +1,44 @@
+// =============================================================================
+// core-tests/net/quic/stream_sm/flow_control/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.stream_sm.flow_control`: RFC 9000
+// `ConnFlowControl` send/receive credits, MAX_DATA updates, and stream IDs.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.stream_sm.flow_control.ConnFlowControl;
+
+@test
+fn test_conn_flow_control_credits_and_stream_allocation() {
+    let mut fc = ConnFlowControl.new(1000_u64, 2000_u64, 2_u64, 2_u64, 1_u64, 1_u64);
+    assert_eq(fc.send_budget(), 1000_u64);
+
+    fc.on_bytes_sent(400_u64);
+    assert_eq(fc.send_budget(), 600_u64);
+
+    fc.on_peer_max_data(1500_u64);
+    assert_eq(fc.send_budget(), 1100_u64);
+
+    assert(fc.on_bytes_recv(1200_u64).is_ok());
+    assert(fc.on_bytes_recv(900_u64).is_err());
+
+    let suggested = fc.suggested_max_data(2000_u64);
+    assert(suggested >= 2000_u64);
+    fc.update_max_data_local(suggested);
+
+    // Client bidi stream IDs are 0, 4, ...; uni stream IDs are 2, 6, ...
+    assert(fc.can_open_bidi());
+    assert_eq(fc.alloc_stream_bidi(false), Maybe.Some(0_u64));
+    assert_eq(fc.alloc_stream_bidi(false), Maybe.Some(4_u64));
+    assert(!fc.can_open_bidi());
+    assert(fc.alloc_stream_bidi(false).is_none());
+
+    fc.on_peer_max_streams_bidi(3_u64);
+    assert(fc.can_open_bidi());
+
+    assert(fc.can_open_uni());
+    assert_eq(fc.alloc_stream_uni(false), Maybe.Some(2_u64));
+    assert(!fc.can_open_uni());
+    fc.on_peer_max_streams_uni(2_u64);
+    assert(fc.can_open_uni());
+}
