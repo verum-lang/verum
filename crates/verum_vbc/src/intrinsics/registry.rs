@@ -804,6 +804,10 @@ pub enum InlineSequenceId {
     TextHasSuffix,
     /// Trim whitespace from a borrowed Text (mode: 0=both, 1=start, 2=end) (T6602).
     TextTrimChecked,
+    /// Split a borrowed Text by a borrowed delimiter into an owned `List<Text>` (T6610).
+    TextSplitChecked,
+    /// Compute canonical FxHash (seed 0) over a borrowed Text's bytes without intermediate slice (T6610).
+    TextFxHash,
     /// Search a checked byte subrange for a needle byte (T6609).
     BytesFindByte,
     /// Lexicographically compare two checked unsigned byte subranges (T6609).
@@ -1764,6 +1768,8 @@ pub enum OpcodeType {
     ByteSlice,
     /// By-value `List<Byte>` operand or result.
     ByteList,
+    /// By-value `List<Text>` operand or result.
+    TextList,
     /// By-value list of 64-bit floating-point elements.
     FloatList,
     /// Read-only Tier 0 reference to a `List<Float>`.
@@ -1810,6 +1816,10 @@ impl OpcodeType {
             (Self::ByteList, Some(TypeRef::Instantiated { base, args })) =>
                 (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
                     && args.as_slice() == [TypeRef::Concrete(TypeId::BYTE)],
+            (Self::TextList, Some(TypeRef::Instantiated { base, args })) =>
+                (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
+                    && args.len() == 1
+                    && Self::Scalar(TypeId::TEXT).accepts(Some(&args[0]), carrier),
             (Self::FloatList, Some(TypeRef::Instantiated { base, args })) =>
                 (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
                     && args.as_slice() == [TypeRef::Concrete(TypeId::F64)],
@@ -1839,6 +1849,7 @@ impl OpcodeType {
             Self::BorrowedText => "&Text",
             Self::ByteSlice => "&[Byte]",
             Self::ByteList => "List<Byte>",
+            Self::TextList => "List<Text>",
             Self::FloatList => "List<Float>",
             Self::BorrowedFloatList => "&List<Float>",
             Self::RawBytePointer => "&unsafe Byte",
@@ -1953,6 +1964,10 @@ impl Intrinsic {
             )),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextTrimChecked) =>
                 Some((&[OpcodeType::BorrowedText, INT], Scalar(TypeId::TEXT))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextSplitChecked) =>
+                Some((&[OpcodeType::BorrowedText, OpcodeType::BorrowedText], OpcodeType::TextList)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextFxHash) =>
+                Some((&[OpcodeType::BorrowedText], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte) =>
                 Some((&[ByteSlice, INT, INT, Scalar(TypeId::BYTE)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp) =>
@@ -2043,6 +2058,15 @@ impl Intrinsic {
         ) && module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION
         {
             return Some("checked Text slice/affix/trim requires VBC 2.163".into());
+        }
+        if matches!(
+            self.strategy,
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::TextSplitChecked | InlineSequenceId::TextFxHash
+            )
+        ) && module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION
+        {
+            return Some("checked Text split/fxhash requires VBC 2.164".into());
         }
         let abi = || declaration.params.iter().map(|p| Some(&p.type_ref));
         let result = Some(&declaration.return_type);
@@ -2190,7 +2214,8 @@ impl Intrinsic {
                 | InlineSequenceId::BytesFindByte
                 | InlineSequenceId::BytesCmp
                 | InlineSequenceId::TextHasPrefix
-                | InlineSequenceId::TextHasSuffix,
+                | InlineSequenceId::TextHasSuffix
+                | InlineSequenceId::TextFxHash,
             ) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the
@@ -2264,7 +2289,8 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage
                 | InlineSequenceId::TextTryZeroOwned | InlineSequenceId::TextAppendReserved
-                | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextTrimChecked,
+                | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextTrimChecked
+                | InlineSequenceId::TextSplitChecked,
             )
             // CBGR issues raw storage and constructs the allocation result on
             // the calling stack. Neither tier runs a user allocation callback.
@@ -3506,6 +3532,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextTrimChecked),
         mlir_op: Some("verum.text.trim_checked"),
         doc: "Trim whitespace from a borrowed Text (mode: 0=both, 1=start, 2=end), returning an independent owned Text",
+    },
+    Intrinsic {
+        name: "text_split_checked",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextSplitChecked),
+        mlir_op: Some("verum.text.split_checked"),
+        doc: "Split a borrowed Text by a borrowed delimiter into an owned List<Text> without intermediate byte views",
+    },
+    Intrinsic {
+        name: "text_fxhash",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextFxHash),
+        mlir_op: Some("verum.text.fxhash"),
+        doc: "Compute canonical FxHash (seed 0) over a borrowed Text without intermediate byte-slice or hasher allocation",
     },
     Intrinsic {
         name: "bytes_find_byte",

@@ -76,6 +76,19 @@ public pure fn text_has_suffix(text: &Text, suffix: &Text) -> Bool;
 @inline(always)
 public fn text_trim_checked(text: &Text, mode: Int) -> Text;
 
+/// Split a borrowed Text by a borrowed delimiter into an owned `List<Text>`,
+/// preserving empty segments and non-overlapping multi-byte delimiter matches.
+/// An empty delimiter returns a single-element list containing an independent copy.
+@intrinsic("text_split_checked")
+@inline(always)
+public fn text_split_checked(text: &Text, sep: &Text) -> List<Text>;
+
+/// Compute canonical FxHash (DefaultHasher seed 0) over a borrowed Text's UTF-8 bytes
+/// without constructing an intermediate byte-slice view or hasher record.
+@intrinsic("text_fxhash")
+@inline(always)
+public pure fn text_fxhash(text: &Text) -> Int;
+
 /// Get byte length of Text.
 ///
 

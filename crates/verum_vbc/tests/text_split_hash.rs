@@ -1,0 +1,240 @@
+//! End-to-end verification of `TextSubOpcode::{Split, FxHash}` (VBC 2.164, T6610):
+//! direct `@intrinsic`, first-class function values, empty/adjacent/trailing/multi-byte
+//! non-overlapping/Unicode/interior-NUL split cases, bit-exact FxHash parity with
+//! `DefaultHasher`, VBC < 2.164 fail-closed version gate, and shadowed user functions.
+#![cfg(feature = "codegen")]
+
+use std::sync::Arc;
+use verum_fast_parser::FastParser;
+use verum_vbc::{
+    Instruction, VbcModule,
+    bytecode::decode_instructions,
+    codegen::{CodegenConfig, VbcCodegen},
+    deserialize::deserialize_module_validated,
+    instruction::TextSubOpcode,
+    interpreter::Interpreter,
+    serialize::serialize_module,
+    validate::validate_module,
+};
+
+fn compile_and_roundtrip(source: &str) -> VbcModule {
+    let ast = FastParser::new()
+        .parse_module_str(source, verum_ast::FileId::new(1))
+        .expect("parse Verum source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("text_split_hash_test").with_validation());
+    let compiled = cg.compile_module(&ast).expect("compile VBC module");
+    assert!(compiled.header.version_minor >= verum_vbc::format::TEXT_SPLIT_HASH_OPS_VERSION);
+    let wire = serialize_module(&compiled).expect("serialize VBC");
+    deserialize_module_validated(&wire).expect("deserialize + validate VBC")
+}
+
+fn find_fn(module: &VbcModule, name: &str) -> verum_vbc::FunctionId {
+    module
+        .find_function_by_name(&format!("text_split_hash_test.{name}"))
+        .or_else(|| module.find_function_by_name(name))
+        .unwrap_or_else(|| panic!("missing function {name}"))
+}
+
+fn reference_fxhash(bytes: &[u8]) -> i64 {
+    let mut h: u64 = 0;
+    for &b in bytes {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    }
+    h as i64
+}
+
+#[test]
+fn split_and_fxhash_direct_and_first_class_cover_all_boundaries_and_nul() {
+    let source = r#"
+@intrinsic("text_split_checked")
+public fn text_split_checked(text: &Text, sep: &Text) -> List<Text>;
+
+@intrinsic("text_fxhash")
+public fn text_fxhash(text: &Text) -> Int;
+
+@intrinsic("text_byte_len")
+public fn text_byte_len(text: &Text) -> Int;
+
+fn check_split_and_hash() -> Int {
+    let mut ok = 0;
+
+    // 1. Empty separator -> single independent element
+    let s1 = "crates/verum_vbc/src/lib.rs";
+    let p_empty = text_split_checked(&s1, &"");
+    if p_empty.len() == 1 && text_byte_len(&p_empty[0]) == 27 { ok += 1; }
+
+    // 2. Empty haystack with non-empty separator -> [""]
+    let e = "";
+    let p_e = text_split_checked(&e, &"/");
+    if p_e.len() == 1 && text_byte_len(&p_e[0]) == 0 { ok += 2; }
+
+    // 3. Leading, trailing, and adjacent single-byte delimiters: "/a//b/" -> ["", "a", "", "b", ""]
+    let adj = "/a//b/";
+    let p_adj = text_split_checked(&adj, &"/");
+    if p_adj.len() == 5
+        && text_byte_len(&p_adj[0]) == 0
+        && text_byte_len(&p_adj[1]) == 1
+        && text_byte_len(&p_adj[2]) == 0
+        && text_byte_len(&p_adj[3]) == 1
+        && text_byte_len(&p_adj[4]) == 0
+    {
+        ok += 4;
+    }
+
+    // 4. Multi-byte non-overlapping: "aaaa" / "aa" -> ["", "", ""], "ababa" / "aba" -> ["", "ba"]
+    let aaaa = "aaaa";
+    let p_aa = text_split_checked(&aaaa, &"aa");
+    if p_aa.len() == 3
+        && text_byte_len(&p_aa[0]) == 0
+        && text_byte_len(&p_aa[1]) == 0
+        && text_byte_len(&p_aa[2]) == 0
+    {
+        ok += 8;
+    }
+    let ababa = "ababa";
+    let p_aba = text_split_checked(&ababa, &"aba");
+    if p_aba.len() == 2
+        && text_byte_len(&p_aba[0]) == 0
+        && text_byte_len(&p_aba[1]) == 2
+    {
+        ok += 16;
+    }
+
+    // 5. Delimiter longer than haystack -> [copy]
+    let short = "ab";
+    let p_long = text_split_checked(&short, &"abcd");
+    if p_long.len() == 1 && text_byte_len(&p_long[0]) == 2 { ok += 32; }
+
+    // 6. Multi-byte UTF-8 delimiter & content: "a猫b猫c" / "猫" -> ["a", "b", "c"]
+    let utf8 = "a猫b猫c";
+    let p_u = text_split_checked(&utf8, &"猫");
+    if p_u.len() == 3
+        && text_byte_len(&p_u[0]) == 1
+        && text_byte_len(&p_u[1]) == 1
+        && text_byte_len(&p_u[2]) == 1
+    {
+        ok += 64;
+    }
+
+    // 7. Interior NUL bytes must NOT truncate into SmallString
+    let nul = "a\0b/c\0d";
+    let p_nul = text_split_checked(&nul, &"/");
+    if p_nul.len() == 2
+        && text_byte_len(&p_nul[0]) == 3
+        && text_byte_len(&p_nul[1]) == 3
+    {
+        ok += 128;
+    }
+
+    // 8. First-class function value route (exercises handlers/calls.rs)
+    let f_split: fn(&Text, &Text) -> List<Text> = text_split_checked;
+    let p_fc = f_split(&s1, &"/");
+    if p_fc.len() == 4
+        && text_byte_len(&p_fc[0]) == 6
+        && text_byte_len(&p_fc[1]) == 9
+        && text_byte_len(&p_fc[2]) == 3
+        && text_byte_len(&p_fc[3]) == 6
+    {
+        ok += 256;
+    }
+
+    // 9. Hash consistency between direct & first-class value AND between original & split segment
+    let f_hash: fn(&Text) -> Int = text_fxhash;
+    let h_direct = text_fxhash(&p_fc[1]);
+    let h_fc = f_hash(&"verum_vbc");
+    if h_direct == h_fc && text_fxhash(&e) == 0 {
+        ok += 512;
+    }
+
+    ok
+}
+
+fn hash_long_utf8() -> Int {
+    let s = "crates/verum_vbc/src/猫\0λ";
+    text_fxhash(&s)
+}
+
+fn hash_short_smallstr() -> Int {
+    let s = "crates";
+    text_fxhash(&s)
+}
+
+fn hash_nul_small() -> Int {
+    let s = "a\0b";
+    text_fxhash(&s)
+}
+
+// Shadowed user helper must NOT be hijacked by intrinsic names.
+fn split(x: Int) -> Int { x + 77 }
+fn check_shadow() -> Int { split(23) }
+"#;
+
+    let module = compile_and_roundtrip(source);
+
+    // Confirm canonical TextExtended sub-opcodes were actually emitted.
+    let f_check = module.get_function(find_fn(&module, "check_split_and_hash")).unwrap();
+    let bc = &module.bytecode[f_check.bytecode_offset as usize
+        ..f_check.bytecode_offset as usize + f_check.bytecode_length as usize];
+    let ops = decode_instructions(bc).expect("decode check_split_and_hash");
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Split as u8
+        )),
+        "expected TextSubOpcode::Split in bytecode"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::FxHash as u8
+        )),
+        "expected TextSubOpcode::FxHash in bytecode"
+    );
+
+    let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).expect("validated vm");
+    let got = vm.execute_function(find_fn(&module, "check_split_and_hash")).expect("run");
+    assert_eq!(got.as_i64(), 1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 + 512);
+
+    let h_long = vm.execute_function(find_fn(&module, "hash_long_utf8")).unwrap().as_i64();
+    assert_eq!(h_long, reference_fxhash("crates/verum_vbc/src/猫\0λ".as_bytes()));
+
+    let h_short = vm.execute_function(find_fn(&module, "hash_short_smallstr")).unwrap().as_i64();
+    assert_eq!(h_short, reference_fxhash(b"crates"));
+
+    let h_nul = vm.execute_function(find_fn(&module, "hash_nul_small")).unwrap().as_i64();
+    assert_eq!(h_nul, reference_fxhash(b"a\0b"));
+
+    let shadow = vm.execute_function(find_fn(&module, "check_shadow")).unwrap().as_i64();
+    assert_eq!(shadow, 100);
+}
+
+#[test]
+fn vbc_below_2_164_rejects_split_and_fxhash_sub_opcodes() {
+    let source = r#"
+@intrinsic("text_split_checked")
+public fn text_split_checked(text: &Text, sep: &Text) -> List<Text>;
+
+@intrinsic("text_fxhash")
+public fn text_fxhash(text: &Text) -> Int;
+
+fn use_split() -> Int {
+    let s = "a/b";
+    text_split_checked(&s, &"/").len()
+}
+
+fn use_hash() -> Int {
+    let s = "abc";
+    text_fxhash(&s)
+}
+"#;
+    let mut module = compile_and_roundtrip(source);
+    assert!(validate_module(&module).is_ok());
+
+    module.header.version_minor = verum_vbc::format::TEXT_SPLIT_HASH_OPS_VERSION - 1;
+    let err = validate_module(&module).expect_err("VBC 2.163 must reject Split and FxHash");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("2.164"),
+        "expected version 2.164 rejection, got: {msg}"
+    );
+}

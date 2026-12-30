@@ -1819,6 +1819,20 @@ fn try_dispatch_intrinsic_function(
                 return super::text_storage::trim_checked(state, text, mode).map(Some);
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextSplitChecked))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let sep = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                return super::text_storage::split_checked(state, text, sep).map(Some);
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextFxHash))
+            {
+                let text = state.registers.get(caller_base, args_start);
+                let hash = super::text_storage::fxhash_checked(state, text)?;
+                return Ok(Some(Value::try_from_i64(hash)?));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::BytesFindByte))
             {
                 let haystack = state.registers.get(caller_base, args_start);

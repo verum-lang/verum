@@ -9914,6 +9914,13 @@ pub enum TextSubOpcode {
     /// Preserves leading ASCII whitespace and trailing Unicode White_Space semantics.
     /// Format: dst:reg (Text), text:reg (&Text), mode:reg (Int).
     Trim = 0x3B,
+    /// Split a borrowed Text by a borrowed delimiter into an owned `List<Text>`.
+    /// Empty delimiter returns a single-element list holding an independent copy.
+    /// Format: dst:reg (List<Text>), text:reg (&Text), sep:reg (&Text).
+    Split = 0x3C,
+    /// Compute the canonical FxHash (`DefaultHasher` seed 0) over a borrowed Text's bytes.
+    /// Format: dst:reg (Int), text:reg (&Text).
+    FxHash = 0x3D,
 }
 
 // =========================================================================
@@ -10001,6 +10008,8 @@ impl TextSubOpcode {
             0x39 => Some(Self::HasPrefix),
             0x3A => Some(Self::HasSuffix),
             0x3B => Some(Self::Trim),
+            0x3C => Some(Self::Split),
+            0x3D => Some(Self::FxHash),
             _ => None,
         }
     }
@@ -10051,6 +10060,8 @@ impl TextSubOpcode {
             Self::HasPrefix    => m!("TEXT_HAS_PREFIX",     Manipulation,   rtext=false, parse=false),
             Self::HasSuffix    => m!("TEXT_HAS_SUFFIX",     Manipulation,   rtext=false, parse=false),
             Self::Trim         => m!("TEXT_TRIM",           Construction,   rtext=true,  parse=false),
+            Self::Split        => m!("TEXT_SPLIT",          Manipulation,   rtext=false, parse=false),
+            Self::FxHash       => m!("TEXT_FXHASH",         Manipulation,   rtext=false, parse=false),
             Self::AsBytes      => m!("TEXT_AS_BYTES",       Manipulation,   rtext=false, parse=false),
         }
     }
@@ -18939,7 +18950,7 @@ mod tests {
         }
     }
 
-    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 20] = [
+    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 22] = [
         (TextSubOpcode::Copy, 0x00),
         (TextSubOpcode::AdoptOwned, 0x01),
         (TextSubOpcode::ReleaseStorage, 0x02),
@@ -18960,6 +18971,8 @@ mod tests {
         (TextSubOpcode::HasPrefix, 0x39),
         (TextSubOpcode::HasSuffix, 0x3A),
         (TextSubOpcode::Trim, 0x3B),
+        (TextSubOpcode::Split, 0x3C),
+        (TextSubOpcode::FxHash, 0x3D),
     ];
 
     #[test]
@@ -18991,7 +19004,8 @@ mod tests {
                 | TextSubOpcode::IsEmpty | TextSubOpcode::IsUtf8 | TextSubOpcode::AsBytes
                 | TextSubOpcode::Capacity | TextSubOpcode::TryZeroOwned
                 | TextSubOpcode::AppendReserved
-                | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix => TextCategory::Manipulation,
+                | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix
+                | TextSubOpcode::Split | TextSubOpcode::FxHash => TextCategory::Manipulation,
             };
             assert_eq!(op.meta().category, expected);
             assert_eq!(op.category(), expected.as_str());

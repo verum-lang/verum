@@ -2,6 +2,7 @@
 //! The first three words remain the source-visible ptr/len/cap payload.
 pub(super) mod append;
 pub(super) mod ops;
+pub(super) mod split_hash;
 
 use verum_common::Maybe;
 use verum_llvm::{

@@ -577,6 +577,18 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
+        InlineSequenceId::TextSplitChecked => {
+            e.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::Split as u8,
+                operands: extended_operands(dest, args),
+            });
+        }
+        InlineSequenceId::TextFxHash => {
+            e.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::FxHash as u8,
+                operands: extended_operands(dest, args),
+            });
+        }
         InlineSequenceId::TextTryZeroOwned => {
             e.emit(Instruction::TextExtended {
                 sub_op: crate::instruction::TextSubOpcode::TryZeroOwned as u8,

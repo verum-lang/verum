@@ -397,6 +397,104 @@ pub(super) fn trim_checked(
     materialize_text_subslice(state, &source, start, end)
 }
 
+/// Split a borrowed `Text` by a borrowed delimiter `Text`, returning an owned
+/// `List<Text>` whose elements are independent owned copies.
+///
+/// Matches `core/text/text.vr::Text.split` semantics:
+/// - empty delimiter -> single-element list holding an independent copy of `text`
+/// - single-byte delimiter -> linear single-byte scan (`memchr`-equivalent)
+/// - multi-byte delimiter -> exact non-overlapping forward scan
+/// - zero `as_bytes()` intermediate allocation; single exact `List` backing
+///   allocation; `SmallString` zero-alloc for `<= 6`-byte non-NUL segments.
+pub(super) fn split_checked(
+    state: &mut InterpreterState,
+    text_val: Value,
+    sep_val: Value,
+) -> InterpreterResult<Value> {
+    let source = CheckedTextBytes::resolve(state, text_val)?;
+    let sep = CheckedTextBytes::resolve(state, sep_val)?;
+    let haystack = source.as_slice();
+    let needle = sep.as_slice();
+    let hlen = haystack.len();
+    let nlen = needle.len();
+
+    // Collect exact `(start, end)` byte ranges before allocating any VM objects.
+    // Inline stack capacity of 16 covers nearly all path/line splits without Rust heap traffic.
+    let mut spans: smallvec::SmallVec<[(usize, usize); 16]> = smallvec::SmallVec::new();
+    if nlen == 0 || nlen > hlen {
+        spans.push((0, hlen));
+    } else if nlen == 1 {
+        let delim = needle[0];
+        let mut start = 0usize;
+        for (i, &b) in haystack.iter().enumerate() {
+            if b == delim {
+                spans.push((start, i));
+                start = i + 1;
+            }
+        }
+        spans.push((start, hlen));
+    } else {
+        let first = needle[0];
+        let mut start = 0usize;
+        let mut pos = 0usize;
+        let last_start = hlen - nlen;
+        while pos <= last_start {
+            if haystack[pos] == first && haystack[pos..pos + nlen] == *needle {
+                spans.push((start, pos));
+                pos += nlen;
+                start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        spans.push((start, hlen));
+    }
+
+    let count = spans.len();
+    let backing = state.heap.alloc_array(TypeId::UNIT, count)?;
+    state.record_allocation();
+    let backing_ptr = backing.as_ptr().cast::<u8>();
+    let list_obj = state
+        .heap
+        .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
+    state.record_allocation();
+
+    // Materialize each segment into the exact backing buffer. Note: the VM heap
+    // is non-moving and allocations do not trigger collection, so `source`
+    // remains valid for the entire loop.
+    // SAFETY: `backing` has capacity `count * size_of::<Value>()`.
+    let slots = unsafe { backing_ptr.add(heap::OBJECT_HEADER_SIZE).cast::<Value>() };
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        let elem = materialize_text_subslice(state, &source, s, e)?;
+        // SAFETY: `idx < count` verified by loop bounds over `spans`.
+        unsafe { slots.add(idx).write(elem) };
+    }
+
+    // SAFETY: `list_obj` has 3 `Value` fields: `[len, cap, backing_ptr]`.
+    unsafe {
+        let fields = list_obj.data_ptr().cast::<Value>();
+        fields.write(Value::from_i64(count as i64));
+        fields.add(1).write(Value::from_i64(count as i64));
+        fields.add(2).write(Value::from_ptr(backing_ptr));
+    }
+    Ok(Value::from_ptr(list_obj.as_ptr().cast::<u8>()))
+}
+
+/// Compute canonical FxHash (seed 0) directly over a checked borrowed `Text`
+/// without allocating a byte-slice view or `DefaultHasher` record.
+/// Bit-identical to `DefaultHasher.new() -> write(text.as_bytes()) -> finish()`.
+pub(super) fn fxhash_checked(
+    state: &InterpreterState,
+    text_val: Value,
+) -> InterpreterResult<i64> {
+    let source = CheckedTextBytes::resolve(state, text_val)?;
+    let mut hash: u64 = 0;
+    for &b in source.as_slice() {
+        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    }
+    Ok(hash as i64)
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(super) struct TextStorage {
     pub object: heap::Object,

@@ -141,6 +141,48 @@ fn text_extended_body(
         state.set_reg(dst, result);
         return Ok(DispatchResult::Continue);
     }
+    if sub_op == Some(TextSubOpcode::Split) {
+        let pc = state.pc() as usize;
+        let [dst, text, sep] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_ternary(&bytes[*cursor..], "Text split")?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION
+            || !function.is_some_and(|f| [dst, text, sep].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc, message: "checked Text split requires VBC 2.164 and three in-frame registers".into(),
+            });
+        }
+        let list_val = super::text_storage::split_checked(
+            state,
+            state.get_reg(text),
+            state.get_reg(sep),
+        )?;
+        state.set_reg(dst, list_val);
+        return Ok(DispatchResult::Continue);
+    }
+    if sub_op == Some(TextSubOpcode::FxHash) {
+        let pc = state.pc() as usize;
+        let [dst, text] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_binary(&bytes[*cursor..], "Text FxHash")?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION
+            || !function.is_some_and(|f| [dst, text].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc, message: "checked Text FxHash requires VBC 2.164 and two in-frame registers".into(),
+            });
+        }
+        let hash = super::text_storage::fxhash_checked(state, state.get_reg(text))?;
+        state.set_reg(dst, Value::try_from_i64(hash)?);
+        return Ok(DispatchResult::Continue);
+    }
     let dst = read_reg(state)?;
 
     match sub_op {
@@ -149,7 +191,9 @@ fn text_extended_body(
             | TextSubOpcode::Slice
             | TextSubOpcode::HasPrefix
             | TextSubOpcode::HasSuffix
-            | TextSubOpcode::Trim,
+            | TextSubOpcode::Trim
+            | TextSubOpcode::Split
+            | TextSubOpcode::FxHash,
         ) => unreachable!("complete envelope consumed above"),
         Some(TextSubOpcode::AdoptOwned) => {
             let pointer = read_reg(state)?;

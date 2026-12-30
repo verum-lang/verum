@@ -1516,6 +1516,36 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TextExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TextSubOpcode::Split.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "checked Text split requires VBC 2.164".into(),
+                    });
+                }
+                match crate::encoding::decode_text_ternary(operands, "Text split") {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TextSubOpcode::FxHash.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "checked Text FxHash requires VBC 2.164".into(),
+                    });
+                }
+                match crate::encoding::decode_text_binary(operands, "Text FxHash") {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {
                 if self.module.header.version_minor < crate::format::TEXT_ERASURE_VERSION {

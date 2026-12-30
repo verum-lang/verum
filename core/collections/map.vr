@@ -602,7 +602,6 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // Panics on allocation failure (when growth is required). For a
     // fallible counterpart see `try_insert`.
     public fn insert(@noescape &mut self, key: K, value: V) -> Maybe<V> {
-        self.ensure_capacity();
         let hash = self.make_hash_val(&key);
         self.insert_internal(key, value, hash)
     }
@@ -646,9 +645,15 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// grow and the allocator cannot satisfy the request. On Ok the
     /// inner `Maybe<V>` is the previous value for `key` (if any).
     public fn try_insert(&mut self, key: K, value: V) -> Result<Maybe<V>, AllocError> {
-        self.try_ensure_capacity()?;
         let hash = self.make_hash_val(&key);
-        Result.Ok(self.insert_internal(key, value, hash))
+        if let Maybe.Some(index) = self.find_index(&key, hash) {
+            let Slot { key: stored_key, value: prior, hash: stored_hash, psl } = self.take_slot_at(index, EMPTY);
+            self.write_vacant(index, Slot { key: stored_key, value, hash: stored_hash, psl });
+            return Result.Ok(Maybe.Some(prior));
+        }
+        self.try_ensure_capacity()?;
+        self.insert_vacant(key, value, hash);
+        Result.Ok(Maybe.None)
     }
 
     /// Get an entry for in-place manipulation.
@@ -1787,6 +1792,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
             self.write_vacant(index, Slot { key: stored_key, value, hash: stored_hash, psl });
             return Maybe.Some(prior);
         }
+        self.ensure_capacity();
         self.insert_vacant(key, value, hash);
         Maybe.None
     }

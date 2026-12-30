@@ -55,6 +55,7 @@ mount core.intrinsics.runtime.text.{
     text_as_bytes,
     text_adopt_owned, text_release_storage, text_append_reserved,
     text_slice_checked, text_has_prefix, text_has_suffix, text_trim_checked,
+    text_split_checked, text_fxhash,
 };
 
 // =============================================================================
@@ -1202,50 +1203,10 @@ implement Text {
         }
     }
 
-    /// Split into owned pieces, preserving empty fields. Single-byte
-    /// separators are ASCII and never match inside another UTF-8 scalar.
-    /// Longer separators share one KMP table across all matches.
+    /// Split into owned pieces, preserving empty fields and non-overlapping
+    /// delimiter matches. An empty delimiter returns `[self.clone()]`.
     public fn split(&self, sep: &Text) -> List<Text> {
-        let mut res = List.new();
-        let bytes = self.as_bytes();
-        let sep_bytes = sep.as_bytes();
-        let blen = bytes.len();
-        let slen = sep_bytes.len();
-
-        if slen == 0 {
-            res.push(self.clone());
-            return res;
-        }
-        let mut start = 0;
-        if slen == 1 {
-            let delimiter = sep_bytes[0];
-            while start <= blen {
-                let found = bytes_find_byte(bytes, start, blen - start, delimiter);
-                if found < 0 {
-                    res.push(self.slice(start, blen));
-                    break;
-                }
-                res.push(self.slice(start, found));
-                start = found + 1;
-            }
-            return res;
-        }
-        if slen > blen {
-            res.push(self.slice(0, blen));
-            return res;
-        }
-        let table = kmp_failure_table(sep_bytes);
-        while start <= blen {
-            let found_at = kmp_find(bytes, sep_bytes, &table, start);
-            if found_at < 0 {
-                res.push(self.slice(start, blen));
-                break;
-            }
-            res.push(self.slice(start, found_at));
-            start = found_at + slen;
-        }
-
-        res
+        text_split_checked(self, sep)
     }
 
     /// Split by a single character separator.
@@ -3556,6 +3517,11 @@ implement Hash for Text {
     @inline(always)
     fn hash(&self, hasher: &mut Hasher) {
         hasher.write(self.as_bytes());
+    }
+
+    @inline(always)
+    fn hash_value(&self) -> Int {
+        text_fxhash(self)
     }
 }
 

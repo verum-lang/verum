@@ -473,9 +473,21 @@ pub fn decode_text_slice(operands: &[u8]) -> VbcResult<[Reg; 4]> {
     Ok(registers)
 }
 
-/// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`):
+/// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`, `Split`):
 /// `[dst, text, operand]`.
 pub fn decode_text_ternary(operands: &[u8], label: &str) -> VbcResult<[Reg; 3]> {
+    let (registers, cursor) = canonical_register_prefix(operands, label)?;
+    if cursor != operands.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: format!("unexpected trailing {label} operands"),
+        });
+    }
+    Ok(registers)
+}
+
+/// Decode a complete 2-register TextExtended envelope (`FxHash`): `[dst, text]`.
+pub fn decode_text_binary(operands: &[u8], label: &str) -> VbcResult<[Reg; 2]> {
     let (registers, cursor) = canonical_register_prefix(operands, label)?;
     if cursor != operands.len() {
         return Err(VbcError::InvalidInstructionEncoding {

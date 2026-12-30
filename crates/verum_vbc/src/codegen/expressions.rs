@@ -42392,7 +42392,8 @@ impl VbcCodegen {
             | InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextTryZeroOwned
             | InlineSequenceId::TextAppendReserved
             | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextHasPrefix
-            | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked => {
+            | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked
+            | InlineSequenceId::TextSplitChecked | InlineSequenceId::TextFxHash => {
                 let operation = match seq_id {
                     InlineSequenceId::TextCopy => crate::instruction::TextSubOpcode::Copy,
                     InlineSequenceId::TextCapacity => crate::instruction::TextSubOpcode::Capacity,
@@ -42403,6 +42404,8 @@ impl VbcCodegen {
                     InlineSequenceId::TextHasPrefix => crate::instruction::TextSubOpcode::HasPrefix,
                     InlineSequenceId::TextHasSuffix => crate::instruction::TextSubOpcode::HasSuffix,
                     InlineSequenceId::TextTrimChecked => crate::instruction::TextSubOpcode::Trim,
+                    InlineSequenceId::TextSplitChecked => crate::instruction::TextSubOpcode::Split,
+                    InlineSequenceId::TextFxHash => crate::instruction::TextSubOpcode::FxHash,
                     _ => crate::instruction::TextSubOpcode::ReleaseStorage,
                 };
                 let mut operands = verum_common::List::new().into();

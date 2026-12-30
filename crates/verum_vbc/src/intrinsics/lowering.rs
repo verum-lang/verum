@@ -1762,6 +1762,7 @@ impl IntrinsicLowering {
             | InlineSequenceId::TextAppendReserved
             | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextHasPrefix
             | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked
+            | InlineSequenceId::TextSplitChecked | InlineSequenceId::TextFxHash
             | InlineSequenceId::BytesFindByte | InlineSequenceId::BytesCmp => self.emit(MlirOp {
                 name: match seq_id {
                     InlineSequenceId::TextCopy => "verum.text.copy",
@@ -1772,6 +1773,8 @@ impl IntrinsicLowering {
                     InlineSequenceId::TextHasPrefix => "verum.text.has_prefix",
                     InlineSequenceId::TextHasSuffix => "verum.text.has_suffix",
                     InlineSequenceId::TextTrimChecked => "verum.text.trim_checked",
+                    InlineSequenceId::TextSplitChecked => "verum.text.split_checked",
+                    InlineSequenceId::TextFxHash => "verum.text.fxhash",
                     InlineSequenceId::BytesFindByte => "verum.bytes.find_byte",
                     InlineSequenceId::BytesCmp => "verum.bytes.cmp",
                     _ => "verum.text.release_storage",

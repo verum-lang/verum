@@ -23966,6 +23966,59 @@ fn lower_text_extended<'ctx>(
             ctx.mark_text_register(dst.0);
             Ok(())
         }
+        code if code == verum_vbc::instruction::TextSubOpcode::Split as u8 => {
+            let [dst, text, sep] = verum_vbc::encoding::decode_text_ternary(operands, "Text split")
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text split: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, text, sep].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text split register outside the function"));
+            }
+            let text_val = ctx.get_register(text.0)?;
+            let text_desc = ctx.reference_value_view(text.0, text_val)?;
+            let text_i64 = as_i64(ctx, text_desc, "split_text")?;
+            let sep_val = ctx.get_register(sep.0)?;
+            let sep_desc = ctx.reference_value_view(sep.0, sep_val)?;
+            let sep_i64 = as_i64(ctx, sep_desc, "split_sep")?;
+            let op = super::text_storage::split_hash::define_split(
+                ctx.llvm_context(),
+                ctx.get_module(),
+            )?;
+            let result = ctx
+                .builder()
+                .build_call(op, &[text_i64.into(), sep_i64.into()], "text_split")
+                .or_llvm_err()?
+                .basic_value_or("Text split result")?;
+            ctx.set_register(dst.0, result);
+            mark_register_from_return_type(
+                ctx,
+                dst.0,
+                &TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: vec![TypeRef::Concrete(TypeId::TEXT)],
+                },
+            );
+            Ok(())
+        }
+        code if code == verum_vbc::instruction::TextSubOpcode::FxHash as u8 => {
+            let [dst, text] = verum_vbc::encoding::decode_text_binary(operands, "Text FxHash")
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text FxHash: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, text].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text FxHash register outside the function"));
+            }
+            let text_val = ctx.get_register(text.0)?;
+            let text_desc = ctx.reference_value_view(text.0, text_val)?;
+            let text_i64 = as_i64(ctx, text_desc, "fxhash_text")?;
+            let op = super::text_storage::split_hash::define_fxhash(
+                ctx.llvm_context(),
+                ctx.get_module(),
+            )?;
+            let result = ctx
+                .builder()
+                .build_call(op, &[text_i64.into()], "text_fxhash")
+                .or_llvm_err()?
+                .basic_value_or("Text FxHash result")?;
+            ctx.set_register(dst.0, result);
+            Ok(())
+        }
         0x10 => {
             // ParseInt — the VBC emits (dst, text_ref); the pre-fix arm
             // expected (dst, ptr, len) and bailed on the 2-operand form,
