@@ -5,6 +5,7 @@ use super::super::super::heap;
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
+use super::empty_collection::{DEFAULT_CAP, Storage};
 use super::ffi_extended::value_as_addr;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, peel_heap_cell};
 use crate::instruction::Reg;
@@ -2425,24 +2426,8 @@ pub(in super::super) fn handle_new_list(
     let capacity_hint = read_varint(state)? as usize;
 
     // List layout: [len: Value, cap: Value, backing_ptr: Value]
-    let cap: usize = if capacity_hint > 0 { capacity_hint } else { 16 };
-
-    let obj = state
-        .heap
-        .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
-    state.record_allocation();
-    let data_ptr = unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-
-    // Allocate backing array
-    let backing = state.heap.alloc_array(TypeId::LIST, cap)?;
-    state.record_allocation();
-
-    // Initialize list: len=0, cap, backing_ptr
-    unsafe {
-        *data_ptr = Value::from_i64(0); // len
-        *data_ptr.add(1) = Value::from_i64(cap as i64); // cap
-        *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8); // backing_ptr
-    }
+    let cap = if capacity_hint == 0 { DEFAULT_CAP } else { capacity_hint };
+    let (obj, backing) = Storage::List.allocate(state, cap)?;
 
     // Both fresh allocations have committed. A failed construction must
     // leave a previous temporary in the destination untouched.
@@ -3028,31 +3013,8 @@ pub(in super::super) fn handle_new_map(
     let dst = read_reg(state)?;
     let _capacity_hint = read_varint(state)?; // consume capacity varint from bytecode
 
-    // Map header: [count, capacity, entries_ptr]
-    const DEFAULT_CAP: usize = verum_common::layout::DEFAULT_COLLECTION_CAPACITY as usize;
-
-    let obj = state
-        .heap
-        .alloc(TypeId::MAP, 3 * std::mem::size_of::<Value>())?;
-    state.record_allocation();
-
-    let header_ptr =
-        unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-
-    // Allocate entries array: capacity * 2 Values (key, value pairs)
-    let entries = state.heap.alloc_hash_buckets(DEFAULT_CAP)?;
-    state.record_allocation();
-    let entries_ptr = entries.as_ptr() as *mut u8;
-
-
-    // Initialize header: count=0, capacity, entries_ptr
-    unsafe {
-        *header_ptr = Value::from_i64(0); // count
-        *header_ptr.add(1) = Value::from_i64(DEFAULT_CAP as i64); // capacity
-        *header_ptr.add(2) = Value::from_ptr(entries_ptr); // entries_ptr
-    }
-
-    state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+    let value = Storage::Map.construct(state, DEFAULT_CAP)?;
+    state.set_reg(dst, value);
     Ok(DispatchResult::Continue)
 }
 
@@ -3550,33 +3512,8 @@ pub(in super::super) fn handle_new_set(
     let dst = read_reg(state)?;
     let _capacity_hint = read_varint(state)?; // consume capacity varint from bytecode
 
-    // Set header: [count, capacity, entries_ptr]
-    const DEFAULT_CAP: usize = verum_common::layout::DEFAULT_COLLECTION_CAPACITY as usize;
-
-    let obj = state
-        .heap
-        .alloc(TypeId::SET, 3 * std::mem::size_of::<Value>())?;
-    state.record_allocation();
-
-    let header_ptr =
-        unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-
-    // Allocate entries array: capacity * 2 Values (key, dummy-value pairs)
-    // Set uses the same [key, value] slot layout as Map to share the insert/contains
-    // code paths. Each slot pair is 2 Values.
-    let entries = state.heap.alloc_hash_buckets(DEFAULT_CAP)?;
-    state.record_allocation();
-    let entries_ptr = entries.as_ptr() as *mut u8;
-
-
-    // Initialize header: count=0, capacity, entries_ptr
-    unsafe {
-        *header_ptr = Value::from_i64(0); // count
-        *header_ptr.add(1) = Value::from_i64(DEFAULT_CAP as i64); // capacity
-        *header_ptr.add(2) = Value::from_ptr(entries_ptr); // entries_ptr
-    }
-
-    state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+    let value = Storage::Set.construct(state, DEFAULT_CAP)?;
+    state.set_reg(dst, value);
     Ok(DispatchResult::Continue)
 }
 

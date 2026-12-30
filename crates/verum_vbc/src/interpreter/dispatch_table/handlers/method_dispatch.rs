@@ -25,6 +25,7 @@ use verum_common::well_known_types::WellKnownType as WKT;
 
 // Re-import bytecode I/O functions
 use super::bytecode_io::{read_operand_group, read_type_ref, read_u8};
+use super::empty_collection::Storage;
 use crate::interpreter::bound_cache::prefix::{Entry, Plan, Site};
 
 // Re-import string helper functions
@@ -596,6 +597,21 @@ impl StackMethodName {
             Self::Heap(s) => s.as_str(),
         }
     }
+}
+
+/// A static selector can inspect heap Text only until the next mutable
+/// access to the VM. Never cache the borrowed name across calls.
+fn heap_receiver_name(state: &InterpreterState, receiver: Value) -> verum_common::Maybe<&str> {
+    if !receiver.is_regular_ptr() || !state.heap.contains(receiver.as_ptr()) {
+        return None;
+    }
+    let (bytes, len) = heap::value_as_text_record(&receiver)?;
+    if !(1..=256).contains(&len) || bytes.is_null() {
+        return None;
+    }
+    // SAFETY: the live TEXT record supplies the initialized byte extent.
+    // The result borrows state for the entire lifetime of this view.
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
 }
 
 /// Borrowed slice wrapper providing `.as_str()` ergonomics for zero-alloc
@@ -2542,24 +2558,28 @@ fn execute_method_call(
         }
     }
 
-    let receiver_type_name = if receiver.is_small_string() {
-        Some(receiver.as_small_string().as_str().to_owned())
-    } else if receiver.is_regular_ptr() && state.heap.contains(receiver.as_ptr()) {
-        heap::value_as_text_record(&receiver).and_then(|(bytes, len)| {
-            if len == 0 || len > 256 || bytes.is_null() { return None; }
-            // SAFETY: the TEXT record supplies its initialized byte extent.
-            let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-            std::str::from_utf8(bytes).ok().map(str::to_owned)
-        })
-    } else {
+    // Only these static operations interpret a receiver as a type name.
+    // The qualified Heap form may also carry a non-text payload. Forwarding
+    // can change method_name after bare_method_name has been bound.
+    let inline;
+    let receiver_type_name = if !matches!(
+        bare_method_name.as_str(),
+        "new" | "with_capacity" | "from" | "zero" | "one" | "epsilon"
+            | "current" | "advance" | "max_value"
+    ) && !matches!(method_name.as_str(), "now" | "Heap.new" | "dyn:Heap.new") {
         None
+    } else if receiver.is_small_string() {
+        inline = receiver.as_small_string();
+        Some(inline.as_str())
+    } else {
+        heap_receiver_name(state, receiver)
     };
 
     // Handle Heap.new(value) - CBGR allocation
     // Check for both bare receiver (receiver_type_name = "Heap") and qualified method name (dyn:Heap.new).
     // The qualified form occurs when codegen emits a dyn: dispatch, in which case the receiver register
     // holds the value being allocated (not the "Heap" type string).
-    let is_heap_new = (bare_method_name == "new" && receiver_type_name.as_deref() == Some("Heap"))
+    let is_heap_new = (bare_method_name == "new" && receiver_type_name == Some("Heap"))
         || method_name == "dyn:Heap.new"
         || method_name == "Heap.new";
     if is_heap_new {
@@ -2569,7 +2589,7 @@ fn execute_method_call(
                 // not a real receiver object). For bare Heap.new: receiver is "Heap" string,
                 // inner value is in args[0].
                 let caller_base = state.reg_base();
-                let value = if receiver_type_name.as_deref() == Some("Heap") {
+                let value = if receiver_type_name == Some("Heap") {
                     // Bare receiver path: value is in args[0]
                     if args.count > 0 {
                         state.registers.get(caller_base, Reg(args.start.0))
@@ -2597,7 +2617,7 @@ fn execute_method_call(
     // runs.
     if bare_method_name == "from"
         && args.count > 0
-        && let Some(ref name) = receiver_type_name
+        && let Some(name) = receiver_type_name
         && WKT::Text.matches(name)
     {
         let caller_base = state.reg_base();
@@ -2639,63 +2659,11 @@ fn execute_method_call(
     // for the constructor AND the methods; see the note where the
     // method intercept used to be.
     if bare_method_name == "new" {
-        let is_list = receiver_type_name.as_deref() == Some("List");
-        let is_set = receiver_type_name.as_deref() == Some("Set");
-        let is_map = receiver_type_name.as_deref() == Some("Map");
-        let is_deque = receiver_type_name.as_deref() == Some("Deque");
-
-        if is_list {
-            // Create empty List: [len, cap, backing_ptr] with TypeId::LIST
-            const DEFAULT_CAP: usize = 16;
-            let obj = state
-                .heap
-                .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
-            state.record_allocation();
-            let data_ptr =
-                unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-            let backing = state.heap.alloc_array(TypeId::LIST, DEFAULT_CAP)?;
-            state.record_allocation();
-            unsafe {
-                *data_ptr = Value::from_i64(0); // len = 0
-                *data_ptr.add(1) = Value::from_i64(DEFAULT_CAP as i64); // cap
-                *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8); // backing_ptr
-            }
-            state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+        if let Some(storage) = Storage::method(receiver_type_name) {
+            let value = storage.construct(state, 0)?;
+            state.set_reg(dst, value);
             return Ok(DispatchResult::Continue);
-        } else if is_set || is_map {
-            // Create empty Set/Map: [count, capacity, entries_ptr, tombstones]
-            //
-            // The 4-slot allocation matches the stdlib decl shape:
-            //   * Map: `{ len, cap, entries, tombstones }`
-            //   * Set: `{ inner: Map }` — the wrapper field stays internal
-            //          to codegen; at the heap-object level Set is laid
-            //          out identically to Map so every intercept that
-            //          gates on `is_map || is_set` can read slots 0..2
-            //          uniformly. The 4th slot (tombstones) is reserved
-            //          for the Map case but allocated for Set too so
-            //          that any non-intercepted method that falls
-            //          through to a Map-body via `self.inner` finds the
-            //          expected slot.
-            const DEFAULT_CAP: usize = 16;
-            let type_id = if is_set { TypeId::SET } else { TypeId::MAP };
-            let obj = state
-                .heap
-                .alloc(type_id, 4 * std::mem::size_of::<Value>())?;
-            state.record_allocation();
-            let header_ptr =
-                unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-            let entries = state.heap.alloc_hash_buckets(DEFAULT_CAP)?;
-            state.record_allocation();
-            let entries_ptr = entries.as_ptr() as *mut u8;
-            unsafe {
-                *header_ptr = Value::from_i64(0); // len
-                *header_ptr.add(1) = Value::from_i64(DEFAULT_CAP as i64); // cap
-                *header_ptr.add(2) = Value::from_ptr(entries_ptr); // entries
-                *header_ptr.add(3) = Value::from_i64(0); // tombstones
-            }
-            state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-            return Ok(DispatchResult::Continue);
-        } else if is_deque {
+        } else if receiver_type_name == Some("Deque") {
             let deque = super::deque_storage::new(state, 0)?;
             state.set_reg(dst, deque);
             return Ok(DispatchResult::Continue);
@@ -2706,76 +2674,23 @@ fn execute_method_call(
         eprintln!("[callm-flow] C2-post-new-block method={}", bare_method_name);
     }
 
-    // Handle List.with_capacity(n) static method
-    if bare_method_name == "with_capacity" {
-        let is_list = receiver_type_name.as_deref() == Some("List");
-        if is_list && args.count == 1 {
-            let caller_base = state.reg_base();
-            let capacity_val = state.registers.get(caller_base, Reg(args.start.0));
-            let capacity = capacity_val.as_i64().max(0) as usize;
-            let actual_cap = if capacity == 0 { 16 } else { capacity };
-
-            // Create List: [len, cap, backing_ptr] with TypeId::LIST
-            let obj = state
-                .heap
-                .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
-            state.record_allocation();
-            let data_ptr =
-                unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-            let backing = state.heap.alloc_array(TypeId::LIST, actual_cap)?;
-            state.record_allocation();
-            unsafe {
-                *data_ptr = Value::from_i64(0); // len = 0
-                *data_ptr.add(1) = Value::from_i64(actual_cap as i64); // cap
-                *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8); // backing_ptr
-            }
-            state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-            return Ok(DispatchResult::Continue);
-        }
-        // SET-FLAT-CTOR-1: `Set.with_capacity` / `Map.with_capacity`
-        // MUST build the FLAT `[len, cap, entries, tombstones]` object
-        // exactly like the `new` intercept above — the stdlib bodies
-        // construct a `{ inner: Map }` WRAPPER record whose slot 0 is
-        // a POINTER; every instance-method intercept then misreads it
-        // as `len` and walks garbage (`Set.from([1, 2, 3])` →
-        // `insert` SIGSEGV).  Same builtin-collection layout-authority
-        // rule as `new`: the runtime owns the representation.
-        let is_set = receiver_type_name.as_deref() == Some("Set");
-        let is_map = receiver_type_name.as_deref() == Some("Map");
-        if (is_set || is_map) && args.count == 1 {
-            let caller_base = state.reg_base();
-            let capacity_val = state.registers.get(caller_base, Reg(args.start.0));
-            let requested = capacity_val.as_i64().max(0) as usize;
-            // Robin-Hood probing divides by capacity; keep the same
-            // 16-slot bootstrap floor the `new` intercept uses.
-            let actual_cap = requested.max(16);
-            let type_id = if is_set { TypeId::SET } else { TypeId::MAP };
-            let obj = state
-                .heap
-                .alloc(type_id, 4 * std::mem::size_of::<Value>())?;
-            state.record_allocation();
-            let header_ptr =
-                unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-            let entries = state.heap.alloc_hash_buckets(actual_cap)?;
-            state.record_allocation();
-            let entries_ptr = entries.as_ptr() as *mut u8;
-            unsafe {
-                *header_ptr = Value::from_i64(0); // len
-                *header_ptr.add(1) = Value::from_i64(actual_cap as i64); // cap
-                *header_ptr.add(2) = Value::from_ptr(entries_ptr); // entries
-                *header_ptr.add(3) = Value::from_i64(0); // tombstones
-            }
-            state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-            return Ok(DispatchResult::Continue);
-        }
+    // Set and Map use the same flat table as their new() intercepts.
+    // A Set wrapper around a Map would be misread by the instance handlers.
+    if bare_method_name == "with_capacity" && args.count == 1
+        && let Some(storage) = Storage::method(receiver_type_name)
+    {
+        let request = state.registers.get(state.reg_base(), Reg(args.start.0));
+        let value = storage.construct(state, request.as_i64().max(0) as usize)?;
+        state.set_reg(dst, value);
+        return Ok(DispatchResult::Continue);
     }
 
     // Handle Numeric protocol static methods (Float.zero(), Float.one(), Int.zero(), etc.)
     // These are commonly used in generic code like Vector<T>.zeros() which calls T.zero()
     if (bare_method_name == "zero" || bare_method_name == "one" || bare_method_name == "epsilon")
-        && let Some(ref name) = receiver_type_name
+        && let Some(name) = receiver_type_name
     {
-        match name.as_str() {
+        match name {
             "Float" | "Float64" | "f64" => {
                 let value = match bare_method_name.as_str() {
                     "zero" => 0.0,
@@ -2849,20 +2764,8 @@ fn execute_method_call(
         state.set_reg(dst, Value::unit());
         return Ok(DispatchResult::Continue);
     }
-    if let Some(ref name) = receiver_type_name {
-        match name.as_str() {
-            "Runtime" => match bare_method_name.as_str() {
-                "current_epoch" => {
-                    state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
-                    return Ok(DispatchResult::Continue);
-                }
-                "advance_epoch" => {
-                    state.heap.advance_epoch();
-                    state.set_reg(dst, Value::unit());
-                    return Ok(DispatchResult::Continue);
-                }
-                _ => {}
-            },
+    if let Some(name) = receiver_type_name {
+        match name {
             "Epoch" => match bare_method_name.as_str() {
                 "current" => {
                     state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
