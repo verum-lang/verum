@@ -176,7 +176,7 @@ impl<'s> CompilationPipeline<'s> {
         // have no local import root, but can still mount the selected SDK.
         let prepared = self.session.script_project_for(module.file_id);
         let src_root = match prepared {
-            Some(project) if project.is_virtual() => None,
+            _ if self.session.is_inline_source(module.file_id) => None,
             Some(_) => Some(src_root.to_owned()),
             None => Some(src_root.canonicalize()?),
         };

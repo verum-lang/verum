@@ -823,21 +823,40 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn load_project_modules(&mut self) -> Result<()> {
+        self.load_project_modules_for(None)
+    }
+
+    pub(super) fn load_project_modules_for(&mut self, parsed: Option<FileId>) -> Result<()> {
         let trace_load = std::env::var_os("VERUM_TRACE_PROJECT_LOAD").is_some();
         self.session.record_project_membership(None);
-        let entry = self.source_entry_path()?;
         let normal = matches!(self.build_mode, BuildMode::Normal);
         let (inputs, package, entry_path) = if let Some(project) = self.session.script_project() {
+            let _ = self.session.entry_snapshot()?;
             let package = project.invocation.as_deref();
             let inputs = Self::project_inputs(
                 &project.location, normal, trace_load, Some(&project.location.identity), package,
             )?;
             (inputs, project.invocation.clone(), project.location.identity.clone())
         } else {
-            let location = if Self::is_virtual_inline_path(&entry) {
-                ProjectLocation::anonymous(&entry)
+            // Only a parsed input without a configured path supplies its own
+            // identity. Never replace an explicit invocation or a prepared snapshot.
+            let (entry, identity) = if let Some(file) = parsed
+                && self.session.options().input.as_os_str().is_empty()
+            {
+                self.session.parsed_entry_path(file)?
             } else {
-                Self::project_location(&entry, &crate::session::Session::entry_path_identity(&entry)?)?
+                let entry = self.source_entry_path()?;
+                let identity = match parsed {
+                    Some(file) if !self.session.is_inline_source(file) => {
+                        Some(crate::session::Session::entry_path_identity(&entry)?)
+                    }
+                    _ => crate::session::Session::buffer_path_identity(&entry)?,
+                };
+                (entry, identity)
+            };
+            let location = match identity {
+                Some(path) => Self::project_location(&entry, &path)?,
+                None => ProjectLocation::anonymous(&entry),
             };
             let package = location.manifest.as_deref()
                 .and_then(|path| ScriptManifest::capture(path, None).ok());

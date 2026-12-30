@@ -182,6 +182,187 @@ fn an_unsaved_document_uses_its_project_identity_without_a_cli_input() {
 }
 
 #[test]
+fn parsed_project_entry_discovers_siblings_for_buffers_and_physical_files() {
+    let directory = fixture();
+    write(&directory, "peer.vr", "public fn peer() -> Int { 7 }");
+    let path = directory.path().join("src/draft.vr");
+    let source = "public fn answer() -> Int { 42 }";
+    for disk in [false, true] {
+        let mut session = Session::new(CompilerOptions::default());
+        let file = if disk {
+            std::fs::write(&path, source).unwrap();
+            session.load_file(&path).unwrap()
+        } else {
+            session.load_source_string(source, path.clone()).unwrap()
+        };
+        let mut pipeline = CompilationPipeline::new_check(&mut session);
+        pipeline.load_project_modules_for(Some(file)).unwrap();
+        let owners: List<_> = pipeline.checked_modules().map(|(name, _)| name).collect();
+        assert_eq!(owners.as_slice(), &["fixture.peer"]);
+        assert_eq!(path.exists(), disk);
+    }
+}
+
+#[test]
+fn missing_named_revisions_share_one_resolved_parent() {
+    let directory = fixture();
+    let src = directory.path().join("src");
+    let nested = src.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let path = src.join("draft.vr");
+    let alias = nested.join("../draft.vr");
+    let session = Session::new(CompilerOptions::default());
+    let old = session.load_source_string(IMPLEMENTATION, path.clone()).unwrap();
+    let current = session.load_source_string(IMPLEMENTATION, alias.clone()).unwrap();
+    assert_ne!(old, current);
+    let error = session.parsed_entry_path(old).unwrap_err();
+    assert!(error.to_string().contains("stale parsed entry"), "{error:#}");
+    let identity = Some(src.canonicalize().unwrap().join("draft.vr"));
+    assert_eq!(session.parsed_entry_path(current).unwrap(), (alias.clone(), identity.clone()));
+    // Saving a named document at the already selected location preserves its identity.
+    std::fs::write(&path, IMPLEMENTATION).unwrap();
+    assert_eq!(session.parsed_entry_path(current).unwrap(), (alias, identity));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_named_entry_rejects_a_retargeted_parent_before_loading_siblings() {
+    use std::os::unix::fs::symlink;
+
+    let first = fixture();
+    let second = fixture();
+    let links = tempfile::tempdir().unwrap();
+    let alias = links.path().join("sources");
+    symlink(first.path().join("src"), &alias).unwrap();
+    let source = "public fn answer() -> Int { 42 }";
+    let mut session = Session::new(CompilerOptions::default());
+    let old = session.load_source_string(source, first.path().join("src/draft.vr")).unwrap();
+    let file = session.load_source_string(source, alias.join("draft.vr")).unwrap();
+    let mut pipeline = CompilationPipeline::new_check(&mut session);
+    let error = pipeline.load_project_modules_for(Some(old)).unwrap_err();
+    assert!(error.to_string().contains("stale parsed entry"), "{error:#}");
+
+    // The alias points directly into src. Its own lexical parent has no manifest.
+    let mut ast = pipeline.phase_parse(file).unwrap();
+    pipeline.check_parsed_module(&mut ast).unwrap();
+    let registry = pipeline.session.module_registry();
+    assert_eq!(registry.read().get_by_path("fixture.draft").unwrap().file_id, file);
+
+    write(&second, "foreign.vr", "public fn foreign_value() -> Int { 9 }");
+    std::fs::remove_file(&alias).unwrap();
+    symlink(second.path().join("src"), &alias).unwrap();
+    let error = pipeline.load_project_modules_for(Some(file)).unwrap_err();
+    assert!(error.to_string().contains("stale parsed entry"), "{error:#}");
+    assert!(pipeline.checked_modules().all(|(owner, _)| owner != "fixture.foreign"));
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_labels_and_disk_files_have_separate_revision_keys() {
+    let directory = fixture();
+    let source = "module probe; mount peer.peer;";
+    let path = write(&directory, "<script>", source);
+    write(&directory, "peer.vr", "public fn peer() -> Int { 7 }");
+    for disk_first in [true, false] {
+        let mut session = Session::new(CompilerOptions::default());
+        let first = disk_first.then(|| session.load_file(&path).unwrap());
+        let previous = session.load_source_string(source, path.clone()).unwrap();
+        let latest = session.load_source_string(source, path.clone()).unwrap();
+        let physical = first.unwrap_or_else(|| session.load_file(&path).unwrap());
+        assert_ne!(latest, physical);
+        assert!(session.parsed_entry_path(previous).is_err());
+        assert_eq!(session.parsed_entry_path(latest).unwrap(), (path.clone(), None));
+        assert_eq!(session.load_file(&path).unwrap(), physical);
+        let resolved = path.canonicalize().unwrap();
+        assert_eq!(session.parsed_entry_path(physical).unwrap().1.as_ref(), Some(&resolved));
+
+        // Identical bytes and spans do not give the label the file's owner or imports.
+        let parse = |id| VerumParser::new().parse_module_str(source, id).unwrap();
+        let mut pipeline = CompilationPipeline::new_check(&mut session);
+        let disk = parse(physical);
+        let inline = parse(latest);
+        assert_ne!(pipeline.source_unit_identity(&inline), pipeline.source_unit_identity(&disk));
+        assert_ne!(pipeline.source_unit_identity(&parse(previous)), pipeline.source_unit_identity(&disk));
+        assert_eq!(pipeline.project_source_owner(&inline).unwrap().unwrap().as_str(), "probe");
+        // A short header in a physical file appends to its parent module.
+        assert_eq!(
+            pipeline.project_source_owner(&disk).unwrap().unwrap().as_str(),
+            "fixture.<script>.probe"
+        );
+        pipeline.load_project_modules_for(Some(latest)).unwrap();
+        assert_eq!(pipeline.checked_modules().count(), 0);
+        let root = resolved.parent().unwrap();
+        let mut loaded = Default::default();
+        pipeline.load_imported_modules(&inline, "probe", root, &mut loaded).unwrap();
+        assert!(loaded.is_empty());
+        pipeline.load_imported_modules(&disk, "fixture.probe", root, &mut loaded).unwrap();
+        assert!(loaded.contains("peer"));
+        assert!(pipeline.session.get_module_by_path("fixture.peer").is_some());
+
+        let mut configured = new_session(&path);
+        let physical = configured.load_file(&path).unwrap();
+        let mut pipeline = CompilationPipeline::new_check(&mut configured);
+        pipeline.load_project_modules_for(Some(physical)).unwrap();
+        assert!(pipeline.checked_modules().any(|(owner, _)| owner == "fixture.peer"));
+    }
+}
+
+#[test]
+fn disk_dependencies_and_named_editor_revisions_coexist_in_either_order() {
+    for disk_first in [false, true] {
+        let directory = fixture();
+        let path = directory.path().join("src/draft.vr");
+        let session = new_session(&path);
+        let load_disk = || {
+            std::fs::write(&path, "physical").unwrap();
+            session.load_file(&path).unwrap()
+        };
+        let first = disk_first.then(load_disk);
+        let buffer = session.load_source_string("unsaved", path.clone()).unwrap();
+        if !disk_first {
+            assert!(session.load_file(&path).is_err());
+        }
+        let disk = first.unwrap_or_else(load_disk);
+        assert_ne!(buffer, disk);
+        assert_eq!(session.load_file_snapshot(&path, Some("physical")).unwrap(), disk);
+        assert!(session.load_file_snapshot(&path, Some("unsaved")).is_err());
+        assert_eq!(session.get_source(buffer).unwrap().source.as_str(), "unsaved");
+        assert_eq!(session.parsed_entry_path(buffer).unwrap().1, session.parsed_entry_path(disk).unwrap().1);
+        let membership = blake3::hash(b"members");
+        session.record_project_membership(Some(membership));
+        let dependencies = session.script_dependencies(membership).unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0].source.as_str(), "physical");
+    }
+}
+
+#[test]
+fn parsed_project_entry_rejects_missing_changed_or_superseded_sources() {
+    let directory = fixture();
+    let path = write(&directory, "draft.vr", IMPLEMENTATION);
+    let mut session = Session::new(CompilerOptions::default());
+    let file = session.load_file(&path).unwrap();
+    let changed = IMPLEMENTATION.replace("self.value", "self.other");
+    assert_eq!(changed.len(), IMPLEMENTATION.len());
+    std::fs::write(&path, changed).unwrap();
+    let mut pipeline = CompilationPipeline::new_check(&mut session);
+    let error = pipeline.load_project_modules_for(Some(file)).unwrap_err();
+    assert!(error.to_string().contains("source changed"), "{error:#}");
+    std::fs::remove_file(&path).unwrap();
+    let error = pipeline.load_project_modules_for(Some(file)).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|err| err.kind()),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    let old = pipeline.session.load_source_string(IMPLEMENTATION, path.clone()).unwrap();
+    let new = pipeline.session.load_source_string(IMPLEMENTATION, path).unwrap();
+    assert_ne!(old, new);
+    let error = pipeline.load_project_modules_for(Some(old)).unwrap_err();
+    assert!(error.to_string().contains("stale parsed entry"), "{error:#}");
+    pipeline.load_project_modules_for(Some(new)).unwrap();
+}
+
+#[test]
 fn distinct_files_with_the_same_owner_keep_their_overlap_diagnostic() {
     let directory = fixture();
     let entry_path = write(

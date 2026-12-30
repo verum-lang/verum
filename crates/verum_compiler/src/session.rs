@@ -175,10 +175,36 @@ impl std::fmt::Debug for ScriptPermissionPolicy {
     }
 }
 
+// Revision identity belongs to the admitted source, including superseded
+// buffers. A filesystem spelling alone cannot distinguish these cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Disk,
+    NamedBuffer,
+    Inline,
+    Synthetic,
+}
+
+#[derive(Debug)]
+struct RegisteredSource {
+    file: Shared<SourceFile>,
+    kind: SourceKind,
+}
+
+// A named unsaved revision and a physical dependency can coexist. Disk
+// discovery must still admit and fingerprint the actual dependency.
+#[derive(Debug, Default)]
+struct FileRevisions {
+    disk: Maybe<FileId>,
+    buffer: Maybe<FileId>,
+}
+
 #[derive(Debug, Default)]
 struct SessionSources {
-    by_id: Map<FileId, Shared<SourceFile>>,
-    by_path: Map<PathBuf, FileId>,
+    by_id: Map<FileId, RegisteredSource>,
+    by_path: Map<PathBuf, FileRevisions>,
+    // Inline labels can also be real filenames. Never use them to answer a disk lookup.
+    inline_by_path: Map<PathBuf, FileId>,
     // Register physical inputs when admitted, before user code can remove
     // them. Virtual editor buffers and compiler expansions are not disk reads.
     disk_inputs: List<FileId>,
@@ -232,7 +258,7 @@ pub(crate) struct SyntaxSourceLookup(Shared<RwLock<SessionSources>>);
 impl SyntaxSourceLookup {
     pub(crate) fn snippet(&self, span: verum_ast::Span) -> Option<Text> {
         let sources = self.0.read();
-        sources.by_id.get(&span.file_id)?.source.as_str()
+        sources.by_id.get(&span.file_id)?.file.source.as_str()
             .get(span.start as usize..span.end as usize).map(Text::from)
     }
 }
@@ -245,13 +271,13 @@ fn source_display_name(source: &SourceFile) -> Text {
 }
 
 impl SessionSources {
-    fn lookup(&self, path: &PathBuf, observed: Option<&str>) -> Result<Option<FileId>> {
-        let Some(&id) = self.by_path.get(path) else {
+    fn lookup_disk(&self, path: &PathBuf, observed: Option<&str>) -> Result<Option<FileId>> {
+        let Some(id) = self.by_path.get(path).and_then(|entries| entries.disk) else {
             return Ok(None);
         };
         if let Some(text) = observed {
             anyhow::ensure!(
-                self.by_id[&id].source.as_str() == text,
+                self.by_id[&id].file.source.as_str() == text,
                 "source changed during compilation: {}",
                 path.display()
             );
@@ -1445,7 +1471,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// Scanners that already read the file register those exact bytes for parsing and diagnostics.
     pub(crate) fn load_file_snapshot(&self, path: &Path, observed: Option<&str>) -> Result<FileId> {
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Some(id) = self.source_files.read().lookup(&key, observed)? {
+        if let Some(id) = self.source_files.read().lookup_disk(&key, observed)? {
             return Ok(id);
         }
 
@@ -1454,7 +1480,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             None => std::fs::read_to_string(&key)?,
         };
         let mut sources = self.source_files.write();
-        if let Some(id) = sources.lookup(&key, Some(&bytes))? {
+        if let Some(id) = sources.lookup_disk(&key, Some(&bytes))? {
             return Ok(id);
         }
         let file_id = self.allocate_file_id();
@@ -1462,10 +1488,29 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         let mut source = SourceFile::new(file_id, name.to_owned(), bytes);
         source.path = Some(key.clone());
         verum_common::register_source_file(file_id, key.display().to_string(), source.source.as_str());
-        sources.by_id.insert(file_id, Shared::new(source));
-        sources.by_path.insert(key, file_id);
+        sources.by_id.insert(file_id, RegisteredSource {
+            file: Shared::new(source),
+            kind: SourceKind::Disk,
+        });
+        sources.by_path.entry(key).or_default().disk = Some(file_id);
         sources.disk_inputs.push(file_id);
         Ok(file_id)
+    }
+
+    pub(crate) fn is_virtual_inline_path(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('<') && n.ends_with('>'))
+    }
+
+    /// An unnamed buffer has no filesystem identity. Named buffers use the
+    /// physical parent even before the last path component exists.
+    pub(crate) fn buffer_path_identity(path: &Path) -> io::Result<Option<PathBuf>> {
+        if Self::is_virtual_inline_path(path) {
+            Ok(None)
+        } else {
+            Self::entry_path_identity(path).map(Some)
+        }
     }
 
     /// Buffers may name a file which does not exist yet. Use the same
@@ -1511,7 +1556,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     ) -> Result<FileId> {
         anyhow::ensure!(self.entry_snapshot.is_none(), "entry snapshot already registered");
         anyhow::ensure!(project.location.identity == identity, "project snapshot belongs to a different entry");
-        let file = self.register_source_string(source_code, &self.options.input, identity.to_owned());
+        let key = (!project.is_virtual()).then(|| identity.to_owned());
+        let file = self.register_source_string(source_code, &self.options.input, key);
         self.entry_snapshot = Some(EntrySnapshot { file, project: project.clone() });
         Ok(file)
     }
@@ -1542,13 +1588,59 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         Ok(Some(entry.file))
     }
 
+    /// Only admission knows whether a label denotes a file or an anonymous buffer.
+    pub(crate) fn is_inline_source(&self, file: FileId) -> bool {
+        self.source_files.read().by_id.get(&file)
+            .is_some_and(|source| source.kind == SourceKind::Inline)
+    }
+
+    /// A parsed entry supplied without a CLI input must still name the
+    /// registered revision. Only a buffer can lack a backing file.
+    /// Return the invocation spelling and the exact identity verified below.
+    pub(crate) fn parsed_entry_path(&self, file: FileId) -> Result<(PathBuf, Option<PathBuf>)> {
+        let (path, kind) = {
+            let sources = self.source_files.read();
+            let source = sources.by_id.get(&file)
+                .ok_or_else(|| anyhow::anyhow!("unknown entry source {file:?}"))?;
+            let path = source.file.path.as_ref()
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("no registered entry path for {file:?}"))?;
+            (path.clone(), source.kind)
+        };
+        // Never hold the session lock across filesystem operations. A deleted
+        // file must not turn into an editor buffer or a different owner.
+        let (key, observed) = match kind {
+            SourceKind::Disk => {
+                let physical = path.canonicalize()?;
+                anyhow::ensure!(physical == path, "source entry target changed: {}", path.display());
+                let bytes = std::fs::read_to_string(&physical)?;
+                (Some(physical), Some(bytes))
+            }
+            SourceKind::NamedBuffer => (Some(Self::entry_path_identity(&path)?), None),
+            SourceKind::Inline => (None, None),
+            SourceKind::Synthetic => anyhow::bail!("a generated source cannot be a project entry"),
+        };
+        let sources = self.source_files.read();
+        let current = match &key {
+            Some(identity) if kind == SourceKind::Disk => sources.lookup_disk(identity, observed.as_deref())?,
+            Some(identity) => sources.by_path.get(identity).and_then(|entries| entries.buffer),
+            None => sources.inline_by_path.get(&path).copied(),
+        };
+        anyhow::ensure!(current == Some(file), "stale parsed entry: {}", path.display());
+        Ok((path, key))
+    }
+
     /// Load source code from a string (for testing and REPL)
     pub fn load_source_string(&self, source_code: &str, virtual_path: PathBuf) -> Result<FileId> {
-        let key = virtual_path.canonicalize().unwrap_or_else(|_| virtual_path.clone());
+        let key = if virtual_path.as_os_str().is_empty() {
+            None
+        } else {
+            Self::buffer_path_identity(&virtual_path)?
+        };
         Ok(self.register_source_string(source_code, &virtual_path, key))
     }
 
-    fn register_source_string(&self, source_code: &str, virtual_path: &Path, key: PathBuf) -> FileId {
+    fn register_source_string(&self, source_code: &str, virtual_path: &Path, key: Option<PathBuf>) -> FileId {
         // Allocate new FileId
         let file_id = self.allocate_file_id();
 
@@ -1569,8 +1661,14 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
         // Editor revisions retain distinct FileIds, even at the same path.
         let mut sources = self.source_files.write();
-        sources.by_id.insert(file_id, Shared::new(source_file));
-        sources.by_path.insert(key, file_id);
+        let kind = if let Some(identity) = key {
+            sources.by_path.entry(identity).or_default().buffer = Some(file_id);
+            SourceKind::NamedBuffer
+        } else {
+            sources.inline_by_path.insert(virtual_path.to_owned(), file_id);
+            SourceKind::Inline
+        };
+        sources.by_id.insert(file_id, RegisteredSource { file: Shared::new(source_file), kind });
 
         file_id
     }
@@ -1624,7 +1722,10 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         self.source_files
             .write()
             .by_id
-            .insert(file_id, Shared::new(source_file));
+            .insert(file_id, RegisteredSource {
+                file: Shared::new(source_file),
+                kind: SourceKind::Synthetic,
+            });
 
         Ok(file_id)
     }
@@ -1641,7 +1742,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             .read()
             .by_id
             .get(&file_id)
-            .and_then(|sf| sf.synthetic_origin)
+            .and_then(|sf| sf.file.synthetic_origin)
     }
 
     pub(crate) fn syntax_sources(&self) -> SyntaxSourceLookup {
@@ -1657,7 +1758,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
     /// Get source file by ID.
     pub fn get_source(&self, file_id: FileId) -> Option<Shared<SourceFile>> {
-        self.source_files.read().by_id.get(&file_id).cloned()
+        self.source_files.read().by_id.get(&file_id).map(|source| source.file.clone())
     }
 
     /// Add a parsed module to the cache
@@ -1784,7 +1885,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         let mut snapshots = Map::<Text, verum_common::Maybe<Shared<SourceFile>>>::new();
         {
             let sources = self.source_files.read();
-            for source in sources.by_id.values() {
+            for RegisteredSource { file: source, .. } in sources.by_id.values() {
                 let path = source_display_name(source);
                 if paths.contains(&path) {
                     snapshots.entry(path).and_modify(|previous| {
@@ -1991,7 +2092,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         sources
             .disk_inputs
             .iter()
-            .map(|id| sources.by_id.get(id).cloned())
+            .map(|id| sources.by_id.get(id).map(|source| source.file.clone()))
             .collect()
     }
 
@@ -2000,10 +2101,9 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         self.source_files
             .read()
             .by_id
-            .iter()
-            .map(|(_, v)| v.clone())
-            .collect::<List<_>>()
-            .into()
+            .values()
+            .map(|source| source.file.clone())
+            .collect()
     }
 
     /// Get statistics about the session
@@ -2195,7 +2295,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         // Look up the source file
         let source_files = self.source_files.read();
         let source_file = match source_files.by_id.get(&ast_span.file_id) {
-            Some(sf) => sf,
+            Some(sf) => &sf.file,
             None => {
                 // Fallback: source file not in session (shouldn't happen in normal flow)
                 return verum_diagnostics::Span::new(

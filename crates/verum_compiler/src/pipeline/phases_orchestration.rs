@@ -455,7 +455,8 @@ impl<'s> CompilationPipeline<'s> {
         // In-memory entries still have a logical pathname when materialisation is absent.
         let source = self.session.get_source(module.file_id);
         let configured_input = &self.session.options().input;
-        let input = if configured_input.as_os_str().is_empty() {
+        let inline = self.session.is_inline_source(module.file_id);
+        let input = if inline || configured_input.as_os_str().is_empty() {
             source.as_ref().and_then(|source| source.path.as_deref())
                 .unwrap_or_else(|| std::path::Path::new("."))
         } else {
@@ -464,9 +465,16 @@ impl<'s> CompilationPipeline<'s> {
         let prepared = self.session.script_project_for(module.file_id);
         let project_root = match prepared {
             Some(project) => project.location.identity.clone(),
+            None if inline => input.to_owned(),
+            None if configured_input.as_os_str().is_empty() => {
+                crate::session::Session::entry_path_identity(input)?
+            }
             None => input.canonicalize().or_else(|_| std::path::absolute(input))?,
         };
-        let src_root = if prepared.is_none() && project_root.is_dir() {
+        let src_root = if inline {
+            // Keep the label's stem for a headerless module without consulting its directory.
+            project_root.parent().unwrap_or(project_root.as_path()).to_owned()
+        } else if prepared.is_none() && project_root.is_dir() {
             let src_dir = project_root.join("src");
             if src_dir.exists() && src_dir.is_dir() {
                 src_dir
@@ -543,6 +551,7 @@ impl<'s> CompilationPipeline<'s> {
         {
             let entry = match prepared {
                 Some(project) => project.location.identity.clone(),
+                None if inline || configured_input.as_os_str().is_empty() => project_root.clone(),
                 None => file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?,
             };
             current_module_path_str = if let Some(owner) = self.entry_owner_for_path(module, &entry) {

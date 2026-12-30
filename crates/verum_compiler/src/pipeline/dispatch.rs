@@ -144,18 +144,12 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// Two guards for one question answered differently is the shape
     /// this repository keeps paying for; they now answer the same.
-    pub(super) fn is_virtual_inline_path(path: &std::path::Path) -> bool {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('<') && n.ends_with('>'))
-    }
-
     pub(super) fn input_belongs_to_a_cog(&self) -> bool {
         if let Some(project) = self.session.script_project() {
             return project.location.policy_manifest().is_some();
         }
         let input = &self.session.options().input;
-        if Self::is_virtual_inline_path(input) {
+        if crate::session::Session::is_virtual_inline_path(input) {
             return false;
         }
         let dir = if input.is_dir() {
@@ -424,7 +418,7 @@ impl<'s> CompilationPipeline<'s> {
         // Load sibling project modules (enables cross-file mount imports).
         // These are user-side files — always registered regardless of the
         // stdlib reachability filter.
-        self.load_project_modules()?;
+        self.load_project_modules_for(Some(module.file_id))?;
         // Load externally-registered cogs (script-mode `dependencies`,
         // verum-add deps, etc.) using the same module-registration
         // machinery so cross-cog `mount foo.bar` resolves transparently.

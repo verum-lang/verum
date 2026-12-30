@@ -85,13 +85,17 @@ impl<'s> CompilationPipeline<'s> {
         let Some(path) = &source.path else { return Ok(None); };
         let absolute = match self.session.script_project_for(entry.file_id) {
             Some(project) => project.location.identity.clone(),
-            None => path.canonicalize().or_else(|_| std::path::absolute(path))?,
+            None if self.session.is_inline_source(entry.file_id) => path.clone(),
+            None => crate::session::Session::entry_path_identity(path)?,
         };
         Ok(self.entry_owner_for_path(entry, &absolute)
             .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Text::from)))
     }
 
     pub(super) fn entry_owner_for_path(&self, entry: &Module, path: &std::path::Path) -> Maybe<Text> {
+        if self.session.is_inline_source(entry.file_id) {
+            return None;
+        }
         let Some(project) = self.session.script_project_for(entry.file_id) else {
             return Self::source_owner_for_path(entry, path);
         };

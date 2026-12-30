@@ -52,6 +52,7 @@ impl<'s> CompilationPipeline<'s> {
             match source
                 .path
                 .as_ref()
+                .filter(|_| !self.session.is_inline_source(module.file_id))
                 .and_then(|path| path.canonicalize().ok())
             {
                 Some(path) => SourceUnitIdentity::File(path, module.span.start, module.span.end),
