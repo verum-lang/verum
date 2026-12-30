@@ -92,7 +92,114 @@ def traced(i):
     return row
 
 
+def closed_samples():
+    rows = [traced(0), traced(1)]
+    # The two sites have the same caller and target. Only the header
+    # distinguishes them. Counters include one constructor invocation.
+    for row in rows:
+        for phase, snap in row["heap_census"].items():
+            snap["closed_flow_version"] = 1
+            n = 1 if phase == "after_ctors" else row["invocation"] + 1
+            for header, prefix, amounts in [
+                (41, "", (3, 12, 340)), (41, "flow_", (2, 10, 280)), (49, "", (1, 4, 90))
+            ]:
+                for key, amount in zip(("owner", "turns", "steps"), amounts):
+                    site = dict(caller=1, header=header, target=2, reason="iteration_closed_" + prefix + key)
+                    snap["iteration_probes"].append([site, n * amount])
+    return rows
+
+
 class GraphCensus(unittest.TestCase):
+    def test_closed_intervals_keep_flow_distinct_from_linear_and_nested_events(self):
+        rows = closed_samples()
+        last = rows[-1]["heap_census"]["after_entry"]
+        # The second entry executes only linear projections at both sites.
+        for probe in last["iteration_probes"]:
+            if probe[0]["reason"].startswith("iteration_closed_flow_"):
+                probe[1] = probe[1] * 2 // 3
+        first, second = analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]
+        for sample in (first, second):
+            graph = sample["graph"]
+            self.assertEqual(graph["graph_call"], 2)
+            self.assertEqual(graph["closed"]["total"], dict(owner=4, turns=16, steps=430))
+            self.assertEqual([s["header"] for s in graph["closed"]["sites"]], [41, 49])
+        self.assertEqual(first["graph"]["closed"]["flow"], dict(owner=2, turns=10, steps=280))
+        self.assertEqual(second["graph"]["closed"]["flow"], dict(owner=0, turns=0, steps=0))
+
+    def test_missing_instrumentation_does_not_report_zero_flow(self):
+        rows = closed_samples()
+        for row in rows:
+            for snap in row["heap_census"].values():
+                del snap["closed_flow_version"]
+                snap["iteration_probes"] = [p for p in snap["iteration_probes"]
+                                            if not p[0]["reason"].startswith("iteration_closed_flow_")]
+        for sample in analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]:
+            closed = sample["graph"]["closed"]
+            self.assertEqual(closed["total"]["steps"], 430)
+            self.assertIsNone(closed["flow"])
+            self.assertIsNone(closed["sites"][0]["flow"])
+
+    def test_closed_flow_version_is_fixed_even_if_nothing_committed(self):
+        rows = [traced(0), traced(1)]
+        for row in rows:
+            for snap in row["heap_census"].values():
+                snap["closed_flow_version"] = 1
+        for sample in analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]:
+            closed = sample["graph"]["closed"]
+            self.assertEqual(closed["flow"], dict(owner=0, turns=0, steps=0))
+            self.assertEqual(closed["sites"], [])
+        del rows[-1]["heap_census"]["after_entry"]["closed_flow_version"]
+        with self.assertRaisesRegex(ValueError, "closed flow version changed"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_closed_schedule_is_bounded_for_each_class(self):
+        key = (1, 42, "iteration_closed_turns", 2)
+        probes = {key: 64, (1, 42, "iteration_closed_owner", 2): 1,
+                  (1, 42, "iteration_closed_steps", 2): 920}
+        counts = retention.closed_interval({}, probes, 920, 1)
+        self.assertEqual(counts["total"]["turns"], 64)
+        for turns in (0, 65):
+            with self.assertRaisesRegex(ValueError, "inconsistent closed"):
+                retention.closed_interval({}, {**probes, key: turns}, 920, 1)
+
+    def test_closed_scope_must_balance_per_site_per_entry(self):
+        for fault in ("bool", "unknown", "absent", "moved", "owner", "turns", "steps",
+                      "partial", "overspent", "spelling"):
+            rows = closed_samples()
+            snap = rows[-1]["heap_census"]["after_entry"]
+            if fault in ("bool", "unknown"):
+                snap["closed_flow_version"] = True if fault == "bool" else 2
+            if fault == "absent":
+                del snap["closed_flow_version"]
+            for probe in snap["iteration_probes"]:
+                site, count = probe
+                reason = site["reason"]
+                if reason.startswith("iteration_closed_flow_"):
+                    if fault == "moved":
+                        site["target"] = 3
+                    if reason == "iteration_closed_flow_" + fault:
+                        # Still below the overall total, above the interval total.
+                        probe[1] = {"owner": 8, "turns": 33, "steps": 901}[fault]
+                    if fault == "partial" and reason == "iteration_closed_flow_steps":
+                        probe[1] = 560
+                    if fault == "spelling":
+                        site["reason"] += "_"
+                if fault == "overspent" and reason == "iteration_closed_steps":
+                    probe[1] = STEPS
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_closed_and_batch_steps_share_one_budget(self):
+        rows = closed_samples()
+        snap = rows[-1]["heap_census"]["after_entry"]
+        steps = next(p for p in snap["iteration_probes"]
+                     if p[0]["header"] == 41 and p[0]["reason"] == "iteration_closed_steps")
+        steps[1] = 680 + STEPS - 90 - 71  # prior total, second site and one ordinary batch
+        analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        steps[1] += 1
+        with self.assertRaisesRegex(ValueError, "closed and batch charges"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
     def test_observer_backedge_counts_one_jump_without_an_extra_call_or_batch(self):
         rows = [traced(0), traced(1)]
         for row in rows:

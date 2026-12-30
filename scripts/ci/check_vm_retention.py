@@ -145,6 +145,8 @@ GRAPH_EDGES = {"graph_call", "graph_method", "graph_observer_backedge"}
 # describe ownership at a call site, not an additional instruction.
 GRAPH_SUBSETS = {"graph_private_method": "graph_method"}
 GRAPH_EVENTS = GRAPH_EDGES | {"graph_store_block", "graph_indexed_load"}
+CLOSED_UNITS = ("owner", "turns", "steps")
+CLOSED_PREFIX = "iteration_closed_"
 CENSUS_LIMIT = 16 << 20
 
 
@@ -255,10 +257,61 @@ def census(snapshot, heap, bridge, shapes):
         if reason in GRAPH_SUBSETS:
             parent = (caller, pc, GRAPH_SUBSETS[reason], target)
             require(count <= probes.get(parent, 0), "unmatched private method")
-    return probes, runs, totals, admitted
+    if "closed_flow_version" in snapshot:
+        unsigned("closed_flow_version", snapshot["closed_flow_version"], 1, 1)
+    return probes, runs, totals, admitted, snapshot.get("closed_flow_version")
+
+
+def closed_interval(previous, current, steps, version):
+    """A closed commit pays for New through cleanup, including nested calls."""
+    def empty():
+        return dict.fromkeys(CLOSED_UNITS, 0)
+
+    def check(counts):
+        owners, turns, paid = (counts[k] for k in CLOSED_UNITS)
+        # payloads() requires 1..=64 productive turns. Even a single
+        # productive turn also pays for construction and terminal cleanup.
+        require(0 <= owners <= turns <= 64 * owners and turns + owners <= paid
+                and bool(owners) == bool(paid), "inconsistent closed iteration counts")
+
+    sites = {}
+    for key, count in current.items():
+        caller, header, reason, target = key
+        if not reason.startswith(CLOSED_PREFIX):
+            continue
+        unit = reason[len(CLOSED_PREFIX):]
+        flow = unit.startswith("flow_")
+        if flow:
+            require(version == 1, "missing closed flow version")
+            unit = unit[len("flow_"):]
+        require(unit in CLOSED_UNITS, "unknown closed iteration counter")
+        delta = count - previous.get(key, 0)
+        if delta:
+            site = (caller, header, target)
+            if site not in sites:
+                sites[site] = (empty(), empty())
+            aggregate, subset = sites[site]
+            counts = subset if flow else aggregate
+            counts[unit] = delta
+
+    total, linked = empty(), empty()
+    rows = []
+    for (caller, header, target), (all_paths, graph) in sorted(sites.items()):
+        # Verify both parts at the same site in this interval. A large
+        # linear count at an earlier entry cannot cover a later excess.
+        check(graph)
+        check({k: all_paths[k] - graph[k] for k in CLOSED_UNITS})
+        for k in CLOSED_UNITS:
+            total[k] += all_paths[k]
+            linked[k] += graph[k]
+        rows.append(dict(caller=caller, header=header, target=target, total=all_paths,
+                         flow=graph if version else None))
+    require(total["steps"] <= steps, "closed iterations exceed instruction count")
+    return dict(total=total, flow=linked if version else None, sites=rows)
 
 
 def graph_interval(before, after, steps):
+    require(before[4] == after[4], "closed flow version changed")
     for old, new in zip(before[:2], after[:2]):
         require(all(new.get(k, 0) >= n for k, n in old.items()), "census counter went backwards")
     delta = {k: v - before[2][k] for k, v in after[2].items()}
@@ -292,7 +345,12 @@ def graph_interval(before, after, steps):
             private = after[0].get(key, 0) - before[0].get(key, 0)
             if private:
                 site["private_count"] = private
-    return dict(**delta, **events, **subsets, sites=sites)
+    closed = closed_interval(before[0], after[0], steps, after[4])
+    # Closed execution replaces the ordinary batches for that scope.
+    # Nested calls and stores are already included in these two charges.
+    require(closed["total"]["steps"] + delta["batch_charged_steps"] <= steps,
+            "closed and batch charges exceed instruction count")
+    return dict(**delta, **events, **subsets, sites=sites, closed=closed)
 
 
 def graph_snapshots(row):
@@ -382,7 +440,8 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
                 ctor = census(snapshots["after_ctors"], heap["after_ctors"],
                               bridges["after_ctors"], shapes["after_ctors"])
                 if i == 1:
-                    graph_interval(({}, {}, dict.fromkeys(ctor[2], 0), {}), ctor, row["ctor_instructions"])
+                    baseline = ({}, {}, dict.fromkeys(ctor[2], 0), {}, ctor[4])
+                    graph_interval(baseline, ctor, row["ctor_instructions"])
                     ctor_graph = last_graph = ctor
                 require(ctor == ctor_graph, "constructor graph counters changed")
                 graph = census(snapshots["after_entry"], current,

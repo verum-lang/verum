@@ -316,6 +316,22 @@ caller, bytecode address and target. The checker records this subset in
 counts without adding these calls twice. One wrapper can feed several
 methods. Measure actual allocations separately from published calls.
 
+For each entry, `graph.closed.total` reports committed scopes (`owner`),
+productive backedges (`turns`) and logical instructions (`steps`) from
+construction through terminal cleanup. Each scope has one to 64 productive
+turns. The checker subtracts constructor work on the first entry and the
+preceding snapshot on subsequent entries. It groups events by caller,
+header offset and selected target. A rejected preview contributes nothing.
+
+Only a recording with `closed_flow_version = 1` distinguishes the linked
+block graph from linear execution. For that recording `graph.closed.flow`
+counts the linked subset. Without the marker this value is `null`, even if
+the recording contains nested calls. The checker reconciles the subset
+and the linear remainder at each site before summing. Divide committed
+steps by `entry_instructions` to obtain instruction coverage. Estimating
+CPU share requires a separate profile. Adding charges for nested calls
+or stores to the scope total counts work twice.
+
 A direct call may keep the same record in the same register and still need
 a physical frame. A suspended list reader can require notification on entry
 even if none of its storage belongs to the current depth. A missed call
