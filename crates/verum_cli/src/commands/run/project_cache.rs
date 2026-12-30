@@ -42,10 +42,7 @@ impl ProjectCache {
         if std::env::vars_os().any(|(name, value)| {
             let name = name.to_string_lossy().to_ascii_uppercase();
             match name.as_str() {
-                "VERUM_HOME"
-                | "VERUM_BASELINE_JIT"
-                | "VERUM_SAFEPOINT_GC_THRESHOLD"
-                | "VERUM_SAFEPOINT_GC_TRACE" => false,
+                "VERUM_HOME" | "VERUM_BASELINE_JIT" => false,
                 "VERUM_VERBOSE" => value != "0" && value != "1",
                 _ => name.starts_with("VERUM_"),
             }

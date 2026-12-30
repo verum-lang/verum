@@ -325,8 +325,6 @@ pub(super) fn run(
     if !crate::interpreter::dispatch_table::poll_allows(
         &state.config,
         state.dispatch_deadline,
-        state.safepoint_next_threshold,
-        crate::interpreter::dispatch_table::PollHeap::NonGrowing(&state.heap),
         count,
         end,
     ) {

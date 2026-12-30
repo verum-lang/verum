@@ -397,7 +397,7 @@ fn word_poll_floating_retire() {
     let s = &mut vm.state;
     let image = s.module.clone();
     let objects = s.heap.object_count();
-    s.set_safepoint_gc_threshold(objects + 1);
+    let opening = s.heap.stats().clone();
     s.global_instruction_count = 257 - STEPS;
     oracle.state.global_instruction_count = s.global_instruction_count;
     s.dispatch_deadline = Some(Instant::now());
@@ -413,14 +413,25 @@ fn word_poll_floating_retire() {
     assert!(run(s, &image.bytecode, 0, 0));
     assert_eq!(snapshot(s), snapshot(&oracle.state));
     assert_eq!(s.heap.object_count(), objects);
-    // Reuse the plan at equality and above. Neither DropTyped may retire.
+    // A warmed plan still owes both DropTyped operations. Neither slot
+    // may be retired speculatively on a rejected entry.
     reset(s, [7., 8., 9.]);
+    reset(&mut oracle.state, [7., 8., 9.]);
     s.global_instruction_count = 257 - STEPS;
-    for extra in 1..=2 {
-        s.heap.alloc_byte_literal(b"due").unwrap();
-        refused(s);
-        assert_eq!(s.heap.object_count(), objects + extra);
-    }
+    oracle.state.global_instruction_count = s.global_instruction_count;
+    let work = s.config.typed_copy_limits.max_work;
+    s.config.typed_copy_limits.max_work = 0;
+    refused(s);
+    s.config.typed_copy_limits.max_work = work;
+    s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    refused(s);
+    s.config.cancel_flag = None;
+    ordinary(&mut oracle.state, STEPS);
+    assert!(run(s, &image.bytecode, 0, 0));
+    assert_eq!(snapshot(s), snapshot(&oracle.state));
+    assert_eq!(s.global_instruction_count, 256);
+    assert_eq!(s.heap.stats().total_allocs, opening.total_allocs);
+    assert_eq!(s.heap.stats().total_frees, opening.total_frees);
 }
 
 fn unary_program() -> List<I> {

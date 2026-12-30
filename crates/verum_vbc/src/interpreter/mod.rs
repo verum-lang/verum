@@ -106,7 +106,7 @@ pub mod worker_pool;
 
 pub use registers::RegisterFile;
 pub use roots::{
-    RootCategory, SafepointCollectionReport, ShadowMarkFilter, ShadowMarkReport,
+    RootCategory, ShadowMarkFilter, ShadowMarkReport,
 };
 pub use stack::{CallFrame, CallStack};
 pub use state::{

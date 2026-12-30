@@ -174,13 +174,13 @@ certify another emitter.
   Measure the dependency closure of the installed host. Today the
   [CLI manifest](../../crates/verum_cli/Cargo.toml) still defaults to
   embedded AOT and Studio and requires the solver dependency.
-* **T6369, T6606.** First trace live roots without reclaiming objects,
-  including suspended frames, closures, aliases, pending cleanup,
-  callbacks, native pins and side tables. Test cycles and generation
-  reuse. A source destructor and physical reclamation have different
-  obligations. Trial nonmoving mark/sweep only with complete maps.
-  Retain opaque storage. Limit bump allocation to proven lifetimes.
-  A nursery requires complete barriers and a measured pause benefit.
+* **T6369, T6652, T6876.** Retire storage at verified ownership
+  boundaries. A source destructor and a storage release have different
+  obligations. Neither allocation nor a budget poll may initiate a
+  reachability scan. Use the read-only diagnostic to account for
+  suspended frames, closures, aliases, pending cleanup, callbacks, host
+  pins and side tables. A missing path from VM roots does not authorize
+  release. Check register generations and epochs at the actual transfer.
   Measure boxed wide integers separately from heap objects.
 * **T6609, T6610.** Move byte-span operations and proven collection
   operations through the intrinsic registry and both tier lowerings.

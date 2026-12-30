@@ -221,7 +221,6 @@ impl HeapSnapshot {
             "total_frees": self.stats.total_frees,
             "total_bytes": self.stats.total_bytes,
             "peak_bytes": self.stats.peak_bytes,
-            "collections": self.stats.collections,
             "cbgr_validations": self.stats.cbgr_validations,
             "cbgr_failures": self.stats.cbgr_failures,
             "generation_mismatches": self.stats.generation_mismatches,

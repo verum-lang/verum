@@ -43,7 +43,6 @@ fn heap_snapshots_preserve_live_counts_and_cumulative_validation_errors() {
             "total_frees": 1,
             "total_bytes": 2 * OBJECT_HEADER_SIZE + 24,
             "peak_bytes": 2 * OBJECT_HEADER_SIZE + 24,
-            "collections": 0,
             "cbgr_validations": 3,
             "cbgr_failures": 2,
             "generation_mismatches": 1,

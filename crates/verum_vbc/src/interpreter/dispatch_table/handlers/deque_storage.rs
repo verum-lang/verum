@@ -237,7 +237,7 @@ pub(super) fn access(
     let slot = unsafe { ring.data.add(index) };
     let value = if opcode == MemSubOpcode::DequeStorageTake as u8 {
         // SAFETY: the source contract requires an initialized physical slot. Clearing
-        // it transfers its sole ownership and removes the stale GC root.
+        // it transfers its sole ownership and clears the previous slot.
         unsafe { slot.replace(Value::unit()) }
     } else {
         let src = read_reg(state)?;

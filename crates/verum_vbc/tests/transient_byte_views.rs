@@ -1706,7 +1706,6 @@ fn guarded_projection_issues_twice_per_nested_entry_and_retires_only_proved_loan
                 assert_eq!(stats.total_allocs - opening.total_allocs, issued);
                 assert_eq!(stats.total_bytes - opening.total_bytes, issued * descriptor);
                 assert_eq!(stats.elided_allocs, opening.elided_allocs);
-                assert_eq!(stats.collections, opening.collections);
                 assert_eq!(
                     (
                         stats.cbgr_failures,

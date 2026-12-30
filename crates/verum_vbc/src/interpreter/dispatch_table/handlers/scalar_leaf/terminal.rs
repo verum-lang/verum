@@ -695,20 +695,7 @@ impl Plan {
         };
         // Never skip a mutable cancellation poll. An expired deadline
         // replays at its precise wire instruction.
-        use crate::interpreter::dispatch_table::{PollHeap, poll_allows};
-        let heap = if self.transfer.is_some() {
-            PollHeap::MayGrow
-        } else {
-            PollHeap::NonGrowing(&state.heap)
-        };
-        if !poll_allows(
-            &state.config,
-            state.dispatch_deadline,
-            state.safepoint_next_threshold,
-            heap,
-            count,
-            end,
-        ) {
+        if !crate::interpreter::dispatch_table::may_publish(state, count, end) {
             return None;
         }
         Some((value, end))

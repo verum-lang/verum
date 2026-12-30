@@ -1,5 +1,5 @@
 //! A verified float graph would otherwise skip every dispatcher poll.
-//! Both the scalar dispatcher and the graph must get a chance to sweep.
+//! Polls only handle cancellation and timeouts. Reachability audits are read-only.
 use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, VbcModule,
@@ -10,8 +10,8 @@ use verum_vbc::{
     serialize::serialize_module,
 };
 
-fn run(counted: bool, threshold: usize) -> (usize, u64) {
-    let mut m = VbcModule::new("gc_crossing".into());
+fn run(counted: bool, cancel: bool) {
+    let mut m = VbcModule::new("poll_crossing".into());
     let mut f = FunctionDescriptor::new(m.intern_string("run"));
     f.id = FunctionId(0);
     f.register_count = 6;
@@ -71,27 +71,37 @@ fn run(counted: bool, threshold: usize) -> (usize, u64) {
     cfg.timeout_ms = 0;
     cfg.max_instructions = 10000;
     cfg.count_instructions = counted;
+    cfg.cancel_flag = cancel.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
     let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
         .unwrap()
         .instantiate(cfg)
         .unwrap();
-    vm.state.set_safepoint_gc_threshold(threshold);
-    assert_eq!(
-        vm.execute_function(FunctionId(0)).unwrap().try_as_i64(),
-        Some(600)
-    );
-    assert_eq!(vm.state.global_instruction_count, 9606);
-    (
-        vm.state.heap.object_count(),
-        vm.state.heap.stats().collections,
-    )
+    let result = vm.execute_function(FunctionId(0));
+    let expected = if cancel {
+        assert!(matches!(result, Err(verum_vbc::interpreter::InterpreterError::InstructionLimitExceeded {
+            count: 256, limit: 0
+        })));
+        assert_eq!(vm.state.global_instruction_count, 256);
+        16
+    } else {
+        assert_eq!(result.unwrap().try_as_i64(), Some(600));
+        assert_eq!(vm.state.global_instruction_count, 9606);
+        600
+    };
+    // This artificial input overwrites an owner with no DropTyped. Observe
+    // the missing drops explicitly, including the last live register on stop.
+    let heap = &vm.state.heap;
+    assert_eq!(heap.object_count(), expected);
+    let before = (heap.allocated(), heap.stats().total_frees);
+    let mark = vm.state.shadow_mark();
+    assert_eq!(mark.unreachable_objects.len(), expected - usize::from(cancel));
+    assert_eq!((heap.allocated(), heap.stats().total_frees), before);
 }
 
 #[test]
-fn periodic_collection_survives_float_loop_crossing_every_poll() {
-    assert_eq!(run(false, 0), (600, 0));
-    let reference = run(true, 64);
-    assert_eq!(run(false, 64), reference);
-    let (live, sweeps) = reference;
-    assert!(sweeps > 0 && live < 150, "live={live} sweeps={sweeps}");
+fn float_regions_preserve_cancellation_and_do_not_reclaim_at_polls() {
+    for counted in [true, false] {
+        run(counted, false);
+        run(counted, true);
+    }
 }

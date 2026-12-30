@@ -22,7 +22,7 @@ def heap(live, objects, peak, count, size):
                 total_allocs=count, total_frees=count - objects, total_bytes=size,
                 published_allocs=count, published_bytes=size, elided_allocs=0, elided_bytes=0,
                 cbgr_validations=0, cbgr_failures=0, generation_mismatches=0,
-                epoch_violations=0, collections=0)
+                epoch_violations=0)
 
 
 def tables(entries, capacity):
@@ -351,6 +351,15 @@ class Retention(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "elided_allocs decreased"):
             analyze(rows, OUTPUT * 2, entries=2)
 
+    def test_retired_collection_counter_is_rejected_even_when_zero(self):
+        for phase in ("after_ctors", "after_entry"):
+            for value in (0, 1):
+                with self.subTest(phase=phase, value=value):
+                    self.rows[0] = measurement(0)
+                    self.rows[0]["vm_heap"][phase]["collections"] = value
+                    with self.assertRaisesRegex(ValueError, "unexpected fields in vm_heap snapshot"):
+                        analyze(self.rows)
+
     def test_identity_steps_and_counter_mutations(self):
         for key, value in (
             ("payload_blake3", "a" * 64), ("entry", "other.main"), ("entry_index", 6),
@@ -358,10 +367,10 @@ class Retention(unittest.TestCase):
             ("decoded_len", 67_108_865), ("ctor_instructions", 0), ("entry_instructions", STEPS + 1),
             ("max_instructions", 0), ("cumulative_limit", 1_000_000_000),
             ("timeout_ms_per_invocation", 301_000), ("load_cpu_ns", 11), ("unknown", 1),
-            ("vm_heap.after_ctors.allocated", 50_640), ("vm_heap.after_ctors.collections", False),
+            ("vm_heap.after_ctors.allocated", 50_640), ("vm_heap.after_ctors.cbgr_validations", False),
             ("vm_heap.after_ctors.cbgr_failures", 1), ("vm_heap.after_entry.generation_mismatches", 1),
             ("vm_heap.after_entry.epoch_violations", 1), ("vm_heap.after_entry.cbgr_failures", 1),
-            ("vm_heap.after_entry.cbgr_validations", 0.0), ("vm_heap.after_entry.collections", 1 << 64),
+            ("vm_heap.after_entry.cbgr_validations", 0.0), ("vm_heap.after_entry.cbgr_validations", 1 << 64),
             ("vm_heap.after_entry.total_allocs", -1), ("vm_heap.after_entry.total_bytes", 1),
             ("vm_heap.after_entry.allocated", 8), ("vm_heap.after_entry.total_frees", 3),
             ("vm_heap.after_entry.peak_bytes", 1 << 60), ("vm_heap.after_entry.peak_bytes", 0),

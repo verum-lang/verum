@@ -307,8 +307,8 @@ A producer can forward a payload before creating a variant if its complete
 chain of consumers has been checked. The method targets, live parent owners,
 register generations, return addresses and instruction budget are verified
 before any values are published. A failed check leaves the normal constructor
-in charge. A required poll also returns control to ordinary dispatch so
-collection never sees provisional registers.
+in charge. At a required poll, ordinary dispatch observes the exact instruction,
+including cancellation or deadline expiry before the next write.
 
 `graph_private_method` counts a subset of `graph_method` at the same
 caller, bytecode address and target. The checker records this subset in
@@ -789,7 +789,7 @@ On build 137 all 236,544 answers matched over 256 entries. Each of
 255 transitions retained the same extra bytes and objects, a total
 of 20,253,120 bytes. The thread tables did not grow. The default
 managed heap peaked at 20,336,887 bytes. Repeating on the same image
-with the experimental sweep threshold of 1,024 gave a peak of 59,511
+with the former experimental sweep threshold of 1,024 gave a peak of 59,511
 bytes across 381 collections. The highest return still exceeded the
 first by 26,848 bytes. Both runs exceeded the zero-growth budget.
 
@@ -808,24 +808,26 @@ and consume the layout marker on transfer to LIST. A stale marker in an
 intermediate build prevented the retirement of 21,004 record/backing
 pairs on M1, an exact excess of 12,266,336 bytes. After reallocation,
 Clone copies the slot layout of an untyped backing without inheriting
-loan flags. Tests trace children again after sweeping. The same bits in
-a raw byte buffer must never keep objects alive.
+loan flags. Tests audit the children before and after explicit releases.
+Pointers encoded in a raw byte buffer do not establish ownership.
 
-Collection remains opt-in. With `VERUM_SAFEPOINT_GC_THRESHOLD=1024`,
-two traced entries of both text workloads preserved all three groups of
-256 objects at the copy site. A separate comparison on images from 135
-used engines `1263acdeb` and `6283a2d2e`. A numeric program that
-cannot increase the managed object count can cross a poll while the
-live count is strictly below the next threshold. The opposite decision
-had forced wide intermediate words into the thread-local table. After
-eight entries on M1, 402,250 entries became six, with all 21 collections
-preserved. The default already held six. A pending collection, a mutable
-cancellation source or an expired deadline still forces ordinary dispatch.
-No issued index is reused. On a fresh 137 image the same threshold
-kept six boxed words across eight M1 entries and 21 collections. The
-managed heap varied across entries, ending at 223,813 bytes. This is
-one reason to keep the collection experiment separate from default
-measurements.
+### Read-only lifetime diagnostics (T6876)
+
+The VM retires objects through ownership operations and heap teardown.
+The optional shadow report classifies addresses without changing VM state.
+A host may still own an allocation outside the guest root set. Never free
+an object on the strength of this report. Compare live counts, requested
+bytes, physical allocations, releases, generation failures and the set of
+unreachable objects at the same return boundary. Include a deliberately
+overwritten owner in a test to show that missing cleanup remains visible.
+
+The historical sweep experiment on engines `1263acdeb` and `6283a2d2e`
+also affected execution. Eight M1 entries showed 402,250 boxed words
+versus six when numeric regions were permitted to span inactive polls.
+The ordinary path already retained six. Those measurements with forced
+collection do not demonstrate an improvement in ordinary execution.
+The dispatcher now polls for cancellation and deadlines independently
+of memory ownership.
 
 Build with `cargo build --release --locked -p verum_cli --bin verum`.
 Use `measure_project_image` with compression, table dispatch, FFI and
@@ -834,7 +836,7 @@ separate diagnostic probe. The execution protocol above requires matching
 image digest and decoded size, entry point and output for every repetition.
 Run `cargo test -p verum_vbc --lib word_poll_` for the five poll controls
 and `cargo test -p verum_vbc --test vm_exact_roots --test vm_safepoint_crossing`
-for the collection controls.
+for root classification, allocation accounting and cancellation controls.
 
 ## Full archive and repeated calls on VBC 2.162
 

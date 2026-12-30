@@ -332,7 +332,8 @@ fn repeated_exits_leave_no_record_shell_even_if_step_results_are_retained() {
             let entry = vm.state.module.find_function_by_name(name).unwrap();
             let bytes = vm.state.heap.allocated();
             let objects = vm.state.heap.object_count();
-            let collections = vm.state.heap.stats().collections;
+            let issued = vm.state.heap.stats().total_allocs;
+            let freed = vm.state.heap.stats().total_frees;
             for _ in 0..32 {
                 assert_eq!(
                     vm.execute_function(entry).unwrap().try_as_i64(),
@@ -346,7 +347,12 @@ fn repeated_exits_leave_no_record_shell_even_if_step_results_are_retained() {
                     "{name}"
                 );
             }
-            assert_eq!(vm.state.heap.stats().collections, collections);
+            let stats = vm.state.heap.stats();
+            assert_eq!(
+                (stats.total_allocs - issued) - (stats.total_frees - freed),
+                (vm.state.heap.object_count() - objects) as u64,
+                "{name}"
+            );
         }
     }
 }

@@ -557,13 +557,6 @@ pub struct InterpreterState {
     /// Opt-in Verum-owned baseline JIT code cache (`None` when `JitPolicy::Disabled`, T6607).
     pub(crate) baseline_jit: Option<Box<crate::jit::JitCache>>,
 
-    /// Opt-in non-moving safepoint sweep threshold (`0` = disabled, T6606).
-    /// When `> 0`, the periodic safepoint triggers an exact root sweep once
-    /// `heap.object_count() >= safepoint_next_threshold` and grows the next
-    /// threshold to `(live_after * 2).max(safepoint_base_threshold)`.
-    pub(super) safepoint_base_threshold: usize,
-    pub(super) safepoint_next_threshold: usize,
-
     /// Declaration-only parameter layouts for the active linked image.
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Declaration-only cleanup plans. Carries no allocation authority.
@@ -2779,10 +2772,10 @@ pub struct InterpreterConfig {
     /// Maximum call stack depth.
     pub max_stack_depth: usize,
 
-    /// Maximum heap size (bytes).
+    /// Initial heap growth threshold in bytes. Allocations can raise this watermark.
     pub max_heap_size: usize,
 
-    /// Per-operation work and copied-payload budget; independent of the GC threshold.
+    /// Per-operation work and copied-payload budget, independent of heap growth.
     pub typed_copy_limits: crate::copy_plan::CopyLimits,
 
     /// Enable execution tracing.
@@ -3121,8 +3114,6 @@ impl InterpreterState {
             bc_cache: ActiveBytecodeCache::default(),
             dispatch_return: Default::default(),
             baseline_jit: None,
-            safepoint_base_threshold: super::roots::env_safepoint_threshold(),
-            safepoint_next_threshold: super::roots::env_safepoint_threshold(),
             conventions: Default::default(),
             drop_plans: None,
             typed_call: None,
@@ -4003,7 +3994,6 @@ impl InterpreterState {
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
         self.dispatch_return.clear();
-        self.safepoint_next_threshold = self.safepoint_base_threshold;
         self.conventions = Default::default();
         self.drop_plans = None;
         self.typed_call = None;

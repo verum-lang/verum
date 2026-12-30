@@ -262,14 +262,20 @@ fn decline_is_atomic_for_stack_poll_deadline_overflow_or_changed_site() {
     let mut vm = make(false, false, BinaryIntOp::Mul);
     let state = ready(&mut vm, 3);
     state.global_instruction_count = POLL_MASK - 4;
-    // A future GC threshold is enough. The preview may never poll in
-    // place or let its register image outlive a collector invocation.
-    state.set_safepoint_gc_threshold(usize::MAX);
+    let mut oracle = make(false, false, BinaryIntOp::Mul);
+    let reference = ready(&mut oracle, 3);
+    // The first instruction was paid before preview. Even one missing
+    // step must leave the live caller and both virtual windows untouched.
+    let end = state.global_instruction_count + step_to_return(reference) - 1;
+    assert!(end > POLL_MASK);
+    state.dispatch_deadline = Some(Instant::now() + Duration::from_secs(90));
+    let opening = state.heap.stats().clone();
+    state.config.max_instructions = end - 1;
     assert!(!run(state, ROOT));
     assert_eq!(state.pc(), 0);
     assert_eq!(state.global_instruction_count, POLL_MASK - 4);
     assert!(state.get_reg(Reg(1)).is_unit());
-    state.set_safepoint_gc_threshold(0);
+    state.config.max_instructions = 0;
     state.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
     assert!(!run(state, ROOT));
     state.config.cancel_flag = None;
@@ -292,8 +298,12 @@ fn decline_is_atomic_for_stack_poll_deadline_overflow_or_changed_site() {
     assert_eq!(state.pc(), 0);
     assert_eq!(state.global_instruction_count, POLL_MASK - 4);
     assert!(state.get_reg(Reg(1)).is_unit());
+    state.config.max_instructions = end;
     assert!(run(state, ROOT));
-    assert!(state.global_instruction_count > POLL_MASK);
+    assert_eq!(state.global_instruction_count, end);
+    assert_eq!(state.heap.stats().total_allocs, opening.total_allocs);
+    assert_eq!(state.heap.stats().total_frees, opening.total_frees);
+    compare_slots(state, reference);
 }
 
 #[test]

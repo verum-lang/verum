@@ -125,10 +125,8 @@ fn private_turns(state: &InterpreterState, width: u64, left: u64, bind_paid: boo
     if window < width {
         return 0;
     }
-    // A GC poll must run outside the loan. Even a clear cancellation
-    // flag can change while the loan is active.
-    if state.safepoint_next_threshold != 0
-        || state.config.cancel_flag.is_some()
+    // A cancellation flag can change while the loan is active.
+    if state.config.cancel_flag.is_some()
         || (state.config.timeout_ms != 0 && state.dispatch_deadline.is_none())
     {
         return window / width;
@@ -203,7 +201,7 @@ impl Edge {
 /// its complete unchecked prefix (Bind, GetF and EXTRA) fits. After this
 /// prefix, constructor, projection and consumer independently guard their
 /// actual paths before any publication across a poll. Reserve enough fuel
-/// for the observed path and never extend a cancellable or GC window.
+/// for the observed path and never extend a cancellation window.
 #[inline]
 fn physical_window(state: &InterpreterState, left: u64, width: u64) -> bool {
     if left >= width {

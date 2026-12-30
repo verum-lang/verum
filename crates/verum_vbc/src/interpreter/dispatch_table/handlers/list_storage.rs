@@ -510,7 +510,7 @@ pub(super) fn take_owned_elements<'plan>(
     }
     let element = list.element;
     state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
-    // Managed backing follows the same GC ownership as resize; bridge storage is explicit.
+    // VM backing uses the same ownership transfer as resize. Bridge storage is explicit.
     if state.cbgr_bridge_extents.contains_key(&backing) {
         super::ffi_extended::cbgr_user_deallocate(state, backing as i64);
     }
@@ -701,7 +701,7 @@ impl Storage {
     }
 }
 
-/// A collector walks the initialized capacity of a Value array. Release
+/// The root audit reads the initialized capacity of a Value array. Clear
 /// a removed reference only when we can write the backing exclusively.
 /// Projected and shared storage keep the ordinary logical pop behavior.
 pub(super) fn take_private_last(state: &mut InterpreterState, owner: Value) -> Option<Value> {

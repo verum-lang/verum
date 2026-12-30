@@ -527,32 +527,28 @@ fn word_poll_integer_prefix() {
     let mut vm = frame(&full_prefix());
     let s = &mut vm.state;
     let image = s.module.clone();
-    let next = s.heap.object_count() + 1;
-    s.set_safepoint_gc_threshold(next);
-    // Warm the same plan below threshold, then grow the heap without
-    // changing the policy or the instruction interval.
-    for (extra, cancel, expired, budget) in [
-        (0, false, false, 256),
-        (0, true, false, 256),
-        (0, false, true, 256),
-        (0, false, false, 255),
-        (1, false, false, 256),
-        (1, false, false, 256),
+    let opening = s.heap.stats().clone();
+    // Revisit the same cached plan with an armed poll and a short budget,
+    // then prove that the full window is usable again.
+    for (cancel, expired, budget) in [
+        (None, false, 256),
+        (Some(false), false, 256),
+        (Some(true), false, 256),
+        (None, true, 256),
+        (None, false, 255),
+        (None, false, 256),
     ] {
-        if extra == 1 {
-            s.heap.alloc_byte_literal(b"unrooted").unwrap();
-        }
-        let objects = s.heap.object_count();
-        let crossed = objects < next && !cancel && !expired && budget == 256;
+        let crossed = cancel.is_none() && !expired && budget == 256;
         s.global_instruction_count = 248;
         s.set_pc(0);
         s.config.max_instructions = budget;
-        s.config.cancel_flag = cancel.then(|| Arc::new(AtomicBool::new(false)));
+        s.config.cancel_flag = cancel.map(|flag| Arc::new(AtomicBool::new(flag)));
         s.dispatch_deadline =
             Some(Instant::now() + Duration::from_secs(if expired { 0 } else { 60 }));
         let before = marker();
         assert!(super::super::run(s, &image.bytecode, 0));
-        assert_eq!(s.heap.object_count(), objects);
+        assert_eq!(s.heap.stats().total_allocs, opening.total_allocs);
+        assert_eq!(s.heap.stats().total_frees, opening.total_frees);
         assert_eq!(s.get_reg(Reg(3)).as_i64(), Y);
         if crossed {
             assert_eq!(marker(), before + 1);
@@ -569,6 +565,7 @@ fn word_poll_integer_prefix() {
 
 #[test]
 fn word_poll_integer_float_suffix() {
+    use std::sync::{Arc, atomic::AtomicBool};
     use std::time::{Duration, Instant};
 
     let mut vm = conversion("to_float", 2.);
@@ -576,18 +573,18 @@ fn word_poll_integer_float_suffix() {
     let s = &mut vm.state;
     let image = s.module.clone();
     s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60));
-    let next = s.heap.object_count() + 1;
-    s.set_safepoint_gc_threshold(next);
-    for due in [false, true] {
-        if due {
-            s.heap.alloc_byte_literal(b"due").unwrap();
-        }
+    s.config.max_instructions = 256;
+    let opening = s.heap.stats().clone();
+    for cancel in [None, Some(false), Some(true), None] {
+        s.config.cancel_flag = cancel.map(|flag| Arc::new(AtomicBool::new(flag)));
         s.set_pc(0);
         s.global_instruction_count = 250;
         s.set_reg(Reg(7), Value::unit());
         let before = marker();
         assert!(super::super::run(s, &image.bytecode, 0));
-        if due {
+        assert_eq!(s.heap.stats().total_allocs, opening.total_allocs);
+        assert_eq!(s.heap.stats().total_frees, opening.total_frees);
+        if cancel.is_some() {
             // Only the last floating-point move crosses the poll.
             // Replay from the paid Mul, before publishing any suffix slot.
             assert_eq!((s.pc(), s.global_instruction_count), (4, 250));

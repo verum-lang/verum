@@ -10840,7 +10840,7 @@ pub(super) fn list_push(
 
     if len >= cap {
         // Grow: allocate new backing with 2x capacity, tagged with
-        // the matching TypeId so the GC / CBGR scan knows the
+        // the matching TypeId so the root / CBGR scan knows the
         // element stride.
         let new_cap = (cap * 2).max(8);
         let new_backing = if is_byte_list {
@@ -11692,7 +11692,7 @@ pub(super) fn dispatch_array_method(
                 }
                 elems[j] = key;
             }
-            // Re-read pointers since closure calls may have triggered GC
+            // Reload pointers after calls that could change the backing storage.
             let ptr = receiver.as_ptr::<u8>();
             let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
             if header.type_id == TypeId::LIST {

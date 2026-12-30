@@ -579,7 +579,7 @@ fn physical_backedge_rechecks_its_prefix_before_an_independently_guarded_suffix(
     // The second Bind and producer fit before the poll. Its indexed
     // arithmetic and jump are guarded by their own publication checks.
     for mode in [
-        "open", "short", "cancel", "gc", "unarmed", "expired", "prefix",
+        "open", "short", "cancel", "unarmed", "expired", "prefix",
     ] {
         let mut vm = fixture(98, Loop::Stable);
         let s = &mut vm.state;
@@ -595,7 +595,6 @@ fn physical_backedge_rechecks_its_prefix_before_an_independently_guarded_suffix(
         match mode {
             "short" => s.config.max_instructions -= 1,
             "cancel" => s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false))),
-            "gc" => s.set_safepoint_gc_threshold(usize::MAX),
             "unarmed" => s.config.timeout_ms = 30_000,
             "expired" => s.dispatch_deadline = Some(Instant::now()),
             _ => {}

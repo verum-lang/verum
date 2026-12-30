@@ -1546,29 +1546,27 @@ fn word_poll_terminal_bits() {
     let x = Value::from_f64(-1.25);
     let (steps, expected) = sequential(enter(&mut reference, x));
     let s = enter(&mut vm, x);
-    s.heap.alloc_byte_literal(b"one").unwrap();
-    s.heap.alloc_byte_literal(b"two").unwrap();
-    let objects = s.heap.object_count();
+    let opening = s.heap.stats().clone();
+    let generation = s.registers.get_generation_epoch(0);
     // The first instruction of the real frame has already been charged.
     let start = 257 - steps;
     s.global_instruction_count = start;
     let live = Instant::now() + Duration::from_secs(60);
     let before = Value::from_i64(i64::MAX).bits();
-    for (next, cancel, expired, limit) in [
-        (objects - 1, false, false, 256),
-        (objects, false, false, 256),
-        (objects + 1, true, false, 256),
-        (objects + 1, false, true, 256),
-        (objects + 1, false, false, 255),
+    for (cancel, expired, limit) in [
+        (Some(false), false, 256),
+        (Some(true), false, 256),
+        (None, true, 256),
+        (None, false, 255),
     ] {
-        s.set_safepoint_gc_threshold(next);
         s.dispatch_deadline = Some(if expired { Instant::now() } else { live });
-        s.config.cancel_flag = cancel.then(|| Arc::new(AtomicBool::new(false)));
+        s.config.cancel_flag = cancel.map(|flag| Arc::new(AtomicBool::new(flag)));
         s.config.max_instructions = limit;
         assert!(terminal_return(s, ROOT).is_none());
         assert_eq!((s.pc(), s.global_instruction_count), (0, start));
         assert_eq!(s.call_stack.depth(), 1);
         assert_eq!(s.get_reg(Reg(0)), x);
+        assert_eq!(s.registers.get_generation_epoch(0), generation);
         assert!(s.get_reg(Reg(3)).is_unit());
     }
     s.config.max_instructions = 256;
@@ -1579,35 +1577,37 @@ fn word_poll_terminal_bits() {
     assert_eq!(actual.bits(), expected.bits());
     assert_eq!(s.global_instruction_count, 256);
     assert_eq!(s.call_stack.depth(), 0);
-    assert_eq!(s.heap.object_count(), objects);
+    assert_eq!(s.heap.stats().total_allocs, opening.total_allocs);
+    assert_eq!(s.heap.stats().total_frees, opening.total_frees);
     assert_eq!(Value::from_i64(i64::MAX).bits(), before + 1);
 }
 
 #[test]
 fn word_poll_selected_bits() {
+    use std::sync::{Arc, atomic::AtomicBool};
     use std::time::{Duration, Instant};
 
     for (method, opcode) in [(false, Opcode::Call), (true, Opcode::CallM)] {
-        for due in [false, true] {
+        for (cancel, limit) in [(None, 256), (Some(false), 256), (Some(true), 256), (None, 255)] {
             let mut vm = edge(method, false);
             let input = Value::from_f64(-3.25);
             let s = start_edge(&mut vm, CALLER, input);
-            s.heap.alloc_byte_literal(b"unrooted").unwrap();
-            let objects = s.heap.object_count();
-            s.set_safepoint_gc_threshold(objects + usize::from(!due));
+            let opening = s.heap.stats().clone();
+            s.config.cancel_flag = cancel.map(|flag| Arc::new(AtomicBool::new(flag)));
             // The Call was paid. No instruction of its body was paid yet.
             let start = 256 - u64::from(s.transient.leaves.terminal.plans[0].steps);
             s.global_instruction_count = start;
-            s.config.max_instructions = 256;
+            s.config.max_instructions = limit;
             s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60));
             let before = Value::from_i64(i64::MAX).bits();
             assert!(matches!(
                 DISPATCH_TABLE[opcode as usize](s),
                 Ok(DispatchResult::Continue)
             ));
-            assert_eq!(s.heap.object_count(), objects);
+            assert_eq!(s.heap.stats().total_allocs, opening.total_allocs);
+            assert_eq!(s.heap.stats().total_frees, opening.total_frees);
             assert_eq!(Value::from_i64(i64::MAX).bits(), before + 1);
-            if due {
+            if cancel.is_some() || limit < 256 {
                 assert_eq!(s.call_stack.depth(), 2);
                 assert_eq!(s.call_stack.current().unwrap().function, ROOT);
                 assert_eq!((s.pc(), s.global_instruction_count), (0, start));

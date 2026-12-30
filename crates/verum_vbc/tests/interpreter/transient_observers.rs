@@ -1183,7 +1183,6 @@ fn observer_entry_dispatches_exactly_at_cancellation_and_deadline_boundaries() {
         ] {
             let mut vm = fixture(None, false);
             let state = &mut vm.state;
-            state.set_safepoint_gc_threshold(0);
             let allocations = state.heap.stats().elided_allocs;
             state.global_instruction_count = before;
             state.config.cancel_flag = cancel.map(|v| Arc::new(AtomicBool::new(v)));
@@ -1261,12 +1260,11 @@ fn observer_entry_dispatches_exactly_at_cancellation_and_deadline_boundaries() {
 // A threshold too high to collect still makes the dispatch poll mandatory.
 // Put it between the projection and the first observer on the same entry.
 #[test]
-fn observer_entry_respects_enabled_safepoint_only_on_crossing() {
+fn observer_entry_respects_cancellable_polls_only_on_crossing() {
     for (before, enabled) in [(242u64, false), (242, true), (0, true)] {
         let mut vm = fixture(None, false);
         vm.state.global_instruction_count = before;
-        vm.state
-            .set_safepoint_gc_threshold(if enabled { usize::MAX } else { 0 });
+        vm.state.config.cancel_flag = enabled.then(Default::default);
         let elided = vm.state.heap.stats().elided_allocs;
         assert_eq!(vm.execute_function(MAIN).unwrap().try_as_f64(), Some(20.0));
         assert_eq!(vm.state.global_instruction_count, before + 24);
@@ -1663,9 +1661,6 @@ fn observer_backedge_polls_before_the_final_jump() {
             s.registers.get_generation_epoch(7),
         );
         assert_eq!(preview(s, &ticket).unwrap().due, 256);
-        s.set_safepoint_gc_threshold(usize::MAX);
-        assert!(preview(s, &ticket).is_none());
-        s.set_safepoint_gc_threshold(0);
         s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
         assert!(preview(s, &ticket).is_none());
         s.config.cancel_flag = None;
@@ -1723,9 +1718,6 @@ fn guarded_observer_polls_over_the_whole_staged_condition_only() {
     s.config.max_instructions = end - 1;
     assert!(preview(s, &ticket).is_none());
     s.config.max_instructions = end;
-    s.set_safepoint_gc_threshold(usize::MAX);
-    assert!(preview(s, &ticket).is_none());
-    s.set_safepoint_gc_threshold(0);
     s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
     assert!(preview(s, &ticket).is_none());
     s.config.cancel_flag = None;

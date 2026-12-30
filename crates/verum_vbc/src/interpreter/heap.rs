@@ -1,7 +1,7 @@
 //! Heap memory management with CBGR integration.
 //!
 //! The heap provides memory allocation for interpreter objects with:
-//! - Object headers for type info and GC
+//! - Object headers for type info and lifetime checks
 //! - Generation counters for CBGR memory safety
 //! - Epoch tracking for cross-allocator validation
 //! - Fixed-stride pages and individually owned allocations
@@ -628,8 +628,6 @@ bitflags! {
         const BORROWED = 0b0000_0010;
         /// Object is mutably borrowed.
         const BORROWED_MUT = 0b0000_0100;
-        /// Object has been marked for GC.
-        const MARKED = 0b0000_1000;
         /// Object is pinned (cannot move).
         const PINNED = 0b0001_0000;
         /// Object has been freed (for debug).
@@ -1171,7 +1169,7 @@ pub struct Heap {
     /// Total allocated bytes.
     allocated: usize,
 
-    /// Collection threshold.
+    /// Logical allocation watermark for accounting and admission.
     threshold: usize,
 
     /// Statistics.
@@ -1193,9 +1191,6 @@ pub struct HeapStats {
 
     /// Peak memory usage.
     pub peak_bytes: usize,
-
-    /// Number of GC collections.
-    pub collections: u64,
 
     /// CBGR validation checks performed.
     pub cbgr_validations: u64,
@@ -1229,7 +1224,7 @@ impl Heap {
         Self::with_threshold(DEFAULT_HEAP_SIZE)
     }
 
-    /// Creates a new heap with the specified collection threshold.
+    /// Creates a new heap with the specified initial allocation watermark.
     pub fn with_threshold(threshold: usize) -> Self {
         Self {
             #[cfg(feature = "heap_census")]
@@ -1313,11 +1308,13 @@ impl Heap {
             }
         })?;
 
-        // Check threshold (simple GC trigger)
-        if self.allocated + total_size > self.threshold {
-            // In a real implementation, trigger GC here
-            // For now, just extend threshold
-            self.threshold = (self.threshold * 2).max(self.allocated + total_size);
+        // Only explicit ownership transfers can retire storage. Do not
+        // inspect other objects or invalidate references during allocation.
+        let required = self.allocated.checked_add(total_size).ok_or(
+            InterpreterError::OutOfMemory { requested: total_size, available: 0 },
+        )?;
+        if required > self.threshold {
+            self.threshold = self.threshold.saturating_mul(2).max(required);
         }
 
         let vacancy = self.objects.reserve(layout).ok_or(InterpreterError::OutOfMemory {
@@ -1825,11 +1822,6 @@ impl Heap {
     /// Look up an exact live object header pointer by address (T6606).
     pub(super) fn get_live_header(&self, addr: usize) -> Option<NonNull<ObjectHeader>> {
         self.objects.get(addr as *const ObjectHeader)
-    }
-
-    /// Record completion of a safepoint collection sweep (T6606).
-    pub(super) fn record_collection(&mut self) {
-        self.stats.collections += 1;
     }
 
     /// Resolve a `ThinRef` or `FatRef` payload pointer to its live owning

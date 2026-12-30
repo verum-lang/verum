@@ -15,7 +15,7 @@ use std::sync::Arc;
 use verum_vbc::{
     FunctionId, Reg, TypeId, VbcModule,
     interpreter::{
-        InterpreterState, PendingException, RootCategory, ShadowMarkFilter,
+        InterpreterState, Object, PendingException, RootCategory, ShadowMarkFilter, ShadowMarkReport,
     },
     value::{Capabilities, ThinRef, Value},
 };
@@ -24,16 +24,41 @@ fn new_state() -> InterpreterState {
     InterpreterState::new(Arc::new(VbcModule::new("roots_test".to_string())))
 }
 
-fn alloc_record(state: &mut InterpreterState, fields: &[Value]) -> (usize, Value) {
+// The report is diagnostic. A test owner must decide independently when to
+// retire storage, even when the allocation lies outside the VM root set.
+#[track_caller]
+fn audit(state: &InterpreterState) -> ShadowMarkReport {
+    let snapshot = || {
+        let h = &state.heap;
+        let s = h.stats();
+        (
+            h.object_count(), h.allocated(), s.total_allocs, s.total_frees,
+            s.total_bytes, s.peak_bytes, s.elided_allocs, s.elided_bytes,
+            s.cbgr_validations, s.cbgr_failures, s.generation_mismatches, s.epoch_violations,
+        )
+    };
+    let before = snapshot();
+    let mark = state.shadow_mark();
+    assert_eq!(snapshot(), before);
+    assert_eq!(mark.total_live_objects, before.0);
+    assert_eq!(mark.reachable_objects.len() + mark.unreachable_objects.len(), before.0);
+    mark
+}
+
+fn owned_record(state: &mut InterpreterState, fields: &[Value]) -> Object {
     let bytes = fields.len().max(1) * std::mem::size_of::<Value>();
-    let obj = state
+    state
         .heap
         .alloc_with_init(TypeId(50_100), bytes, |data| {
             for (slot, val) in data.chunks_exact_mut(8).zip(fields.iter().copied()) {
                 slot.copy_from_slice(&val.to_bits().to_ne_bytes());
             }
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn alloc_record(state: &mut InterpreterState, fields: &[Value]) -> (usize, Value) {
+    let obj = owned_record(state, fields);
     let addr = obj.as_ptr().addr();
     (addr, Value::from_ptr(obj.as_ptr()))
 }
@@ -268,7 +293,7 @@ fn shadow_mark_preserves_cbgr_headers_and_never_revives_stale_thin_refs() {
     );
 
     // With a valid ThinRef in r0, the object IS reachable and its CBGR header
-    // remains byte-identical (shadow mark never mutates MARKED/gen/epoch).
+    // remains byte-identical (shadow mark never mutates flags/gen/epoch).
     state.registers.set(base, Reg(0), live_ref);
     let live_report = state.shadow_mark();
     assert!(live_report.is_reachable(addr));
@@ -278,7 +303,7 @@ fn shadow_mark_preserves_cbgr_headers_and_never_revives_stale_thin_refs() {
 }
 
 #[test]
-fn safepoint_sweep_reclaims_unreachable_cycles_and_preserves_live_roots_and_cbgr_safety() {
+fn diagnostic_preserves_cycles_and_pins_until_explicit_owner_release() {
     use verum_vbc::interpreter::{ObjectFlags, ObjectHeader};
 
     let mut state = new_state();
@@ -297,47 +322,60 @@ fn safepoint_sweep_reclaims_unreachable_cycles_and_preserves_live_roots_and_cbgr
         .registers
         .set(base, Reg(0), Value::from_ptr(live_obj.as_ptr()));
 
-    // 2. Unrooted PINNED object P (must be conservatively skipped by sweep).
-    let pinned_obj = state.heap.alloc(TypeId(50_301), 16).unwrap();
+    // A host pin is outside the guest root set. The host still owns its bytes.
+    let mut pinned_obj = state.heap.alloc(TypeId(50_301), 16).unwrap();
     let pinned_addr = pinned_obj.as_ptr().addr();
-    unsafe {
-        (*pinned_obj.as_ptr()).flags.insert(ObjectFlags::PINNED);
-    }
+    // SAFETY: the test owns the new object and has exclusive header access.
+    unsafe { pinned_obj.header_mut() }.flags.insert(ObjectFlags::PINNED);
 
-    // 3. Unrooted 2-node reference cycle A <-> B + stale CBGR ThinRef to A.
-    let (a_addr, a_val) = alloc_record(&mut state, &[Value::unit()]);
-    let (b_addr, b_val) = alloc_record(&mut state, &[a_val]);
-    unsafe {
-        let a_data = (a_addr as *mut u8).add(verum_common::layout::OBJECT_HEADER_SIZE as usize);
-        *(a_data as *mut Value) = b_val;
-    }
-    let a_hdr = unsafe { &*(a_addr as *const ObjectHeader) };
+    // Keep both exact allocation handles independently of the root report.
+    let a = owned_record(&mut state, &[Value::unit()]);
+    let b = owned_record(&mut state, &[Value::from_ptr(a.as_ptr())]);
+    let a_addr = a.as_ptr().addr();
+    let b_addr = b.as_ptr().addr();
+    // SAFETY: each record owns one initialized, aligned Value slot.
+    unsafe { a.data_ptr().cast::<Value>().write(Value::from_ptr(b.as_ptr())) };
     let stale_a_ref = ThinRef::new(
-        unsafe { (a_addr as *mut u8).add(verum_common::layout::OBJECT_HEADER_SIZE as usize) },
-        a_hdr.generation,
-        a_hdr.epoch,
+        a.data_ptr(),
+        a.generation(),
+        a.epoch(),
         Capabilities::READ_ONLY,
     );
 
     // 4. Popped-frame garbage G (stored in a child frame, then popped).
     let child_base = state.registers.try_push_frame(2).unwrap();
-    let (g_addr, g_val) = alloc_record(&mut state, &[Value::from_i64(777)]);
-    state.registers.set(child_base, Reg(0), g_val);
+    let g = owned_record(&mut state, &[Value::from_i64(777)]);
+    let g_addr = g.as_ptr().addr();
+    state.registers.set(child_base, Reg(0), Value::from_ptr(g.as_ptr()));
     state.registers.pop_frame(child_base);
 
     assert_eq!(state.heap.object_count(), 5);
     let alloc_before = state.heap.allocated();
 
-    // Run opt-in non-moving safepoint sweep.
-    let stats = state.collect_unreachable_at_safepoint();
-    assert_eq!(stats.live_before, 5);
-    assert_eq!(stats.freed_objects, 3, "must reclaim A, B, and G");
-    assert_eq!(stats.skipped_pinned, 1, "must skip PINNED object P");
-    assert_eq!(stats.reachable_preserved, 1, "must preserve rooted object L");
-    assert_eq!(stats.live_after, 2, "only L and P remain live");
-    assert!(stats.freed_bytes > 0);
+    let report = audit(&state);
+    assert_eq!(report.reachable_objects.len(), 1);
+    assert!(report.is_reachable(live_addr));
+    for addr in [pinned_addr, a_addr, b_addr, g_addr] {
+        assert!(report.is_unreachable(addr));
+        assert!(state.heap.contains(addr as *const ObjectHeader));
+    }
+    assert!(pinned_obj.header().flags.contains(ObjectFlags::PINNED));
+    a.validate(stale_a_ref.generation, stale_a_ref.epoch()).unwrap();
+
+    let frees = state.heap.stats().total_frees;
+    let bytes = 3 * (verum_vbc::interpreter::OBJECT_HEADER_SIZE + std::mem::size_of::<Value>());
+    // SAFETY: both private records have a single initialized slot. Break
+    // both links first. G's only guest frame has already been popped.
+    unsafe {
+        a.data_ptr().cast::<Value>().write(Value::unit());
+        b.data_ptr().cast::<Value>().write(Value::unit());
+        state.heap.free(a);
+        state.heap.free(b);
+        state.heap.free(g);
+    }
+    assert_eq!(state.heap.stats().total_frees - frees, 3);
     assert_eq!(state.heap.object_count(), 2);
-    assert_eq!(state.heap.allocated(), alloc_before - stats.freed_bytes);
+    assert_eq!(state.heap.allocated(), alloc_before - bytes);
     assert!(state.heap.contains(live_addr as *const ObjectHeader));
     assert!(state.heap.contains(pinned_addr as *const ObjectHeader));
     assert!(!state.heap.contains(a_addr as *const ObjectHeader));
@@ -348,11 +386,24 @@ fn safepoint_sweep_reclaims_unreachable_cycles_and_preserves_live_roots_and_cbgr
     // - L's ThinRef remains valid.
     // - A's ThinRef now fails closed (object retired, no live membership / FREED).
     assert!(state.heap.get_object(live_thin.ptr).is_some());
+    live_obj.validate(live_thin.generation, live_thin.epoch()).unwrap();
     assert!(state.heap.get_object(stale_a_ref.ptr).is_none());
+    assert!(audit(&state).is_unreachable(pinned_addr));
+
+    state.registers.pop_frame(base);
+    // SAFETY: the host relinquishes its sole pin. Both exact allocations
+    // belong to this test and no guest frame will read either one again.
+    unsafe {
+        pinned_obj.header_mut().flags.remove(ObjectFlags::PINNED);
+        state.heap.free(pinned_obj);
+        state.heap.free(live_obj);
+    }
+    assert_eq!(state.heap.stats().total_frees - frees, 5);
+    assert_eq!((state.heap.object_count(), state.heap.allocated()), (0, 0));
 }
 
 #[test]
-fn periodic_safepoint_threshold_bounds_live_heap_during_allocating_loop() {
+fn allocating_loop_leaves_host_owned_storage_intact_across_polls_and_late_audits() {
     use verum_vbc::{
         FunctionDescriptor, FunctionId, Instruction,
         bytecode::encode_instruction,
@@ -363,7 +414,7 @@ fn periodic_safepoint_threshold_bounds_live_heap_during_allocating_loop() {
     // Build a VBC loop that runs 600 iterations (each allocating a fresh 1-field
     // record into r2, immediately overwriting the previous one so prior objects
     // become unreachable garbage) and returns the iteration count 600.
-    let mut module = VbcModule::new("safepoint_loop".to_string());
+    let mut module = VbcModule::new("allocation_loop".to_string());
     let mut bc = Vec::new();
     encode_instruction(&Instruction::LoadI { dst: Reg(0), value: 0 }, &mut bc);
     encode_instruction(&Instruction::LoadI { dst: Reg(1), value: 600 }, &mut bc);
@@ -407,23 +458,31 @@ fn periodic_safepoint_threshold_bounds_live_heap_during_allocating_loop() {
         ..Default::default()
     });
 
-    // Without safepoint GC: all 600 allocated objects remain on the heap.
-    let mut vm_off = Interpreter::new(Arc::new(module.clone()));
-    assert_eq!(vm_off.execute_function(fid).unwrap().try_as_i64(), Some(600));
-    assert_eq!(vm_off.state.heap.object_count(), 600);
-
-    // With opt-in safepoint GC threshold = 64: periodic sweeps reclaim unreachable
-    // temporaries automatically while returning the exact same result (600) with
-    // dramatically fewer live objects remaining!
-    let mut vm_on = Interpreter::new(Arc::new(module));
-    vm_on.state.set_safepoint_gc_threshold(64);
-    assert_eq!(vm_on.execute_function(fid).unwrap().try_as_i64(), Some(600));
-    assert!(
-        vm_on.state.heap.object_count() < 150,
-        "expected safepoint GC to reclaim temporaries below 150 objects, got {}",
-        vm_on.state.heap.object_count()
-    );
-    assert!(vm_on.state.heap.stats().collections >= 1);
+    let mut vm = Interpreter::new(Arc::new(module));
+    // No register or guest root describes this independently owned record.
+    let host = owned_record(&mut vm.state, &[Value::from_i64(17)]);
+    let addr = host.as_ptr().addr();
+    let identity = (host.generation(), host.epoch());
+    let before = vm.state.heap.stats().clone();
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(600));
+    let heap = &vm.state.heap;
+    assert!(heap.contains(host.as_ptr()));
+    host.validate(identity.0, identity.1).unwrap();
+    assert_eq!(host.data_slice(), &Value::from_i64(17).to_bits().to_ne_bytes());
+    assert_eq!(heap.stats().total_allocs - before.total_allocs, 600);
+    // Storage may retire at a proven ownership boundary. Neither deferred
+    // audit may change that accounting or reclaim the host record.
+    assert_eq!(heap.object_count() as u64 + (heap.stats().total_frees - before.total_frees), 601);
+    let first = audit(&vm.state);
+    assert!(first.is_unreachable(addr));
+    assert_eq!(audit(&vm.state).unreachable_objects, first.unreachable_objects);
+    let count = heap.object_count();
+    // SAFETY: the host record was never exposed to guest code.
+    unsafe { vm.state.heap.free(host) };
+    assert_eq!(vm.state.heap.object_count(), count - 1);
+    // Explicit execution teardown is separate from individual retirements.
+    vm.state.reset();
+    assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), (0, 0));
 }
 
 #[test]
@@ -433,8 +492,11 @@ fn cbgr_bridge_buffer_roots_preserve_stored_heap_objects_until_deallocated() {
     let mut state = new_state();
     // Allocate a VM heap record (e.g. a Text key stored inside a Map<Text, Int>
     // bucket backed by a `cbgr_allocate` bridge buffer).
-    let (stored_addr, stored_val) = alloc_record(&mut state, &[Value::from_i64(4242)]);
-    let (garbage_addr, _garbage_val) = alloc_record(&mut state, &[Value::from_i64(9999)]);
+    let stored = owned_record(&mut state, &[Value::from_i64(4242)]);
+    let stored_addr = stored.as_ptr().addr();
+    let stored_val = Value::from_ptr(stored.as_ptr());
+    let other = owned_record(&mut state, &[Value::from_i64(9999)]);
+    let garbage_addr = other.as_ptr().addr();
 
     // Simulate a live `cbgr_allocate` bridge buffer (Map.entries / List.data)
     // holding `stored_val` in an 8-byte slot while no VM register holds it.
@@ -453,20 +515,21 @@ fn cbgr_bridge_buffer_roots_preserve_stored_heap_objects_until_deallocated() {
         "negative control: omitting CbgrBridgeBuffers must miss stored object"
     );
 
-    // Exact scan + safepoint sweep preserves `stored_addr` and reclaims `garbage_addr`.
-    let stats = state.collect_unreachable_at_safepoint();
-    assert_eq!(stats.live_before, 2);
-    assert_eq!(stats.freed_objects, 1);
-    assert_eq!(stats.reachable_preserved, 1);
+    let marked = audit(&state);
+    assert!(marked.is_reachable(stored_addr));
+    assert!(marked.is_unreachable(garbage_addr));
+    // SAFETY: the second allocation was never lent to the bridge.
+    unsafe { state.heap.free(other) };
     assert!(state.heap.contains(stored_addr as *const ObjectHeader));
     assert!(!state.heap.contains(garbage_addr as *const ObjectHeader));
 
-    // Once the bridge buffer is retired (cbgr_deallocate removes its extent),
-    // the next safepoint sweep reclaims `stored_addr` too.
     state.cbgr_bridge_extents.remove(&base);
-    let stats2 = state.collect_unreachable_at_safepoint();
-    assert_eq!(stats2.freed_objects, 1);
-    assert_eq!(stats2.live_after, 0);
+    backing[1] = 0;
+    assert!(audit(&state).is_unreachable(stored_addr));
+    // SAFETY: the only borrowed slot is cleared and its extent unregistered.
+    unsafe { state.heap.free(stored) };
+    assert_eq!(state.heap.stats().total_frees, 2);
+    assert_eq!(state.heap.object_count(), 0);
     assert!(!state.heap.contains(stored_addr as *const ObjectHeader));
     drop(backing);
 }
@@ -548,13 +611,14 @@ fn check_list_children(pop: bool, tracing: bool) {
             .reachable_objects
             .is_empty()
     );
-    assert_eq!(state.collect_unreachable_at_safepoint().live_after, live);
-    assert_eq!(
-        state.shadow_mark().reachable_objects,
-        marked.reachable_objects
-    );
+    assert_eq!(audit(state).reachable_objects, marked.reachable_objects);
     state.static_mut_cells.clear();
-    assert_eq!(state.collect_unreachable_at_safepoint().live_after, 0);
+    let released = audit(state);
+    assert!(released.reachable_objects.is_empty());
+    assert_eq!(released.total_live_objects, marked.total_live_objects);
+    // The VM owns the generated list and the entire execution ends here.
+    state.reset();
+    assert_eq!((state.heap.object_count(), state.heap.allocated()), (0, 0));
 }
 
 #[test]
@@ -654,9 +718,13 @@ fn check_reallocated_unit(clone: bool) {
         assert_eq!(marked.is_reachable(child), slots);
         // The original and the intermediate allocation cannot keep the
         // record alive. Only the returned storage remains rooted.
-        let sweep = vm.state.collect_unreachable_at_safepoint();
-        assert_eq!(sweep.live_after, 1 + usize::from(slots));
-        assert_eq!(vm.state.shadow_mark().is_reachable(child), slots);
+        assert_eq!(marked.reachable_objects.len(), 1 + usize::from(slots));
+        assert!(marked.is_reachable(result.as_ptr::<u8>().addr()));
+        assert_eq!(audit(&vm.state).is_reachable(child), slots);
+        vm.state.literal_cache.pop();
+        assert!(audit(&vm.state).reachable_objects.is_empty());
+        vm.state.reset();
+        assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), (0, 0));
     }
 }
 
@@ -871,16 +939,35 @@ fn byte_list_wire_clone_owns_the_initialized_prefix_and_spare_capacity() {
                 let bytes = &buf.data_slice()[..len.max(1)];
                 assert_eq!(bytes[0], expected, "len={len} typed={typed}");
                 assert!(bytes[1..].iter().all(|&b| b == 73));
-                ptr.addr()
+                (owner, buf)
             };
-            let first = check(&vm.state, original, 73);
-            let second = check(&vm.state, copied, 99);
-            assert_ne!(first, second);
+            let (first, first_buf) = check(&vm.state, original, 73);
+            let (second, second_buf) = check(&vm.state, copied, 99);
+            assert_ne!(first_buf.as_ptr(), second_buf.as_ptr());
+            assert_eq!(audit(&vm.state).reachable_objects.len(), 4);
+            let frees = vm.state.heap.stats().total_frees;
             vm.state.user_tls_slots.remove(&0);
-            assert_eq!(vm.state.collect_unreachable_at_safepoint().live_after, 2);
-            assert_eq!(check(&vm.state, copied, 99), second);
+            let marked = audit(&vm.state);
+            assert_eq!(marked.reachable_objects.len(), 2);
+            assert!(marked.is_unreachable(first.as_ptr().addr()));
+            assert!(marked.is_unreachable(first_buf.as_ptr().addr()));
+            assert!(marked.is_reachable(second.as_ptr().addr()));
+            assert!(marked.is_reachable(second_buf.as_ptr().addr()));
+            // SAFETY: the first list is no longer lent to the guest. Each
+            // descriptor owns its own distinct, initialized byte buffer.
+            unsafe {
+                vm.state.heap.free(first);
+                vm.state.heap.free(first_buf);
+            }
+            assert_eq!(check(&vm.state, copied, 99).1.as_ptr(), second_buf.as_ptr());
             vm.state.user_tls_slots.remove(&1);
-            assert_eq!(vm.state.collect_unreachable_at_safepoint().live_after, 0);
+            assert!(audit(&vm.state).reachable_objects.is_empty());
+            // SAFETY: the second list is no longer lent to the guest either.
+            unsafe {
+                vm.state.heap.free(second);
+                vm.state.heap.free(second_buf);
+            }
+            assert_eq!(vm.state.heap.stats().total_frees - frees, 4);
         }
     }
 }
@@ -1330,9 +1417,12 @@ fn interior_fat_root_uses_its_owner_geometry_and_incarnation() {
             verify(make(1, 1, gen_id, epoch, Capabilities::READ_ONLY), false);
         }
         verify(live, true);
-        assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 1);
+        assert!(audit(&vm).is_reachable(addr));
         vm.user_tls_slots.remove(&0);
-        assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 0);
+        assert!(audit(&vm).is_unreachable(addr));
+        // SAFETY: the only guest slice has been withdrawn by its owner.
+        unsafe { vm.heap.free(owner) };
+        assert_eq!((vm.heap.object_count(), vm.heap.allocated()), (0, 0));
         let successor = vm.heap.alloc(ty, n * width).unwrap();
         vm.user_tls_slots.insert(0, Value::from_fat_ref(live));
         assert!(vm.shadow_mark().is_unreachable(successor.as_ptr().addr()));
@@ -1344,7 +1434,8 @@ fn interior_value_slice_as_sole_root_keeps_transitive_children_live() {
     use verum_vbc::interpreter::OBJECT_HEADER_SIZE;
     use verum_vbc::value::FatRef;
     let mut vm = new_state();
-    let (child, tagged) = alloc_record(&mut vm, &[Value::unit()]);
+    let child = owned_record(&mut vm, &[Value::unit()]);
+    let tagged = Value::from_ptr(child.as_ptr());
     let owner = vm
         .heap
         .alloc_with_init(TypeId::ARRAY, 16, |data| {
@@ -1363,8 +1454,17 @@ fn interior_value_slice_as_sole_root_keeps_transitive_children_live() {
     vm.user_tls_slots.insert(0, Value::from_fat_ref(tail));
     let before = vm.shadow_mark();
     assert!(before.is_reachable(owner.as_ptr().addr()));
-    assert!(before.is_reachable(child));
-    assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 2);
+    assert!(before.is_reachable(child.as_ptr().addr()));
+    assert_eq!(audit(&vm).reachable_objects.len(), 2);
     vm.user_tls_slots.remove(&0);
-    assert_eq!(vm.collect_unreachable_at_safepoint().live_after, 0);
+    let released = audit(&vm);
+    assert!(released.is_unreachable(owner.as_ptr().addr()));
+    assert!(released.is_unreachable(child.as_ptr().addr()));
+    // SAFETY: the only guest slice is gone. Retire the array before the
+    // record it references, using the original test allocation handles.
+    unsafe {
+        vm.heap.free(owner);
+        vm.heap.free(child);
+    }
+    assert_eq!((vm.heap.object_count(), vm.heap.allocated()), (0, 0));
 }

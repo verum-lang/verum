@@ -1903,7 +1903,7 @@ pub(super) fn get_index(
                     .data;
 
                 // Allocate the new packed backing of `slice_len` bytes,
-                // tagged with TypeId::BYTE_LIST so the GC / CBGR scan
+                // tagged with TypeId::BYTE_LIST so the root / CBGR scan
                 // skips Value-marking.
                 let new_backing_cap = slice_len.max(16);
                 let new_backing =
@@ -2533,7 +2533,7 @@ pub(in super::super) fn handle_list_push(
 
         // Allocate new backing array. For canonical LIST the backing
         // type tag has historically been TypeId::UNIT; for BYTE_LIST
-        // we tag the backing with TypeId::BYTE_LIST so the GC / CBGR
+        // we tag the backing with TypeId::BYTE_LIST so the root / CBGR
         // scan recognises the packed-byte shape and skips Value-marking.
         let new_backing = if is_byte_list {
             state.heap.alloc(TypeId::BYTE_LIST, new_cap)?
@@ -3428,7 +3428,7 @@ fn copy_object_data(
     let object = state.heap.alloc(type_id, size)?;
     state.record_allocation();
     // SAFETY: both tracked allocations have `size` payload bytes. Only the
-    // producer's representation survives, never borrow/GC/lifetime state.
+    // producer's representation survives, never borrow, pin or lifetime state.
     unsafe {
         (*object.as_ptr()).flags |= representation;
         std::ptr::copy_nonoverlapping(source.add(heap::OBJECT_HEADER_SIZE), object.data_ptr(), size);

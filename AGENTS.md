@@ -5,6 +5,13 @@ or increased thread stacks to repair compiler/interpreter recursion. Use
 explicit bounded work queues or small, structurally bounded operations.
 Validate nested inputs and rejection paths on ordinary thread stacks.
 
+Verum uses deterministic ownership and explicit release. Keep tracing garbage
+collection out of the interpreter, JIT, AOT and standard library, including
+opt-in runtime paths. Reachability audits are read-only. Never treat absence
+from the guest roots as authority to release storage. Test lifetime changes
+across repeated calls without resetting the VM, including escaped aliases,
+CBGR generation checks and interrupted execution.
+
 Implement language and standard-library primitives as VBC intrinsics. The
 registry owns their identity; the interpreter executes their VBC operation and
 the native backend lowers that operation to target instructions or LLVM IR.

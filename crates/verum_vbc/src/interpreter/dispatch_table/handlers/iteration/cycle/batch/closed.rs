@@ -178,7 +178,6 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             || env_flags::is_set(Flag::TrapSelfref)
             || env_flags::is_set(Flag::TraceDeref)
             || phase!("cbgr", !state.config.cbgr_enabled)
-            || phase!("safepoint", state.safepoint_next_threshold != 0)
             || phase!("cancel", state.config.cancel_flag.is_some())
             || phase!("width", call.registers < transfer_width)
             || call.registers != state.module.get_function(call.target)?.register_count

@@ -87,8 +87,6 @@ bitflags! {
         const BORROWED = 0b0000_0010;
         /// Object is mutably borrowed.
         const BORROWED_MUT = 0b0000_0100;
-        /// Object has been marked for GC.
-        const MARKED = 0b0000_1000;
         /// Object is pinned (cannot move).
         const PINNED = 0b0001_0000;
         /// Object has been freed (for debug).
@@ -309,9 +307,6 @@ pub struct CbgrHeapStats {
     /// Peak memory usage.
     pub peak_bytes: usize,
 
-    /// Number of GC collections.
-    pub collections: u64,
-
     /// CBGR validation checks performed.
     pub cbgr_validations: u64,
 
@@ -324,13 +319,13 @@ pub struct CbgrHeapStats {
 /// Uses verum_common's tracked allocation system for full CBGR
 /// memory safety with generation and epoch tracking.
 pub struct CbgrHeap {
-    /// All allocated objects (for GC tracing).
+    /// Allocated objects owned by this heap until explicit release or heap teardown.
     objects: Vec<NonNull<u8>>,
 
     /// Total allocated bytes.
     allocated: usize,
 
-    /// Collection threshold.
+    /// Logical allocation watermark for accounting and admission.
     threshold: usize,
 
     /// Statistics.
@@ -349,7 +344,7 @@ impl CbgrHeap {
         Self::with_threshold(DEFAULT_CBGR_HEAP_SIZE)
     }
 
-    /// Creates a new heap with the specified collection threshold.
+    /// Creates a new heap with the specified initial allocation watermark.
     pub fn with_threshold(threshold: usize) -> Self {
         Self {
             objects: Vec::with_capacity(1024),
@@ -390,11 +385,13 @@ impl CbgrHeap {
         // Total allocation: ObjectMeta + user data
         let total_size = OBJECT_META_SIZE + size;
 
-        // Check threshold (simple GC trigger)
-        if self.allocated + total_size > self.threshold {
-            // In a real implementation, trigger GC here
-            // For now, just extend threshold
-            self.threshold = (self.threshold * 2).max(self.allocated + total_size);
+        // Only explicit ownership transfers can retire storage. Do not
+        // inspect other objects or invalidate references during allocation.
+        let required = self.allocated.checked_add(total_size).ok_or(
+            InterpreterError::OutOfMemory { requested: total_size, available: 0 },
+        )?;
+        if required > self.threshold {
+            self.threshold = self.threshold.saturating_mul(2).max(required);
         }
 
         // Use verum_common's tracked allocation

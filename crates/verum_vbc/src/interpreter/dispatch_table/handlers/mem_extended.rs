@@ -802,13 +802,9 @@ fn mem_extended_body(
             let size = state.get_reg(size_reg).as_i64() as usize;
             let align = state.get_reg(align_reg).as_i64() as usize;
 
-            // LIST-DEALLOC-CANONICAL-1, the twin of the realloc guard
-            // below: `free_buffer`'s `dealloc(self.ptr …)` reaches a
-            // CANONICAL collection backing — a heap object the GC owns,
-            // whose address the system allocator never returned. Freeing
-            // it here is heap corruption (SIGABRT, measured on
-            // `xs.resize(5, 0)`). Leave it to the GC, exactly as the
-            // realloc arm leaves the OLD backing.
+            // A raw pointer into VM storage carries no release authority.
+            // It is not a system allocation. Its owner must retire the
+            // backing through the VM with the matching generation.
             if state.heap.backing_view(ptr).owner.is_some() {
                 return Ok(DispatchResult::Continue);
             }
@@ -846,7 +842,7 @@ fn mem_extended_body(
             // drop) and copied from the header offset (data loss). Grow via
             // `state.heap` exactly like `handle_list_push`: allocate a new
             // backing, copy the data region at +OBJECT_HEADER_SIZE, and leave
-            // the old backing for the GC (never std::alloc::dealloc it).
+            // the old backing with its existing owner. A raw pointer cannot retire it.
             // The caller may spell the backing either way — `self.ptr` is
             // the DATA address since T1492, and an intercept-built list
             // still carries the base — so resolve through the one

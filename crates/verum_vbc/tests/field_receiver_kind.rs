@@ -406,7 +406,7 @@ fn copies_keep_only_representation_and_work_through_register_references() {
             interpreter.state.heap.alloc(TypeId(HIGH), 16).unwrap()
         };
         // SAFETY: fresh exclusive owner. These state bits leave the layout intact.
-        unsafe { original.header_mut() }.flags |= ObjectFlags::BORROWED | ObjectFlags::MARKED;
+        unsafe { original.header_mut() }.flags |= ObjectFlags::BORROWED | ObjectFlags::PINNED;
         let value = Value::from_ptr(original.as_ptr().cast::<u8>());
         let cloned = interpreter
             .execute_function_with_args(FunctionId(0), &[value])
@@ -425,7 +425,7 @@ fn copies_keep_only_representation_and_work_through_register_references() {
             original
                 .header()
                 .flags
-                .contains(ObjectFlags::BORROWED | ObjectFlags::MARKED)
+                .contains(ObjectFlags::BORROWED | ObjectFlags::PINNED)
         );
     }
     // Register references retain the same allocation-kind authority.

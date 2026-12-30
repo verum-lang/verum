@@ -16,7 +16,7 @@ MAX_STEPS = 1_000_000_000
 HEADER = 24  # verum_common::layout::OBJECT_HEADER_SIZE
 PHASES = {"read_and_verify", "decompress", "decode_and_validate", "prepare_dispatch", "entry_and_vm"}
 HEAP = {
-    "allocated", "object_count", "peak_bytes", "collections", "total_allocs", "total_bytes",
+    "allocated", "object_count", "peak_bytes", "total_allocs", "total_bytes",
     "total_frees", "published_allocs", "published_bytes", "elided_allocs", "elided_bytes",
     "cbgr_validations", "cbgr_failures", "generation_mismatches", "epoch_violations",
 }

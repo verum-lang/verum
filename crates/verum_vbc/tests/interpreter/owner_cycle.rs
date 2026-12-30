@@ -152,7 +152,6 @@ mod scope {
         let s = &mut vm.state;
         s.config.count_instructions = false;
         s.config.timeout_ms = 0;
-        s.safepoint_next_threshold = 0;
         assert!(!s.transient.enter(0, &s.module));
         for _ in 0..2 {
             s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap();
@@ -2312,7 +2311,7 @@ mod scope {
                     s.set_reg(Reg(5), list);
                 }
                 1 => s.config.cancel_flag = Some(Default::default()),
-                _ => s.safepoint_next_threshold = 1,
+                _ => s.dispatch_deadline = Some(std::time::Instant::now()),
             }
             check_physical_new(s);
         }

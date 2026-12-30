@@ -145,9 +145,9 @@ public fn cbgr_new_generation() -> Int;
 @intrinsic("cbgr_revoke")
 public unsafe fn cbgr_revoke(user_ptr: Int);
 
-/// Register `user_ptr` as a GC root — keeps it alive across epoch
-/// transitions until explicitly unregistered.  Used by global statics
-/// and long-lived async tasks.
+/// Evaluate the address without retaining or pinning its allocation.
+/// Both VBC and native execution leave ownership and the CBGR generation
+/// unchanged. Keep the owner alive for the full duration of any use.
 @intrinsic("cbgr_register_root")
 public unsafe fn cbgr_register_root(user_ptr: Int);
 
