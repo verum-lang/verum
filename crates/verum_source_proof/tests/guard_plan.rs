@@ -252,6 +252,30 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
     }
 }
 
+#[path = "guard_plan/deadline.rs"]
+mod deadline;
+
+fn renew_source(narrow: bool, inclusive: bool) -> verum_common::Text {
+    let requirement = SOURCE.lines().nth(60).unwrap();
+    let rejection = SOURCE.lines().nth(62).unwrap();
+    let branch = SOURCE.lines().nth(64).unwrap();
+    assert_eq!(SOURCE.matches(requirement).count(), 1);
+    assert_eq!(SOURCE.matches(branch).count(), 1);
+    assert!(branch.ends_with("now < expires_at {"));
+    assert!(rejection.ends_with(" -> result == expires_at"));
+
+    let mut source = verum_common::Text::from(SOURCE);
+    if narrow {
+        let restricted = format!("{requirement} && now != expires_at");
+        source = source.replace(requirement, &restricted);
+    }
+    if inclusive {
+        source = source.replace(branch, &branch.replace("now <", "now <="));
+    }
+    assert_eq!(source.as_str().lines().nth(62), Some(rejection));
+    source
+}
+
 // The same address renew_deadline/ensures[1] occurs in all four cases.
 // Check the expected *input* and the expected *body* before considering a
 // candidate. This is deliberately not an evaluation of unbounded source Int.
@@ -261,14 +285,6 @@ fn renew_deadline_domain_and_body_are_independent_before_dispatch() {
     use verum_source_proof::guard_intent::plan::{IntOp as I, build_integer};
 
     let owner = "renew_deadline";
-    let requirement = SOURCE.lines().nth(60).unwrap();
-    let rejection = SOURCE.lines().nth(62).unwrap();
-    let branch = SOURCE.lines().nth(64).unwrap();
-    assert_eq!(SOURCE.matches(requirement).count(), 1);
-    assert_eq!(SOURCE.matches(branch).count(), 1);
-    assert!(branch.ends_with("now < expires_at {"));
-    assert!(rejection.ends_with(" -> result == expires_at"));
-
     let int = |i| Integer(I::Param(i));
     let k = |n| Integer(I::Constant(n));
     let guard = |comparison| [
@@ -295,15 +311,7 @@ fn renew_deadline_domain_and_body_are_independent_before_dispatch() {
             let test = guard(if inclusive { I::Le } else { I::Lt });
             let mut expected_body = List::from(test.as_slice());
             expected_body.extend([int(6), int(7), Integer(I::Add), int(3), Integer(I::Select)]);
-            let mut source = verum_common::Text::from(SOURCE);
-            if narrow {
-                let restricted = format!("{requirement} && now != expires_at");
-                source = source.replace(requirement, &restricted);
-            }
-            if inclusive {
-                source = source.replace(branch, &branch.replace("now <", "now <="));
-            }
-            assert_eq!(source.as_str().lines().nth(62), Some(rejection));
+            let source = renew_source(narrow, inclusive);
             assert_eq!(build(&source, owner), Err(Error::WrongType));
             assert_eq!(extract(&source, owner, 1), Err(Error::WrongType));
             let plan = build_integer(&source, owner).unwrap();
@@ -392,4 +400,27 @@ fn premise_ids_bind_order_and_type_without_folding_duplicate_clauses() {
         "release_keeps_fence(cur_fence: Bool)",
     );
     assert_eq!(build_integer(&ill_typed, owner), Err(Error::WrongType));
+}
+
+#[test]
+fn full_inventory_checks_the_header_even_if_all_postconditions_were_copied() {
+    use verum_source_proof::guard_intent::plan::build_integer;
+
+    let owner = "renew_deadline";
+    let approved = build_integer(SOURCE, owner).unwrap();
+    let reported = build_integer(SOURCE, owner).unwrap();
+    approved.check_inventory(SOURCE, &reported).unwrap();
+    let mut no_domain = reported.clone();
+    no_domain.input_domain = None;
+    let mut false_mode = reported.clone();
+    false_mode.context.arithmetic = "mathematical_int";
+    let mut false_schema = reported.clone();
+    false_schema.schema = "verum-guard-plan/1";
+    for copy in [no_domain, false_mode, false_schema] {
+        assert_eq!(approved.ensures, copy.ensures);
+        assert_eq!(approved.check_inventory(SOURCE, &copy), Err(Error::ChangedContext));
+    }
+    let mut false_post = reported;
+    false_post.ensures[1].conjuncts[0].formula.postfix[0] = Literal(false);
+    assert_eq!(approved.check_inventory(SOURCE, &false_post), Err(Error::ChangedRoot));
 }

@@ -120,6 +120,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Compare a complete returned inventory with this independently pinned
+    /// plan. Slot evidence alone cannot bind a separately reported input
+    /// domain, arithmetic, implementation, or schema. No VC is discharged.
+    pub fn check_inventory(&self, source: &str, reported: &Self) -> Result<()> {
+        if self.schema != reported.schema
+            || self.input_domain != reported.input_domain
+            || self.context != reported.context
+        {
+            return Err(Error::ChangedContext);
+        }
+        self.check_binding(source, reported.ensures.as_slice())
+    }
+
     /// The receiver is independently pinned before dispatch. A match says
     /// only that this ordered manifest and source agree, never that a
     /// backend actually checked each component of the merged obligation.
