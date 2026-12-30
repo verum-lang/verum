@@ -555,3 +555,237 @@ fn replacing_links_on_identical_module_and_replacing_project_invalidates_all_cac
         "replace_image must evict stale archive links from prior project"
     );
 }
+
+#[test]
+fn relocated_archive_body_links_compact_round_trip_execute_and_reject_tampering() {
+    use std::sync::Arc;
+    use verum_vbc::{
+        RegRange,
+        archive::RelocationPool,
+        bytecode::encode_instructions_with_fixup,
+        instruction::{BinaryIntOp, CompareOp},
+        interpreter::Interpreter,
+        module::{ConstId, Constant},
+    };
+
+    // 1. Build stdlib archive `core.calc` with TWO functions:
+    //    - fn(0) `core.calc.bump(x) = x + ConstId(0)` (ConstId(0) = 7)
+    //    - fn(1) `core.calc.dispatch(x)`: if x > 0 -> bump(x) + 10, else -> 99
+    //      (contains conditional jump + Call to fn(0) + ConstId(1)=10)
+    let mut stdlib = VbcModule::new("core.calc".to_string());
+    let bump_name = stdlib.intern_string("core.calc.bump");
+    let disp_name = stdlib.intern_string("core.calc.dispatch");
+    let c0 = stdlib.add_constant(Constant::Int(7));
+    let c1 = stdlib.add_constant(Constant::Int(10));
+
+    let bump_start = stdlib.bytecode.len();
+    encode_instructions_with_fixup(
+        &[
+            Instruction::LoadK { dst: Reg(1), const_id: c0.0 },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            Instruction::Ret { value: Reg(2) },
+        ],
+        &mut stdlib.bytecode,
+    );
+    let bump_len = stdlib.bytecode.len() - bump_start;
+    stdlib.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: bump_name,
+        params: vec![ParamDescriptor::default()].into(),
+        register_count: 3,
+        bytecode_offset: bump_start as u32,
+        bytecode_length: bump_len as u32,
+        ..Default::default()
+    });
+
+    let disp_start = stdlib.bytecode.len();
+    encode_instructions_with_fixup(
+        &[
+            Instruction::LoadSmallI { dst: Reg(1), value: 0 },
+            Instruction::CmpI { op: CompareOp::Gt, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            Instruction::JmpNot { cond: Reg(2), offset: 5 }, // -> LoadSmallI 99
+            Instruction::Call { dst: Reg(3), func_id: 0, args: RegRange::new(Reg(0), 1) },
+            Instruction::LoadK { dst: Reg(4), const_id: c1.0 },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(3), a: Reg(3), b: Reg(4) },
+            Instruction::Ret { value: Reg(3) },
+            Instruction::LoadSmallI { dst: Reg(3), value: 99 },
+            Instruction::Ret { value: Reg(3) },
+        ],
+        &mut stdlib.bytecode,
+    );
+    let disp_len = stdlib.bytecode.len() - disp_start;
+    stdlib.add_function(FunctionDescriptor {
+        id: FunctionId(1),
+        name: disp_name,
+        params: vec![ParamDescriptor::default()].into(),
+        register_count: 5,
+        bytecode_offset: disp_start as u32,
+        bytecode_length: disp_len as u32,
+        ..Default::default()
+    });
+
+    let mut builder = ArchiveBuilder::stdlib();
+    builder.add_module("core.calc", &stdlib, &[]).unwrap();
+    let archive_obj = builder.finish();
+    let mut archive_bytes = Vec::new();
+    write_archive(&archive_obj, &mut archive_bytes).unwrap();
+    let archive = read_archive(&mut Cursor::new(&archive_bytes)).unwrap();
+
+    // 2. Build project module where stdlib IDs are heavily relocated into multi-byte varints:
+    //    - ConstId(0)->ConstId(300), ConstId(1)->ConstId(301) (widens LoadK!)
+    //    - FunctionId(0)->FunctionId(500), FunctionId(1)->FunctionId(501) (widens Call + shifts JmpNot!)
+    let mut proj = VbcModule::new("user.reloc".to_string());
+    for i in 0..300i64 {
+        proj.add_constant(Constant::Int(i));
+    }
+    let pc0 = proj.add_constant(Constant::Int(7));
+    let pc1 = proj.add_constant(Constant::Int(10));
+    assert_eq!(pc0, ConstId(300));
+    assert_eq!(pc1, ConstId(301));
+
+    // fn(0): main() = dispatch(25) + dispatch(-1) = ((25+7)+10) + 99 = 141
+    let main_name = proj.intern_string("main");
+    let m_start = proj.bytecode.len();
+    encode_instructions_with_fixup(
+        &[
+            Instruction::LoadSmallI { dst: Reg(0), value: 25 },
+            Instruction::Call { dst: Reg(1), func_id: 501, args: RegRange::new(Reg(0), 1) },
+            Instruction::LoadSmallI { dst: Reg(2), value: -1 },
+            Instruction::Call { dst: Reg(3), func_id: 501, args: RegRange::new(Reg(2), 1) },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(1), b: Reg(3) },
+            Instruction::Ret { value: Reg(4) },
+        ],
+        &mut proj.bytecode,
+    );
+    let m_len = proj.bytecode.len() - m_start;
+    proj.add_function(FunctionDescriptor {
+        id: FunctionId(0),
+        name: main_name,
+        params: Default::default(),
+        register_count: 5,
+        bytecode_offset: m_start as u32,
+        bytecode_length: m_len as u32,
+        ..Default::default()
+    });
+    // Padding empty stubs 1..500 so relocated stdlib functions sit at 500 and 501.
+    for pad in 1..500u32 {
+        let pname = proj.intern_string(&format!("pad_{pad}"));
+        proj.add_function(FunctionDescriptor {
+            id: FunctionId(pad),
+            name: pname,
+            ..Default::default()
+        });
+    }
+
+    let p_bump_name = proj.intern_string("core.calc.bump");
+    let pb_start = proj.bytecode.len();
+    encode_instructions_with_fixup(
+        &[
+            Instruction::LoadK { dst: Reg(1), const_id: pc0.0 },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            Instruction::Ret { value: Reg(2) },
+        ],
+        &mut proj.bytecode,
+    );
+    let pb_len = proj.bytecode.len() - pb_start;
+    proj.add_function(FunctionDescriptor {
+        id: FunctionId(500),
+        name: p_bump_name,
+        params: vec![ParamDescriptor::default()].into(),
+        register_count: 3,
+        bytecode_offset: pb_start as u32,
+        bytecode_length: pb_len as u32,
+        ..Default::default()
+    });
+
+    let p_disp_name = proj.intern_string("core.calc.dispatch");
+    let pd_start = proj.bytecode.len();
+    encode_instructions_with_fixup(
+        &[
+            Instruction::LoadSmallI { dst: Reg(1), value: 0 },
+            Instruction::CmpI { op: CompareOp::Gt, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            Instruction::JmpNot { cond: Reg(2), offset: 5 },
+            Instruction::Call { dst: Reg(3), func_id: 500, args: RegRange::new(Reg(0), 1) },
+            Instruction::LoadK { dst: Reg(4), const_id: pc1.0 },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(3), a: Reg(3), b: Reg(4) },
+            Instruction::Ret { value: Reg(3) },
+            Instruction::LoadSmallI { dst: Reg(3), value: 99 },
+            Instruction::Ret { value: Reg(3) },
+        ],
+        &mut proj.bytecode,
+    );
+    let pd_len = proj.bytecode.len() - pd_start;
+    assert_ne!(pd_len, disp_len, "varint widening must grow relocated dispatch body");
+    proj.add_function(FunctionDescriptor {
+        id: FunctionId(501),
+        name: p_disp_name,
+        params: vec![ParamDescriptor::default()].into(),
+        register_count: 5,
+        bytecode_offset: pd_start as u32,
+        bytecode_length: pd_len as u32,
+        ..Default::default()
+    });
+
+    // 3. Direct-only compaction links 0 functions (both bodies were relocated),
+    //    while `compact_module_relocated` links BOTH bodies and strips 100% of stdlib bytecode!
+    let mut direct_copy = proj.clone();
+    let (_, direct_report) =
+        ArchiveBodyLinkTable::compact_module(&mut direct_copy, &archive_bytes, &archive).unwrap();
+    assert_eq!(direct_report.linked_functions, 0);
+
+    let (table, report) =
+        ArchiveBodyLinkTable::compact_module_relocated(&mut proj, &archive_bytes, &archive)
+            .unwrap();
+    assert_eq!(report.identical_functions, 0);
+    assert_eq!(report.relocated_functions, 2);
+    assert_eq!(report.linked_functions, 2);
+    assert_eq!(report.after_bytes, m_len);
+    assert_eq!(proj.bytecode.len(), m_len);
+    assert_eq!(table.relocation_plans.len(), 1);
+
+    // 4. VBLN v2 wire round-trip + offline resolve + live VM execution parity!
+    let wire = table.to_bytes();
+    let decoded = ArchiveBodyLinkTable::from_bytes(&wire).unwrap();
+    assert_eq!(decoded, table);
+    let resolved = Arc::new(decoded.verify_and_resolve(&archive_bytes, &archive).unwrap());
+    let mut vm = Interpreter::new(Arc::new(proj));
+    vm.state.attach_linked_bodies(resolved);
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(141));
+
+    // 5. Negative controls (all fail closed!):
+    // a) Tampered relocation binding -> post-relocation digest mismatch
+    let mut tampered_plan = table.clone();
+    tampered_plan.relocation_plans[0].bindings[0].2 += 1;
+    assert!(matches!(
+        tampered_plan.verify_and_resolve(&archive_bytes, &archive),
+        Err(BodyLinkError::BodyIdentityMismatch { .. })
+    ));
+
+    // b) Duplicate (pool, src) key in relocation plan -> MalformedTable
+    let mut dup_binding = table.clone();
+    let first_b = dup_binding.relocation_plans[0].bindings[0];
+    dup_binding.relocation_plans[0].bindings.push(first_b);
+    assert!(matches!(
+        dup_binding.verify_and_resolve(&archive_bytes, &archive),
+        Err(BodyLinkError::MalformedTable(_))
+    ));
+
+    // c) Out-of-range relocation_plan_index -> MalformedTable
+    let mut oob_plan = table.clone();
+    oob_plan.entries[0].relocation_plan_index = Some(99);
+    assert!(matches!(
+        oob_plan.verify_and_resolve(&archive_bytes, &archive),
+        Err(BodyLinkError::MalformedTable(_))
+    ));
+
+    // d) Tampered archive_body_digest -> BodyIdentityMismatch
+    let mut bad_raw = table.clone();
+    bad_raw.entries[0].archive_body_digest[0] ^= 0xAA;
+    assert!(matches!(
+        bad_raw.verify_and_resolve(&archive_bytes, &archive),
+        Err(BodyLinkError::BodyIdentityMismatch { .. })
+    ));
+
+    // e) Invalid pool tag on wire -> MalformedTable
+    assert!(RelocationPool::from_byte(5).is_none());
+}

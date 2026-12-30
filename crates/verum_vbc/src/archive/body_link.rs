@@ -1,32 +1,83 @@
 #![allow(missing_docs)]
-//! Verified stdlib archive body-link table (T6605).
+//! Verified stdlib archive body-link table (T6605, VBLN v1 & v2).
 //!
 //! Enables cached project/script VBC images to link against immutable standard
 //! library function bodies in a `.vbca` archive BY IDENTITY rather than copying
-//! and rewriting stdlib bytecode into every project image.
+//! stdlib bytecode into every project image. Supports both:
+//! - Direct zero-copy links (`relocation_plan_index: None`) for byte-identical bodies
+//! - Relocated links (`relocation_plan_index: Some(i)`) carrying a compact,
+//!   checked per-member pool translation plan (`FunctionId`, `StringId`,
+//!   `ConstId`, `ProtocolId`, `TypeId`) verified by BLAKE3 both before and after
+//!   relocation.
 //!
 //! Fail-closed verification guarantees:
 //! - Swapped archive bytes (BLAKE3 digest mismatch) -> rejected
 //! - Archive format or VBC ABI version mismatch -> rejected
 //! - Missing member, renamed member, or member content-hash mismatch -> rejected
-//! - Function ID, bytecode offset, bytecode length, register/param count, or
-//!   bytecode slice digest mismatch -> rejected
-//! - Duplicate local function ID bindings -> rejected
+//! - Function ID, bytecode offset, bytecode length, register/param count,
+//!   pre-relocation archive digest, or post-relocation digest mismatch -> rejected
+//! - Duplicate local function IDs, duplicate/conflicting relocation keys,
+//!   invalid pool tags, or out-of-range plan indices -> rejected
 
 use super::{ARCHIVE_MAGIC, ARCHIVE_VERSION_MAJOR, VbcArchive};
+use crate::bytecode::{decode_relocatable, encode_instructions_with_fixup};
+use crate::bytecode_remap::{IdRemap, rewrite_instruction_ids, rewrite_named_operands};
 use crate::format::{VERSION_MAJOR, VERSION_MINOR};
-use crate::module::FunctionId;
+use crate::module::{ConstId, FunctionDescriptor, FunctionId, VbcModule, declaration_origin};
+use crate::types::{ProtocolId, StringId, TypeId};
+use std::cell::RefCell;
 use std::sync::Arc;
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Maybe, Set, Text};
 
 /// Magic bytes for a serialized [`ArchiveBodyLinkTable`]: `"VBLN"`.
 pub const BODY_LINK_MAGIC: [u8; 4] = *b"VBLN";
-/// Binary format version of [`ArchiveBodyLinkTable`].
-pub const BODY_LINK_VERSION: u16 = 1;
+/// V1 wire format (direct zero-copy links only).
+pub const BODY_LINK_VERSION_V1: u16 = 1;
+/// Current V2 wire format (direct + checked per-member relocated links).
+pub const BODY_LINK_VERSION: u16 = 2;
 /// Hard ceiling on link-table entries to bound untrusted deserialization.
 pub const MAX_BODY_LINK_ENTRIES: usize = 262_144;
 /// Hard ceiling on a single archive member name in bytes.
 pub const MAX_MEMBER_NAME_BYTES: usize = 1024;
+/// Hard ceiling on per-member relocation plans in one link table.
+pub const MAX_RELOC_PLANS: usize = 4_096;
+/// Hard ceiling on ID bindings in a single relocation plan.
+pub const MAX_RELOC_BINDINGS_PER_PLAN: usize = 262_144;
+
+/// Distinct VBC operand ID pools translated by a [`MemberRelocationPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RelocationPool {
+    Function = 0,
+    String = 1,
+    Const = 2,
+    Protocol = 3,
+    Type = 4,
+}
+
+impl RelocationPool {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Function),
+            1 => Some(Self::String),
+            2 => Some(Self::Const),
+            3 => Some(Self::Protocol),
+            4 => Some(Self::Type),
+            _ => None,
+        }
+    }
+}
+
+/// Checked per-archive-member ID translation table (`(pool, archive_id) -> local_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRelocationPlan {
+    /// Archive member index this plan applies to.
+    pub member_index: u32,
+    /// Member content hash recorded in the `.vbca` index entry.
+    pub member_content_hash: u64,
+    /// Strictly deduplicated `(pool, archive_id, local_id)` bindings.
+    pub bindings: List<(RelocationPool, u32, u32)>,
+}
 
 /// Errors returned when building, decoding, or verifying an [`ArchiveBodyLinkTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +114,12 @@ pub enum BodyLinkError {
     },
     /// Referenced function is absent or its signature/offset/length/digest disagrees.
     BodyIdentityMismatch {
+        member_name: Text,
+        archive_function: FunctionId,
+        reason: Text,
+    },
+    /// Checked bytecode relocation failed on malformed instructions or invalid targets.
+    RelocationFailed {
         member_name: Text,
         archive_function: FunctionId,
         reason: Text,
@@ -118,6 +175,15 @@ impl std::fmt::Display for BodyLinkError {
             } => write!(
                 f,
                 "archive body `{member_name}`::fn({}) mismatch: {reason}",
+                archive_function.0
+            ),
+            Self::RelocationFailed {
+                member_name,
+                archive_function,
+                reason,
+            } => write!(
+                f,
+                "archive body `{member_name}`::fn({}) relocation failed: {reason}",
                 archive_function.0
             ),
             Self::ArchiveLoadFailed {
@@ -211,7 +277,13 @@ pub struct BodyLinkEntry {
     pub register_count: u16,
     /// Expected parameter count of the linked body.
     pub param_count: u16,
-    /// BLAKE3 digest of the exact linked bytecode slice.
+    /// Optional index into [`ArchiveBodyLinkTable::relocation_plans`].
+    /// `None` binds the exact raw archive bytecode slice with zero relocation.
+    pub relocation_plan_index: Option<u32>,
+    /// BLAKE3 digest of the raw immutable archive bytecode slice (pre-relocation).
+    pub archive_body_digest: [u8; 32],
+    /// BLAKE3 digest of the final executable bytecode slice (post-relocation;
+    /// equals `archive_body_digest` when `relocation_plan_index` is `None`).
     pub body_digest: [u8; 32],
 }
 
@@ -258,20 +330,223 @@ impl ResolvedBodyLinks {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveBodyLinkTable {
     pub identity: ArchiveIdentity,
+    pub relocation_plans: List<MemberRelocationPlan>,
     pub entries: List<BodyLinkEntry>,
 }
 
+#[derive(Default)]
+struct OperandRecorder(RefCell<List<(RelocationPool, u32)>>);
+
+#[derive(Default, Clone)]
+struct PoolNamespace(Map<(RelocationPool, u32), u32>);
+
+impl IdRemap for OperandRecorder {
+    fn map_function(&self, src: FunctionId) -> FunctionId {
+        self.0.borrow_mut().push((RelocationPool::Function, src.0));
+        src
+    }
+    fn map_string(&self, src: StringId) -> StringId {
+        self.0.borrow_mut().push((RelocationPool::String, src.0));
+        src
+    }
+    fn map_const(&self, src: ConstId) -> ConstId {
+        self.0.borrow_mut().push((RelocationPool::Const, src.0));
+        src
+    }
+    fn map_protocol(&self, src: ProtocolId) -> ProtocolId {
+        self.0.borrow_mut().push((RelocationPool::Protocol, src.0));
+        src
+    }
+    fn map_type_id(&self, src: TypeId) -> TypeId {
+        self.0.borrow_mut().push((RelocationPool::Type, src.0));
+        src
+    }
+}
+
+impl IdRemap for PoolNamespace {
+    fn map_function(&self, src: FunctionId) -> FunctionId {
+        FunctionId(
+            self.0
+                .get(&(RelocationPool::Function, src.0))
+                .copied()
+                .unwrap_or(src.0),
+        )
+    }
+    fn map_string(&self, src: StringId) -> StringId {
+        StringId(
+            self.0
+                .get(&(RelocationPool::String, src.0))
+                .copied()
+                .unwrap_or(src.0),
+        )
+    }
+    fn map_const(&self, src: ConstId) -> ConstId {
+        ConstId(
+            self.0
+                .get(&(RelocationPool::Const, src.0))
+                .copied()
+                .unwrap_or(src.0),
+        )
+    }
+    fn map_protocol(&self, src: ProtocolId) -> ProtocolId {
+        ProtocolId(
+            self.0
+                .get(&(RelocationPool::Protocol, src.0))
+                .copied()
+                .unwrap_or(src.0),
+        )
+    }
+    fn map_type_id(&self, src: TypeId) -> TypeId {
+        TypeId(
+            self.0
+                .get(&(RelocationPool::Type, src.0))
+                .copied()
+                .unwrap_or(src.0),
+        )
+    }
+}
+
+fn visit_instruction_ids(op: &mut crate::Instruction, remap: &dyn IdRemap) -> bool {
+    if rewrite_named_operands(op, |s| Some(remap.map_string(StringId(s)).0)).is_err() {
+        return false;
+    }
+    rewrite_instruction_ids(op, remap);
+    true
+}
+
+impl PoolNamespace {
+    /// Infer and verify consistent pool bindings transforming `source` (archive body)
+    /// into `linked` (project body). Commits new constraints to `self` ONLY when
+    /// every operand matches and bit-exact re-encoding reproduces `linked`.
+    fn infer_and_verify(&mut self, source: &[u8], linked: &[u8]) -> bool {
+        let Ok(mut ops) = decode_relocatable(source) else {
+            return false;
+        };
+        let Ok(mut target) = decode_relocatable(linked) else {
+            return false;
+        };
+        if ops.len() != target.len() {
+            return false;
+        }
+        let from = OperandRecorder::default();
+        let to = OperandRecorder::default();
+        for (a, b) in ops.iter_mut().zip(&mut target) {
+            if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                return false;
+            }
+            if !visit_instruction_ids(a, &from) || !visit_instruction_ids(b, &to) {
+                return false;
+            }
+        }
+        let from = from.0.into_inner();
+        let to = to.0.into_inner();
+        if from.len() != to.len() {
+            return false;
+        }
+        let mut local = PoolNamespace::default();
+        for (key, (kind, value)) in from.into_iter().zip(to) {
+            if key.0 != kind
+                || self.0.get(&key).is_some_and(|&old| old != value)
+                || local.0.insert(key, value).is_some_and(|old| old != value)
+            {
+                return false;
+            }
+        }
+        for op in &mut ops {
+            if !visit_instruction_ids(op, &local) {
+                return false;
+            }
+        }
+        let mut output = Vec::new();
+        encode_instructions_with_fixup(&ops, &mut output);
+        if output.as_slice() != linked {
+            return false;
+        }
+        self.0.extend(local.0);
+        true
+    }
+
+    fn apply_checked(
+        &self,
+        source: &[u8],
+        member_name: &Text,
+        archive_function: FunctionId,
+    ) -> Result<Vec<u8>, BodyLinkError> {
+        let mut ops = decode_relocatable(source).map_err(|e| BodyLinkError::RelocationFailed {
+            member_name: member_name.clone(),
+            archive_function,
+            reason: format!("decode_relocatable failed: {e}").into(),
+        })?;
+        for op in &mut ops {
+            if !visit_instruction_ids(op, self) {
+                return Err(BodyLinkError::RelocationFailed {
+                    member_name: member_name.clone(),
+                    archive_function,
+                    reason: "malformed named operand during relocation".into(),
+                });
+            }
+        }
+        let mut out = Vec::new();
+        encode_instructions_with_fixup(&ops, &mut out);
+        Ok(out)
+    }
+
+    fn to_sorted_changed_bindings(&self) -> List<(RelocationPool, u32, u32)> {
+        let mut items: Vec<(RelocationPool, u32, u32)> = self
+            .0
+            .iter()
+            .filter_map(|(&(pool, src), &dst)| (src != dst).then_some((pool, src, dst)))
+            .collect();
+        items.sort_unstable();
+        List::from(items)
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct StructuralCandidateKey {
+    source_digest: Option<(u16, [u8; 32], Maybe<[u8; 32]>, Text)>,
+    name: Text,
+    register_count: u16,
+    param_count: u16,
+    type_param_count: u16,
+    owned_value_parameters: bool,
+    closure_capture_count: Maybe<u16>,
+    calling_convention: crate::module::CallingConvention,
+}
+
+fn structural_candidate_key(m: &VbcModule, f: &FunctionDescriptor) -> Option<StructuralCandidateKey> {
+    let name = Text::from(m.get_string(f.name)?);
+    let param_count = u16::try_from(f.params.len()).ok()?;
+    let type_param_count = u16::try_from(f.type_params.len()).ok()?;
+    let source_digest = if let Some(source) = f.source_definition {
+        let owner = declaration_origin(&m.name, f.origin_module, |s| m.get_string(s)).ok()?;
+        Some((source.version, source.digest, source.implementation_scope, Text::from(owner)))
+    } else {
+        None
+    };
+    Some(StructuralCandidateKey {
+        source_digest,
+        name,
+        register_count: f.register_count,
+        param_count,
+        type_param_count,
+        owned_value_parameters: f.owned_value_parameters,
+        closure_capture_count: f.closure_capture_count,
+        calling_convention: f.calling_convention,
+    })
+}
+
 impl ArchiveBodyLinkTable {
-    /// Build a verified body-link table for `(local_fid, member_name, archive_fid)` triples
-    /// against an immutable `.vbca` archive byte image and its opened [`VbcArchive`].
+    /// Build a verified direct body-link table for `(local_fid, member_name, archive_fid)`
+    /// triples against an immutable `.vbca` archive byte image and its opened [`VbcArchive`].
     pub fn build(
         archive_bytes: &[u8],
         archive: &VbcArchive,
         requests: &[(FunctionId, &str, FunctionId)],
     ) -> Result<Self, BodyLinkError> {
         let identity = ArchiveIdentity::from_archive_bytes(archive_bytes)?;
-        let mut seen_local = verum_common::Set::new();
-        let mut member_cache: Map<Text, (u32, u64, crate::VbcModule)> = Map::new();
+        let mut seen_local = Set::new();
+        let mut member_cache: Map<Text, (u32, u64, VbcModule)> = Map::new();
         let mut entries = List::new();
 
         for &(local_fid, member_name, archive_fid) in requests {
@@ -344,16 +619,23 @@ impl ArchiveBodyLinkTable {
                 bytecode_length: desc.bytecode_length,
                 register_count: desc.register_count,
                 param_count,
+                relocation_plan_index: None,
+                archive_body_digest: body_digest,
                 body_digest,
             });
         }
 
-        Ok(Self { identity, entries })
+        Ok(Self {
+            identity,
+            relocation_plans: List::new(),
+            entries,
+        })
     }
 
-    /// Verify every identity, version, member hash, offset, length, signature,
-    /// and bytecode digest against `archive_bytes` / `archive` and return
-    /// immutable shared bytecode references. Fails closed on ANY discrepancy.
+    /// Verify every identity, version, member hash, relocation plan, offset,
+    /// length, signature, pre-relocation digest, and post-relocation digest
+    /// against `archive_bytes` / `archive`, returning immutable shared bytecode
+    /// references. Fails closed on ANY discrepancy.
     pub fn verify_and_resolve(
         &self,
         archive_bytes: &[u8],
@@ -394,8 +676,51 @@ impl ArchiveBodyLinkTable {
                 actual: (actual.vbc_major, actual.vbc_minor),
             });
         }
+        if self.relocation_plans.len() > MAX_RELOC_PLANS {
+            return Err(BodyLinkError::MalformedTable(
+                "relocation plan count exceeds limit".into(),
+            ));
+        }
 
-        let mut loaded_members: Map<u32, crate::VbcModule> = Map::new();
+        // Validate every MemberRelocationPlan upfront before relocating any body.
+        let mut plan_lookups: List<(u32, PoolNamespace)> =
+            List::with_capacity(self.relocation_plans.len());
+        for plan in &self.relocation_plans {
+            if plan.bindings.len() > MAX_RELOC_BINDINGS_PER_PLAN {
+                return Err(BodyLinkError::MalformedTable(
+                    "relocation plan binding count exceeds limit".into(),
+                ));
+            }
+            let idx = plan.member_index as usize;
+            let idx_entry = archive.index.get(idx).ok_or_else(|| {
+                BodyLinkError::MemberMismatch {
+                    member_name: format!("member#{idx}").into(),
+                    expected_index: plan.member_index,
+                }
+            })?;
+            if idx_entry.content_hash != plan.member_content_hash {
+                return Err(BodyLinkError::MemberHashMismatch {
+                    member_name: Text::from(idx_entry.name.as_str()),
+                    expected: plan.member_content_hash,
+                    actual: idx_entry.content_hash,
+                });
+            }
+            let mut ns = PoolNamespace::default();
+            for &(pool, src, dst) in &plan.bindings {
+                if ns.0.insert((pool, src), dst).is_some() {
+                    return Err(BodyLinkError::MalformedTable(
+                        format!(
+                            "duplicate relocation binding for pool {:?} id {src} in member {}",
+                            pool, plan.member_index
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            plan_lookups.push((plan.member_index, ns));
+        }
+
+        let mut loaded_members: Map<u32, VbcModule> = Map::new();
         let mut bodies: Map<FunctionId, ResolvedBody> = Map::new();
 
         for entry in &self.entries {
@@ -486,14 +811,52 @@ impl ArchiveBodyLinkTable {
                     reason: "bytecode span out of bounds".into(),
                 }
             })?;
-            let actual_digest = *blake3::hash(slice).as_bytes();
-            if actual_digest != entry.body_digest {
+            let raw_digest = *blake3::hash(slice).as_bytes();
+            if raw_digest != entry.archive_body_digest {
                 return Err(BodyLinkError::BodyIdentityMismatch {
                     member_name: entry.member_name.clone(),
                     archive_function: entry.archive_function_id,
-                    reason: "bytecode slice BLAKE3 digest mismatch".into(),
+                    reason: "raw archive bytecode slice BLAKE3 digest mismatch".into(),
                 });
             }
+
+            let resolved_bytes: Arc<[u8]> = match entry.relocation_plan_index {
+                None => {
+                    if raw_digest != entry.body_digest {
+                        return Err(BodyLinkError::BodyIdentityMismatch {
+                            member_name: entry.member_name.clone(),
+                            archive_function: entry.archive_function_id,
+                            reason: "bytecode slice BLAKE3 digest mismatch".into(),
+                        });
+                    }
+                    Arc::from(slice)
+                }
+                Some(plan_idx) => {
+                    let (plan_member, ns) = plan_lookups.get(plan_idx as usize).ok_or_else(|| {
+                        BodyLinkError::MalformedTable(
+                            format!("relocation plan index {plan_idx} out of range").into(),
+                        )
+                    })?;
+                    if *plan_member != entry.member_index {
+                        return Err(BodyLinkError::MemberMismatch {
+                            member_name: entry.member_name.clone(),
+                            expected_index: *plan_member,
+                        });
+                    }
+                    let relocated =
+                        ns.apply_checked(slice, &entry.member_name, entry.archive_function_id)?;
+                    let post_digest = *blake3::hash(&relocated).as_bytes();
+                    if post_digest != entry.body_digest {
+                        return Err(BodyLinkError::BodyIdentityMismatch {
+                            member_name: entry.member_name.clone(),
+                            archive_function: entry.archive_function_id,
+                            reason: "post-relocation bytecode BLAKE3 digest mismatch".into(),
+                        });
+                    }
+                    Arc::from(relocated)
+                }
+            };
+
             bodies.insert(
                 entry.local_function_id,
                 ResolvedBody {
@@ -502,7 +865,7 @@ impl ArchiveBodyLinkTable {
                     archive_function_id: entry.archive_function_id,
                     register_count: desc.register_count,
                     param_count: entry.param_count,
-                    bytecode: Arc::from(slice),
+                    bytecode: resolved_bytes,
                 },
             );
         }
@@ -513,7 +876,7 @@ impl ArchiveBodyLinkTable {
         })
     }
 
-    /// Deterministic binary encoding (`"VBLN"` header + identity + entries).
+    /// Deterministic binary encoding (`"VBLN"` v2 header + identity + relocation plans + entries).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&BODY_LINK_MAGIC);
@@ -524,6 +887,17 @@ impl ArchiveBodyLinkTable {
         out.extend_from_slice(&self.identity.archive_flags.to_le_bytes());
         out.extend_from_slice(&self.identity.vbc_major.to_le_bytes());
         out.extend_from_slice(&self.identity.vbc_minor.to_le_bytes());
+        out.extend_from_slice(&(self.relocation_plans.len() as u32).to_le_bytes());
+        for plan in &self.relocation_plans {
+            out.extend_from_slice(&plan.member_index.to_le_bytes());
+            out.extend_from_slice(&plan.member_content_hash.to_le_bytes());
+            out.extend_from_slice(&(plan.bindings.len() as u32).to_le_bytes());
+            for &(pool, src, dst) in &plan.bindings {
+                out.push(pool as u8);
+                out.extend_from_slice(&src.to_le_bytes());
+                out.extend_from_slice(&dst.to_le_bytes());
+            }
+        }
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.local_function_id.0.to_le_bytes());
@@ -537,12 +911,14 @@ impl ArchiveBodyLinkTable {
             out.extend_from_slice(&e.bytecode_length.to_le_bytes());
             out.extend_from_slice(&e.register_count.to_le_bytes());
             out.extend_from_slice(&e.param_count.to_le_bytes());
+            out.extend_from_slice(&e.relocation_plan_index.unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&e.archive_body_digest);
             out.extend_from_slice(&e.body_digest);
         }
         out
     }
 
-    /// Bounded fail-closed binary decoding of [`ArchiveBodyLinkTable`].
+    /// Bounded fail-closed binary decoding of [`ArchiveBodyLinkTable`] (supports VBLN v1 and v2).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BodyLinkError> {
         let mut cursor = 0usize;
         let take = |cursor: &mut usize, n: usize| -> Result<&[u8], BodyLinkError> {
@@ -559,7 +935,7 @@ impl ArchiveBodyLinkTable {
             return Err(BodyLinkError::MalformedTable("invalid VBLN magic".into()));
         }
         let ver = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
-        if ver != BODY_LINK_VERSION {
+        if ver != BODY_LINK_VERSION_V1 && ver != BODY_LINK_VERSION {
             return Err(BodyLinkError::MalformedTable(
                 format!("unsupported VBLN version {ver}").into(),
             ));
@@ -571,6 +947,47 @@ impl ArchiveBodyLinkTable {
         let archive_flags = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
         let vbc_major = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
         let vbc_minor = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
+
+        let mut relocation_plans = List::new();
+        if ver == BODY_LINK_VERSION {
+            let plan_count =
+                u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+            if plan_count > MAX_RELOC_PLANS {
+                return Err(BodyLinkError::MalformedTable(
+                    format!("relocation plan count {plan_count} exceeds limit").into(),
+                ));
+            }
+            for _ in 0..plan_count {
+                let member_index = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+                let member_content_hash =
+                    u64::from_le_bytes(take(&mut cursor, 8)?.try_into().unwrap());
+                let binding_count =
+                    u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+                if binding_count > MAX_RELOC_BINDINGS_PER_PLAN {
+                    return Err(BodyLinkError::MalformedTable(
+                        format!("binding count {binding_count} exceeds limit").into(),
+                    ));
+                }
+                let mut bindings = List::with_capacity(binding_count);
+                for _ in 0..binding_count {
+                    let tag = take(&mut cursor, 1)?[0];
+                    let pool = RelocationPool::from_byte(tag).ok_or_else(|| {
+                        BodyLinkError::MalformedTable(
+                            format!("invalid relocation pool tag {tag}").into(),
+                        )
+                    })?;
+                    let src = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+                    let dst = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+                    bindings.push((pool, src, dst));
+                }
+                relocation_plans.push(MemberRelocationPlan {
+                    member_index,
+                    member_content_hash,
+                    bindings,
+                });
+            }
+        }
+
         let count = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
         if count > MAX_BODY_LINK_ENTRIES {
             return Err(BodyLinkError::MalformedTable(
@@ -589,10 +1006,9 @@ impl ArchiveBodyLinkTable {
                 ));
             }
             let name_raw = take(&mut cursor, name_len)?;
-            let member_name = Text::from(
-                std::str::from_utf8(name_raw)
-                    .map_err(|_| BodyLinkError::MalformedTable("invalid UTF-8 member name".into()))?,
-            );
+            let member_name = Text::from(std::str::from_utf8(name_raw).map_err(|_| {
+                BodyLinkError::MalformedTable("invalid UTF-8 member name".into())
+            })?);
             let member_index = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
             let member_content_hash =
                 u64::from_le_bytes(take(&mut cursor, 8)?.try_into().unwrap());
@@ -602,8 +1018,24 @@ impl ArchiveBodyLinkTable {
             let bytecode_length = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
             let register_count = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
             let param_count = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
-            let mut body_digest = [0u8; 32];
-            body_digest.copy_from_slice(take(&mut cursor, 32)?);
+            let (relocation_plan_index, archive_body_digest, body_digest) =
+                if ver == BODY_LINK_VERSION {
+                    let raw_plan = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+                    let plan_idx = if raw_plan == u32::MAX {
+                        None
+                    } else {
+                        Some(raw_plan)
+                    };
+                    let mut arch_dig = [0u8; 32];
+                    arch_dig.copy_from_slice(take(&mut cursor, 32)?);
+                    let mut post_dig = [0u8; 32];
+                    post_dig.copy_from_slice(take(&mut cursor, 32)?);
+                    (plan_idx, arch_dig, post_dig)
+                } else {
+                    let mut dig = [0u8; 32];
+                    dig.copy_from_slice(take(&mut cursor, 32)?);
+                    (None, dig, dig)
+                };
             entries.push(BodyLinkEntry {
                 local_function_id,
                 member_name,
@@ -614,6 +1046,8 @@ impl ArchiveBodyLinkTable {
                 bytecode_length,
                 register_count,
                 param_count,
+                relocation_plan_index,
+                archive_body_digest,
                 body_digest,
             });
         }
@@ -632,28 +1066,40 @@ impl ArchiveBodyLinkTable {
                 vbc_major,
                 vbc_minor,
             },
+            relocation_plans,
             entries,
         })
     }
 
-    /// Compact a compiled project [`crate::VbcModule`] against an immutable
-    /// `.vbca` archive: every function whose final bytecode slice and ABI
-    /// (`register_count`, `param_count`) match an archive member body by
-    /// 256-bit BLAKE3 identity is stripped from `module.bytecode` (replaced by
-    /// a zero-byte stub) and recorded in the returned [`ArchiveBodyLinkTable`].
-    ///
-    /// Local and relocated functions remain tightly packed in `module.bytecode`
-    /// with updated `bytecode_offset`s. Returns exact before/after ownership
-    /// counts and byte totals in [`BodyLinkCompactionReport`].
+    /// Compact a compiled project [`VbcModule`] against an immutable `.vbca`
+    /// archive using direct zero-copy links for byte-identical bodies only.
     pub fn compact_module(
-        module: &mut crate::VbcModule,
+        module: &mut VbcModule,
         archive_bytes: &[u8],
         archive: &VbcArchive,
     ) -> Result<(Self, BodyLinkCompactionReport), BodyLinkError> {
+        Self::compact_module_inner(module, archive_bytes, archive, false)
+    }
+
+    /// Compact a compiled project [`VbcModule`] against an immutable `.vbca`
+    /// archive using BOTH direct zero-copy links AND checked per-member
+    /// [`MemberRelocationPlan`]s for relocated stdlib bodies.
+    pub fn compact_module_relocated(
+        module: &mut VbcModule,
+        archive_bytes: &[u8],
+        archive: &VbcArchive,
+    ) -> Result<(Self, BodyLinkCompactionReport), BodyLinkError> {
+        Self::compact_module_inner(module, archive_bytes, archive, true)
+    }
+
+    fn compact_module_inner(
+        module: &mut VbcModule,
+        archive_bytes: &[u8],
+        archive: &VbcArchive,
+        enable_relocations: bool,
+    ) -> Result<(Self, BodyLinkCompactionReport), BodyLinkError> {
         let identity = ArchiveIdentity::from_archive_bytes(archive_bytes)?;
 
-        // Index all non-empty immutable archive bodies by
-        // (body_blake3, register_count, param_count) -> canonical entry template.
         #[derive(Clone)]
         struct Candidate {
             member_name: Text,
@@ -662,8 +1108,13 @@ impl ArchiveBodyLinkTable {
             archive_function_id: FunctionId,
             bytecode_offset: u32,
             bytecode_length: u32,
+            raw_digest: [u8; 32],
+            raw_bytes: Vec<u8>,
         }
-        let mut catalog: Map<([u8; 32], u16, u16), Candidate> = Map::new();
+
+        let mut exact_catalog: Map<([u8; 32], u16, u16), Candidate> = Map::new();
+        let mut structural_catalog: Map<StructuralCandidateKey, Option<Candidate>> = Map::new();
+
         for (member_idx, entry) in archive.index.iter().enumerate() {
             if entry.name.len() > MAX_MEMBER_NAME_BYTES {
                 continue;
@@ -685,29 +1136,65 @@ impl ArchiveBodyLinkTable {
                 let Some(slice) = member.bytecode.get(start..end) else {
                     continue;
                 };
+                let Ok(param_count) = u16::try_from(f.params.len()) else {
+                    continue;
+                };
                 let digest = *blake3::hash(slice).as_bytes();
-                let key = (digest, f.register_count, f.params.len() as u16);
-                catalog.entry(key).or_insert_with(|| Candidate {
+                let cand = Candidate {
                     member_name: Text::from(entry.name.as_str()),
                     member_index: member_idx as u32,
                     member_content_hash: entry.content_hash,
                     archive_function_id: f.id,
                     bytecode_offset: f.bytecode_offset,
                     bytecode_length: f.bytecode_length,
-                });
+                    raw_digest: digest,
+                    raw_bytes: if enable_relocations {
+                        slice.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                };
+                let exact_key = (digest, f.register_count, param_count);
+                exact_catalog.entry(exact_key).or_insert_with(|| cand.clone());
+
+                if enable_relocations
+                    && let Some(skey) = structural_candidate_key(&member, f)
+                {
+                    structural_catalog
+                        .entry(skey)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(cand));
+                }
             }
         }
 
         let before_bytes = module.bytecode.len();
+        // Pre-compute structural candidate keys before borrowing `module.functions` mutably.
+        let proj_struct_keys: Vec<Option<StructuralCandidateKey>> = if enable_relocations {
+            module
+                .functions
+                .iter()
+                .map(|f| structural_candidate_key(module, f))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let old_bytecode = std::mem::take(&mut module.bytecode);
         let mut new_bytecode = Vec::new();
         let mut entries = List::new();
-        let mut linked_functions = 0usize;
-        let mut linked_bytes = 0usize;
+        let mut member_namespaces: Map<u32, (u64, PoolNamespace)> = Map::new();
+        let mut member_plan_slots: Map<u32, u32> = Map::new();
+        let mut pending_relocated_entries: Vec<(usize, u32)> = Vec::new();
+
+        let mut identical_functions = 0usize;
+        let mut identical_bytes = 0usize;
+        let mut relocated_functions = 0usize;
+        let mut relocated_bytes = 0usize;
         let mut local_functions = 0usize;
         let mut local_bytes = 0usize;
 
-        for f in &mut module.functions {
+        for (idx, f) in module.functions.iter_mut().enumerate() {
             if f.bytecode_length == 0 {
                 local_functions += 1;
                 continue;
@@ -723,9 +1210,10 @@ impl ArchiveBodyLinkTable {
                     format!("project fn({}) bytecode range out of bounds", f.id.0).into(),
                 ));
             };
+            let param_count = f.params.len() as u16;
             let digest = *blake3::hash(slice).as_bytes();
-            let key = (digest, f.register_count, f.params.len() as u16);
-            if let Some(cand) = catalog.get(&key) {
+            let exact_key = (digest, f.register_count, param_count);
+            if let Some(cand) = exact_catalog.get(&exact_key) {
                 entries.push(BodyLinkEntry {
                     local_function_id: f.id,
                     member_name: cand.member_name.clone(),
@@ -735,38 +1223,107 @@ impl ArchiveBodyLinkTable {
                     bytecode_offset: cand.bytecode_offset,
                     bytecode_length: cand.bytecode_length,
                     register_count: f.register_count,
-                    param_count: f.params.len() as u16,
+                    param_count,
+                    relocation_plan_index: None,
+                    archive_body_digest: cand.raw_digest,
                     body_digest: digest,
                 });
                 f.bytecode_offset = 0;
                 f.bytecode_length = 0;
-                linked_functions += 1;
-                linked_bytes += slice.len();
-            } else {
-                let new_off = new_bytecode.len() as u32;
-                new_bytecode.extend_from_slice(slice);
-                f.bytecode_offset = new_off;
-                local_functions += 1;
-                local_bytes += slice.len();
+                identical_functions += 1;
+                identical_bytes += slice.len();
+                continue;
             }
+
+            if enable_relocations
+                && let Some(skey) = proj_struct_keys.get(idx).and_then(|k| k.as_ref())
+                && let Some(Some(cand)) = structural_catalog.get(skey)
+            {
+                let (_, ns) = member_namespaces
+                    .entry(cand.member_index)
+                    .or_insert_with(|| (cand.member_content_hash, PoolNamespace::default()));
+                if ns.infer_and_verify(&cand.raw_bytes, slice) {
+                    let entry_pos = entries.len();
+                    entries.push(BodyLinkEntry {
+                        local_function_id: f.id,
+                        member_name: cand.member_name.clone(),
+                        member_index: cand.member_index,
+                        member_content_hash: cand.member_content_hash,
+                        archive_function_id: cand.archive_function_id,
+                        bytecode_offset: cand.bytecode_offset,
+                        bytecode_length: cand.bytecode_length,
+                        register_count: f.register_count,
+                        param_count,
+                        relocation_plan_index: None, // filled below once sorted plans are built
+                        archive_body_digest: cand.raw_digest,
+                        body_digest: digest,
+                    });
+                    pending_relocated_entries.push((entry_pos, cand.member_index));
+                    f.bytecode_offset = 0;
+                    f.bytecode_length = 0;
+                    relocated_functions += 1;
+                    relocated_bytes += slice.len();
+                    continue;
+                }
+            }
+
+            let new_off = new_bytecode.len() as u32;
+            new_bytecode.extend_from_slice(slice);
+            f.bytecode_offset = new_off;
+            local_functions += 1;
+            local_bytes += slice.len();
+        }
+
+        // Materialize deterministic sorted per-member relocation plans.
+        let mut sorted_members: Vec<u32> = member_namespaces.keys().copied().collect();
+        sorted_members.sort_unstable();
+        let mut relocation_plans = List::new();
+        for member_index in sorted_members {
+            let (member_content_hash, ns) = member_namespaces
+                .get(&member_index)
+                .expect("member key present");
+            let bindings = ns.to_sorted_changed_bindings();
+            let plan_idx = relocation_plans.len() as u32;
+            relocation_plans.push(MemberRelocationPlan {
+                member_index,
+                member_content_hash: *member_content_hash,
+                bindings,
+            });
+            member_plan_slots.insert(member_index, plan_idx);
+        }
+        for (entry_pos, member_index) in pending_relocated_entries {
+            let plan_idx = member_plan_slots[&member_index];
+            entries[entry_pos].relocation_plan_index = Some(plan_idx);
         }
 
         let after_bytes = new_bytecode.len();
         module.bytecode = new_bytecode;
 
+        let table = Self {
+            identity,
+            relocation_plans,
+            entries,
+        };
+        let wire_bytes = table.to_bytes().len();
         let report = BodyLinkCompactionReport {
             before_bytes,
             after_bytes,
-            linked_bytes,
+            linked_bytes: identical_bytes + relocated_bytes,
             local_bytes,
-            linked_functions,
+            linked_functions: identical_functions + relocated_functions,
             local_functions,
+            identical_functions,
+            identical_bytes,
+            relocated_functions,
+            relocated_bytes,
+            wire_table_bytes: wire_bytes,
         };
-        Ok((Self { identity, entries }, report))
+        Ok((table, report))
     }
 }
 
-/// Exact before/after byte & function ownership accounting for [`ArchiveBodyLinkTable::compact_module`].
+/// Exact before/after byte & function ownership accounting for [`ArchiveBodyLinkTable::compact_module`]
+/// and [`ArchiveBodyLinkTable::compact_module_relocated`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyLinkCompactionReport {
     pub before_bytes: usize,
@@ -775,6 +1332,11 @@ pub struct BodyLinkCompactionReport {
     pub local_bytes: usize,
     pub linked_functions: usize,
     pub local_functions: usize,
+    pub identical_functions: usize,
+    pub identical_bytes: usize,
+    pub relocated_functions: usize,
+    pub relocated_bytes: usize,
+    pub wire_table_bytes: usize,
 }
 
 /// Iterative 3-color cycle detector for static/module initialization edges (T6605).
