@@ -795,6 +795,130 @@ fn a_conditional_after_a_literal_and_drop_remains_on_ordinary_dispatch() {
 }
 
 #[test]
+fn conditional_float_callm_is_bound_to_the_declaring_image() {
+    use crate::instruction::{CompareOp, UnaryFloatOp};
+
+    fn machine_for_image(exp_body: UnaryFloatOp, counted: bool) -> Interpreter {
+        let mut m = VbcModule::new("method_identity".into());
+        let exp = m.intern_string("Float.exp");
+        let ln = m.intern_string("Float.ln");
+        let threshold = m.add_constant(Constant::Float(20.0));
+        let one = m.add_constant(Constant::Float(1.0));
+        let call = |receiver, method_id| I::CallM {
+            dst: Reg(4),
+            receiver: Reg(receiver),
+            method_id,
+            args: RegRange::default(),
+        };
+        let ty = TypeId::FLOAT;
+        function(
+            &mut m,
+            "compute",
+            ty,
+            ty,
+            WIDTH,
+            &[
+                I::LoadK { dst: Reg(2), const_id: threshold.0 },
+                I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
+                I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(ty) },
+                I::JmpNot { cond: Reg(3), offset: 4 },
+                I::Mov { dst: Reg(3), src: Reg(0) },
+                I::Mov { dst: Reg(1), src: Reg(3) },
+                I::Jmp { offset: 7 },
+                I::LoadK { dst: Reg(2), const_id: one.0 },
+                call(0, exp.0),
+                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(5), a: Reg(2), b: Reg(4) },
+                call(5, ln.0),
+                I::Mov { dst: Reg(5), src: Reg(4) },
+                I::Mov { dst: Reg(1), src: Reg(5) },
+                I::Mov { dst: Reg(2), src: Reg(1) },
+                I::Ret { value: Reg(2) },
+            ],
+        );
+        let receiver = m.intern_string("self");
+        for (name, op) in [("Float.exp", exp_body), ("Float.ln", UnaryFloatOp::Log)] {
+            let index = m.functions.len();
+            function(
+                &mut m,
+                name,
+                ty,
+                ty,
+                2,
+                &[
+                    I::UnaryF { op, dst: Reg(1), src: Reg(0) },
+                    I::Ret { value: Reg(1) },
+                ],
+            );
+            m.functions[index].has_source_body = true;
+            m.functions[index].params[0].name = receiver;
+        }
+        m.header.function_table_count = m.functions.len() as u32;
+        InterpreterImage::decode(&serialize_module(&m).unwrap())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                count_instructions: counted,
+                jit_policy: crate::jit::JitPolicy::Disabled,
+                ..InterpreterConfig::default()
+            })
+            .unwrap()
+    }
+
+    // Drive the table one opcode at a time in a fresh VM. Each child adds
+    // UnaryF and Ret on top of the two CallM instructions in the parent.
+    fn physical(op: UnaryFloatOp, x: f64) -> (u64, u64) {
+        let mut vm = machine_for_image(op, true);
+        let (steps, value) = sequential(enter(&mut vm, Value::from_f64(x)));
+        (steps, value.bits())
+    }
+
+    fn run(vm: &mut Interpreter, x: f64) -> (u64, u64) {
+        let before = vm.state.global_instruction_count;
+        let result = vm.execute_function_with_args(ROOT, &[Value::from_f64(x)]).unwrap();
+        (vm.state.global_instruction_count - before, result.bits())
+    }
+
+    let a = physical(UnaryFloatOp::Exp, 0.0);
+    let b = physical(UnaryFloatOp::Abs, 0.0);
+    let skip = physical(UnaryFloatOp::Abs, 21.0);
+    assert_eq!(a, (12 + 2 + 2, Value::from_f64(2.0_f64.ln()).bits()));
+    assert_eq!(b, (12 + 2 + 2, Value::from_f64(0.0).bits()));
+    assert_eq!(skip, (9, Value::from_f64(21.0).bits()));
+
+    let mut vm = machine_for_image(UnaryFloatOp::Exp, false);
+    let mut other = machine_for_image(UnaryFloatOp::Abs, false);
+    let original = vm.state.module.clone();
+    let changed = other.state.module.clone();
+    let selector = original.functions[1].name;
+    for index in [1usize, 2] {
+        let left = &original.functions[index];
+        let right = &changed.functions[index];
+        assert_eq!((left.id, left.name), (right.id, right.name));
+    }
+
+    // Exercise both fully admitted images independently. Equality is a
+    // semantic requirement even when a graph declines the entire branch.
+    for (machine, expected) in [(&mut vm, a), (&mut other, b)] {
+        for _ in 0..4 {
+            assert_eq!(run(machine, 0.0), expected);
+            assert_eq!(run(machine, 21.0), skip);
+        }
+    }
+
+    // Rebinding a host image clears transient admission. These checks cover
+    // invalidation and ordinary replay without assuming any optimization hit.
+    for (image, expected) in [(changed.clone(), b), (original, a), (changed, b)] {
+        let cache = &vm.state.bound_cache;
+        let (target, _) = cache.preview_instance(&vm.state.module, selector).unwrap();
+        assert_eq!(target, FunctionId(1));
+        assert!(cache.preview_instance(&image, selector).is_none());
+        vm.state.module = image;
+        assert_eq!(run(&mut vm, 0.0), expected);
+        assert_eq!(run(&mut vm, 0.0), expected);
+        assert_eq!(run(&mut vm, 21.0), skip);
+    }
+}
+
+#[test]
 fn float_literal_arithmetic_matches_counted_calls_bit_for_bit() {
     use BinaryFloatOp::{Add, Div, Mul, Sub};
     let boundary = (1u64 << 53) as f64;
