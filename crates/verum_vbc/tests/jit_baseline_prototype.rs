@@ -2104,6 +2104,8 @@ fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
         cfg.timeout_ms = 0;
         cfg.max_instructions = 0;
         cfg.count_instructions = false;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
         let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
         image.prepare_dispatch();
         let mut vm = image.instantiate(cfg).expect("instantiate");
@@ -2783,4 +2785,688 @@ fn read_particle(p: &Particle) -> Float {
         verify_scalar_region(&m_unsafe, un_fid, &m_unsafe.typed_facts),
         Err(JitRejectReason::UnsupportedValueRep { .. })
     ));
+}
+
+#[test]
+fn math_extended_sqrt_and_abs_f64_parity_and_rejection() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::MathSubOpcode;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::verify::verify_scalar_region;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+    use verum_vbc::Value;
+
+    let mut m = VbcModule::new("math_ext_f64".to_string());
+
+    // fn 0: sqrt_abs(x: Float) -> Float = sqrt_f64(abs_f64(x)) via MathExtended
+    let s0 = m.bytecode.len() as u32;
+    let b0 = vec![
+        I::MathExtended {
+            sub_op: MathSubOpcode::AbsF64 as u8,
+            operands: vec![1, 0],
+        },
+        I::MathExtended {
+            sub_op: MathSubOpcode::SqrtF64 as u8,
+            operands: vec![2, 1],
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    let l0 = encode_instructions_with_fixup(&b0, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("sqrt_abs"));
+    d0.id = FunctionId(0);
+    d0.has_source_body = true;
+    d0.intrinsic_name = Some(m.intern_string("sqrt_f64"));
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d0.register_count = 3;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+
+    // fn 1: abs_only(x: Float) -> Float via MathExtended::AbsF64 (check -0.0 -> +0.0)
+    let s1 = m.bytecode.len() as u32;
+    let b1 = vec![
+        I::MathExtended {
+            sub_op: MathSubOpcode::AbsF64 as u8,
+            operands: vec![1, 0],
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let l1 = encode_instructions_with_fixup(&b1, &mut m.bytecode) as u32;
+    let mut d1 = FunctionDescriptor::new(m.intern_string("abs_only"));
+    d1.id = FunctionId(1);
+    d1.has_source_body = true;
+    d1.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d1.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d1.register_count = 2;
+    d1.bytecode_offset = s1;
+    d1.bytecode_length = l1;
+    m.add_function(d1);
+
+    // fn 2: negative control — unsupported MathSubOpcode::SinF64 rejected
+    let s2 = m.bytecode.len() as u32;
+    let b2 = vec![
+        I::MathExtended {
+            sub_op: MathSubOpcode::SinF64 as u8,
+            operands: vec![1, 0],
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let l2 = encode_instructions_with_fixup(&b2, &mut m.bytecode) as u32;
+    let mut d2 = FunctionDescriptor::new(m.intern_string("sin_bad"));
+    d2.id = FunctionId(2);
+    d2.has_source_body = true;
+    d2.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d2.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d2.register_count = 2;
+    d2.bytecode_offset = s2;
+    d2.bytecode_length = l2;
+    m.add_function(d2);
+
+    // fn 3: negative control — trailing extra byte on SqrtF64 rejected
+    let s3 = m.bytecode.len() as u32;
+    let b3 = vec![
+        I::MathExtended {
+            sub_op: MathSubOpcode::SqrtF64 as u8,
+            operands: vec![1, 0, 99],
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let l3 = encode_instructions_with_fixup(&b3, &mut m.bytecode) as u32;
+    let mut d3 = FunctionDescriptor::new(m.intern_string("sqrt_trailing_bad"));
+    d3.id = FunctionId(3);
+    d3.has_source_body = true;
+    d3.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d3.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d3.register_count = 2;
+    d3.bytecode_offset = s3;
+    d3.bytecode_length = l3;
+    m.add_function(d3);
+
+    // fn 4: negative control — bodyless external intrinsic stub omitted from TypedExecutionFacts
+    let s4 = m.bytecode.len() as u32;
+    let b4 = vec![I::Ret { value: Reg(0) }];
+    let l4 = encode_instructions_with_fixup(&b4, &mut m.bytecode) as u32;
+    let mut d4 = FunctionDescriptor::new(m.intern_string("external_stub"));
+    d4.id = FunctionId(4);
+    d4.has_source_body = false;
+    d4.intrinsic_name = Some(m.intern_string("sqrt_f64"));
+    d4.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d4.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d4.register_count = 1;
+    d4.bytecode_offset = s4;
+    d4.bytecode_length = l4;
+    m.add_function(d4);
+
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    assert!(
+        m.typed_facts.get(FunctionId(0)).unwrap().pure_no_alloc,
+        "source-backed intrinsic body with MathExtended::SqrtF64+AbsF64 must be pure_no_alloc"
+    );
+    assert!(m.typed_facts.get(FunctionId(1)).unwrap().pure_no_alloc);
+    assert!(!m.typed_facts.get(FunctionId(2)).unwrap().pure_no_alloc);
+    assert!(!m.typed_facts.get(FunctionId(3)).unwrap().pure_no_alloc);
+    assert!(
+        m.typed_facts.get(FunctionId(4)).is_none(),
+        "bodyless external intrinsic stub must remain omitted from TypedExecutionFacts"
+    );
+
+    verify_scalar_region(&m, FunctionId(0), &m.typed_facts).expect("sqrt_abs must verify");
+    verify_scalar_region(&m, FunctionId(1), &m.typed_facts).expect("abs_only must verify");
+    assert!(verify_scalar_region(&m, FunctionId(2), &m.typed_facts).is_err());
+    assert!(verify_scalar_region(&m, FunctionId(3), &m.typed_facts).is_err());
+
+    let vex = serialize_interpreter_cache(&mut m)
+        .expect("serialize VEX1")
+        .to_vec();
+    let run = |fid: FunctionId, x: f64, policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let v = vm
+            .execute_function_with_args(fid, &[Value::from_f64(x)])
+            .expect("exec");
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (v.as_f64(), exits)
+    };
+
+    for &x in &[-9.0, -2.0, -0.0, 0.0, 16.0, 123.456] {
+        let (jit_v, exits) = run(FunctionId(0), x, JitPolicy::AllowNative);
+        let (t0_v, _) = run(FunctionId(0), x, JitPolicy::Disabled);
+        assert_eq!(exits, expected_frame_exits(false), "x={x}");
+        assert_eq!(jit_v.to_bits(), t0_v.to_bits(), "sqrt_abs parity x={x}");
+    }
+    let (jit_zero, exits_z) = run(FunctionId(1), -0.0, JitPolicy::AllowNative);
+    assert_eq!(exits_z, expected_frame_exits(false));
+    assert_eq!(jit_zero.to_bits(), 0.0f64.to_bits(), "abs(-0.0) must be +0.0");
+}
+
+#[test]
+fn view_forwarding_native_call_vbc_and_fuel_deopt_parity() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::{BinaryFloatOp, RegRange};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{CbgrTier, FieldDescriptor, Mutability, StringId, TypeDescriptor, TypeId, TypeKind, TypeRef};
+    use verum_vbc::Value;
+
+    // Pure-VBC test (runs under default features too):
+    //   Record Pair is { arr: [Float; 4], bias: Float }
+    //   fn 0: sum_arr(p: &Pair) -> Float       (loops 0..4 summing p.arr[i] + p.bias)
+    //   fn 1: scaled_sum(p: &Pair, k: Float)   (forwards &Pair view to fn 0 without own GetF!)
+    //   fn 2: mut_bias(p: &mut Pair) -> Float  (writes p.bias — MUST NOT be native-callable!)
+    //   fn 3: bad_caller(p: &mut Pair)         (calls mut_bias — MUST fail closed!)
+    let mut m = VbcModule::new("view_fwd_vbc".to_string());
+    let pair_tid = TypeId(TypeId::FIRST_USER);
+    let mut td = TypeDescriptor {
+        id: pair_tid,
+        name: m.intern_string("Pair"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    let arr_ty = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+        length: 4,
+    };
+    td.fields.push(FieldDescriptor {
+        name: m.intern_string("arr"),
+        type_ref: arr_ty.clone(),
+        declaration_type: Some(arr_ty),
+        offset: 0,
+        ..Default::default()
+    });
+    td.fields.push(FieldDescriptor {
+        name: m.intern_string("bias"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        declaration_type: Some(TypeRef::Concrete(TypeId::FLOAT)),
+        offset: 8,
+        ..Default::default()
+    });
+    m.add_type(td);
+
+    let ro_pair = TypeRef::Reference {
+        inner: Box::new(TypeRef::Concrete(pair_tid)),
+        mutability: Mutability::Immutable,
+        tier: CbgrTier::Tier0,
+    };
+    let mut_pair = TypeRef::Reference {
+        inner: Box::new(TypeRef::Concrete(pair_tid)),
+        mutability: Mutability::Mutable,
+        tier: CbgrTier::Tier0,
+    };
+
+    // fn 0: sum_arr(p: &Pair) -> Float
+    let s0 = m.bytecode.len() as u32;
+    let b0 = vec![
+        I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 }, // arr
+        I::GetF { dst: Reg(2), obj: Reg(0), field_idx: 1 }, // sum = bias
+        I::LoadSmallI { dst: Reg(3), value: 0 },            // i = 0
+        I::LoadSmallI { dst: Reg(4), value: 4 },            // n = 4
+        // idx 4:
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(3), b: Reg(4), offset: 5 }, // -> idx 9
+        I::GetE { dst: Reg(5), arr: Reg(1), idx: Reg(3) },
+        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(2), a: Reg(2), b: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+        I::Jmp { offset: -4 }, // -> idx 4
+        // idx 9:
+        I::Ret { value: Reg(2) },
+    ];
+    let l0 = encode_instructions_with_fixup(&b0, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("sum_arr"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("p"),
+        type_ref: ro_pair.clone(),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d0.register_count = 6;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+
+    // fn 1: scaled_sum(p: &Pair, k: Float) -> Float
+    let s1 = m.bytecode.len() as u32;
+    let b1 = vec![
+        I::Mov { dst: Reg(2), src: Reg(0) },
+        I::Call {
+            dst: Reg(3),
+            func_id: 0,
+            args: RegRange { start: Reg(2), count: 1 },
+        },
+        I::BinaryF { op: BinaryFloatOp::Mul, dst: Reg(4), a: Reg(3), b: Reg(1) },
+        I::Ret { value: Reg(4) },
+    ];
+    let l1 = encode_instructions_with_fixup(&b1, &mut m.bytecode) as u32;
+    let mut d1 = FunctionDescriptor::new(m.intern_string("scaled_sum"));
+    d1.id = FunctionId(1);
+    d1.params.push(ParamDescriptor {
+        name: m.intern_string("p"),
+        type_ref: ro_pair,
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d1.params.push(ParamDescriptor {
+        name: m.intern_string("k"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d1.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d1.register_count = 5;
+    d1.bytecode_offset = s1;
+    d1.bytecode_length = l1;
+    m.add_function(d1);
+
+    // fn 2: mut_bias(p: &mut Pair) -> Float
+    let s2 = m.bytecode.len() as u32;
+    let b2 = vec![
+        I::LoadF { dst: Reg(1), value: 99.0 },
+        I::SetF { obj: Reg(0), field_idx: 1, value: Reg(1) },
+        I::Ret { value: Reg(1) },
+    ];
+    let l2 = encode_instructions_with_fixup(&b2, &mut m.bytecode) as u32;
+    let mut d2 = FunctionDescriptor::new(m.intern_string("mut_bias"));
+    d2.id = FunctionId(2);
+    d2.params.push(ParamDescriptor {
+        name: m.intern_string("p"),
+        type_ref: mut_pair.clone(),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d2.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d2.register_count = 2;
+    d2.bytecode_offset = s2;
+    d2.bytecode_length = l2;
+    m.add_function(d2);
+
+    // fn 3: bad_caller(p: &mut Pair) -> Float (calls writable mut_bias)
+    let s3 = m.bytecode.len() as u32;
+    let b3 = vec![
+        I::Mov { dst: Reg(1), src: Reg(0) },
+        I::Call {
+            dst: Reg(2),
+            func_id: 2,
+            args: RegRange { start: Reg(1), count: 1 },
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    let l3 = encode_instructions_with_fixup(&b3, &mut m.bytecode) as u32;
+    let mut d3 = FunctionDescriptor::new(m.intern_string("bad_caller"));
+    d3.id = FunctionId(3);
+    d3.params.push(ParamDescriptor {
+        name: m.intern_string("p"),
+        type_ref: mut_pair,
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d3.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d3.register_count = 3;
+    d3.bytecode_offset = s3;
+    d3.bytecode_length = l3;
+    m.add_function(d3);
+
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let arc_m = Arc::new(m.clone());
+    let mut cache = JitCache::new(&arc_m, 4);
+    assert!(
+        cache.get_or_compile(&arc_m, FunctionId(3)).is_none(),
+        "caller of writable &mut view callee must fail closed"
+    );
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        let entry = cache
+            .get_or_compile(&arc_m, FunctionId(1))
+            .expect("scaled_sum must compile natively with derived callee view");
+        // Auto-derived view 1 (arr) from sum_arr even though scaled_sum has no GetF!
+        assert_eq!(entry.view_params().len(), 2);
+    }
+
+    let vex = serialize_interpreter_cache(&mut m)
+        .expect("serialize VEX1")
+        .to_vec();
+    let run = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let arr = alloc_test_list(
+            &mut vm,
+            &[
+                Value::from_f64(1.25),
+                Value::from_f64(2.5),
+                Value::from_f64(3.75),
+                Value::from_f64(4.5),
+            ],
+        );
+        let rec = alloc_test_record(&mut vm, pair_tid, &[arr, Value::from_f64(0.5)]);
+        let v = vm
+            .execute_function_with_args(FunctionId(1), &[rec, Value::from_f64(2.0)])
+            .expect("scaled_sum");
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (v.as_f64(), exits)
+    };
+    let (t0, _) = run(JitPolicy::Disabled);
+    let (jit, exits) = run(JitPolicy::AllowNative);
+    assert_eq!(jit.to_bits(), t0.to_bits());
+    assert_eq!(jit, 25.0);
+    assert_eq!(exits, expected_frame_exits(false));
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn view_forwarding_native_calls_density7_parity_and_negative_controls() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::Value;
+
+    let src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn f_abs(x: Float) -> Float {
+    @intrinsic("fabs", x)
+}
+
+fn f_sqrt(x: Float) -> Float {
+    @intrinsic("sqrt_f64", x)
+}
+
+fn eps() -> Float {
+    0.0000000001
+}
+
+implement Density7 {
+    fn trace(&self) -> Float {
+        let mut s = 0.0;
+        for i in 0..7 {
+            s = s + self.re[i * 7 + i];
+        }
+        s
+    }
+
+    fn purity(&self) -> Float {
+        let mut s = 0.0;
+        for i in 0..7 {
+            for j in 0..7 {
+                let k = i * 7 + j;
+                let a = self.re[k];
+                let b = self.im[k];
+                s = s + a * a + b * b;
+            }
+        }
+        s
+    }
+
+    fn reflexivity(&self) -> Float {
+        1.0 / (7.0 * self.purity())
+    }
+
+    fn coh_e(&self) -> Float {
+        let p = self.purity();
+        let mut diag = 0.0;
+        for i in 0..7 {
+            let a = self.re[i * 7 + i];
+            diag = diag + a * a;
+        }
+        (p - diag) / p
+    }
+
+    fn d_diff(&self) -> Float {
+        1.0 + 6.0 * self.coh_e()
+    }
+
+    fn integration_l1(&self) -> Float {
+        let mut s = 0.0;
+        for i in 0..7 {
+            for j in 0..7 {
+                if i != j {
+                    let k = i * 7 + j;
+                    let a = self.re[k];
+                    let b = self.im[k];
+                    s = s + f_sqrt(a * a + b * b);
+                }
+            }
+        }
+        s
+    }
+
+    fn is_hermitian(&self) -> Bool {
+        for i in 0..7 {
+            for j in 0..7 {
+                let k1 = i * 7 + j;
+                let k2 = j * 7 + i;
+                if f_abs(self.re[k1] - self.re[k2]) > eps() {
+                    return false;
+                }
+                if f_abs(self.im[k1] + self.im[k2]) > eps() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn bump_diag(&mut self, delta: Float) -> Float {
+        self.re[0] = self.re[0] + delta;
+        self.re[0]
+    }
+
+    fn mutate_then_read(&mut self, delta: Float) -> Float {
+        self.re[0] = self.re[0] + delta;
+        self.purity()
+    }
+
+    fn calls_mut_callee(&mut self, delta: Float) -> Float {
+        self.bump_diag(delta) + self.purity()
+    }
+}
+
+fn make_density() -> Density7 {
+    let mut re = [0.0; 49];
+    let mut im = [0.0; 49];
+    for i in 0..7 {
+        re[i * 7 + i] = 1.0 / 7.0;
+        for j in 0..7 {
+            if i < j {
+                let v = 0.01 * ((i + 1) as Float) / ((j + 2) as Float);
+                let w = 0.005 * ((j - i) as Float) / 7.0;
+                re[i * 7 + j] = v;
+                re[j * 7 + i] = v;
+                im[i * 7 + j] = w;
+                im[j * 7 + i] = 0.0 - w;
+            }
+        }
+    }
+    Density7 { re: re, im: im }
+}
+"#;
+
+    let parser = FastParser::new();
+    let ast = parser
+        .parse_module_str(src, FileId::new(0))
+        .expect("parse Density7 fixture");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("density7_view_calls"));
+    let mut module = codegen.compile_module(&ast).expect("compile Density7");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let find_fn = |suffix: &str| -> FunctionId {
+        module
+            .functions
+            .iter()
+            .find(|f| module.get_string(f.name).is_some_and(|n| n.ends_with(suffix)))
+            .map(|f| f.id)
+            .unwrap_or_else(|| panic!("missing function {suffix}"))
+    };
+
+    let make_id = find_fn("make_density");
+    let trace_id = find_fn("Density7.trace");
+    let purity_id = find_fn("Density7.purity");
+    let refl_id = find_fn("Density7.reflexivity");
+    let coh_id = find_fn("Density7.coh_e");
+    let ddiff_id = find_fn("Density7.d_diff");
+    let intl1_id = find_fn("Density7.integration_l1");
+    let herm_id = find_fn("Density7.is_hermitian");
+    let mut_read_id = find_fn("Density7.mutate_then_read");
+    let calls_mut_id = find_fn("Density7.calls_mut_callee");
+
+    // 1. Negative control: calling a writable (`&mut`) view callee MUST fail closed
+    //    so a callee deopt can never replay partial heap mutations!
+    let arc_m = Arc::new(module.clone());
+    let mut cache = JitCache::new(&arc_m, arc_m.functions.len());
+    assert!(
+        cache.get_or_compile(&arc_m, calls_mut_id).is_none(),
+        "caller invoking a writable &mut view callee must fail closed"
+    );
+
+    // 2. Positive controls on AArch64: every read-only Density7 method (including
+    //    2-level view-forwarding `d_diff -> coh_e -> purity`, `reflexivity -> purity`,
+    //    `integration_l1 -> f_sqrt`, `is_hermitian -> f_abs + eps`, AND mutable
+    //    caller `mutate_then_read(&mut self)` calling read-only `self.purity()`)
+    //    MUST compile cleanly and return natively with zero deopts and bit-exact parity!
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        for (name, fid) in [
+            ("trace", trace_id),
+            ("purity", purity_id),
+            ("reflexivity", refl_id),
+            ("coh_e", coh_id),
+            ("d_diff", ddiff_id),
+            ("integration_l1", intl1_id),
+            ("is_hermitian", herm_id),
+            ("mutate_then_read", mut_read_id),
+        ] {
+            let entry = cache
+                .get_or_compile(&arc_m, fid)
+                .unwrap_or_else(|| panic!("Density7.{name} must compile natively in baseline JIT"));
+            assert!(
+                entry.view_params().len() >= 2,
+                "Density7.{name} must have Record + derived RecordFieldArray views"
+            );
+        }
+    }
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let run_suite = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let d7 = vm.execute_function(make_id).expect("make_density");
+        let r_trace = vm.execute_function_with_args(trace_id, &[d7]).unwrap().as_f64();
+        let r_purity = vm.execute_function_with_args(purity_id, &[d7]).unwrap().as_f64();
+        let r_refl = vm.execute_function_with_args(refl_id, &[d7]).unwrap().as_f64();
+        let r_coh = vm.execute_function_with_args(coh_id, &[d7]).unwrap().as_f64();
+        let r_ddiff = vm.execute_function_with_args(ddiff_id, &[d7]).unwrap().as_f64();
+        let r_intl1 = vm.execute_function_with_args(intl1_id, &[d7]).unwrap().as_f64();
+        let r_herm = vm.execute_function_with_args(herm_id, &[d7]).unwrap().as_bool();
+        let r_mut_read = vm
+            .execute_function_with_args(mut_read_id, &[d7, Value::from_f64(0.05)])
+            .unwrap()
+            .as_f64();
+        let r_calls_mut = vm
+            .execute_function_with_args(calls_mut_id, &[d7, Value::from_f64(0.02)])
+            .unwrap()
+            .as_f64();
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (
+            (r_trace, r_purity, r_refl, r_coh, r_ddiff, r_intl1, r_herm, r_mut_read, r_calls_mut),
+            exits,
+        )
+    };
+
+    let (t0, _) = run_suite(JitPolicy::Disabled);
+    let (jit, exits) = run_suite(JitPolicy::AllowNative);
+    assert_eq!(jit.0.to_bits(), t0.0.to_bits(), "trace parity");
+    assert_eq!(jit.1.to_bits(), t0.1.to_bits(), "purity parity");
+    assert_eq!(jit.2.to_bits(), t0.2.to_bits(), "reflexivity parity");
+    assert_eq!(jit.3.to_bits(), t0.3.to_bits(), "coh_e parity");
+    assert_eq!(jit.4.to_bits(), t0.4.to_bits(), "d_diff parity");
+    assert_eq!(jit.5.to_bits(), t0.5.to_bits(), "integration_l1 parity");
+    assert_eq!(jit.6, t0.6, "is_hermitian parity");
+    assert!(jit.6, "constructed Density7 must be Hermitian");
+    assert_eq!(jit.7.to_bits(), t0.7.to_bits(), "mutate_then_read parity");
+    assert_eq!(jit.8.to_bits(), t0.8.to_bits(), "calls_mut_callee fallback parity");
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        // All 8 read-only/mut-to-ro methods returned directly from native JIT,
+        // plus calls_mut_callee ran cleanly on Tier-0 (calling native bump_diag + purity).
+        assert!(
+            exits.returned >= 8,
+            "expected >= 8 native returns, got {exits:?}"
+        );
+        assert_eq!(exits.deoptimized, 0, "expected zero deopts, got {exits:?}");
+    }
+    let _ = exits;
 }

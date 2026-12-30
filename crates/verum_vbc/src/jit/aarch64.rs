@@ -21,7 +21,7 @@
 //! - `2` = `DivisionByZero`
 //! - `3` = `DeoptToTier0`
 
-use super::verify::{ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion};
+use super::verify::{decode_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion};
 use crate::instruction::{
     BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
     UnaryIntOp,
@@ -1405,6 +1405,18 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 }
                 asm.emit_str_d(D1, regs_reg, dst.0);
             }
+            Instruction::MathExtended { sub_op, operands } => {
+                let (op, dst, src) = decode_unary_math_f64(*sub_op, operands)
+                    .expect("verified MathExtended unary f64");
+                cache.invalidate(dst.0);
+                asm.emit_ldr_d(D0, regs_reg, src.0);
+                match op {
+                    UnaryFloatOp::Abs => asm.emit_fabs_d(D1, D0),
+                    UnaryFloatOp::Sqrt => asm.emit_fsqrt_d(D1, D0),
+                    _ => unreachable!("verified MathExtended unary f64"),
+                }
+                asm.emit_str_d(D1, regs_reg, dst.0);
+            }
             Instruction::CmpF { op, dst, a, b } => {
                 asm.emit_ldr_d(D0, regs_reg, a.0);
                 asm.emit_ldr_d(D1, regs_reg, b.0);
@@ -1806,8 +1818,12 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                     let callee_slots =
                         u32::from(nc.callee_reg_count).max(u32::from(args.count)).max(1);
                     let regs_bytes = (callee_slots * 8 + 15) & !15;
-                    let frame_bytes = regs_bytes + 16; // +16 for [out_val: i64, deopt_pc: u32]
+                    let views_count = item.call_view_map.map_or(0u32, |(_, c)| u32::from(c));
+                    let views_bytes = views_count * 16;
+                    let frame_bytes = regs_bytes + 16 + views_bytes; // +16 for [out_val: i64, deopt_pc: u32]
                     let out_slot = (regs_bytes / 8) as u16;
+                    let views_off = regs_bytes + 16;
+                    let views_slot_base = (views_off / 8) as u16;
                     let sync_fuel = track_fuel && nc.callee_has_backedge;
                     if sync_fuel {
                         asm.emit_str_x(X23, X20, 0);
@@ -1815,14 +1831,38 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                     asm.emit_sub_sp_imm(frame_bytes);
                     for k in 0..u16::from(args.count) {
                         let arg_reg = args.start.0 + k;
-                        let r = cache.read_int(&mut asm, regs_reg, arg_reg, X10);
-                        asm.emit_str_x(r, SP, k);
+                        let arg_kind = item
+                            .in_slot_kinds
+                            .get(usize::from(arg_reg))
+                            .copied()
+                            .unwrap_or(ScalarSlotKind::Unknown);
+                        if matches!(
+                            arg_kind,
+                            ScalarSlotKind::ArrayView { .. } | ScalarSlotKind::RecordView { .. }
+                        ) {
+                            asm.emit_movz_x(X10, 0, 0);
+                            asm.emit_str_x(X10, SP, k);
+                        } else {
+                            let r = cache.read_int(&mut asm, regs_reg, arg_reg, X10);
+                            asm.emit_str_x(r, SP, k);
+                        }
+                    }
+                    if let Some((map, count)) = item.call_view_map {
+                        for cv in 0..u16::from(count) {
+                            let caller_v = u16::from(map[usize::from(cv)]);
+                            asm.emit_ldr_x(X10, X24, caller_v * 2);
+                            asm.emit_ldr_x(X11, X24, caller_v * 2 + 1);
+                            asm.emit_str_x(X10, SP, views_slot_base + cv * 2);
+                            asm.emit_str_x(X11, SP, views_slot_base + cv * 2 + 1);
+                        }
+                        asm.emit_add_x_sp_imm(X4, views_off);
+                    } else {
+                        asm.emit_movz_x(X4, 0, 0); // x4 = null views for pure scalar callees
                     }
                     asm.emit_add_x_sp_imm(X0, 0); // x0 = callee_regs (SP)
                     asm.emit_mov_reg(X1, X20); // x1 = fuel ptr
                     asm.emit_add_x_sp_imm(X2, regs_bytes); // x2 = &callee_out_val
                     asm.emit_add_x_sp_imm(X3, regs_bytes + 8); // x3 = &callee_deopt_pc
-                    asm.emit_movz_x(X4, 0, 0); // x4 = null views for pure scalar callees
                     asm.emit_mov_i64(X12, nc.entry_ptr as i64);
                     asm.emit_blr(X12);
                     cache.clear();

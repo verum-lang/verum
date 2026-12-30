@@ -10,13 +10,34 @@
 
 use crate::bytecode::decode_instruction;
 use crate::instruction::{
-    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
-    UnaryIntOp,
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, MathSubOpcode,
+    Reg, UnaryFloatOp, UnaryIntOp,
 };
 use crate::module::{Constant, FunctionId, VbcModule};
-use crate::typed_facts::{TypedExecutionFacts, TypedFactsError, ValueRep};
+use crate::typed_facts::{OwnershipFact, TypedExecutionFacts, TypedFactsError, ValueRep};
 use crate::types::{TypeId, TypeRef};
 use verum_common::{List, Map, Set, Text};
+
+/// Decode a pure unary f64 `MathExtended` instruction (`SqrtF64` or `AbsF64`)
+/// with exact `[dst, src]` register operands, failing closed on trailing bytes
+/// or unsupported sub-opcodes.
+pub(crate) fn decode_unary_math_f64(
+    sub_op: u8,
+    operands: &[u8],
+) -> Option<(UnaryFloatOp, Reg, Reg)> {
+    let op = match MathSubOpcode::from_byte(sub_op)? {
+        MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
+        MathSubOpcode::AbsF64 => UnaryFloatOp::Abs,
+        _ => return None,
+    };
+    let mut cursor = 0usize;
+    let dst = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+    let src = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+    if cursor != operands.len() {
+        return None;
+    }
+    Some((op, dst, src))
+}
 
 /// Maximum VBC register window admitted by the compact baseline emitter.
 /// Keeps every scaled 64-bit load/store offset (`reg * 8 <= 2040`) inside
@@ -92,6 +113,11 @@ pub struct VerifiedNativeCall {
     /// Conservative upper bound on logical VBC instructions executed by one
     /// backedge-free segment of this callee (including transitive callees).
     pub callee_max_segment_steps: u64,
+    /// Read-only borrowed views (direct params followed by derived
+    /// `RecordFieldArray` views) expected by this callee (`0..=MAX_JIT_VIEWS`).
+    pub callee_view_params: [Option<VerifiedArrayViewParam>; MAX_JIT_VIEWS],
+    /// Number of valid entries in `callee_view_params`.
+    pub callee_view_count: u8,
 }
 
 /// Outcome of attempting to resolve a direct scalar callee during verification.
@@ -126,8 +152,11 @@ pub struct VerifiedInstruction {
     /// (`STATUS_DEOPT_TO_TIER0`) at exact `self.pc` so Tier-0 executes it
     /// losslessly (e.g. trailing `DebugPrint` after a verified scalar loop).
     pub deopt_to_tier0: bool,
-    /// Verified direct pure-scalar native callee for `Instruction::Call`.
+    /// Verified direct pure-scalar or read-only-view native callee for `Instruction::Call`.
     pub native_callee: Option<VerifiedNativeCall>,
+    /// For a view-forwarding `Instruction::Call`: maps each callee view index
+    /// (`0..count`) to the caller's `view_params` index (`0..MAX_JIT_VIEWS`).
+    pub call_view_map: Option<([u8; MAX_JIT_VIEWS], u8)>,
     /// Verified field kind for `Instruction::GetF` / `Instruction::SetF`
     /// (`Float`, `Int`, `Bool`, or derived `ArrayView`).
     pub resolved_field_kind: Option<ScalarSlotKind>,
@@ -846,6 +875,20 @@ pub fn verify_scalar_region_with_callees(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
             }
+            Instruction::MathExtended { sub_op, operands } => {
+                if let Some((_, dst, src)) = decode_unary_math_f64(*sub_op, operands) {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, src)?;
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("MathExtended sub_op=0x{sub_op:02x}").into(),
+                    });
+                }
+            }
             Instruction::Bitwise { op, dst, a, b } => {
                 match op {
                     BitwiseOp::And
@@ -908,10 +951,15 @@ pub fn verify_scalar_region_with_callees(
                 let callee_id = FunctionId(*callee_raw);
                 let resolution = if callee_id != func_id
                     && facts.get(callee_id).is_some_and(|cf| {
-                        cf.pure_no_alloc
-                            && cf.param_reps.len() == usize::from(args.count)
-                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                        cf.param_reps.len() == usize::from(args.count)
                             && is_scalar_rep(cf.return_rep)
+                            && ((cf.pure_no_alloc
+                                && cf.param_reps.iter().all(|&r| is_scalar_rep(r)))
+                                || (has_views
+                                    && cf
+                                        .param_ownership
+                                        .iter()
+                                        .any(|&o| o == OwnershipFact::Borrowed)))
                     }) {
                     resolve_callee(callee_id)
                 } else {
@@ -1015,6 +1063,7 @@ pub fn verify_scalar_region_with_callees(
             const_bits,
             deopt_to_tier0,
             native_callee,
+            call_view_map: None,
             resolved_field_kind: None,
             in_slot_kinds: List::new(),
         });
@@ -1119,6 +1168,7 @@ pub fn verify_scalar_region_with_callees(
         }
     };
     let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = vec![None; n_instr];
+    let mut resolved_call_view_maps: Vec<Option<([u8; MAX_JIT_VIEWS], u8)>> = vec![None; n_instr];
 
     let mut worklist: Vec<usize> = if n_instr > 0 { vec![0] } else { Vec::new() };
     let mut in_worklist: Vec<bool> = vec![false; n_instr];
@@ -1519,6 +1569,13 @@ pub fn verify_scalar_region_with_callees(
                 require_read(pc, &out, *src, ScalarSlotKind::Float)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
+            Instruction::MathExtended { sub_op, operands } => {
+                let (_, dst, src) = decode_unary_math_f64(*sub_op, operands)
+                    .expect("verified MathExtended unary f64");
+                check_not_view_param(pc, dst)?;
+                require_read(pc, &out, src, ScalarSlotKind::Float)?;
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
             Instruction::Bitwise { op, dst, a, b } => {
                 check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Int)?;
@@ -1547,9 +1604,214 @@ pub fn verify_scalar_region_with_callees(
                 check_not_view_param(pc, *dst)?;
                 let nc = item.native_callee.expect("verified native callee");
                 let cf = facts.get(FunctionId(*callee_raw)).expect("callee fact");
-                for (k, &rep) in cf.param_reps.iter().enumerate() {
-                    let arg_reg = crate::instruction::Reg(args.start.0 + k as u16);
-                    require_read(pc, &out, arg_reg, rep_to_slot_kind(rep))?;
+                let cv_count = usize::from(nc.callee_view_count);
+                if cv_count == 0 {
+                    for (k, &rep) in cf.param_reps.iter().enumerate() {
+                        let arg_reg = crate::instruction::Reg(args.start.0 + k as u16);
+                        require_read(pc, &out, arg_reg, rep_to_slot_kind(rep))?;
+                    }
+                } else {
+                    let mut map = [0u8; MAX_JIT_VIEWS];
+                    let mut mapped = [false; MAX_JIT_VIEWS];
+                    for (k, &rep) in cf.param_reps.iter().enumerate() {
+                        let arg_reg = crate::instruction::Reg(args.start.0 + k as u16);
+                        let direct_cv = nc.callee_view_params[..cv_count]
+                            .iter()
+                            .flatten()
+                            .find(|vp| {
+                                !matches!(vp.kind, ViewKind::RecordFieldArray { .. })
+                                    && usize::from(vp.param_idx) == k
+                            })
+                            .copied();
+                        let Some(cvp) = direct_cv else {
+                            if !is_scalar_rep(rep) {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "Call arg {k} to FunctionId({callee_raw}) is neither scalar nor verified view"
+                                    )
+                                    .into(),
+                                });
+                            }
+                            require_read(pc, &out, arg_reg, rep_to_slot_kind(rep))?;
+                            continue;
+                        };
+                        if cvp.writable {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: format!(
+                                    "native Call rejected writable view callee FunctionId({callee_raw})"
+                                )
+                                .into(),
+                            });
+                        }
+                        let cv_slot = usize::from(cvp.view_idx);
+                        if cv_slot >= cv_count {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "callee view index out of range".into(),
+                            });
+                        }
+                        let caller_slot_kind = out[usize::from(arg_reg.0)];
+                        let caller_v = match (cvp.kind, caller_slot_kind) {
+                            (
+                                ViewKind::Record {
+                                    type_id,
+                                    field_count,
+                                },
+                                ScalarSlotKind::RecordView {
+                                    view_idx: caller_v,
+                                    type_id: c_tid,
+                                    field_count: c_fc,
+                                    ..
+                                },
+                            ) if c_tid == type_id && c_fc == field_count => caller_v,
+                            (
+                                ViewKind::List { elem },
+                                ScalarSlotKind::ArrayView {
+                                    view_idx: caller_v,
+                                    elem: c_elem,
+                                    ..
+                                },
+                            ) if c_elem == elem
+                                && matches!(
+                                    view_params.get(usize::from(caller_v)).map(|vp| vp.kind),
+                                    Some(
+                                        ViewKind::List { .. }
+                                            | ViewKind::RecordFieldArray { fixed_len: None, .. }
+                                    )
+                                ) =>
+                            {
+                                caller_v
+                            }
+                            (
+                                ViewKind::FixedArray { elem, length },
+                                ScalarSlotKind::ArrayView {
+                                    view_idx: caller_v,
+                                    elem: c_elem,
+                                    ..
+                                },
+                            ) if c_elem == elem
+                                && matches!(
+                                    view_params.get(usize::from(caller_v)).map(|vp| vp.kind),
+                                    Some(ViewKind::FixedArray { length: cl, .. })
+                                        | Some(ViewKind::RecordFieldArray {
+                                            fixed_len: Some(cl),
+                                            ..
+                                        }) if cl == length
+                                ) =>
+                            {
+                                caller_v
+                            }
+                            _ => {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "Call view arg {k} r{} ({caller_slot_kind:?}) does not match callee view {:?}",
+                                        arg_reg.0, cvp.kind
+                                    )
+                                    .into(),
+                                });
+                            }
+                        };
+                        map[cv_slot] = caller_v;
+                        mapped[cv_slot] = true;
+                    }
+                    // Map or auto-derive every child `RecordFieldArray` view needed by callee.
+                    for cv in 0..cv_count {
+                        if mapped[cv] {
+                            continue;
+                        }
+                        let Some(cvp) = nc.callee_view_params[cv] else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "missing callee view descriptor".into(),
+                            });
+                        };
+                        if cvp.writable {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "native Call rejected writable derived view callee".into(),
+                            });
+                        }
+                        let ViewKind::RecordFieldArray {
+                            owner_view_idx,
+                            field_idx,
+                            elem,
+                            fixed_len,
+                        } = cvp.kind
+                        else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "unmapped direct callee view parameter".into(),
+                            });
+                        };
+                        let parent_cv = usize::from(owner_view_idx);
+                        if parent_cv >= cv || !mapped[parent_cv] {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "derived callee view precedes mapped parent record".into(),
+                            });
+                        }
+                        let caller_owner_v = map[parent_cv];
+                        let Some(caller_parent) =
+                            view_params.get(usize::from(caller_owner_v)).copied()
+                        else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "caller parent view index out of range".into(),
+                            });
+                        };
+                        if !matches!(caller_parent.kind, ViewKind::Record { .. }) {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: "derived callee view parent is not a caller Record view"
+                                    .into(),
+                            });
+                        }
+                        let desired_kind = ViewKind::RecordFieldArray {
+                            owner_view_idx: caller_owner_v,
+                            field_idx,
+                            elem,
+                            fixed_len,
+                        };
+                        let caller_derived_v = if let Some(existing) =
+                            view_params.iter().find(|vp| vp.kind == desired_kind)
+                        {
+                            existing.view_idx
+                        } else {
+                            if view_params.len() >= MAX_JIT_VIEWS {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "call-derived record-field views exceed limit {MAX_JIT_VIEWS}"
+                                    )
+                                    .into(),
+                                });
+                            }
+                            let next_idx = view_params.len() as u8;
+                            view_params.push(VerifiedArrayViewParam {
+                                param_idx: caller_parent.param_idx,
+                                view_idx: next_idx,
+                                kind: desired_kind,
+                                writable: false,
+                            });
+                            next_idx
+                        };
+                        map[cv] = caller_derived_v;
+                        mapped[cv] = true;
+                    }
+                    let entry_map = (map, nc.callee_view_count);
+                    if let Some(prev) = resolved_call_view_maps[idx]
+                        && prev != entry_map
+                    {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: "Call resolved conflicting view mappings across CFG paths"
+                                .into(),
+                        });
+                    }
+                    resolved_call_view_maps[idx] = Some(entry_map);
                 }
                 out[usize::from(dst.0)] = nc.callee_return_kind;
             }
@@ -1629,6 +1891,7 @@ pub fn verify_scalar_region_with_callees(
     for (idx, item) in instructions.iter_mut().enumerate() {
         item.in_slot_kinds = states[idx].clone();
         item.resolved_field_kind = resolved_field_kinds[idx];
+        item.call_view_map = resolved_call_view_maps[idx];
         if visited[idx] {
             for r in 0..n_regs {
                 summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);

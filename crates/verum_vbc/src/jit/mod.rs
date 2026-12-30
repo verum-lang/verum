@@ -623,8 +623,20 @@ impl JitCache {
         }
         match &self.slots[idx] {
             JitSlot::Compiled(entry) => {
-                if entry.has_deopt_ops || entry.returns_unit || !entry.view_params.is_empty() {
+                // Only pure-scalar or strictly read-only view callees may be
+                // invoked directly from native callers: a callee deopt resumes
+                // at the caller's `Call` PC, which is observationally exact
+                // only when the callee performs zero heap writes.
+                if entry.has_deopt_ops
+                    || entry.returns_unit
+                    || entry.view_params.len() > MAX_JIT_VIEWS
+                    || entry.view_params.iter().any(|vp| vp.writable)
+                {
                     return CalleeResolution::Unavailable;
+                }
+                let mut callee_view_params = [None; MAX_JIT_VIEWS];
+                for (i, &vp) in entry.view_params.iter().enumerate() {
+                    callee_view_params[i] = Some(vp);
                 }
                 CalleeResolution::Native(VerifiedNativeCall {
                     entry_ptr: entry.entry_ptr(),
@@ -633,6 +645,8 @@ impl JitCache {
                     callee_return_kind: entry.return_slot_kind(),
                     callee_has_backedge: entry.has_backedge(),
                     callee_max_segment_steps: entry.max_segment_steps,
+                    callee_view_params,
+                    callee_view_count: entry.view_params.len() as u8,
                 })
             }
             _ => CalleeResolution::Unavailable,
@@ -795,6 +809,14 @@ pub(crate) fn try_execute_live_frame(
         return Ok(LiveJitStep::Skipped);
     };
     if frame.operand_end != u32::MAX {
+        return Ok(LiveJitStep::Skipped);
+    }
+    // Fail closed whenever reverse/Hessian autodiff taping is active so every
+    // scalar arithmetic and math op records onto the live VM tape.
+    if state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+    {
         return Ok(LiveJitStep::Skipped);
     }
     let reg_base = frame.reg_base;

@@ -450,7 +450,7 @@ impl TypedExecutionFacts {
                 || desc.closure_capture_count.is_some()
                 || desc.is_generator
                 || !desc.contexts.is_empty()
-                || desc.intrinsic_name.is_some()
+                || desc.requires_intrinsic_implementation()
             {
                 continue;
             }
@@ -498,6 +498,8 @@ impl TypedExecutionFacts {
                     | Instruction::JmpCmp { .. }
                     | Instruction::Ret { .. }
                     | Instruction::RetV => {}
+                    Instruction::MathExtended { sub_op, operands }
+                        if crate::jit::verify::decode_unary_math_f64(*sub_op, operands).is_some() => {}
                     Instruction::BinaryI { op, .. } => {
                         if matches!(op, BinaryIntOp::Div | BinaryIntOp::Mod) {
                             throws = true;

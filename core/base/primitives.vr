@@ -1071,7 +1071,7 @@ implement Float {
     /// `abs(NaN) == NaN`, `abs(±Inf) == +Inf`) via the `fabs` VBC/LLVM intrinsic.
     @inline(always)
     public fn abs(self) -> Float {
-        fabs(self)
+        @intrinsic("fabs", self)
     }
 
     /// Convert to integer (truncates toward zero).
@@ -1083,7 +1083,7 @@ implement Float {
     /// Square root.
     @inline(always)
     public fn sqrt(self) -> Float {
-        sqrt(self)
+        @intrinsic("sqrt_f64", self)
     }
 
     /// Cube root.
