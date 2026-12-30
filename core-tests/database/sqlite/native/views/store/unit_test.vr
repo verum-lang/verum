@@ -1,0 +1,68 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, views, store
+// @description: Unit tests for views/store (ViewStore add/duplicate/if_not_exists/lookup/drop_named/names)
+
+mount core.base.{Text, Maybe, Bool, Result};
+mount core.database.sqlite.native.views.spec.{view_def_new};
+mount core.database.sqlite.native.views.store.{
+    ViewStoreError, VseDuplicateName, VseNotFound, view_store_new,
+};
+
+@test
+fn test_view_store_add_duplicate_and_if_not_exists() {
+    let mut store = view_store_new();
+    assert_eq(store.count(), 0);
+
+    let v1 = view_def_new("v_users".clone(), "SELECT id FROM users".clone());
+    assert(store.add(v1, false) is Result.Ok(_));
+    assert_eq(store.count(), 1);
+
+    // Duplicate rejected when if_not_exists == false
+    let v1_dup = view_def_new("v_users".clone(), "SELECT * FROM users".clone());
+    match store.add(v1_dup, false) {
+        Result.Err(e) => assert(e == VseDuplicateName),
+        Result.Ok(_)  => assert(false),
+    }
+    assert_eq(store.count(), 1);
+
+    // Duplicate ignored when if_not_exists == true
+    let v1_again = view_def_new("v_users".clone(), "SELECT * FROM users".clone());
+    assert(store.add(v1_again, true) is Result.Ok(_));
+    assert_eq(store.count(), 1);
+
+    assert(VseDuplicateName != VseNotFound);
+}
+
+@test
+fn test_view_store_lookup_names_and_drop() {
+    let mut store = view_store_new();
+    let mut v_temp = view_def_new("v_recent".clone(), "SELECT id FROM events".clone());
+    v_temp.set_temp(true);
+    let v_perm = view_def_new("v_totals".clone(), "SELECT sum(amount) FROM orders".clone());
+
+    assert(store.add(v_temp, false) is Result.Ok(_));
+    assert(store.add(v_perm, false) is Result.Ok(_));
+    assert_eq(store.count(), 2);
+
+    let names = store.names();
+    assert_eq(names.len(), 2);
+    assert_eq(names[0], "v_recent".clone());
+    assert_eq(names[1], "v_totals".clone());
+
+    let k_recent = "v_recent".clone();
+    let k_missing = "v_unknown".clone();
+    match store.lookup(&k_recent) {
+        Maybe.Some(def) => assert(def.is_temp()),
+        Maybe.None      => assert(false),
+    }
+    assert(store.lookup(&k_missing) is Maybe.None);
+
+    // Drop existing and non-existing views
+    assert(store.drop_named(&k_recent));
+    assert(!store.drop_named(&k_recent));
+    assert(!store.drop_named(&k_missing));
+    assert_eq(store.count(), 1);
+    assert(store.lookup(&k_recent) is Maybe.None);
+}

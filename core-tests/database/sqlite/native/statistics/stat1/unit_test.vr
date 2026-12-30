@@ -1,0 +1,77 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, statistics, stat1
+// @description: Unit tests for statistics/stat1 (Stat1Row distinct_keys, uniqueness, Stat1Table lookup)
+
+mount core.base.{Text, Bool, Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.statistics.stat1.{
+    stat1_row, stat1_table_new,
+};
+
+@test
+fn test_stat1_row_distinct_keys_and_unique_prefix() {
+    let mut dups: List<Int64> = List.new();
+    dups.push(5_i64);
+    dups.push(1_i64);
+    let r = stat1_row(
+        "orders".clone(),
+        Maybe.Some("idx_orders_cust_id".clone()),
+        1000_i64,
+        dups,
+    );
+
+    assert_eq(r.distinct_keys(1), 200_i64);
+    assert_eq(r.distinct_keys(2), 1000_i64);
+    assert_eq(r.distinct_keys(0), 1000_i64);
+    assert_eq(r.distinct_keys(3), 1000_i64);
+
+    assert(!r.is_unique_prefix(0));
+    assert(!r.is_unique_prefix(1));
+    assert(r.is_unique_prefix(2));
+    assert(!r.is_unique_prefix(3));
+
+    // Zero or negative avg_dup falls back safely to total_rows.
+    let mut zero_dups: List<Int64> = List.new();
+    zero_dups.push(0_i64);
+    let rz = stat1_row("t".clone(), Maybe.None, 50_i64, zero_dups);
+    assert_eq(rz.distinct_keys(1), 50_i64);
+    assert(!rz.is_unique_prefix(1));
+}
+
+@test
+fn test_stat1_table_add_and_lookup() {
+    let mut tbl = stat1_table_new();
+    assert_eq(tbl.len(), 0);
+
+    let r_table = stat1_row("users".clone(), Maybe.None, 420_i64, List.new());
+    let mut idx_dups: List<Int64> = List.new();
+    idx_dups.push(2_i64);
+    let r_idx = stat1_row(
+        "users".clone(),
+        Maybe.Some("idx_users_city".clone()),
+        420_i64,
+        idx_dups,
+    );
+    tbl.add(r_table);
+    tbl.add(r_idx);
+    assert_eq(tbl.len(), 2);
+
+    let t_users = "users".clone();
+    let t_missing = "orders".clone();
+    let i_city = "idx_users_city".clone();
+    let i_missing = "idx_none".clone();
+
+    match tbl.lookup_table(&t_users) {
+        Maybe.Some(n) => assert_eq(n, 420_i64),
+        Maybe.None    => assert(false),
+    }
+    assert(tbl.lookup_table(&t_missing) is Maybe.None);
+
+    match tbl.lookup_index(&i_city) {
+        Maybe.Some(n) => assert_eq(n, 420_i64),
+        Maybe.None    => assert(false),
+    }
+    assert(tbl.lookup_index(&i_missing) is Maybe.None);
+}

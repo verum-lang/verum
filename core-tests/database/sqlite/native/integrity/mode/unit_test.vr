@@ -1,0 +1,64 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, integrity, mode
+// @description: Unit tests for integrity/mode (CheckMode names and applies filtering predicate)
+
+mount core.database.sqlite.native.integrity.error.{
+    IePageNotFound, IeUnorderedKeys, IeCellSizeViolation,
+    IePayloadCrcMismatch, IeOrphanFkRow, IeIndexMissingRow,
+};
+mount core.database.sqlite.native.integrity.mode.{
+    CheckMode, CmIntegrity, CmQuick, CmForeignKey, CmCellSize,
+    check_mode_name, applies,
+};
+
+@test
+fn test_check_mode_names() {
+    let m_i = CmIntegrity;
+    let m_q = CmQuick;
+    let m_f = CmForeignKey;
+    let m_c = CmCellSize;
+    assert_eq(check_mode_name(&m_i), "integrity_check".clone());
+    assert_eq(check_mode_name(&m_q), "quick_check".clone());
+    assert_eq(check_mode_name(&m_f), "foreign_key_check".clone());
+    assert_eq(check_mode_name(&m_c), "cell_size_check".clone());
+}
+
+@test
+fn test_check_mode_applies_filters() {
+    let e_struct = IePageNotFound(2);
+    let e_btree = IeUnorderedKeys(2, 0);
+    let e_cell = IeCellSizeViolation(2, 1, 5000);
+    let e_rec = IePayloadCrcMismatch(9_i64);
+    let e_fk = IeOrphanFkRow("orders".clone(), 1_i64, "users".clone());
+    let e_idx = IeIndexMissingRow("idx_a".clone(), 3_i64);
+
+    let m_full = CmIntegrity;
+    assert(applies(&m_full, &e_struct));
+    assert(applies(&m_full, &e_btree));
+    assert(applies(&m_full, &e_cell));
+    assert(applies(&m_full, &e_rec));
+    assert(applies(&m_full, &e_fk));
+    assert(applies(&m_full, &e_idx));
+
+    let m_quick = CmQuick;
+    assert(applies(&m_quick, &e_struct));
+    assert(applies(&m_quick, &e_btree));
+    assert(applies(&m_quick, &e_cell));
+    assert(!applies(&m_quick, &e_rec));
+    assert(!applies(&m_quick, &e_fk));
+    assert(!applies(&m_quick, &e_idx));
+
+    let m_fk = CmForeignKey;
+    assert(!applies(&m_fk, &e_struct));
+    assert(!applies(&m_fk, &e_btree));
+    assert(applies(&m_fk, &e_fk));
+    assert(!applies(&m_fk, &e_idx));
+
+    let m_cell = CmCellSize;
+    assert(!applies(&m_cell, &e_struct));
+    assert(!applies(&m_cell, &e_btree));
+    assert(applies(&m_cell, &e_cell));
+    assert(!applies(&m_cell, &e_fk));
+}

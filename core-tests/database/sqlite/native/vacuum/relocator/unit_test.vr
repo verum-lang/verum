@@ -1,0 +1,53 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, vacuum, relocator
+// @description: Unit tests for vacuum/relocator (Relocator record overwrite, drop deduplication, lookup, apply_to_pointer)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.vacuum.relocator.{relocator_new};
+
+@test
+fn test_relocator_record_overwrite_and_lookup() {
+    let mut rel = relocator_new();
+    assert_eq(rel.entry_count(), 0);
+    assert_eq(rel.survivor_count(), 0);
+    assert_eq(rel.dropped_count(), 0);
+    assert(rel.lookup(5) is Maybe.None);
+
+    rel.record(5, 2);
+    rel.record(9, 3);
+    assert_eq(rel.entry_count(), 2);
+    assert_eq(rel.survivor_count(), 2);
+
+    match rel.lookup(5) {
+        Maybe.Some(d) => assert_eq(d, 2),
+        Maybe.None    => assert(false),
+    }
+
+    // Re-recording the same src overwrites in place
+    rel.record(5, 1);
+    assert_eq(rel.entry_count(), 2);
+    match rel.lookup(5) {
+        Maybe.Some(d) => assert_eq(d, 1),
+        Maybe.None    => assert(false),
+    }
+}
+
+@test
+fn test_relocator_drop_and_apply_to_pointer() {
+    let mut rel = relocator_new();
+    rel.record(4, 1);
+    rel.record(8, 2);
+    rel.drop_page(6);
+    rel.drop_page(6); // idempotent deduplication
+    assert_eq(rel.dropped_count(), 1);
+    assert(rel.is_dropped(6));
+    assert(!rel.is_dropped(4));
+
+    assert_eq(rel.apply_to_pointer(0), 0);
+    assert_eq(rel.apply_to_pointer(6), 0);
+    assert_eq(rel.apply_to_pointer(4), 1);
+    assert_eq(rel.apply_to_pointer(8), 2);
+    assert_eq(rel.apply_to_pointer(99), 99);
+}

@@ -1,0 +1,66 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, differential, result
+// @description: Unit tests for differential/result (RunStatus, DifferentialResultRow, SideEffect, RunResult builders)
+
+mount core.base.{Text, Bool};
+mount core.collections.List;
+mount core.database.sqlite.native.export.value.{
+    ExportValue, EvNull, EvInteger, EvReal, EvText, EvBlob,
+};
+mount core.database.sqlite.native.differential.result.{
+    RunStatus, RsOk, RsError, RsTimeout, RsCrash, status_name,
+    result_row, pragma_state, side_effect, side_effect_zero, run_result,
+};
+
+@test
+fn test_run_status_names() {
+    let s_ok = RsOk;
+    let s_err = RsError("constraint".clone());
+    let s_to = RsTimeout;
+    let s_crash = RsCrash("sigsegv".clone());
+    assert_eq(status_name(&s_ok), "ok".clone());
+    assert_eq(status_name(&s_err), "error".clone());
+    assert_eq(status_name(&s_to), "timeout".clone());
+    assert_eq(status_name(&s_crash), "crash".clone());
+}
+
+@test
+fn test_result_row_arity_and_run_result_builders() {
+    let mut vals1: List<ExportValue> = List.new();
+    vals1.push(EvInteger(42_i64));
+    vals1.push(EvText("alice".clone()));
+    vals1.push(EvNull);
+    let r1 = result_row(vals1);
+    assert_eq(r1.arity(), 3);
+
+    let mut vals2: List<ExportValue> = List.new();
+    vals2.push(EvReal(3.5 as Float64));
+    let mut blob: List<Byte> = List.new();
+    blob.push(1 as Byte);
+    vals2.push(EvBlob(blob));
+    let r2 = result_row(vals2);
+    assert_eq(r2.arity(), 2);
+
+    let empty_row = result_row(List.new());
+    assert_eq(empty_row.arity(), 0);
+
+    let mut rows = List.new();
+    rows.push(r1);
+    rows.push(r2);
+
+    let mut pragmas = List.new();
+    pragmas.push(pragma_state("foreign_keys".clone(), "1".clone()));
+    let eff = side_effect(2_i64, 10_i64, pragmas);
+    let _zero = side_effect_zero();
+
+    let res = run_result("loom".clone(), RsOk)
+        .with_rows(rows)
+        .with_effects(eff)
+        .with_elapsed(12500_i64);
+    assert_eq(res.row_count(), 2);
+
+    let empty_res = run_result("c-sqlite".clone(), RsTimeout);
+    assert_eq(empty_res.row_count(), 0);
+}

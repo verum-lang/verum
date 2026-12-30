@@ -1,0 +1,88 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, vacuum, engine
+// @description: Unit tests for vacuum/engine (full VACUUM state machine, relocation rewriting, empty and failure paths)
+
+mount core.collections.List;
+mount core.database.sqlite.native.vacuum.mode.{AvNone, AvFull};
+mount core.database.sqlite.native.vacuum.engine.{
+    phase_name, engine_new,
+};
+
+@test
+fn test_vacuum_engine_full_lifecycle_and_pointer_rewriting() {
+    let mut eng = engine_new(AvFull);
+    let p0 = eng.current_phase();
+    assert_eq(phase_name(&p0), "init".clone());
+    assert(!eng.is_terminal());
+
+    // Init -> Counting; staying in Counting until inventory is supplied
+    let p1 = eng.step();
+    assert_eq(phase_name(&p1), "counting".clone());
+    let p1b = eng.step();
+    assert_eq(phase_name(&p1b), "counting".clone());
+
+    // 10 source pages total, 3 alive (pages 2, 5, 9) -> densely packed into dst pages 1, 2, 3
+    let mut alive: List<Int> = List.new();
+    alive.push(2);
+    alive.push(5);
+    alive.push(9);
+    eng.supply_page_inventory(10, alive);
+    assert_eq(eng.reclaimed_pages(), 7);
+    let pc0 = eng.current_phase();
+    assert_eq(phase_name(&pc0), "copying".clone());
+
+    // 3 copy steps -> transitions to rewriting(1)
+    let pc1 = eng.step();
+    assert_eq(phase_name(&pc1), "copying".clone());
+    let pc2 = eng.step();
+    assert_eq(phase_name(&pc2), "copying".clone());
+    let pr1 = eng.step();
+    assert_eq(phase_name(&pr1), "rewriting".clone());
+    assert_eq(eng.rebuilt_page_count(), 3);
+
+    // Relocation map applied to pointers
+    assert_eq(eng.rewrite_pointer(2), 1);
+    assert_eq(eng.rewrite_pointer(5), 2);
+    assert_eq(eng.rewrite_pointer(9), 3);
+    assert_eq(eng.rewrite_pointer(0), 0);
+
+    // 3 rewrite steps -> swapping -> done
+    let pr2 = eng.step();
+    assert_eq(phase_name(&pr2), "rewriting".clone());
+    let pr3 = eng.step();
+    assert_eq(phase_name(&pr3), "rewriting".clone());
+    let ps = eng.step();
+    assert_eq(phase_name(&ps), "swapping".clone());
+    let pd = eng.step();
+    assert_eq(phase_name(&pd), "done".clone());
+    assert(eng.is_terminal());
+
+    // Sticky done
+    let pd2 = eng.step();
+    assert_eq(phase_name(&pd2), "done".clone());
+}
+
+@test
+fn test_vacuum_engine_empty_inventory_and_failure() {
+    let mut empty_eng = engine_new(AvNone);
+    let _ = empty_eng.step();
+    empty_eng.supply_page_inventory(4, List.new());
+    let ps = empty_eng.current_phase();
+    assert_eq(phase_name(&ps), "swapping".clone());
+    assert_eq(empty_eng.reclaimed_pages(), 4);
+    assert_eq(empty_eng.rebuilt_page_count(), 0);
+    let pd = empty_eng.step();
+    assert_eq(phase_name(&pd), "done".clone());
+    assert(empty_eng.is_terminal());
+
+    let mut failing = engine_new(AvNone);
+    let _ = failing.step();
+    failing.fail("disk full".clone());
+    assert(failing.is_terminal());
+    let pf = failing.current_phase();
+    assert_eq(phase_name(&pf), "failed".clone());
+    let pf2 = failing.step();
+    assert_eq(phase_name(&pf2), "failed".clone());
+}

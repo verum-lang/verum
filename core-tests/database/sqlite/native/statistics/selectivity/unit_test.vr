@@ -1,0 +1,89 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, statistics, selectivity
+// @description: Unit tests for statistics/selectivity (clamping, stat1/stat4 estimators, AND/OR combination)
+
+mount core.base.{Text, Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.statistics.stat1.{stat1_row};
+mount core.database.sqlite.native.statistics.histogram.{
+    SampleKey, sample_key, bucket, stat4_histogram,
+};
+mount core.database.sqlite.native.statistics.selectivity.{
+    PredicateShape, PsEquality, PsRange, PsLessThan, PsIsNotNull, PsLike,
+    selectivity, estimate_with_stat1, estimate_with_stat4, combine_and, combine_or,
+};
+
+fn key1(b: Int) -> SampleKey {
+    let mut v: List<Byte> = List.new();
+    v.push(b as Byte);
+    sample_key(v)
+}
+
+@test
+fn test_selectivity_clamping_and_combinators() {
+    let low = selectivity(-0.5 as Float64);
+    let high = selectivity(2.5 as Float64);
+    let half = selectivity(0.5 as Float64);
+    let fifth = selectivity(0.2 as Float64);
+
+    assert_eq(low.estimate_rows(1000_i64), 0_i64);
+    assert_eq(high.estimate_rows(1000_i64), 1000_i64);
+    assert_eq(half.estimate_rows(1000_i64), 500_i64);
+
+    // 0.5 AND 0.2 = 0.1 -> 100 rows of 1000
+    let and_s = combine_and(half, fifth);
+    assert_eq(and_s.estimate_rows(1000_i64), 100_i64);
+
+    // 0.5 OR 0.2 = 0.5 + 0.2 - 0.1 = 0.6 -> 600 rows of 1000
+    let or_s = combine_or(selectivity(0.5 as Float64), selectivity(0.2 as Float64));
+    assert_eq(or_s.estimate_rows(1000_i64), 600_i64);
+}
+
+@test
+fn test_estimate_with_stat1_all_predicates() {
+    // 1000 rows, avg_dup = 10 -> 100 distinct keys -> equality selectivity 0.01 -> 10 rows
+    let mut dups: List<Int64> = List.new();
+    dups.push(10_i64);
+    let st = stat1_row("items".clone(), Maybe.Some("idx_cat".clone()), 1000_i64, dups);
+
+    let p_eq = PsEquality(key1(1));
+    let p_rng = PsRange(key1(1), key1(5));
+    let p_lt = PsLessThan(key1(5));
+    let p_nn = PsIsNotNull;
+    let p_like = PsLike;
+
+    assert_eq(estimate_with_stat1(&p_eq, &st, 1).estimate_rows(1000_i64), 10_i64);
+    assert_eq(estimate_with_stat1(&p_rng, &st, 1).estimate_rows(1000_i64), 250_i64);
+    assert_eq(estimate_with_stat1(&p_lt, &st, 1).estimate_rows(1000_i64), 333_i64);
+    assert_eq(estimate_with_stat1(&p_nn, &st, 1).estimate_rows(1000_i64), 950_i64);
+    assert_eq(estimate_with_stat1(&p_like, &st, 1).estimate_rows(1000_i64), 100_i64);
+
+    // Empty table -> selectivity 1.0
+    let empty_st = stat1_row("empty".clone(), Maybe.None, 0_i64, List.new());
+    assert_eq(estimate_with_stat1(&p_eq, &empty_st, 1).estimate_rows(100_i64), 100_i64);
+}
+
+@test
+fn test_estimate_with_stat4_histogram() {
+    let mut buckets = List.new();
+    buckets.push(bucket(key1(10), 100_i64, 50_i64));
+    buckets.push(bucket(key1(50), 600_i64, 200_i64));
+    let h = stat4_histogram(buckets, 1000_i64);
+
+    let p_eq = PsEquality(key1(50));
+    let p_rng = PsRange(key1(10), key1(50));
+    let p_lt = PsLessThan(key1(50));
+    let p_nn = PsIsNotNull;
+    let p_like = PsLike;
+
+    assert_eq(estimate_with_stat4(&p_eq, &h).estimate_rows(1000_i64), 200_i64);
+    assert_eq(estimate_with_stat4(&p_rng, &h).estimate_rows(1000_i64), 500_i64);
+    assert_eq(estimate_with_stat4(&p_lt, &h).estimate_rows(1000_i64), 600_i64);
+    assert_eq(estimate_with_stat4(&p_nn, &h).estimate_rows(1000_i64), 950_i64);
+    assert_eq(estimate_with_stat4(&p_like, &h).estimate_rows(1000_i64), 100_i64);
+
+    let empty_h = stat4_histogram(List.new(), 0_i64);
+    assert_eq(estimate_with_stat4(&p_eq, &empty_h).estimate_rows(100_i64), 100_i64);
+}

@@ -1,0 +1,82 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, integrity, engine
+// @description: Unit tests for integrity/engine (full vs quick phase progression, mode-gated record, failure)
+
+mount core.database.sqlite.native.integrity.error.{
+    IePageNotFound, IePayloadCrcMismatch, IeOrphanFkRow,
+};
+mount core.database.sqlite.native.integrity.mode.{CmIntegrity, CmQuick};
+mount core.database.sqlite.native.integrity.engine.{
+    engine_phase_name, engine_new,
+};
+
+@test
+fn test_integrity_engine_full_mode_walks_all_phases() {
+    let mut eng = engine_new(CmIntegrity);
+    let p0 = eng.current_phase();
+    assert_eq(engine_phase_name(&p0), "init".clone());
+    assert(!eng.is_terminal());
+
+    eng.advance();
+    let p1 = eng.current_phase();
+    assert_eq(engine_phase_name(&p1), "scanning_pages".clone());
+    assert(eng.record(IePageNotFound(3)));
+
+    eng.advance();
+    let p2 = eng.current_phase();
+    assert_eq(engine_phase_name(&p2), "verifying_btree".clone());
+
+    eng.advance();
+    let p3 = eng.current_phase();
+    assert_eq(engine_phase_name(&p3), "scanning_records".clone());
+    assert(eng.record(IePayloadCrcMismatch(10_i64)));
+
+    eng.advance();
+    let p4 = eng.current_phase();
+    assert_eq(engine_phase_name(&p4), "checking_fk".clone());
+    assert(eng.record(IeOrphanFkRow("orders".clone(), 1_i64, "users".clone())));
+
+    eng.advance();
+    let p5 = eng.current_phase();
+    assert_eq(engine_phase_name(&p5), "checking_indexes".clone());
+
+    eng.advance();
+    let p6 = eng.current_phase();
+    assert_eq(engine_phase_name(&p6), "done".clone());
+    assert(eng.is_terminal());
+    assert_eq(eng.report_view().error_count(), 3);
+
+    // Done is sticky
+    eng.advance();
+    let p7 = eng.current_phase();
+    assert_eq(engine_phase_name(&p7), "done".clone());
+}
+
+@test
+fn test_integrity_engine_quick_mode_skips_deep_phases_and_gates_errors() {
+    let mut eng = engine_new(CmQuick);
+    assert(eng.record(IePageNotFound(2)));
+    assert(!eng.record(IePayloadCrcMismatch(5_i64)));
+    assert(!eng.record(IeOrphanFkRow("c".clone(), 1_i64, "p".clone())));
+    assert_eq(eng.report_view().error_count(), 1);
+
+    eng.advance(); // scanning_pages
+    eng.advance(); // verifying_btree
+    eng.advance(); // done (skips records, fk, indexes)
+    assert(eng.is_terminal());
+    let pd = eng.current_phase();
+    assert_eq(engine_phase_name(&pd), "done".clone());
+
+    // Failure halts engine cleanly
+    let mut failing = engine_new(CmIntegrity);
+    failing.advance();
+    failing.fail("disk read error".clone());
+    assert(failing.is_terminal());
+    let pf = failing.current_phase();
+    assert_eq(engine_phase_name(&pf), "failed".clone());
+    failing.advance();
+    let pf2 = failing.current_phase();
+    assert_eq(engine_phase_name(&pf2), "failed".clone());
+}

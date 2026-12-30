@@ -1,0 +1,68 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, vacuum, incremental
+// @description: Unit tests for vacuum/incremental (IncrementalSession LIFO release, quota clamping, drain)
+
+mount core.base.{Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.vacuum.incremental.{session_new};
+
+@test
+fn test_incremental_session_lifo_release_and_quota() {
+    let mut s = session_new(2);
+    assert_eq(s.requested_count(), 2);
+    assert_eq(s.released_count(), 0);
+    assert_eq(s.freelist_remaining(), 0);
+    assert(s.is_done());
+
+    let mut pages: List<Int> = List.new();
+    pages.push(10);
+    pages.push(20);
+    pages.push(30);
+    s.seed_freelist(pages);
+    assert_eq(s.freelist_remaining(), 3);
+    assert(!s.is_done());
+
+    // LIFO release: 30 first, then 20, then quota met
+    match s.release_next() {
+        Maybe.Some(p) => assert_eq(p, 30),
+        Maybe.None    => assert(false),
+    }
+    assert_eq(s.released_count(), 1);
+    assert_eq(s.freelist_remaining(), 2);
+    assert(!s.is_done());
+
+    match s.release_next() {
+        Maybe.Some(p) => assert_eq(p, 20),
+        Maybe.None    => assert(false),
+    }
+    assert_eq(s.released_count(), 2);
+    assert_eq(s.freelist_remaining(), 1);
+    assert(s.is_done());
+    assert(s.release_next() is Maybe.None);
+}
+
+@test
+fn test_incremental_session_drain_and_negative_clamp() {
+    let neg = session_new(-5);
+    assert_eq(neg.requested_count(), 0);
+    assert(neg.is_done());
+
+    // Quota larger than freelist drains everything in LIFO order
+    let mut s = session_new(10);
+    let mut pages: List<Int> = List.new();
+    pages.push(3);
+    pages.push(7);
+    pages.push(11);
+    s.seed_freelist(pages);
+
+    let released = s.drain();
+    assert_eq(released.len(), 3);
+    assert_eq(released[0], 11);
+    assert_eq(released[1], 7);
+    assert_eq(released[2], 3);
+    assert_eq(s.released_count(), 3);
+    assert_eq(s.freelist_remaining(), 0);
+    assert(s.is_done());
+}

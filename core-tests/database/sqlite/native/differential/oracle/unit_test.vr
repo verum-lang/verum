@@ -1,0 +1,82 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, differential, oracle
+// @description: Unit tests for differential/oracle (DifferentialOracle observe, tallies, first_mismatch, summary)
+
+mount core.base.{Text, Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.export.value.{ExportValue, EvInteger};
+mount core.database.sqlite.native.differential.case.{
+    CmExactRows, differential_case,
+};
+mount core.database.sqlite.native.differential.result.{
+    RsOk, RsError, result_row, run_result,
+};
+mount core.database.sqlite.native.differential.compare.{
+    DoMatch, is_match, outcome_kind_name,
+};
+mount core.database.sqlite.native.differential.oracle.{
+    case_report, oracle_new,
+};
+
+fn single_int_rows(v: Int64) -> List<core.database.sqlite.native.differential.result.DifferentialResultRow> {
+    let mut vals: List<ExportValue> = List.new();
+    vals.push(EvInteger(v));
+    let mut rows = List.new();
+    rows.push(result_row(vals));
+    rows
+}
+
+@test
+fn test_oracle_all_matching_summary() {
+    let _rep = case_report("smoke".clone(), DoMatch, 10_i64, 12_i64);
+    let mut oracle = oracle_new();
+    assert_eq(oracle.case_count(), 0);
+    assert_eq(oracle.match_count(), 0);
+    assert_eq(oracle.mismatch_count(), 0);
+    assert(oracle.all_match());
+    assert(oracle.first_mismatch() is Maybe.None);
+    assert_eq(oracle.summary(), "differential: 0/0 match".clone());
+
+    let c1 = differential_case("q1".clone(), "SELECT 1;".clone(), CmExactRows);
+    let r1_l = run_result("loom".clone(), RsOk)
+        .with_rows(single_int_rows(1_i64))
+        .with_elapsed(100_i64);
+    let r1_c = run_result("c-sqlite".clone(), RsOk)
+        .with_rows(single_int_rows(1_i64))
+        .with_elapsed(120_i64);
+
+    let out1 = oracle.observe(&c1, &r1_l, &r1_c);
+    assert(is_match(&out1));
+    assert_eq(oracle.case_count(), 1);
+    assert_eq(oracle.match_count(), 1);
+    assert_eq(oracle.mismatch_count(), 0);
+    assert(oracle.all_match());
+    assert(oracle.first_mismatch() is Maybe.None);
+    assert_eq(oracle.summary(), "differential: 1/1 match".clone());
+}
+
+@test
+fn test_oracle_records_divergence_and_first_mismatch() {
+    let mut oracle = oracle_new();
+
+    let c1 = differential_case("match_case".clone(), "SELECT 1;".clone(), CmExactRows);
+    let r_ok1 = run_result("loom".clone(), RsOk).with_rows(single_int_rows(1_i64));
+    let r_ok2 = run_result("c-sqlite".clone(), RsOk).with_rows(single_int_rows(1_i64));
+    let _ = oracle.observe(&c1, &r_ok1, &r_ok2);
+
+    let c2 = differential_case("diverge_case".clone(), "SELECT 2;".clone(), CmExactRows);
+    let r_l = run_result("loom".clone(), RsOk).with_rows(single_int_rows(2_i64));
+    let r_c = run_result("c-sqlite".clone(), RsError("syntax".clone()));
+    let out2 = oracle.observe(&c2, &r_l, &r_c);
+
+    assert(!is_match(&out2));
+    assert_eq(outcome_kind_name(&out2), "status_mismatch".clone());
+    assert_eq(oracle.case_count(), 2);
+    assert_eq(oracle.match_count(), 1);
+    assert_eq(oracle.mismatch_count(), 1);
+    assert(!oracle.all_match());
+    assert(oracle.first_mismatch() is Maybe.Some(_));
+    assert_eq(oracle.summary(), "differential: 1/2 match (1 diverged)".clone());
+}

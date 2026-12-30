@@ -1,0 +1,59 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, differential, case
+// @description: Unit tests for differential/case (SetupAction, CaseMode, DifferentialCase builders and tag queries)
+
+mount core.base.{Text, Bool};
+mount core.database.sqlite.native.differential.case.{
+    SetupAction, SaSql, SaPragma, SaAttach, setup_kind_name,
+    CaseMode, CmExactRows, CmRowsetEquivalent, CmErrorClass, CmSideEffect, case_mode_name,
+    differential_case,
+};
+
+@test
+fn test_setup_kind_and_case_mode_names() {
+    let a_sql = SaSql("CREATE TABLE t(a INT);".clone());
+    let a_pragma = SaPragma("PRAGMA foreign_keys = ON;".clone());
+    let a_attach = SaAttach("ATTACH 'aux.db' AS aux;".clone());
+    assert_eq(setup_kind_name(&a_sql), "sql".clone());
+    assert_eq(setup_kind_name(&a_pragma), "pragma".clone());
+    assert_eq(setup_kind_name(&a_attach), "attach".clone());
+
+    let m_exact = CmExactRows;
+    let m_rowset = CmRowsetEquivalent;
+    let m_err = CmErrorClass("constraint".clone());
+    let m_side = CmSideEffect;
+    assert_eq(case_mode_name(&m_exact), "exact_rows".clone());
+    assert_eq(case_mode_name(&m_rowset), "rowset_equivalent".clone());
+    assert_eq(case_mode_name(&m_err), "error_class".clone());
+    assert_eq(case_mode_name(&m_side), "side_effect".clone());
+}
+
+@test
+fn test_differential_case_builder_and_tags() {
+    let c = differential_case(
+        "order_by_nulls".clone(),
+        "SELECT a FROM t ORDER BY a NULLS LAST;".clone(),
+        CmExactRows,
+    )
+        .with_setup(SaPragma("PRAGMA cache_size = -1000;".clone()))
+        .with_setup(SaSql("CREATE TABLE t(a INT);".clone()))
+        .with_tag("orderby".clone())
+        .with_tag("nulls".clone());
+
+    let want_order = "orderby".clone();
+    let want_nulls = "nulls".clone();
+    let want_missing = "fts5".clone();
+    assert(c.has_tag(&want_order));
+    assert(c.has_tag(&want_nulls));
+    assert(!c.has_tag(&want_missing));
+
+    let empty = differential_case(
+        "bare".clone(),
+        "SELECT 1;".clone(),
+        CmRowsetEquivalent,
+    );
+    let any_tag = "any".clone();
+    assert(!empty.has_tag(&any_tag));
+}

@@ -1,0 +1,84 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, integrity, error
+// @description: Unit tests for integrity/error (IntegrityError taxonomy, ErrorClass classification, Eq)
+
+mount core.base.{Text, Bool};
+mount core.database.sqlite.native.integrity.error.{
+    IntegrityError,
+    IePageNotFound, IeWrongPageSize, IeOrphanedPage, IeFreelistMismatch, IeRootPageMismatch,
+    IeUnorderedKeys, IeCellSizeViolation, IeOverflowChainBroken, IeUnusedSpaceMismatch,
+    IeRecordHeaderTooLong, IePayloadCrcMismatch, IeNonNullColumnIsNull,
+    IeOrphanFkRow, IeIndexExtraRow, IeIndexMissingRow,
+    error_kind_name,
+    ErrorClass, EcStructural, EcBtree, EcRecord, EcForeignKey, EcIndex,
+    classify, class_name,
+};
+
+@test
+fn test_error_kind_names_and_classification() {
+    let e_struct1 = IePageNotFound(3);
+    let e_struct2 = IeWrongPageSize(1, 512);
+    let e_struct3 = IeOrphanedPage(9);
+    let e_struct4 = IeFreelistMismatch(2, 5);
+    let e_struct5 = IeRootPageMismatch("users".clone(), 2, 7);
+
+    assert_eq(error_kind_name(&e_struct1), "page_not_found".clone());
+    assert_eq(error_kind_name(&e_struct2), "wrong_page_size".clone());
+    assert_eq(error_kind_name(&e_struct3), "orphaned_page".clone());
+    assert_eq(error_kind_name(&e_struct4), "freelist_mismatch".clone());
+    assert_eq(error_kind_name(&e_struct5), "root_page_mismatch".clone());
+    assert(classify(&e_struct1) == EcStructural);
+    assert(classify(&e_struct5) == EcStructural);
+
+    let e_bt1 = IeUnorderedKeys(4, 2);
+    let e_bt2 = IeCellSizeViolation(4, 1, 9000);
+    let e_bt3 = IeOverflowChainBroken(12);
+    let e_bt4 = IeUnusedSpaceMismatch(40, 12);
+    assert_eq(error_kind_name(&e_bt1), "unordered_keys".clone());
+    assert_eq(error_kind_name(&e_bt2), "cell_size_violation".clone());
+    assert_eq(error_kind_name(&e_bt3), "overflow_chain_broken".clone());
+    assert_eq(error_kind_name(&e_bt4), "unused_space_mismatch".clone());
+    assert(classify(&e_bt1) == EcBtree);
+    assert(classify(&e_bt4) == EcBtree);
+
+    let e_rec1 = IeRecordHeaderTooLong(11_i64);
+    let e_rec2 = IePayloadCrcMismatch(12_i64);
+    let e_rec3 = IeNonNullColumnIsNull("users".clone(), "email".clone(), 13_i64);
+    assert_eq(error_kind_name(&e_rec1), "record_header_too_long".clone());
+    assert_eq(error_kind_name(&e_rec2), "payload_crc_mismatch".clone());
+    assert_eq(error_kind_name(&e_rec3), "non_null_column_is_null".clone());
+    assert(classify(&e_rec1) == EcRecord);
+    assert(classify(&e_rec3) == EcRecord);
+
+    let e_fk = IeOrphanFkRow("orders".clone(), 5_i64, "users".clone());
+    assert_eq(error_kind_name(&e_fk), "orphan_fk_row".clone());
+    assert(classify(&e_fk) == EcForeignKey);
+
+    let e_idx1 = IeIndexExtraRow("idx_u".clone(), 1_i64);
+    let e_idx2 = IeIndexMissingRow("idx_u".clone(), 2_i64);
+    assert_eq(error_kind_name(&e_idx1), "index_extra_row".clone());
+    assert_eq(error_kind_name(&e_idx2), "index_missing_row".clone());
+    assert(classify(&e_idx1) == EcIndex);
+    assert(classify(&e_idx2) == EcIndex);
+}
+
+@test
+fn test_class_names_and_equality() {
+    let c_s = EcStructural;
+    let c_b = EcBtree;
+    let c_r = EcRecord;
+    let c_f = EcForeignKey;
+    let c_i = EcIndex;
+    assert_eq(class_name(&c_s), "structural".clone());
+    assert_eq(class_name(&c_b), "btree".clone());
+    assert_eq(class_name(&c_r), "record".clone());
+    assert_eq(class_name(&c_f), "foreign_key".clone());
+    assert_eq(class_name(&c_i), "index".clone());
+
+    assert(IePageNotFound(7) == IePageNotFound(7));
+    assert(IePageNotFound(7) != IePageNotFound(8));
+    assert(IePageNotFound(7) != IeOrphanedPage(7));
+    assert(EcBtree != EcRecord);
+}

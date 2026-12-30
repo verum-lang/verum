@@ -1,0 +1,47 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, views, spec
+// @description: Unit tests for views/spec (ViewDef construction, temp flag, schema, and column alias arity)
+
+mount core.base.{Text, Maybe, Bool};
+mount core.database.sqlite.native.views.spec.{view_def_new};
+
+@test
+fn test_view_def_defaults_and_temp_schema() {
+    let mut v = view_def_new(
+        "active_users".clone(),
+        "SELECT id, name FROM users WHERE active = 1".clone(),
+    );
+    assert(!v.is_temp());
+    assert(v.arity_or_none() is Maybe.None);
+
+    v.set_temp(true);
+    assert(v.is_temp());
+    v.set_temp(false);
+    assert(!v.is_temp());
+
+    v.set_schema("analytics".clone());
+    assert(v.arity_or_none() is Maybe.None);
+}
+
+@test
+fn test_view_def_column_aliases_arity() {
+    let mut v = view_def_new(
+        "user_pairs".clone(),
+        "SELECT id, email FROM users".clone(),
+    );
+    assert(v.arity_or_none() is Maybe.None);
+
+    v.add_alias("uid".clone());
+    match v.arity_or_none() {
+        Maybe.Some(n) => assert_eq(n, 1),
+        Maybe.None    => assert(false),
+    }
+
+    v.add_alias("contact".clone());
+    match v.arity_or_none() {
+        Maybe.Some(n) => assert_eq(n, 2),
+        Maybe.None    => assert(false),
+    }
+}

@@ -1,0 +1,57 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, integrity, report
+// @description: Unit tests for integrity/report (IntegrityReport counters, timing, class tallies, summary)
+
+mount core.base.{Text};
+mount core.database.sqlite.native.integrity.error.{
+    IePageNotFound, IeOrphanedPage, IeUnorderedKeys, IeOrphanFkRow,
+    EcStructural, EcBtree, EcRecord, EcForeignKey, EcIndex,
+};
+mount core.database.sqlite.native.integrity.mode.{CmIntegrity, CmQuick};
+mount core.database.sqlite.native.integrity.report.{report_new};
+
+@test
+fn test_clean_integrity_report_and_timing() {
+    let mut r = report_new(CmIntegrity);
+    assert(r.is_clean());
+    assert_eq(r.error_count(), 0);
+    assert_eq(r.elapsed_ns(), 0_i64);
+
+    r.start(1000_i64);
+    r.note_page_visited();
+    r.note_page_visited();
+    r.note_page_visited();
+    r.note_row_visited();
+    r.finish(4750_i64);
+
+    assert(r.is_clean());
+    assert_eq(r.elapsed_ns(), 3750_i64);
+    assert_eq(r.summary(), "integrity_check: ok 3 pages".clone());
+}
+
+@test
+fn test_integrity_report_errors_by_class_and_summary() {
+    let mut r = report_new(CmQuick);
+    r.record(IePageNotFound(4));
+    r.record(IeOrphanedPage(9));
+    r.record(IeUnorderedKeys(2, 1));
+    r.record(IeOrphanFkRow("orders".clone(), 7_i64, "users".clone()));
+
+    assert(!r.is_clean());
+    assert_eq(r.error_count(), 4);
+
+    let c_s = EcStructural;
+    let c_b = EcBtree;
+    let c_r = EcRecord;
+    let c_f = EcForeignKey;
+    let c_i = EcIndex;
+
+    assert_eq(r.count_by_class(&c_s), 2);
+    assert_eq(r.count_by_class(&c_b), 1);
+    assert_eq(r.count_by_class(&c_r), 0);
+    assert_eq(r.count_by_class(&c_f), 1);
+    assert_eq(r.count_by_class(&c_i), 0);
+    assert_eq(r.summary(), "quick_check: 4 error(s)".clone());
+}

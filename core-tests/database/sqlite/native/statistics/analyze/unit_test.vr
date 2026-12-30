@@ -1,0 +1,90 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, statistics, analyze
+// @description: Unit tests for statistics/analyze (AnalyzePhase, AnalyzePlan, AnalyzeEngine progression and failure)
+
+mount core.base.{Text, Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.statistics.stat1.{stat1_row};
+mount core.database.sqlite.native.statistics.analyze.{
+    AnalyzePhase, AeInit, AeScanningTable, AeFlushingStat1, AeSamplingStat4, AeFlushingStat4, AeDone, AeFailed,
+    phase_name, plan_for, engine_new,
+};
+
+@test
+fn test_analyze_engine_multi_table_walk_and_stat1_recording() {
+    let mut tables: List<Text> = List.new();
+    tables.push("users".clone());
+    tables.push("orders".clone());
+    let mut eng = engine_new(plan_for(tables));
+
+    let p0 = eng.current_phase();
+    assert_eq(phase_name(&p0), "init".clone());
+    assert(!eng.is_terminal());
+    match eng.current_table() {
+        Maybe.Some(t) => assert_eq(t, "users".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    // Table 1: users
+    eng.advance();
+    let p1 = eng.current_phase();
+    assert_eq(phase_name(&p1), "scanning".clone());
+    eng.record_stat1(stat1_row("users".clone(), Maybe.None, 100_i64, List.new()));
+    assert_eq(eng.finished_stat1_count(), 1);
+
+    eng.advance();
+    let p2 = eng.current_phase();
+    assert_eq(phase_name(&p2), "flushing_stat1".clone());
+    eng.advance();
+    let p3 = eng.current_phase();
+    assert_eq(phase_name(&p3), "sampling_stat4".clone());
+    eng.advance();
+    let p4 = eng.current_phase();
+    assert_eq(phase_name(&p4), "flushing_stat4".clone());
+
+    // Table 2: orders
+    eng.advance();
+    let p5 = eng.current_phase();
+    assert_eq(phase_name(&p5), "scanning".clone());
+    match eng.current_table() {
+        Maybe.Some(t) => assert_eq(t, "orders".clone()),
+        Maybe.None    => assert(false),
+    }
+    eng.advance();
+    eng.advance();
+    eng.advance();
+    eng.advance();
+
+    // Terminal AeDone; further advances are no-ops
+    assert(eng.is_terminal());
+    let pd = eng.current_phase();
+    assert_eq(phase_name(&pd), "done".clone());
+    assert(eng.current_table() is Maybe.None);
+    eng.advance();
+    let pd2 = eng.current_phase();
+    assert_eq(phase_name(&pd2), "done".clone());
+}
+
+@test
+fn test_analyze_engine_empty_plan_and_failure() {
+    let mut empty = engine_new(plan_for(List.new()));
+    assert(empty.current_table() is Maybe.None);
+    empty.advance();
+    assert(empty.is_terminal());
+    let pd = empty.current_phase();
+    assert_eq(phase_name(&pd), "done".clone());
+
+    let mut tables: List<Text> = List.new();
+    tables.push("broken".clone());
+    let mut failing = engine_new(plan_for(tables));
+    failing.advance();
+    failing.fail("io error".clone());
+    assert(failing.is_terminal());
+    let pf = failing.current_phase();
+    assert_eq(phase_name(&pf), "failed".clone());
+    failing.advance();
+    let pf2 = failing.current_phase();
+    assert_eq(phase_name(&pf2), "failed".clone());
+}

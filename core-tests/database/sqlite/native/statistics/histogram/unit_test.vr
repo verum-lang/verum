@@ -1,0 +1,80 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, statistics, histogram
+// @description: Unit tests for statistics/histogram (SampleKey comparison, Bucket, Stat4Histogram eq/lt/range estimates)
+
+mount core.collections.List;
+mount core.database.sqlite.native.statistics.histogram.{
+    SampleKey, sample_key, key_compare, bucket, stat4_histogram,
+};
+
+fn key1(b: Int) -> SampleKey {
+    let mut v: List<Byte> = List.new();
+    v.push(b as Byte);
+    sample_key(v)
+}
+
+fn key2(b0: Int, b1: Int) -> SampleKey {
+    let mut v: List<Byte> = List.new();
+    v.push(b0 as Byte);
+    v.push(b1 as Byte);
+    sample_key(v)
+}
+
+@test
+fn test_sample_key_lexicographic_compare() {
+    let k10 = key1(10);
+    let k10_b = key1(10);
+    let k20 = key1(20);
+    let k10_0 = key2(10, 0);
+
+    assert_eq(key_compare(&k10, &k10_b), 0);
+    assert_eq(key_compare(&k10, &k20), -1);
+    assert_eq(key_compare(&k20, &k10), 1);
+    assert_eq(key_compare(&k10, &k10_0), -1);
+    assert_eq(key_compare(&k10_0, &k10), 1);
+}
+
+@test
+fn test_stat4_histogram_estimates() {
+    // 100 total rows; samples at keys 10 (cum_lt=10, eq=5), 50 (cum_lt=40, eq=20), 90 (cum_lt=85, eq=10)
+    let mut buckets = List.new();
+    buckets.push(bucket(key1(10), 10_i64, 5_i64));
+    buckets.push(bucket(key1(50), 40_i64, 20_i64));
+    buckets.push(bucket(key1(90), 85_i64, 10_i64));
+    let h = stat4_histogram(buckets, 100_i64);
+    assert_eq(h.bucket_count(), 3);
+
+    // Exact matches
+    let p10 = key1(10);
+    let p50 = key1(50);
+    let p90 = key1(90);
+    assert_eq(h.estimate_eq(&p10), 5_i64);
+    assert_eq(h.estimate_eq(&p50), 20_i64);
+    assert_eq(h.estimate_eq(&p90), 10_i64);
+
+    // Probe between samples falls back to total_rows / bucket_count = 33
+    let p30 = key1(30);
+    assert_eq(h.estimate_eq(&p30), 33_i64);
+
+    // Less-than counts
+    let p5 = key1(5);
+    let p95 = key1(95);
+    assert_eq(h.estimate_lt(&p5), 0_i64);
+    assert_eq(h.estimate_lt(&p10), 10_i64);
+    assert_eq(h.estimate_lt(&p30), 15_i64);
+    assert_eq(h.estimate_lt(&p50), 40_i64);
+    assert_eq(h.estimate_lt(&p90), 85_i64);
+    assert_eq(h.estimate_lt(&p95), 100_i64);
+
+    // Range counts (lo <= key < hi) and inverted range clamps to 0
+    assert_eq(h.estimate_range(&p10, &p90), 75_i64);
+    assert_eq(h.estimate_range(&p90, &p10), 0_i64);
+
+    // Empty histogram fallback
+    let empty_h = stat4_histogram(List.new(), 0_i64);
+    assert_eq(empty_h.bucket_count(), 0);
+    assert_eq(empty_h.estimate_eq(&p10), 1_i64);
+    assert_eq(empty_h.estimate_lt(&p10), 0_i64);
+}

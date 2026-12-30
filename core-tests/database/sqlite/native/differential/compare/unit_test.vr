@@ -1,0 +1,124 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, differential, compare
+// @description: Unit tests for differential/compare (DiffOutcome, exact rows, rowset multiset, error class, side effects)
+
+mount core.base.{Text, Bool};
+mount core.collections.List;
+mount core.database.sqlite.native.export.value.{
+    ExportValue, EvNull, EvInteger, EvReal, EvText, EvBlob,
+};
+mount core.database.sqlite.native.differential.case.{
+    CaseMode, CmExactRows, CmRowsetEquivalent, CmErrorClass, CmSideEffect,
+};
+mount core.database.sqlite.native.differential.result.{
+    RsOk, RsError, RsTimeout,
+    DifferentialResultRow, result_row, pragma_state, side_effect, run_result,
+};
+mount core.database.sqlite.native.differential.compare.{
+    DiffOutcome, DoMatch, DoStatusMismatch, DoRowCountMismatch, DoRowMismatch,
+    DoErrorClassMismatch, DoSideEffectMismatch,
+    outcome_kind_name, is_match, compare,
+};
+
+fn row_int_text(n: Int64, s: Text) -> DifferentialResultRow {
+    let mut vals: List<ExportValue> = List.new();
+    vals.push(EvInteger(n));
+    vals.push(EvText(s));
+    result_row(vals)
+}
+
+@test
+fn test_compare_status_and_exact_rows() {
+    let m_exact = CmExactRows;
+
+    // Status mismatch
+    let ok_res = run_result("loom".clone(), RsOk);
+    let to_res = run_result("c-sqlite".clone(), RsTimeout);
+    let out_status = compare(&ok_res, &to_res, &m_exact);
+    assert(!is_match(&out_status));
+    assert_eq(outcome_kind_name(&out_status), "status_mismatch".clone());
+
+    // Exact rows match
+    let mut l_rows = List.new();
+    l_rows.push(row_int_text(1_i64, "a".clone()));
+    l_rows.push(row_int_text(2_i64, "b".clone()));
+    let mut c_rows = List.new();
+    c_rows.push(row_int_text(1_i64, "a".clone()));
+    c_rows.push(row_int_text(2_i64, "b".clone()));
+    let r_l = run_result("loom".clone(), RsOk).with_rows(l_rows);
+    let r_c = run_result("c-sqlite".clone(), RsOk).with_rows(c_rows);
+    let out_ok = compare(&r_l, &r_c, &m_exact);
+    assert(is_match(&out_ok));
+    assert_eq(outcome_kind_name(&out_ok), "match".clone());
+
+    // Row count mismatch
+    let mut short_rows = List.new();
+    short_rows.push(row_int_text(1_i64, "a".clone()));
+    let r_short = run_result("c-sqlite".clone(), RsOk).with_rows(short_rows);
+    let out_cnt = compare(&r_l, &r_short, &m_exact);
+    assert_eq(outcome_kind_name(&out_cnt), "row_count_mismatch".clone());
+
+    // Swapped order fails CmExactRows but passes CmRowsetEquivalent
+    let mut swapped = List.new();
+    swapped.push(row_int_text(2_i64, "b".clone()));
+    swapped.push(row_int_text(1_i64, "a".clone()));
+    let r_swap = run_result("c-sqlite".clone(), RsOk).with_rows(swapped);
+    let out_row = compare(&r_l, &r_swap, &m_exact);
+    assert_eq(outcome_kind_name(&out_row), "row_mismatch".clone());
+
+    let m_rowset = CmRowsetEquivalent;
+    let out_set = compare(&r_l, &r_swap, &m_rowset);
+    assert(is_match(&out_set));
+
+    // Rowset mismatch on different multiplicity
+    let mut dup_rows = List.new();
+    dup_rows.push(row_int_text(1_i64, "a".clone()));
+    dup_rows.push(row_int_text(1_i64, "a".clone()));
+    let r_dup = run_result("c-sqlite".clone(), RsOk).with_rows(dup_rows);
+    let out_set_bad = compare(&r_l, &r_dup, &m_rowset);
+    assert_eq(outcome_kind_name(&out_set_bad), "row_mismatch".clone());
+}
+
+@test
+fn test_compare_error_class_and_side_effects() {
+    let m_err = CmErrorClass("constraint".clone());
+    let e_l = run_result("loom".clone(), RsError("constraint".clone()));
+    let e_c = run_result("c-sqlite".clone(), RsError("constraint".clone()));
+    let e_other = run_result("c-sqlite".clone(), RsError("syntax".clone()));
+
+    let out_err_ok = compare(&e_l, &e_c, &m_err);
+    assert(is_match(&out_err_ok));
+    let out_err_bad = compare(&e_l, &e_other, &m_err);
+    assert_eq(outcome_kind_name(&out_err_bad), "error_class_mismatch".clone());
+
+    // Side effects matching (pragmas order-insensitive)
+    let m_side = CmSideEffect;
+    let mut p_l = List.new();
+    p_l.push(pragma_state("foreign_keys".clone(), "1".clone()));
+    p_l.push(pragma_state("journal_mode".clone(), "wal".clone()));
+    let mut p_c = List.new();
+    p_c.push(pragma_state("journal_mode".clone(), "wal".clone()));
+    p_c.push(pragma_state("foreign_keys".clone(), "1".clone()));
+
+    let s_l = run_result("loom".clone(), RsOk)
+        .with_effects(side_effect(3_i64, 42_i64, p_l));
+    let s_c = run_result("c-sqlite".clone(), RsOk)
+        .with_effects(side_effect(3_i64, 42_i64, p_c));
+    assert(is_match(&compare(&s_l, &s_c, &m_side)));
+
+    // Side effects diverging on changes / last_insert_rowid / pragma value
+    let s_diff_changes = run_result("c-sqlite".clone(), RsOk)
+        .with_effects(side_effect(4_i64, 42_i64, List.new()));
+    let out_se1 = compare(&s_l, &s_diff_changes, &m_side);
+    assert_eq(outcome_kind_name(&out_se1), "side_effect_mismatch".clone());
+
+    let mut p_val = List.new();
+    p_val.push(pragma_state("foreign_keys".clone(), "0".clone()));
+    p_val.push(pragma_state("journal_mode".clone(), "wal".clone()));
+    let s_diff_pragma = run_result("c-sqlite".clone(), RsOk)
+        .with_effects(side_effect(3_i64, 42_i64, p_val));
+    let out_se2 = compare(&s_l, &s_diff_pragma, &m_side);
+    assert_eq(outcome_kind_name(&out_se2), "side_effect_mismatch".clone());
+}
