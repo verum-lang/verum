@@ -1,0 +1,31 @@
+// =============================================================================
+// database/postgres/async_copy/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_copy — CopyOutEvent variants
+// (CoeBytes payload chunks and CoeDone terminal row count).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async, copy
+
+mount core.database.postgres.async_copy.{CopyOutEvent, CoeBytes, CoeDone};
+
+@test
+fn test_postgres_async_copy_out_event_variants() {
+    let data: List<Byte> = [0x61_u8, 0x09_u8, 0x31_u8, 0x0a_u8];
+    let ev_bytes: CopyOutEvent = CoeBytes(data);
+    match ev_bytes {
+        CoeBytes(b) => {
+            assert_eq(b.len(), 4);
+            assert_eq(b[0], 0x61_u8);
+        }
+        CoeDone(_) => panic("expected CoeBytes"),
+    }
+
+    let ev_done: CopyOutEvent = CoeDone(Result.Ok(12));
+    match ev_done {
+        CoeDone(Result.Ok(rows)) => assert_eq(rows, 12),
+        _ => panic("expected CoeDone(Ok(12))"),
+    }
+}

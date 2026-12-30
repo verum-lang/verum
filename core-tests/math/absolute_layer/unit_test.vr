@@ -1,0 +1,24 @@
+// =============================================================================
+// math/absolute_layer/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.absolute_layer — CategoricalLevel refinement alias
+// and sample_fs_non_vacuity_witness constructor.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, absolute_layer
+
+mount core.math.absolute_layer.{CategoricalLevel, sample_fs_non_vacuity_witness};
+
+@test
+fn test_math_absolute_layer_level_and_non_vacuity_witness() {
+    let lv_neg1: CategoricalLevel = -1;
+    let lv_zero: CategoricalLevel = 0;
+    let lv_two: CategoricalLevel = 2;
+    assert_eq(lv_neg1 as Int, -1);
+    assert_eq(lv_zero as Int, 0);
+    assert_eq(lv_two as Int, 2);
+
+    let _w = sample_fs_non_vacuity_witness();
+}

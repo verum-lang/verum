@@ -1,0 +1,40 @@
+// =============================================================================
+// math/kan_extension/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.kan_extension — build_comma_category, pointwise
+// Left/Right Kan extensions (compute_pointwise_lan, compute_pointwise_ran),
+// and KanDirection / KanExtensionResult variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, kan_extension, category
+
+mount core.math.kan_extension.{
+    build_comma_category, compute_pointwise_lan, compute_pointwise_ran,
+    KanDirection, KanExtensionResult,
+};
+
+@test
+fn test_math_kan_extension_pointwise_lan_ran_and_comma() {
+    let k_objs: List<Int> = [1, 1, 2];
+    let f_vals: List<Int> = [10, 20, 7];
+    let empty_mors: List<(Int, Int, Int)> = List.new();
+
+    let _comma = build_comma_category(&k_objs, &empty_mors, 1);
+
+    let lan_hit = compute_pointwise_lan(&k_objs, &f_vals, 1, &empty_mors);
+    assert(lan_hit is KanExtensionResult.Computed);
+
+    let lan_miss = compute_pointwise_lan(&k_objs, &f_vals, 99, &empty_mors);
+    assert(lan_miss is KanExtensionResult.Empty);
+
+    let ran_hit = compute_pointwise_ran(&k_objs, &f_vals, 2, &empty_mors);
+    assert(ran_hit is KanExtensionResult.Computed);
+
+    let ran_miss = compute_pointwise_ran(&k_objs, &f_vals, 99, &empty_mors);
+    assert(ran_miss is KanExtensionResult.Empty);
+
+    assert(KanDirection.Left is KanDirection.Left);
+    assert(KanDirection.Right is KanDirection.Right);
+}

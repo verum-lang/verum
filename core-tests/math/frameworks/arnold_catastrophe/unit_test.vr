@@ -1,0 +1,41 @@
+// =============================================================================
+// math/frameworks/arnold_catastrophe/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.arnold_catastrophe — FunctionGerm and
+// GermEquivalence protocols across elementary catastrophe codimensions.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, arnold_catastrophe
+
+mount core.math.frameworks.arnold_catastrophe.{FunctionGerm, GermEquivalence};
+
+type PolyGerm is {
+    codim: Int,
+    critical: Bool,
+};
+
+implement FunctionGerm for PolyGerm {
+    fn codimension(self) -> Int { self.codim }
+    fn is_critical_at_origin(self) -> Bool { self.critical }
+}
+
+type OriginDiffeo is {
+    fixes_zero: Bool,
+};
+
+implement GermEquivalence for OriginDiffeo {
+    fn preserves_origin(self) -> Bool { self.fixes_zero }
+}
+
+@test
+fn test_math_frameworks_arnold_catastrophe_protocols() {
+    assert_eq(PolyGerm { codim: 0, critical: true }.codimension(), 0); // fold A_1
+    assert(PolyGerm { codim: 1, critical: true }.is_critical_at_origin()); // cusp A_2
+    assert_eq(PolyGerm { codim: 4, critical: true }.codimension(), 4); // wigwam A_5
+    assert(!PolyGerm { codim: 0, critical: false }.is_critical_at_origin());
+
+    assert(OriginDiffeo { fixes_zero: true }.preserves_origin());
+    assert(!OriginDiffeo { fixes_zero: false }.preserves_origin());
+}

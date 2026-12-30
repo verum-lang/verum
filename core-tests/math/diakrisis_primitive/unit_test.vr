@@ -1,0 +1,39 @@
+// =============================================================================
+// math/diakrisis_primitive/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.diakrisis_primitive — canonical_diakrisis_primitive
+// and canonical_refined_diakrisis_primitive constructors plus DiakrisisPrimitive
+// protocol accessors across base, realisation, and extension layers.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, diakrisis, primitive
+
+mount core.math.diakrisis_primitive.{
+    DiakrisisPrimitive,
+    canonical_diakrisis_primitive,
+    canonical_refined_diakrisis_primitive,
+};
+
+@test
+fn test_math_diakrisis_canonical_primitives() {
+    let p = canonical_diakrisis_primitive();
+    assert(p.clone().articulation_2_cat_non_empty());
+    assert(p.clone().articulation_2_cat_locally_small());
+    assert(p.clone().articulation_2_cat_internally_closed());
+    assert(p.clone().m_is_2_functor());
+    assert(p.clone().alpha_m_canonical_representative());
+    assert(p.clone().alpha_math_distinguished_object());
+    assert(p.clone().rho_via_internal_hom());
+    assert(p.clone().m_lambda_accessible());
+    assert(p.clone().rho_nontrivial());
+    assert(p.clone().rho_after_m_distinguishable());
+    assert(p.clone().m_self_articulable());
+    assert(p.clone().alpha_m_non_yoneda_representable());
+    assert(p.clone().m_a_biadjunction_witness());
+    assert(p.clone().t_alpha_depth_function_present());
+    assert(p.t_2f_star_stratified_comprehension());
+
+    let _refined = canonical_refined_diakrisis_primitive();
+}

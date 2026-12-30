@@ -1,0 +1,26 @@
+// =============================================================================
+// database/mysql/async_connection/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.async_connection — LoadDataChunk payload
+// variant for streaming LOAD DATA LOCAL INFILE writes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, async, connection
+
+mount core.database.mysql.async_connection.{LoadDataChunk, LdcBytes};
+
+@test
+fn test_mysql_async_connection_load_data_chunk() {
+    let raw: List<Byte> = [0x37_u8, 0x2c_u8, 0x38_u8, 0x0a_u8];
+    let chunk: LoadDataChunk = LdcBytes(raw);
+    match chunk {
+        LdcBytes(b) => {
+            assert_eq(b.len(), 4);
+            assert_eq(b[0], 0x37_u8);
+            assert_eq(b[3], 0x0a_u8);
+        }
+        _ => panic("expected LdcBytes"),
+    }
+}

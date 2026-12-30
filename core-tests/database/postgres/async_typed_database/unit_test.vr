@@ -1,0 +1,41 @@
+// =============================================================================
+// database/postgres/async_typed_database/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_typed_database — capability-typed
+// async Database<AsyncPgPool, Cap> constructors over zero-minimum lazy pools.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async, typed_database
+
+mount core.database.common.capability.CapabilitySet;
+mount core.database.postgres.config.PgConfig;
+mount core.database.postgres.async_pool.{AsyncPgPool, AsyncPoolConfig};
+mount core.database.postgres.async_typed_database.{
+    async_database_from_pool,
+    async_admin_database_from_pool,
+    async_readonly_database_from_pool,
+};
+
+async fn lazy_async_pg_pool() -> AsyncPgPool {
+    let bounds = AsyncPoolConfig.default().with_size(0, 2);
+    AsyncPgPool.launch(PgConfig.local_dev(), bounds).await.unwrap()
+}
+
+@test
+async fn test_postgres_async_typed_database_capabilities() {
+    let db_rw = async_database_from_pool(lazy_async_pg_pool().await);
+    let db_admin = async_admin_database_from_pool(lazy_async_pg_pool().await);
+    let db_ro = async_readonly_database_from_pool(lazy_async_pg_pool().await);
+
+    let ro = CapabilitySet.read_only();
+    let rw = CapabilitySet.read_write_tx();
+    let admin = CapabilitySet.admin();
+
+    assert(db_ro.capabilities().is_subset_of(&ro));
+    assert(db_ro.capabilities().is_subset_of(&rw));
+    assert(!db_rw.capabilities().is_subset_of(&ro));
+    assert(db_rw.capabilities().is_subset_of(&admin));
+    assert(!db_admin.capabilities().is_subset_of(&rw));
+}

@@ -1,0 +1,39 @@
+// =============================================================================
+// math/cohesive/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.cohesive — discrete_space, shape_of_discrete,
+// flat_of_discrete, verify_shape_disc_adjunction, verify_disc_gamma_unit,
+// and AdjunctionWitness triangle identities via make_adjunction.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, cohesive, adjunction
+
+mount core.math.cohesive.{
+    make_adjunction, adjunction_triangle_left, adjunction_triangle_right,
+    discrete_space, shape_of_discrete, flat_of_discrete,
+    verify_shape_disc_adjunction, verify_disc_gamma_unit,
+};
+
+fn id_map(x: &Int) -> Int { *x }
+fn shift_map(x: &Int) -> Int { *x + 1 }
+
+@test
+fn test_math_cohesive_discrete_space_and_adjunction_triangles() {
+    let sp = discrete_space(5);
+    assert_eq(shape_of_discrete(sp), sp);
+    assert_eq(flat_of_discrete(sp), sp);
+    assert(verify_shape_disc_adjunction(3, 5));
+    assert(verify_disc_gamma_unit(5));
+
+    let id_adj = make_adjunction(id_map, id_map, id_map, id_map);
+    let c = 7;
+    let d = 11;
+    assert(adjunction_triangle_left(&id_adj, &c));
+    assert(adjunction_triangle_right(&id_adj, &d));
+
+    let bad_adj = make_adjunction(id_map, id_map, shift_map, shift_map);
+    assert(!adjunction_triangle_left(&bad_adj, &c));
+    assert(!adjunction_triangle_right(&bad_adj, &d));
+}

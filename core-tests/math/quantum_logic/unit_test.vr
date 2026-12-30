@@ -1,0 +1,49 @@
+// =============================================================================
+// math/quantum_logic/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.quantum_logic — UHM 7-status epistemic Hilbert
+// space, status indexing/labels, pure basis states, projectors, trace/purity,
+// and maximally mixed state.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, quantum_logic, epistemic
+
+mount core.math.epistemic.EpistemicStatus;
+mount core.math.quantum_logic.{
+    epistemic_status_index, epistemic_status_label,
+    construct_epistemic_space, status_projector,
+    initial_epistemic_state, maximally_mixed_state,
+    are_compatible,
+};
+
+@test
+fn test_math_quantum_logic_epistemic_space_states_and_projectors() {
+    let s0 = EpistemicStatus.Theorem;
+    let s1 = EpistemicStatus.Hypothesis;
+    assert(epistemic_status_index(&s0) != epistemic_status_index(&s1));
+    assert(epistemic_status_label(&s0).len() > 0);
+    assert(epistemic_status_label(&s1).len() > 0);
+
+    let space = construct_epistemic_space();
+    assert(space.verify_orthonormality());
+
+    let p0 = status_projector(&s0);
+    let p1 = status_projector(&s1);
+    assert(p0.is_valid());
+    assert(p0.is_hermitian());
+    assert(p0.is_idempotent());
+    assert(are_compatible(&p0, &p1));
+
+    let pure_state = initial_epistemic_state(&s0);
+    assert(pure_state.is_valid());
+    assert(pure_state.is_hermitian());
+    assert(pure_state.trace() > 0.99 && pure_state.trace() < 1.01);
+    assert(pure_state.purity() > 0.99 && pure_state.purity() < 1.01);
+
+    let mixed = maximally_mixed_state();
+    assert(mixed.is_valid());
+    assert(mixed.trace() > 0.99 && mixed.trace() < 1.01);
+    assert(mixed.purity() < 0.25);
+}

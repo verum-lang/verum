@@ -1,0 +1,22 @@
+// =============================================================================
+// math/day_convolution/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.day_convolution — FactorizationTriple construction
+// and field projection via factorization().
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, day_convolution, monoidal
+
+mount core.math.day_convolution.{FactorizationTriple, factorization};
+
+@test
+fn test_math_day_convolution_factorization_triple() {
+    let t: FactorizationTriple = factorization(2, 3, 5, 10, 20);
+    assert_eq(t.obj_a, 2);
+    assert_eq(t.obj_b, 3);
+    assert_eq(t.mor, 5);
+    assert_eq(t.fa, 10);
+    assert_eq(t.gb, 20);
+}

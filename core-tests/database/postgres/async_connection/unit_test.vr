@@ -1,0 +1,26 @@
+// =============================================================================
+// database/postgres/async_connection/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.async_connection — CopyInChunk payload
+// variant for streaming COPY FROM STDIN writes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, async, connection
+
+mount core.database.postgres.async_connection.{CopyInChunk, CicBytes};
+
+@test
+fn test_postgres_async_connection_copy_in_chunk() {
+    let raw: List<Byte> = [0x31_u8, 0x2c_u8, 0x32_u8, 0x0a_u8];
+    let chunk: CopyInChunk = CicBytes(raw);
+    match chunk {
+        CicBytes(b) => {
+            assert_eq(b.len(), 4);
+            assert_eq(b[0], 0x31_u8);
+            assert_eq(b[3], 0x0a_u8);
+        }
+        _ => panic("expected CicBytes"),
+    }
+}
