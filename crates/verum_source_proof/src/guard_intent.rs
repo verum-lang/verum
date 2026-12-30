@@ -351,9 +351,92 @@ fn guard<'a>(params: &Params, clause: &'a Expr) -> Result<&'a Expr> {
     Ok(strip(left))
 }
 
-/// Parse the complete file. Sibling functions must be distinct and defined;
-/// their bodies are outside this single goal and cannot be called by it.
-pub fn extract(source: &str, declaration: &str, clause: usize) -> Result<Intent> {
+/// Preflight information from the host. There is no accepting state here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Worker {
+    NotRun,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Inventory {
+    schema: &'static str,
+    declared_mode: &'static str,
+    owner: SourceBinding,
+    elaborator: Text,
+    checker: Text,
+    source_status: &'static str,
+    ensures: List<Clause>,
+}
+
+#[derive(Debug, Serialize)]
+struct Clause {
+    id: Text,
+    index: usize,
+    span: SourceSpan,
+    projection: &'static str,
+    diagnostic: &'static str,
+    worker: Option<Worker>,
+}
+
+struct ParsedGuard {
+    owner: SourceBinding,
+    body_span: SourceSpan,
+    parameters: Params,
+    premises: List<(SourceSpan, Predicate)>,
+    factors: List<(SourceSpan, Predicate)>,
+    clauses: List<(SourceSpan, Selector)>,
+}
+
+enum Selector {
+    Denied(usize, usize),
+    Unsupported(&'static str),
+}
+
+fn selector(params: &Params, condition: &Expr) -> Result<Selector> {
+    let (x, y) = match &condition.kind {
+        ExprKind::Binary {
+            op: BinOp::Ne,
+            left,
+            right,
+        } => pair(params, left, right)?,
+        ExprKind::Unary { op: UnOp::Not, expr } => {
+            let ExprKind::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = &strip(expr).kind
+            else {
+                return Ok(Selector::Unsupported("negated_non_equality"));
+            };
+            pair(params, left, right)?
+        }
+        ExprKind::Binary {
+            op: BinOp::Ge | BinOp::Lt,
+            ..
+        } => return Ok(Selector::Unsupported("order_guard")),
+        ExprKind::Binary { op: BinOp::Or, .. } => {
+            return Ok(Selector::Unsupported("disjunction_guard"));
+        }
+        _ => return Ok(Selector::Unsupported("unsupported_guard")),
+    };
+    Ok(if x == y {
+        Selector::Unsupported("reflexive_denial")
+    } else {
+        Selector::Denied(x, y)
+    })
+}
+
+pub mod plan;
+
+// Both the projection selector and the wider, non-proving source plan use
+// exactly the same binder, signature and single-expression body admission.
+fn inspect<T>(
+    source: &str,
+    declaration: &str,
+    visit: impl FnOnce(&FunctionDecl, Params, &Expr) -> Result<T>,
+) -> Result<T> {
     if source.len() > admission::MAX_BYTES {
         return Err(Error::Limit);
     }
@@ -397,6 +480,22 @@ pub fn extract(source: &str, declaration: &str, clause: usize) -> Result<Intent>
         Some(FunctionBody::Expr(expr)) => expr,
         _ => return Err(Error::Unsupported),
     };
+    visit(f, parameters, body)
+}
+
+fn parse_guard(source: &str, declaration: &str) -> Result<ParsedGuard> {
+    inspect(source, declaration, |f, parameters, body| {
+        parse_projection(source, declaration, f, parameters, body)
+    })
+}
+
+fn parse_projection(
+    source: &str,
+    declaration: &str,
+    f: &FunctionDecl,
+    parameters: Params,
+    body: &Expr,
+) -> Result<ParsedGuard> {
     let mut premises = List::new();
     for e in &f.requires {
         factors(source, &parameters, e, true, &mut premises)?;
@@ -406,60 +505,100 @@ pub fn extract(source: &str, declaration: &str, clause: usize) -> Result<Intent>
     if body_factors.len() < 2 {
         return Err(Error::Unsupported);
     }
-    let mut denied = None;
-    for (i, post) in f.ensures.iter().enumerate() {
-        let condition = guard(&parameters, post)?;
-        if i == clause {
-            let endpoints = match &condition.kind {
-                ExprKind::Binary {
-                    op: BinOp::Ne,
-                    left,
-                    right,
-                } => pair(&parameters, left, right)?,
-                ExprKind::Unary {
-                    op: UnOp::Not,
-                    expr,
-                } => {
-                    let ExprKind::Binary {
-                        op: BinOp::Eq,
-                        left,
-                        right,
-                    } = &strip(expr).kind
-                    else {
-                        return Err(Error::Unsupported);
-                    };
-                    pair(&parameters, left, right)?
-                }
-                _ => return Err(Error::Unsupported),
-            };
-            if endpoints.0 == endpoints.1 {
-                return Err(Error::Unsupported);
-            }
-            denied = Some((endpoints, location(source, post.span)?));
-        }
+    if f.ensures.is_empty() {
+        return Err(Error::Missing);
     }
-    let (denied, clause_span) = denied.ok_or(Error::Missing)?;
-    if !f.span.contains(body.span) || !f.span.contains(f.ensures[clause].span) {
+    if f.ensures.len() > admission::MAX_NODES {
+        return Err(Error::Limit);
+    }
+    if !f.span.contains(body.span) {
         return Err(Error::InvalidSpan);
     }
-    Ok(Intent {
-        schema: "verum-guard-intent/1".into(),
-        declared_mode: "formal".into(),
+    let mut clauses = List::new();
+    for post in &f.ensures {
+        if !f.span.contains(post.span) {
+            return Err(Error::InvalidSpan);
+        }
+        let condition = guard(&parameters, post)?;
+        clauses.push((location(source, post.span)?, selector(&parameters, condition)?));
+    }
+    Ok(ParsedGuard {
         owner: SourceBinding {
             sha256: sha256(source.as_bytes()),
             declaration: declaration.into(),
             span: Some(location(source, f.span)?),
         },
-        elaborator: elaborator_identity().into(),
-        checker: admission::checker_identity().into(),
-        clause,
-        clause_count: f.ensures.len(),
-        clause_span,
         body_span: location(source, body.span)?,
         parameters,
         premises,
-        denied,
         factors: body_factors,
+        clauses,
+    })
+}
+
+fn clause_id(owner: &SourceBinding, index: usize, span: &SourceSpan) -> Text {
+    sha256(
+        format!(
+            "verum-guard-ensures/1:{}:{index}:{}:{}:{}",
+            owner.sha256, span.start, span.end, span.sha256,
+        )
+        .as_bytes(),
+    ).into()
+}
+
+/// Enumerate syntax-level projection opportunities, never a source proof.
+/// `worker` records availability only where the guard selector is supported.
+/// `None` on unsupported clauses means the worker cannot be consulted.
+pub fn inventory(source: &str, declaration: &str, worker: Worker) -> Result<Inventory> {
+    let parsed = parse_guard(source, declaration)?;
+    let mut ensures = List::new();
+    for (index, (span, selector)) in parsed.clauses.into_iter().enumerate() {
+        let id = clause_id(&parsed.owner, index, &span);
+        let (projection, diagnostic, worker) = match selector {
+            Selector::Denied(_, _) => ("pending", "requires_reviewed_projection", Some(worker)),
+            Selector::Unsupported(code) => ("unsupported", code, None),
+        };
+        ensures.push(Clause {
+            id,
+            index,
+            span,
+            projection,
+            diagnostic,
+            worker,
+        });
+    }
+    Ok(Inventory {
+        schema: "verum-guard-inventory/1",
+        declared_mode: "formal",
+        owner: parsed.owner,
+        elaborator: elaborator_identity().into(),
+        checker: admission::checker_identity().into(),
+        source_status: "unknown",
+        ensures,
+    })
+}
+
+/// Select one goal from the same ordered inventory as `inventory`.
+pub fn extract(source: &str, declaration: &str, clause: usize) -> Result<Intent> {
+    let parsed = parse_guard(source, declaration)?;
+    let (span, selector) = parsed.clauses.get(clause).ok_or(Error::Missing)?;
+    let Selector::Denied(x, y) = selector else {
+        return Err(Error::Unsupported);
+    };
+    Ok(Intent {
+        schema: "verum-guard-intent/1".into(),
+        declared_mode: "formal".into(),
+        owner: parsed.owner,
+        elaborator: elaborator_identity().into(),
+        checker: admission::checker_identity().into(),
+        clause,
+        clause_count: parsed.clauses.len(),
+        clause_span: span.clone(),
+        body_span: parsed.body_span,
+        parameters: parsed.parameters,
+        premises: parsed.premises,
+        denied: (*x, *y),
+        factors: parsed.factors,
     })
 }
 

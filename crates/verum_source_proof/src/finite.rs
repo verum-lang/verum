@@ -18,6 +18,7 @@ use verum_proof::proof_checker::{Certificate, DataConstructor, Level, Term};
 
 pub mod coverage;
 pub mod diagnostic;
+pub mod implication;
 mod obligations;
 pub mod proof;
 pub mod reachability;

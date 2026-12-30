@@ -149,7 +149,12 @@ impl Projection<'_> {
 
     /// Direct replay for bounded local fixtures.
     pub fn replay(&self, bytes: &[u8]) -> Result<Report, ProjectionError> {
-        self.check_root(bytes, AdmissionLimits::default(), admission::replay)
+        Ok(check_root(
+            &self.statement()?,
+            bytes,
+            AdmissionLimits::default(),
+            admission::replay,
+        ))
     }
 
     /// Bind the root before starting the independent checker. The host owns
@@ -162,45 +167,56 @@ impl Projection<'_> {
         bytes: &[u8],
         limits: crate::limits::ReplayLimits,
     ) -> Result<Report, ProjectionError> {
-        if !limits.is_valid() {
-            return Ok(Report::refusal(
-                Foundation::Intensional,
-                limits.admission,
-                ReplayOutcome::Inconclusive,
-                "policy",
-                "invalid_limits",
-                "Invalid replay policy.",
-            ));
-        }
-        self.check_root(bytes, limits.admission, |input| {
-            crate::process::replay_with_limits(worker, input, Foundation::Intensional, limits)
-        })
+        Ok(replay_supervised_at(&self.statement()?, worker, bytes, limits))
     }
+}
 
-    fn check_root(
-        &self,
-        bytes: &[u8],
-        limits: AdmissionLimits,
-        check: impl FnOnce(&[u8]) -> Report,
-    ) -> Result<Report, ProjectionError> {
-        let expected = self.statement()?;
-        let foundation = Foundation::Intensional;
-        let submitted = match admission::decode_judgment(bytes, foundation, limits) {
-            Ok(judgment) => judgment,
-            Err(report) => return Ok(report),
-        };
-        if submitted.statement != expected {
-            return Ok(Report::refusal(
-                foundation,
-                limits,
-                ReplayOutcome::Rejected,
-                "statement",
-                "projection_mismatch",
-                "The submitted judgment differs from the independently supplied projection.",
-            ));
-        }
-        // Replay the same immutable bytes through the existing admission path.
-        drop(submitted);
-        Ok(check(bytes))
+/// Replay one intensional judgment under a separate, verifier-owned root.
+/// The expected type must be fixed before inspecting submitted evidence.
+#[cfg(feature = "process")]
+pub fn replay_supervised_at(
+    expected: &Term,
+    worker: &std::path::Path,
+    bytes: &[u8],
+    limits: crate::limits::ReplayLimits,
+) -> Report {
+    if !limits.is_valid() {
+        return Report::refusal(
+            Foundation::Intensional,
+            limits.admission,
+            ReplayOutcome::Inconclusive,
+            "policy",
+            "invalid_limits",
+            "Invalid replay policy.",
+        );
     }
+    check_root(expected, bytes, limits.admission, |input| {
+        crate::process::replay_with_limits(worker, input, Foundation::Intensional, limits)
+    })
+}
+
+fn check_root(
+    expected: &Term,
+    bytes: &[u8],
+    limits: AdmissionLimits,
+    check: impl FnOnce(&[u8]) -> Report,
+) -> Report {
+    let foundation = Foundation::Intensional;
+    let submitted = match admission::decode_judgment(bytes, foundation, limits) {
+        Ok(judgment) => judgment,
+        Err(report) => return report,
+    };
+    if &submitted.statement != expected {
+        return Report::refusal(
+            foundation,
+            limits,
+            ReplayOutcome::Rejected,
+            "statement",
+            "projection_mismatch",
+            "The submitted judgment differs from the independently supplied projection.",
+        );
+    }
+    // Replay the same immutable bytes through the existing admission path.
+    drop(submitted);
+    check(bytes)
 }
