@@ -3728,3 +3728,238 @@ fn run_loop(n: Int) -> Float {
     }
     let _ = exits;
 }
+
+#[cfg(feature = "codegen")]
+#[test]
+fn osr_loop_region_executes_density7_from_cholesky_with_exact_parity_budget_and_oob_deopt() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::jit::verify::verify_osr_loop_regions;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+
+    let src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+implement Density7 {
+    fn from_cholesky(seed: Float) -> Density7 {
+        let mut l_re = [0.0; 49];
+        let mut l_im = [0.0; 49];
+        for i in 0..7 {
+            l_re[i * 7 + i] = 0.5 + seed * (i + 1) as Float * 0.03;
+        }
+        for i in 1..7 {
+            for j in 0..i {
+                l_re[i * 7 + j] = seed * ((i + j) as Float) * 0.02;
+                l_im[i * 7 + j] = -seed * ((i - j) as Float) * 0.015;
+            }
+        }
+        let mut g_re = [0.0; 49];
+        let mut g_im = [0.0; 49];
+        for i in 0..7 {
+            for j in 0..7 {
+                let mut s_re = 0.0;
+                let mut s_im = 0.0;
+                for k in 0..7 {
+                    let a_re = l_re[i * 7 + k];
+                    let a_im = l_im[i * 7 + k];
+                    let b_re = l_re[j * 7 + k];
+                    let b_im = l_im[j * 7 + k];
+                    s_re = s_re + a_re * b_re + a_im * b_im;
+                    s_im = s_im + a_im * b_re - a_re * b_im;
+                }
+                g_re[i * 7 + j] = s_re;
+                g_im[i * 7 + j] = s_im;
+            }
+        }
+        let mut tr = 0.0;
+        for i in 0..7 {
+            tr = tr + g_re[i * 7 + i];
+        }
+        let inv = 1.0 / tr;
+        for x in 0..49 {
+            g_re[x] = g_re[x] * inv;
+            g_im[x] = g_im[x] * inv;
+        }
+        Density7 { re: g_re, im: g_im }
+    }
+
+    fn purity(&self) -> Float {
+        let mut acc = 0.0;
+        for i in 0..49 {
+            let r = self.re[i];
+            let im = self.im[i];
+            acc = acc + r * r + im * im;
+        }
+        acc
+    }
+
+    fn is_hermitian(&self) -> Bool {
+        let mut ok = true;
+        for i in 0..7 {
+            for j in 0..7 {
+                if (self.re[i * 7 + j] - self.re[j * 7 + i]).abs() > 0.000000001 {
+                    ok = false;
+                }
+                if (self.im[i * 7 + j] + self.im[j * 7 + i]).abs() > 0.000000001 {
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+}
+
+fn bench_cholesky(n: Int) -> Float {
+    let mut acc = 0.0;
+    for i in 0..n {
+        let d = Density7.from_cholesky(1.0 + (i as Float) * 0.05);
+        if d.is_hermitian() {
+            acc = acc + d.purity();
+        }
+    }
+    acc
+}
+
+fn osr_oob_trigger(limit: Int) -> Float {
+    let mut a = [1.0; 4];
+    let mut s = 0.0;
+    for i in 0..limit {
+        s = s + a[i];
+    }
+    s
+}
+"#;
+    let ast = FastParser::new()
+        .parse_module_str(src, FileId::new(1))
+        .expect("parse OSR density7 source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("osr_density7").with_validation());
+    let mut module = cg.compile_module(&ast).expect("compile OSR density7");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let find = |suffix: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| {
+                module
+                    .get_string(f.name)
+                    .is_some_and(|n| n == suffix || n.ends_with(&format!(".{suffix}")))
+            })
+            .unwrap_or_else(|| panic!("missing function {suffix}"))
+            .id
+    };
+    let chol_id = find("Density7.from_cholesky");
+    let bench_id = find("bench_cholesky");
+    let oob_id = find("osr_oob_trigger");
+
+    // Verify `Density7.from_cholesky` discovers >= 3 pure OSR loops (7x7x7 matmul,
+    // 0..7 trace, 0..49 normalize) despite allocating 4 arrays + returning Density7.
+    let osr_loops = verify_osr_loop_regions(&module, chol_id, &module.typed_facts);
+    if osr_loops.len() < 3 {
+        let f = module.get_function(chol_id).unwrap();
+        let start = f.bytecode_offset as usize;
+        let ops = verum_vbc::bytecode::decode_instructions(
+            &module.bytecode[start..start + f.bytecode_length as usize],
+        )
+        .unwrap();
+        panic!(
+            "expected >= 3 verified OSR loops in Density7.from_cholesky, found {}; regs={} ops={ops:?}",
+            osr_loops.len(),
+            f.register_count
+        );
+    }
+    let oob_loops = verify_osr_loop_regions(&module, oob_id, &module.typed_facts);
+    assert_eq!(oob_loops.len(), 1, "osr_oob_trigger must verify its loop");
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let run = |policy: JitPolicy, iters: i64, max_insns: u64| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = max_insns;
+        cfg.timeout_ms = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let res = vm.execute_function_with_args(bench_id, &[verum_vbc::Value::from_i64(iters)]);
+        let live = vm.state.heap.object_count();
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (res, live, exits)
+    };
+
+    // 1. Unmetered exact bit-for-bit parity + deterministic heap retention over 32 iterations.
+    let (res_t0, live_t0, _) = run(JitPolicy::Disabled, 32, 0);
+    let (res_jit, live_jit, exits) = run(JitPolicy::AllowNative, 32, 0);
+    let val_t0 = res_t0.expect("Tier-0 bench_cholesky").as_f64();
+    let val_jit = res_jit.expect("JIT OSR bench_cholesky").as_f64();
+    assert!(val_t0 > 0.0 && val_t0.is_finite());
+    assert_eq!(
+        val_jit.to_bits(),
+        val_t0.to_bits(),
+        "OSR JIT from_cholesky must match Tier-0 bit-for-bit"
+    );
+    assert_eq!(
+        live_jit, live_t0,
+        "OSR JIT must preserve exact Tier-0 heap retirement (live_jit={live_jit} vs live_t0={live_t0})"
+    );
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        // 32 calls * (>= 3 OSR loops in from_cholesky + 2 native methods is_hermitian/purity) >= 160
+        assert!(
+            exits.returned >= 160,
+            "expected >= 160 native+OSR clean completions, got {exits:?}"
+        );
+        assert_eq!(exits.deoptimized, 0, "expected zero unexpected deopts, got {exits:?}");
+    }
+    let _ = exits;
+
+    // 2. Metered `max_instructions` budget parity cutting right through the middle
+    //    of the 7x7x7 OSR loop in `from_cholesky`.
+    for budget in [150u64, 1_500, 12_000] {
+        let (r_t0, _, _) = run(JitPolicy::Disabled, 2, budget);
+        let (r_jit, _, _) = run(JitPolicy::AllowNative, 2, budget);
+        match (r_t0, r_jit) {
+            (
+                Err(InterpreterError::InstructionLimitExceeded { .. }),
+                Err(InterpreterError::InstructionLimitExceeded { .. }),
+            ) => {}
+            (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "budget={budget}"),
+            (a, b) => panic!("budget={budget}: Tier-0={a:?} vs JIT OSR={b:?}"),
+        }
+    }
+
+    // 3. Out-of-bounds array index inside an OSR loop must deopt cleanly to Tier-0
+    //    and raise the exact same IndexOutOfBounds error.
+    let run_oob = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = 0;
+        cfg.timeout_ms = 0;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        vm.execute_function_with_args(oob_id, &[verum_vbc::Value::from_i64(8)])
+    };
+    let err_t0 = run_oob(JitPolicy::Disabled).expect_err("Tier-0 OOB");
+    let err_jit = run_oob(JitPolicy::AllowNative).expect_err("JIT OSR OOB");
+    assert!(
+        matches!(err_t0, InterpreterError::IndexOutOfBounds { index: 4, length: 4 }),
+        "unexpected Tier-0 OOB error: {err_t0:?}"
+    );
+    assert!(
+        matches!(err_jit, InterpreterError::IndexOutOfBounds { index: 4, length: 4 }),
+        "OSR JIT OOB must match Tier-0 exact IndexOutOfBounds(4, 4), got {err_jit:?}"
+    );
+}

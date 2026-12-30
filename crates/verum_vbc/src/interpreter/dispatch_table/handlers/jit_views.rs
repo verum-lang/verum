@@ -162,6 +162,68 @@ fn resolve_live_record_view(
     Some((bv.data.cast::<u64>(), u64::from(field_count)))
 }
 
+fn resolve_live_dynamic_array_view(
+    state: &InterpreterState,
+    receiver: Value,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    if autodiff_active(state) {
+        return None;
+    }
+    let place = cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
+    if !place.capabilities.has(Capabilities::READ) {
+        return None;
+    }
+    if writable {
+        place.require_write().ok()?;
+    }
+    let value = place.value;
+    if let Some((data, len)) = list_storage::resolve_live_list_view(state, value, writable) {
+        return Some((data, len));
+    }
+    if !value.is_regular_ptr() || value.is_nil() {
+        return None;
+    }
+    let owner = value.as_ptr::<heap::ObjectHeader>();
+    if owner.is_null() || !state.heap.contains(owner) {
+        return None;
+    }
+    if state.heap.projection_len(value).ok()?.is_some() {
+        return None;
+    }
+    // SAFETY: exact heap membership verified above.
+    let header = unsafe { &*owner };
+    let slot_bytes = std::mem::size_of::<Value>();
+    if header.type_id != TypeId::ARRAY
+        || !header.is_valid()
+        || header
+            .flags
+            .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
+        || (header.size as usize) % slot_bytes != 0
+        || (header.capabilities & Capabilities::READ) == 0
+    {
+        return None;
+    }
+    if writable && (header.capabilities & Capabilities::WRITE) == 0 {
+        return None;
+    }
+    let payload_bytes = header.size as usize;
+    let bv = state.heap.backing_view(owner.cast::<u8>());
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.payload_size != Some(payload_bytes)
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    if writable
+        && (state.heap.has_projections(owner as usize)
+            || state.source_heap_slots.contains_key(&(owner as usize)))
+    {
+        return None;
+    }
+    Some((bv.data.cast::<u64>(), (payload_bytes / slot_bytes) as u64))
+}
+
 /// Populate `out_views[0..view_params.len()]` with live CBGR-validated base
 /// pointers and element counts. Parent `Record` views always precede derived
 /// `RecordFieldArray` entries in `view_params`.
@@ -184,6 +246,10 @@ pub(crate) fn resolve_live_view_table(
             ViewKind::FixedArray { length, .. } => {
                 let val = state.registers.get(reg_base, Reg(vp.param_idx));
                 resolve_live_fixed_array_view(state, val, length, vp.writable)
+            }
+            ViewKind::DynamicArray { .. } => {
+                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                resolve_live_dynamic_array_view(state, val, vp.writable)
             }
             ViewKind::Record {
                 type_id,

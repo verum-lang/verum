@@ -1878,6 +1878,29 @@ fn dispatch_until_return_inner(
                 // Do not batch past an observable return to an outer dispatcher
                 // or a pending yield. A fallible node reports its own wire site.
                 let opcode_byte = cached_bc[pc];
+                if baseline_jit
+                    && ((opcode_byte >= crate::instruction::Opcode::EqI as u8
+                        && opcode_byte <= crate::instruction::Opcode::GeF as u8)
+                        || (opcode_byte >= crate::instruction::Opcode::JmpEq as u8
+                            && opcode_byte <= crate::instruction::Opcode::JmpGe as u8))
+                    && !state.task_may_suspend
+                    && state.call_stack.current_generic_witnesses().is_none()
+                    && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                    && state.baseline_jit_may_osr(func_id, pc as u32)
+                {
+                    match crate::jit::try_execute_live_osr_loop(
+                        state,
+                        func_id,
+                        pc as u32,
+                        max_instructions,
+                        timeout_deadline,
+                    )? {
+                        crate::jit::LiveJitStep::Deopted => continue 'step,
+                        crate::jit::LiveJitStep::Skipped
+                        | crate::jit::LiveJitStep::EntryGuard
+                        | crate::jit::LiveJitStep::ReturnedValue(_) => {}
+                    }
+                }
                 if scalar_runs
                     && SCALAR_START[opcode_byte as usize]
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)

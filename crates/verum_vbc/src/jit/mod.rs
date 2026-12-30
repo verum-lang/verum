@@ -15,6 +15,7 @@ pub mod aarch64;
 pub mod exec_mem;
 pub mod verify;
 
+use crate::interpreter::dispatch_table::handlers::permits_native_body as is_non_intercepted_jit_callee;
 use crate::instruction::Reg;
 use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult, InterpreterState};
 use crate::module::{FunctionId, VbcModule};
@@ -29,7 +30,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
     CalleeResolution, JitRejectReason, MAX_JIT_VIEWS, ScalarSlotKind, VerifiedArrayViewParam,
-    VerifiedNativeCall, VerifiedScalarRegion, verify_scalar_region_with_callees,
+    VerifiedNativeCall, VerifiedOsrLoop, VerifiedScalarRegion, verify_osr_loop_regions,
+    verify_scalar_region_with_callees,
 };
 use verum_common::{List, Map, Text};
 
@@ -374,12 +376,12 @@ pub struct CompiledEntry {
     /// Conservative upper bound on logical VBC instructions executed between
     /// consecutive backedge fuel checks (or across one full straight-line call).
     max_segment_steps: u64,
+    /// Maximum additional guest frames elided by one native call chain.
+    /// Parallel branches and sequential calls take the maximum, not a sum.
+    nested_frames: u8,
     has_deopt_ops: bool,
     bytecode_digest: [u8; 32],
     deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
-    /// Exact operand PCs (`call_pc + 1`) of every verified, non-intercepted
-    /// direct `Instruction::Call` lowered to native `BLR` inside this entry.
-    native_call_pcs: List<u16>,
 }
 
 impl CompiledEntry {
@@ -485,6 +487,36 @@ impl CompiledEntry {
     }
 }
 
+/// Compact runtime metadata for one verified mid-function OSR loop region
+/// stored inside [`JitCache`].
+pub struct CompiledOsrLoop {
+    entry_pc: u32,
+    exit_pcs: List<u32>,
+    entry_ptr: usize,
+    register_count: u16,
+    view_params: List<VerifiedArrayViewParam>,
+    live_in_scalars: List<(u16, ScalarSlotKind)>,
+    written_regs: List<u16>,
+    max_segment_steps: u64,
+    deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
+}
+
+impl CompiledOsrLoop {
+    #[inline]
+    fn slot_kinds_at_pc(&self, vbc_pc: u32) -> &[ScalarSlotKind] {
+        self.deopt_slot_maps
+            .get(&vbc_pc)
+            .map(List::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+enum OsrCacheSlot {
+    Unseen,
+    Loops(List<CompiledOsrLoop>),
+    None,
+}
+
 enum JitSlot {
     Unseen,
     Compiling,
@@ -519,6 +551,7 @@ pub struct JitCache {
     verified_functions: usize,
     arena: ExecCodeArena,
     slots: List<JitSlot>,
+    osr_slots: List<OsrCacheSlot>,
     exits: LiveFrameExits,
     metered: Option<bool>,
 }
@@ -526,14 +559,17 @@ pub struct JitCache {
 impl JitCache {
     pub fn new(module: &Arc<VbcModule>, verified_functions: usize) -> Self {
         let mut slots = List::with_capacity(verified_functions);
+        let mut osr_slots = List::with_capacity(verified_functions);
         for _ in 0..verified_functions {
             slots.push(JitSlot::Unseen);
+            osr_slots.push(OsrCacheSlot::Unseen);
         }
         Self {
             owner: Arc::downgrade(module),
             verified_functions,
             arena: ExecCodeArena::new(),
             slots,
+            osr_slots,
             exits: LiveFrameExits::default(),
             metered: None,
         }
@@ -547,6 +583,9 @@ impl JitCache {
             // No native frame is active while the dispatcher holds this cache.
             for slot in self.slots.iter_mut() {
                 *slot = JitSlot::Unseen;
+            }
+            for osr in self.osr_slots.iter_mut() {
+                *osr = OsrCacheSlot::Unseen;
             }
             self.arena = ExecCodeArena::new();
         }
@@ -579,20 +618,106 @@ impl JitCache {
         self.arena.slab_count()
     }
 
+    /// Cheap O(1) read-only check before taking the JIT cache on a loop header.
+    /// Only functions rejected from whole-function JIT (`JitSlot::Rejected`)
+    /// use mid-function loop OSR so a whole-function deopt resumes purely in
+    /// Tier-0 without compiling a redundant loop copy.
     #[inline]
-    pub fn has_verified_native_call_site(
+    pub fn may_have_osr_at(
         &self,
         module: &Arc<VbcModule>,
-        caller: FunctionId,
-        operand_pc: u16,
+        func_id: FunctionId,
+        pc: u32,
     ) -> bool {
         if !self.is_bound_to(module) {
             return false;
         }
-        match self.slots.get(caller.0 as usize) {
-            Some(JitSlot::Compiled(entry)) => entry.native_call_pcs.contains(&operand_pc),
+        let idx = func_id.0 as usize;
+        if !matches!(self.slots.get(idx), Some(JitSlot::Rejected)) {
+            return false;
+        }
+        match self.osr_slots.get(idx) {
+            Some(OsrCacheSlot::Unseen) => true,
+            Some(OsrCacheSlot::Loops(loops)) => loops.iter().any(|l| l.entry_pc == pc),
             _ => false,
         }
+    }
+
+    /// Lazily verify and compile outermost pure numeric/array loop regions inside
+    /// `func_id`, returning the matching [`CompiledOsrLoop`] for `entry_pc`.
+    pub fn get_or_compile_osr_loop(
+        &mut self,
+        module: &Arc<VbcModule>,
+        func_id: FunctionId,
+        entry_pc: u32,
+    ) -> Option<&CompiledOsrLoop> {
+        if !self.is_bound_to(module) {
+            return None;
+        }
+        let idx = func_id.0 as usize;
+        if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Rejected) {
+            return None;
+        }
+        if matches!(self.osr_slots[idx], OsrCacheSlot::Unseen) {
+            self.compile_osr_slot(module.as_ref(), func_id);
+        }
+        match &self.osr_slots[idx] {
+            OsrCacheSlot::Loops(loops) => loops.iter().find(|l| l.entry_pc == entry_pc),
+            _ => None,
+        }
+    }
+
+    fn compile_osr_slot(&mut self, module: &VbcModule, func_id: FunctionId) {
+        let idx = func_id.0 as usize;
+        if idx >= self.verified_functions || !matches!(self.osr_slots[idx], OsrCacheSlot::Unseen) {
+            return;
+        }
+        if !module
+            .get_function(func_id)
+            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
+        {
+            self.osr_slots[idx] = OsrCacheSlot::None;
+            return;
+        }
+        let metered = *self.metered.get_or_insert(false);
+        let verified_loops: List<VerifiedOsrLoop> =
+            verify_osr_loop_regions(module, func_id, &module.typed_facts);
+        if verified_loops.is_empty() {
+            self.osr_slots[idx] = OsrCacheSlot::None;
+            return;
+        }
+        let mut compiled: List<CompiledOsrLoop> = List::with_capacity(verified_loops.len());
+        for osr in verified_loops {
+            let emitted = aarch64::emit_region(&osr.region, metered);
+            let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
+                continue;
+            };
+            let mut deopt_slot_maps: Map<u32, List<ScalarSlotKind>> =
+                Map::with_capacity(emitted.deopt_pcs.len());
+            for &pc in emitted.deopt_pcs.iter() {
+                if let Some(&instr_idx) = osr.region.pc_to_index.get(&pc) {
+                    deopt_slot_maps
+                        .insert(pc, osr.region.instructions[instr_idx].in_slot_kinds.clone());
+                }
+            }
+            let max_segment_steps = (osr.region.instructions.len() as u64).max(1);
+            compiled.push(CompiledOsrLoop {
+                entry_pc: osr.entry_pc,
+                exit_pcs: osr.exit_pcs,
+                entry_ptr: ptr.as_ptr() as usize,
+                register_count: osr.region.register_count,
+                view_params: osr.region.view_params,
+                live_in_scalars: osr.live_in_scalars,
+                written_regs: osr.written_regs,
+                max_segment_steps,
+                deopt_slot_maps,
+            });
+        }
+        self.osr_slots[idx] = if compiled.is_empty() {
+            OsrCacheSlot::None
+        } else {
+            OsrCacheSlot::Loops(compiled)
+        };
     }
 
     /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
@@ -625,6 +750,7 @@ impl JitCache {
         module: &VbcModule,
         callee_id: FunctionId,
         depth: usize,
+        nested_frames: &mut u8,
     ) -> CalleeResolution {
         if depth > MAX_CALLEE_COMPILE_DEPTH {
             return CalleeResolution::DepthExceeded;
@@ -633,12 +759,8 @@ impl JitCache {
         if idx >= self.verified_functions {
             return CalleeResolution::Unavailable;
         }
-        if !module
-            .get_function(callee_id)
-            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
-        {
-            return CalleeResolution::Unavailable;
-        }
+        // Only compile_slot publishes entries. Its immutable image and
+        // descriptor verdict also cover every later caller of this slot.
         if matches!(self.slots[idx], JitSlot::Unseen) {
             match self.compile_slot(module, callee_id, depth) {
                 CompileSlotOutcome::Compiled => {}
@@ -659,6 +781,12 @@ impl JitCache {
                 {
                     return CalleeResolution::Unavailable;
                 }
+                // A precompiled child may have been admitted at a shallower
+                // depth. Recheck its entire chain before linking this edge.
+                if usize::from(entry.nested_frames) > MAX_CALLEE_COMPILE_DEPTH - depth {
+                    return CalleeResolution::DepthExceeded;
+                }
+                *nested_frames = (*nested_frames).max(1 + entry.nested_frames);
                 let mut callee_view_params = [None; MAX_JIT_VIEWS];
                 for (i, &vp) in entry.view_params.iter().enumerate() {
                     callee_view_params[i] = Some(vp);
@@ -697,6 +825,7 @@ impl JitCache {
         }
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
+        let mut nested_frames = 0;
         let verified = verify_scalar_region_with_callees(
             module,
             func_id,
@@ -708,7 +837,7 @@ impl JitCache {
                     // and replay the child's steps. Keep separate VM frames.
                     CalleeResolution::Unavailable
                 } else {
-                    self.compile_callee(module, callee_id, depth + 1)
+                    self.compile_callee(module, callee_id, depth + 1, &mut nested_frames)
                 }
             },
         );
@@ -759,15 +888,6 @@ impl JitCache {
         let fast_entry_ptr = emitted
             .fast_entry_offset
             .map(|off| entry_ptr.wrapping_add(off));
-        let mut native_call_pcs: List<u16> = List::new();
-        for instr in region.instructions.iter() {
-            if instr.native_callee.is_some()
-                && !instr.deopt_to_tier0
-                && let Ok(operand_pc) = u16::try_from(instr.pc.saturating_add(1))
-            {
-                native_call_pcs.push(operand_pc);
-            }
-        }
         let entry = CompiledEntry {
             entry_ptr,
             fast_entry_ptr,
@@ -778,11 +898,11 @@ impl JitCache {
             return_rep: region.return_rep,
             returns_unit: region.returns_unit,
             has_backedge: transitive_backedge,
+            nested_frames,
             max_segment_steps,
             has_deopt_ops: region.has_deopt_ops,
             bytecode_digest: region.bytecode_digest,
             deopt_slot_maps,
-            native_call_pcs,
         };
         self.slots[idx] = JitSlot::Compiled(Box::new(entry));
         CompileSlotOutcome::Compiled
@@ -802,54 +922,6 @@ pub(crate) enum LiveJitStep {
     /// `DeoptToTier0`) after materializing all live scalar registers and exact
     /// `vbc_pc` onto the active Tier-0 frame.
     Deopted,
-}
-
-fn is_non_intercepted_jit_callee(
-    module: &VbcModule,
-    desc: &crate::module::FunctionDescriptor,
-) -> bool {
-    if desc.requires_intrinsic_implementation() {
-        return false;
-    }
-    if crate::record_call::source_record(module, desc).is_some()
-        || crate::record_call::source_cursor(module, desc).is_some()
-        || crate::record_call::source_text(module, desc)
-    {
-        return true;
-    }
-    let Some(name) = module.strings.get(desc.name) else {
-        return true;
-    };
-    if crate::interpreter::dispatch_table::handlers::wrapper_name_matches(name) {
-        return false;
-    }
-    if name.starts_with("core.io.")
-        || name.starts_with("core.sys.")
-        || name.starts_with("core.net.")
-        || name.starts_with("core.shell.")
-        || name.starts_with("core.process.")
-        || name.starts_with("core.base.env.")
-        || name.starts_with("core.base.panic.")
-        || name.starts_with("core.base.error.Backtrace.")
-    {
-        return false;
-    }
-    let bare = name.rsplit('.').next().unwrap_or(name);
-    !matches!(
-        bare,
-        "verum_get_runtime_async_worker_threads"
-            | "verum_get_runtime_task_stack_size"
-            | "sh"
-            | "sh_check"
-            | "block_on"
-            | "panic_impl"
-            | "catch_unwind"
-            | "print"
-            | "println"
-            | "eprint"
-            | "eprintln"
-            | "println_empty"
-    )
 }
 
 fn unbox_arg(val: Value, rep: ValueRep) -> Option<i64> {
@@ -898,7 +970,7 @@ pub(crate) fn try_execute_live_frame(
     let Some(frame) = state.call_stack.current() else {
         return Ok(LiveJitStep::Skipped);
     };
-    if frame.operand_end != u32::MAX {
+    if frame.operand_end != u32::MAX || state.pending_call_witness.is_some() {
         return Ok(LiveJitStep::Skipped);
     }
     // Fail closed whenever reverse/Hessian autodiff taping is active so every
@@ -925,7 +997,11 @@ pub(crate) fn try_execute_live_frame(
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
             return Ok(LiveJitStep::Skipped);
         };
-        if entry.register_count() > frame_reg_count {
+        // Let Tier 0 report overflow at the actual Call, after any earlier
+        // branch or failure. A skipped native entry has made no writes.
+        if entry.register_count() > frame_reg_count
+            || !state.call_stack.can_push_frames(usize::from(entry.nested_frames))
+        {
             return Ok(LiveJitStep::Skipped);
         }
 
@@ -1067,6 +1143,204 @@ pub(crate) fn try_execute_live_frame(
         }
         Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard) => {
             cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
+        }
+        Ok(LiveJitStep::Skipped) | Err(_) => {}
+    }
+    state.baseline_jit = Some(cache);
+    step_result
+}
+
+fn unbox_slot_kind(val: Value, kind: ScalarSlotKind) -> Option<i64> {
+    match kind {
+        ScalarSlotKind::Int => (val.is_int() && !val.is_boxed_i128()).then(|| val.as_i64()),
+        ScalarSlotKind::Float => val.is_float().then(|| val.as_f64().to_bits() as i64),
+        ScalarSlotKind::Bool => val.is_bool().then(|| i64::from(val.as_bool())),
+        ScalarSlotKind::Unit => val.is_unit().then_some(0),
+        _ => None,
+    }
+}
+
+fn run_native_window(
+    entry_ptr: usize,
+    buf: &mut [i64],
+    views: &[JitArrayView],
+    fuel: u64,
+    retired: &mut u64,
+) -> (u32, u32, u64) {
+    let mut rem_fuel = fuel;
+    let mut out_val: i64 = 0;
+    let mut deopt_pc: u32 = 0;
+    let views_ptr = if views.is_empty() {
+        std::ptr::null()
+    } else {
+        views.as_ptr()
+    };
+    let retired_ptr = std::ptr::from_mut(retired);
+    #[cfg(target_arch = "aarch64")]
+    let status = {
+        let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
+        unsafe { entry(buf.as_mut_ptr(), &mut rem_fuel, &mut out_val, &mut deopt_pc, views_ptr, retired_ptr) }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let status = {
+        let _ = (entry_ptr, buf, views_ptr, retired_ptr, &mut out_val);
+        STATUS_DEOPT_TO_TIER0
+    };
+    (status, deopt_pc, rem_fuel)
+}
+
+/// Attempt mid-function on-stack replacement (OSR) for a verified pure
+/// numeric/array loop header at `(func_id, entry_pc)`.
+pub(crate) fn try_execute_live_osr_loop(
+    state: &mut InterpreterState,
+    func_id: FunctionId,
+    entry_pc: u32,
+    max_instructions: u64,
+    timeout_deadline: Option<Instant>,
+) -> InterpreterResult<LiveJitStep> {
+    let Some(frame) = state.call_stack.current() else {
+        return Ok(LiveJitStep::Skipped);
+    };
+    if frame.operand_end != u32::MAX {
+        return Ok(LiveJitStep::Skipped);
+    }
+    if state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+    {
+        return Ok(LiveJitStep::Skipped);
+    }
+    let reg_base = frame.reg_base;
+    let frame_reg_count = frame.reg_count;
+
+    let Some(mut cache) = state.baseline_jit.take() else {
+        return Ok(LiveJitStep::Skipped);
+    };
+
+    let mut clean_loop_exit = false;
+    let step_result = (|| -> InterpreterResult<LiveJitStep> {
+        let poll = crate::interpreter::dispatch_table::live_jit_poll_window(state);
+        let metered = max_instructions != 0 || poll.is_some();
+        cache.select_metering(metered);
+        let Some(loop_entry) = cache.get_or_compile_osr_loop(&state.module, func_id, entry_pc)
+        else {
+            return Ok(LiveJitStep::Skipped);
+        };
+        if loop_entry.register_count > frame_reg_count {
+            return Ok(LiveJitStep::Skipped);
+        }
+
+        let view_params = loop_entry.view_params.as_slice();
+        let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
+        if !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table(
+            state,
+            reg_base,
+            view_params,
+            &mut stack_views,
+        ) {
+            return Ok(LiveJitStep::Skipped);
+        }
+        let active_views = &stack_views[..view_params.len()];
+
+        let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
+            65_536
+        } else {
+            10_000_000
+        };
+        let before = state.global_instruction_count.saturating_sub(1);
+        if metered {
+            let available = if max_instructions == 0 {
+                u64::MAX
+            } else {
+                max_instructions.saturating_sub(before)
+            }
+            .min(poll.unwrap_or(u64::MAX));
+            let segments = available / loop_entry.max_segment_steps;
+            if segments == 0 {
+                return Ok(LiveJitStep::Skipped);
+            }
+            fuel = fuel.min(segments - 1);
+        }
+
+        let reg_count = usize::from(loop_entry.register_count).max(1);
+        let mut stack_regs = [0i64; STACK_REG_WINDOW];
+        let mut heap_regs: List<i64>;
+        let buf: &mut [i64] = if reg_count <= STACK_REG_WINDOW {
+            &mut stack_regs[..reg_count]
+        } else {
+            heap_regs = List::from_elem(0i64, reg_count);
+            heap_regs.as_mut_slice()
+        };
+
+        // Strictly validate and unbox every live-in scalar register.
+        for &(reg_idx, kind) in loop_entry.live_in_scalars.iter() {
+            let val = state.registers.get(reg_base, Reg(reg_idx));
+            let Some(raw) = unbox_slot_kind(val, kind) else {
+                return Ok(LiveJitStep::Skipped);
+            };
+            buf[usize::from(reg_idx)] = raw;
+        }
+
+        let mut retired = 0u64;
+        let (status, vbc_pc, rem_fuel) =
+            run_native_window(loop_entry.entry_ptr, buf, active_views, fuel, &mut retired);
+        if !matches!(
+            status,
+            STATUS_DEOPT_TO_TIER0 | STATUS_FUEL_EXHAUSTED | STATUS_DIVISION_BY_ZERO
+        ) {
+            return Err(InterpreterError::InvalidBytecode {
+                pc: vbc_pc as usize,
+                message: format!("unexpected OSR JIT exit status {status}"),
+            });
+        }
+
+        if metered {
+            if retired == 0 && vbc_pc == entry_pc {
+                return Ok(LiveJitStep::EntryGuard);
+            }
+            state.global_instruction_count = before + retired;
+        } else {
+            let consumed = match status {
+                STATUS_DEOPT_TO_TIER0 => fuel.saturating_sub(rem_fuel),
+                STATUS_FUEL_EXHAUSTED => fuel,
+                _ => 0,
+            };
+            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+        }
+
+        // Materialize ONLY registers written inside the loop, leaving all other
+        // outer-frame locals, references, and heap owners completely untouched.
+        let slot_kinds = loop_entry.slot_kinds_at_pc(vbc_pc);
+        for &wr in loop_entry.written_regs.iter() {
+            let i = usize::from(wr);
+            let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
+            if let ScalarSlotKind::ArrayView { param_idx, .. } = kind {
+                if wr != param_idx {
+                    let orig = state.registers.get(reg_base, Reg(param_idx));
+                    state.registers.set(reg_base, Reg(wr), orig);
+                }
+                continue;
+            }
+            if !kind.is_live_value() {
+                continue;
+            }
+            let boxed = box_slot_value(buf[i], kind)?;
+            state.registers.set(reg_base, Reg(wr), boxed);
+        }
+        state.call_stack.set_pc(vbc_pc);
+        clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
+        Ok(LiveJitStep::Deopted)
+    })();
+
+    match &step_result {
+        Ok(LiveJitStep::Deopted) if clean_loop_exit => {
+            cache.exits.returned = cache.exits.returned.saturating_add(1);
+        }
+        Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard) => {
+            cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
+        }
+        Ok(LiveJitStep::ReturnedValue(_)) => {
+            cache.exits.returned = cache.exits.returned.saturating_add(1);
         }
         Ok(LiveJitStep::Skipped) | Err(_) => {}
     }

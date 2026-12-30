@@ -935,15 +935,9 @@ pub struct InterpreterState {
     /// Incremented by BypassBegin, decremented by BypassEnd.
     pub cbgr_bypass_depth: u32,
 
-    /// Per-function verdict of the `handle_call` intercept ladder
-    /// (calls.rs): 0 = unknown, 1 = no intercept's NAME matches (skip
-    /// the whole 18-rung ladder — no string ops, no name alloc),
-    /// 2 = only the shape-guarded wrapper rung's name matches (try
-    /// just that one).  Indexed by `FunctionId.0`; grows on demand.
-    /// Sound because every non-wrapper rung's verdict is a pure
-    /// function of (name, argc) — both fixed per descriptor — and the
-    /// env toggles the rungs consult are process-cached in
-    /// `env_flags`.
+    /// Exact-arity route in this image (see handlers/call_route.rs).
+    /// Only immutable descriptor decisions are cached. Runtime probes may
+    /// decline for one value and succeed for the next.
     pub intercept_verdicts: Vec<u8>,
 
     /// Last identity issued by the shared bridge allocation/generation issuer.
@@ -4356,20 +4350,16 @@ impl InterpreterState {
         self.baseline_jit.as_deref()
     }
 
-    /// True iff `(caller, operand_pc)` is a verified, non-intercepted direct
-    /// `Call` lowered to native `BLR` in the active image's baseline JIT cache.
+    /// Cheap O(1) check before entering mid-function baseline JIT loop OSR.
     #[inline]
-    pub(in crate::interpreter) fn baseline_jit_verified_call_site(
+    pub(in crate::interpreter) fn baseline_jit_may_osr(
         &self,
-        caller: FunctionId,
-        operand_pc: u16,
+        func_id: FunctionId,
+        pc: u32,
     ) -> bool {
-        if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
-            return false;
-        }
-        self.baseline_jit.as_deref().is_some_and(|cache| {
-            cache.has_verified_native_call_site(&self.module, caller, operand_pc)
-        })
+        self.baseline_jit
+            .as_deref()
+            .is_some_and(|cache| cache.may_have_osr_at(&self.module, func_id, pc))
     }
 
     /// Returns a snapshot of current execution state for debugging.

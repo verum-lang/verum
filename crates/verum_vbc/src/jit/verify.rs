@@ -70,6 +70,10 @@ pub enum ViewKind {
     List { elem: ArrayElemKind },
     /// Borrowed `&[T; N]` or `&mut [T; N]`.
     FixedArray { elem: ArrayElemKind, length: u64 },
+    /// Live-in OSR array/list register validated dynamically at loop entry as
+    /// either a live `TypeId::LIST` or a live `TypeId::ARRAY` with exact CBGR
+    /// capabilities (`len` read from the live object header).
+    DynamicArray { elem: ArrayElemKind },
     /// Borrowed `&Record` or `&mut Record` (concrete non-generic record).
     Record { type_id: TypeId, field_count: u16 },
     /// Derived array/list view loaded via `GetF` from a validated `Record` view
@@ -1130,7 +1134,9 @@ pub fn verify_scalar_region_with_callees(
             let p = usize::from(vp.param_idx);
             if p < n_regs {
                 states[0][p] = match vp.kind {
-                    ViewKind::List { elem } | ViewKind::FixedArray { elem, .. } => {
+                    ViewKind::List { elem }
+                    | ViewKind::FixedArray { elem, .. }
+                    | ViewKind::DynamicArray { elem } => {
                         ScalarSlotKind::ArrayView {
                             view_idx: vp.view_idx,
                             param_idx: vp.param_idx,
@@ -1916,4 +1922,1439 @@ pub fn verify_scalar_region_with_callees(
         instructions,
         pc_to_index,
     })
+}
+
+/// Verified pure-numeric / array-view outermost loop subgraph for mid-function
+/// on-stack replacement (OSR) inside allocating functions (T6607).
+#[derive(Debug, Clone)]
+pub struct VerifiedOsrLoop {
+    /// Exact bytecode PC of the loop header (`CmpI` / `CmpF` / `JmpCmp`).
+    pub entry_pc: u32,
+    /// Distinct out-of-loop exit PCs emitted as synthetic `deopt_to_tier0` stubs.
+    pub exit_pcs: List<u32>,
+    /// Live-in scalar registers `(reg, kind)` validated & unboxed at loop entry.
+    pub live_in_scalars: List<(u16, ScalarSlotKind)>,
+    /// Registers that may be written inside the loop; exit materialization
+    /// updates ONLY these registers so outer-frame objects are never clobbered.
+    pub written_regs: List<u16>,
+    /// Complete verified region ready for `aarch64::emit_region`.
+    pub region: VerifiedScalarRegion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsrEntryKind {
+    Int,
+    Float,
+    Bool,
+    Unit,
+    Array {
+        elem: Option<ArrayElemKind>,
+        writable: bool,
+    },
+}
+
+fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
+    match instr {
+        Instruction::Mov { dst, .. }
+        | Instruction::LoadI { dst, .. }
+        | Instruction::LoadSmallI { dst, .. }
+        | Instruction::LoadF { dst, .. }
+        | Instruction::LoadK { dst, .. }
+        | Instruction::LoadTrue { dst }
+        | Instruction::LoadFalse { dst }
+        | Instruction::LoadUnit { dst }
+        | Instruction::CloneTyped { dst, .. }
+        | Instruction::Not { dst, .. }
+        | Instruction::CvtIF { dst, .. }
+        | Instruction::CvtBI { dst, .. }
+        | Instruction::CvtFI { dst, .. }
+        | Instruction::CvtToF { dst, .. }
+        | Instruction::CvtToI { dst, .. }
+        | Instruction::BinaryI { dst, .. }
+        | Instruction::UnaryI { dst, .. }
+        | Instruction::BinaryF { dst, .. }
+        | Instruction::UnaryF { dst, .. }
+        | Instruction::Bitwise { dst, .. }
+        | Instruction::CmpI { dst, .. }
+        | Instruction::CmpF { dst, .. }
+        | Instruction::Len { dst, .. }
+        | Instruction::GetE { dst, .. } => Some(*dst),
+        Instruction::MathExtended { sub_op, operands } => {
+            decode_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
+        }
+        _ => None,
+    }
+}
+
+fn osr_instr_uses(instr: &Instruction, out: &mut [Reg; 3]) -> usize {
+    match instr {
+        Instruction::Mov { src, .. }
+        | Instruction::CloneTyped { src, .. }
+        | Instruction::Not { src, .. }
+        | Instruction::CvtIF { src, .. }
+        | Instruction::CvtBI { src, .. }
+        | Instruction::CvtFI { src, .. }
+        | Instruction::CvtToF { src, .. }
+        | Instruction::CvtToI { src, .. }
+        | Instruction::UnaryI { src, .. }
+        | Instruction::UnaryF { src, .. } => {
+            out[0] = *src;
+            1
+        }
+        Instruction::MathExtended { sub_op, operands } => {
+            if let Some((_, _, src)) = decode_unary_math_f64(*sub_op, operands) {
+                out[0] = src;
+                1
+            } else {
+                0
+            }
+        }
+        Instruction::BinaryI { a, b, .. }
+        | Instruction::BinaryF { a, b, .. }
+        | Instruction::CmpI { a, b, .. }
+        | Instruction::CmpF { a, b, .. }
+        | Instruction::JmpCmp { a, b, .. } => {
+            out[0] = *a;
+            out[1] = *b;
+            2
+        }
+        Instruction::Bitwise { op, a, b, .. } => {
+            out[0] = *a;
+            if matches!(op, BitwiseOp::Not) {
+                1
+            } else {
+                out[1] = *b;
+                2
+            }
+        }
+        Instruction::Len { arr, .. } => {
+            out[0] = *arr;
+            1
+        }
+        Instruction::GetE { arr, idx, .. } => {
+            out[0] = *arr;
+            out[1] = *idx;
+            2
+        }
+        Instruction::SetE { arr, idx, value } => {
+            out[0] = *arr;
+            out[1] = *idx;
+            out[2] = *value;
+            3
+        }
+        Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+            out[0] = *cond;
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn osr_merge_entry_kind(slot: &mut Option<OsrEntryKind>, req: OsrEntryKind) -> bool {
+    match (*slot, req) {
+        (None, r) => {
+            *slot = Some(r);
+            true
+        }
+        (Some(a), b) if a == b => true,
+        (
+            Some(OsrEntryKind::Array {
+                elem: e1,
+                writable: w1,
+            }),
+            OsrEntryKind::Array {
+                elem: e2,
+                writable: w2,
+            },
+        ) => {
+            let elem = match (e1, e2) {
+                (None, x) | (x, None) => x,
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => return false,
+            };
+            *slot = Some(OsrEntryKind::Array {
+                elem,
+                writable: w1 || w2,
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Discover and strictly verify outermost pure-numeric / array-view loop
+/// subgraphs inside `func_id` for mid-function OSR execution (T6607).
+///
+/// Fails closed (returns an empty list or skips individual loops) on any
+/// unverified opcode, multi-entry loop, ambiguous live-in kind, register
+/// window overflow, or CFG dataflow conflict.
+pub fn verify_osr_loop_regions(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+) -> List<VerifiedOsrLoop> {
+    let mut results: List<VerifiedOsrLoop> = List::new();
+    let Some(fact) = facts.get(func_id) else {
+        return results;
+    };
+    let Some(desc) = module.get_function(func_id) else {
+        return results;
+    };
+    if desc.register_count == 0
+        || desc.register_count > MAX_JIT_REGISTERS
+        || desc.bytecode_length == 0
+    {
+        return results;
+    }
+    let Ok(actual_digest) = TypedExecutionFacts::function_bytecode_digest(module, func_id) else {
+        return results;
+    };
+    if actual_digest != fact.bytecode_digest {
+        return results;
+    }
+    let start_off = desc.bytecode_offset as usize;
+    let Some(end_off) = start_off.checked_add(desc.bytecode_length as usize) else {
+        return results;
+    };
+    let Some(body) = module.bytecode.get(start_off..end_off) else {
+        return results;
+    };
+
+    // Decode the entire function linearly to validate every jump boundary.
+    let mut decoded: List<(u32, u32, Instruction)> = List::new();
+    let mut pc_to_full_idx: Map<u32, usize> = Map::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        if decoded.len() >= MAX_JIT_INSTRUCTIONS {
+            return results;
+        }
+        let pc = offset as u32;
+        let Ok(instr) = decode_instruction(body, &mut offset) else {
+            return results;
+        };
+        let next_pc = offset as u32;
+        pc_to_full_idx.insert(pc, decoded.len());
+        decoded.push((pc, next_pc, instr));
+    }
+    let total_instrs = decoded.len();
+    if total_instrs == 0 {
+        return results;
+    }
+
+    // Resolve all branch targets across the function and collect ONLY backward
+    // edges whose own span [target_idx..=idx] has a pure loop header and passes
+    // the OSR opcode whitelist. Filtering before merging prevents unrelated
+    // backward jumps (e.g. TryBegin unwind prologues or ListPush repeat loops)
+    // from swallowing genuine pure numeric loops.
+    let reg_limit = desc.register_count;
+    let is_osr_op_allowed = |instr: &Instruction| -> bool {
+        let reg_ok = |r: Reg| r.0 < reg_limit;
+        match instr {
+            Instruction::Nop => true,
+            Instruction::Mov { dst, src } => reg_ok(*dst) && reg_ok(*src),
+            Instruction::LoadI { dst, .. }
+            | Instruction::LoadSmallI { dst, .. }
+            | Instruction::LoadF { dst, .. }
+            | Instruction::LoadTrue { dst }
+            | Instruction::LoadFalse { dst }
+            | Instruction::LoadUnit { dst } => reg_ok(*dst),
+            Instruction::LoadK { dst, const_id } => {
+                reg_ok(*dst)
+                    && matches!(
+                        module.constants.get(*const_id as usize),
+                        Some(Constant::Int(_) | Constant::Float(_))
+                    )
+            }
+            Instruction::DropTyped { src, type_ref } => {
+                reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+            }
+            Instruction::CloneTyped { dst, src, type_ref } => {
+                reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+            }
+            Instruction::Not { dst, src }
+            | Instruction::CvtIF { dst, src }
+            | Instruction::CvtBI { dst, src }
+            | Instruction::CvtToF { dst, src }
+            | Instruction::CvtToI { dst, src }
+            | Instruction::CvtFI { dst, src, .. }
+            | Instruction::UnaryI { dst, src, .. } => reg_ok(*dst) && reg_ok(*src),
+            Instruction::BinaryI { op, dst, a, b } => {
+                matches!(
+                    op,
+                    BinaryIntOp::Add
+                        | BinaryIntOp::Sub
+                        | BinaryIntOp::Mul
+                        | BinaryIntOp::Div
+                        | BinaryIntOp::Mod
+                ) && reg_ok(*dst)
+                    && reg_ok(*a)
+                    && reg_ok(*b)
+            }
+            Instruction::BinaryF { op, dst, a, b } => {
+                matches!(
+                    op,
+                    BinaryFloatOp::Add
+                        | BinaryFloatOp::Sub
+                        | BinaryFloatOp::Mul
+                        | BinaryFloatOp::Div
+                ) && reg_ok(*dst)
+                    && reg_ok(*a)
+                    && reg_ok(*b)
+            }
+            Instruction::UnaryF { op, dst, src } => {
+                matches!(op, UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt)
+                    && reg_ok(*dst)
+                    && reg_ok(*src)
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                decode_unary_math_f64(*sub_op, operands)
+                    .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
+            }
+            Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
+            Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
+                reg_ok(*dst) && reg_ok(*a) && reg_ok(*b)
+            }
+            Instruction::Len { dst, arr, .. } => reg_ok(*dst) && reg_ok(*arr),
+            Instruction::GetE { dst, arr, idx } => reg_ok(*dst) && reg_ok(*arr) && reg_ok(*idx),
+            Instruction::SetE { arr, idx, value } => {
+                reg_ok(*arr) && reg_ok(*idx) && reg_ok(*value)
+            }
+            Instruction::Jmp { .. } => true,
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => reg_ok(*cond),
+            Instruction::JmpCmp { a, b, .. } => reg_ok(*a) && reg_ok(*b),
+            _ => false,
+        }
+    };
+
+    let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
+    let mut backedges: Vec<(usize, usize)> = Vec::new();
+    for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
+        if let Some(target) = branch_target(instr, next_pc) {
+            let Ok(target_u32) = u32::try_from(target) else {
+                continue;
+            };
+            let Some(&target_idx) = pc_to_full_idx.get(&target_u32) else {
+                continue;
+            };
+            full_targets[idx] = Some(target_idx);
+            if target_idx <= idx
+                && matches!(
+                    decoded[target_idx].2,
+                    Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
+                )
+                && (target_idx..=idx).all(|k| is_osr_op_allowed(&decoded[k].2))
+            {
+                backedges.push((target_idx, idx));
+            }
+        }
+    }
+    if backedges.is_empty() {
+        return results;
+    }
+
+    // Merge overlapping/nested pure loop intervals into disjoint outermost ranges.
+    backedges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in backedges {
+        if let Some(last) = intervals.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            intervals.push((s, e));
+        }
+    }
+
+    let n_regs = usize::from(desc.register_count);
+
+    'interval: for (start_idx, end_idx) in intervals {
+        // Header must be a comparison/loop-guard opcode matching our O(1) OSR hook.
+        if !matches!(
+            decoded[start_idx].2,
+            Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
+        ) {
+            continue 'interval;
+        }
+        // Single-entry check: no instruction outside [start_idx..=end_idx] may
+        // branch into an interior instruction (start_idx + 1 ..= end_idx).
+        for (idx, tgt) in full_targets.iter().enumerate() {
+            if (idx < start_idx || idx > end_idx)
+                && let Some(t) = *tgt
+                && t > start_idx
+                && t <= end_idx
+            {
+                continue 'interval;
+            }
+        }
+
+        let body_len = end_idx - start_idx + 1;
+        // Pass 1: check every instruction in [start_idx..=end_idx] against the
+        // pure scalar + array-view OSR whitelist and resolve exit PCs.
+        let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
+        let mut written_mask: Vec<bool> = vec![false; n_regs];
+        let mut exit_pcs: List<u32> = List::new();
+        let mut exit_pc_to_slot: Map<u32, usize> = Map::new();
+
+        // If the last instruction can fall through, reserve synthetic exit 0
+        // for `decoded[end_idx].next_pc` so fallthrough naturally hits it.
+        let end_falls_through = !matches!(decoded[end_idx].2, Instruction::Jmp { .. });
+        if end_falls_through {
+            let fall_pc = decoded[end_idx].1;
+            if !pc_to_full_idx.contains_key(&fall_pc) {
+                continue 'interval;
+            }
+            exit_pc_to_slot.insert(fall_pc, 0);
+            exit_pcs.push(fall_pc);
+        }
+
+        for rel in 0..body_len {
+            let full_idx = start_idx + rel;
+            let (_, next_pc, ref instr) = decoded[full_idx];
+            let reg_ok = |r: Reg| r.0 < reg_limit;
+            let valid = match instr {
+                Instruction::Nop => true,
+                Instruction::Mov { dst, src } => reg_ok(*dst) && reg_ok(*src),
+                Instruction::LoadI { dst, .. }
+                | Instruction::LoadSmallI { dst, .. }
+                | Instruction::LoadF { dst, .. }
+                | Instruction::LoadTrue { dst }
+                | Instruction::LoadFalse { dst }
+                | Instruction::LoadUnit { dst } => reg_ok(*dst),
+                Instruction::LoadK { dst, const_id } => {
+                    if !reg_ok(*dst) {
+                        false
+                    } else {
+                        match module.constants.get(*const_id as usize) {
+                            Some(Constant::Int(v)) => {
+                                loop_consts[rel] = Some(*v);
+                                true
+                            }
+                            Some(Constant::Float(v)) => {
+                                loop_consts[rel] = Some(v.to_bits() as i64);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+                Instruction::DropTyped { src, type_ref } => {
+                    reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+                }
+                Instruction::CloneTyped { dst, src, type_ref } => {
+                    reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+                }
+                Instruction::Not { dst, src }
+                | Instruction::CvtIF { dst, src }
+                | Instruction::CvtBI { dst, src }
+                | Instruction::CvtToF { dst, src }
+                | Instruction::CvtToI { dst, src }
+                | Instruction::CvtFI { dst, src, .. }
+                | Instruction::UnaryI { dst, src, .. } => reg_ok(*dst) && reg_ok(*src),
+                Instruction::BinaryI { op, dst, a, b } => {
+                    matches!(
+                        op,
+                        BinaryIntOp::Add
+                            | BinaryIntOp::Sub
+                            | BinaryIntOp::Mul
+                            | BinaryIntOp::Div
+                            | BinaryIntOp::Mod
+                    ) && reg_ok(*dst)
+                        && reg_ok(*a)
+                        && reg_ok(*b)
+                }
+                Instruction::BinaryF { op, dst, a, b } => {
+                    matches!(
+                        op,
+                        BinaryFloatOp::Add
+                            | BinaryFloatOp::Sub
+                            | BinaryFloatOp::Mul
+                            | BinaryFloatOp::Div
+                    ) && reg_ok(*dst)
+                        && reg_ok(*a)
+                        && reg_ok(*b)
+                }
+                Instruction::UnaryF { op, dst, src } => {
+                    matches!(op, UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt)
+                        && reg_ok(*dst)
+                        && reg_ok(*src)
+                }
+                Instruction::MathExtended { sub_op, operands } => {
+                    decode_unary_math_f64(*sub_op, operands)
+                        .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
+                }
+                Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
+                Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
+                    reg_ok(*dst) && reg_ok(*a) && reg_ok(*b)
+                }
+                Instruction::Len { dst, arr, .. } => reg_ok(*dst) && reg_ok(*arr),
+                Instruction::GetE { dst, arr, idx } => reg_ok(*dst) && reg_ok(*arr) && reg_ok(*idx),
+                Instruction::SetE { arr, idx, value } => {
+                    reg_ok(*arr) && reg_ok(*idx) && reg_ok(*value)
+                }
+                Instruction::Jmp { .. } => true,
+                Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => reg_ok(*cond),
+                Instruction::JmpCmp { a, b, .. } => reg_ok(*a) && reg_ok(*b),
+                _ => false,
+            };
+            if !valid {
+                continue 'interval;
+            }
+            if let Some(d) = osr_instr_def(instr) {
+                written_mask[usize::from(d.0)] = true;
+            }
+            if let Some(target) = branch_target(instr, next_pc) {
+                let Ok(target_pc) = u32::try_from(target) else {
+                    continue 'interval;
+                };
+                let Some(&target_full) = pc_to_full_idx.get(&target_pc) else {
+                    continue 'interval;
+                };
+                if target_full < start_idx || target_full > end_idx {
+                    if !exit_pc_to_slot.contains_key(&target_pc) {
+                        let slot = exit_pcs.len();
+                        exit_pc_to_slot.insert(target_pc, slot);
+                        exit_pcs.push(target_pc);
+                    }
+                }
+            }
+        }
+        if exit_pcs.is_empty() {
+            // An infinite loop with no exit cannot return control naturally;
+            // still safe (fuel bounds it), skip to focus on structured loops.
+            continue 'interval;
+        }
+
+        // Compute internal CFG successors for backward liveness & entry-use BFS.
+        let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; body_len];
+        for rel in 0..body_len {
+            let full_idx = start_idx + rel;
+            let instr = &decoded[full_idx].2;
+            let mut k = 0usize;
+            if !matches!(instr, Instruction::Jmp { .. }) && rel + 1 < body_len {
+                succs[rel][k] = Some(rel + 1);
+                k += 1;
+            }
+            if let Some(tgt_full) = full_targets[full_idx]
+                && tgt_full >= start_idx
+                && tgt_full <= end_idx
+            {
+                let tgt_rel = tgt_full - start_idx;
+                if succs[rel][0] != Some(tgt_rel) {
+                    succs[rel][k] = Some(tgt_rel);
+                }
+            }
+        }
+
+        // Standard backward liveness over [0..body_len) to find exact live-in set at header 0.
+        let mut live_in: Vec<Vec<bool>> = vec![vec![false; n_regs]; body_len];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for rel in (0..body_len).rev() {
+                let instr = &decoded[start_idx + rel].2;
+                let def = osr_instr_def(instr).map(|r| usize::from(r.0));
+                let mut uses = [Reg(0); 3];
+                let use_n = osr_instr_uses(instr, &mut uses);
+                for r in 0..n_regs {
+                    let mut needed = uses[..use_n].iter().any(|u| usize::from(u.0) == r);
+                    if !needed && def != Some(r) {
+                        for s in succs[rel].iter().flatten() {
+                            if live_in[*s][r] {
+                                needed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if needed && !live_in[rel][r] {
+                        live_in[rel][r] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Stage 1: infer entry kind for every register in `live_in[0]` by
+        // tracing its first-use instructions (stopping whenever redefined).
+        let mut entry_kinds: Vec<Option<OsrEntryKind>> = vec![None; n_regs];
+        for r in 0..n_regs {
+            if !live_in[0][r] {
+                continue;
+            }
+            let mut visited_use = vec![false; body_len];
+            let mut queue: Vec<(usize, usize)> = vec![(0, r)]; // (rel_idx, tracked_reg)
+            let mut tracked_seen: Set<(usize, usize)> = Set::new();
+            tracked_seen.insert((0, r));
+            while let Some((rel, reg)) = queue.pop() {
+                if reg == r {
+                    visited_use[rel] = true;
+                }
+                let instr = &decoded[start_idx + rel].2;
+                let mut req: Option<OsrEntryKind> = None;
+                match instr {
+                    Instruction::BinaryI { a, b, .. }
+                    | Instruction::CmpI { a, b, .. }
+                    | Instruction::JmpCmp { a, b, .. } => {
+                        if usize::from(a.0) == reg || usize::from(b.0) == reg {
+                            req = Some(OsrEntryKind::Int);
+                        }
+                    }
+                    Instruction::UnaryI { src, .. } | Instruction::CvtIF { src, .. } => {
+                        if usize::from(src.0) == reg {
+                            req = Some(OsrEntryKind::Int);
+                        }
+                    }
+                    Instruction::Bitwise { op, a, b, .. } => {
+                        if usize::from(a.0) == reg
+                            || (!matches!(op, BitwiseOp::Not) && usize::from(b.0) == reg)
+                        {
+                            req = Some(OsrEntryKind::Int);
+                        }
+                    }
+                    Instruction::BinaryF { a, b, .. } | Instruction::CmpF { a, b, .. } => {
+                        if usize::from(a.0) == reg || usize::from(b.0) == reg {
+                            req = Some(OsrEntryKind::Float);
+                        }
+                    }
+                    Instruction::UnaryF { src, .. } | Instruction::CvtFI { src, .. } => {
+                        if usize::from(src.0) == reg {
+                            req = Some(OsrEntryKind::Float);
+                        }
+                    }
+                    Instruction::MathExtended { sub_op, operands } => {
+                        if let Some((_, _, src)) = decode_unary_math_f64(*sub_op, operands)
+                            && usize::from(src.0) == reg
+                        {
+                            req = Some(OsrEntryKind::Float);
+                        }
+                    }
+                    Instruction::Not { src, .. } | Instruction::CvtBI { src, .. } => {
+                        if usize::from(src.0) == reg {
+                            req = Some(OsrEntryKind::Bool);
+                        }
+                    }
+                    Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                        if usize::from(cond.0) == reg {
+                            req = Some(OsrEntryKind::Bool);
+                        }
+                    }
+                    Instruction::Len { arr, .. } => {
+                        if usize::from(arr.0) == reg {
+                            req = Some(OsrEntryKind::Array {
+                                elem: None,
+                                writable: false,
+                            });
+                        }
+                    }
+                    Instruction::GetE { arr, idx, .. } => {
+                        if usize::from(arr.0) == reg {
+                            req = Some(OsrEntryKind::Array {
+                                elem: None,
+                                writable: false,
+                            });
+                        }
+                        if usize::from(idx.0) == reg
+                            && !osr_merge_entry_kind(&mut entry_kinds[r], OsrEntryKind::Int)
+                        {
+                            continue 'interval;
+                        }
+                    }
+                    Instruction::SetE { arr, idx, .. } => {
+                        if usize::from(arr.0) == reg {
+                            req = Some(OsrEntryKind::Array {
+                                elem: None,
+                                writable: true,
+                            });
+                        }
+                        if usize::from(idx.0) == reg
+                            && !osr_merge_entry_kind(&mut entry_kinds[r], OsrEntryKind::Int)
+                        {
+                            continue 'interval;
+                        }
+                    }
+                    Instruction::Mov { dst, src }
+                    | Instruction::CloneTyped { dst, src, .. } => {
+                        if usize::from(src.0) == reg {
+                            let d = usize::from(dst.0);
+                            for s in succs[rel].iter().flatten() {
+                                if tracked_seen.insert((*s, d)) {
+                                    queue.push((*s, d));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(rk) = req
+                    && !osr_merge_entry_kind(&mut entry_kinds[r], rk)
+                {
+                    continue 'interval;
+                }
+                let def = osr_instr_def(instr).map(|d| usize::from(d.0));
+                if def != Some(reg) {
+                    for s in succs[rel].iter().flatten() {
+                        if tracked_seen.insert((*s, reg)) {
+                            queue.push((*s, reg));
+                        }
+                    }
+                }
+            }
+            let _ = visited_use;
+        }
+
+        // Stage 2: resolve `elem` (`Float` or `Int`) for every live-in Array
+        // register and any live-in scalar whose only use is `SetE.value`.
+        // Ensure no live-in Array register is overwritten inside the loop.
+        for r in 0..n_regs {
+            if matches!(entry_kinds[r], Some(OsrEntryKind::Array { .. })) && written_mask[r] {
+                continue 'interval;
+            }
+        }
+        for _pass in 0..6 {
+            let mut progress = false;
+            // Forward scalar/array propagation for this pass.
+            let mut fwd: Vec<Vec<Option<OsrEntryKind>>> = vec![vec![None; n_regs]; body_len];
+            let mut fwd_vis = vec![false; body_len];
+            fwd[0] = entry_kinds.clone();
+            fwd_vis[0] = true;
+            let mut wl = vec![0usize];
+            while let Some(rel) = wl.pop() {
+                let mut cur = fwd[rel].clone();
+                let instr = &decoded[start_idx + rel].2;
+                match instr {
+                    Instruction::LoadI { dst, .. }
+                    | Instruction::LoadSmallI { dst, .. }
+                    | Instruction::BinaryI { dst, .. }
+                    | Instruction::UnaryI { dst, .. }
+                    | Instruction::Bitwise { dst, .. }
+                    | Instruction::CvtBI { dst, .. }
+                    | Instruction::CvtFI { dst, .. }
+                    | Instruction::CvtToI { dst, .. }
+                    | Instruction::Len { dst, .. } => {
+                        cur[usize::from(dst.0)] = Some(OsrEntryKind::Int);
+                    }
+                    Instruction::LoadF { dst, .. }
+                    | Instruction::BinaryF { dst, .. }
+                    | Instruction::UnaryF { dst, .. }
+                    | Instruction::CvtIF { dst, .. }
+                    | Instruction::CvtToF { dst, .. } => {
+                        cur[usize::from(dst.0)] = Some(OsrEntryKind::Float);
+                    }
+                    Instruction::MathExtended { sub_op, operands } => {
+                        if let Some((_, dst, _)) = decode_unary_math_f64(*sub_op, operands) {
+                            cur[usize::from(dst.0)] = Some(OsrEntryKind::Float);
+                        }
+                    }
+                    Instruction::LoadK { dst, const_id } => {
+                        cur[usize::from(dst.0)] = match module.constants.get(*const_id as usize) {
+                            Some(Constant::Int(_)) => Some(OsrEntryKind::Int),
+                            Some(Constant::Float(_)) => Some(OsrEntryKind::Float),
+                            _ => None,
+                        };
+                    }
+                    Instruction::LoadTrue { dst }
+                    | Instruction::LoadFalse { dst }
+                    | Instruction::Not { dst, .. }
+                    | Instruction::CmpI { dst, .. }
+                    | Instruction::CmpF { dst, .. } => {
+                        cur[usize::from(dst.0)] = Some(OsrEntryKind::Bool);
+                    }
+                    Instruction::LoadUnit { dst } => {
+                        cur[usize::from(dst.0)] = Some(OsrEntryKind::Unit);
+                    }
+                    Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                        cur[usize::from(dst.0)] = cur[usize::from(src.0)];
+                    }
+                    Instruction::GetE { dst, arr, .. } => {
+                        let elem = match cur[usize::from(arr.0)] {
+                            Some(OsrEntryKind::Array { elem, .. }) => elem,
+                            _ => None,
+                        };
+                        cur[usize::from(dst.0)] = match elem {
+                            Some(ArrayElemKind::Float) => Some(OsrEntryKind::Float),
+                            Some(ArrayElemKind::Int) => Some(OsrEntryKind::Int),
+                            None => None,
+                        };
+                    }
+                    Instruction::SetE { arr, value, .. } => {
+                        let arr_r = usize::from(arr.0);
+                        let val_k = cur[usize::from(value.0)];
+                        // If `arr` is a pinned live-in array and `value` has a known
+                        // Int/Float kind, constrain `arr`'s element kind.
+                        if let Some(OsrEntryKind::Array { elem, writable }) = entry_kinds[arr_r] {
+                            let val_elem = match val_k {
+                                Some(OsrEntryKind::Float) => Some(ArrayElemKind::Float),
+                                Some(OsrEntryKind::Int) => Some(ArrayElemKind::Int),
+                                _ => None,
+                            };
+                            if let Some(ve) = val_elem {
+                                if elem.is_none() {
+                                    entry_kinds[arr_r] = Some(OsrEntryKind::Array {
+                                        elem: Some(ve),
+                                        writable,
+                                    });
+                                    progress = true;
+                                } else if elem != Some(ve) {
+                                    continue 'interval;
+                                }
+                            } else if let Some(ae) = elem {
+                                // Conversely, if `value` is a live-in scalar whose kind
+                                // wasn't yet known, infer it from `arr`'s element kind.
+                                let vr = usize::from(value.0);
+                                if live_in[0][vr] && entry_kinds[vr].is_none() && !written_mask[vr] {
+                                    entry_kinds[vr] = Some(match ae {
+                                        ArrayElemKind::Float => OsrEntryKind::Float,
+                                        ArrayElemKind::Int => OsrEntryKind::Int,
+                                    });
+                                    progress = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for &s in succs[rel].iter().flatten() {
+                    if !fwd_vis[s] {
+                        fwd_vis[s] = true;
+                        fwd[s] = cur.clone();
+                        wl.push(s);
+                    } else {
+                        let mut ch = false;
+                        for r in 0..n_regs {
+                            if fwd[s][r].is_none() && cur[r].is_some() {
+                                fwd[s][r] = cur[r];
+                                ch = true;
+                            }
+                        }
+                        if ch {
+                            wl.push(s);
+                        }
+                    }
+                }
+            }
+
+            // Backward consumer check on every `GetE { dst, arr, .. }` whose `arr`
+            // is a live-in array still missing `elem`.
+            for rel in 0..body_len {
+                if let Instruction::GetE { dst, arr, .. } = &decoded[start_idx + rel].2 {
+                    let arr_r = usize::from(arr.0);
+                    let Some(OsrEntryKind::Array {
+                        elem: None,
+                        writable,
+                    }) = entry_kinds[arr_r]
+                    else {
+                        continue;
+                    };
+                    let mut seen: Set<(usize, usize)> = Set::new();
+                    let mut q: Vec<(usize, usize)> = Vec::new();
+                    for &s in succs[rel].iter().flatten() {
+                        if seen.insert((s, usize::from(dst.0))) {
+                            q.push((s, usize::from(dst.0)));
+                        }
+                    }
+                    let mut found: Option<ArrayElemKind> = None;
+                    let mut conflict = false;
+                    while let Some((u_rel, u_reg)) = q.pop() {
+                        let u_instr = &decoded[start_idx + u_rel].2;
+                        let inferred_elem = match u_instr {
+                            Instruction::BinaryF { a, b, .. } | Instruction::CmpF { a, b, .. }
+                                if usize::from(a.0) == u_reg || usize::from(b.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::Float)
+                            }
+                            Instruction::UnaryF { src, .. } | Instruction::CvtFI { src, .. }
+                                if usize::from(src.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::Float)
+                            }
+                            Instruction::MathExtended { sub_op, operands }
+                                if decode_unary_math_f64(*sub_op, operands)
+                                    .is_some_and(|(_, _, src)| usize::from(src.0) == u_reg) =>
+                            {
+                                Some(ArrayElemKind::Float)
+                            }
+                            Instruction::BinaryI { a, b, .. }
+                            | Instruction::CmpI { a, b, .. }
+                            | Instruction::JmpCmp { a, b, .. }
+                                if usize::from(a.0) == u_reg || usize::from(b.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::Int)
+                            }
+                            Instruction::UnaryI { src, .. } | Instruction::CvtIF { src, .. }
+                                if usize::from(src.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::Int)
+                            }
+                            Instruction::Bitwise { op, a, b, .. }
+                                if usize::from(a.0) == u_reg
+                                    || (!matches!(op, BitwiseOp::Not)
+                                        && usize::from(b.0) == u_reg) =>
+                            {
+                                Some(ArrayElemKind::Int)
+                            }
+                            Instruction::GetE { idx, .. } | Instruction::SetE { idx, .. }
+                                if usize::from(idx.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::Int)
+                            }
+                            Instruction::SetE {
+                                arr: dst_arr,
+                                value,
+                                ..
+                            } if usize::from(value.0) == u_reg => {
+                                match entry_kinds[usize::from(dst_arr.0)] {
+                                    Some(OsrEntryKind::Array { elem, .. }) => elem,
+                                    _ => None,
+                                }
+                            }
+                            Instruction::Mov { dst: md, src: ms }
+                            | Instruction::CloneTyped {
+                                dst: md, src: ms, ..
+                            } if usize::from(ms.0) == u_reg => {
+                                for &s in succs[u_rel].iter().flatten() {
+                                    if seen.insert((s, usize::from(md.0))) {
+                                        q.push((s, usize::from(md.0)));
+                                    }
+                                }
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(fe) = inferred_elem {
+                            match found {
+                                None => found = Some(fe),
+                                Some(prev) if prev == fe => {}
+                                Some(_) => {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if osr_instr_def(u_instr).map(|d| usize::from(d.0)) != Some(u_reg) {
+                            for &s in succs[u_rel].iter().flatten() {
+                                if seen.insert((s, u_reg)) {
+                                    q.push((s, u_reg));
+                                }
+                            }
+                        }
+                    }
+                    if conflict {
+                        continue 'interval;
+                    }
+                    if let Some(fe) = found {
+                        entry_kinds[arr_r] = Some(OsrEntryKind::Array {
+                            elem: Some(fe),
+                            writable,
+                        });
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // Convert solved live-in registers into `view_params` + `live_in_scalars`.
+        let mut view_params: List<VerifiedArrayViewParam> = List::new();
+        let mut live_in_scalars: List<(u16, ScalarSlotKind)> = List::new();
+        let mut entry_state = List::from_elem(ScalarSlotKind::Unknown, n_regs);
+        for r in 0..n_regs {
+            if !live_in[0][r] {
+                continue;
+            }
+            let Some(ek) = entry_kinds[r] else {
+                continue 'interval;
+            };
+            match ek {
+                OsrEntryKind::Int => {
+                    entry_state[r] = ScalarSlotKind::Int;
+                    live_in_scalars.push((r as u16, ScalarSlotKind::Int));
+                }
+                OsrEntryKind::Float => {
+                    entry_state[r] = ScalarSlotKind::Float;
+                    live_in_scalars.push((r as u16, ScalarSlotKind::Float));
+                }
+                OsrEntryKind::Bool => {
+                    entry_state[r] = ScalarSlotKind::Bool;
+                    live_in_scalars.push((r as u16, ScalarSlotKind::Bool));
+                }
+                OsrEntryKind::Unit => {
+                    entry_state[r] = ScalarSlotKind::Unit;
+                    live_in_scalars.push((r as u16, ScalarSlotKind::Unit));
+                }
+                OsrEntryKind::Array { elem, writable } => {
+                    let Some(elem) = elem else {
+                        continue 'interval;
+                    };
+                    if view_params.len() >= MAX_JIT_VIEWS {
+                        continue 'interval;
+                    }
+                    let view_idx = view_params.len() as u8;
+                    view_params.push(VerifiedArrayViewParam {
+                        param_idx: r as u16,
+                        view_idx,
+                        kind: ViewKind::DynamicArray { elem },
+                        writable,
+                    });
+                    entry_state[r] = ScalarSlotKind::ArrayView {
+                        view_idx,
+                        param_idx: r as u16,
+                        source_field: None,
+                        elem,
+                        writable,
+                    };
+                }
+            }
+        }
+
+        // Assemble region instructions: [0..body_len] = loop body,
+        // [body_len..body_len + exit_pcs.len()] = synthetic cold exit stubs.
+        let total_region_len = body_len + exit_pcs.len();
+        let mut region_instrs: List<VerifiedInstruction> = List::with_capacity(total_region_len);
+        let mut region_pc_to_index: Map<u32, usize> = Map::with_capacity(total_region_len);
+        let mut has_backedge = false;
+        for rel in 0..body_len {
+            let full_idx = start_idx + rel;
+            let (pc, next_pc, ref instr) = decoded[full_idx];
+            let branch_target_mapped = if let Some(tgt_full) = full_targets[full_idx] {
+                let target_pc = decoded[tgt_full].0;
+                if tgt_full >= start_idx && tgt_full <= end_idx {
+                    let tgt_rel = tgt_full - start_idx;
+                    let is_back = target_pc <= pc;
+                    if is_back {
+                        has_backedge = true;
+                    }
+                    Some((tgt_rel, target_pc, is_back))
+                } else {
+                    let exit_slot = exit_pc_to_slot[&target_pc];
+                    Some((body_len + exit_slot, target_pc, false))
+                }
+            } else {
+                None
+            };
+            region_pc_to_index.insert(pc, rel);
+            region_instrs.push(VerifiedInstruction {
+                pc,
+                next_pc,
+                instr: instr.clone(),
+                branch_target: branch_target_mapped,
+                const_bits: loop_consts[rel],
+                deopt_to_tier0: false,
+                native_callee: None,
+                call_view_map: None,
+                resolved_field_kind: None,
+                in_slot_kinds: List::new(),
+            });
+        }
+        for (exit_slot, &exit_pc) in exit_pcs.iter().enumerate() {
+            let r_idx = body_len + exit_slot;
+            region_pc_to_index.insert(exit_pc, r_idx);
+            region_instrs.push(VerifiedInstruction {
+                pc: exit_pc,
+                next_pc: exit_pc,
+                instr: Instruction::Nop,
+                branch_target: None,
+                const_bits: None,
+                deopt_to_tier0: true,
+                native_callee: None,
+                call_view_map: None,
+                resolved_field_kind: None,
+                in_slot_kinds: List::new(),
+            });
+        }
+        if !has_backedge {
+            continue 'interval;
+        }
+
+        // Stage 3: strict forward flow-sensitive CFG dataflow verification
+        // over the assembled loop region + synthetic exits.
+        let mut states: Vec<List<ScalarSlotKind>> =
+            vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); total_region_len];
+        let mut visited = vec![false; total_region_len];
+        let mut in_wl = vec![false; total_region_len];
+        states[0] = entry_state;
+        visited[0] = true;
+        in_wl[0] = true;
+        let mut wl = vec![0usize];
+        let pinned_views: List<u16> = view_params.iter().map(|vp| vp.param_idx).collect();
+
+        let mut verify_ok = true;
+        while let Some(idx) = wl.pop() {
+            in_wl[idx] = false;
+            let item = &region_instrs[idx];
+            if item.deopt_to_tier0 {
+                continue;
+            }
+            let mut out = states[idx].clone();
+            let mut has_fallthrough = true;
+            let mut branch_succ: Option<usize> = None;
+            let req_read = |st: &[ScalarSlotKind], r: Reg, exp: ScalarSlotKind| -> bool {
+                st[usize::from(r.0)] == exp
+            };
+            let not_view = |r: Reg| !pinned_views.contains(&r.0);
+            let step_ok = match &item.instr {
+                Instruction::Nop | Instruction::DropTyped { .. } => true,
+                Instruction::Mov { dst, src } => {
+                    let sk = out[usize::from(src.0)];
+                    if not_view(*dst) && sk.is_movable() {
+                        out[usize::from(dst.0)] = sk;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CloneTyped { dst, src, .. } => {
+                    let sk = out[usize::from(src.0)];
+                    if not_view(*dst) && sk.is_live_value() {
+                        out[usize::from(dst.0)] = sk;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
+                    if not_view(*dst) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::LoadF { dst, .. } => {
+                    if not_view(*dst) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::LoadK { dst, const_id } => {
+                    if !not_view(*dst) {
+                        false
+                    } else {
+                        match module.constants.get(*const_id as usize) {
+                            Some(Constant::Int(_)) => {
+                                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                                true
+                            }
+                            Some(Constant::Float(_)) => {
+                                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+                Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
+                    if not_view(*dst) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::LoadUnit { dst } => {
+                    if not_view(*dst) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Unit;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::Not { dst, src } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Bool) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CvtIF { dst, src } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Int) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CvtBI { dst, src } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Bool) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CvtFI { dst, src, .. } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Float) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CvtToF { dst, src } => {
+                    let sk = out[usize::from(src.0)];
+                    if not_view(*dst)
+                        && matches!(
+                            sk,
+                            ScalarSlotKind::Int | ScalarSlotKind::Float | ScalarSlotKind::Bool
+                        )
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CvtToI { dst, src } => {
+                    let sk = out[usize::from(src.0)];
+                    if not_view(*dst)
+                        && matches!(
+                            sk,
+                            ScalarSlotKind::Int | ScalarSlotKind::Float | ScalarSlotKind::Bool
+                        )
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::BinaryI { dst, a, b, .. } => {
+                    if not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::Int)
+                        && req_read(&out, *b, ScalarSlotKind::Int)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::UnaryI { dst, src, .. } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Int) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::BinaryF { dst, a, b, .. } => {
+                    if not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::Float)
+                        && req_read(&out, *b, ScalarSlotKind::Float)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::UnaryF { dst, src, .. } => {
+                    if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::Float) {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::MathExtended { sub_op, operands } => {
+                    if let Some((_, dst, src)) = decode_unary_math_f64(*sub_op, operands)
+                        && not_view(dst)
+                        && req_read(&out, src, ScalarSlotKind::Float)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::Bitwise { op, dst, a, b } => {
+                    if not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::Int)
+                        && (matches!(op, BitwiseOp::Not)
+                            || req_read(&out, *b, ScalarSlotKind::Int))
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CmpI { dst, a, b, .. } => {
+                    if not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::Int)
+                        && req_read(&out, *b, ScalarSlotKind::Int)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::CmpF { dst, a, b, .. } => {
+                    if not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::Float)
+                        && req_read(&out, *b, ScalarSlotKind::Float)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::Len { dst, arr, .. } => {
+                    if not_view(*dst)
+                        && matches!(out[usize::from(arr.0)], ScalarSlotKind::ArrayView { .. })
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::GetE { dst, arr, idx } => {
+                    if not_view(*dst)
+                        && req_read(&out, *idx, ScalarSlotKind::Int)
+                        && let ScalarSlotKind::ArrayView { elem, .. } = out[usize::from(arr.0)]
+                    {
+                        out[usize::from(dst.0)] = match elem {
+                            ArrayElemKind::Float => ScalarSlotKind::Float,
+                            ArrayElemKind::Int => ScalarSlotKind::Int,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Instruction::SetE { arr, idx, value } => {
+                    if req_read(&out, *idx, ScalarSlotKind::Int)
+                        && let ScalarSlotKind::ArrayView {
+                            elem,
+                            writable: true,
+                            ..
+                        } = out[usize::from(arr.0)]
+                    {
+                        let exp = match elem {
+                            ArrayElemKind::Float => ScalarSlotKind::Float,
+                            ArrayElemKind::Int => ScalarSlotKind::Int,
+                        };
+                        req_read(&out, *value, exp)
+                    } else {
+                        false
+                    }
+                }
+                Instruction::Jmp { .. } => {
+                    has_fallthrough = false;
+                    branch_succ = item.branch_target.map(|(t, _, _)| t);
+                    true
+                }
+                Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                    let ck = out[usize::from(cond.0)];
+                    branch_succ = item.branch_target.map(|(t, _, _)| t);
+                    matches!(ck, ScalarSlotKind::Bool | ScalarSlotKind::Int)
+                }
+                Instruction::JmpCmp { a, b, .. } => {
+                    branch_succ = item.branch_target.map(|(t, _, _)| t);
+                    req_read(&out, *a, ScalarSlotKind::Int)
+                        && req_read(&out, *b, ScalarSlotKind::Int)
+                }
+                _ => false,
+            };
+            if !step_ok {
+                verify_ok = false;
+                break;
+            }
+            let mut prop = |succ: usize| {
+                if succ >= total_region_len {
+                    return;
+                }
+                if !visited[succ] {
+                    visited[succ] = true;
+                    states[succ] = out.clone();
+                    if !in_wl[succ] {
+                        in_wl[succ] = true;
+                        wl.push(succ);
+                    }
+                } else {
+                    let mut ch = false;
+                    for r in 0..n_regs {
+                        let joined = ScalarSlotKind::join(states[succ][r], out[r]);
+                        if joined != states[succ][r] {
+                            states[succ][r] = joined;
+                            ch = true;
+                        }
+                    }
+                    if ch && !in_wl[succ] {
+                        in_wl[succ] = true;
+                        wl.push(succ);
+                    }
+                }
+            };
+            if has_fallthrough {
+                prop(idx + 1);
+            }
+            if let Some(t) = branch_succ {
+                prop(t);
+            }
+        }
+        if !verify_ok {
+            continue 'interval;
+        }
+
+        // Reject if any written register reaches a reachable exit or deopt PC as
+        // `Dead` (ambiguous across branches) so exit materialization is lossless.
+        let written_regs: List<u16> = (0..n_regs)
+            .filter(|&r| written_mask[r])
+            .map(|r| r as u16)
+            .collect();
+        for exit_idx in body_len..total_region_len {
+            if !visited[exit_idx] {
+                continue;
+            }
+            for &wr in written_regs.iter() {
+                if states[exit_idx][usize::from(wr)] == ScalarSlotKind::Dead {
+                    continue 'interval;
+                }
+            }
+        }
+
+        let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
+        for (idx, item) in region_instrs.iter_mut().enumerate() {
+            item.in_slot_kinds = states[idx].clone();
+            if visited[idx] {
+                for r in 0..n_regs {
+                    summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
+                }
+            }
+        }
+
+        let region = VerifiedScalarRegion {
+            func_id,
+            register_count: desc.register_count,
+            param_count: 0,
+            param_reps: List::new(),
+            view_params,
+            return_rep: ValueRep::TaggedValue,
+            returns_unit: true,
+            has_backedge: true,
+            has_calls: false,
+            has_deopt_ops: true,
+            slot_kinds: summary_kinds,
+            bytecode_digest: actual_digest,
+            bytecode_len: body.len(),
+            instructions: region_instrs,
+            pc_to_index: region_pc_to_index,
+        };
+        results.push(VerifiedOsrLoop {
+            entry_pc: decoded[start_idx].0,
+            exit_pcs,
+            live_in_scalars,
+            written_regs,
+            region,
+        });
+    }
+
+    results
 }
