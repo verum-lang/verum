@@ -4,8 +4,8 @@
 //! monomorphized functions into a final module ready for AOT lowering.
 //!
 //! Key responsibilities:
-//! 1. Copy user module structure (types, strings, constants)
-//! 2. Copy user functions (bytecode + decoded instructions)
+//! 1. Set up the module tables (types, strings, constants)
+//! 2. Compact user bytecode ranges and transfer the decoded bodies
 //! 3. Add newly specialized functions (instructions decoded eagerly)
 //! 4. **Rewrite id references on the DECODED instruction streams via
 //!    the ONE remap authority** (`bytecode_remap::rewrite_instruction_ids`)
@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::module::{FunctionId, SpecializationEntry, VbcModule};
+use crate::module::{FunctionDescriptor, FunctionId, SpecializationEntry, VbcModule};
 use crate::types::{TypeId, TypeRef};
 
 use super::graph::InstantiationRequest;
@@ -259,11 +259,8 @@ impl ModuleMerger {
     pub fn merge(mut self) -> Result<(VbcModule, MergeStats), MergeError> {
         let mut output = VbcModule::new(self.user_module.name.clone());
 
-        // Step 1: Copy user module structure
-        self.copy_user_structure(&mut output)?;
-
-        // Step 2: Copy user bytecode and functions
-        self.copy_user_functions(&mut output)?;
+        self.transfer_user_tables(&mut output);
+        self.transfer_user_functions(&mut output)?;
 
         // Lifecycle roots refer to source function IDs. Carry them only after
         // compaction has established the exact source-to-output mapping.
@@ -352,46 +349,29 @@ impl ModuleMerger {
         Ok((output, self.stats))
     }
 
-    /// Copies user module structure (types, strings, constants, dependencies).
-    fn copy_user_structure(&mut self, output: &mut VbcModule) -> Result<(), MergeError> {
-        // Copy header
-        output.header = self.user_module.header.clone();
-
-        // Copy string table
-        output.strings = self.user_module.strings.clone();
-
-        // Copy type table
-        output.types = self.user_module.types.clone();
+    /// Move the tables whose indices do not change during function compaction.
+    /// Keep the original function slots and resolved band map for old-ID lookups.
+    fn transfer_user_tables(&mut self, output: &mut VbcModule) {
+        let source = &mut self.user_module;
+        output.header = source.header.clone();
+        // Specialization names still resolve against the original string table.
+        output.strings = source.strings.clone();
+        output.types = std::mem::take(&mut source.types);
+        output.constants = std::mem::take(&mut source.constants);
+        output.source_map = source.source_map.take();
+        output.dependencies = std::mem::take(&mut source.dependencies);
+        // XMOD band IDs denote names, not local function slots.
+        output.external_function_names = std::mem::take(&mut source.external_function_names);
         self.stats.types_merged = output.types.len();
-
-        // Copy constant pool
-        output.constants = self.user_module.constants.clone();
         self.stats.constants_merged = output.constants.len();
-
-        // Copy source map
-        output.source_map = self.user_module.source_map.clone();
-
-        // Copy dependencies
-        output.dependencies = self.user_module.dependencies.clone();
-
-        // XMOD-BAND-RESOLVE (#38): carry the cross-module external-symbol name
-        // table (XMOD band-id → qualified name). XMOD band ids (0x2000_0000+)
-        // are placeholders, NOT module-local function ids, so they are not
-        // remapped by copy_user_functions and this table stays consistent after
-        // the merge. Without this copy, a mono-merged module reaches AOT codegen
-        // with an empty table and every cross-module call (mmap/munmap/close/…)
-        // degrades to a wrong-result const-zero stub.
-        output.external_function_names = self.user_module.external_function_names.clone();
-
-        Ok(())
     }
 
-    /// Copies user module functions and bytecode.
-    fn copy_user_functions(&mut self, output: &mut VbcModule) -> Result<(), MergeError> {
+    fn transfer_user_functions(&mut self, output: &mut VbcModule) -> Result<(), MergeError> {
         self.stats.bytecode_before = self.user_module.bytecode.len();
-
-        // Copy all user functions
-        for func in &self.user_module.functions {
+        output
+            .functions
+            .reserve(self.user_module.functions.len() + self.specialized.len());
+        for func in &mut self.user_module.functions {
             let old_id = func.id;
             let new_offset = output.bytecode.len() as u32;
 
@@ -411,15 +391,18 @@ impl ModuleMerger {
                 .bytecode
                 .extend_from_slice(&self.user_module.bytecode[start..end]);
 
-            // Create new function descriptor with updated offset
-            let mut new_func = func.clone();
-            new_func.id = FunctionId(output.functions.len() as u32);
-            new_func.bytecode_offset = new_offset;
-            output.functions.push(new_func);
-
-            // Record mapping
-            self.mapping
-                .add_user(old_id, FunctionId(output.functions.len() as u32 - 1));
+            // Only declaration metadata is needed in the old slots from here on.
+            // Transfer the body before cloning that metadata so neither this
+            // copy nor a later specialization copies the instruction vector.
+            let instructions = func.instructions.take();
+            let id = FunctionId(output.functions.len() as u32);
+            output.functions.push(FunctionDescriptor {
+                id,
+                bytecode_offset: new_offset,
+                instructions,
+                ..func.clone()
+            });
+            self.mapping.add_user(old_id, id);
             self.stats.user_functions += 1;
         }
 
@@ -588,7 +571,7 @@ impl ModuleMerger {
             // Add to specialization table
             output.specializations.push(SpecializationEntry {
                 generic_fn: request.function_id,
-                type_args: request.type_args.clone(),
+                type_args: request.type_args,
                 hash: request.hash,
                 bytecode_offset: new_offset,
                 bytecode_length: specialized.bytecode.len() as u32,

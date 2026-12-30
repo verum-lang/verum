@@ -297,3 +297,114 @@ fn merger_rejects_invalid_index_even_when_it_would_be_a_valid_byte_delta() {
         })
     ));
 }
+
+#[test]
+fn owned_program_moves_both_the_rewritten_caller_and_unchanged_generic_body() {
+    use verum_vbc::{
+        instruction::RegRange,
+        module::{Constant, ModuleDependency, SourceMap, XMOD_CALL_ID_BAND_BASE},
+        mono::{monomorphize_minimal, program_instantiations},
+        types::TypeDescriptor,
+    };
+
+    let body = [
+        I::LoadI {
+            dst: Reg(0),
+            value: 37,
+        },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut source = generic(&body);
+    let template = FunctionId(0);
+    let band = XMOD_CALL_ID_BAND_BASE;
+    source.functions[0].id = template;
+    source.functions[0].instructions = Some(body.clone().into());
+    let name = source.functions[0].name;
+    source
+        .external_function_names
+        .push((FunctionId(band), name));
+    source.resolved_band_map.insert(band, template);
+
+    let int = TypeRef::Concrete(TypeId::INT);
+    let caller_body = [
+        I::CallG {
+            dst: Reg(0),
+            func_id: band,
+            type_args: [int.clone()].into(),
+            args: RegRange {
+                start: Reg(0),
+                count: 0,
+            },
+        },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut main = FunctionDescriptor::new(source.intern_string("main"));
+    main.id = FunctionId(1);
+    main.has_source_body = true;
+    main.return_type = int.clone();
+    main.register_count = 1;
+    main.bytecode_offset = source.bytecode.len() as u32;
+    main.bytecode_length =
+        encode_instructions_with_fixup(&caller_body, &mut source.bytecode) as u32;
+    main.instructions = Some(caller_body.into());
+    source.add_function(main);
+    source.header.function_table_count = 2;
+
+    source.types.push(TypeDescriptor::default());
+    source.constants.push(Constant::Int(37));
+    source.header.type_table_count = 1;
+    source.header.constant_pool_count = 1;
+    let file = source.intern_string("main.vr");
+    source.source_map = Some(SourceMap {
+        files: [file].into(),
+        entries: Default::default(),
+    });
+    source
+        .dependencies
+        .push(ModuleDependency { name, hash: 73 });
+    let graph = program_instantiations(&source, Some("main")).unwrap();
+    assert_eq!(graph.len(), 1);
+    let original = source.clone();
+    let buffers = [0usize, 1].map(|i| source.functions[i].instructions.as_ref().unwrap().as_ptr());
+    let types = source.types.as_ptr();
+    let constants = source.constants.as_ptr();
+    let files = source.source_map.as_ref().unwrap().files.as_ptr();
+    let dependencies = source.dependencies.as_ptr();
+    let externals = source.external_function_names.as_ptr();
+    let output = monomorphize_minimal(source, &graph).unwrap().module;
+    assert_eq!(output.types.as_ptr(), types);
+    assert_eq!(output.constants.as_ptr(), constants);
+    assert_eq!(output.source_map.as_ref().unwrap().files.as_ptr(), files);
+    assert_eq!(output.dependencies.as_ptr(), dependencies);
+    assert_eq!(output.external_function_names.as_ptr(), externals);
+    for (f, ptr) in output.functions.iter().zip(buffers) {
+        assert_eq!(f.instructions.as_ref().unwrap().as_ptr(), ptr);
+    }
+    let selected = output.specialized_function_id(template, &[int]).unwrap();
+    assert_eq!(selected, FunctionId(2));
+    assert_eq!(
+        output.functions[0].instructions.as_deref(),
+        Some(body.as_slice())
+    );
+    assert!(
+        matches!(output.functions[1].instructions.as_ref().unwrap()[0],
+        I::Call { func_id, .. } if func_id == selected.0)
+    );
+    assert!(output.functions[1].bytecode_length < original.functions[1].bytecode_length);
+    for f in &output.functions {
+        let start = f.bytecode_offset as usize;
+        let raw = &output.bytecode[start..start + f.bytecode_length as usize];
+        assert_eq!(
+            decode_relocatable(raw).unwrap().as_slice(),
+            f.instructions.as_deref().unwrap()
+        );
+    }
+    let repeated = monomorphize_minimal(original, &graph).unwrap().module;
+    assert_eq!(output.bytecode, repeated.bytecode);
+    let mut vm = Interpreter::new(output.into());
+    vm.state.config.max_instructions = 32;
+    assert_eq!(
+        vm.execute_function(FunctionId(1)).unwrap().try_as_i64(),
+        Some(37)
+    );
+}
