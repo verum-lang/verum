@@ -1,0 +1,29 @@
+// =============================================================================
+// verify/kernel_v0/lemmas/cartesian/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.lemmas.cartesian — lam/pi constructors
+// and opaque typing predicates for CCC discharge.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, lemmas, cartesian
+
+mount core.verify.kernel_v0.core_term.{type_universe, variable, same_term, abstraction, product};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.lemmas.cartesian.{lam, pi, typed_in, typed_in_extended};
+
+@test
+fn test_verify_kernel_v0_lemmas_cartesian_builders_and_predicates() {
+    let u0 = type_universe();
+    let v0 = variable(0);
+    let l = lam(&u0, &v0);
+    let p = pi(&u0, &u0);
+
+    assert(same_term(&l, &abstraction(type_universe(), variable(0))));
+    assert(same_term(&p, &product(type_universe(), type_universe())));
+
+    let ctx = empty();
+    assert(!typed_in(&ctx, &l, &p));
+    assert(!typed_in_extended(&ctx, &u0, &v0, &u0));
+}

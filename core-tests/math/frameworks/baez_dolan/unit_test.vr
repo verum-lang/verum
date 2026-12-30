@@ -1,0 +1,35 @@
+// =============================================================================
+// math/frameworks/baez_dolan/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.baez_dolan — Tricategory and
+// FullyDualizable carrier protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, baez_dolan
+
+mount core.math.frameworks.baez_dolan.{Tricategory, FullyDualizable};
+
+type GrayCat is { cocomplete: Bool };
+
+implement Tricategory for GrayCat {
+    fn is_cocomplete(self) -> Bool { self.cocomplete }
+}
+
+type FramedPoint is { dim: Int };
+
+implement FullyDualizable for FramedPoint {
+    fn dimension(self) -> Int { self.dim }
+    fn admits_duals_up_to_level(self, k: Int) -> Bool { k <= self.dim }
+}
+
+@test
+fn test_math_frameworks_baez_dolan_protocols() {
+    assert(GrayCat { cocomplete: true }.is_cocomplete());
+    assert(!GrayCat { cocomplete: false }.is_cocomplete());
+
+    assert_eq(FramedPoint { dim: 3 }.dimension(), 3);
+    assert(FramedPoint { dim: 3 }.admits_duals_up_to_level(3));
+    assert(!FramedPoint { dim: 3 }.admits_duals_up_to_level(4));
+}

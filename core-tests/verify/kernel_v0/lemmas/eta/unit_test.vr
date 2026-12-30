@@ -1,0 +1,23 @@
+// =============================================================================
+// verify/kernel_v0/lemmas/eta/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.lemmas.eta — pointwise_equal_under_pi
+// and semantic_equal contract helpers for function extensionality discharge.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, lemmas, eta
+
+mount core.verify.kernel_v0.core_term.{type_universe, variable};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.lemmas.eta.{pointwise_equal_under_pi, semantic_equal};
+
+@test
+fn test_verify_kernel_v0_lemmas_eta_predicates() {
+    let ctx = empty();
+    let u0 = type_universe();
+    let v0 = variable(0);
+    assert(!pointwise_equal_under_pi(&ctx, &u0, &v0));
+    assert(!semantic_equal(&ctx, &u0, &v0));
+}

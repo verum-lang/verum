@@ -1,0 +1,72 @@
+// =============================================================================
+// net/tls13/handshake/server_sm/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.tls13.handshake.server_sm — ServerConfig, ServerSm
+// construction, ClientHello ingestion (driving WaitClientHello -> WaitClientFinished
+// with ServerHello + EncryptedExtensions + Certificate + CertificateVerify +
+// Finished flight), and malformed handshake rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, tls13, handshake, server_sm
+
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.handshake.dhe_pool.{DhePool, LocalDhePool};
+mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
+mount core.net.tls13.handshake.server_sm.{CertSigner, ServerConfig, ServerSm};
+
+type TestEd25519Signer is {};
+
+implement CertSigner for TestEd25519Signer {
+    fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        Result.Ok([0x11_u8; 64].to_list())
+    }
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.Ed25519Scheme
+    }
+}
+
+fn make_server_config() -> ServerConfig {
+    let mut chain: List<List<Byte>> = List.new();
+    let leaf: List<Byte> = [0x30_u8, 0x82_u8, 0x01_u8, 0x00_u8];
+    chain.push(leaf);
+    let signer: Heap<dyn CertSigner> = Heap.new(TestEd25519Signer {}) as Heap<dyn CertSigner>;
+    let pool: Heap<dyn DhePool> = Heap.new(LocalDhePool.new()) as Heap<dyn DhePool>;
+    let groups: List<NamedGroup> = [NamedGroup.X25519];
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h2".as_bytes().to_list());
+    let suites: List<CipherSuite> = [CipherSuite.TlsAes128GcmSha256];
+    ServerConfig.new(chain, signer, pool, groups, alpn, suites)
+}
+
+@test
+fn test_tls13_server_sm_client_hello_flight_and_malformed_rejection() {
+    // Reject truncated/garbage ClientHello bytes.
+    let sm_bad = ServerSm.new(make_server_config());
+    let garbage: List<Byte> = [0xff_u8, 0x00_u8];
+    assert(sm_bad.on_handshake(garbage.as_slice()).is_err());
+
+    // Emit a real ClientHello from ClientSm and process it through ServerSm.
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h2".as_bytes().to_list());
+    let c_cfg = Tls13ClientConfig.new_unverified(
+        "example.com",
+        [0x55_u8; 32],
+        [NamedGroup.X25519],
+        [CipherSuite.TlsAes128GcmSha256],
+        [SignatureScheme.Ed25519Scheme],
+        alpn,
+    ).unwrap();
+    let (_c_sm, ch_wire) = ClientSm.new(c_cfg).start().unwrap();
+    assert(ch_wire.len() > 40);
+
+    let s_sm = ServerSm.new(make_server_config());
+    let (s_next, _out) = s_sm.on_handshake(ch_wire.as_slice()).unwrap();
+    assert(s_next is ServerSm.WaitClientFinishedSm);
+    // Feeding garbage instead of ClientFinished must fail cleanly.
+    assert(s_next.on_handshake(garbage.as_slice()).is_err());
+}

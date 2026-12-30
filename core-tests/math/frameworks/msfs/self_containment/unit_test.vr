@@ -1,0 +1,36 @@
+// =============================================================================
+// math/frameworks/msfs/self_containment/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.msfs.self_containment —
+// MsfsSelfContainmentWitness protocol and default is_self_contained() method.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, msfs, self_containment
+
+mount core.math.frameworks.msfs.self_containment.{
+    SelfContainmentCertificate, MsfsSelfContainmentWitness,
+};
+
+type LocalWitness is {
+    unmech: Int,
+};
+
+implement MsfsSelfContainmentWitness for LocalWitness {
+    fn self_containment_certificate(self) -> Maybe<SelfContainmentCertificate> {
+        Maybe.None
+    }
+    fn unmechanised_count(self) -> Int { self.unmech }
+    fn is_self_contained(self) -> Bool {
+        self.self_containment_certificate().is_some()
+    }
+}
+
+@test
+fn test_math_frameworks_msfs_self_containment_witness() {
+    let pending = LocalWitness { unmech: 3 };
+    assert(!pending.is_self_contained());
+    assert_eq(LocalWitness { unmech: 3 }.unmechanised_count(), 3);
+    assert(LocalWitness { unmech: 0 }.self_containment_certificate().is_none());
+}

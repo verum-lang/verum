@@ -1,0 +1,27 @@
+// =============================================================================
+// math/frameworks/diakrisis/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.diakrisis — EpistemicTag variants and
+// canonical epistemic_tag_glyph rendering.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, diakrisis
+
+mount core.math.frameworks.diakrisis.{EpistemicTag, epistemic_tag_glyph};
+
+@test
+fn test_math_frameworks_diakrisis_epistemic_tags_and_glyphs() {
+    let t = EpistemicTag.TheoremL3;
+    let c = EpistemicTag.Conditional;
+    let p = EpistemicTag.OpenProblem;
+
+    assert(t is EpistemicTag.TheoremL3);
+    assert(c is EpistemicTag.Conditional);
+    assert(p is EpistemicTag.OpenProblem);
+
+    assert_eq(epistemic_tag_glyph(t), "[Т·L3]");
+    assert_eq(epistemic_tag_glyph(c), "[С]");
+    assert_eq(epistemic_tag_glyph(p), "[П]");
+}

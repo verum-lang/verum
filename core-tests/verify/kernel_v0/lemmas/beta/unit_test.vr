@@ -1,0 +1,22 @@
+// =============================================================================
+// verify/kernel_v0/lemmas/beta/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.lemmas.beta — beta_reduces_to relation
+// contract helper over CoreTerm.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, lemmas, beta
+
+mount core.verify.kernel_v0.core_term.{type_universe, variable};
+mount core.verify.kernel_v0.lemmas.beta.beta_reduces_to;
+
+@test
+fn test_verify_kernel_v0_lemmas_beta_relation() {
+    let u0 = type_universe();
+    let v0 = variable(0);
+    // Opaque contract predicate currently returns false until core_term_ops lands.
+    assert(!beta_reduces_to(&u0, &u0));
+    assert(!beta_reduces_to(&u0, &v0));
+}

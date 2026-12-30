@@ -1,0 +1,73 @@
+// =============================================================================
+// net/tls13/session/server/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.tls13.session.server — typed-state TlsServer<Handshaking>
+// construction, ClientHello progression returning ServerProgress.Continue with
+// non-empty server flight, and malformed wire rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, tls13, session, server
+
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.handshake.dhe_pool.{DhePool, LocalDhePool};
+mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
+mount core.net.tls13.handshake.server_sm.{CertSigner, ServerConfig};
+mount core.net.tls13.session.server.{TlsServer, ServerProgress};
+
+type SessionTestSigner is {};
+
+implement CertSigner for SessionTestSigner {
+    fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        Result.Ok([0x22_u8; 64].to_list())
+    }
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.Ed25519Scheme
+    }
+}
+
+fn make_srv_cfg() -> ServerConfig {
+    let mut chain: List<List<Byte>> = List.new();
+    let leaf: List<Byte> = [0x30_u8, 0x82_u8, 0x01_u8, 0x00_u8];
+    chain.push(leaf);
+    let signer: Heap<dyn CertSigner> = Heap.new(SessionTestSigner {}) as Heap<dyn CertSigner>;
+    let pool: Heap<dyn DhePool> = Heap.new(LocalDhePool.new()) as Heap<dyn DhePool>;
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h2".as_bytes().to_list());
+    ServerConfig.new(
+        chain, signer, pool,
+        [NamedGroup.X25519],
+        alpn,
+        [CipherSuite.TlsAes128GcmSha256],
+    )
+}
+
+@test
+fn test_tls13_session_server_handshaking_progress_and_pending_flight() {
+    let mut srv_empty = TlsServer.new(make_srv_cfg());
+    assert_eq(srv_empty.take_pending().len(), 0);
+
+    let srv_bad = TlsServer.new(make_srv_cfg());
+    let garbage: List<Byte> = [0x01_u8, 0x00_u8];
+    assert(srv_bad.progress(garbage.as_slice()).is_err());
+
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h2".as_bytes().to_list());
+    let c_cfg = Tls13ClientConfig.new_unverified(
+        "verum-lang.org",
+        [0x77_u8; 32],
+        [NamedGroup.X25519],
+        [CipherSuite.TlsAes128GcmSha256],
+        [SignatureScheme.Ed25519Scheme],
+        alpn,
+    ).unwrap();
+    let (_c_sm, ch_wire) = ClientSm.new(c_cfg).start().unwrap();
+
+    let srv = TlsServer.new(make_srv_cfg());
+    let prog = srv.progress(ch_wire.as_slice()).unwrap();
+    assert(prog is ServerProgress.Continue);
+}

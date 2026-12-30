@@ -1,0 +1,41 @@
+// =============================================================================
+// database/mysql/connection/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.connection — MysqlConnState lifecycle
+// variants and MysqlTextValue wire cell representation.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, connection
+
+mount core.database.mysql.connection.{
+    MysqlConnState, McsConnecting, McsAuthenticating, McsReady, McsBusy, McsClosed, McsFailed,
+    MysqlTextValue, MtvNull, MtvBytes,
+};
+
+@test
+fn test_mysql_connection_state_and_text_value_variants() {
+    let states: List<MysqlConnState> = [
+        McsConnecting, McsAuthenticating, McsReady, McsBusy, McsClosed, McsFailed,
+    ];
+    assert_eq(states.len(), 6);
+    assert(states[0] is McsConnecting);
+    assert(states[2] is McsReady);
+    assert(states[4] is McsClosed);
+    assert(states[5] is McsFailed);
+
+    let null_cell: MysqlTextValue = MtvNull;
+    assert(null_cell is MtvNull);
+
+    let raw: List<Byte> = [0x34_u8, 0x32_u8];
+    let bytes_cell: MysqlTextValue = MtvBytes(raw);
+    match bytes_cell {
+        MtvBytes(b) => {
+            assert_eq(b.len(), 2);
+            assert_eq(b[0], 0x34_u8);
+            assert_eq(b[1], 0x32_u8);
+        }
+        MtvNull => panic("expected MtvBytes"),
+    }
+}

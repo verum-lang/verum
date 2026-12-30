@@ -1,0 +1,29 @@
+// =============================================================================
+// math/frameworks/msfs/baseline/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.msfs.baseline — Universe carrier protocol
+// (non-emptiness and powerset closure).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, msfs, baseline
+
+mount core.math.frameworks.msfs.baseline.Universe;
+
+type SmallUniverse is {
+    nonempty: Bool,
+    powerset_closed: Bool,
+};
+
+implement Universe for SmallUniverse {
+    fn is_nonempty(self) -> Bool { self.nonempty }
+    fn is_powerset_closed(self) -> Bool { self.powerset_closed }
+}
+
+@test
+fn test_math_frameworks_msfs_baseline_protocols() {
+    assert(SmallUniverse { nonempty: true, powerset_closed: true }.is_nonempty());
+    assert(SmallUniverse { nonempty: true, powerset_closed: true }.is_powerset_closed());
+    assert(!SmallUniverse { nonempty: true, powerset_closed: false }.is_powerset_closed());
+}

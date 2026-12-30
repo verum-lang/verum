@@ -1,0 +1,29 @@
+// =============================================================================
+// math/frameworks/connes_reconstruction/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.connes_reconstruction — SpectralTriple
+// carrier protocol (compact resolvent and algebra dimension).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, connes_reconstruction
+
+mount core.math.frameworks.connes_reconstruction.SpectralTriple;
+
+type SpinManifoldTriple is {
+    compact: Bool,
+    dim: Int,
+};
+
+implement SpectralTriple for SpinManifoldTriple {
+    fn is_compact_resolvent(self) -> Bool { self.compact }
+    fn algebra_dimension(self) -> Int { self.dim }
+}
+
+@test
+fn test_math_frameworks_connes_spectral_triple_protocol() {
+    let t = SpinManifoldTriple { compact: true, dim: 4 };
+    assert(t.is_compact_resolvent());
+    assert_eq(t.algebra_dimension(), 4);
+}

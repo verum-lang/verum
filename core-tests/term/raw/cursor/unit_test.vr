@@ -1,0 +1,128 @@
+// =============================================================================
+// term/raw/cursor/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.raw.cursor — ANSI escape sequence emission for
+// DECSC/DECRC, CSI cursor movement, DECTCEM visibility, DECSCUSR shapes, and DSR.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, raw, cursor, ansi
+
+mount core.io.{Write, IoResult};
+mount core.term.raw.CursorShape;
+mount core.term.raw.escape.{EscapeWriter, ClearMode};
+mount core.term.raw.cursor.{
+    save_position, restore_position, move_to,
+    move_up, move_down, move_right, move_left,
+    move_to_column, move_to_row,
+    show, hide, set_shape, query_position,
+};
+
+type RecordingWriter is {
+    buf: Text,
+};
+
+implement RecordingWriter {
+    fn new() -> RecordingWriter {
+        RecordingWriter { buf: Text.new() }
+    }
+    fn clear_buf(&mut self) {
+        self.buf = Text.new();
+    }
+}
+
+implement Write for RecordingWriter {
+    fn write(&mut self, data: &[Byte]) -> IoResult<Int> {
+        let s = Text.from_utf8(data).unwrap();
+        self.buf.push_str(&s);
+        Result.Ok(data.len())
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        Result.Ok(())
+    }
+}
+
+implement EscapeWriter for RecordingWriter {
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
+        self.buf.push_str(&sequence);
+        Result.Ok(())
+    }
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> {
+        self.buf.push_str("\x1b[");
+        let mut i = 0;
+        while i < params.len() {
+            if i > 0 { self.buf.push_str(";"); }
+            self.buf.push_str(&f"{params[i]}");
+            i = i + 1;
+        }
+        self.buf.push_byte(final_byte);
+        Result.Ok(())
+    }
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> {
+        self.buf.push_str(&f"\x1b]{code};{data}\x1b\\");
+        Result.Ok(())
+    }
+    fn write_dcs(&mut self, data: Text) -> IoResult<()> {
+        self.buf.push_str(&f"\x1bP{data}\x1b\\");
+        Result.Ok(())
+    }
+    fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
+        self.write_csi([row + 1, col + 1], 'H' as Byte)
+    }
+    fn clear(&mut self, _mode: ClearMode) -> IoResult<()> {
+        Result.Ok(())
+    }
+    fn begin_sync(&mut self) -> IoResult<()> { Result.Ok(()) }
+    fn end_sync(&mut self) -> IoResult<()> { Result.Ok(()) }
+}
+
+@test
+fn test_term_raw_cursor_ansi_sequences() {
+    let mut w = RecordingWriter.new();
+
+    save_position(&mut w).unwrap();
+    restore_position(&mut w).unwrap();
+    assert_eq(w.buf, "\x1b7\x1b8");
+
+    w.clear_buf();
+    move_to(&mut w, 4, 2).unwrap();
+    assert_eq(w.buf, "\x1b[3;5H");
+
+    // Zero or negative relative moves emit nothing.
+    w.clear_buf();
+    move_up(&mut w, 0).unwrap();
+    move_down(&mut w, -1).unwrap();
+    move_right(&mut w, 0).unwrap();
+    move_left(&mut w, -3).unwrap();
+    assert_eq(w.buf, "");
+
+    move_up(&mut w, 3).unwrap();
+    move_down(&mut w, 2).unwrap();
+    move_right(&mut w, 5).unwrap();
+    move_left(&mut w, 1).unwrap();
+    assert_eq(w.buf, "\x1b[3A\x1b[2B\x1b[5C\x1b[1D");
+
+    w.clear_buf();
+    move_to_column(&mut w, 0).unwrap();
+    move_to_row(&mut w, 9).unwrap();
+    assert_eq(w.buf, "\x1b[1G\x1b[10d");
+
+    w.clear_buf();
+    show(&mut w).unwrap();
+    hide(&mut w).unwrap();
+    assert_eq(w.buf, "\x1b[?25h\x1b[?25l");
+
+    w.clear_buf();
+    set_shape(&mut w, CursorShape.BlinkingBlock).unwrap();
+    set_shape(&mut w, CursorShape.SteadyBlock).unwrap();
+    set_shape(&mut w, CursorShape.BlinkingUnderline).unwrap();
+    set_shape(&mut w, CursorShape.SteadyUnderline).unwrap();
+    set_shape(&mut w, CursorShape.BlinkingBar).unwrap();
+    set_shape(&mut w, CursorShape.SteadyBar).unwrap();
+    assert_eq(w.buf, "\x1b[1 q\x1b[2 q\x1b[3 q\x1b[4 q\x1b[5 q\x1b[6 q");
+
+    w.clear_buf();
+    query_position(&mut w).unwrap();
+    assert_eq(w.buf, "\x1b[6n");
+}

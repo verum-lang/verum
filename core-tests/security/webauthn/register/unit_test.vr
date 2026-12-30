@@ -1,0 +1,60 @@
+// =============================================================================
+// security/webauthn/register/unit_test.vr
+// =============================================================================
+// Unit tests for core.security.webauthn.register — WebAuthn §7.1 registration
+// ceremony validation (challenge length bounds and clientDataJSON verification).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: security, webauthn, register
+
+mount core.collections.set.Set;
+mount core.security.webauthn.types.{
+    AuthenticatorAttestationResponse, UserVerificationRequirement,
+    AttestationConveyance, PubKeyCredParam, COSE_ALG_EDDSA,
+    RpEntity, UserEntity, WebAuthnError,
+};
+mount core.security.webauthn.register.{
+    RegistrationOptions, ExpectedContext, verify_registration,
+};
+
+@test
+fn test_webauthn_register_challenge_bounds_and_malformed_client_data() {
+    let resp = AuthenticatorAttestationResponse {
+        client_data_json: [0x7b_u8, 0x7d_u8], // "{}" — missing required WebAuthn fields
+        attestation_object: List.new(),
+        transports: List.new(),
+    };
+    let expected = ExpectedContext {
+        origins: ["https://example.com"],
+        rp_id: "example.com",
+        allowed_aaguids: Set.new(),
+    };
+
+    let short_opts = RegistrationOptions {
+        challenge: [0x11_u8; 4].to_list(),
+        rp: RpEntity { id: "example.com", name: "Example" },
+        user: UserEntity { id: [1_u8, 2_u8], name: "alice", display_name: "Alice" },
+        pub_key_cred_params: [PubKeyCredParam.public_key(COSE_ALG_EDDSA)],
+        exclude_credentials: List.new(),
+        user_verification: UserVerificationRequirement.Preferred,
+        attestation_conveyance: AttestationConveyance.NoneConveyance,
+    };
+    match verify_registration(&resp, &short_opts, &expected) {
+        Result.Err(WebAuthnError.InvalidChallengeLength(n)) => assert_eq(n, 4),
+        _ => panic("expected InvalidChallengeLength(4)"),
+    }
+
+    // Valid challenge length with empty JSON object must reject at clientDataJSON validation.
+    let valid_opts = RegistrationOptions {
+        challenge: [0x22_u8; 32].to_list(),
+        rp: RpEntity { id: "example.com", name: "Example" },
+        user: UserEntity { id: [1_u8, 2_u8], name: "alice", display_name: "Alice" },
+        pub_key_cred_params: [PubKeyCredParam.public_key(COSE_ALG_EDDSA)],
+        exclude_credentials: List.new(),
+        user_verification: UserVerificationRequirement.Preferred,
+        attestation_conveyance: AttestationConveyance.NoneConveyance,
+    };
+    assert(verify_registration(&resp, &valid_opts, &expected).is_err());
+}

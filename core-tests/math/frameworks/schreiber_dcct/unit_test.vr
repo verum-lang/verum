@@ -1,0 +1,42 @@
+// =============================================================================
+// math/frameworks/schreiber_dcct/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.schreiber_dcct — CohesiveInfinityTopos
+// and SuperCohesiveInfinityTopos modality protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, schreiber_dcct
+
+mount core.math.frameworks.schreiber_dcct.{
+    CohesiveInfinityTopos, SuperCohesiveInfinityTopos,
+};
+
+@derive(Clone, Eq)
+type DiscreteTopos is {
+    tag: Int,
+};
+
+implement CohesiveInfinityTopos for DiscreteTopos {
+    fn shape(self) -> DiscreteTopos { DiscreteTopos { tag: 1 } }
+    fn flat(self) -> DiscreteTopos { DiscreteTopos { tag: 2 } }
+    fn sharp(self) -> DiscreteTopos { DiscreteTopos { tag: 3 } }
+}
+
+implement SuperCohesiveInfinityTopos for DiscreteTopos {
+    fn reduced(self) -> DiscreteTopos { DiscreteTopos { tag: 4 } }
+    fn infinitesimal(self) -> DiscreteTopos { DiscreteTopos { tag: 5 } }
+    fn etale(self) -> DiscreteTopos { DiscreteTopos { tag: 6 } }
+}
+
+@test
+fn test_math_frameworks_schreiber_dcct_cohesive_modalities() {
+    let e = DiscreteTopos { tag: 0 };
+    assert_eq(e.clone().shape().tag, 1);
+    assert_eq(e.clone().flat().tag, 2);
+    assert_eq(e.clone().sharp().tag, 3);
+    assert_eq(e.clone().reduced().tag, 4);
+    assert_eq(e.clone().infinitesimal().tag, 5);
+    assert_eq(e.etale().tag, 6);
+}

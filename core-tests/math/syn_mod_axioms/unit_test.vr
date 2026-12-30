@@ -1,0 +1,36 @@
+// =============================================================================
+// math/syn_mod_axioms/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.syn_mod_axioms — LambekScottUnit and
+// LambekScottCounit witness protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, syn_mod_axioms
+
+mount core.math.syn_mod_axioms.{LambekScottUnit, LambekScottCounit};
+
+type LocalUnit is {};
+type LocalCounit is {};
+
+implement LambekScottUnit for LocalUnit {
+    fn unit_fully_faithful(&self) -> Bool { true }
+    fn unit_initial_S_structured(&self) -> Bool { true }
+}
+
+implement LambekScottCounit for LocalCounit {
+    fn counit_is_evaluation(&self) -> Bool { true }
+    fn counit_triangle_identity(&self) -> Bool { true }
+}
+
+@test
+fn test_math_syn_mod_axioms_lambek_scott_protocols() {
+    let u = LocalUnit {};
+    assert(u.unit_fully_faithful());
+    assert(u.unit_initial_S_structured());
+
+    let c = LocalCounit {};
+    assert(c.counit_is_evaluation());
+    assert(c.counit_triangle_identity());
+}

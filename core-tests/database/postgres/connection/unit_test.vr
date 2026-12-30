@@ -1,0 +1,31 @@
+// =============================================================================
+// database/postgres/connection/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.connection — PgConnState lifecycle
+// variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, connection
+
+mount core.database.postgres.connection.{
+    PgConnState, PcsConnecting, PcsAuthenticating, PcsReady,
+    PcsBusy, PcsClosed, PcsFailed,
+};
+
+@test
+fn test_postgres_connection_state_variants() {
+    let states: List<PgConnState> = [
+        PcsConnecting, PcsAuthenticating, PcsReady,
+        PcsBusy, PcsClosed, PcsFailed,
+    ];
+    assert_eq(states.len(), 6);
+    assert(states[0] is PcsConnecting);
+    assert(states[1] is PcsAuthenticating);
+    assert(states[2] is PcsReady);
+    assert(states[3] is PcsBusy);
+    assert(states[4] is PcsClosed);
+    assert(states[5] is PcsFailed);
+    assert(!(states[2] is PcsClosed));
+}

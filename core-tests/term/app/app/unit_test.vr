@@ -1,0 +1,81 @@
+// =============================================================================
+// term/app/app/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.app.app — AppMessage<Msg> envelope variants and
+// Elm-architecture Model protocol implementation (update, view, on_quit).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, app, elm
+
+mount core.term.app.app.{AppMessage, Model};
+mount core.term.app.command.Command;
+mount core.term.app.subscription.Subscription;
+mount core.term.render.frame.Frame;
+
+type CounterMsg is Inc | Dec | Stop;
+
+type CounterModel is {
+    count: Int,
+    quit_called: Bool,
+};
+
+implement Model for CounterModel {
+    type Msg = CounterMsg;
+
+    fn init(@noescape &self) -> Command<CounterMsg> {
+        Command.Noop
+    }
+
+    fn update(@noescape &mut self, msg: CounterMsg) -> Command<CounterMsg> {
+        match msg {
+            CounterMsg.Inc => {
+                self.count = self.count + 1;
+                Command.Noop
+            }
+            CounterMsg.Dec => {
+                self.count = self.count - 1;
+                Command.Noop
+            }
+            CounterMsg.Stop => Command.Quit,
+        }
+    }
+
+    fn view(@noescape &self, @noescape _frame: &mut Frame) {}
+
+    fn subscriptions(@noescape &self) -> Subscription<CounterMsg> {
+        Subscription.None
+    }
+
+    fn on_quit(@noescape &mut self) {
+        self.quit_called = true;
+    }
+}
+
+@test
+fn test_term_app_message_and_model_protocol() {
+    let u: AppMessage<CounterMsg> = AppMessage.User(CounterMsg.Inc);
+    let q: AppMessage<CounterMsg> = AppMessage.Quit;
+    assert(u is AppMessage.User);
+    assert(q is AppMessage.Quit);
+
+    let m0 = CounterModel { count: 0, quit_called: false };
+    assert(m0.init() is Command.Noop);
+    assert(m0.subscriptions() is Subscription.None);
+
+    let mut m = CounterModel { count: 0, quit_called: false };
+    assert(m.update(CounterMsg.Inc) is Command.Noop);
+    assert_eq(m.count, 1);
+
+    assert(m.update(CounterMsg.Inc) is Command.Noop);
+    assert_eq(m.count, 2);
+
+    assert(m.update(CounterMsg.Dec) is Command.Noop);
+    assert_eq(m.count, 1);
+
+    assert(m.update(CounterMsg.Stop) is Command.Quit);
+
+    m.on_quit();
+    assert(m.quit_called);
+}

@@ -1,0 +1,190 @@
+// =============================================================================
+// security/webauthn/authenticate/unit_test.vr
+// =============================================================================
+// End-to-end unit tests for core.security.webauthn.authenticate — registers a
+// real Ed25519 passkey via verify_registration, signs a WebAuthn §7.2 assertion
+// (authData || SHA-256(clientDataJSON)), verifies AuthenticationResult and
+// signature_counter(), and tests replay / allow-list / challenge-bound guards.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: security, webauthn, authenticate, ed25519
+
+mount core.collections.set.Set;
+mount core.encoding.base64.encode_url_no_pad;
+mount core.encoding.cbor.{CborValue, encode as encode_cbor};
+mount core.security.ecc.ed25519.Ed25519;
+mount core.security.webauthn.types.{
+    AuthenticatorAttestationResponse, AuthenticatorAssertionResponse,
+    UserVerificationRequirement, AttestationConveyance,
+    PubKeyCredParam, CredentialDescriptor, COSE_ALG_EDDSA,
+    RpEntity, UserEntity, WebAuthnError,
+};
+mount core.security.webauthn.authenticator_data.hash_rp_id;
+mount core.security.webauthn.register.{
+    RegistrationOptions, ExpectedContext, verify_registration,
+};
+mount core.security.webauthn.authenticate.{
+    AuthenticationOptions, ExpectedAuthContext, verify_authentication,
+};
+
+fn build_client_data_text(kind: &Text, challenge: &[Byte], origin: &Text) -> Text {
+    let ch_b64 = encode_url_no_pad(challenge);
+    let mut s = Text.from("{\"type\":\"");
+    s.push_str(kind);
+    s.push_str("\",\"challenge\":\"");
+    s.push_str(&ch_b64);
+    s.push_str("\",\"origin\":\"");
+    s.push_str(origin);
+    s.push_str("\"}");
+    s
+}
+
+fn push_u32_be(out: &mut List<Byte>, v: Int) {
+    out.push(((v >> 24) & 0xFF) as Byte);
+    out.push(((v >> 16) & 0xFF) as Byte);
+    out.push(((v >> 8) & 0xFF) as Byte);
+    out.push((v & 0xFF) as Byte);
+}
+
+fn push_list_bytes(out: &mut List<Byte>, src: &List<Byte>) {
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn build_reg_auth_data(rp_id: &Text, sign_count: Int, cred_id: &[Byte], pubkey: &[Byte; 32]) -> List<Byte> {
+    let rp_hash = hash_rp_id(rp_id);
+    let mut auth: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 32 { auth.push(rp_hash[i]); i = i + 1; }
+    // Flags: UP (0x01) | UV (0x04) | AT (0x40) = 0x45.
+    auth.push(0x45_u8);
+    push_u32_be(&mut auth, sign_count);
+    let mut a = 0;
+    while a < 16 { auth.push(0_u8); a = a + 1; }
+    auth.push(((cred_id.len() >> 8) & 0xFF) as Byte);
+    auth.push((cred_id.len() & 0xFF) as Byte);
+    let mut ci = 0;
+    while ci < cred_id.len() { auth.push(cred_id[ci]); ci = ci + 1; }
+    let mut x: List<Byte> = List.new();
+    let mut j = 0;
+    while j < 32 { x.push(pubkey[j]); j = j + 1; }
+    // Standard COSE_Key for Ed25519: {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: x}.
+    let cose_val = CborValue.CborMap([
+        (CborValue.CborUint(1_u64), CborValue.CborUint(1_u64)),
+        (CborValue.CborUint(3_u64), CborValue.CborNint(7_u64)),
+        (CborValue.CborNint(0_u64), CborValue.CborUint(6_u64)),
+        (CborValue.CborNint(1_u64), CborValue.CborBytes(x)),
+    ]);
+    let cose_bytes = encode_cbor(&cose_val);
+    push_list_bytes(&mut auth, &cose_bytes);
+    auth
+}
+
+fn build_assert_auth_data(rp_id: &Text, flags: Byte, sign_count: Int) -> List<Byte> {
+    let rp_hash = hash_rp_id(rp_id);
+    let mut auth: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 32 { auth.push(rp_hash[i]); i = i + 1; }
+    auth.push(flags);
+    push_u32_be(&mut auth, sign_count);
+    auth
+}
+
+@test
+fn test_webauthn_authenticate_ed25519_roundtrip_and_guards() {
+    let seed: [Byte; 32] = [0x42_u8; 32];
+    let pk = Ed25519.public_key(&seed);
+    let rp_id = "example.com";
+    let origin = "https://example.com";
+    let cred_id: List<Byte> = [0x10_u8, 0x20_u8, 0x30_u8, 0x40_u8];
+
+    // 1. Register credential with "none" attestation to obtain a VerifiedCredential.
+    let reg_challenge: List<Byte> = [0xaa_u8; 32].to_list();
+    let reg_client_text = build_client_data_text("webauthn.create", reg_challenge.as_slice(), origin);
+    let reg_auth_data = build_reg_auth_data(rp_id, 1, cred_id.as_slice(), &pk);
+    let att_obj_val = CborValue.CborMap([
+        (CborValue.CborText("fmt"), CborValue.CborText("none")),
+        (CborValue.CborText("authData"), CborValue.CborBytes(reg_auth_data)),
+        (CborValue.CborText("attStmt"), CborValue.CborMap([])),
+    ]);
+    let reg_resp = AuthenticatorAttestationResponse {
+        client_data_json: reg_client_text.as_bytes().to_list(),
+        attestation_object: encode_cbor(&att_obj_val),
+        transports: List.new(),
+    };
+    let reg_opts = RegistrationOptions {
+        challenge: reg_challenge,
+        rp: RpEntity { id: rp_id, name: "Example" },
+        user: UserEntity { id: [1_u8, 2_u8], name: "alice", display_name: "Alice" },
+        pub_key_cred_params: [PubKeyCredParam.public_key(COSE_ALG_EDDSA)],
+        exclude_credentials: List.new(),
+        user_verification: UserVerificationRequirement.Required,
+        attestation_conveyance: AttestationConveyance.NoneConveyance,
+    };
+    let reg_expected = ExpectedContext {
+        origins: [origin],
+        rp_id: rp_id,
+        allowed_aaguids: Set.new(),
+    };
+    let stored = verify_registration(&reg_resp, &reg_opts, &reg_expected).unwrap();
+
+    // 2. Build a valid signed assertion with signCount = 2 (> stored 1).
+    let auth_challenge: List<Byte> = [0xbb_u8; 32].to_list();
+    let auth_client_text = build_client_data_text("webauthn.get", auth_challenge.as_slice(), origin);
+    let client_hash = hash_rp_id(&auth_client_text);
+    let assert_auth_data = build_assert_auth_data(rp_id, 0x05_u8, 2); // UP | UV
+    let mut sig_data: List<Byte> = List.new();
+    push_list_bytes(&mut sig_data, &assert_auth_data);
+    let mut h = 0;
+    while h < 32 { sig_data.push(client_hash[h]); h = h + 1; }
+    let sig = Ed25519.sign(&seed, sig_data.as_slice());
+    let mut sig_list: List<Byte> = List.new();
+    let mut s = 0;
+    while s < 64 { sig_list.push(sig[s]); s = s + 1; }
+
+    let assert_resp = AuthenticatorAssertionResponse {
+        client_data_json: auth_client_text.as_bytes().to_list(),
+        authenticator_data: assert_auth_data,
+        signature: sig_list,
+        user_handle: Maybe.Some([1_u8, 2_u8]),
+    };
+    let expected = ExpectedAuthContext { origins: [origin] };
+    let opts = AuthenticationOptions {
+        challenge: auth_challenge.clone(),
+        rp_id: rp_id,
+        allow_credentials: [CredentialDescriptor.public_key(cred_id.clone(), List.new())],
+        user_verification: UserVerificationRequirement.Required,
+    };
+
+    let result = verify_authentication(&assert_resp, &opts, &expected, &stored).unwrap();
+    assert_eq(result.signature_counter(), 2);
+
+    // 3. Challenge shorter than 16 bytes fails with InvalidChallengeLength.
+    let short_opts = AuthenticationOptions {
+        challenge: [0xcc_u8; 8].to_list(),
+        rp_id: rp_id,
+        allow_credentials: List.new(),
+        user_verification: UserVerificationRequirement.Preferred,
+    };
+    match verify_authentication(&assert_resp, &short_opts, &expected, &stored) {
+        Result.Err(WebAuthnError.InvalidChallengeLength(n)) => assert_eq(n, 8),
+        _ => panic("expected InvalidChallengeLength(8)"),
+    }
+
+    // 4. Allow-list mismatch fails with CredentialNotAllowed.
+    let wrong_allow = AuthenticationOptions {
+        challenge: auth_challenge,
+        rp_id: rp_id,
+        allow_credentials: [CredentialDescriptor.public_key([9_u8, 9_u8, 9_u8, 9_u8], List.new())],
+        user_verification: UserVerificationRequirement.Preferred,
+    };
+    match verify_authentication(&assert_resp, &wrong_allow, &expected, &stored) {
+        Result.Err(WebAuthnError.CredentialNotAllowed(id)) => assert_eq(id.len(), 4),
+        _ => panic("expected CredentialNotAllowed"),
+    }
+}

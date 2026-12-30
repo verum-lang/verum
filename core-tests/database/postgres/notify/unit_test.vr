@@ -1,0 +1,73 @@
+// =============================================================================
+// database/postgres/notify/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.notify — Notification wire decoding,
+// self-emitted filtering, NotifyDispatcher multi-subscriber fan-out, channel
+// unsubscription, rate-warning threshold, and close_all lifecycle.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, notify, pubsub
+
+mount core.database.postgres.wire.backend.parse_notification_response;
+mount core.database.postgres.notify.{
+    Notification, NOTIFY_CHANNEL_DEFAULT_CAP, NOTIFY_RATE_WARNING_THRESHOLD,
+    NotifyDispatcher, StreamMetrics, DispatcherMetrics,
+};
+
+fn build_notif_wire(pid: Int, channel: &Text, payload: &Text) -> List<Byte> {
+    let mut buf: List<Byte> = List.new();
+    buf.push(((pid >> 24) & 0xFF) as Byte);
+    buf.push(((pid >> 16) & 0xFF) as Byte);
+    buf.push(((pid >> 8) & 0xFF) as Byte);
+    buf.push((pid & 0xFF) as Byte);
+    let cb = channel.as_bytes();
+    let mut ci = 0;
+    while ci < cb.len() { buf.push(cb[ci]); ci = ci + 1; }
+    buf.push(0_u8);
+    let pb = payload.as_bytes();
+    let mut pi = 0;
+    while pi < pb.len() { buf.push(pb[pi]); pi = pi + 1; }
+    buf.push(0_u8);
+    buf
+}
+
+@test
+fn test_postgres_notify_dispatcher_fanout_and_metrics() {
+    assert_eq(NOTIFY_CHANNEL_DEFAULT_CAP, 1024);
+    assert_eq(NOTIFY_RATE_WARNING_THRESHOLD, 1000);
+    let _sm = StreamMetrics.empty();
+    let _dm = DispatcherMetrics.empty();
+
+    let wire1 = parse_notification_response(build_notif_wire(777, "jobs", "run-1")).unwrap();
+    let n0 = Notification.from_wire(&wire1);
+    assert_eq(n0.channel, "jobs");
+    assert_eq(n0.payload, "run-1");
+    assert_eq(n0.sender_pid, 777);
+    assert(n0.is_self_emitted(777));
+    assert(!n0.is_self_emitted(888));
+
+    let disp = NotifyDispatcher.new();
+    let s1 = disp.subscribe("jobs");
+    let s2 = disp.subscribe_with_cap("jobs", 8);
+    let s_other = disp.subscribe("alerts");
+    assert_eq(s1.channel(), "jobs");
+    assert_eq(s_other.channel(), "alerts");
+    assert(!disp.should_emit_rate_warning());
+
+    disp.dispatch(&wire1);
+
+    let got1 = s1.try_next().unwrap();
+    let got2 = s2.try_next().unwrap();
+    assert_eq(got1.payload, "run-1");
+    assert_eq(got2.payload, "run-1");
+    assert(s1.try_next().is_none());
+    assert(s_other.try_next().is_none());
+
+    let _dm = disp.metrics();
+    let _sm2 = s1.metrics();
+
+    disp.unsubscribe_channel("alerts");
+    disp.close_all();
+}

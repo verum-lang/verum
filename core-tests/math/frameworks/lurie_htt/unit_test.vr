@@ -1,0 +1,33 @@
+// =============================================================================
+// math/frameworks/lurie_htt/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.lurie_htt — Site and AccessibleFunctor
+// carrier protocols.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, lurie_htt
+
+mount core.math.frameworks.lurie_htt.{Site, AccessibleFunctor};
+
+type SmallSite is { presentable: Bool };
+
+implement Site for SmallSite {
+    fn is_presentable(self) -> Bool { self.presentable }
+}
+
+type LeftAdjointFunctor is { preserves_filtered: Bool };
+
+implement AccessibleFunctor for LeftAdjointFunctor {
+    fn preserves_filtered_colimits(self) -> Bool { self.preserves_filtered }
+}
+
+@test
+fn test_math_frameworks_lurie_htt_protocols() {
+    let s = SmallSite { presentable: true };
+    assert(s.is_presentable());
+
+    let f = LeftAdjointFunctor { preserves_filtered: true };
+    assert(f.preserves_filtered_colimits());
+}

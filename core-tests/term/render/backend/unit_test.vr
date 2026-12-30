@@ -1,0 +1,119 @@
+// =============================================================================
+// term/render/backend/unit_test.vr
+// =============================================================================
+// Unit tests for core.term.render.backend — Backend protocol (extending Write)
+// implemented by a pure in-memory terminal backend.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: term, render, backend
+
+mount core.io.{Write, IoResult};
+mount core.term.raw.{TerminalSize, CursorShape};
+mount core.term.render.backend.Backend;
+
+type MockBackend is {
+    cols: Int,
+    rows: Int,
+    cursor_visible: Bool,
+    cursor_col: Int,
+    cursor_row: Int,
+    clears: Int,
+    flushes: Int,
+    shape_code: Int,
+    written: Int,
+};
+
+implement Write for MockBackend {
+    fn write(&mut self, data: &[Byte]) -> IoResult<Int> {
+        self.written = self.written + data.len();
+        Result.Ok(data.len())
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        self.flushes = self.flushes + 1;
+        Result.Ok(())
+    }
+}
+
+implement Backend for MockBackend {
+    fn hide_cursor(&mut self) -> IoResult<()> {
+        self.cursor_visible = false;
+        Result.Ok(())
+    }
+    fn show_cursor(&mut self) -> IoResult<()> {
+        self.cursor_visible = true;
+        Result.Ok(())
+    }
+    fn move_cursor(&mut self, col: Int, row: Int) -> IoResult<()> {
+        self.cursor_col = col;
+        self.cursor_row = row;
+        Result.Ok(())
+    }
+    fn size(&self) -> IoResult<TerminalSize> {
+        Result.Ok(TerminalSize {
+            columns: self.cols,
+            rows: self.rows,
+            pixel_width: Maybe.None,
+            pixel_height: Maybe.None,
+        })
+    }
+    fn clear(&mut self) -> IoResult<()> {
+        self.clears = self.clears + 1;
+        Result.Ok(())
+    }
+    fn set_cursor_shape(&mut self, shape: CursorShape) -> IoResult<()> {
+        self.shape_code = match shape {
+            CursorShape.BlinkingBlock => 1,
+            CursorShape.SteadyBlock => 2,
+            CursorShape.BlinkingUnderline => 3,
+            CursorShape.SteadyUnderline => 4,
+            CursorShape.BlinkingBar => 5,
+            CursorShape.SteadyBar => 6,
+        };
+        Result.Ok(())
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        self.flushes = self.flushes + 1;
+        Result.Ok(())
+    }
+}
+
+@test
+fn test_term_render_backend_protocol_operations() {
+    let mut b = MockBackend {
+        cols: 120,
+        rows: 40,
+        cursor_visible: true,
+        cursor_col: 0,
+        cursor_row: 0,
+        clears: 0,
+        flushes: 0,
+        shape_code: 2,
+        written: 0,
+    };
+
+    let sz = b.size().unwrap();
+    assert_eq(sz.columns, 120);
+    assert_eq(sz.rows, 40);
+
+    b.hide_cursor().unwrap();
+    assert(!b.cursor_visible);
+    b.show_cursor().unwrap();
+    assert(b.cursor_visible);
+
+    b.move_cursor(15, 7).unwrap();
+    assert_eq(b.cursor_col, 15);
+    assert_eq(b.cursor_row, 7);
+
+    b.clear().unwrap();
+    b.set_cursor_shape(CursorShape.BlinkingBar).unwrap();
+    let n = b.write("hello".as_bytes()).unwrap();
+    assert_eq(n, 5);
+    b.flush().unwrap();
+
+    assert_eq(b.clears, 1);
+    assert_eq(b.written, 5);
+    assert_eq(b.flushes, 1);
+    assert_eq(b.shape_code, 5);
+}

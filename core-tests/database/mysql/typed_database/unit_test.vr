@@ -1,0 +1,46 @@
+// =============================================================================
+// database/mysql/typed_database/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.mysql.typed_database — capability-typed
+// Database<MysqlPool, Cap> constructors and capability-lattice introspection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, mysql, typed_database
+
+mount core.database.common.capability.CapabilitySet;
+mount core.database.common.error.AdMysql;
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.mysql.config.MysqlConfig;
+mount core.database.mysql.pool.MysqlPool;
+mount core.database.mysql.typed_database.{
+    mysql_database_from_pool, mysql_admin_database_from_pool,
+    mysql_readonly_database_from_pool,
+};
+
+fn lazy_mysql_pool() -> MysqlPool {
+    let cfg = MysqlConfig.local_dev();
+    let pool_cfg = PoolConfig.default(AdMysql)
+        .with_min(0)
+        .with_max(4)
+        .with_acquire_timeout_ms(200);
+    MysqlPool.launch(cfg, pool_cfg).unwrap()
+}
+
+@test
+fn test_mysql_typed_database_capability_constructors() {
+    let db_rw = mysql_database_from_pool(lazy_mysql_pool());
+    let db_admin = mysql_admin_database_from_pool(lazy_mysql_pool());
+    let db_ro = mysql_readonly_database_from_pool(lazy_mysql_pool());
+
+    let ro_caps = CapabilitySet.read_only();
+    let rw_caps = CapabilitySet.read_write_tx();
+    let admin_caps = CapabilitySet.admin();
+
+    assert(db_ro.capabilities().is_subset_of(&ro_caps));
+    assert(db_ro.capabilities().is_subset_of(&rw_caps));
+    assert(!db_rw.capabilities().is_subset_of(&ro_caps));
+    assert(db_rw.capabilities().is_subset_of(&admin_caps));
+    assert(!db_admin.capabilities().is_subset_of(&rw_caps));
+}

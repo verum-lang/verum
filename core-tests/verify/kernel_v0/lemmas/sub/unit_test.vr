@@ -1,0 +1,22 @@
+// =============================================================================
+// verify/kernel_v0/lemmas/sub/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.lemmas.sub — typed_at_universe helper
+// for cumulative universe inclusion discharge.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, lemmas, sub
+
+mount core.verify.kernel_v0.core_term.type_universe;
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.lemmas.sub.typed_at_universe;
+
+@test
+fn test_verify_kernel_v0_lemmas_sub_predicate() {
+    let ctx = empty();
+    let u0 = type_universe();
+    assert(!typed_at_universe(&ctx, &u0, 0));
+    assert(!typed_at_universe(&ctx, &u0, 1));
+}

@@ -1,0 +1,98 @@
+// =============================================================================
+// database/postgres/row/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.row — PgRow column lookup, null
+// discipline, OID-checked typed getters (text, int, bool, bytes, text_array),
+// and missing-column / null-error handling over wire-parsed RowDescription.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, row
+
+mount core.database.common.types.{WireValue, WvNull, WvPresent, FmtText};
+mount core.database.postgres.wire.backend.parse_row_description;
+mount core.database.postgres.wire.codec.{PG_TYPE_TEXT, PG_TYPE_INT4, PG_TYPE_BOOL, PG_TYPE_BYTEA};
+mount core.database.postgres.row.PgRow;
+
+fn push_u16_be(buf: &mut List<Byte>, v: Int) {
+    buf.push(((v >> 8) & 0xFF) as Byte);
+    buf.push((v & 0xFF) as Byte);
+}
+
+fn push_u32_be(buf: &mut List<Byte>, v: Int) {
+    buf.push(((v >> 24) & 0xFF) as Byte);
+    buf.push(((v >> 16) & 0xFF) as Byte);
+    buf.push(((v >> 8) & 0xFF) as Byte);
+    buf.push((v & 0xFF) as Byte);
+}
+
+fn push_col_desc(buf: &mut List<Byte>, name: &Text, type_oid: Int) {
+    let bs = name.as_bytes();
+    let mut i = 0;
+    while i < bs.len() {
+        buf.push(bs[i]);
+        i = i + 1;
+    }
+    buf.push(0_u8);
+    push_u32_be(buf, 0);        // table_oid
+    push_u16_be(buf, 0);        // column_attr
+    push_u32_be(buf, type_oid); // type_oid
+    push_u16_be(buf, 0);        // type_size
+    push_u32_be(buf, 0);        // type_modifier
+    push_u16_be(buf, 0);        // format = text
+}
+
+fn text_wire_val(s: &Text) -> WireValue {
+    let mut b: List<Byte> = List.new();
+    let bs = s.as_bytes();
+    let mut i = 0;
+    while i < bs.len() {
+        b.push(bs[i]);
+        i = i + 1;
+    }
+    WireValue.WvPresent { format: FmtText, bytes: b }
+}
+
+@test
+fn test_postgres_row_typed_getters_nulls_and_errors() {
+    let mut wire: List<Byte> = List.new();
+    push_u16_be(&mut wire, 5);
+    push_col_desc(&mut wire, "name", PG_TYPE_TEXT);
+    push_col_desc(&mut wire, "count", PG_TYPE_INT4);
+    push_col_desc(&mut wire, "active", PG_TYPE_BOOL);
+    push_col_desc(&mut wire, "note", PG_TYPE_TEXT);
+    push_col_desc(&mut wire, "payload", PG_TYPE_BYTEA);
+
+    let desc = parse_row_description(wire).unwrap();
+    let mut vals: List<WireValue> = List.new();
+    vals.push(text_wire_val("verum"));
+    vals.push(text_wire_val("42"));
+    vals.push(text_wire_val("t"));
+    vals.push(WvNull);
+    vals.push(text_wire_val("\\xdeadbeef"));
+
+    let row = PgRow.new(desc, vals);
+    assert_eq(row.column_count(), 5);
+    assert_eq(row.column_index("name"), Maybe.Some(0));
+    assert_eq(row.column_index("payload"), Maybe.Some(4));
+    assert(row.column_index("no_such_col").is_none());
+
+    assert(!row.is_null("name"));
+    assert(row.is_null("note"));
+
+    assert_eq(row.get_text("name").unwrap(), "verum");
+    assert_eq(row.get_int("count").unwrap(), 42);
+    assert_eq(row.get_bool("active").unwrap(), true);
+    assert_eq(row.get_text_opt("note").unwrap(), Maybe.None);
+    assert(row.get_text("note").is_err());
+
+    let bytes = row.get_bytes("payload").unwrap();
+    assert_eq(bytes.len(), 4);
+    assert_eq(bytes[0], 0xde_u8);
+    assert_eq(bytes[3], 0xef_u8);
+
+    // Type mismatch (int column requested as bool) and missing column fail cleanly.
+    assert(row.get_bool("count").is_err());
+    assert(row.get_text("missing").is_err());
+}

@@ -1,0 +1,42 @@
+// =============================================================================
+// math/frameworks/petz_classification/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.frameworks.petz_classification — Bures
+// OperatorMonotoneFunction f(t) = (1 + t) / 2 and MonotoneQuantumMetric.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, frameworks, petz_classification
+
+mount core.math.frameworks.petz_classification.{
+    OperatorMonotoneFunction, MonotoneQuantumMetric,
+};
+
+type BuresFunction is {};
+
+implement OperatorMonotoneFunction for BuresFunction {
+    fn evaluate(self, t: Float) -> Float { (1.0 + t) / 2.0 }
+    fn is_normalised(self) -> Bool { self.evaluate(1.0) == 1.0 }
+    fn is_symmetric(self) -> Bool { true }
+}
+
+type BuresMetric is {};
+
+implement MonotoneQuantumMetric for BuresMetric {
+    fn is_riemannian(self) -> Bool { true }
+    fn is_monotone_under_cptp(self) -> Bool { true }
+}
+
+@test
+fn test_math_frameworks_petz_classification_bures_witnesses() {
+    let f = BuresFunction {};
+    assert_eq(f.evaluate(1.0), 1.0);
+    assert_eq(f.evaluate(3.0), 2.0);
+    assert(f.is_normalised());
+    assert(f.is_symmetric());
+
+    let m = BuresMetric {};
+    assert(m.is_riemannian());
+    assert(m.is_monotone_under_cptp());
+}

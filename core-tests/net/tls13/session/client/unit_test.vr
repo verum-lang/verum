@@ -1,0 +1,40 @@
+// =============================================================================
+// net/tls13/session/client/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.tls13.session.client — typed-state TlsClient<Handshaking>
+// ClientHello emission, pending buffer drainage, and malformed ServerHello rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, tls13, session, client
+
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.handshake.client_sm.Tls13ClientConfig;
+mount core.net.tls13.session.client.TlsClient;
+
+@test
+fn test_tls13_session_client_handshaking_init_and_bad_wire_rejection() {
+    let mut alpn: List<List<Byte>> = List.new();
+    alpn.push("h2".as_bytes().to_list());
+    let cfg = Tls13ClientConfig.new_unverified(
+        "verum-lang.org",
+        [0x33_u8; 32],
+        [NamedGroup.X25519],
+        [CipherSuite.TlsAes128GcmSha256],
+        [SignatureScheme.Ed25519Scheme],
+        alpn,
+    ).unwrap();
+
+    let (mut client, ch_wire) = TlsClient.new(cfg).unwrap();
+    assert(ch_wire.len() > 40);
+    // Handshake message type byte 0x01 == ClientHello.
+    assert_eq(ch_wire[0], 0x01_u8);
+    assert_eq(client.take_pending().len(), 0);
+
+    // Malformed inbound ServerHello must return Err.
+    let bad_sh: List<Byte> = [0x02_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x00_u8];
+    assert(client.progress(bad_sh.as_slice()).is_err());
+}

@@ -1,0 +1,59 @@
+// =============================================================================
+// proof/contracts_old/unit_test.vr
+// =============================================================================
+// Unit tests for core.proof.contracts_old — pre-state ContractsSnapshot
+// recording/lookup (distinguishing None vs Some("")), OldExpr, Postcondition,
+// ContractsFrame, and O(|old_refs| + |modifies|) frame-obligation analysis.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: proof, contracts, old, frame
+
+mount core.proof.contracts_old.{
+    ContractsSnapshot, snapshot_empty, snapshot_record, snapshot_lookup, snapshot_size,
+    old_expr,
+    postcondition_empty, postcondition_with_old, postcondition_with_post,
+    frame_empty, frame_with, frame_contains,
+    compute_frame_obligations, analysis_is_clean,
+};
+
+@test
+fn test_proof_contracts_old_snapshot_and_frame_analysis() {
+    let s0 = snapshot_empty();
+    assert_eq(snapshot_size(&s0), 0);
+    assert(snapshot_lookup(&s0, "self.count").is_none());
+
+    // Distinguish absent location (None) from recorded empty string (Some("")).
+    let s1 = snapshot_record(s0, "self.count", "0");
+    let s2 = snapshot_record(s1, "self.tag", "");
+    let s3 = snapshot_record(s2, "self.count", "1");
+    assert_eq(snapshot_size(&s3), 2);
+    assert_eq(snapshot_lookup(&s3, "self.count"), Maybe.Some("1"));
+    assert_eq(snapshot_lookup(&s3, "self.tag"), Maybe.Some(""));
+    assert(snapshot_lookup(&s3, "missing").is_none());
+
+    let _oe = old_expr("self.count");
+
+    // Clean contract: old_refs == frame.modifies.
+    let p_clean = postcondition_with_post(
+        postcondition_with_old(postcondition_empty(), "self.count"),
+        "self.count",
+    );
+    let f_clean = frame_with(frame_empty(), "self.count");
+    assert(frame_contains(&f_clean, "self.count"));
+    assert(!frame_contains(&f_clean, "self.other"));
+
+    let clean_res = compute_frame_obligations(&p_clean, &f_clean);
+    assert(analysis_is_clean(&clean_res));
+
+    // Unconstrained modification (in frame, missing from old_refs) fails cleanliness.
+    let f_unconstrained = frame_with(frame_with(frame_empty(), "self.count"), "self.extra");
+    let unc_res = compute_frame_obligations(&p_clean, &f_unconstrained);
+    assert(!analysis_is_clean(&unc_res));
+
+    // Redundant old() ref (outside frame) fails cleanliness.
+    let p_redundant = postcondition_with_old(p_clean, "self.readonly");
+    let red_res = compute_frame_obligations(&p_redundant, &f_clean);
+    assert(!analysis_is_clean(&red_res));
+}

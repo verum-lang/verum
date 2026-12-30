@@ -1,0 +1,29 @@
+// =============================================================================
+// verify/kernel_v0/lemmas/subst/unit_test.vr
+// =============================================================================
+// Unit tests for core.verify.kernel_v0.lemmas.subst — re-exported substitute
+// plus typing-judgment contract helpers for substitution discharge.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: verify, kernel_v0, lemmas, subst
+
+mount core.verify.kernel_v0.core_term.{type_universe, variable, same_term};
+mount core.verify.kernel_v0.context.empty;
+mount core.verify.kernel_v0.lemmas.subst.{
+    substitute, typed_in, typed_in_extended, typed_at_universe,
+};
+
+@test
+fn test_verify_kernel_v0_lemmas_subst_reexport_and_predicates() {
+    let v0 = variable(0);
+    let u0 = type_universe();
+    let res = substitute(&v0, 0, &u0).unwrap();
+    assert(same_term(&res, &u0));
+
+    let ctx = empty();
+    assert(!typed_in(&ctx, &v0, &u0));
+    assert(!typed_in_extended(&ctx, &u0, &v0));
+    assert(!typed_at_universe(&ctx, &u0, 1));
+}

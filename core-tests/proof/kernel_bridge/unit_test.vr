@@ -1,0 +1,25 @@
+// =============================================================================
+// proof/kernel_bridge/unit_test.vr
+// =============================================================================
+// Unit tests for core.proof.kernel_bridge — refinement carrier aliases
+// (StrictPos, NonNegInt, CatLevelGte1, True).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: proof, kernel_bridge
+
+mount core.proof.kernel_bridge.{StrictPos, NonNegInt, CatLevelGte1, True};
+
+@test
+fn test_proof_kernel_bridge_refinement_aliases() {
+    let pos: StrictPos = 3;
+    let nonneg: NonNegInt = 0;
+    let level: CatLevelGte1 = 2;
+    let ok: True = true;
+
+    assert(pos > 0);
+    assert(nonneg >= 0);
+    assert(level >= 1);
+    assert(ok);
+}

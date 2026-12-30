@@ -1,0 +1,46 @@
+// =============================================================================
+// database/postgres/typed_database/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.typed_database — capability-typed
+// Database<PgPool, Cap> constructors and capability-lattice introspection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, typed_database
+
+mount core.database.common.capability.CapabilitySet;
+mount core.database.common.error.AdPostgres;
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.postgres.config.PgConfig;
+mount core.database.postgres.pool.PgPool;
+mount core.database.postgres.typed_database.{
+    database_from_pool, admin_database_from_pool,
+    notify_database_from_pool, replication_database_from_pool,
+};
+
+fn lazy_pg_pool() -> PgPool {
+    let pg_cfg = PgConfig.local_dev();
+    let pool_cfg = PoolConfig.default(AdPostgres)
+        .with_min(0)
+        .with_max(4)
+        .with_acquire_timeout_ms(200);
+    PgPool.launch(pg_cfg, pool_cfg).unwrap()
+}
+
+@test
+fn test_postgres_typed_database_capability_constructors() {
+    let db_rw = database_from_pool(lazy_pg_pool());
+    let db_admin = admin_database_from_pool(lazy_pg_pool());
+    let db_notify = notify_database_from_pool(lazy_pg_pool());
+    let db_repl = replication_database_from_pool(lazy_pg_pool());
+
+    let admin_caps = CapabilitySet.admin();
+    let rw_caps = CapabilitySet.read_write_tx();
+    assert(db_rw.capabilities().is_subset_of(&admin_caps));
+    assert(db_rw.capabilities().is_subset_of(&rw_caps));
+    assert(!db_admin.capabilities().is_subset_of(&rw_caps));
+    assert(db_admin.capabilities().render().len() > 0);
+    assert(db_notify.capabilities().render().len() > 0);
+    assert(db_repl.capabilities().render().len() > 0);
+}
