@@ -41,6 +41,91 @@ fn non_inline_int(value: Value) -> Option<i64> {
     }
 }
 
+/// Validate a live, managed `List` receiver (`&List<T>` or `&mut List<T>`) for
+/// checked baseline JIT indexed reads/writes (T6607).
+///
+/// Enforces every CBGR generation, epoch, and `READ` (plus `WRITE` when
+/// `writable`) capability check through `resolve_receiver_place`, verifies live
+/// managed `TypeId::LIST` header + managed backing storage with `len <= cap`,
+/// and rejects projected slices, raw/bridge backings, or active autodiff
+/// recordings (falling back losslessly to Tier-0).
+pub(crate) fn resolve_live_list_view(
+    state: &InterpreterState,
+    receiver: Value,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    if state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+    {
+        return None;
+    }
+    let place = super::cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
+    if !place.capabilities.has(Capabilities::READ) {
+        return None;
+    }
+    if writable && !place.capabilities.has(Capabilities::WRITE) {
+        return None;
+    }
+    if state.heap.projection_len(place.value).ok()?.is_some() {
+        return None;
+    }
+    if !place.value.is_regular_ptr() || place.value.is_nil() {
+        return None;
+    }
+    let owner = place.value.as_ptr::<heap::ObjectHeader>();
+    if owner.is_null() || !state.heap.contains(owner) {
+        return None;
+    }
+    // SAFETY: exact heap membership verified above.
+    let header = unsafe { &*owner };
+    if header.type_id != crate::TypeId::LIST
+        || !header.is_valid()
+        || header
+            .flags
+            .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
+        || (header.size as usize) < 3 * std::mem::size_of::<Value>()
+        || (header.capabilities & Capabilities::READ) == 0
+    {
+        return None;
+    }
+    if writable && (header.capabilities & Capabilities::WRITE) == 0 {
+        return None;
+    }
+    // SAFETY: header.size >= 3 * size_of::<Value>() verified above.
+    let fields = unsafe { (owner as *const u8).add(heap::OBJECT_HEADER_SIZE) as *const Value };
+    let len = exact_int(unsafe { fields.read_unaligned() })
+        .and_then(|n| usize::try_from(n).ok())?;
+    let cap = exact_int(unsafe { fields.add(1).read_unaligned() })
+        .and_then(|n| usize::try_from(n).ok())?;
+    if len > cap {
+        return None;
+    }
+    let backing_val = unsafe { fields.add(2).read_unaligned() };
+    if cap == 0 && (backing_val.is_nil() || (backing_val.is_regular_ptr() && backing_val.as_ptr::<u8>().is_null())) {
+        return Some((std::ptr::null_mut(), 0));
+    }
+    if !backing_val.is_regular_ptr() || backing_val.is_nil() {
+        return None;
+    }
+    let backing_ptr = backing_val.as_ptr::<u8>();
+    if backing_ptr.is_null() {
+        return None;
+    }
+    let bv = state.heap.backing_view(backing_ptr);
+    let required = cap.checked_mul(std::mem::size_of::<Value>())?;
+    if bv.owner != Some(backing_ptr) || bv.payload_size.is_none_or(|sz| sz < required) {
+        return None;
+    }
+    if writable
+        && (state.heap.has_projections(backing_ptr as usize)
+            || state.source_heap_slots.contains_key(&(backing_ptr as usize)))
+    {
+        return None;
+    }
+    Some((bv.data as *mut u64, len as u64))
+}
+
 enum Extent {
     Physical,
     LiveRead,

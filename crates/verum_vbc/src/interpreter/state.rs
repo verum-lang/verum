@@ -4307,6 +4307,12 @@ impl InterpreterState {
         &self.module
     }
 
+    /// Returns the opt-in Verum-owned baseline JIT cache when enabled (T6607).
+    #[inline]
+    pub fn baseline_jit(&self) -> Option<&crate::jit::JitCache> {
+        self.baseline_jit.as_deref()
+    }
+
     /// Returns a snapshot of current execution state for debugging.
     pub fn debug_snapshot(&self) -> DebugSnapshot {
         DebugSnapshot {

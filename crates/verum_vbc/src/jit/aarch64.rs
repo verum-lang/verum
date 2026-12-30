@@ -21,7 +21,7 @@
 //! - `2` = `DivisionByZero`
 //! - `3` = `DeoptToTier0`
 
-use super::verify::{ScalarSlotKind, VerifiedScalarRegion};
+use super::verify::{ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion};
 use crate::instruction::{
     BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
     UnaryIntOp,
@@ -61,6 +61,8 @@ const X0: u32 = 0;
 const X1: u32 = 1;
 const X2: u32 = 2;
 const X3: u32 = 3;
+const X4: u32 = 4; // views: *const JitArrayView (copied to X24 when has_views)
+const X9: u32 = 9; // scratch D (caller-saved)
 const X10: u32 = 10; // scratch A
 const X11: u32 = 11; // scratch B
 const X12: u32 = 12; // scratch C
@@ -71,7 +73,7 @@ const X20: u32 = 20; // fuel: *mut u64 (non-leaf)
 const X21: u32 = 21; // out_val: *mut i64 (non-leaf)
 const X22: u32 = 22; // deopt_pc: *mut u32 (non-leaf)
 const X23: u32 = 23; // remaining fuel counter (callee-saved, only when has_backedge)
-const X24: u32 = 24; // frame-alignment partner for X23
+const X24: u32 = 24; // views: *const JitArrayView (callee-saved, only when has_views)
 const X29: u32 = 29; // FP
 const X30: u32 = 30; // LR
 const SP: u32 = 31;
@@ -84,6 +86,7 @@ const D2: u32 = 2;
 // AArch64 condition codes:
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
+const COND_HS: u32 = 0x2; // C == 1 (unsigned >=; single-branch bounds check)
 const COND_MI: u32 = 0x4; // N == 1 (IEEE-754 ordered < after FCMP)
 const COND_LS: u32 = 0x9; // C == 0 || Z == 1 (IEEE-754 ordered <= after FCMP)
 const COND_GE: u32 = 0xA;
@@ -206,6 +209,31 @@ impl AArch64Assembler {
 
     fn emit_str_w(&mut self, rt: u32, rn: u32) {
         self.emit(0xB900_0000 | (rn << 5) | rt);
+    }
+
+    /// `LDR Xt, [Xn, Xm, LSL #3]` — scaled 64-bit register-indexed load.
+    fn emit_ldr_x_reg_scaled3(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0xF860_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    /// `STR Xt, [Xn, Xm, LSL #3]` — scaled 64-bit register-indexed store.
+    fn emit_str_x_reg_scaled3(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0xF820_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    /// `SBFX Xd, Xn, #0, #48` — sign-extend 48-bit inline NaN-box integer.
+    fn emit_sbfx_48(&mut self, rd: u32, rn: u32) {
+        self.emit(0x9340_BC00 | (rn << 5) | rd);
+    }
+
+    /// `UBFX Xd, Xn, #0, #48` — zero-extend low 48 payload bits.
+    fn emit_ubfx_48(&mut self, rd: u32, rn: u32) {
+        self.emit(0xD340_BC00 | (rn << 5) | rd);
+    }
+
+    /// `LSR Xd, Xn, #48` — extract 16-bit NaN-box header prefix.
+    fn emit_lsr_48(&mut self, rd: u32, rn: u32) {
+        self.emit(0xD370_FC00 | (rn << 5) | rd);
     }
 
     fn emit_movz_x(&mut self, rd: u32, imm16: u16, hw: u32) {
@@ -617,6 +645,7 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
     if region.has_calls
         || region.has_backedge
         || region.has_deopt_ops
+        || !region.view_params.is_empty()
         || region.returns_unit
         || region.param_count > 4
         || usize::from(region.register_count) > LEAF_REG_MAP.len()
@@ -925,21 +954,22 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
 
     let mut asm = AArch64Assembler::new();
 
-    // Pure loopless leaf functions (!has_calls && !has_backedge) need zero
-    // stack frame and zero callee-saved spills: they address `regs`/`out_val`/
-    // `deopt_pc` directly via X0/X2/X3 and return inline with `RET`.
-    let is_leaf = !region.has_calls && !region.has_backedge;
+    // Pure loopless viewless leaf functions (!has_calls && !has_backedge && !has_views)
+    // need zero stack frame and zero callee-saved spills.
+    let has_views = !region.view_params.is_empty();
+    let is_leaf = !region.has_calls && !region.has_backedge && !has_views;
     let track_fuel = region.has_backedge;
+    let save_x23_x24 = track_fuel || has_views;
     let regs_reg = if is_leaf { X0 } else { X19 };
     let out_reg = if is_leaf { X2 } else { X21 };
     let deopt_reg = if is_leaf { X3 } else { X22 };
-    let frame_size: i32 = if track_fuel { 64 } else { 48 };
+    let frame_size: i32 = if save_x23_x24 { 64 } else { 48 };
 
     if !is_leaf {
         asm.emit_stp_pre(X29, X30, SP, -frame_size);
         asm.emit_stp_off(X19, X20, SP, 16);
         asm.emit_stp_off(X21, X22, SP, 32);
-        if track_fuel {
+        if save_x23_x24 {
             asm.emit_stp_off(X23, X24, SP, 48);
         }
         asm.emit_mov_reg(X19, X0); // regs
@@ -948,6 +978,9 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
         asm.emit_mov_reg(X22, X3); // deopt_pc ptr
         if track_fuel {
             asm.emit_ldr_x(X23, X20, 0); // x23 = *fuel (callee-saved!)
+        }
+        if has_views {
+            asm.emit_mov_reg(X24, X4); // x24 = views: *const JitArrayView (callee-saved!)
         }
     }
 
@@ -1283,6 +1316,126 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 asm.emit_str_x(rd, regs_reg, dst.0);
                 fused_branch = find_fused_branch(region, &is_target, idx, dst.0, cond);
             }
+            Instruction::Len { dst, arr, .. } => {
+                let ScalarSlotKind::ArrayView { view_idx, .. } =
+                    item.in_slot_kinds[usize::from(arr.0)]
+                else {
+                    unreachable!("verified Len requires ArrayView");
+                };
+                let rd = cache.alloc_dst(dst.0, 31, 31);
+                asm.emit_ldr_x(rd, X24, u16::from(view_idx) * 2 + 1);
+                asm.emit_str_x(rd, regs_reg, dst.0);
+            }
+            Instruction::GetE { dst, arr, idx: idx_reg } => {
+                let ScalarSlotKind::ArrayView { view_idx, elem, .. } =
+                    item.in_slot_kinds[usize::from(arr.0)]
+                else {
+                    unreachable!("verified GetE requires ArrayView");
+                };
+                let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
+                // Unsigned `idx >= len` catches both negative and out-of-range indices.
+                asm.emit_ldr_x(X11, X24, u16::from(view_idx) * 2 + 1);
+                asm.emit_cmp_x(ridx, X11);
+                let oob_idx = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: oob_idx,
+                    branch_kind: PatchKind::BCond(COND_HS),
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                });
+                asm.emit_ldr_x(X12, X24, u16::from(view_idx) * 2);
+                asm.emit_ldr_x_reg_scaled3(X11, X12, ridx);
+                match elem {
+                    ArrayElemKind::Float => {
+                        // Reject tagged non-floats and quiet NaNs (deopt to Tier-0).
+                        asm.emit_movz_x(X9, 0x7FF8, 3);
+                        asm.emit_and_x(X12, X11, X9);
+                        asm.emit_cmp_x(X12, X9);
+                        let tag_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: tag_idx,
+                            branch_kind: PatchKind::BCond(COND_EQ),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        cache.invalidate(dst.0);
+                        asm.emit_str_x(X11, regs_reg, dst.0);
+                    }
+                    ArrayElemKind::Int => {
+                        // Require inline 48-bit TAG_INTEGER (`0x7FF9`); boxed ints deopt.
+                        asm.emit_lsr_48(X12, X11);
+                        asm.emit_movz_x(X9, 0x7FF9, 0);
+                        asm.emit_cmp_x(X12, X9);
+                        let tag_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: tag_idx,
+                            branch_kind: PatchKind::BCond(COND_NE),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        let rd = cache.alloc_dst(dst.0, 31, 31);
+                        asm.emit_sbfx_48(rd, X11);
+                        asm.emit_str_x(rd, regs_reg, dst.0);
+                    }
+                }
+            }
+            Instruction::SetE { arr, idx: idx_reg, value: val } => {
+                let ScalarSlotKind::ArrayView { view_idx, elem, writable: true, .. } =
+                    item.in_slot_kinds[usize::from(arr.0)]
+                else {
+                    unreachable!("verified SetE requires writable ArrayView");
+                };
+                let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
+                asm.emit_ldr_x(X12, X24, u16::from(view_idx) * 2 + 1);
+                asm.emit_cmp_x(ridx, X12);
+                let oob_idx = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: oob_idx,
+                    branch_kind: PatchKind::BCond(COND_HS),
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                });
+                match elem {
+                    ArrayElemKind::Float => {
+                        asm.emit_ldr_x(X11, regs_reg, val.0);
+                        asm.emit_movz_x(X9, 0x7FF8, 3);
+                        asm.emit_and_x(X12, X11, X9);
+                        asm.emit_cmp_x(X12, X9);
+                        let nan_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: nan_idx,
+                            branch_kind: PatchKind::BCond(COND_EQ),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_ldr_x(X12, X24, u16::from(view_idx) * 2);
+                        asm.emit_str_x_reg_scaled3(X11, X12, ridx);
+                    }
+                    ArrayElemKind::Int => {
+                        let rval = cache.read_int(&mut asm, regs_reg, val.0, X11);
+                        asm.emit_sbfx_48(X9, rval);
+                        asm.emit_cmp_x(X9, rval);
+                        let box_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: box_idx,
+                            branch_kind: PatchKind::BCond(COND_NE),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_ubfx_48(X12, rval);
+                        asm.emit_movz_x(X9, 0x7FF9, 3);
+                        asm.emit_orr_x(X11, X12, X9);
+                        asm.emit_ldr_x(X12, X24, u16::from(view_idx) * 2);
+                        asm.emit_str_x_reg_scaled3(X11, X12, ridx);
+                    }
+                }
+            }
             Instruction::Jmp { .. } => {
                 let (target_idx, target_pc, is_backedge) =
                     item.branch_target.expect("verified Jmp target");
@@ -1434,6 +1587,7 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                     asm.emit_mov_reg(X1, X20); // x1 = fuel ptr
                     asm.emit_add_x_sp_imm(X2, regs_bytes); // x2 = &callee_out_val
                     asm.emit_add_x_sp_imm(X3, regs_bytes + 8); // x3 = &callee_deopt_pc
+                    asm.emit_movz_x(X4, 0, 0); // x4 = null views for pure scalar callees
                     asm.emit_mov_i64(X12, nc.entry_ptr as i64);
                     asm.emit_blr(X12);
                     cache.clear();
@@ -1547,7 +1701,7 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
     // Shared epilogue for non-leaf functions: restore callee-saved registers and return.
     if !is_leaf {
         let epilogue_pos = asm.pos();
-        if track_fuel {
+        if save_x23_x24 {
             asm.emit_ldp_off(X23, X24, SP, 48);
         }
         asm.emit_ldp_off(X21, X22, SP, 32);

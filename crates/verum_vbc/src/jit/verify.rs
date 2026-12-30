@@ -27,6 +27,28 @@ pub const MAX_JIT_REGISTERS: u16 = 256;
 /// Maximum instructions admitted in a single baseline scalar region.
 pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
 
+/// Maximum borrowed `&List<Float>` / `&mut List<Float>` / `&List<Int>` /
+/// `&mut List<Int>` parameters admitted into one baseline JIT region.
+pub const MAX_JIT_VIEWS: usize = 8;
+
+/// Element representation of a declaration-verified borrowed `List<T>` view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayElemKind {
+    Float,
+    Int,
+}
+
+/// One declaration-verified borrowed `List<T>` parameter passed to the JIT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedArrayViewParam {
+    /// Parameter register index in `[0..param_count)`.
+    pub param_idx: u16,
+    /// Compact slot index in the runtime `JitArrayView` table (`0..MAX_JIT_VIEWS`).
+    pub view_idx: u8,
+    pub elem: ArrayElemKind,
+    pub writable: bool,
+}
+
 /// Verified direct native call target resolved through [`super::JitCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedNativeCall {
@@ -98,6 +120,14 @@ pub enum ScalarSlotKind {
     Float,
     Bool,
     Unit,
+    /// Declaration-verified borrowed `&List<T>` / `&mut List<T>` parameter
+    /// (or an exact `Mov` alias of one).
+    ArrayView {
+        view_idx: u8,
+        param_idx: u16,
+        elem: ArrayElemKind,
+        writable: bool,
+    },
 }
 
 impl ScalarSlotKind {
@@ -111,11 +141,17 @@ impl ScalarSlotKind {
         }
     }
 
-    /// True iff this slot holds a concrete verified value that must be
+    /// True iff this slot holds a concrete verified scalar value that must be
     /// materialized into Tier-0 registers upon deoptimization.
     #[inline]
     pub fn is_live_value(self) -> bool {
         matches!(self, Self::Int | Self::Float | Self::Bool | Self::Unit)
+    }
+
+    /// True iff this slot holds a scalar or verified `ArrayView` suitable for `Mov`.
+    #[inline]
+    pub fn is_movable(self) -> bool {
+        self.is_live_value() || matches!(self, Self::ArrayView { .. })
     }
 }
 
@@ -126,6 +162,7 @@ pub struct VerifiedScalarRegion {
     pub register_count: u16,
     pub param_count: usize,
     pub param_reps: List<ValueRep>,
+    pub view_params: List<VerifiedArrayViewParam>,
     pub return_rep: ValueRep,
     pub returns_unit: bool,
     pub has_backedge: bool,
@@ -296,6 +333,72 @@ fn is_trivial_scalar_type_ref(ty: &TypeRef) -> bool {
     )
 }
 
+/// Declaration-owned classifier for borrowed `&List<Float>`, `&mut List<Float>`,
+/// `&List<Int>`, and `&mut List<Int>` parameters. Requires both ABI and retained
+/// semantic declarations (when present) to agree and `OwnershipFact::Borrowed`.
+fn classify_list_view_type(
+    module: &VbcModule,
+    ty: &TypeRef,
+) -> Option<(ArrayElemKind, bool)> {
+    use crate::types::Mutability;
+    use verum_common::well_known_types::WellKnownType;
+
+    let TypeRef::Reference {
+        inner, mutability, ..
+    } = ty
+    else {
+        return None;
+    };
+    let TypeRef::Instantiated { base, args } = inner.as_ref() else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let is_canonical_list = module.declared_runtime_carrier(*base) == Some(WellKnownType::List)
+        || (*base == TypeId::LIST && module.get_type(*base).is_none());
+    if !is_canonical_list {
+        return None;
+    }
+    let elem = match &args[0] {
+        TypeRef::Concrete(id) if *id == TypeId::FLOAT => ArrayElemKind::Float,
+        TypeRef::Concrete(id) if *id == TypeId::INT => ArrayElemKind::Int,
+        _ => return None,
+    };
+    let writable = matches!(mutability, Mutability::Mutable);
+    Some((elem, writable))
+}
+
+fn classify_list_view_param(
+    module: &VbcModule,
+    desc: &crate::module::FunctionDescriptor,
+    param_idx: usize,
+    fact: &crate::typed_facts::FunctionExecutionFact,
+    view_idx: u8,
+) -> Option<VerifiedArrayViewParam> {
+    if fact.param_ownership.get(param_idx).copied()
+        != Some(crate::typed_facts::OwnershipFact::Borrowed)
+    {
+        return None;
+    }
+    let abi_ty = &desc.params.get(param_idx)?.type_ref;
+    let (elem, writable) = classify_list_view_type(module, abi_ty)?;
+    if let Some(sem_params) = &desc.semantic_params
+        && let Some(Some(sem_ty)) = sem_params.get(param_idx)
+    {
+        let (sem_elem, sem_writable) = classify_list_view_type(module, sem_ty)?;
+        if sem_elem != elem || sem_writable != writable {
+            return None;
+        }
+    }
+    Some(VerifiedArrayViewParam {
+        param_idx: u16::try_from(param_idx).ok()?,
+        view_idx,
+        elem,
+        writable,
+    })
+}
+
 /// Verify that `func_id` in `module` satisfies every precondition of the
 /// compact scalar baseline JIT using `facts` (standalone, strictly pure).
 pub fn verify_scalar_region(
@@ -356,14 +459,24 @@ pub fn verify_scalar_region_with_callees(
         ));
     }
 
+    let mut view_params: List<VerifiedArrayViewParam> = List::new();
     for (idx, rep) in fact.param_reps.iter().enumerate() {
-        if !is_scalar_rep(*rep) {
-            return Err(JitRejectReason::UnsupportedValueRep {
-                function_id: func_id,
-                detail: format!("param {idx} has {rep:?}").into(),
-            });
+        if is_scalar_rep(*rep) {
+            continue;
         }
+        if view_params.len() < MAX_JIT_VIEWS
+            && let Some(vp) =
+                classify_list_view_param(module, desc, idx, fact, view_params.len() as u8)
+        {
+            view_params.push(vp);
+            continue;
+        }
+        return Err(JitRejectReason::UnsupportedValueRep {
+            function_id: func_id,
+            detail: format!("param {idx} has {rep:?}").into(),
+        });
     }
+    let has_views = !view_params.is_empty();
     let returns_unit = fact.return_rep == ValueRep::TaggedValue
         && desc.return_type == TypeRef::Concrete(TypeId::UNIT)
         && desc
@@ -397,7 +510,7 @@ pub fn verify_scalar_region_with_callees(
 
     let allow_cold_deopt =
         allow_entry_cold_deopt && !fact.pure_no_alloc && returns_unit && desc.params.is_empty();
-    if !fact.pure_no_alloc && !allow_cold_deopt {
+    if !fact.pure_no_alloc && !allow_cold_deopt && !has_views {
         return Err(JitRejectReason::NotPureNoAlloc(func_id));
     }
 
@@ -597,6 +710,20 @@ pub fn verify_scalar_region_with_callees(
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
             }
+            Instruction::Len { dst, arr, .. } if has_views => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *arr)?;
+            }
+            Instruction::GetE { dst, arr, idx } if has_views => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *arr)?;
+                check_reg(pc, *idx)?;
+            }
+            Instruction::SetE { arr, idx, value } if has_views => {
+                check_reg(pc, *arr)?;
+                check_reg(pc, *idx)?;
+                check_reg(pc, *value)?;
+            }
             Instruction::Call {
                 dst,
                 func_id: callee_raw,
@@ -733,7 +860,7 @@ pub fn verify_scalar_region_with_callees(
         }
     }
 
-    if !fact.pure_no_alloc {
+    if !fact.pure_no_alloc && !has_views {
         if !allow_cold_deopt
             || !has_backedge
             || !has_deopt_ops
@@ -761,8 +888,33 @@ pub fn verify_scalar_region_with_callees(
                 states[0][idx] = rep_to_slot_kind(rep);
             }
         }
+        for vp in view_params.iter() {
+            let p = usize::from(vp.param_idx);
+            if p < n_regs {
+                states[0][p] = ScalarSlotKind::ArrayView {
+                    view_idx: vp.view_idx,
+                    param_idx: vp.param_idx,
+                    elem: vp.elem,
+                    writable: vp.writable,
+                };
+            }
+        }
         visited[0] = true;
     }
+
+    let is_pinned_view_param = |r: crate::instruction::Reg| -> bool {
+        view_params.iter().any(|vp| vp.param_idx == r.0)
+    };
+    let check_not_view_param = |pc: u32, r: crate::instruction::Reg| -> Result<(), JitRejectReason> {
+        if is_pinned_view_param(r) {
+            Err(JitRejectReason::UnsupportedInstruction {
+                pc,
+                detail: format!("cannot overwrite borrowed ArrayView parameter r{}", r.0).into(),
+            })
+        } else {
+            Ok(())
+        }
+    };
 
     let mut worklist: Vec<usize> = if n_instr > 0 { vec![0] } else { Vec::new() };
     let mut in_worklist: Vec<bool> = vec![false; n_instr];
@@ -806,9 +958,10 @@ pub fn verify_scalar_region_with_callees(
 
         match &item.instr {
             Instruction::Nop | Instruction::DropTyped { .. } => {}
-            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+            Instruction::Mov { dst, src } => {
+                check_not_view_param(pc, *dst)?;
                 let src_kind = out[usize::from(src.0)];
-                if !src_kind.is_live_value() {
+                if !src_kind.is_movable() {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
                         detail: format!("Mov from non-live slot r{}: {:?}", src.0, src_kind).into(),
@@ -816,13 +969,71 @@ pub fn verify_scalar_region_with_callees(
                 }
                 out[usize::from(dst.0)] = src_kind;
             }
+            Instruction::CloneTyped { dst, src, .. } => {
+                check_not_view_param(pc, *dst)?;
+                let src_kind = out[usize::from(src.0)];
+                if !src_kind.is_live_value() {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("CloneTyped from non-scalar slot r{}: {:?}", src.0, src_kind).into(),
+                    });
+                }
+                out[usize::from(dst.0)] = src_kind;
+            }
+            Instruction::Len { dst, arr, .. } => {
+                check_not_view_param(pc, *dst)?;
+                if !matches!(out[usize::from(arr.0)], ScalarSlotKind::ArrayView { .. }) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("Len requires verified ArrayView in r{}", arr.0).into(),
+                    });
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::GetE { dst, arr, idx } => {
+                check_not_view_param(pc, *dst)?;
+                let ScalarSlotKind::ArrayView { elem, .. } = out[usize::from(arr.0)] else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("GetE requires verified ArrayView in r{}", arr.0).into(),
+                    });
+                };
+                require_read(pc, &out, *idx, ScalarSlotKind::Int)?;
+                out[usize::from(dst.0)] = match elem {
+                    ArrayElemKind::Float => ScalarSlotKind::Float,
+                    ArrayElemKind::Int => ScalarSlotKind::Int,
+                };
+            }
+            Instruction::SetE { arr, idx, value } => {
+                let ScalarSlotKind::ArrayView { elem, writable, .. } = out[usize::from(arr.0)] else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("SetE requires verified writable ArrayView in r{}", arr.0).into(),
+                    });
+                };
+                if !writable {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("SetE rejected on immutable ArrayView r{}", arr.0).into(),
+                    });
+                }
+                require_read(pc, &out, *idx, ScalarSlotKind::Int)?;
+                let expected_val = match elem {
+                    ArrayElemKind::Float => ScalarSlotKind::Float,
+                    ArrayElemKind::Int => ScalarSlotKind::Int,
+                };
+                require_read(pc, &out, *value, expected_val)?;
+            }
             Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
+                check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::LoadF { dst, .. } => {
+                check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
             Instruction::LoadK { dst, const_id } => {
+                check_not_view_param(pc, *dst)?;
                 match module.constants.get(*const_id as usize) {
                     Some(Constant::Int(_)) => out[usize::from(dst.0)] = ScalarSlotKind::Int,
                     Some(Constant::Float(_)) => out[usize::from(dst.0)] = ScalarSlotKind::Float,
@@ -830,46 +1041,57 @@ pub fn verify_scalar_region_with_callees(
                 }
             }
             Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
+                check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Bool;
             }
             Instruction::LoadUnit { dst } => {
+                check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Unit;
             }
             Instruction::Not { dst, src } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Bool)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Bool;
             }
             Instruction::CvtIF { dst, src } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Int)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
             Instruction::CvtBI { dst, src } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Bool)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::CvtFI { dst, src, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Float)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::BinaryI { dst, a, b, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Int)?;
                 require_read(pc, &out, *b, ScalarSlotKind::Int)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::UnaryI { dst, src, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Int)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::BinaryF { dst, a, b, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Float)?;
                 require_read(pc, &out, *b, ScalarSlotKind::Float)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
             Instruction::UnaryF { dst, src, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Float)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
             Instruction::Bitwise { op, dst, a, b } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Int)?;
                 if !matches!(op, BitwiseOp::Not) {
                     require_read(pc, &out, *b, ScalarSlotKind::Int)?;
@@ -877,11 +1099,13 @@ pub fn verify_scalar_region_with_callees(
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::CmpI { dst, a, b, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Int)?;
                 require_read(pc, &out, *b, ScalarSlotKind::Int)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Bool;
             }
             Instruction::CmpF { dst, a, b, .. } => {
+                check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *a, ScalarSlotKind::Float)?;
                 require_read(pc, &out, *b, ScalarSlotKind::Float)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Bool;
@@ -891,6 +1115,7 @@ pub fn verify_scalar_region_with_callees(
                 func_id: callee_raw,
                 args,
             } => {
+                check_not_view_param(pc, *dst)?;
                 let nc = item.native_callee.expect("verified native callee");
                 let cf = facts.get(FunctionId(*callee_raw)).expect("callee fact");
                 for (k, &rep) in cf.param_reps.iter().enumerate() {
@@ -986,6 +1211,7 @@ pub fn verify_scalar_region_with_callees(
         register_count: desc.register_count,
         param_count: desc.params.len(),
         param_reps: fact.param_reps.clone(),
+        view_params,
         return_rep: fact.return_rep,
         returns_unit,
         has_backedge,

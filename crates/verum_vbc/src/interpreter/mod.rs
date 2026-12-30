@@ -54,7 +54,7 @@ mod autodiff_record;
 mod cbgr_heap;
 mod dense_hessian;
 pub mod diagnostics;
-mod dispatch_table;
+pub(crate) mod dispatch_table;
 pub(crate) mod env_flags;
 mod error;
 pub mod gpu_simulator;

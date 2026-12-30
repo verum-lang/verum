@@ -1544,3 +1544,441 @@ fn fast_leaf_register_abi_and_cmp_branch_fusion_match_tier0() {
         .as_i64();
     assert_eq!(resumed, tier0_val);
 }
+
+fn alloc_test_list(vm: &mut verum_vbc::interpreter::Interpreter, elems: &[verum_vbc::Value]) -> verum_vbc::Value {
+    use verum_vbc::types::TypeId;
+    use verum_vbc::Value;
+    let cap = elems.len().max(1);
+    let backing = vm
+        .state
+        .heap
+        .alloc(TypeId::UNIT, cap * std::mem::size_of::<Value>())
+        .unwrap();
+    unsafe {
+        let base = (backing.as_ptr() as *mut u8).add(verum_vbc::interpreter::OBJECT_HEADER_SIZE)
+            as *mut Value;
+        for (i, &v) in elems.iter().enumerate() {
+            base.add(i).write(v);
+        }
+    }
+    let list_obj = vm
+        .state
+        .heap
+        .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())
+        .unwrap();
+    unsafe {
+        let fields = (list_obj.as_ptr() as *mut u8).add(verum_vbc::interpreter::OBJECT_HEADER_SIZE)
+            as *mut Value;
+        fields.write(Value::from_i64(elems.len() as i64));
+        fields.add(1).write(Value::from_i64(cap as i64));
+        fields
+            .add(2)
+            .write(Value::from_ptr(backing.as_ptr() as *mut u8));
+    }
+    Value::from_ptr(list_obj.as_ptr() as *mut u8)
+}
+
+fn read_test_list(list: verum_vbc::Value) -> Vec<verum_vbc::Value> {
+    use verum_vbc::Value;
+    unsafe {
+        let fields = list
+            .as_ptr::<u8>()
+            .add(verum_vbc::interpreter::OBJECT_HEADER_SIZE) as *const Value;
+        let len = fields.read().as_i64() as usize;
+        let backing = fields.add(2).read().as_ptr::<u8>();
+        let data = backing.add(verum_vbc::interpreter::OBJECT_HEADER_SIZE) as *const Value;
+        (0..len).map(|i| data.add(i).read()).collect()
+    }
+}
+
+fn list_ref_type(elem: verum_vbc::types::TypeId, mutable: bool) -> verum_vbc::types::TypeRef {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
+    TypeRef::Reference {
+        inner: Box::new(TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: vec![TypeRef::Concrete(elem)],
+        }),
+        mutability: if mutable {
+            Mutability::Mutable
+        } else {
+            Mutability::Immutable
+        },
+        tier: CbgrTier::Tier0,
+    }
+}
+
+#[test]
+fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::{BinaryFloatOp, UnaryFloatOp};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+    use verum_vbc::Value;
+
+    let mut m = VbcModule::new("jit_float_list_views".to_string());
+
+    // Function 0: saxpy_and_l1(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float
+    //   n = len(dst); acc = 0.0; i = 0;
+    //   while i < n {
+    //       let v = dst[i] + alpha * src[i];
+    //       dst[i] = v;
+    //       acc = acc + fabs(v);
+    //       i += 1;
+    //   }
+    //   return sqrt(acc);
+    let s0 = m.bytecode.len() as u32;
+    let body = vec![
+        I::Len { dst: Reg(3), arr: Reg(0), type_hint: 0 }, // r3 = n
+        I::LoadSmallI { dst: Reg(4), value: 0 },           // r4 = i = 0
+        I::LoadF { dst: Reg(5), value: 0.0 },              // r5 = acc = 0.0
+        // idx 3: loop head
+        I::CmpI { op: CompareOp::Lt, dst: Reg(6), a: Reg(4), b: Reg(3) },
+        I::JmpNot { cond: Reg(6), offset: 11 },            // -> idx 15
+        I::GetE { dst: Reg(7), arr: Reg(0), idx: Reg(4) }, // r7 = dst[i]
+        I::GetE { dst: Reg(8), arr: Reg(1), idx: Reg(4) }, // r8 = src[i]
+        I::BinaryF { op: BinaryFloatOp::Mul, dst: Reg(9), a: Reg(2), b: Reg(8) },
+        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(7), a: Reg(7), b: Reg(9) },
+        I::SetE { arr: Reg(0), idx: Reg(4), value: Reg(7) }, // dst[i] = v
+        I::UnaryF { op: UnaryFloatOp::Abs, dst: Reg(8), src: Reg(7) },
+        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(5), a: Reg(5), b: Reg(8) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(4), src: Reg(4) },
+        I::Jmp { offset: -10 },                            // -> idx 3
+        I::Nop,
+        // idx 15:
+        I::UnaryF { op: UnaryFloatOp::Sqrt, dst: Reg(5), src: Reg(5) },
+        I::Ret { value: Reg(5) },
+    ];
+    let l0 = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("saxpy_and_l1"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("dst"),
+        type_ref: list_ref_type(TypeId::FLOAT, true),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("src"),
+        type_ref: list_ref_type(TypeId::FLOAT, false),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("alpha"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d0.register_count = 10;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let vex = serialize_interpreter_cache(&mut m)
+        .expect("serialize VEX1")
+        .to_vec();
+    let m = Arc::new(m);
+
+    // Must compile into native baseline JIT with 2 verified ArrayView params.
+    let mut probe_cache = JitCache::new(&m, 1);
+    let entry = probe_cache
+        .get_or_compile(&m, FunctionId(0))
+        .expect("saxpy_and_l1 with &mut List<Float> + &List<Float> must compile");
+    assert_eq!(entry.view_params().len(), 2);
+    assert!(entry.view_params()[0].writable);
+    assert!(!entry.view_params()[1].writable);
+
+    // 1. Exact bit-for-bit parity with Tier-0 on 128 floats (positive, negative, -0.0).
+    let dst_vals: Vec<Value> = (0..128)
+        .map(|i| Value::from_f64(if i == 0 { -0.0 } else { (i as f64) * 0.25 - 10.0 }))
+        .collect();
+    let src_vals: Vec<Value> = (0..128)
+        .map(|i| Value::from_f64(((i % 11) as f64) - 5.0))
+        .collect();
+    let alpha = Value::from_f64(-1.75);
+
+    let run_once = |policy: JitPolicy, d: &[Value], s: &[Value], max_instr: u64| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = max_instr;
+        cfg.count_instructions = false;
+        let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
+        image.prepare_dispatch();
+        let mut vm = image.instantiate(cfg).expect("instantiate");
+        let dl = alloc_test_list(&mut vm, d);
+        let sl = alloc_test_list(&mut vm, s);
+        let res = vm.execute_function_with_args(FunctionId(0), &[dl, sl, alpha]);
+        let compiled_bytes = vm
+            .state
+            .baseline_jit()
+            .map_or(0, |c| c.arena_code_bytes());
+        let mutated = read_test_list(dl);
+        (res, mutated, compiled_bytes)
+    };
+
+    let (t0_res, t0_dst, _) = run_once(JitPolicy::Disabled, &dst_vals, &src_vals, 0);
+    let (jit_res, jit_dst, compiled_bytes) =
+        run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, 0);
+    assert!(
+        compiled_bytes > 0,
+        "saxpy_and_l1 must actually compile and enter native baseline JIT"
+    );
+    let t0_bits = t0_res.unwrap().as_f64().to_bits();
+    assert_eq!(jit_res.unwrap().as_f64().to_bits(), t0_bits);
+    let expected_acc: f64 = dst_vals
+        .iter()
+        .zip(src_vals.iter())
+        .fold(0.0f64, |acc, (d, s)| acc + (d.as_f64() + (-1.75) * s.as_f64()).abs())
+        .sqrt();
+    assert_eq!(t0_bits, expected_acc.to_bits());
+    assert_eq!(jit_dst.len(), t0_dst.len());
+    for (j, t) in jit_dst.iter().zip(t0_dst.iter()) {
+        assert_eq!(j.to_bits(), t.to_bits());
+    }
+
+    // 2. Quiet NaN element deopts cleanly to Tier-0 and preserves NaN result.
+    let mut nan_src = src_vals[..8].to_vec();
+    nan_src[5] = Value::from_f64(f64::NAN);
+    let (t0_nan, _, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &nan_src, 0);
+    let (jit_nan, _, jit_nan_bytes) =
+        run_once(JitPolicy::AllowNative, &dst_vals[..8], &nan_src, 0);
+    assert!(jit_nan_bytes > 0);
+    assert!(t0_nan.unwrap().as_f64().is_nan());
+    assert!(jit_nan.unwrap().as_f64().is_nan());
+
+    // 3. Out-of-bounds read (src shorter than dst) deopts at exact GetE PC,
+    // raising IndexOutOfBounds while preserving earlier SetE writes [0..4).
+    let (t0_oob, t0_part, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &src_vals[..4], 0);
+    let (jit_oob, jit_part, jit_oob_bytes) =
+        run_once(JitPolicy::AllowNative, &dst_vals[..8], &src_vals[..4], 0);
+    assert!(jit_oob_bytes > 0);
+    assert!(matches!(t0_oob, Err(InterpreterError::IndexOutOfBounds { index: 4, length: 4 })));
+    assert!(matches!(jit_oob, Err(InterpreterError::IndexOutOfBounds { index: 4, length: 4 })));
+    for (j, t) in jit_part.iter().zip(t0_part.iter()) {
+        assert_eq!(j.to_bits(), t.to_bits());
+    }
+
+    // 4. Fuel exhaustion deopts cleanly from the native loop backedge into Tier-0
+    // and enforces InstructionLimitExceeded.
+    let (t0_fuel, _, _) = run_once(JitPolicy::Disabled, &dst_vals, &src_vals, 50);
+    let (jit_fuel, _, jit_fuel_bytes) =
+        run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, 50);
+    assert!(jit_fuel_bytes > 0);
+    assert!(matches!(t0_fuel, Err(InterpreterError::InstructionLimitExceeded { .. })));
+    assert!(matches!(jit_fuel, Err(InterpreterError::InstructionLimitExceeded { .. })));
+}
+
+#[test]
+fn checked_int_list_transform_and_48bit_boxing_deopt_match_tier0() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+    use verum_vbc::Value;
+
+    let mut m = VbcModule::new("jit_int_list_views".to_string());
+    // scale_ints(xs: &mut List<Int>, factor: Int) -> Int
+    let s0 = m.bytecode.len() as u32;
+    let body = vec![
+        I::Len { dst: Reg(2), arr: Reg(0), type_hint: 0 }, // n
+        I::LoadSmallI { dst: Reg(3), value: 0 },           // i = 0
+        I::LoadSmallI { dst: Reg(4), value: 0 },           // sum = 0
+        // idx 3:
+        I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(2) },
+        I::JmpNot { cond: Reg(5), offset: 8 },             // -> idx 12
+        I::GetE { dst: Reg(6), arr: Reg(0), idx: Reg(3) },
+        I::BinaryI { op: BinaryIntOp::Mul, dst: Reg(6), a: Reg(6), b: Reg(1) },
+        I::SetE { arr: Reg(0), idx: Reg(3), value: Reg(6) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(4), b: Reg(6) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+        I::Jmp { offset: -7 },                             // -> idx 3
+        I::Nop,
+        // idx 12:
+        I::Ret { value: Reg(4) },
+    ];
+    let l0 = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m.intern_string("scale_ints"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("xs"),
+        type_ref: list_ref_type(TypeId::INT, true),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.params.push(ParamDescriptor {
+        name: m.intern_string("factor"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::INT);
+    d0.register_count = 7;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m.add_function(d0);
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let vex = serialize_interpreter_cache(&mut m)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    // Inline ints AND 49-bit boxed int overflow (`1 << 46` * 4 = `1 << 48` > MAX_SMALL_INT)
+    let cases: [(&[i64], i64); 2] = [
+        (&[-100, -1, 0, 1, 42, 99999], -3),
+        (&[1, 2, 1i64 << 46, 5], 4),
+    ];
+    for (vals, factor) in cases {
+        let elems: Vec<Value> = vals.iter().map(|&x| Value::from_i64(x)).collect();
+        let run = |policy: JitPolicy| {
+            let mut cfg = InterpreterConfig::default();
+            cfg.jit_policy = policy;
+            cfg.count_instructions = false;
+            let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
+            image.prepare_dispatch();
+            let mut vm = image.instantiate(cfg).expect("instantiate");
+            let list = alloc_test_list(&mut vm, &elems);
+            let out = vm
+                .execute_function_with_args(FunctionId(0), &[list, Value::from_i64(factor)])
+                .unwrap()
+                .as_i64();
+            if policy == JitPolicy::AllowNative {
+                assert!(
+                    vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
+                    "scale_ints must compile into native baseline JIT"
+                );
+            }
+            let after: Vec<i64> = read_test_list(list).into_iter().map(|v| v.as_i64()).collect();
+            (out, after)
+        };
+        let jit_pair = run(JitPolicy::AllowNative);
+        let t0_pair = run(JitPolicy::Disabled);
+        assert_eq!(jit_pair, t0_pair);
+        let expected_sum: i64 = vals.iter().map(|&x| x * factor).sum();
+        assert_eq!(t0_pair.0, expected_sum);
+    }
+}
+
+#[test]
+fn immutable_list_rejects_sete_and_readonly_ref_bails_to_tier0() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::verify::verify_scalar_region;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+    use verum_vbc::value::{Capabilities, ThinRef};
+    use verum_vbc::Value;
+
+    // Negative control 1: SetE on `&List<Int>` (immutable) is rejected statically.
+    let mut m_immut = VbcModule::new("jit_immut_sete".to_string());
+    let s0 = m_immut.bytecode.len() as u32;
+    let body = vec![
+        I::LoadSmallI { dst: Reg(1), value: 0 },
+        I::LoadSmallI { dst: Reg(2), value: 7 },
+        I::SetE { arr: Reg(0), idx: Reg(1), value: Reg(2) },
+        I::Ret { value: Reg(2) },
+    ];
+    let l0 = encode_instructions_with_fixup(&body, &mut m_immut.bytecode) as u32;
+    let mut d0 = FunctionDescriptor::new(m_immut.intern_string("bad_write"));
+    d0.id = FunctionId(0);
+    d0.params.push(ParamDescriptor {
+        name: m_immut.intern_string("xs"),
+        type_ref: list_ref_type(TypeId::INT, false),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d0.return_type = TypeRef::Concrete(TypeId::INT);
+    d0.register_count = 3;
+    d0.bytecode_offset = s0;
+    d0.bytecode_length = l0;
+    m_immut.add_function(d0);
+    m_immut.typed_facts = TypedExecutionFacts::derive_for_module(&m_immut);
+    assert!(matches!(
+        verify_scalar_region(&m_immut, FunctionId(0), &m_immut.typed_facts),
+        Err(JitRejectReason::UnsupportedInstruction { .. })
+    ));
+
+    // Negative control 2: overwriting a borrowed ArrayView parameter register is rejected.
+    let mut m_clobber = VbcModule::new("jit_clobber_view".to_string());
+    let sc = m_clobber.bytecode.len() as u32;
+    let clobber_body = vec![
+        I::LoadSmallI { dst: Reg(0), value: 1 },
+        I::Ret { value: Reg(0) },
+    ];
+    let lc = encode_instructions_with_fixup(&clobber_body, &mut m_clobber.bytecode) as u32;
+    let mut dc = FunctionDescriptor::new(m_clobber.intern_string("clobber"));
+    dc.id = FunctionId(0);
+    dc.params.push(ParamDescriptor {
+        name: m_clobber.intern_string("xs"),
+        type_ref: list_ref_type(TypeId::INT, false),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    dc.return_type = TypeRef::Concrete(TypeId::INT);
+    dc.register_count = 2;
+    dc.bytecode_offset = sc;
+    dc.bytecode_length = lc;
+    m_clobber.add_function(dc);
+    m_clobber.typed_facts = TypedExecutionFacts::derive_for_module(&m_clobber);
+    assert!(matches!(
+        verify_scalar_region(&m_clobber, FunctionId(0), &m_clobber.typed_facts),
+        Err(JitRejectReason::UnsupportedInstruction { .. })
+    ));
+
+    // Negative control 3: passing a READ_ONLY ThinRef to a `&mut List<Int>` JIT function
+    // fails `resolve_live_list_view` and delegates to Tier-0 without silently mutating memory.
+    let mut m_mut = VbcModule::new("jit_ro_thinref".to_string());
+    let sm = m_mut.bytecode.len() as u32;
+    let lm = encode_instructions_with_fixup(&body, &mut m_mut.bytecode) as u32;
+    let mut dm = FunctionDescriptor::new(m_mut.intern_string("mut_write"));
+    dm.id = FunctionId(0);
+    dm.params.push(ParamDescriptor {
+        name: m_mut.intern_string("xs"),
+        type_ref: list_ref_type(TypeId::INT, true),
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    dm.return_type = TypeRef::Concrete(TypeId::INT);
+    dm.register_count = 3;
+    dm.bytecode_offset = sm;
+    dm.bytecode_length = lm;
+    m_mut.add_function(dm);
+    m_mut.typed_facts = TypedExecutionFacts::derive_for_module(&m_mut);
+    let vex_mut = serialize_interpreter_cache(&mut m_mut)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let mut cfg = InterpreterConfig::default();
+    cfg.jit_policy = JitPolicy::AllowNative;
+    cfg.count_instructions = false;
+    let mut image = InterpreterImage::decode_cache(&vex_mut).expect("decode VEX1");
+    image.prepare_dispatch();
+    let mut vm = image.instantiate(cfg).expect("instantiate");
+    let list = alloc_test_list(&mut vm, &[Value::from_i64(42)]);
+    let hdr = unsafe { &*(list.as_ptr::<verum_vbc::interpreter::ObjectHeader>()) };
+    let ro_ref = Value::from_thin_ref(ThinRef::new(
+        list.as_ptr::<u8>(),
+        hdr.generation,
+        hdr.epoch,
+        Capabilities::READ_ONLY,
+    ));
+    let _ = vm.execute_function_with_args(FunctionId(0), &[ro_ref]);
+    assert!(
+        vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
+        "mut_write must compile so the live CBGR guard is genuinely exercised"
+    );
+    // Read-only ThinRef must NOT have bypassed CBGR via native SetE.
+    assert!(
+        read_test_list(list)[0].as_i64() == 42,
+        "READ_ONLY ThinRef must never mutate element via baseline JIT"
+    );
+}

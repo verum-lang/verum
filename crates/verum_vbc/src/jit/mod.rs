@@ -28,8 +28,8 @@ use exec_mem::{ExecCodeArena, ExecCodeBuffer, ExecMemError};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
-    CalleeResolution, JitRejectReason, ScalarSlotKind, VerifiedNativeCall, VerifiedScalarRegion,
-    verify_scalar_region_with_callees,
+    CalleeResolution, JitRejectReason, MAX_JIT_VIEWS, ScalarSlotKind, VerifiedArrayViewParam,
+    VerifiedNativeCall, VerifiedScalarRegion, verify_scalar_region_with_callees,
 };
 use verum_common::{List, Map, Text};
 
@@ -116,11 +116,21 @@ pub struct CompiledScalarRegion {
     compile_ns: u64,
 }
 
+/// Validated borrowed `List<T>` backing descriptor passed into [`JitEntryFn`].
+/// Layout is pinned `#[repr(C)]`: `[0..8] = data (*mut u64)`, `[8..16] = len (u64)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitArrayView {
+    pub data: *mut u64,
+    pub len: u64,
+}
+
 type JitEntryFn = unsafe extern "C" fn(
     regs: *mut i64,
     fuel: *mut u64,
     out_val: *mut i64,
     deopt_pc: *mut u32,
+    views: *const JitArrayView,
 ) -> u32;
 
 impl CompiledScalarRegion {
@@ -201,6 +211,24 @@ impl CompiledScalarRegion {
             self.region.param_count,
             self.region.register_count,
             args,
+            &[],
+            fuel,
+        )
+    }
+
+    /// Execute a compiled region that reads/writes validated [`JitArrayView`] buffers.
+    pub fn execute_with_views(
+        &self,
+        args: &[i64],
+        views: &[JitArrayView],
+        fuel: u64,
+    ) -> Result<NativeExit, InterpreterError> {
+        execute_native_entry(
+            self.buffer.as_ptr() as usize,
+            self.region.param_count,
+            self.region.register_count,
+            args,
+            views,
             fuel,
         )
     }
@@ -215,6 +243,7 @@ fn execute_native_entry(
     param_count: usize,
     register_count: u16,
     args: &[i64],
+    views: &[JitArrayView],
     fuel: u64,
 ) -> Result<NativeExit, InterpreterError> {
     if args.len() != param_count {
@@ -229,6 +258,11 @@ fn execute_native_entry(
     let mut rem_fuel = fuel;
     let mut out_val: i64 = 0;
     let mut deopt_pc: u32 = 0;
+    let views_ptr = if views.is_empty() {
+        std::ptr::null()
+    } else {
+        views.as_ptr()
+    };
 
     #[cfg(target_arch = "aarch64")]
     let run_slice = |buf: &mut [i64],
@@ -237,9 +271,10 @@ fn execute_native_entry(
                      deopt_pc: &mut u32|
      -> u32 {
         // SAFETY: `entry_ptr` points to verified W^X-sealed AArch64 code matching
-        // `JitEntryFn`, and `buf` holds `reg_count` i64 slots covering every verified register.
+        // `JitEntryFn`, `buf` holds `reg_count` i64 slots covering every verified register,
+        // and `views_ptr` covers every verified `view_idx` in the region.
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
-        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc) }
+        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc, views_ptr) }
     };
     #[cfg(not(target_arch = "aarch64"))]
     let run_slice = |_buf: &mut [i64],
@@ -247,7 +282,7 @@ fn execute_native_entry(
                      _out_val: &mut i64,
                      _deopt_pc: &mut u32|
      -> u32 {
-        let _ = entry_ptr;
+        let _ = (entry_ptr, views_ptr);
         unreachable!("native JIT code is only mapped on aarch64");
     };
 
@@ -324,6 +359,7 @@ pub struct CompiledEntry {
     code_bytes: usize,
     register_count: u16,
     param_reps: List<ValueRep>,
+    view_params: List<VerifiedArrayViewParam>,
     return_rep: ValueRep,
     returns_unit: bool,
     /// True iff this function or any transitive native callee has a backedge.
@@ -360,6 +396,11 @@ impl CompiledEntry {
     #[inline]
     pub fn param_reps(&self) -> &[ValueRep] {
         self.param_reps.as_slice()
+    }
+
+    #[inline]
+    pub fn view_params(&self) -> &[VerifiedArrayViewParam] {
+        self.view_params.as_slice()
     }
 
     #[inline]
@@ -410,6 +451,23 @@ impl CompiledEntry {
             self.param_reps.len(),
             self.register_count,
             args,
+            &[],
+            fuel,
+        )
+    }
+
+    pub fn execute_with_views(
+        &self,
+        args: &[i64],
+        views: &[JitArrayView],
+        fuel: u64,
+    ) -> Result<NativeExit, InterpreterError> {
+        execute_native_entry(
+            self.entry_ptr,
+            self.param_reps.len(),
+            self.register_count,
+            args,
+            views,
             fuel,
         )
     }
@@ -526,7 +584,7 @@ impl JitCache {
         }
         match &self.slots[idx] {
             JitSlot::Compiled(entry) => {
-                if entry.has_deopt_ops || entry.returns_unit {
+                if entry.has_deopt_ops || entry.returns_unit || !entry.view_params.is_empty() {
                     return CalleeResolution::Unavailable;
                 }
                 CalleeResolution::Native(VerifiedNativeCall {
@@ -613,6 +671,7 @@ impl JitCache {
             code_bytes: emitted.code.len(),
             register_count: region.register_count,
             param_reps: region.param_reps,
+            view_params: region.view_params,
             return_rep: region.return_rep,
             returns_unit: region.returns_unit,
             has_backedge: transitive_backedge,
@@ -651,7 +710,7 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     match kind {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
-        ScalarSlotKind::Unit => Ok(Value::unit()),
+        ScalarSlotKind::Unit | ScalarSlotKind::ArrayView { .. } => Ok(Value::unit()),
         ScalarSlotKind::Int | ScalarSlotKind::Unknown | ScalarSlotKind::Dead => {
             Ok(Value::try_from_i64(raw)?)
         }
@@ -703,8 +762,26 @@ pub(crate) fn try_execute_live_frame(
         }
 
         // Unbox live argument registers according to verified `TypedExecutionFacts`
-        // into an inline stack array (zero heap allocation on hot path).
+        // and validate borrowed `List<T>` views into inline stack buffers.
         let param_reps = entry.param_reps();
+        let view_params = entry.view_params();
+        let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
+        for vp in view_params.iter() {
+            let val = state.registers.get(reg_base, Reg(vp.param_idx));
+            let Some((data, len)) = crate::interpreter::dispatch_table::handlers::list_storage::resolve_live_list_view(
+                state,
+                val,
+                vp.writable,
+            ) else {
+                return Ok(LiveJitStep::Skipped);
+            };
+            stack_views[usize::from(vp.view_idx)] = JitArrayView { data, len };
+        }
+        let active_views = &stack_views[..view_params.len()];
+        let is_view_param = |p_idx: usize| -> bool {
+            view_params.iter().any(|vp| usize::from(vp.param_idx) == p_idx)
+        };
+
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
@@ -735,23 +812,31 @@ pub(crate) fn try_execute_live_frame(
         let exit = if param_reps.len() <= STACK_ARG_WINDOW {
             let mut stack_args = [0i64; STACK_ARG_WINDOW];
             for (idx, &rep) in param_reps.iter().enumerate() {
+                if is_view_param(idx) {
+                    stack_args[idx] = 0;
+                    continue;
+                }
                 let val = state.registers.get(reg_base, Reg(idx as u16));
                 let Some(raw) = unbox_arg(val, rep) else {
                     return Ok(LiveJitStep::Skipped);
                 };
                 stack_args[idx] = raw;
             }
-            entry.execute(&stack_args[..param_reps.len()], fuel)?
+            entry.execute_with_views(&stack_args[..param_reps.len()], active_views, fuel)?
         } else {
             let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
             for (idx, &rep) in param_reps.iter().enumerate() {
+                if is_view_param(idx) {
+                    heap_args.push(0);
+                    continue;
+                }
                 let val = state.registers.get(reg_base, Reg(idx as u16));
                 let Some(raw) = unbox_arg(val, rep) else {
                     return Ok(LiveJitStep::Skipped);
                 };
                 heap_args.push(raw);
             }
-            entry.execute(heap_args.as_slice(), fuel)?
+            entry.execute_with_views(heap_args.as_slice(), active_views, fuel)?
         };
 
         match exit {
@@ -822,6 +907,15 @@ fn materialize_live_regs(
 ) -> InterpreterResult<()> {
     for (i, &raw) in regs.iter().enumerate().take(usize::from(frame_reg_count)) {
         let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
+        if let ScalarSlotKind::ArrayView { param_idx, .. } = kind {
+            // Parameter register itself is never overwritten; restore any `Mov`
+            // alias register from the live original parameter `Value`.
+            if i != usize::from(param_idx) {
+                let orig = state.registers.get(reg_base, Reg(param_idx));
+                state.registers.set(reg_base, Reg(i as u16), orig);
+            }
+            continue;
+        }
         if !kind.is_live_value() {
             // Never clobber registers untouched or dead at this PC.
             continue;
