@@ -379,7 +379,9 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
         ScalarSlotKind::Unit => Ok(Value::unit()),
-        ScalarSlotKind::Int | ScalarSlotKind::Unknown => Ok(Value::try_from_i64(raw)?),
+        ScalarSlotKind::Int | ScalarSlotKind::Unknown | ScalarSlotKind::Dead => {
+            Ok(Value::try_from_i64(raw)?)
+        }
     }
 }
 
@@ -474,18 +476,36 @@ pub(crate) fn try_execute_live_frame(
                 state.global_instruction_count = state
                     .global_instruction_count
                     .saturating_add(fuel.saturating_sub(remaining_fuel));
-                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                materialize_live_regs(
+                    state,
+                    reg_base,
+                    frame_reg_count,
+                    &regs,
+                    region.slot_kinds_at_pc(vbc_pc),
+                )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
             }
             NativeExit::FuelExhausted { vbc_pc, regs } => {
                 state.global_instruction_count = state.global_instruction_count.saturating_add(fuel);
-                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                materialize_live_regs(
+                    state,
+                    reg_base,
+                    frame_reg_count,
+                    &regs,
+                    region.slot_kinds_at_pc(vbc_pc),
+                )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
             }
             NativeExit::DivisionByZero { vbc_pc, regs } => {
-                materialize_live_regs(state, reg_base, frame_reg_count, &regs, &region.slot_kinds)?;
+                materialize_live_regs(
+                    state,
+                    reg_base,
+                    frame_reg_count,
+                    &regs,
+                    region.slot_kinds_at_pc(vbc_pc),
+                )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
             }
@@ -505,8 +525,8 @@ fn materialize_live_regs(
 ) -> InterpreterResult<()> {
     for (i, &raw) in regs.iter().enumerate().take(usize::from(frame_reg_count)) {
         let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
-        if kind == ScalarSlotKind::Unknown {
-            // Never clobber registers untouched by the verified scalar region.
+        if !kind.is_live_value() {
+            // Never clobber registers untouched or dead at this PC.
             continue;
         }
         let boxed = box_slot_value(raw, kind)?;

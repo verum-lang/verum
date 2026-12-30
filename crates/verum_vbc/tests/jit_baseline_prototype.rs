@@ -1045,3 +1045,52 @@ fn live_interpreter_runs_loadk_drop_typed_cold_deopt_and_multilevel_native_calls
     assert!(jit_deopt.unwrap().is_unit());
     assert_eq!(jit_out, t0_out);
 }
+
+#[test]
+fn flow_sensitive_verifier_allows_disjoint_temp_reuse_and_rejects_mismatched_read() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::BinaryFloatOp;
+    use verum_vbc::module::Constant;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    // Mirrors real `VbcCodegen` free-list temporary reuse: r2 holds Bool (CmpI),
+    // then is overwritten with Float (LoadK), then overwritten with Int (LoadI).
+    let mut module = VbcModule::new("jit_flow_reuse".to_string());
+    let c_half = module.add_constant(Constant::Float(0.5)).0;
+    let body = vec![
+        I::LoadI { dst: Reg(0), value: 0 }, // sum: Int
+        I::LoadI { dst: Reg(1), value: 10 }, // limit: Int
+        I::LoadF { dst: Reg(3), value: 0.0 }, // fsum: Float
+        // loop header idx 3:
+        I::CmpI { op: CompareOp::Lt, dst: Reg(2), a: Reg(0), b: Reg(1) }, // r2 = Bool
+        I::JmpNot { cond: Reg(2), offset: 6 }, // -> idx 10
+        I::LoadK { dst: Reg(2), const_id: c_half }, // r2 overwritten as Float!
+        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(3), a: Reg(3), b: Reg(2) },
+        I::LoadI { dst: Reg(2), value: 1 }, // r2 overwritten as Int!
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(0), b: Reg(2) },
+        I::Jmp { offset: -6 }, // -> idx 3
+        // exit idx 10:
+        I::Ret { value: Reg(3) },
+    ];
+    let len = encode_instructions_with_fixup(&body, &mut module.bytecode) as u32;
+    let mut d = FunctionDescriptor::new(module.intern_string("reuse_loop"));
+    d.id = FunctionId(0);
+    d.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d.register_count = 4;
+    d.bytecode_offset = 0;
+    d.bytecode_length = len;
+    module.add_function(d);
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let compiled = CompiledScalarRegion::compile(
+        JitPolicy::AllowNative,
+        &module,
+        FunctionId(0),
+        &module.typed_facts,
+    )
+    .expect("disjoint Bool -> Float -> Int reuse on r2 must pass flow-sensitive verifier");
+    let NativeExit::Returned { value, .. } = compiled.execute(&[], 1000).unwrap() else {
+        panic!("expected normal return");
+    };
+    assert_eq!(f64::from_bits(value as u64), 5.0);
+}

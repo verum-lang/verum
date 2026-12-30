@@ -108,13 +108,18 @@ pub fn prune_for_interpreter_cache_with_stats(
         }
     }
 
-    // Collect every possible entry point root conservatively.
+    // Collect every non-stdlib entry point root conservatively.
+    // Stdlib methods such as `core.runtime.env.EnvTaskId.main` are NOT
+    // program entry points and must not seed dead runtime subtrees.
     let mut entry_roots: Vec<u32> = Vec::new();
     for f in &module.functions {
         let Some(name) = module.strings.get(f.name) else {
             continue;
         };
-        if name == "main" || name == "__verum_script_main" || name.ends_with(".main") {
+        if name == "main"
+            || name == "__verum_script_main"
+            || (name.ends_with(".main") && !name.starts_with("core."))
+        {
             entry_roots.push(f.id.0);
         }
     }
@@ -122,12 +127,24 @@ pub fn prune_for_interpreter_cache_with_stats(
         return None;
     }
 
+    let trace = std::env::var_os("VERUM_TRACE_CACHE_PRUNE").is_some();
     // Round 1 conservative function reachability walk.
     let mut reach = crate::reachability::analyze_with_roots(module, &entry_roots).ok()?;
+    if trace {
+        eprintln!(
+            "[cache_prune] entry_roots={} round1 reachable={}/{}",
+            entry_roots.len(),
+            reach.reachable_ids.len(),
+            module.functions.len()
+        );
+    }
 
     // Bail out if dynamic reflection or in-process script evaluation is reachable:
     // those features can inspect types/functions not statically referenced.
     if has_dynamic_reflection_or_eval(module, &reach.reachable_ids) {
+        if trace {
+            eprintln!("[cache_prune] bail: dynamic reflection or eval reachable");
+        }
         return None;
     }
 
@@ -474,15 +491,26 @@ pub fn prune_for_interpreter_cache_with_stats(
     pruned.bind_external_bands(|_, _, _| {});
 
     // Fail-closed strict validation before admitting the pruned module.
-    if crate::declaration_bindings_codec::validate_module(&pruned).is_err() {
+    if let Err(err) = crate::declaration_bindings_codec::validate_module(&pruned) {
+        if trace {
+            eprintln!("[cache_prune] bail: declaration_bindings failed: {err}");
+        }
         return None;
     }
-    if crate::callable_identity::validate_module(&pruned).is_err() {
+    if let Err(err) = crate::callable_identity::validate_module(&pruned) {
+        if trace {
+            eprintln!("[cache_prune] bail: callable_identity failed: {err}");
+        }
         return None;
     }
     let mut contexts = ContextIds::default();
     // This includes the VBTF check on the final, relocated bodies.
-    crate::validate::validate_for_interpreter(&pruned, &mut contexts).ok()?;
+    if let Err(err) = crate::validate::validate_for_interpreter(&pruned, &mut contexts) {
+        if trace {
+            eprintln!("[cache_prune] bail: validate_for_interpreter failed: {err}");
+        }
+        return None;
+    }
 
     let stats = CachePruneStats {
         functions_before: module.functions.len(),
@@ -523,12 +551,11 @@ fn has_dynamic_reflection_or_eval(
             let Ok(instr) = decode_instruction(bytes, &mut cur) else {
                 return true;
             };
-            if matches!(
-                instr,
-                Instruction::MetaReflect { .. }
-                    | Instruction::TypeInspect { .. }
-                    | Instruction::TypeLayout { .. }
-            ) {
+            // `TypeLayout` and `TypeInspect` carry explicit `TypeRef` operands
+            // already retained by `collect_instr_type_ids`; only `MetaReflect`
+            // and `script_engine_eval` can reflect dynamically over arbitrary
+            // unreferenced declarations.
+            if matches!(instr, Instruction::MetaReflect { .. }) {
                 return true;
             }
         }
@@ -542,9 +569,11 @@ fn collect_initial_type_closure<'a>(
 ) -> Set<TypeId> {
     let mut keep_types: Set<TypeId> = Set::new();
 
-    // Always retain builtin/reserved descriptors (< FIRST_USER) present in `module.types`.
+    // Always retain builtin/reserved descriptors (< FIRST_USER) and structural
+    // context operation catalogues (looked up by StringId in CallContextMethod /
+    // ProvideContextMethods rather than by TypeId).
     for td in &module.types {
-        if td.id.0 < TypeId::FIRST_USER {
+        if td.id.0 < TypeId::FIRST_USER || td.structural_context_methods.is_some() {
             keep_types.insert(td.id);
         }
     }
