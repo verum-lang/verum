@@ -1,5 +1,5 @@
-//! Interprocedural read-only borrowing. The producer is at entry so the
-//! dynamic guards on its argument slots precede all control flow. Only
+//! Interprocedural read-only borrowing. Only scalar guards can precede
+//! issuance and the dynamic checks on its unchanged argument slots. Only
 //! a proven reader may receive a copy. No direct call sees
 //! the address of a local, even via a branch or handler.
 use super::super::{Function, FunctionId, I, Step, VbcModule, decode_instruction, decode_reg};
@@ -12,11 +12,50 @@ pub(super) fn verify(
     steps: &[Step],
     ops: &[(Transfer, u16)],
     plan: &mut ViewPlan,
-) -> Maybe<()> {
-    let first = steps.first()?;
-    let input = first.reads[0]?;
-    if !matches!(ops[0].0, Transfer::Bytes)
-        || plan.producers.len() != 1
+) -> Maybe<bool> {
+    let issue = ops
+        .iter()
+        .position(|(op, _)| matches!(op, Transfer::Bytes))?;
+    let input = steps.get(issue)?.reads[0]?;
+    // The issuance is the only entry to the borrowed region. A forward
+    // guard may exit early, but it cannot publish an address, call through
+    // an unknown operand, jump over issuance or alter a parameter. Analyze
+    // the prefix in the same data flow. All scalar parameters are checked
+    // at the actual issue and no proof is installed on an early return.
+    if issue != 0 {
+        if f.is_generator || !ops.iter().any(|(op, _)| matches!(op, Transfer::Index)) {
+            return None;
+        }
+        for (i, (step, (op, _))) in steps.iter().zip(ops).enumerate() {
+            // No back edge, no bypass of the unique producer and no
+            // hidden edge into a handler. Every successor is explicit.
+            if step.handler
+                || step
+                    .target
+                    .is_some_and(|next| next <= i || i < issue && next > issue)
+            {
+                return None;
+            }
+            match op {
+                Transfer::Constant(_)
+                | Transfer::Comparison
+                | Transfer::Branch
+                | Transfer::Jump
+                | Transfer::Return => {}
+                Transfer::DropInt if usize::from(step.reads[0]?.0) >= f.params.len() => {}
+                Transfer::Copy
+                | Transfer::Bytes
+                | Transfer::Index
+                | Transfer::CloneByte
+                | Transfer::Direct(_)
+                | Transfer::Generic(_)
+                | Transfer::DropView
+                    if i >= issue => {}
+                _ => return None,
+            }
+        }
+    }
+    if plan.producers.len() != 1
         || input.0 as usize >= f.params.len()
         || f.closure_capture_count.is_some()
         || !f.contexts.is_empty()
@@ -66,7 +105,7 @@ pub(super) fn verify(
     if !plan.length_only {
         plan.arguments = Some(input);
     }
-    Some(())
+    Some(issue != 0)
 }
 
 /// Every descriptor use is either another local copy or a single argument
@@ -89,20 +128,40 @@ pub(super) fn disjoint(m: &VbcModule, step: &Step, op: Transfer, row: &Row) -> M
         Transfer::Generic(target) if !loan => {
             // Unlike ordinary Call, CallG has no transient miss callback.
             // Exclude wrappers and possible intercepts at proof construction.
-            let id = m.resolve_band_id(target).unwrap_or(FunctionId(target));
-            let f = m.get_function(id)?;
-            (f.id == id
-                && f.bytecode_length != 0
-                && !f.is_generator
-                && f.closure_capture_count.is_none()
-                && f.contexts.is_empty()
-                && f.params.len() == usize::from(step.args?.count)
-                && !f.requires_intrinsic_implementation()
-                && !wrapper_name_matches(m.strings.get(f.name)?))
-            .then_some(())
+            explicit_abi(m, target, step.args?.count).map(|_| ())
         }
         _ => Some(()),
     }
+}
+
+fn explicit_abi(m: &VbcModule, target: u32, arity: u8) -> Maybe<&Function> {
+    let id = m.resolve_band_id(target).unwrap_or(FunctionId(target));
+    let f = m.get_function(id)?;
+    (f.id == id
+        && f.bytecode_length != 0
+        && !f.is_generator
+        && f.closure_capture_count.is_none()
+        && f.contexts.is_empty()
+        && f.params.len() == usize::from(arity)
+        && !f.requires_intrinsic_implementation()
+        && !wrapper_name_matches(m.strings.get(f.name)?))
+    .then_some(f)
+}
+
+// The argument is a value obtained by indexing the proved byte view.
+// Require both descriptions of the ABI to agree. The result remains
+// opaque to the analysis, even for a declared boolean predicate.
+pub(super) fn byte_predicate(m: &VbcModule, target: u32) -> Maybe<()> {
+    use super::{TypeId, TypeRef};
+    let f = explicit_abi(m, target, 1)?;
+    let byte = TypeRef::Concrete(TypeId::U8);
+    let boolean = TypeRef::Concrete(TypeId::BOOL);
+    (f.type_params.is_empty()
+        && f.params[0].type_ref == byte
+        && f.semantic_parameter_types()?.first()?.as_ref()? == &byte
+        && f.return_type == boolean
+        && f.semantic_return.as_ref()? == &boolean)
+        .then_some(())
 }
 
 // Summarize a chain from its one argument to a mandatory SliceLen. No

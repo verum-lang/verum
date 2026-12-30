@@ -838,6 +838,7 @@ fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
 enum Loan {
     Length,
     LengthAndDisjointCall,
+    Boundary,
     Address,
     ObservingHandler,
     Scan,
@@ -851,6 +852,16 @@ enum Loan {
 // The two readers below have different identities. Their bodies establish
 // the projection, not the function name or the type of the return value.
 fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Interpreter {
+    loan_machine_body(verified, depth, loan, read_byte, &[])
+}
+
+fn loan_machine_body(
+    verified: bool,
+    depth: u32,
+    loan: Loan,
+    read_byte: bool,
+    owner: &[I],
+) -> Interpreter {
     use verum_vbc::instruction::RegRange;
     let invokes_char = matches!(loan, Loan::CharValue | Loan::CharBorrow);
     let scans = invokes_char
@@ -897,6 +908,11 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
         }
         f.semantic_params = Some(params.iter().cloned().map(Some).collect());
         f.bytecode_offset = m.bytecode.len() as u32;
+        let code = if f.id == FunctionId(0) && !owner.is_empty() {
+            owner
+        } else {
+            code
+        };
         encode_instructions_with_fixup(code, &mut m.bytecode);
         f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
         m.add_function(f);
@@ -904,7 +920,13 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
     add(
         "loan.project",
         &[TEXT, INT],
-        if read_byte { INT } else { TEXT },
+        if matches!(loan, Loan::Boundary) {
+            BOOL
+        } else if read_byte {
+            INT
+        } else {
+            TEXT
+        },
         &[
             text(TextSubOpcode::AsBytes, 2, 0),
             I::TryBegin { handler_offset: 7 },
@@ -1109,6 +1131,87 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
     });
     leaf.push(I::Ret { value: Reg(1) });
     add("loan.project_length", &[borrowed()], INT, &leaf);
+    if matches!(loan, Loan::Boundary) {
+        // UTF-8 continuation bytes form [128,192). The caller must
+        // supply a byte, not a reference to the owner or the descriptor.
+        add(
+            "loan.continuation_free",
+            &[BYTE],
+            BOOL,
+            &[
+                I::LoadI {
+                    dst: Reg(1),
+                    value: 128,
+                },
+                I::CmpI {
+                    op: CompareOp::Lt,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                I::JmpIf {
+                    cond: Reg(2),
+                    offset: 3,
+                },
+                I::LoadI {
+                    dst: Reg(1),
+                    value: 192,
+                },
+                I::CmpI {
+                    op: CompareOp::Ge,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                I::Ret { value: Reg(2) },
+            ],
+        );
+        // Three distinct resume PCs. A failure at either early check
+        // returns true, so calling just the last site cannot pass the census.
+        let project = I::Call {
+            dst: Reg(3),
+            func_id: 0,
+            args: RegRange::new(Reg(1), 2),
+        };
+        let copy = I::Mov {
+            dst: Reg(1),
+            src: Reg(0),
+        };
+        add(
+            "loan.check_boundaries",
+            &[TEXT],
+            BOOL,
+            &[
+                copy.clone(),
+                I::LoadI {
+                    dst: Reg(2),
+                    value: -1,
+                },
+                project.clone(),
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 8,
+                },
+                copy.clone(),
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 1,
+                },
+                project.clone(),
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 4,
+                },
+                copy,
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 3,
+                },
+                project,
+                I::Ret { value: Reg(3) },
+            ],
+        );
+    }
     if matches!(loan, Loan::LengthAndDisjointCall) {
         add("loan.identity", &[INT], INT, &[I::Ret { value: Reg(0) }]);
     }
@@ -1396,3 +1499,264 @@ mod byte_view_execution;
 
 #[path = "interpreter/byte_sum_loans.rs"]
 mod byte_sum_loans;
+
+const BOOL: TypeRef = TypeRef::Concrete(TypeId::BOOL);
+const BYTE: TypeRef = TypeRef::Concrete(TypeId::U8);
+
+// A fresh wire module, independent of a baked core or a particular
+// function number. The scalar guards, short-circuit join, two calls
+// through SliceLen and disjoint leaf model Text.is_char_boundary.
+fn guarded_projection() -> [I; 29] {
+    use verum_vbc::instruction::RegRange;
+    let length = |slot| I::CallG {
+        dst: Reg(5),
+        func_id: 1,
+        args: RegRange::new(Reg(slot), 1),
+        type_args: vec![],
+    };
+    let cmp = |op, a, b| I::CmpI {
+        op,
+        dst: Reg(6),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    [
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        cmp(CompareOp::Lt, 1, 2),
+        I::DropTyped {
+            src: Reg(2),
+            type_ref: INT,
+        },
+        I::JmpNot {
+            cond: Reg(6),
+            offset: 3,
+        },
+        I::LoadFalse { dst: Reg(6) },
+        I::Ret { value: Reg(6) },
+        text(TextSubOpcode::AsBytes, 2, 0),
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        length(4),
+        cmp(CompareOp::Gt, 1, 5),
+        I::JmpNot {
+            cond: Reg(6),
+            offset: 3,
+        },
+        I::LoadFalse { dst: Reg(6) },
+        I::Ret { value: Reg(6) },
+        I::LoadI {
+            dst: Reg(6),
+            value: 0,
+        },
+        cmp(CompareOp::Eq, 1, 6),
+        I::JmpIf {
+            cond: Reg(6),
+            offset: 4,
+        },
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(3),
+        },
+        length(7),
+        cmp(CompareOp::Eq, 1, 5),
+        I::JmpNot {
+            cond: Reg(6),
+            offset: 3,
+        },
+        I::LoadTrue { dst: Reg(6) },
+        I::Ret { value: Reg(6) },
+        I::GetE {
+            dst: Reg(6),
+            arr: Reg(3),
+            idx: Reg(1),
+        },
+        I::CloneTyped {
+            dst: Reg(5),
+            src: Reg(6),
+            type_ref: BYTE,
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(5),
+        },
+        I::Call {
+            dst: Reg(5),
+            func_id: 2,
+            args: RegRange::new(Reg(6), 1),
+        },
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: borrowed(),
+        },
+        I::Ret { value: Reg(5) },
+    ]
+}
+
+fn guarded_machine(verified: bool, code: &[I]) -> Interpreter {
+    loan_machine_body(verified, 1, Loan::Boundary, true, code)
+}
+
+#[test]
+fn guarded_projection_checks_untaken_paths_before_retiring_the_view() {
+    let mut other_callee = guarded_projection();
+    // Same arity, but this function accepts a slice and returns its length.
+    let I::Call { func_id, .. } = &mut other_callee[26] else {
+        unreachable!()
+    };
+    *func_id = 1;
+    let mut other_operand = guarded_projection();
+    // A clone hint alone cannot establish the source as a projected byte.
+    let I::CloneTyped { src, .. } = &mut other_operand[24] else {
+        unreachable!()
+    };
+    *src = Reg(1);
+    for (body, expected_frees) in [
+        (other_callee, 0),
+        (other_operand, 0),
+        (guarded_projection(), 3),
+    ] {
+        let mut vm = guarded_machine(true, &body);
+        let source = arg(&mut vm, "ж");
+        let before = vm.state.heap.stats().clone();
+        for (position, answer) in [(-1, false), (0, true), (2, true), (3, false)] {
+            let result = vm
+                .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(position)])
+                .unwrap();
+            assert_eq!(result.try_as_bool(), Some(answer));
+        }
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 3);
+        assert_eq!(after.total_frees - before.total_frees, expected_frees);
+    }
+}
+
+#[test]
+fn guarded_projection_distinguishes_leading_and_continuation_bytes() {
+    for verified in [false, true] {
+        let mut vm = guarded_machine(verified, &guarded_projection());
+        for sample in ["Aж", "A\0", "A😀"] {
+            let source = arg(&mut vm, sample);
+            for position in 1..sample.len() {
+                let before = vm.state.heap.stats().clone();
+                let result = vm
+                    .execute_function_with_args(
+                        FunctionId(0),
+                        &[source, Value::from_i64(position as i64)],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result.try_as_bool(),
+                    Some(sample.is_char_boundary(position))
+                );
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 1);
+                assert_eq!(after.total_frees - before.total_frees, u64::from(verified));
+            }
+        }
+    }
+}
+
+#[test]
+fn guarded_projection_issues_twice_per_nested_entry_and_retires_only_proved_loans() {
+    let mut steps = None;
+    let mut closed = true;
+    // Run the ordinary control first. Its positive slope distinguishes a
+    // missed retirement from elision, implicit sweeping or skipped calls.
+    for verified in [false, true] {
+        for turns in [1_u64, 8] {
+            let mut vm = guarded_machine(verified, &guarded_projection());
+            let sample = "ж";
+            let source = arg(&mut vm, sample);
+            assert!(source.is_small_string());
+            let descriptor = verum_common::layout::OBJECT_HEADER_SIZE + 16 + sample.len() as u64;
+            let opening = vm.state.heap.stats().clone();
+            let initial = vm.state.heap.allocated();
+            let baseline = vm.state.shadow_mark();
+            for turn in 1..=turns {
+                let start = vm.state.global_instruction_count;
+                let answer = vm
+                    .execute_function_with_args(FunctionId(3), &[source])
+                    .unwrap();
+                assert_eq!(answer.try_as_bool(), Some(false));
+                let delta = vm
+                    .state
+                    .global_instruction_count
+                    .checked_sub(start)
+                    .unwrap();
+                assert!(delta > 0);
+                assert_eq!(*steps.get_or_insert(delta), delta);
+                let stats = vm.state.heap.stats();
+                let issued = 2 * turn;
+                let retired = stats.total_frees - opening.total_frees;
+                let retained = issued.checked_sub(retired).unwrap();
+                if verified {
+                    closed &= retained == 0;
+                } else {
+                    assert_eq!(retired, 0);
+                }
+                assert_eq!(stats.total_allocs - opening.total_allocs, issued);
+                assert_eq!(stats.total_bytes - opening.total_bytes, issued * descriptor);
+                assert_eq!(stats.elided_allocs, opening.elided_allocs);
+                assert_eq!(stats.collections, opening.collections);
+                assert_eq!(
+                    (
+                        stats.cbgr_failures,
+                        stats.generation_mismatches,
+                        stats.epoch_violations
+                    ),
+                    (0, 0, 0)
+                );
+                let mark = vm.state.shadow_mark();
+                let bytes = vm.state.heap.allocated().checked_sub(initial).unwrap();
+                eprintln!(
+                    "nested-view verified={verified} turns={turns} turn={turn} steps={delta} issued={issued} retired={} extra_bytes={bytes} unreachable={}",
+                    stats.total_frees - opening.total_frees,
+                    mark.unreachable_objects.len()
+                );
+                assert_eq!(bytes as u64, retained * descriptor);
+                assert_eq!(mark.reachable_objects, baseline.reachable_objects);
+                assert_eq!(
+                    mark.unreachable_objects.len(),
+                    baseline.unreachable_objects.len() + retained as usize
+                );
+                #[cfg(feature = "heap_census")]
+                {
+                    let census = vm.state.heap.census();
+                    assert!(census.complete && census.dropped == 0 && census.mismatches == 0);
+                    let mut pcs = List::new();
+                    let mut freed = 0;
+                    for row in &census.traffic {
+                        if row.type_id != TypeId::BYTE_SLICE {
+                            continue;
+                        }
+                        let origin = row.origin.expect("descriptor without a dispatch site");
+                        assert_eq!(origin.function_id, FunctionId(0));
+                        assert_eq!(origin.caller, Some(FunctionId(3)));
+                        assert_eq!((row.objects, row.bytes), (turn, turn * descriptor));
+                        assert!(row.retired_objects <= turn);
+                        assert_eq!(row.retired_bytes, row.retired_objects * descriptor);
+                        freed += row.retired_objects;
+                        pcs.push((origin.pc, origin.return_pc.unwrap()));
+                    }
+                    assert_eq!(freed, retired);
+                    assert_eq!(pcs.len(), 2);
+                    assert_eq!(pcs[0].0, pcs[1].0);
+                    assert_ne!(pcs[0].1, pcs[1].1);
+                }
+            }
+        }
+    }
+    assert!(
+        closed,
+        "a verified guarded call left an unreachable byte descriptor"
+    );
+}

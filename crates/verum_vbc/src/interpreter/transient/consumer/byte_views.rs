@@ -26,6 +26,10 @@ enum Fact {
     Unknown,
     Input,
     Int,
+    // Guarded projection facts persist through moves, never through a
+    // join with an unproven word. A clone hint cannot establish either.
+    ProjectedByte,
+    DisjointResult,
     Bool,
     Unit,
     View(u16),
@@ -81,11 +85,10 @@ fn copy_destinations(body: &Body<'_>, ops: &[(Transfer, u16)]) -> u64 {
 fn merge_copy(a: Fact, b: Fact) -> Maybe<Fact> {
     use Fact::{OptionalView, Unknown, View};
     match (a, b) {
-        (View(site) | OptionalView(site), Unknown)
-        | (Unknown, View(site) | OptionalView(site)) => Some(OptionalView(site)),
-        (View(a), OptionalView(b)) | (OptionalView(a), View(b)) if a == b => {
-            Some(OptionalView(a))
+        (View(site) | OptionalView(site), Unknown) | (Unknown, View(site) | OptionalView(site)) => {
+            Some(OptionalView(site))
         }
+        (View(a), OptionalView(b)) | (OptionalView(a), View(b)) if a == b => Some(OptionalView(a)),
         _ => None,
     }
 }
@@ -401,6 +404,7 @@ impl ViewPlan {
         // touch, including arguments and aliases created after TryBegin.
         let cleanup = borrowed::unwind_slots(&body.steps, &ops, closed)?;
         let lender = !builder && !scanning && method::lender(f, &ops);
+        let mut guarded = false;
         if !scanning {
             for (step, &(op, end)) in body.steps.iter().zip(&ops) {
                 if matches!(op, Transfer::Bytes) {
@@ -426,12 +430,12 @@ impl ViewPlan {
                     )
                 })
             {
-                borrowed::verify(f, &body.steps, &ops, plan)?;
+                guarded = borrowed::verify(f, &body.steps, &ops, plan)?;
             }
         }
         // A join may forget a scalar fact. It must never forget an owner,
         // confuse two origins or combine dropped and live slots.
-        let copies = if !scanning && plan.returns_integer() {
+        let copies = if !scanning && (plan.returns_integer() || guarded) {
             copy_destinations(&body, &ops)
         } else {
             0
@@ -465,6 +469,15 @@ impl ViewPlan {
             let (op, end) = ops[index];
             let mut row = rows[index]?;
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
+            // A conditional alias is strictly a retirement obligation.
+            // No later operand may rely on its existence on either edge.
+            if guarded
+                && row.iter().enumerate().any(|(slot, fact)| {
+                    matches!(fact, Fact::OptionalView(_)) && step.operand(Reg(slot as u16))
+                })
+            {
+                return None;
+            }
             if plan.length_only {
                 borrowed::disjoint(module, step, op, &row)?;
             }
@@ -506,6 +519,46 @@ impl ViewPlan {
                         return None;
                     }
                     Fact::Unknown
+                }
+                // Keep the guarded language closed before the permissive
+                // disjoint fallbacks. A false clone hint, even on a cold
+                // edge, must never degrade into Unknown and be forgotten.
+                Transfer::CloneByte if guarded => {
+                    if read(0)? != Fact::ProjectedByte {
+                        return None;
+                    }
+                    Fact::ProjectedByte
+                }
+                Transfer::Branch if guarded && read(0)? != Fact::Bool => return None,
+                Transfer::Return
+                    if guarded
+                        && !matches!(
+                            read(0)?,
+                            Fact::Bool | Fact::Int | Fact::ProjectedByte | Fact::DisjointResult
+                        ) =>
+                {
+                    return None;
+                }
+                Transfer::Direct(target) if guarded => {
+                    let args = step.args?;
+                    if args.count != 1
+                        || *row.get(usize::from(args.start.0))? != Fact::ProjectedByte
+                    {
+                        return None;
+                    }
+                    borrowed::byte_predicate(module, target)?;
+                    // Only the scalar byte crossed the ABI. The result is
+                    // opaque until the existing dynamic return-tag check.
+                    Fact::DisjointResult
+                }
+                Transfer::Generic(_)
+                    if guarded && {
+                        let args = step.args?;
+                        args.count != 1
+                            || !matches!(row.get(usize::from(args.start.0))?, Fact::View(_))
+                    } =>
+                {
+                    return None;
                 }
                 Transfer::Direct(target) => {
                     readers.call(module, frame, plan, target, step, end, &row)?
@@ -654,7 +707,11 @@ impl ViewPlan {
                     Fact::Int
                 }
                 Transfer::Index if matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int => {
-                    Fact::Int
+                    if guarded {
+                        Fact::ProjectedByte
+                    } else {
+                        Fact::Int
+                    }
                 }
                 Transfer::Rethrow if !scanning && plan.arguments.is_some() => continue,
                 Transfer::DropText
@@ -823,11 +880,7 @@ impl ViewPlan {
 // can only lend it at a dynamically guarded receiver call. A projection
 // may copy it once into a fixed argument slot, never into another object.
 // The builder graph poisons all exits reachable from a blocked instruction.
-fn confined_receiver(
-    body: &Body<'_>,
-    ops: &[(Transfer, u16)],
-    builder: bool,
-) -> Maybe<Maybe<u16>> {
+fn confined_receiver(body: &Body<'_>, ops: &[(Transfer, u16)], builder: bool) -> Maybe<Maybe<u16>> {
     let root = Reg(0);
     let mut forwarded = None;
     for (step, (op, _)) in body.steps.iter().zip(ops) {
@@ -842,8 +895,10 @@ fn confined_receiver(
         }
         match op {
             Transfer::Bytes | Transfer::Length => {}
-            Transfer::Method if builder && step.receiver == Some(root)
-                && (step.args?.count == 0 || step.args?.start != root) => {}
+            Transfer::Method
+                if builder
+                    && step.receiver == Some(root)
+                    && (step.args?.count == 0 || step.args?.start != root) => {}
             Transfer::Copy if !builder && forwarded.is_none() => forwarded = Some(step.writes?),
             _ => return None,
         }
@@ -854,8 +909,10 @@ fn confined_receiver(
     let mut call = None;
     for (step, (op, end)) in body.steps.iter().zip(ops) {
         if step.operand(alias) {
-            if !matches!(op, Transfer::Direct(_)) || call.is_some()
-                || step.args?.count != 5 || step.args?.start.0.checked_add(2)? != alias.0
+            if !matches!(op, Transfer::Direct(_))
+                || call.is_some()
+                || step.args?.count != 5
+                || step.args?.start.0.checked_add(2)? != alias.0
             {
                 return None;
             }
