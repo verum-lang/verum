@@ -115,6 +115,8 @@ fn next(code: &[u8], pc: &mut usize) -> Maybe<I> {
         Opcode::LoadI
         | Opcode::LoadF
         | Opcode::LoadK
+        | Opcode::NegF
+        | Opcode::AbsF
         | Opcode::Mov
         | Opcode::ListPush
         | Opcode::LtI
@@ -148,32 +150,55 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
     let frame = state.call_stack.current()?;
     let code = state.current_bytecode()?;
     let mut pc = frame.pc as usize;
-    let mut writes = [(Reg(0), None); WIDTH];
+    // Only a literal integer zero can establish the counter. A float
+    // definition can feed a unary operation without dereferencing a slot.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scalar {
+        Zero,
+        Float,
+        Other,
+    }
+    let mut writes = [(Reg(0), Scalar::Other); WIDTH];
     let plain = |r: Reg| r != list && r.0 < frame.reg_count;
     for index in 0..WIDTH {
         let prior = &writes[..index];
         let written = |r| prior.iter().rev().find(|(dst, _)| *dst == r);
-        let scalar = |r| {
-            plain(r)
-                && (written(r).is_some() || {
-                    let value = state.get_reg(r);
-                    value.is_inline_int() || value.is_float() || value.is_bool()
-                })
-        };
-        let head = pc;
-        let (dst, literal) = match next(code, &mut pc)? {
-            I::LoadI { dst, value } => (dst, Some(value)),
-            I::LoadF { dst, .. } => (dst, None),
-            I::LoadK { dst, const_id }
-                if !matches!(state.literal_cache.get(const_id as usize), Some(Some(_)))
-                    && matches!(
-                        state.module.get_constant(ConstId(const_id))?,
-                        Constant::Float(_) | Constant::Int(_)
-                    ) =>
-            {
-                (dst, None)
+        let fact = |r| {
+            if !plain(r) {
+                return None;
             }
-            I::Mov { dst, src } | I::CloneTyped { dst, src, .. } if scalar(src) => (dst, None),
+            if let Some(&(_, kind)) = written(r) {
+                return Some(kind);
+            }
+            let value = state.get_reg(r);
+            if value.is_float() {
+                Some(Scalar::Float)
+            } else {
+                (value.is_inline_int() || value.is_bool()).then_some(Scalar::Other)
+            }
+        };
+        let scalar = |r| fact(r).is_some();
+        let head = pc;
+        let (dst, kind) = match next(code, &mut pc)? {
+            I::LoadI { dst, value: 0 } => (dst, Scalar::Zero),
+            I::LoadI { dst, .. } => (dst, Scalar::Other),
+            I::LoadF { dst, .. } => (dst, Scalar::Float),
+            I::LoadK { dst, const_id }
+                if !matches!(state.literal_cache.get(const_id as usize), Some(Some(_))) =>
+            {
+                match state.module.get_constant(ConstId(const_id))? {
+                    Constant::Float(_) => (dst, Scalar::Float),
+                    Constant::Int(_) => (dst, Scalar::Other),
+                    _ => return None,
+                }
+            }
+            // NegF carries the decoded UnaryFloatOp. Dispatch still evaluates
+            // it exactly once, before the first push can consume the receipt.
+            I::UnaryF { dst, src, .. } if fact(src) == Some(Scalar::Float) => (dst, Scalar::Float),
+            I::Mov { dst, src } | I::CloneTyped { dst, src, .. } => match fact(src)? {
+                Scalar::Float => (dst, Scalar::Float),
+                _ => (dst, Scalar::Other),
+            },
             I::ListPush { list: owner, val } if owner == list && scalar(val) => {
                 if len == cap {
                     return Some(Visit {
@@ -186,7 +211,7 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                 }
                 len += 1;
                 // No register definition at this instruction.
-                writes[index] = (list, None);
+                writes[index] = (list, Scalar::Other);
                 continue;
             }
             I::CmpI {
@@ -201,7 +226,7 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                 if !plain(limit)
                     || !plain(flag)
                     || written(limit).is_some()
-                    || written(counter)?.1 != Some(0)
+                    || written(counter)?.1 != Scalar::Zero
                     || [counter, limit].contains(&flag)
                 {
                     return None;
@@ -282,7 +307,7 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
         if !plain(dst) {
             return None;
         }
-        writes[index] = (dst, literal);
+        writes[index] = (dst, kind);
     }
     None
 }

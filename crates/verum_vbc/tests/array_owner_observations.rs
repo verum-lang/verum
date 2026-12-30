@@ -448,6 +448,272 @@ fn a_counted_float_fill_charges_the_geometric_peak_and_final_generation() {
 }
 
 #[test]
+fn unary_float_seeds_retain_capacity_and_only_release_private_replacements() {
+    use verum_vbc::{instruction::UnaryFloatOp, module::Constant};
+
+    for (op, expected) in [(UnaryFloatOp::Neg, -0.0625), (UnaryFloatOp::Sqrt, 0.25)] {
+        for exposed in [false, true] {
+            let mut module = VbcModule::new("owners".into());
+            let mut f = FunctionDescriptor::new(module.intern_string("repeat"));
+            f.id = ID;
+            f.register_count = 7;
+            f.return_type = TypeRef::Concrete(TypeId::INT);
+            let mut ops = repeat_ops(49, 0);
+            ops[2] = I::LoadK {
+                dst: Reg(4),
+                const_id: module.add_constant(Constant::Float(0.0625)).0,
+            };
+            ops[3] = I::Mov {
+                dst: Reg(2),
+                src: Reg(5),
+            };
+            ops[7] = I::CloneTyped {
+                dst: Reg(4),
+                src: Reg(2),
+                type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            };
+            ops.insert(
+                3,
+                I::UnaryF {
+                    op,
+                    dst: Reg(5),
+                    src: Reg(4),
+                },
+            );
+            if exposed {
+                // The seed is still scalar but the old backing is observable.
+                ops.insert(
+                    3,
+                    I::GetF {
+                        dst: Reg(6),
+                        obj: ARRAY,
+                        field_idx: 2,
+                    },
+                );
+            }
+            f.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+            module.add_function(f);
+            module.header.constant_pool_count = module.constants.len() as u32;
+            for (index, mut vm) in module_machines(module).into_iter().enumerate() {
+                for counted in [false, true] {
+                    vm.state.config.count_instructions = counted;
+                    let before = vm.state.heap.stats().clone();
+                    let start = vm.state.global_instruction_count;
+                    let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+                    let heap = &vm.state.heap;
+                    let backing = heap.get_object(data).unwrap();
+                    assert_eq!(backing.size() as usize, 64 * size_of::<Value>());
+                    for slot in backing
+                        .data_slice()
+                        .chunks_exact(size_of::<Value>())
+                        .take(49)
+                    {
+                        assert_eq!(slot, Value::from_f64(expected).to_bits().to_ne_bytes());
+                    }
+                    let private = index != 0 && !exposed;
+                    let stats = heap.stats();
+                    assert_eq!(stats.total_allocs - before.total_allocs, 4);
+                    assert_eq!(
+                        stats.total_frees - before.total_frees,
+                        if private { 2 } else { 0 }
+                    );
+                    assert_eq!(
+                        stats.elided_allocs - before.elided_allocs,
+                        u64::from(private && !counted)
+                    );
+                    assert_eq!(
+                        vm.state.global_instruction_count - start,
+                        304 + u64::from(exposed)
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn unary_growth_seed(constant: verum_vbc::module::Constant, dst: Reg, src: Reg) -> VbcModule {
+    let mut module = VbcModule::new("seed".into());
+    let mut f = FunctionDescriptor::new(module.intern_string("fill"));
+    f.id = ID;
+    f.register_count = 6;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut ops = repeat_ops(49, 0);
+    let index = module.add_constant(constant).0;
+    assert_eq!(index, 0);
+    ops[2] = I::LoadK {
+        dst: Reg(4),
+        const_id: index,
+    };
+    ops[3] = I::UnaryF {
+        op: verum_vbc::instruction::UnaryFloatOp::Neg,
+        dst,
+        src,
+    };
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    // The older float definition must not survive a write to the same register.
+    ops.insert(
+        2,
+        I::LoadF {
+            dst: Reg(4),
+            value: 0.5,
+        },
+    );
+    f.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+    module.add_function(f);
+    module.header.function_table_count = 1;
+    module.header.constant_pool_count = module.constants.len() as u32;
+    module
+}
+
+#[test]
+fn integer_and_shadowed_literals_do_not_certify_a_float_prefix() {
+    use verum_vbc::module::Constant;
+    // Ordinary UnaryF widens an integer. A NewList proof cannot infer
+    // a float source from the result tag, a prior definition or the pool alone.
+    for (constant, cached, expected) in [
+        (Constant::Int(7), None, -7.0),
+        (Constant::Float(0.0625), Some(Value::from_i64(9)), -9.0),
+    ] {
+        for mut vm in module_machines(unary_growth_seed(constant, Reg(2), Reg(4))) {
+            vm.state.literal_cache.resize(1, None);
+            vm.state.literal_cache[0] = cached;
+            let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+            let backing = vm.state.heap.get_object(data).unwrap();
+            assert_eq!(backing.size() as usize, 64 * size_of::<Value>());
+            for slot in backing
+                .data_slice()
+                .chunks_exact(size_of::<Value>())
+                .take(49)
+            {
+                assert_eq!(slot, Value::from_f64(expected).bits().to_ne_bytes());
+            }
+            let stats = vm.state.heap.stats();
+            assert_eq!(
+                (stats.total_allocs, stats.total_frees, stats.elided_allocs),
+                (4, 0, 0)
+            );
+            assert_eq!(vm.state.global_instruction_count, 304);
+        }
+    }
+}
+
+#[test]
+fn unary_growth_stops_on_a_cached_reference_outside_the_live_frame() {
+    let module = unary_growth_seed(verum_vbc::module::Constant::Float(0.0625), Reg(2), Reg(4));
+    for mut vm in module_machines(module) {
+        let outside = Value::cbgr_regref(6, 1, false);
+        vm.state.literal_cache.resize(1, None);
+        vm.state.literal_cache[0] = Some(outside);
+        assert!(
+            matches!(vm.execute_function(ID), Err(InterpreterError::InvalidOperand { message })
+            if message == "reference is outside its register scope")
+        );
+        assert_eq!(vm.state.global_instruction_count, 5);
+        assert_eq!(vm.state.get_reg(Reg(4)).bits(), outside.bits());
+        let backing = observe_backing(&vm, 0);
+        assert_contents(&vm, backing, 16, 0);
+        let stats = vm.state.heap.stats();
+        assert_eq!(
+            (stats.total_allocs, stats.total_frees, stats.elided_allocs),
+            (2, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn unary_growth_refuses_bad_frame_operands_at_image_admission() {
+    use verum_vbc::{VbcError, module::Constant};
+    for (dst, src) in [(Reg(6), Reg(4)), (Reg(2), Reg(6))] {
+        let module = unary_growth_seed(Constant::Float(0.0625), dst, src);
+        let wire = serialize_module(&module).unwrap();
+        for result in [
+            InterpreterImage::from_linked(module.into()),
+            InterpreterImage::decode(&wire),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VbcError::RegisterOutOfBounds { reg: 6, max: 6, .. })
+            ));
+        }
+    }
+}
+
+fn raw_abs_seed() -> (VbcModule, usize) {
+    let mut m = VbcModule::new("abs".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("fill"));
+    f.id = ID;
+    f.register_count = 6;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut ops = repeat_ops(49, 0);
+    ops[2] = I::LoadF {
+        dst: Reg(4),
+        value: -0.0625,
+    };
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    // Replace the seed Mov before the loop. Encoding UnaryF::Abs would
+    // exercise NegF + selector instead of the standalone two-register form.
+    encode_instructions_with_fixup(&ops.as_slice()[..3], &mut m.bytecode);
+    let at = m.bytecode.len();
+    m.bytecode
+        .extend_from_slice(&[verum_vbc::Opcode::AbsF.to_byte(), 2, 4]);
+    encode_instructions_with_fixup(&ops.as_slice()[4..], &mut m.bytecode);
+    f.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    (m, at)
+}
+
+#[test]
+fn standalone_absf_preserves_the_seed_and_growth_accounting() {
+    for (index, mut vm) in module_machines(raw_abs_seed().0).into_iter().enumerate() {
+        vm.state.config.count_instructions = false;
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        let heap = &vm.state.heap;
+        let backing = heap.get_object(data).unwrap();
+        assert_eq!(backing.size() as usize, 64 * size_of::<Value>());
+        for slot in backing
+            .data_slice()
+            .chunks_exact(size_of::<Value>())
+            .take(49)
+        {
+            assert_eq!(slot, Value::from_f64(0.0625).bits().to_ne_bytes());
+        }
+        let s = heap.stats();
+        assert_eq!(
+            (s.total_allocs, s.total_frees, s.elided_allocs),
+            if index == 0 { (4, 0, 0) } else { (4, 2, 1) }
+        );
+        assert_eq!(vm.state.global_instruction_count, 303);
+    }
+}
+
+#[test]
+fn truncated_standalone_absf_is_rejected_before_execution() {
+    use verum_vbc::VbcError;
+    let (mut m, at) = raw_abs_seed();
+    m.bytecode.truncate(at + 2); // opcode and destination only
+    m.get_function_mut(ID).unwrap().bytecode_length = (at + 2) as u32;
+    let wire = serialize_module(&m).unwrap();
+    for result in [
+        InterpreterImage::from_linked(m.into()),
+        InterpreterImage::decode(&wire),
+    ] {
+        assert!(matches!(
+            result,
+            Err(VbcError::InvalidInstructionEncoding { offset, .. }) if offset == at
+        ));
+    }
+}
+
+#[test]
 fn a_changing_seed_still_requires_every_push() {
     let mut ops = repeat_ops(49, 0);
     ops[7] = I::CloneTyped {
