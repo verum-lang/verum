@@ -7,25 +7,29 @@ use crate::{
     module::VbcModule,
 };
 
+// Keep both steps on the declared Iterator path, including the control.
+// Use a real method receiver before the first loop. Text.trim lowers to
+// TextExtended and no longer leaves a CallM receiver in the window.
 const SOURCE: &str = r#"module caller;
+    mount core.base.iterator.Range;
     fn observe(left: Int, right: Int) -> Int { left + right }
     fn nested() -> Int {
-        let word = "  abc  ".trim();
-        for i in 0..3 {
-            for j in i..4 { observe(i, j); }
+        let word = "abc".reverse();
+        for i in (Range { current: 0, end: 3, inclusive: false }) {
+            for j in (Range { current: i, end: 4, inclusive: false }) { observe(i, j); }
         }
         0
     }
     fn plain() -> Int {
-        for i in 0..3 {
-            for j in i..4 { observe(i, j); }
+        for i in (Range { current: 0, end: 3, inclusive: false }) {
+            for j in (Range { current: i, end: 4, inclusive: false }) { observe(i, j); }
         }
         0
     }
     fn sequential() -> Int {
-        let word = "  abc  ".trim();
-        for i in 0..3 { observe(i, i); }
-        for j in 0..4 { observe(j, j); }
+        let word = "abc".reverse();
+        for i in (Range { current: 0, end: 3, inclusive: false }) { observe(i, i); }
+        for j in (Range { current: 0, end: 4, inclusive: false }) { observe(j, j); }
         0
     }
 "#;

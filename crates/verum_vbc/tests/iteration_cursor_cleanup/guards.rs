@@ -20,12 +20,20 @@ mod step_ownership;
 
 fn compile_walk(source_map: bool) -> (VbcCodegen, VbcModule) {
     // The consumer sorts before its callees in the canonical writer.
+    // Explicit records exercise the protocol even when Int range syntax
+    // lowers to a counter loop. Only issued uses the factory.
     let source = r#"module caller;
-        mount core.base.iterator.range;
-        fn walk() -> Int { for i in 1..1 { return 7; } 0 }
+        mount core.base.iterator.{Range, range};
+        fn walk() -> Int {
+            for i in (Range { current: 1, end: 1, inclusive: false }) { return 7; }
+            0
+        }
         fn issued() -> Int { for i in range(1, 3) { return i; } 0 }
-        fn delayed() { defer { for j in 1..1 {} } }
-        fn shifted() { let offset = 1; defer { for j in 1..1 {} } }
+        fn delayed() { defer { for j in (Range { current: 1, end: 1, inclusive: false }) {} } }
+        fn shifted() {
+            let offset = 1;
+            defer { for j in (Range { current: 1, end: 1, inclusive: false }) {} }
+        }
     "#;
     compile_source(source, source_map)
 }
