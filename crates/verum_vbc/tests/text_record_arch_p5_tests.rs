@@ -343,6 +343,81 @@ fn len_opcode_reads_record_field() {
 }
 
 #[test]
+fn unbound_text_methods_use_checked_whitespace_and_byte_indices() {
+    for (method, input, expected) in [
+        ("trim", " \u{3000}x\u{3000} ", "\u{3000}x"),
+        ("trim_start", "\u{000b}x", "\u{000b}x"),
+        ("trim_end", "\0x\u{0085}", "\0x"),
+    ] {
+        let module = create_module_two_phase(&[input], |m| {
+            vec![
+                Instruction::LoadK { dst: Reg(0), const_id: 0 },
+                Instruction::CallM {
+                    dst: Reg(1),
+                    receiver: Reg(0),
+                    method_id: m.intern_string(method).0,
+                    args: RegRange::new(Reg(0), 0),
+                },
+                Instruction::Ret { value: Reg(1) },
+            ]
+        });
+        let mut vm = Interpreter::new(module);
+        let value = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(vm.read_text(value).as_deref(), Some(expected), "{method}");
+    }
+    for (method, input, start, end, why) in [
+        ("slice", "abc", 0, 4, "slice end out of bounds"),
+        ("substring", "猫", 1, 3, "slice start not on UTF-8 boundary"),
+        ("slice", "猫", 0, 1, "slice end not on UTF-8 boundary"),
+    ] {
+        let module = create_module_two_phase(&[input], |m| {
+            vec![
+                Instruction::LoadK { dst: Reg(0), const_id: 0 },
+                Instruction::LoadI { dst: Reg(1), value: start },
+                Instruction::LoadI { dst: Reg(2), value: end },
+                Instruction::CallM {
+                    dst: Reg(3),
+                    receiver: Reg(0),
+                    method_id: m.intern_string(method).0,
+                    args: RegRange::new(Reg(1), 2),
+                },
+                Instruction::Ret { value: Reg(3) },
+            ]
+        });
+        let err = Interpreter::new(module).execute_function(FunctionId(0)).unwrap_err();
+        assert!(err.to_string().contains(why), "{method}: {err}");
+    }
+}
+
+#[test]
+fn unbound_text_affixes_compare_all_bytes_through_borrowed_operands() {
+    for (method, input, arg, expected) in [
+        ("starts_with", "a\0猫xyz", "a\0猫", true),
+        ("starts_with", "a\0猫xyz", "a\0犬", false),
+        ("ends_with", "a\0猫xyz", "\0猫xyz", true),
+        ("ends_with", "a\0猫xyz", "\0犬xyz", false),
+        ("ends_with", "猫", "", true),
+    ] {
+        let module = create_module_two_phase(&[input, arg], |m| {
+            vec![
+                Instruction::LoadK { dst: Reg(0), const_id: 0 },
+                Instruction::LoadK { dst: Reg(1), const_id: 1 },
+                Instruction::Ref { dst: Reg(2), src: Reg(1) },
+                Instruction::CallM {
+                    dst: Reg(3),
+                    receiver: Reg(0),
+                    method_id: m.intern_string(method).0,
+                    args: RegRange::new(Reg(2), 1),
+                },
+                Instruction::Ret { value: Reg(3) },
+            ]
+        });
+        let result = Interpreter::new(module).execute_function(FunctionId(0)).unwrap();
+        assert_eq!(result.try_as_bool(), Some(expected), "{method} {input:?} {arg:?}");
+    }
+}
+
+#[test]
 fn text_queries_measure_the_stored_bytes_of_each_representation() {
     for text in ["", "a\0é", "Верум 🧮"] {
         for byte_view in [false, true] {

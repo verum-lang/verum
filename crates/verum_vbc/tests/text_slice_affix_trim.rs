@@ -190,6 +190,10 @@ fn text_slice_affix_trim_direct_and_first_class_roundtrip() {
         ("abc", 4, 4, "start out of bounds"),
         ("abc", 2, 1, "end out of bounds"),
         ("abc", 0, 4, "end out of bounds"),
+        // A 32-bit host must reject the full Int before narrowing to a byte index.
+        ("abc", 1_i64 << 32, 1_i64 << 32, "start out of bounds"),
+        ("abc", 0, (1_i64 << 32) + 1, "end out of bounds"),
+        ("abc", 2, (1_i64 << 32) + 1, "end out of bounds"),
     ] {
         let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
         let tv = vm.alloc_string(text).unwrap();

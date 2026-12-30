@@ -960,7 +960,6 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
         Entry::PriorLoan,
         Entry::ColdExport,
         Entry::SkippedWitness,
-        Entry::HiddenArgument,
     ] {
         let observations = [false, true].map(|verified| {
             let mut vm = fixture(Mode::Entry(case), verified);
@@ -986,6 +985,31 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
         ));
         assert_eq!(actual, (steps, allocs, frees + extra), "{case:?}");
     }
+}
+
+#[test]
+fn undeclared_prefix_operand_cannot_be_consumed_or_prove_last_use() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    // The fixture keeps a valid string in args.start, but declares zero
+    // arguments. Neither dispatch path may read it or release the backing.
+    let observed = [false, true].map(|verified| {
+        let mut vm = fixture(Mode::Entry(Entry::HiddenArgument), verified);
+        let before = vm.state.heap.stats().clone();
+        let error = vm.execute_function(FunctionId(0)).unwrap_err();
+        assert!(
+            matches!(&error, InterpreterError::Panic { message }
+                if message.contains("method 'starts_with' not found")),
+            "{error:?}",
+        );
+        let after = vm.state.heap.stats();
+        (
+            vm.state.global_instruction_count,
+            after.total_allocs - before.total_allocs,
+            after.total_frees - before.total_frees,
+        )
+    });
+    assert_eq!(observed[0], observed[1]);
 }
 
 #[test]

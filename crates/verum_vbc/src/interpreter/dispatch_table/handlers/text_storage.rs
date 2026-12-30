@@ -303,18 +303,16 @@ pub(super) fn slice_checked(
         .ok_or_else(|| invalid("Text slice end must be an Int"))?;
     let bytes = source.as_slice();
     let len = bytes.len();
-    if start < 0 || (start as usize) > len {
+    let Some(s) = usize::try_from(start).ok().filter(|&n| n <= len) else {
         return Err(InterpreterError::Panic {
             message: "slice start out of bounds".into(),
         });
-    }
-    let s = start as usize;
-    if end < start || (end as usize) > len {
+    };
+    let Some(e) = usize::try_from(end).ok().filter(|&n| s <= n && n <= len) else {
         return Err(InterpreterError::Panic {
             message: "slice end out of bounds".into(),
         });
-    }
-    let e = end as usize;
+    };
     if s != 0 && s != len && (bytes[s] & 0xC0) == 0x80 {
         return Err(InterpreterError::Panic {
             message: "slice start not on UTF-8 boundary".into(),

@@ -10040,6 +10040,64 @@ fn dispatch_primitive_method(
                 _ => Value::from_i64(capacity as i64),
             }));
         }
+        // Unbound CallM must observe the same byte bounds and whitespace
+        // policy as the checked Text opcodes. Byte views have their own slice.
+        match (method, args.count) {
+            ("starts_with" | "ends_with", 1) => {
+                let arg = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(args.start))?
+                    .into_record(state)?.value;
+                let prefix = method == "starts_with";
+                // The byte-view compatibility path compares decoded text.
+                // Canonical Text borrows both operands without materializing
+                // either one as an owned host string.
+                let found = if heap::value_as_byte_slice(receiver).is_some()
+                    || (arg.is_regular_ptr() && state.heap.contains(arg.as_ptr())
+                        && heap::value_as_byte_slice(&arg).is_some())
+                {
+                    let text = extract_string(receiver, state);
+                    let affix = extract_string(&arg, state);
+                    if prefix { text.starts_with(&*affix) } else { text.ends_with(&*affix) }
+                } else if prefix {
+                    super::text_storage::has_prefix(state, *receiver, arg)?
+                } else {
+                    super::text_storage::has_suffix(state, *receiver, arg)?
+                };
+                if prefix {
+                    super::memory_collections::Locals::selected_detach_operands(
+                        state, *receiver, *args, 1,
+                    );
+                }
+                return Ok(Some(Value::from_bool(found)));
+            }
+            ("slice" | "substring", 2) => {
+                if heap::value_as_byte_slice(receiver).is_some() {
+                    return Ok(None);
+                }
+                let start = state.get_reg(args.start);
+                let end = state.get_reg(Reg(args.start.0 + 1));
+                return super::text_storage::slice_checked(state, *receiver, start, end).map(Some);
+            }
+            ("trim" | "trim_start" | "trim_end", 0) => {
+                if heap::value_as_byte_slice(receiver).is_some() {
+                    return Ok(None);
+                }
+                let mode = match method {
+                    "trim_start" => 1,
+                    "trim_end" => 2,
+                    _ => 0,
+                };
+                let value = super::text_storage::trim_checked(state, *receiver, Value::from_i64(mode))?;
+                if mode == 0 {
+                    super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 0);
+                }
+                return Ok(Some(value));
+            }
+            // An overload with different arity must resolve normally. In
+            // particular a zero-length range does not authorize args.start.
+            ("starts_with" | "ends_with" | "slice" | "substring"
+                | "trim" | "trim_start" | "trim_end", _) => return Ok(None),
+            _ => {}
+        }
         let text = extract_string(receiver, state);
         match method {
             // Hash protocol — mirror `implement Hash for Text`
@@ -10060,23 +10118,6 @@ fn dispatch_primitive_method(
                 let arg = state.get_reg(Reg(args.start.0));
                 let needle = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text.contains(&*needle))));
-            }
-            "starts_with" => {
-                let arg = state.get_reg(Reg(args.start.0));
-                let prefix = extract_string(&arg, state);
-                super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 1);
-                return Ok(Some(Value::from_bool(text.starts_with(&*prefix))));
-            }
-            "ends_with" => {
-                let arg = state.get_reg(Reg(args.start.0));
-                let suffix = extract_string(&arg, state);
-                return Ok(Some(Value::from_bool(text.ends_with(&*suffix))));
-            }
-            "trim" => {
-                let trimmed = text.trim();
-                let value = alloc_string_value(state, trimmed)?;
-                super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 0);
-                return Ok(Some(value));
             }
             // **Parser intercepts** — closes audit §B (parse_bool false-Err)
             // and the parse_int / parse_float family that depended on
@@ -10294,14 +10335,6 @@ fn dispatch_primitive_method(
                     }
                 }
             }
-            "trim_start" => {
-                let trimmed = text.trim_start();
-                return Ok(Some(alloc_string_value(state, trimmed)?));
-            }
-            "trim_end" => {
-                let trimmed = text.trim_end();
-                return Ok(Some(alloc_string_value(state, trimmed)?));
-            }
             "to_uppercase" => {
                 let upper = text.to_uppercase();
                 return Ok(Some(alloc_string_value(state, &upper)?));
@@ -10327,41 +10360,6 @@ fn dispatch_primitive_method(
                     values.push(alloc_string_value(state, part)?);
                 }
                 return Ok(Some(alloc_list_from_values(state, values)?));
-            }
-            "substring" | "slice" => {
-                let start_idx = state.get_reg(Reg(args.start.0)).as_i64() as usize;
-                let end_idx = if args.count > 1 {
-                    state.get_reg(Reg(args.start.0 + 1)).as_i64() as usize
-                } else {
-                    text.len()
-                };
-                // Clamp indices to valid byte boundaries
-                let start_clamped = start_idx.min(text.len());
-                let end_clamped = end_idx.min(text.len());
-                if start_clamped <= end_clamped {
-                    // Find valid UTF-8 boundaries
-                    let actual_start = if text.is_char_boundary(start_clamped) {
-                        start_clamped
-                    } else {
-                        // Scan forward to next char boundary
-                        (start_clamped..=end_clamped)
-                            .find(|&i| text.is_char_boundary(i))
-                            .unwrap_or(end_clamped)
-                    };
-                    let actual_end = if text.is_char_boundary(end_clamped) {
-                        end_clamped
-                    } else {
-                        // Scan backward to previous char boundary
-                        (actual_start..=end_clamped)
-                            .rev()
-                            .find(|&i| text.is_char_boundary(i))
-                            .unwrap_or(actual_start)
-                    };
-                    let sub = &text[actual_start..actual_end];
-                    return Ok(Some(alloc_string_value(state, sub)?));
-                } else {
-                    return Ok(Some(alloc_string_value(state, "")?));
-                }
             }
             "find" => {
                 let needle_arg = state.get_reg(Reg(args.start.0));
