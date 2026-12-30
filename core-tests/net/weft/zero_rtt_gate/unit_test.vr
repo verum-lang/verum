@@ -1,0 +1,68 @@
+// =============================================================================
+// net/weft/zero_rtt_gate/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.zero_rtt_gate — ZERO_RTT_MARKER_HEADER,
+// was_via_0rtt detection, ZeroRttPolicy admission matrix, and ZeroRttGateLayer.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, zero_rtt_gate
+
+mount core.net.http.{Method, Headers};
+mount core.net.weft.handler.WeftRequest;
+mount core.net.weft.zero_rtt_gate.{
+    ZERO_RTT_MARKER_HEADER, was_via_0rtt, ZeroRttPolicy, ZeroRttGateLayer,
+};
+
+fn make_req(method: Method, headers: Headers) -> WeftRequest {
+    WeftRequest.new(method, "/items".clone(), None, headers, List.new())
+}
+
+@test
+fn test_weft_zero_rtt_gate_policies_and_marker() {
+    assert_eq(*ZERO_RTT_MARKER_HEADER, "x-weft-via-0rtt");
+
+    let empty_hdrs = Headers.new();
+    let get_plain = make_req(Method.Get, empty_hdrs);
+    assert(!was_via_0rtt(&get_plain));
+
+    let mut zero_hdrs = Headers.new();
+    zero_hdrs.set(&"x-weft-via-0rtt", &"0");
+    let get_zero = make_req(Method.Get, zero_hdrs);
+    assert(!was_via_0rtt(&get_zero));
+
+    let mut on_hdrs = Headers.new();
+    on_hdrs.set(&"x-weft-via-0rtt", &"1");
+    let get_0rtt = make_req(Method.Get, on_hdrs);
+    assert(was_via_0rtt(&get_0rtt));
+
+    let put_req = make_req(Method.Put, Headers.new());
+    let post_req = make_req(Method.Post, Headers.new());
+    let mut keyed_hdrs = Headers.new();
+    keyed_hdrs.set(&"idempotency-key", &"req-42");
+    let post_keyed = make_req(Method.Post, keyed_hdrs);
+
+    // RejectAll admits nothing.
+    assert(!ZeroRttPolicy.RejectAll.admits(&get_0rtt));
+    assert(!ZeroRttPolicy.RejectAll.admits(&post_keyed));
+
+    // SafeMethodsOnly admits GET, rejects PUT and POST.
+    assert(ZeroRttPolicy.SafeMethodsOnly.admits(&get_0rtt));
+    assert(!ZeroRttPolicy.SafeMethodsOnly.admits(&put_req));
+    assert(!ZeroRttPolicy.SafeMethodsOnly.admits(&post_req));
+
+    // IdempotentMethodsOnly admits GET and PUT, rejects POST.
+    assert(ZeroRttPolicy.IdempotentMethodsOnly.admits(&get_0rtt));
+    assert(ZeroRttPolicy.IdempotentMethodsOnly.admits(&put_req));
+    assert(!ZeroRttPolicy.IdempotentMethodsOnly.admits(&post_req));
+
+    // IdempotencyKeyed requires configured header.
+    let keyed_pol = ZeroRttPolicy.IdempotencyKeyed { header_name: "idempotency-key".clone() };
+    assert(!keyed_pol.admits(&post_req));
+    assert(keyed_pol.admits(&post_keyed));
+
+    // Layer builders construct cleanly.
+    let _def = ZeroRttGateLayer.new();
+    let _custom = ZeroRttGateLayer.with_policy(ZeroRttPolicy.RejectAll).with_reject_status(503_u16);
+}

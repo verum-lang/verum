@@ -1,0 +1,35 @@
+// =============================================================================
+// math/number_theory/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.number_theory — Peano Nat arithmetic (from_int,
+// to_int, plus, times, pred, clone) and integer divides predicate.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, number_theory
+
+mount core.math.number_theory.{Nat, divides};
+
+@test
+fn test_math_number_theory_peano_nat_and_divides() {
+    let n0 = Nat.from_int(0);
+    let n3 = Nat.from_int(3);
+    let n4 = Nat.from_int(4);
+    assert_eq(n0.to_int(), 0);
+    assert_eq(n3.to_int(), 3);
+    assert_eq(n4.to_int(), 4);
+
+    assert_eq(n3.plus(&n4).to_int(), 7);
+    assert_eq(n3.times(&n4).to_int(), 12);
+    assert_eq(n0.times(&n4).to_int(), 0);
+    assert_eq(n0.pred().to_int(), 0);
+    assert_eq(n4.pred().to_int(), 3);
+    assert_eq(n4.clone().to_int(), 4);
+
+    assert(divides(3, 12));
+    assert(!divides(5, 12));
+    assert(divides(7, 0));
+    assert(divides(0, 0));
+    assert(!divides(0, 5));
+}

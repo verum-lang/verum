@@ -1,0 +1,47 @@
+// =============================================================================
+// net/weft/rpc/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.rpc — Connect/gRPC RpcStatus 17-code table
+// (to_code, to_http_status, name, Eq) and RpcError JSON envelope rendering.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, rpc
+
+mount core.net.weft.rpc.{RpcStatus, RpcError};
+
+@test
+fn test_weft_rpc_status_codes_and_error_envelope() {
+    assert_eq(RpcStatus.Ok.to_code(), 0);
+    assert_eq(RpcStatus.Ok.to_http_status(), 200);
+    assert_eq(RpcStatus.Ok.name(), "ok");
+
+    assert_eq(RpcStatus.Cancelled.to_code(), 1);
+    assert_eq(RpcStatus.Cancelled.to_http_status(), 408);
+    assert_eq(RpcStatus.Cancelled.name(), "canceled");
+
+    assert_eq(RpcStatus.InvalidArgument.to_code(), 3);
+    assert_eq(RpcStatus.InvalidArgument.to_http_status(), 400);
+    assert_eq(RpcStatus.DeadlineExceeded.to_http_status(), 504);
+    assert_eq(RpcStatus.NotFound.to_code(), 5);
+    assert_eq(RpcStatus.NotFound.to_http_status(), 404);
+    assert_eq(RpcStatus.AlreadyExists.to_http_status(), 409);
+    assert_eq(RpcStatus.PermissionDenied.to_http_status(), 403);
+    assert_eq(RpcStatus.ResourceExhausted.to_http_status(), 429);
+    assert_eq(RpcStatus.Unimplemented.to_http_status(), 501);
+    assert_eq(RpcStatus.Unavailable.to_http_status(), 503);
+    assert_eq(RpcStatus.Unauthenticated.to_code(), 16);
+    assert_eq(RpcStatus.Unauthenticated.to_http_status(), 401);
+    assert_eq(RpcStatus.Unauthenticated.name(), "unauthenticated");
+
+    assert_eq(RpcStatus.Internal, RpcStatus.Internal);
+    assert(RpcStatus.Internal != RpcStatus.Unknown);
+
+    let err = RpcError.new(RpcStatus.NotFound, "user missing".clone())
+        .with_details_json("[]".clone());
+    let json = err.to_json_envelope();
+    assert(json.contains("\"code\":\"not_found\""));
+    assert(json.contains("user missing"));
+    assert(json.contains("\"details\":[]"));
+}

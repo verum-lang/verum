@@ -1,0 +1,36 @@
+// =============================================================================
+// math/calculus/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.calculus — finite-difference derivatives (forward,
+// backward, central, 2nd-order, 5-point stencil, automatic optimal_h, and
+// Richardson extrapolation) verified on f(x) = x^3.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, calculus
+
+mount core.math.elementary.abs;
+mount core.math.calculus.{
+    diff_forward, diff_backward, diff_central, diff2_central,
+    diff_central_5pt, optimal_h, derivative, richardson,
+};
+
+fn cube(x: Float) -> Float { x * x * x }
+
+fn approx(a: Float, b: Float, tol: Float) -> Bool {
+    abs(a - b) <= tol
+}
+
+@test
+fn test_math_calculus_numerical_derivatives_on_cube() {
+    // At x = 2.0: f(x) = x^3, f'(2) = 12.0, f''(2) = 12.0
+    assert(approx(diff_forward(cube, 2.0, 1e-5), 12.0, 1e-3));
+    assert(approx(diff_backward(cube, 2.0, 1e-5), 12.0, 1e-3));
+    assert(approx(diff_central(cube, 2.0, 1e-4), 12.0, 1e-7));
+    assert(approx(diff2_central(cube, 2.0, 1e-3), 12.0, 1e-5));
+    assert(approx(diff_central_5pt(cube, 2.0, 1e-2), 12.0, 1e-10));
+    assert(optimal_h(2.0) > 0.0);
+    assert(approx(derivative(cube, 2.0), 12.0, 1e-6));
+    assert(approx(richardson(cube, 2.0, 0.1, 4_usize), 12.0, 1e-10));
+}

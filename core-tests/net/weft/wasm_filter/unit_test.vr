@@ -1,0 +1,24 @@
+// =============================================================================
+// net/weft/wasm_filter/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.wasm_filter — WasmCapabilities and
+// WasmFilterConfig builder defaults and quota overrides.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, wasm_filter
+
+mount core.net.weft.wasm_filter.{WasmCapabilities, WasmFilterConfig};
+
+@test
+fn test_weft_wasm_filter_config_and_capabilities() {
+    let denied = WasmCapabilities.deny_all();
+    let _denied_copy = denied.clone();
+    let def_caps = WasmCapabilities.default();
+    let _caps_copy = def_caps.clone();
+
+    let _cfg = WasmFilterConfig.default()
+        .with_cpu_quota_ms(20)
+        .with_memory_bytes(16 * 1024 * 1024);
+}

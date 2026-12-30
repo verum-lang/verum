@@ -1,0 +1,58 @@
+// =============================================================================
+// net/weft/response_ext/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.response_ext — resp_status, resp_ok, resp_text,
+// resp_json, resp_not_found, resp_bad_request, resp_internal_error,
+// resp_with_header, resp_with_body_text, and resp_with_body_bytes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, response_ext
+
+mount core.net.http.StatusCode;
+mount core.net.weft.response_ext.{
+    resp_status, resp_ok, resp_text, resp_json, resp_not_found,
+    resp_bad_request, resp_internal_error, resp_with_header,
+    resp_with_body_text, resp_with_body_bytes,
+};
+
+@test
+fn test_weft_response_ext_builders() {
+    assert_eq(resp_status(StatusCode.new(202)).status_code().code(), 202);
+    assert_eq(resp_ok().status_code().code(), 200);
+    assert_eq(resp_not_found().status_code().code(), 404);
+    assert_eq(resp_bad_request().status_code().code(), 400);
+    assert_eq(resp_internal_error().status_code().code(), 500);
+
+    let r_txt = resp_text("hello".clone());
+    assert_eq(r_txt.status_code().code(), 200);
+    assert_eq(r_txt.body_text(), "hello");
+    assert_eq(r_txt.content_length(), Some(5));
+    match r_txt.content_type() {
+        Some(ct) => assert_eq(ct.clone(), "text/plain; charset=utf-8"),
+        None => panic("expected text/plain content-type"),
+    }
+
+    let r_json = resp_json("{\"ok\":true}".clone());
+    assert_eq(r_json.status_code().code(), 200);
+    assert_eq(r_json.content_length(), Some(11));
+    match r_json.content_type() {
+        Some(ct) => assert_eq(ct.clone(), "application/json"),
+        None => panic("expected application/json content-type"),
+    }
+
+    // resp_with_body_text preserves existing content-type header while updating length.
+    let custom = resp_with_header(resp_ok(), &"content-type".clone(), &"text/csv".clone());
+    let custom_body = resp_with_body_text(custom, "a,b".clone());
+    assert_eq(custom_body.content_length(), Some(3));
+    match custom_body.content_type() {
+        Some(ct) => assert_eq(ct.clone(), "text/csv"),
+        None => panic("expected preserved text/csv content-type"),
+    }
+
+    let raw: List<Byte> = [0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8];
+    let r_bin = resp_with_body_bytes(resp_ok(), raw);
+    assert_eq(r_bin.content_length(), Some(4));
+    assert_eq(r_bin.body_bytes().len(), 4);
+}

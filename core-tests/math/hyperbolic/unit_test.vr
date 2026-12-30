@@ -1,0 +1,43 @@
+// =============================================================================
+// math/hyperbolic/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.hyperbolic — sinh, cosh, symmetry, Taylor &
+// general branches, and the hyperbolic identity cosh^2(x) - sinh^2(x) = 1.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, hyperbolic
+
+mount core.math.elementary.abs;
+mount core.math.hyperbolic.{sinh, cosh};
+
+fn approx(a: Float, b: Float, tol: Float) -> Bool {
+    abs(a - b) <= tol
+}
+
+@test
+fn test_math_hyperbolic_sinh_cosh_identities() {
+    assert(approx(sinh(0.0), 0.0, 1e-12));
+    assert(approx(cosh(0.0), 1.0, 1e-12));
+
+    // Small-argument Taylor branch.
+    let s_small = sinh(1e-12);
+    let c_small = cosh(1e-12);
+    assert(approx(s_small, 1e-12, 1e-24));
+    assert(c_small >= 1.0);
+
+    // Medium Taylor branch (|x| < 0.5).
+    let s_med = sinh(0.25);
+    let c_med = cosh(0.25);
+    assert(approx(c_med * c_med - s_med * s_med, 1.0, 1e-8));
+    assert(approx(sinh(-0.25), -s_med, 1e-12));
+    assert(approx(cosh(-0.25), c_med, 1e-12));
+
+    // General branch (0.5 <= |x| <= 20).
+    let s1 = sinh(1.5);
+    let c1 = cosh(1.5);
+    assert(approx(c1 * c1 - s1 * s1, 1.0, 1e-8));
+    assert(approx(sinh(-1.5), -s1, 1e-12));
+    assert(approx(cosh(-1.5), c1, 1e-12));
+}

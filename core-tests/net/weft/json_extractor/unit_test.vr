@@ -1,0 +1,41 @@
+// =============================================================================
+// net/weft/json_extractor/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.json_extractor — JsonExtractError variants,
+// equality, Display, and HTTP status-code responses across all extractor gates.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, json_extractor
+
+mount core.net.weft.json_extractor.JsonExtractError;
+
+@test
+fn test_weft_json_extract_error_responses_and_equality() {
+    let e_missing = JsonExtractError.MissingContentType;
+    assert_eq(e_missing, JsonExtractError.MissingContentType);
+    assert(!f"{e_missing}".is_empty());
+    assert_eq(e_missing.into_response().status_code().code(), 415);
+
+    let e_wrong = JsonExtractError.WrongContentType { actual: "text/plain".clone() };
+    assert_eq(e_wrong.into_response().status_code().code(), 415);
+
+    let e_large = JsonExtractError.PayloadTooLarge { len: 2048, cap: 1024 };
+    assert_eq(e_large.into_response().status_code().code(), 413);
+
+    let e_utf8 = JsonExtractError.InvalidUtf8 { offset: 12 };
+    assert_eq(e_utf8.into_response().status_code().code(), 400);
+
+    let e_shape = JsonExtractError.ShapeMismatch {
+        reason: "expected object".clone(),
+        path: "$.user".clone(),
+    };
+    assert_eq(e_shape.into_response().status_code().code(), 400);
+
+    let e_ref = JsonExtractError.RefinementViolation {
+        reason: "age must be >= 0".clone(),
+        path: "$.age".clone(),
+    };
+    assert_eq(e_ref.into_response().status_code().code(), 422);
+}

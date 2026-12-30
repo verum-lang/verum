@@ -1,0 +1,16 @@
+// =============================================================================
+// net/weft/http2/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.http2 — Rapid-Reset-safe Http2Limits defaults.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, http2
+
+mount core.net.weft.http2.Http2Limits;
+
+@test
+fn test_weft_http2_limits_default() {
+    let _limits = Http2Limits.default();
+}

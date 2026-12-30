@@ -1,0 +1,39 @@
+// =============================================================================
+// math/special/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.special — Lanczos gamma(n) = (n-1)!, reflection
+// formula gamma(0.5) = sqrt(pi), gamma_positive, and lgamma consistency.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, special
+
+mount core.math.constants.PI;
+mount core.math.elementary.{abs, sqrt, log};
+mount core.math.special.{gamma, gamma_positive, lgamma};
+
+fn approx(a: Float, b: Float, tol: Float) -> Bool {
+    abs(a - b) <= tol
+}
+
+@test
+fn test_math_special_gamma_and_lgamma() {
+    // Factorial values Γ(n) = (n-1)! (bounded by elementary.exp ~4e-9 precision).
+    assert(approx(gamma(1.0), 1.0, 1e-7));
+    assert(approx(gamma(2.0), 1.0, 1e-7));
+    assert(approx(gamma(3.0), 2.0, 1e-7));
+    assert(approx(gamma(4.0), 6.0, 1e-6));
+    assert(approx(gamma(5.0), 24.0, 1e-6));
+    assert(approx(gamma(6.0), 120.0, 1e-5));
+
+    // Γ(1/2) = √π
+    assert(approx(gamma(0.5), sqrt(PI), 1e-7));
+
+    // Positive-domain refinement wrapper.
+    assert(approx(gamma_positive(5.0), 24.0, 1e-6));
+
+    // lgamma(n) == ln((n-1)!) for moderate and Stirling (> 12) ranges.
+    assert(approx(lgamma(5.0), log(24.0), 1e-6));
+    assert(approx(lgamma(15.0), log(87178291200.0), 1e-5));
+}

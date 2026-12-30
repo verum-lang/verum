@@ -1,0 +1,19 @@
+// =============================================================================
+// net/weft/timeout/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.timeout — TimeoutLayer constructors (ms, secs, new).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, timeout
+
+mount core.time.Duration;
+mount core.net.weft.timeout.TimeoutLayer;
+
+@test
+fn test_weft_timeout_layer_constructors() {
+    let _t_ms = TimeoutLayer.ms(250);
+    let _t_secs = TimeoutLayer.secs(5);
+    let _t_dur = TimeoutLayer.new(Duration.from_millis(50));
+}

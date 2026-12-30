@@ -1,0 +1,19 @@
+// =============================================================================
+// net/weft/app/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.app — WeftApp.new construction and listener
+// configuration accessor over a Router handler.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, app
+
+mount core.net.weft.router.Router;
+mount core.net.weft.app.WeftApp;
+
+@test
+fn test_weft_app_builder_and_listener_config() {
+    let app = WeftApp.new(Router.new());
+    let _cfg = app.listener_config();
+}

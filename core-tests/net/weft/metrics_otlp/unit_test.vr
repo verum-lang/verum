@@ -1,0 +1,33 @@
+// =============================================================================
+// net/weft/metrics_otlp/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.metrics_otlp — OtlpExporterConfig builders and
+// OtlpExporter initial counters and idempotent stop.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, metrics_otlp
+
+mount core.time.Duration;
+mount core.net.weft.metrics.WeftMetricsRegistry;
+mount core.net.weft.metrics_otlp.{OtlpExporterConfig, OtlpExporter};
+
+@test
+fn test_weft_metrics_otlp_config_and_exporter_state() {
+    let cfg = OtlpExporterConfig.new("http://127.0.0.1:4318/v1/metrics".clone(), "verum-svc".clone())
+        .with_period(Duration.from_secs(30))
+        .with_resource_attr("service.name".clone(), "billing".clone())
+        .with_h3()
+        .with_bearer_token("secret-tok".clone());
+
+    let reg = Shared.new(WeftMetricsRegistry.new());
+    let exporter = OtlpExporter.new(cfg, reg);
+    assert_eq(exporter.pushes_attempted(), 0);
+    assert_eq(exporter.pushes_succeeded(), 0);
+    assert_eq(exporter.last_success_ms(), 0);
+
+    // Idempotent stop.
+    exporter.stop();
+    exporter.stop();
+}

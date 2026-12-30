@@ -1,0 +1,32 @@
+// =============================================================================
+// net/weft/tracing/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.tracing — W3C traceparent TraceContext
+// parse_header / synthesise / to_header round-trip and TracingLayer builders.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, tracing
+
+mount core.net.weft.tracing.{TraceContext, TracingLayer};
+
+@test
+fn test_weft_tracing_traceparent_parse_and_synthesise() {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".clone();
+    match TraceContext.parse_header(&valid) {
+        Some(ctx) => assert_eq(ctx.to_header(), valid),
+        None => panic("expected valid W3C traceparent to parse"),
+    }
+
+    let invalid = "not-a-traceparent".clone();
+    assert(TraceContext.parse_header(&invalid) is None);
+
+    let synth = TraceContext.synthesise();
+    let hdr = synth.to_header();
+    assert(hdr.starts_with("00-"));
+    assert(hdr.ends_with("-01"));
+
+    let _l1 = TracingLayer.new();
+    let _l2 = TracingLayer.named("payments-api".clone());
+}

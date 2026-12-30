@@ -1,0 +1,52 @@
+// =============================================================================
+// math/ieee754/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.ieee754 — f64_decompose, f64_compose round-trip,
+// FpCategory classification (Zero, Subnormal, Normal, Infinite, NaN),
+// is_nan, and is_infinite.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, ieee754
+
+mount core.math.constants.{INFINITY, NEG_INFINITY, NAN};
+mount core.math.ieee754.{
+    F64Bits, FpCategory, f64_decompose, f64_compose, classify,
+    is_nan, is_infinite,
+};
+
+@test
+fn test_math_ieee754_decompose_compose_and_classify() {
+    // 1.0 -> sign=false, exponent=1023, mantissa=0
+    let one = f64_decompose(1.0);
+    assert(!one.sign);
+    assert_eq(one.exponent, 1023_u16);
+    assert_eq(one.mantissa, 0_u64);
+    assert_eq(f64_compose(one), 1.0);
+
+    // -2.5 -> sign=true, exponent=1024, round-trip exact
+    let neg = f64_decompose(-2.5);
+    assert(neg.sign);
+    assert_eq(neg.exponent, 1024_u16);
+    assert_eq(f64_compose(neg), -2.5);
+
+    // Classification across all 5 IEEE 754 categories.
+    assert(classify(0.0) is FpCategory.Zero);
+    assert(classify(-0.0) is FpCategory.Zero);
+    assert(classify(42.25) is FpCategory.Normal);
+    assert(classify(INFINITY) is FpCategory.Infinite);
+    assert(classify(NEG_INFINITY) is FpCategory.Infinite);
+    assert(classify(NAN) is FpCategory.NaN);
+
+    // Smallest positive subnormal: sign=false, exp=0, mantissa=1.
+    let sub = f64_compose(F64Bits { sign: false, exponent: 0_u16, mantissa: 1_u64 });
+    assert(classify(sub) is FpCategory.Subnormal);
+
+    assert(is_nan(NAN));
+    assert(!is_nan(1.0));
+    assert(is_infinite(INFINITY));
+    assert(is_infinite(NEG_INFINITY));
+    assert(!is_infinite(1.0));
+    assert(!is_infinite(NAN));
+}

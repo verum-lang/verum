@@ -1,0 +1,68 @@
+// =============================================================================
+// database/postgres/typed_row/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.postgres.typed_row — TypedRow via decode_field
+// across Int, Float, Text, Bool, List<Byte>, Maybe<T>, expect_arity, type
+// mismatch, and out-of-range column rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, postgres, typed_row
+
+mount core.database.common.error.DbError;
+mount core.database.postgres.wire.backend.RowDescription;
+mount core.database.postgres.wire.typed.{
+    TypedValue, TvNull, TvBool, TvInt4, TvInt8, TvFloat8, TvText, TvBytea,
+};
+mount core.database.postgres.typed_row.{TypedRow, decode_field, expect_arity};
+
+@test
+fn test_postgres_typed_row_decode_field_and_expect_arity() {
+    let raw_bytes: List<Byte> = [0xDE_u8, 0xAD_u8, 0xBE_u8];
+    let row: List<TypedValue> = [
+        TvInt4(42),
+        TvInt8(-9),
+        TvFloat8(2.5),
+        TvText("spindle".clone()),
+        TvBool(true),
+        TvBytea(raw_bytes),
+        TvNull,
+    ];
+    let no_desc: Maybe<RowDescription> = None;
+
+    assert(expect_arity(row.as_slice(), 7) is Ok(()));
+    assert(expect_arity(row.as_slice(), 3) is Err(_));
+
+    let c0: Result<Int, DbError> = decode_field(row.as_slice(), 0, &no_desc);
+    match c0 { Ok(v) => assert_eq(v, 42), Err(_) => panic("expected Int 42") }
+
+    let c1: Result<Int, DbError> = decode_field(row.as_slice(), 1, &no_desc);
+    match c1 { Ok(v) => assert_eq(v, -9), Err(_) => panic("expected Int -9") }
+
+    let c2: Result<Float, DbError> = decode_field(row.as_slice(), 2, &no_desc);
+    match c2 { Ok(v) => assert_eq(v, 2.5), Err(_) => panic("expected Float 2.5") }
+
+    let c3: Result<Text, DbError> = decode_field(row.as_slice(), 3, &no_desc);
+    match c3 { Ok(s) => assert_eq(s, "spindle"), Err(_) => panic("expected Text spindle") }
+
+    let c4: Result<Bool, DbError> = decode_field(row.as_slice(), 4, &no_desc);
+    match c4 { Ok(b) => assert(b), Err(_) => panic("expected Bool true") }
+
+    let c5: Result<List<Byte>, DbError> = decode_field(row.as_slice(), 5, &no_desc);
+    match c5 { Ok(bs) => assert_eq(bs.len(), 3), Err(_) => panic("expected 3 bytes") }
+
+    let c6_opt: Result<Maybe<Text>, DbError> = decode_field(row.as_slice(), 6, &no_desc);
+    match c6_opt { Ok(None) => {} _ => panic("expected Ok(None) for TvNull") }
+
+    let c0_opt: Result<Maybe<Int>, DbError> = decode_field(row.as_slice(), 0, &no_desc);
+    match c0_opt { Ok(Some(v)) => assert_eq(v, 42), _ => panic("expected Ok(Some(42))") }
+
+    // Type mismatch and out-of-range indices rejected cleanly.
+    let bad_type: Result<Text, DbError> = decode_field(row.as_slice(), 0, &no_desc);
+    assert(bad_type is Err(_));
+    let oob_neg: Result<Int, DbError> = decode_field(row.as_slice(), -1, &no_desc);
+    let oob_hi: Result<Int, DbError> = decode_field(row.as_slice(), 7, &no_desc);
+    assert(oob_neg is Err(_));
+    assert(oob_hi is Err(_));
+}

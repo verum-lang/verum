@@ -1,0 +1,16 @@
+// =============================================================================
+// net/weft/websocket/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.websocket — WsConfig defaults.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, websocket
+
+mount core.net.weft.websocket.WsConfig;
+
+@test
+fn test_weft_websocket_config_default() {
+    let _cfg = WsConfig.default();
+}

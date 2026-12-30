@@ -1,0 +1,51 @@
+// =============================================================================
+// math/elementary/unit_test.vr
+// =============================================================================
+// Unit tests for core.math.elementary — trig (sin, cos, tan), exp/log,
+// sqrt/pow, abs, and floor accuracy against analytic identities.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: math, elementary
+
+mount core.math.constants.{PI, E, FRAC_PI_2, FRAC_PI_4};
+mount core.math.elementary.{sin, cos, tan, exp, log, sqrt, pow, abs, floor};
+
+fn approx(a: Float, b: Float, tol: Float) -> Bool {
+    abs(a - b) <= tol
+}
+
+@test
+fn test_math_elementary_trig_exp_log_sqrt_pow() {
+    assert(approx(sin(0.0), 0.0, 1e-12));
+    assert(approx(cos(0.0), 1.0, 1e-12));
+    assert(approx(sin(FRAC_PI_2), 1.0, 1e-12));
+    assert(approx(cos(FRAC_PI_2), 0.0, 1e-12));
+    assert(approx(tan(FRAC_PI_4), 1.0, 1e-12));
+
+    // Pythagorean identity across multiple quadrants.
+    let s1 = sin(1.23);
+    let c1 = cos(1.23);
+    assert(approx(s1 * s1 + c1 * c1, 1.0, 1e-12));
+
+    let s2 = sin(-2.7);
+    let c2 = cos(-2.7);
+    assert(approx(s2 * s2 + c2 * c2, 1.0, 1e-12));
+
+    // Exponential and logarithm identities (elementary exp/log currently ~4e-9;
+    // tighter <1 ULP precision tracked in taskpool; bit-exact path is ieee754_deterministic).
+    assert(approx(exp(0.0), 1.0, 1e-12));
+    assert(approx(exp(1.0), E, 1e-7));
+    assert(approx(log(1.0), 0.0, 1e-12));
+    assert(approx(log(E), 1.0, 1e-7));
+    assert(approx(log(exp(2.5)), 2.5, 1e-7));
+
+    // Sqrt, pow, abs, floor.
+    assert(approx(sqrt(9.0), 3.0, 1e-12));
+    assert(approx(sqrt(2.0) * sqrt(2.0), 2.0, 1e-12));
+    assert(approx(pow(2.0, 10.0), 1024.0, 1e-9));
+    assert_eq(abs(-7.5), 7.5);
+    assert_eq(floor(3.9), 3.0);
+    assert_eq(floor(-1.2), -2.0);
+}

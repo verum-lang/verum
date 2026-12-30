@@ -1,0 +1,32 @@
+// =============================================================================
+// net/weft/io_uring_accept/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.io_uring_accept — IoUringAcceptConfig defaults,
+// builder overrides, Clone, and structural fingerprint round-tripping.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, io_uring_accept
+
+mount core.net.weft.io_uring_accept.IoUringAcceptConfig;
+
+@test
+fn test_weft_io_uring_accept_config_fingerprint_and_builders() {
+    let def = IoUringAcceptConfig.default();
+    let fp_def = def.fingerprint();
+    assert(fp_def.0);
+    assert_eq(fp_def.1, 128);
+    assert(!(fp_def.2).0);
+    assert_eq((fp_def.2).1, 0);
+
+    let custom = def.clone()
+        .with_multi_shot(false)
+        .with_sqe_batch_size(64)
+        .with_fixed_listener_index(Some(7));
+    let fp_custom = custom.fingerprint();
+    assert(!fp_custom.0);
+    assert_eq(fp_custom.1, 64);
+    assert((fp_custom.2).0);
+    assert_eq((fp_custom.2).1, 7);
+}
