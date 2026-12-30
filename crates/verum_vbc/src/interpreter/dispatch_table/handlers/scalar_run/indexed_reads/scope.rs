@@ -456,6 +456,11 @@ impl Shadow {
 }
 
 impl super::ProjectionEdge {
+    #[cfg(feature = "heap_census")]
+    pub(in crate::interpreter) fn uses_flow(self) -> bool {
+        self.graph.is_some()
+    }
+
     pub(in crate::interpreter) fn owner_stores(
         self,
         state: &InterpreterState,

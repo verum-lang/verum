@@ -1355,6 +1355,65 @@ mod scope {
         }
 
         #[test]
+        fn closed_flow_counts_only_committed_graphs_at_the_same_header() {
+            let (mut linear, resume) = warm();
+            let before = closed_counts(&linear.state);
+            step(&mut linear.state);
+            assert_eq!(linear.state.pc(), resume);
+            assert_eq!(
+                closed_counts(&linear.state),
+                [before[0] + 1, before[1] + 4, before[2] + STEPS]
+            );
+            assert_eq!(flow_counts(&linear.state), [0; 3]);
+
+            let vm = machine(Body::Pair, false, false);
+            let empty = serde_json::to_value(vm.state.heap.census()).unwrap();
+            assert_eq!(empty["closed_flow_version"], 1);
+            assert_eq!(flow_counts(&vm.state), [0; 3]);
+            for body in [Body::DirectStore, Body::Pair] {
+                let (mut vm, accepted) = run(body, false, false);
+                assert_eq!(accepted, [1, 4, body.expected().1]);
+                let before = flow_counts(&vm.state);
+                assert_eq!(before, closed_counts(&vm.state));
+                vm.state.config.max_instructions =
+                    vm.state.global_instruction_count + BEFORE + body.expected().1 - 1;
+                assert!(matches!(
+                    invoke(&mut vm),
+                    Err(InterpreterError::InstructionLimitExceeded { .. })
+                ));
+                assert_eq!(flow_counts(&vm.state), before);
+                assert_eq!(closed_counts(&vm.state), before);
+            }
+        }
+
+        fn flow_counts(s: &InterpreterState) -> [u64; 3] {
+            let report = s.heap.census();
+            assert_eq!(report.iteration_losses, 0);
+            let rows = &report.iteration_probes;
+            [
+                ("iteration_closed_flow_owner", "iteration_closed_owner"),
+                ("iteration_closed_flow_turns", "iteration_closed_turns"),
+                ("iteration_closed_flow_steps", "iteration_closed_steps"),
+            ]
+            .map(|(flow, total)| {
+                rows.iter()
+                    .filter(|(p, _)| p.reason == flow)
+                    .map(|(p, n)| {
+                        assert!(*n > 0);
+                        assert!(rows.iter().any(|(q, m)| {
+                            q.reason == total
+                                && m >= n
+                                && p.caller == q.caller
+                                && p.header == q.header
+                                && p.target == q.target
+                        }));
+                        *n
+                    })
+                    .sum()
+            })
+        }
+
+        #[test]
         fn terminal_probes_charge_only_taken_calls_at_the_closed_commit() {
             for (body, expected) in [
                 (Body::Direct, [4, 0]),

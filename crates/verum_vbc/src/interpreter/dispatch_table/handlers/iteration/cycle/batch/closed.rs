@@ -444,6 +444,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             call.target,
             turns,
             end - state.global_instruction_count + 1,
+            edge.uses_flow(),
         );
         state.global_instruction_count = end;
         state.set_pc(resume);

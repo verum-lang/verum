@@ -317,6 +317,9 @@ pub struct HeapCensus {
     pub materialized_method_frames: u64,
     /// Cumulative lengths and exits by bound call site, one sample per batch.
     pub iteration_runs: List<(IterationRun, u64)>,
+    /// Version 1 reports the Flow subset of committed closed scopes, even
+    /// when no scope committed. Older snapshots lack this field.
+    pub closed_flow_version: u8,
     /// Cumulative scheduling events. A lookup, admission, and exit may
     /// belong to the same invocation. No elapsed time is attributed.
     pub iteration_probes: List<(IterationProbe, u64)>,
@@ -660,13 +663,28 @@ impl Heap {
         target: FunctionId,
         turns: u16,
         steps: u64,
+        uses_flow: bool,
     ) {
-        for (reason, amount) in [
-            ("iteration_closed_owner", 1),
-            ("iteration_closed_turns", u64::from(turns)),
-            ("iteration_closed_steps", steps),
+        // The producer requires at least one productive turn. The Flow
+        // rows are a subset of these totals, never additional charges.
+        debug_assert!(turns > 0 && steps > 0);
+        for (total, flow, amount) in [
+            ("iteration_closed_owner", "iteration_closed_flow_owner", 1),
+            (
+                "iteration_closed_turns",
+                "iteration_closed_flow_turns",
+                u64::from(turns),
+            ),
+            (
+                "iteration_closed_steps",
+                "iteration_closed_flow_steps",
+                steps,
+            ),
         ] {
-            self.record_probe(caller, header, target, reason, amount);
+            self.record_probe(caller, header, target, total, amount);
+            if uses_flow {
+                self.record_probe(caller, header, target, flow, amount);
+            }
         }
     }
 
@@ -820,6 +838,7 @@ impl Heap {
             iteration_early_exits: ledger.iteration_early_exits,
             elided_method_frames: ledger.elided_method_frames,
             materialized_method_frames: ledger.materialized_method_frames,
+            closed_flow_version: 1,
             iteration_probes: List::new(),
             iteration_runs: List::new(),
             iteration_losses: ledger.iteration_losses,
