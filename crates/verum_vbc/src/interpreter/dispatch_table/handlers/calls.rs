@@ -9,6 +9,7 @@ use super::super::super::state::InterpreterState;
 use crate::interpreter::stack::{ConcreteArguments, WitnessTable};
 use super::super::DispatchResult;
 use super::bytecode_io::*;
+use super::call_route::{self, Route};
 use super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH;
 use super::direct_calls::{Body, GenericSite, Site, Sites};
 use crate::instruction::{Reg, RegRange};
@@ -60,6 +61,7 @@ fn unresolved_xmod_call(
 const IV_UNKNOWN: u8 = 0;
 pub(super) const IV_NONE: u8 = 1;
 const IV_WRAPPER_ONLY: u8 = 2;
+const IV_RUNTIME: u8 = 3;
 
 /// Call function: `dst = fn(args...)`
 ///
@@ -327,20 +329,8 @@ fn resolve_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
-    // A marker on a real source body is not a dispatch verdict. Cache only
-    // a declared, monomorphic frame with no implicit inputs. As for unmarked
-    // functions, publication below requires successful entry and IV_NONE.
-    let cacheable_origin = !has_intrinsic_marker
-        || (func.has_source_body
-            && !func.is_const
-            && func.contexts.is_empty()
-            && !func.is_generator
-            && !func.is_generic
-            && func.invocation_type_params == 0);
-    let ordinary = !trace && cacheable_origin && bytecode_length != 0
-        && func.id == func_id && func.type_params.is_empty()
-        && func.closure_capture_count.is_none() && func.params.len() == usize::from(args.count)
-        && reg_count >= u16::from(args.count);
+    let exact = func.id == func_id && func.params.len() == usize::from(args.count);
+    let ordinary = !trace && exact && call_route::ordinary_signature(func, args.count);
 
     if trace {
         let func_name: String = state
@@ -355,30 +345,34 @@ fn resolve_call(
         );
     }
 
-    // **High-level Rust intercept** — fires regardless of bytecode_length.
-    // Specific Verum function names (currently: `sh_check`, `sh`) are
-    // intercepted at the call boundary and dispatched to a Rust-native
-    // implementation that uses `std::process::Command` directly,
-    // bypassing the libSystem FFI chain. This is the canonical Tier-0
-    // architecture for "complex syscall sequence" surfaces — interpret
-    // high-level intrinsics in Rust; reserve FFI dispatch for genuinely-
-    // foreign cases. See `shell_runtime.rs` for the full rationale and
-    // the marshaling contract.
-    // Intercept-verdict cache (perf, 2026-08-23): the 18-rung ladder
-    // below does string probes (rfind/split/contains) on EVERY call —
-    // sampled at ~3-4 µs per archive-function call, dominated by
-    // StrSearcher + the name's String allocation.  Every rung except
-    // the shape-guarded wrapper one decides purely on (name, argc),
-    // both fixed per FunctionId, so the ladder's outcome is cached:
-    // 1 = no rung's name matches (skip everything — the mass path),
-    // 2 = only the wrapper rung's NAME matches (try just it),
-    // 0 = unknown (first call: run the ladder, then classify).
-    let iv = state
-        .intercept_verdicts
-        .get(func_id.0 as usize)
-        .copied()
-        .unwrap_or(IV_UNKNOWN);
-    if iv == IV_WRAPPER_ONLY {
+    // A mismatched operand count must neither consume nor publish the
+    // descriptor verdict. In particular a declined first probe cannot
+    // suppress an interceptor at another Call with the right arity.
+    let idx = func_id.0 as usize;
+    let route = match state.intercept_verdicts.get(idx).copied() {
+        Some(IV_NONE) if exact => Route::Body,
+        Some(IV_WRAPPER_ONLY) if exact => Route::Wrapper,
+        Some(IV_RUNTIME) if exact => Route::Runtime,
+        _ => {
+            let route = if func.id != func_id {
+                Route::Runtime
+            } else {
+                Route::select(&state.module, func, args.count)
+            };
+            if exact {
+                if state.intercept_verdicts.len() <= idx {
+                    state.intercept_verdicts.resize(idx + 1, IV_UNKNOWN);
+                }
+                state.intercept_verdicts[idx] = match route {
+                    Route::Body => IV_NONE,
+                    Route::Wrapper => IV_WRAPPER_ONLY,
+                    Route::Runtime => IV_RUNTIME,
+                };
+            }
+            route
+        }
+    };
+    if route == Route::Wrapper {
         let caller_base = state.reg_base();
         let wrapper = state
             .module
@@ -395,33 +389,17 @@ fn resolve_call(
             state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);
         }
-    } else if iv == IV_UNKNOWN && bytecode_length != 0
-        && func.params.len() == usize::from(args.count)
-        && (crate::record_call::source_record(&state.module, func).is_some()
-            || crate::record_call::source_cursor(&state.module, func).is_some()
-            || crate::record_call::source_text(&state.module, func))
-    {
-        // A fully selected source body takes precedence over a bare-name
-        // host intercept. Cache this decision for this image only.
-        let idx = func_id.0 as usize;
-        if state.intercept_verdicts.len() <= idx {
-            state.intercept_verdicts.resize(idx + 1, IV_UNKNOWN);
-        }
-        state.intercept_verdicts[idx] = IV_NONE;
-    } else if iv == IV_UNKNOWN {
+    } else if route == Route::Runtime {
         let caller_base = state.reg_base();
-        let func_name: String = state
-            .module
-            .strings
-            .get(func_name_id)
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        // Hold the immutable name table across the mutable host call.
+        let module = std::sync::Arc::clone(&state.module);
+        let func_name = module.get_string(func_name_id).unwrap_or_default();
         if !func_name.is_empty() {
             // Char mutators write through the caller's slot before
             // filesystem dispatch. Hashers use their ordinary VBC bodies.
             if let Some(result) = super::char_runtime::try_intercept_char_mutator(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -449,7 +427,7 @@ fn resolve_call(
             // the architectural rationale.
             if let Some(result) = super::shell_runtime::try_intercept_shell_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -460,7 +438,7 @@ fn resolve_call(
             if let Some(result) = super::file_runtime::try_intercept_file_runtime(
                 state,
                 func_id,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -473,7 +451,7 @@ fn resolve_call(
             // see `path_ops_runtime` doc comment for the rationale.
             if let Some(result) = super::path_ops_runtime::try_intercept_path_constructor(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -492,7 +470,7 @@ fn resolve_call(
             // `path_exists(&joined.as_path())` call sites.
             if let Some(result) = super::path_ops_runtime::try_intercept_path_inherent_call(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -501,15 +479,13 @@ fn resolve_call(
                 return Ok(DispatchResult::Continue);
             }
             // Remaining runtime Text operations.
-            // Hoisted into IV_UNKNOWN (Track D4): only consulted on the cold
-            // first-call classification path, never on cached IV_NONE calls.
             let declared_text_mutator = state
                 .module
                 .get_function(func_id)
                 .is_some_and(|f| f.source_mutates(&state.module, crate::types::TypeId::TEXT));
             if !declared_text_mutator && let Some(result) = super::text_static_runtime::try_intercept_text_static_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -520,7 +496,7 @@ fn resolve_call(
             }
             if let Some(result) = super::env_runtime::try_intercept_env_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -530,7 +506,7 @@ fn resolve_call(
             }
             if let Some(result) = super::stdio_runtime::try_intercept_stdio_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -540,7 +516,7 @@ fn resolve_call(
             }
             if let Some(result) = super::process_runtime::try_intercept_process_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -550,7 +526,7 @@ fn resolve_call(
             }
             if let Some(result) = super::net_runtime::try_intercept_net_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -564,7 +540,7 @@ fn resolve_call(
             // without AOT's `__verum_runtime_*` globals.
             if let Some(result) = super::runtime_bridge::try_intercept_runtime_bridge(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -582,7 +558,7 @@ fn resolve_call(
             // a non-Heap receiver; intercept short-circuits.
             if let Some(result) = super::async_runtime::try_intercept_async_runtime(
                 state,
-                &func_name,
+                func_name,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -590,10 +566,7 @@ fn resolve_call(
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
             }
-            if state.module.header.version_minor < crate::format::BACKTRACE_FRAMES_VERSION
-                && args.count == 0
-                && func_name == super::backtrace_runtime::CAPTURE
-            {
+            if call_route::legacy_backtrace(&state.module, func_name, args.count) {
                 let trace = super::backtrace_runtime::legacy_backtrace(state)?;
                 state.set_reg(dst, trace);
                 return Ok(DispatchResult::Continue);
@@ -631,20 +604,6 @@ fn resolve_call(
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
             }
-
-            // Every rung answered None — classify and cache, so the
-            // next call of this function skips the ladder entirely
-            // (or goes straight to the one shape-guarded rung).
-            let verdict = if super::wrapper_runtime::wrapper_name_matches(&func_name) {
-                IV_WRAPPER_ONLY
-            } else {
-                IV_NONE
-            };
-            let idx = func_id.0 as usize;
-            if state.intercept_verdicts.len() <= idx {
-                state.intercept_verdicts.resize(idx + 1, IV_UNKNOWN);
-            }
-            state.intercept_verdicts[idx] = verdict;
         }
     }
 
@@ -670,7 +629,7 @@ fn resolve_call(
 
     let body = Body { target: func_id, resume: state.pc(), dst, registers: reg_count, args };
     let result = enter_body(state, body)?;
-    if !trace && !declared_intrinsic {
+    if !trace && !declared_intrinsic && exact && route == Route::Body {
         *entered = DirectSelection::Frame(body);
     }
     if ordinary && let Some(site) = site

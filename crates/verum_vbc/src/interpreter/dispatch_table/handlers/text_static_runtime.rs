@@ -10,13 +10,54 @@ use super::heap_helpers::{extract_byte_slice, wrap_in_variant};
 use super::string_helpers::alloc_string_value;
 use crate::instruction::Reg;
 use crate::value::Value;
+use verum_common::Maybe;
 
-/// Try to intercept a Text static factory call by qualified name.
-/// Returns `Some(value)` when the interception fires, `None`
-/// otherwise.  `func_name` is the canonical qualified form
-/// (`Text.with_capacity`, `Text.new`, …).  Names that don't begin
-/// with `Text.` short-circuit in the cold path so the hot path's
-/// match-statement stays inlinable.
+enum TextCall {
+    New,
+    Reserve,
+    FromStr,
+    FromUtf8Unchecked,
+    FromChar,
+    FromInt,
+    FromFloat,
+    FromBool,
+    Join,
+    Push(PushKind),
+}
+
+enum PushKind {
+    Byte,
+    Str,
+    Char,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<TextCall> {
+    let method = func_name
+        .rsplit_once(".Text.")
+        .map(|(_, method)| method)
+        .or_else(|| func_name.strip_prefix("Text."))?;
+    Some(match (method, arg_count) {
+        ("new", 0) => TextCall::New,
+        ("reserve", 2) => TextCall::Reserve,
+        ("from_str", 1) => TextCall::FromStr,
+        ("from_utf8_unchecked", 1) => TextCall::FromUtf8Unchecked,
+        ("from_char", 1) => TextCall::FromChar,
+        ("from_int", 1) => TextCall::FromInt,
+        ("from_float", 1) => TextCall::FromFloat,
+        ("from_bool", 1) => TextCall::FromBool,
+        ("join", 2) => TextCall::Join,
+        ("push_byte", 2) => TextCall::Push(PushKind::Byte),
+        ("push_str", 2) => TextCall::Push(PushKind::Str),
+        ("push" | "push_char", 2) => TextCall::Push(PushKind::Char),
+        _ => return None,
+    })
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
+
+/// Intercept a Text factory or mutator when its runtime arguments match.
 pub(super) fn try_intercept_text_static_runtime(
     state: &mut InterpreterState,
     func_name: &str,
@@ -25,20 +66,11 @@ pub(super) fn try_intercept_text_static_runtime(
     caller_base: u32,
     selection: &mut super::calls::DirectSelection,
 ) -> InterpreterResult<Option<Value>> {
-    // The runtime stores qualified names with the full module
-    // path (`core.text.Text.with_capacity`), so match against
-    // `.Text.<method>` rather than the bare `Text.<method>`
-    // prefix.  An exact `Text.<method>` (no module prefix) is
-    // also accepted for direct callers.
-    let method = if let Some(idx) = func_name.rfind(".Text.") {
-        &func_name[idx + ".Text.".len()..]
-    } else if let Some(m) = func_name.strip_prefix("Text.") {
-        m
-    } else {
+    let Some(method) = resolve_call(func_name, arg_count) else {
         return Ok(None);
     };
     match method {
-        "new" if arg_count == 0 => {
+        TextCall::New => {
             // No caller register is read, not even the start of the
             // (empty) range. All other intercepts remain unconfirmed.
             *selection = super::calls::DirectSelection::Constant;
@@ -54,7 +86,7 @@ pub(super) fn try_intercept_text_static_runtime(
         //
         // After the intercept, `self` holds a builder-layout heap object
         // with `len = previous_len`, `cap = max(old_cap, len + additional)`.
-        "reserve" if arg_count == 2 => {
+        TextCall::Reserve => {
             use super::string_helpers::extract_text_bytes;
             let self_raw = state
                 .registers
@@ -88,7 +120,7 @@ pub(super) fn try_intercept_text_static_runtime(
             }
             Ok(Some(Value::unit()))
         }
-        "from_str" if arg_count == 1 => {
+        TextCall::FromStr => {
             // `Result<Text, Utf8Error>` — Verum `Text` is
             // UTF-8-valid at every value boundary, so the
             // conversion is total — always Ok.
@@ -98,7 +130,7 @@ pub(super) fn try_intercept_text_static_runtime(
             let value = super::string_helpers::alloc_text_bytes_value(state, &bytes)?;
             Ok(Some(wrap_in_variant(state, "Result", 0, &[value])?))
         }
-        "from_utf8_unchecked" if arg_count == 1 => {
+        TextCall::FromUtf8Unchecked => {
             // `unsafe Text.from_utf8_unchecked(bytes: &[Byte]) -> Text`.
             //
             // Caller asserts the bytes are already valid UTF-8. Convert
@@ -111,7 +143,7 @@ pub(super) fn try_intercept_text_static_runtime(
             let s = String::from_utf8_lossy(&bytes);
             Ok(Some(alloc_string_value(state, &s)?))
         }
-        "from_char" if arg_count == 1 => {
+        TextCall::FromChar => {
             // Verum Char is a 32-bit Unicode scalar, NaN-boxed as
             // an int.  Encode as UTF-8 → small-string.
             let arg = match read_arg(state, args_start_reg, 0, caller_base) {
@@ -131,7 +163,7 @@ pub(super) fn try_intercept_text_static_runtime(
             let s = ch.encode_utf8(&mut buf);
             Ok(Some(alloc_string_value(state, s)?))
         }
-        "from_int" if arg_count == 1 => {
+        TextCall::FromInt => {
             // `Text.from_int(n: Int) -> Text`. Decimal-render an Int.
             // Bypasses the `int_to_text` intrinsic / user-side body
             // (which can suffer function-id collision under archive
@@ -146,7 +178,7 @@ pub(super) fn try_intercept_text_static_runtime(
             let n = arg.as_i64();
             Ok(Some(alloc_string_value(state, &n.to_string())?))
         }
-        "from_float" if arg_count == 1 => {
+        TextCall::FromFloat => {
             // `Text.from_float(f: Float) -> Text`. Render a Float in
             // its canonical form (matches Rust's `f64::to_string` —
             // shortest round-trippable). Pre-fix the user-side body
@@ -165,7 +197,7 @@ pub(super) fn try_intercept_text_static_runtime(
             };
             Ok(Some(alloc_string_value(state, &f.to_string())?))
         }
-        "join" if arg_count == 2 => {
+        TextCall::Join => {
             // `Text.join(parts: &[Text], sep: &Text) -> Text`.
             //
             // Static method that concatenates `parts` separated by `sep`.
@@ -257,7 +289,7 @@ pub(super) fn try_intercept_text_static_runtime(
             let joined = texts.join(&sep_str);
             Ok(Some(alloc_string_value(state, &joined)?))
         }
-        "from_bool" if arg_count == 1 => {
+        TextCall::FromBool => {
             // `Text.from_bool(b: Bool) -> Text`. Returns "true" /
             // "false". Pure data-shape conversion; no allocation
             // beyond the small-string for either literal.
@@ -292,7 +324,7 @@ pub(super) fn try_intercept_text_static_runtime(
         // `method_dispatch.rs::handle_call_method` (line ~531) — except
         // those fire from CallM dispatch while push_byte arrives via
         // Call dispatch with self as arg[0].
-        "push_byte" | "push_str" | "push" | "push_char" if arg_count == 2 => {
+        TextCall::Push(kind) => {
             use super::string_helpers::{alloc_text_bytes_value, extract_string, extract_text_bytes};
             let self_raw = state
                 .registers
@@ -319,8 +351,8 @@ pub(super) fn try_intercept_text_static_runtime(
             // let `alloc_text_bytes_value` widen not-yet-valid
             // intermediates to the byte-transparent heap blob.
             let mut current_bytes = extract_text_bytes(&self_val, state);
-            match method {
-                "push_byte" => {
+            match kind {
+                PushKind::Byte => {
                     if !arg_val.is_int() {
                         return Ok(None);
                     }
@@ -330,11 +362,11 @@ pub(super) fn try_intercept_text_static_runtime(
                     // contract); mid-sequence states stay byte-exact.
                     current_bytes.push(byte);
                 }
-                "push_str" => {
+                PushKind::Str => {
                     let s = extract_string(&arg_val, state);
                     current_bytes.extend_from_slice(s.as_bytes());
                 }
-                "push" | "push_char" => {
+                PushKind::Char => {
                     if arg_val.is_int() {
                         if let Some(ch) = char::from_u32(arg_val.as_i64() as u32) {
                             let mut buf = [0u8; 4];
@@ -351,7 +383,6 @@ pub(super) fn try_intercept_text_static_runtime(
                         return Ok(None);
                     }
                 }
-                _ => unreachable!(),
             }
             let new_value = alloc_text_bytes_value(state, &current_bytes)?;
             if !super::text_storage::replace(state, self_val, target, new_value)? {
@@ -359,7 +390,6 @@ pub(super) fn try_intercept_text_static_runtime(
             }
             Ok(Some(Value::unit()))
         }
-        _ => Ok(None),
     }
 }
 

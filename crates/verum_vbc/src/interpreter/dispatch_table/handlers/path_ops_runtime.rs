@@ -36,6 +36,69 @@ use super::string_helpers::{alloc_string_value, extract_string, is_heap_string};
 use crate::interpreter::heap;
 use crate::interpreter::state::InterpreterState;
 use crate::value::Value;
+use verum_common::Maybe;
+
+enum PathMethod {
+    AsPath,
+    ToPathBuf,
+    AsStr,
+    Join,
+    JoinStr,
+    Parent,
+}
+
+fn resolve_method(name: &str) -> Maybe<PathMethod> {
+    Some(match name {
+        "as_path" => PathMethod::AsPath,
+        "to_path_buf" | "to_path" => PathMethod::ToPathBuf,
+        "as_str" | "to_str" => PathMethod::AsStr,
+        "join" => PathMethod::Join,
+        "join_str" => PathMethod::JoinStr,
+        "parent" => PathMethod::Parent,
+        _ => return None,
+    })
+}
+
+fn resolve_inherent(func_name: &str, arg_count: u8) -> Maybe<PathMethod> {
+    if arg_count == 0 {
+        return None;
+    }
+    let (prefix, name) = func_name.rsplit_once('.')?;
+    if !matches!(prefix.rsplit('.').next()?, "Path" | "PathBuf") {
+        return None;
+    }
+    // Direct dispatch resolves the receiver before checking the remaining
+    // argument count. Even a malformed join can fail during that resolution.
+    resolve_method(name)
+}
+
+enum PathConstructor {
+    Path,
+    EmptyBuf,
+    BufFromText,
+    Join,
+}
+
+fn resolve_constructor(func_name: &str, arg_count: u8) -> Maybe<PathConstructor> {
+    // The free helper accepts any qualification, including the bare name.
+    if arg_count == 2 && func_name.rsplit('.').next() == Some("join") {
+        return Some(PathConstructor::Join);
+    }
+    let mut parts = func_name.rsplit_terminator('.');
+    let method = parts.next()?;
+    let owner = parts.next()?;
+    match (owner, method, arg_count) {
+        ("Path", "new" | "from_str" | "from", 1) => Some(PathConstructor::Path),
+        ("PathBuf", "new", 0) | ("PathBuf", "with_capacity", 1) => Some(PathConstructor::EmptyBuf),
+        ("PathBuf", "from" | "from_str", 1) => Some(PathConstructor::BufFromText),
+        _ => None,
+    }
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_constructor(func_name, arg_count).is_some()
+        || resolve_inherent(func_name, arg_count).is_some()
+}
 
 /// Try to intercept a Path/PathBuf method call. Returns `Some(value)`
 /// when the interception fires, `None` otherwise (caller falls through
@@ -48,21 +111,27 @@ pub(in super::super) fn try_intercept_path_method(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Fast hot-path miss: only path-shaped methods proceed.
-    let is_path_shape = matches!(
-        bare_method_name,
-        "as_path"
-            | "to_path_buf"
-            | "join"
-            | "join_str"
-            | "as_str"
-            | "to_str"
-            | "parent"
-            | "to_path"
-    );
-    if !is_path_shape {
+    let Some(method) = resolve_method(bare_method_name) else {
         return Ok(None);
-    }
+    };
+    execute_method(
+        state,
+        method,
+        receiver,
+        args_start_reg,
+        arg_count,
+        caller_base,
+    )
+}
+
+fn execute_method(
+    state: &mut InterpreterState,
+    method: PathMethod,
+    receiver: Value,
+    args_start_reg: u16,
+    arg_count: u8,
+    caller_base: u32,
+) -> InterpreterResult<Option<Value>> {
     if !receiver.is_ptr() || receiver.is_nil() {
         return Ok(None);
     }
@@ -76,26 +145,26 @@ pub(in super::super) fn try_intercept_path_method(
         Some(t) => t,
         None => return Ok(None),
     };
-    match bare_method_name {
-        "as_path" => {
+    match method {
+        PathMethod::AsPath => {
             // The public method returns an owned Path. Its caller and the
             // source buffer may each retire as soon as their own scope ends.
             let new_text = alloc_string_value(state, &inner_text)?;
             let path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
             Ok(Some(path))
         }
-        "to_path_buf" | "to_path" => {
+        PathMethod::ToPathBuf => {
             // Path.to_path_buf → PathBuf { path: Path { inner: Text } }
             let new_text = alloc_string_value(state, &inner_text)?;
             let new_path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
             let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
-        "as_str" | "to_str" => {
+        PathMethod::AsStr => {
             let v = alloc_string_value(state, &inner_text)?;
             Ok(Some(v))
         }
-        "join" => {
+        PathMethod::Join => {
             if arg_count != 1 {
                 return Ok(None);
             }
@@ -116,7 +185,7 @@ pub(in super::super) fn try_intercept_path_method(
             let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
-        "join_str" => {
+        PathMethod::JoinStr => {
             if arg_count != 1 {
                 return Ok(None);
             }
@@ -134,7 +203,7 @@ pub(in super::super) fn try_intercept_path_method(
             let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
-        "parent" => {
+        PathMethod::Parent => {
             // Maybe<Path>: Some(parent) or None.
             // Strip trailing slash, then drop everything after the
             // last `/`.  No `/` → None.  `/` only → None.
@@ -158,7 +227,6 @@ pub(in super::super) fn try_intercept_path_method(
                 }
             }
         }
-        _ => Ok(None),
     }
 }
 
@@ -250,19 +318,8 @@ pub(in super::super) fn try_intercept_path_constructor(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Two-level qualified shape (`Type.method`) — strip module path.
-    // For `core.io.path.Path.new` we want `Path.new`, not `new`.
-    let qualified = func_name.rsplit_terminator('.').take(2).collect::<Vec<_>>();
-    let qual_name = if qualified.len() == 2 {
-        format!("{}.{}", qualified[1], qualified[0])
-    } else {
-        func_name.to_string()
-    };
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    match (qual_name.as_str(), bare, arg_count) {
-        ("Path.new", _, 1)
-        | ("Path.from_str", _, 1)
-        | ("Path.from", _, 1) => {
+    match resolve_constructor(func_name, arg_count) {
+        Some(PathConstructor::Path) => {
             let s = match read_text_arg(state, args_start_reg, caller_base)? {
                 Some(s) => s,
                 None => return Ok(None),
@@ -271,20 +328,13 @@ pub(in super::super) fn try_intercept_path_constructor(
             let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
             Ok(Some(path))
         }
-        ("PathBuf.new", _, 0) => {
+        Some(PathConstructor::EmptyBuf) => {
             let text = alloc_string_value(state, "")?;
             let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
             let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
             Ok(Some(pathbuf))
         }
-        ("PathBuf.with_capacity", _, 1) => {
-            let text = alloc_string_value(state, "")?;
-            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
-            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
-            Ok(Some(pathbuf))
-        }
-        ("PathBuf.from", _, 1)
-        | ("PathBuf.from_str", _, 1) => {
+        Some(PathConstructor::BufFromText) => {
             let s = match read_text_arg(state, args_start_reg, caller_base)? {
                 Some(s) => s,
                 None => return Ok(None),
@@ -294,22 +344,19 @@ pub(in super::super) fn try_intercept_path_constructor(
             let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
             Ok(Some(pathbuf))
         }
-        _ => {
-            // Stdlib free helper `core.io.path.join(base, other)`.
-            // Bare-name match avoids requiring the qualified prefix.
-            if bare == "join" && arg_count == 2 {
-                let base = read_path_arg(state, args_start_reg, caller_base)?;
-                let other = read_path_arg(state, args_start_reg + 1, caller_base)?;
-                if let (Some(b), Some(o)) = (base, other) {
-                    let joined = join_paths(&b, &o);
-                    let text = alloc_string_value(state, &joined)?;
-                    let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
-                    let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
-                    return Ok(Some(pathbuf));
-                }
-            }
-            Ok(None)
+        Some(PathConstructor::Join) => {
+            let base = read_path_arg(state, args_start_reg, caller_base)?;
+            let other = read_path_arg(state, args_start_reg + 1, caller_base)?;
+            let (Some(b), Some(o)) = (base, other) else {
+                return Ok(None);
+            };
+            let joined = join_paths(&b, &o);
+            let text = alloc_string_value(state, &joined)?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
+            Ok(Some(pathbuf))
         }
+        None => Ok(None),
     }
 }
 
@@ -334,39 +381,9 @@ pub(in super::super) fn try_intercept_path_inherent_call(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Quick gate: must end with one of the known inherent-method
-    // names.  Anything else (free constructors, sibling-type
-    // methods, etc.) is dispatched elsewhere — fast-path miss.
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    let is_path_inherent = matches!(
-        bare,
-        "as_path"
-            | "to_path_buf"
-            | "join"
-            | "join_str"
-            | "as_str"
-            | "to_str"
-            | "parent"
-            | "to_path"
-    );
-    if !is_path_inherent {
+    let Some(method) = resolve_inherent(func_name, arg_count) else {
         return Ok(None);
-    }
-    // Receiver type prefix MUST be Path or PathBuf — the bare-name
-    // gate above is shared with non-Path types (e.g. List.join).
-    // Confirm via the qualified prefix.  Accept both fully-qualified
-    // (`core.io.path.Path.join_str`) and short (`Path.join_str`).
-    let qualified = func_name.rsplit_terminator('.').take(2).collect::<Vec<_>>();
-    if qualified.len() != 2 {
-        return Ok(None);
-    }
-    let type_name = qualified[1];
-    if type_name != "Path" && type_name != "PathBuf" {
-        return Ok(None);
-    }
-    if arg_count == 0 {
-        return Ok(None);
-    }
+    };
     // Receiver lives at args_start_reg; rebase the inner intercept
     // to args_start_reg+1 with arg_count-1 so it sees the same shape
     // as the CallM pathway.
@@ -374,9 +391,9 @@ pub(in super::super) fn try_intercept_path_inherent_call(
         .registers
         .get(caller_base, crate::instruction::Reg(args_start_reg));
     let receiver = super::heap_helpers::unwrap_ref(state, recv_raw)?;
-    try_intercept_path_method(
+    execute_method(
         state,
-        bare,
+        method,
         receiver,
         args_start_reg + 1,
         arg_count - 1,

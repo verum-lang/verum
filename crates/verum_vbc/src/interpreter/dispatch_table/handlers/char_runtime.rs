@@ -25,6 +25,24 @@ use super::super::super::state::InterpreterState;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref};
 use crate::instruction::Reg;
 use crate::value::Value;
+use verum_common::Maybe;
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<CaseKind> {
+    // Accept both bare and module-prefixed Char methods.
+    let method = func_name
+        .rsplit_once(".Char.")
+        .map(|(_, method)| method)
+        .or_else(|| func_name.strip_prefix("Char."))?;
+    match (method, arg_count) {
+        ("make_ascii_uppercase", 1) => Some(CaseKind::Upper),
+        ("make_ascii_lowercase", 1) => Some(CaseKind::Lower),
+        _ => None,
+    }
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 /// Try to intercept a `Char.<method>` `&mut self` call.  Returns
 /// `Some(Value::unit())` when the interception fires (the mutation
@@ -36,24 +54,8 @@ pub(in super::super) fn try_intercept_char_mutator(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Accept both bare (`Char.<method>`) and module-prefixed
-    // (`core.text.char.Char.<method>`) forms.
-    let method = if let Some(idx) = func_name.rfind(".Char.") {
-        &func_name[idx + ".Char.".len()..]
-    } else if let Some(m) = func_name.strip_prefix("Char.") {
-        m
-    } else {
+    let Some(kind) = resolve_call(func_name, arg_count) else {
         return Ok(None);
-    };
-
-    // Only the in-place ASCII case mutators are handled here.  The
-    // pure-conversion `to_ascii_uppercase` / `to_ascii_lowercase`
-    // surfaces work correctly through the user-side body (they're
-    // by-value, no DerefMut involved).
-    let kind = match method {
-        "make_ascii_uppercase" if arg_count == 1 => CaseKind::Upper,
-        "make_ascii_lowercase" if arg_count == 1 => CaseKind::Lower,
-        _ => return Ok(None),
     };
 
     // arg[0] is `self` (CBGR ref to caller's Char slot, courtesy of

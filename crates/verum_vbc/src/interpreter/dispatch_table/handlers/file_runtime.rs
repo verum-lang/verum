@@ -167,6 +167,17 @@ fn declares_path(module: &VbcModule, id: FunctionId, qualifier: &str, count: u8)
 /// Resolve the operation without reading through any argument. Once selected,
 /// the usual path recognizer validates the actual carrier and propagates CBGR
 /// errors, including a stale path in the caller's register window.
+pub(super) fn resolve_call(
+    module: &VbcModule,
+    id: FunctionId,
+    name: &str,
+    count: u8,
+) -> Maybe<FileOperation> {
+    let (qualifier, bare) = name.rsplit_once('.').unwrap_or(("", name));
+    let operation = file_operation(bare, count)?;
+    declares_path(module, id, qualifier, count).then_some(operation)
+}
+
 pub(in super::super) fn try_intercept_file_runtime(
     state: &mut InterpreterState,
     func_id: FunctionId,
@@ -175,13 +186,10 @@ pub(in super::super) fn try_intercept_file_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let (qualifier, bare) = func_name.rsplit_once('.').unwrap_or(("", func_name));
-    let Some(operation) = file_operation(bare, arg_count) else {
+    let Some(operation) = resolve_call(&state.module, func_id, func_name, arg_count) else {
         return Ok(None);
     };
-    if !declares_path(&state.module, func_id, qualifier, arg_count)
-        || try_extract_path_arg(state, args_start_reg, caller_base)?.is_none()
-    {
+    if try_extract_path_arg(state, args_start_reg, caller_base)?.is_none() {
         return Ok(None);
     }
     operation(state, args_start_reg, caller_base)

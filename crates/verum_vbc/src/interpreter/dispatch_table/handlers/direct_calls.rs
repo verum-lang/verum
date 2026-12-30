@@ -81,19 +81,15 @@ impl Sites {
         (saved == site).then_some(body)
     }
 
-    /// A last-use proof may cross a plain Call only if this exact site
-    /// already entered an ordinary frame (or was verified as a non-intercepted
-    /// direct native call in the active image's baseline JIT cache). A target ID
-    /// or a prior invocation in a different image cannot rule out implicit
-    /// intercept arguments. Match handle_call without warming a site or changing
-    /// its verdict.
+    /// Require an observed selection for this exact image and operand
+    /// window. A compiled but unreached Call gives no such evidence.
     pub(in crate::interpreter) fn reads_only_arguments(
         state: &InterpreterState,
         caller: FunctionId,
         operand_pc: u16,
     ) -> bool {
-        Self::plain_body(state, caller, operand_pc).is_some()
-            || state.baseline_jit_verified_call_site(caller, operand_pc)
+        state.pending_call_witness.is_none()
+            && Self::plain_body(state, caller, operand_pc).is_some()
     }
 
     #[inline]
@@ -241,3 +237,8 @@ impl GenericSite {
 #[cfg(test)]
 #[path = "../../../../tests/interpreter/direct_calls.rs"]
 mod tests;
+
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/jit_last_use.rs"]
+mod jit_last_use;

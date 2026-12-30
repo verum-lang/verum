@@ -41,6 +41,50 @@ use crate::interpreter::permission::{PermissionDecision, PermissionScope};
 use crate::interpreter::state::InterpreterState;
 use crate::types::TypeId;
 use crate::value::Value;
+use verum_common::Maybe;
+
+enum ProcessCall {
+    SpawnOutput,
+    Spawn,
+    Wait,
+    TryWait,
+    ReadReady,
+    PrepareStdin,
+    WriteReady,
+    WriteAll,
+    ReadChunk,
+    ReadBuffer,
+    CloseBuffer,
+    Close,
+    Kill,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<ProcessCall> {
+    let (scope, bare) = func_name.rsplit_once('.').unwrap_or(("", func_name));
+    Some(match (scope, bare, arg_count) {
+        (_, "spawn_child_with_output", 1) => ProcessCall::SpawnOutput,
+        (_, "spawn_child", 1) => ProcessCall::Spawn,
+        (_, "wait_for_child", 1) => ProcessCall::Wait,
+        ("core.io.process", "try_wait_for_child", 1) => ProcessCall::TryWait,
+        ("core.io.process", "read_ready_chunk", 2) => ProcessCall::ReadReady,
+        ("core.io.process", "prepare_async_stdin_fd", 1) => ProcessCall::PrepareStdin,
+        ("core.io.process", "write_ready_chunk", 2) => ProcessCall::WriteReady,
+        #[cfg(windows)]
+        ("core.io.process", "write_all_to_fd", 2) => ProcessCall::WriteAll,
+        (_, "native_fd_write_all", 2) => ProcessCall::WriteAll,
+        (_, "native_fd_read_chunk", 2) => ProcessCall::ReadChunk,
+        // core.io.buffer supplies placeholder bodies for both raw operations.
+        (_, "__fd_read_chunk_raw", 2) => ProcessCall::ReadBuffer,
+        (_, "__fd_close_raw_buf", 1) => ProcessCall::CloseBuffer,
+        (_, "close_fd", 1) => ProcessCall::Close,
+        (_, "native_kill", 2) => ProcessCall::Kill,
+        _ => return None,
+    })
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 pub(in super::super) fn try_intercept_process_runtime(
     state: &mut InterpreterState,
@@ -49,42 +93,29 @@ pub(in super::super) fn try_intercept_process_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceProcess)
         && (func_name.contains("spawn") || func_name.contains("wait") || func_name.contains("exec.run"))
     {
+        let bare = func_name.rsplit('.').next().unwrap_or(func_name);
         eprintln!(
             "[process_runtime] called func_name='{}' bare='{}' arg_count={}",
             func_name, bare, arg_count
         );
     }
-    match bare {
-        // The Command builder's `output()` / `status()` methods
-        // both route through `spawn_child_with_output` after pinning
-        // stdio to Piped — intercept the helper and we cover both
-        // surface paths.
-        "spawn_child_with_output" if arg_count == 1 => {
-            intercept_spawn_with_output(state, args_start_reg, caller_base)
-        }
-        // VBC-PROC-3: `Command.spawn()` returns a Child handle without
-        // waiting.  Pre-fix this deferred to bytecode (which calls
-        // `core.sys.process_native::native_spawn` via FFI — fails at
-        // Tier-0 with the libSystem dispatch chain).  Now intercepted
-        // and routed through `std::process::Command::spawn` with the
-        // returned Child registered in CHILD_REGISTRY for downstream
-        // `wait_for_child` / `native_kill` / fd-IO operations.
-        "spawn_child" if arg_count == 1 => {
-            intercept_spawn_child(state, args_start_reg, caller_base)
-        }
-        // VBC-PROC-3: `wait_for_child(pid)` blocks until the registered
-        // child exits and returns its ExitStatus.  Pre-fix routed
-        // through `wait4`/`waitpid` FFI — fails at Tier-0 for the same
-        // reason.  Looks up CHILD_REGISTRY by pid; if the pid was
-        // produced by our `spawn_child` intercept we own the
-        // std::process::Child and call .wait() on it.  If the pid
-        // wasn't produced here (rare — e.g. external bytecode spawn),
-        // we fall back to libc::waitpid directly.
-        "try_wait_for_child" if func_name == "core.io.process.try_wait_for_child" && arg_count == 1 => {
+    let Some(call) = resolve_call(func_name, arg_count) else {
+        return Ok(None);
+    };
+    match call {
+        ProcessCall::SpawnOutput => intercept_spawn_with_output(state, args_start_reg, caller_base),
+        ProcessCall::Spawn => intercept_spawn_child(state, args_start_reg, caller_base),
+        ProcessCall::Wait => intercept_wait_for_child(state, args_start_reg, caller_base),
+        ProcessCall::WriteAll => intercept_native_fd_write_all(state, args_start_reg, caller_base),
+        ProcessCall::ReadChunk => intercept_native_fd_read_chunk(state, args_start_reg, caller_base),
+        ProcessCall::ReadBuffer => intercept_fd_read_chunk_bare(state, args_start_reg, caller_base),
+        ProcessCall::CloseBuffer => intercept_fd_close_bare(state, args_start_reg, caller_base),
+        ProcessCall::Close => intercept_close_fd(state, args_start_reg, caller_base),
+        ProcessCall::Kill => intercept_native_kill(state, args_start_reg, caller_base),
+        ProcessCall::TryWait => {
             let Some(pid) = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64() else {
                 return wrap_poll_result(state, Err("try_wait_for_child: expected an integer process id".into()));
             };
@@ -98,7 +129,7 @@ pub(in super::super) fn try_intercept_process_runtime(
             };
             wrap_poll_result(state, status)
         }
-        "read_ready_chunk" if func_name == "core.io.process.read_ready_chunk" && arg_count == 2 => {
+        ProcessCall::ReadReady => {
             let fd = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64();
             let max = unwrap_ref(state, args_start_reg + 1, caller_base)?.try_as_i64();
             let (Some(fd), Some(max)) = (fd, max) else {
@@ -111,9 +142,7 @@ pub(in super::super) fn try_intercept_process_runtime(
             };
             wrap_poll_result(state, result)
         }
-        "prepare_async_stdin_fd"
-            if func_name == "core.io.process.prepare_async_stdin_fd" && arg_count == 1 =>
-        {
+        ProcessCall::PrepareStdin => {
             let Some(fd) = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64() else {
                 let msg = alloc_string_value(
                     state,
@@ -130,9 +159,7 @@ pub(in super::super) fn try_intercept_process_runtime(
             };
             Ok(Some(value))
         }
-        "write_ready_chunk"
-            if func_name == "core.io.process.write_ready_chunk" && arg_count == 2 =>
-        {
+        ProcessCall::WriteReady => {
             let Some(fd) = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64() else {
                 return wrap_poll_result(
                     state,
@@ -148,49 +175,6 @@ pub(in super::super) fn try_intercept_process_runtime(
             };
             wrap_poll_result(state, result)
         }
-        "wait_for_child" if arg_count == 1 => {
-            intercept_wait_for_child(state, args_start_reg, caller_base)
-        }
-        // VBC-PROC-3: native fd-IO + signal helpers.  Same Tier-0
-        // FFI-bypass pattern — call libc directly so the Verum-side
-        // `Child.write_stdin` / `read_stdout` / `signal` end-to-end
-        // works in interpreter mode.
-        #[cfg(windows)]
-        "write_all_to_fd" if func_name == "core.io.process.write_all_to_fd" && arg_count == 2 => {
-            intercept_native_fd_write_all(state, args_start_reg, caller_base)
-        }
-        "native_fd_write_all" if arg_count == 2 => {
-            intercept_native_fd_write_all(state, args_start_reg, caller_base)
-        }
-        "native_fd_read_chunk" if arg_count == 2 => {
-            intercept_native_fd_read_chunk(state, args_start_reg, caller_base)
-        }
-        // T0111 LEG A — `core.io.buffer`'s `__fd_read_chunk_raw(fd, max)
-        // -> List<Byte>` has a PLACEHOLDER `.vr` body (`{ [] }`), so the
-        // bodyless-intrinsic gate in calls.rs never reaches the by-name
-        // dispatch for it: the placeholder body ran and produced
-        // permanent EOF for every `FdReader.read`.  Placeholder-body
-        // intrinsics require this HIGH-LEVEL name intercept (fires
-        // before any body dispatch) — same idiom as
-        // `native_fd_read_chunk` above.
-        "__fd_read_chunk_raw" if arg_count == 2 => {
-            intercept_fd_read_chunk_bare(state, args_start_reg, caller_base)
-        }
-        // T0111 LEG A — `__fd_close_raw_buf` (FdReader/BufReader
-        // owned-fd close in `core.io.buffer`) is the same
-        // placeholder-body idiom; route to the ONE close bridge so
-        // open_files-backed pipe fds actually close (pre-fix: silent
-        // no-op leak at Tier-0).
-        "__fd_close_raw_buf" if arg_count == 1 => {
-            intercept_fd_close_bare(state, args_start_reg, caller_base)
-        }
-        "close_fd" if arg_count == 1 => {
-            intercept_close_fd(state, args_start_reg, caller_base)
-        }
-        "native_kill" if arg_count == 2 => {
-            intercept_native_kill(state, args_start_reg, caller_base)
-        }
-        _ => Ok(None),
     }
 }
 

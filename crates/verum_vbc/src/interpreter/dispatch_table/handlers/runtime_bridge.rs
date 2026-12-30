@@ -34,6 +34,13 @@ use crate::interpreter::error::InterpreterResult;
 use crate::interpreter::state::InterpreterState;
 use crate::value::Value;
 
+pub(super) fn accepts_call(name: &str, count: u8) -> bool {
+    count == 0 && matches!(
+        name.rsplit('.').next(),
+        Some("verum_get_runtime_async_worker_threads" | "verum_get_runtime_task_stack_size")
+    )
+}
+
 /// Try to intercept a `verum_get_runtime_*` getter call. Returns
 /// `Some(Value)` when the call is recognised (the caller should
 /// install the result into `dst` and continue), `None` when it
@@ -51,19 +58,6 @@ pub(in super::super) fn try_intercept_runtime_bridge(
     arg_count: u8,
     _caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    if arg_count != 0 {
-        return Ok(None);
-    }
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    match bare {
-        "verum_get_runtime_async_worker_threads"
-        | "verum_get_runtime_task_stack_size" => {
-            // Both default to 0 — the documented "use the built-in
-            // default" sentinel. AOT replaces these with manifest
-            // values via `__verum_runtime_*` globals; the interpreter
-            // ships the manifest-default behaviour.
-            Ok(Some(Value::from_i64(0)))
-        }
-        _ => Ok(None),
-    }
+    // Both manifest getters use the built-in default sentinel in Tier 0.
+    Ok(accepts_call(func_name, arg_count).then(|| Value::from_i64(0)))
 }

@@ -34,6 +34,11 @@ use crate::interpreter::error::InterpreterResult;
 use crate::interpreter::state::InterpreterState;
 use crate::value::Value;
 
+pub(super) fn accepts_call(name: &str, count: u8) -> bool {
+    // Only the free function, never runtime.block_on(self, future).
+    count == 1 && name.rsplit('.').next() == Some("block_on")
+}
+
 /// Try to intercept `block_on` calls. Returns `Some(value)` when
 /// the call is recognised (the caller installs the result into
 /// `dst` and continues), `None` when it isn't (caller falls
@@ -57,18 +62,7 @@ pub(in super::super) fn try_intercept_async_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    if bare != "block_on" {
-        return Ok(None);
-    }
-    // The "future" argument index depends on whether we caught
-    // the free-fn `block_on(future)` (1 arg, idx 0) or the
-    // method `runtime.block_on(future)` (2 args: self, future
-    // — idx 1 from the original Call, but the calls.rs
-    // intercept layer doesn't know about CallM receivers,
-    // so this fast-path only fires for the free-fn form via
-    // `Call`).
-    if arg_count != 1 {
+    if !accepts_call(func_name, arg_count) {
         return Ok(None);
     }
     // Read the single argument (the "future" — really the

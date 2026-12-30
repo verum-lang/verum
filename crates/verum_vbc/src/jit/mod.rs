@@ -15,8 +15,8 @@ pub mod aarch64;
 pub mod exec_mem;
 pub mod verify;
 
-use crate::interpreter::dispatch_table::handlers::permits_native_body as is_non_intercepted_jit_callee;
 use crate::instruction::Reg;
+use crate::interpreter::dispatch_table::handlers::permits_native_body;
 use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult, InterpreterState};
 use crate::module::{FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, ValueRep};
@@ -674,7 +674,7 @@ impl JitCache {
         }
         if !module
             .get_function(func_id)
-            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
+            .is_some_and(|d| permits_native_body(module, d))
         {
             self.osr_slots[idx] = OsrCacheSlot::None;
             return;
@@ -818,7 +818,7 @@ impl JitCache {
         }
         if !module
             .get_function(func_id)
-            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
+            .is_some_and(|d| permits_native_body(module, d))
         {
             self.slots[idx] = JitSlot::Rejected;
             return CompileSlotOutcome::Rejected;
@@ -1201,7 +1201,7 @@ pub(crate) fn try_execute_live_osr_loop(
     let Some(frame) = state.call_stack.current() else {
         return Ok(LiveJitStep::Skipped);
     };
-    if frame.operand_end != u32::MAX {
+    if frame.operand_end != u32::MAX || state.pending_call_witness.is_some() {
         return Ok(LiveJitStep::Skipped);
     }
     if state.scalar_recording.is_some()

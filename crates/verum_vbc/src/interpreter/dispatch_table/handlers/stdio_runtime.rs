@@ -5,6 +5,30 @@ use super::super::super::error::InterpreterResult;
 use super::heap_helpers::extract_text_arg;
 use crate::interpreter::state::InterpreterState;
 use crate::value::Value;
+use verum_common::Maybe;
+
+enum Output {
+    Write(Stream, bool),
+    EmptyLine,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<Output> {
+    // Direct Call uses the bare selector for both core.io.stdio and
+    // core.text.format exports, independently of the module prefix.
+    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
+    Some(match (bare, arg_count) {
+        ("print", 1) => Output::Write(Stream::Stdout, false),
+        ("println", 1) => Output::Write(Stream::Stdout, true),
+        ("eprint", 1) => Output::Write(Stream::Stderr, false),
+        ("eprintln", 1) => Output::Write(Stream::Stderr, true),
+        ("println_empty", 0) => Output::EmptyLine,
+        _ => return None,
+    })
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 pub(in super::super) fn try_intercept_stdio_runtime(
     state: &mut InterpreterState,
@@ -13,32 +37,12 @@ pub(in super::super) fn try_intercept_stdio_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    match bare {
-        // Output: bare-name `print`/`println` are compiled to
-        // `DebugPrint` at codegen (with newline), so only mount-imported
-        // stdlib forms (`core.io.stdio.{print,println}` /
-        // `core.text.format.{print,println}`) reach here as a real
-        // Call. Both stdlib definitions are stdout writers — the only
-        // ambiguity would be an unrelated user-defined `print` or
-        // `println` falling through to the same name, which is
-        // vanishingly unlikely in scripts. No qualifier check needed.
-        // `eprint`/`eprintln`/`println_empty` aren't builtins so every
-        // call arrives here.
-        "print" if arg_count == 1 => {
-            intercept_write(state, args_start_reg, caller_base, Stream::Stdout, false)
+    match resolve_call(func_name, arg_count) {
+        Some(Output::Write(stream, newline)) => {
+            intercept_write(state, args_start_reg, caller_base, stream, newline)
         }
-        "println" if arg_count == 1 => {
-            intercept_write(state, args_start_reg, caller_base, Stream::Stdout, true)
-        }
-        "println_empty" if arg_count == 0 => intercept_println_empty(state),
-        "eprint" if arg_count == 1 => {
-            intercept_write(state, args_start_reg, caller_base, Stream::Stderr, false)
-        }
-        "eprintln" if arg_count == 1 => {
-            intercept_write(state, args_start_reg, caller_base, Stream::Stderr, true)
-        }
-        _ => Ok(None),
+        Some(Output::EmptyLine) => intercept_println_empty(state),
+        None => Ok(None),
     }
 }
 

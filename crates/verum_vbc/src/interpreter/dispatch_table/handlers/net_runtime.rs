@@ -1606,6 +1606,44 @@ use super::string_helpers::alloc_string_value;
 use crate::interpreter::permission::{PermissionDecision, PermissionScope};
 use crate::interpreter::state::InterpreterState;
 use crate::value::Value;
+use verum_common::Maybe;
+
+enum NetCall {
+    Connect,
+    UdpBind,
+    ListenerBind,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<NetCall> {
+    if arg_count != 1 {
+        return None;
+    }
+    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
+    // Preserve the direct-call spelling rules. The existing net::udp
+    // qualifier admits a network selector but does not select a UDP bind.
+    let udp = || func_name.contains("UdpSocket.") || func_name.contains("net.udp");
+    let listener = || func_name.contains("TcpListener.");
+    match bare {
+        "bind" if udp() => Some(NetCall::UdpBind),
+        "bind" if listener() => Some(NetCall::ListenerBind),
+        "connect"
+            if !udp()
+                && (listener()
+                    || func_name.contains("net.tcp")
+                    || func_name.contains("net::tcp")
+                    || func_name.contains("net::udp")
+                    || func_name.contains("TcpStream.")
+                    || func_name.contains("TcpStream::")) =>
+        {
+            Some(NetCall::Connect)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 pub(in super::super) fn try_intercept_net_runtime(
     state: &mut InterpreterState,
@@ -1614,47 +1652,13 @@ pub(in super::super) fn try_intercept_net_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Disambiguate against unrelated stdlib functions by qualifying
-    // on `core.net.{tcp,udp}` / `TcpStream.` / `TcpListener.` /
-    // `UdpSocket.`. This file intercepts ONLY the high-level
-    // network surface in `core.net`.
-    if !func_name.contains("net.tcp")
-        && !func_name.contains("net::tcp")
-        && !func_name.contains("net.udp")
-        && !func_name.contains("net::udp")
-        && !func_name.contains("TcpStream.")
-        && !func_name.contains("TcpStream::")
-        && !func_name.contains("TcpListener.")
-        && !func_name.contains("UdpSocket.")
-    {
-        return Ok(None);
-    }
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    let is_udp = func_name.contains("UdpSocket.") || func_name.contains("net.udp");
-    let is_listener = func_name.contains("TcpListener.");
-    match bare {
-        // `TcpStream.connect<A: ToSocketAddrs>(addr: A) ->
-        // Result<TcpStream, IoError>` — see `intercept_connect_text`.
-        "connect" if arg_count == 1 && !is_udp => {
-            intercept_connect_text(state, args_start_reg, caller_base)
-        }
-        // `UdpSocket.bind<A: ToSocketAddrs>(addr: A) ->
-        // Result<UdpSocket, IoError>` — bypass libSystem
-        // `socket(2)` + `bind(2)` via net_runtime::udp_bind.
-        "bind" if arg_count == 1 && is_udp => {
-            intercept_udp_bind_text(state, args_start_reg, caller_base)
-        }
-        // `TcpListener.bind<A: ToSocketAddrs>(addr: A) ->
-        // Result<TcpListener, IoError>` — bypass the iterator-bound
-        // path that crashes at `SocketAddr.ip` opcode 0x62 null-deref
-        // (the iteration's yielded SocketAddr value carries a stale
-        // pointer for some shape variants). Routes through
-        // `net_runtime::tcp_listen_v2` and constructs a real
-        // TcpListener record.
-        "bind" if arg_count == 1 && is_listener => {
+    match resolve_call(func_name, arg_count) {
+        Some(NetCall::Connect) => intercept_connect_text(state, args_start_reg, caller_base),
+        Some(NetCall::UdpBind) => intercept_udp_bind_text(state, args_start_reg, caller_base),
+        Some(NetCall::ListenerBind) => {
             intercept_listener_bind_text(state, args_start_reg, caller_base)
         }
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 

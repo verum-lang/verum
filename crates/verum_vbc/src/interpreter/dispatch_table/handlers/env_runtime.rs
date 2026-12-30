@@ -35,7 +35,41 @@ use crate::interpreter::permission::{PermissionDecision, PermissionScope};
 use crate::interpreter::state::InterpreterState;
 use crate::types::TypeId;
 use crate::value::Value;
+use verum_common::Maybe;
 use verum_common::well_known_types::{varerror_not_present_tag, varerror_not_unicode_tag};
+
+enum EnvCall {
+    VarOpt,
+    Var,
+    GetBytes,
+    SetBytes,
+    UnsetBytes,
+    SetVar,
+    RemoveVar,
+    CurrentDir,
+    SetCurrentDir,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<EnvCall> {
+    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
+    Some(match (bare, arg_count) {
+        ("var_opt", 1) => EnvCall::VarOpt,
+        ("var", 1) if is_env_qualified(func_name) => EnvCall::Var,
+        ("set_var", 2) if is_env_qualified(func_name) => EnvCall::SetVar,
+        ("remove_var", 1) => EnvCall::RemoveVar,
+        ("current_dir", 0) => EnvCall::CurrentDir,
+        ("set_current_dir", 1) => EnvCall::SetCurrentDir,
+        // The intrinsic dispatch bridge also resolves these bare names.
+        ("get_env_impl", 1) => EnvCall::GetBytes,
+        ("set_env_impl", 2) => EnvCall::SetBytes,
+        ("unset_env_impl", 1) => EnvCall::UnsetBytes,
+        _ => return None,
+    })
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 pub(in super::super) fn try_intercept_env_runtime(
     state: &mut InterpreterState,
@@ -44,40 +78,22 @@ pub(in super::super) fn try_intercept_env_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    // Disambiguation: only catch the env-namespace versions. `var`
-    // and `set_var` collide with too many other surfaces; gate
-    // them on `base.env` qualifier. `var_opt` and `remove_var`
-    // are unique enough.
-    match bare {
-        "var_opt" => {
-            if arg_count != 1 {
-                return Ok(None);
-            }
-            intercept_var_opt(state, args_start_reg, caller_base)
-        }
-        "var" => {
-            if arg_count != 1 || !is_env_qualified(func_name) {
-                return Ok(None);
-            }
-            intercept_var(state, args_start_reg, caller_base)
-        }
-        // ENV-IMPL-TRIO-1 (#55): the LOW-level `@intrinsic` trio the
-        // stdlib bodies bottom out in. The high-level intercepts above
-        // are gated on a `base.env` QUALIFIER — but bare-resolved call
-        // sites (every core-tests/base/env test mounts the prelude and
-        // calls `set_var(...)` unqualified) never match the gate, fall
-        // through to the `*_impl` stubs, and those had NO registration
-        // in either tier: `set_var` was a silent no-op, `var()` always
-        // Err (93/97 of base/env red). These three names are globally
-        // unique — no qualifier needed — and catching them closes EVERY
-        // path (`var`/`var_opt`/`set_var`/`remove_var` all funnel here).
-        "get_env_impl" if arg_count == 1 => {
+    let Some(call) = resolve_call(func_name, arg_count) else {
+        return Ok(None);
+    };
+    match call {
+        EnvCall::VarOpt => intercept_var_opt(state, args_start_reg, caller_base),
+        EnvCall::Var => intercept_var(state, args_start_reg, caller_base),
+        EnvCall::SetVar => intercept_set_var(state, args_start_reg, caller_base),
+        EnvCall::RemoveVar => intercept_remove_var(state, args_start_reg, caller_base),
+        EnvCall::CurrentDir => intercept_current_dir(state),
+        EnvCall::SetCurrentDir => intercept_set_current_dir(state, args_start_reg, caller_base),
+        EnvCall::GetBytes => {
             let name_bytes = extract_byte_list_arg(state, args_start_reg, caller_base)?;
             let key = String::from_utf8_lossy(&name_bytes).into_owned();
             env_get_maybe(state, &key)
         }
-        "set_env_impl" if arg_count == 2 => {
+        EnvCall::SetBytes => {
             let name_bytes = extract_byte_list_arg(state, args_start_reg, caller_base)?;
             let value_bytes = extract_byte_list_arg(state, args_start_reg + 1, caller_base)?;
             let key = String::from_utf8_lossy(&name_bytes).into_owned();
@@ -85,37 +101,12 @@ pub(in super::super) fn try_intercept_env_runtime(
             env_set_raw(state, &key, &value)?;
             Ok(Some(env_unit_ok(state)?))
         }
-        "unset_env_impl" if arg_count == 1 => {
+        EnvCall::UnsetBytes => {
             let name_bytes = extract_byte_list_arg(state, args_start_reg, caller_base)?;
             let key = String::from_utf8_lossy(&name_bytes).into_owned();
             env_unset_raw(state, &key)?;
             Ok(Some(env_unit_ok(state)?))
         }
-        "set_var" => {
-            if arg_count != 2 || !is_env_qualified(func_name) {
-                return Ok(None);
-            }
-            intercept_set_var(state, args_start_reg, caller_base)
-        }
-        "remove_var" => {
-            if arg_count != 1 {
-                return Ok(None);
-            }
-            intercept_remove_var(state, args_start_reg, caller_base)
-        }
-        "current_dir" => {
-            if arg_count != 0 {
-                return Ok(None);
-            }
-            intercept_current_dir(state)
-        }
-        "set_current_dir" => {
-            if arg_count != 1 {
-                return Ok(None);
-            }
-            intercept_set_current_dir(state, args_start_reg, caller_base)
-        }
-        _ => Ok(None),
     }
 }
 

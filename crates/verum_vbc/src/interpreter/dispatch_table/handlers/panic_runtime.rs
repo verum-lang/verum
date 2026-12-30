@@ -183,6 +183,13 @@ pub(super) fn take_panic(state: &mut InterpreterState, message: Reg, file: Reg, 
     Ok(super::super::DispatchResult::Continue)
 }
 
+pub(super) fn catches_unwind(module: &VbcModule, f: &FunctionDescriptor, count: u8) -> bool {
+    count == 1 && f.bytecode_length == 0 && !f.has_source_body && match f.intrinsic_name {
+        Some(id) => module.get_string(id) == Some("catch_unwind"),
+        None => canonical_panic_function(module, f, "catch_unwind"),
+    }
+}
+
 /// Try to intercept a `catch_unwind(f)` call.
 ///
 /// Returns `Some(Result<T, PanicInfo>)` when the call is recognised,
@@ -195,14 +202,7 @@ pub(in super::super) fn try_intercept_catch_unwind(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let Some(function) = state.module.get_function(callee_id) else { return Ok(None); };
-    if arg_count != 1 || function.bytecode_length != 0 || function.has_source_body {
-        return Ok(None);
-    }
-    let declared = match function.intrinsic_name {
-        Some(id) => state.module.get_string(id) == Some("catch_unwind"),
-        None => canonical_panic_function(&state.module, function, "catch_unwind"),
-    };
-    if !declared { return Ok(None); }
+    if !catches_unwind(&state.module, function, arg_count) { return Ok(None); }
 
     // Retrieve the closure argument. Two callable shapes reach us
     // (CATCH-UNWIND-CLOSURE-1): bare FuncRef and heap closure.
@@ -269,6 +269,11 @@ pub(in super::super) fn try_intercept_catch_unwind(
     }
 }
 
+pub(super) fn raises_panic(module: &VbcModule, f: &FunctionDescriptor, count: u8) -> bool {
+    count == 4 && module.header.version_minor < crate::format::PANIC_SITE_VERSION
+        && canonical_panic_function(module, f, "panic_impl")
+}
+
 /// Try to intercept a `panic_impl(msg, file, line, column)` call
 /// (PANIC-IMPL-EXIT-1, T0148).
 ///
@@ -296,7 +301,7 @@ pub(in super::super) fn try_intercept_panic_impl(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let Some(function) = state.module.get_function(callee_id) else { return Ok(None); };
-    if arg_count != 4 || state.module.header.version_minor >= crate::format::PANIC_SITE_VERSION || !canonical_panic_function(&state.module, function, "panic_impl") {
+    if !raises_panic(&state.module, function, arg_count) {
         return Ok(None);
     }
 

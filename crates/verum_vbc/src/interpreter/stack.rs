@@ -199,7 +199,7 @@ impl CallStack {
     }
 
     #[inline]
-    pub(super) fn can_push_frames(&self, count: usize) -> bool {
+    pub(crate) fn can_push_frames(&self, count: usize) -> bool {
         count <= self.max_depth.saturating_sub(self.frames.len())
     }
 

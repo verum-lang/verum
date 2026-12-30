@@ -56,15 +56,38 @@ use crate::interpreter::permission::{PermissionDecision, PermissionScope};
 use crate::interpreter::state::InterpreterState;
 use crate::types::VariantKind;
 use crate::value::Value;
+use verum_common::Maybe;
+
+enum ShellCall {
+    Run,
+    Sh,
+    ShCheck,
+}
+
+fn resolve_call(func_name: &str, arg_count: u8) -> Maybe<ShellCall> {
+    let bare = func_name.rsplit('.').next()?;
+    let op = match (bare, arg_count) {
+        ("run", 2) => ShellCall::Run,
+        ("sh", 1..) => ShellCall::Sh,
+        ("sh_check", 1..) => ShellCall::ShCheck,
+        _ => return None,
+    };
+    // Preserve bare registrations, exec entries and shell re-export prefixes.
+    (bare == func_name
+        || func_name.starts_with("core.shell.exec.")
+        || func_name.starts_with("core.shell.run")
+        || func_name.starts_with("core.shell.sh"))
+    .then_some(op)
+}
+
+pub(super) fn accepts_call(func_name: &str, arg_count: u8) -> bool {
+    resolve_call(func_name, arg_count).is_some()
+}
 
 /// Try to intercept a high-level shell-runtime call. Returns `Some(value)`
 /// when the interception fires (caller must store the value into the
 /// destination register and short-circuit normal call dispatch);
 /// returns `None` for any function name that doesn't match.
-///
-/// Hot-path invariant: this function does ONE string equality check
-/// (`func_name == "sh_check"`) and returns `None` for every other
-/// function call in the program. No allocation on the miss path.
 pub(in super::super) fn try_intercept_shell_runtime(
     state: &mut InterpreterState,
     func_name: &str,
@@ -72,56 +95,12 @@ pub(in super::super) fn try_intercept_shell_runtime(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Match the FUNCTION-NAME suffix against the canonical entry
-    // points. Codegen registers functions under fully-qualified
-    // names (`core.shell.exec.sh_check`), so we strip the prefix
-    // before comparing — module-relative resolution and direct
-    // bare-name calls both reach this intercept identically.
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    // Accept any qualified registration that ends with one of the
-    // canonical entry-points and lives under the `core.shell.*`
-    // umbrella.  The re-export at `core.shell.mod.vr` produces a
-    // second registration `core.shell.run` (in addition to the
-    // canonical `core.shell.exec.run`); both must reach the same
-    // intercept body.  Bare-name matches are accepted when the
-    // function isn't qualified at all (direct user-side
-    // registration shadowing the simple-name slot).
-    let is_canonical_entry = matches!(bare, "sh_check" | "sh" | "run");
-    if !is_canonical_entry {
-        return Ok(None);
-    }
-    let qualified_under_shell = func_name.starts_with("core.shell.")
-        && (func_name.starts_with("core.shell.exec.")
-            || func_name.starts_with("core.shell.run")
-            || func_name.starts_with("core.shell.sh")
-            || // Bare re-export forms `core.shell.run` /
-               // `core.shell.sh_check` (no `.exec.` segment).
-               matches!(
-                   func_name,
-                   "core.shell.run" | "core.shell.sh" | "core.shell.sh_check"
-               ));
-    let unqualified = !func_name.contains('.');
-    if !qualified_under_shell && !unqualified {
-        return Ok(None);
-    }
-
-    // Argv-style `run(program, args)` — bypasses the entire
-    // `Command::new(program).args(args)...output()` chain via
-    // direct `std::process::Command` dispatch.  Closes the
-    // build-paper.vr `run_step("pdflatex", args, ...)` failure
-    // mode that previously surfaced as `Err(nil)` because the
-    // Verum-side Command construction across the FFI boundary
-    // returned nil mid-chain.
-    if bare == "run" {
-        if arg_count != 2 {
-            return Ok(None);
-        }
-        return intercept_run_argv(state, args_start_reg, caller_base);
-    }
-
-    if arg_count == 0 {
-        return Ok(None);
-    }
+    let bare_result = match resolve_call(func_name, arg_count) {
+        Some(ShellCall::Run) => return intercept_run_argv(state, args_start_reg, caller_base),
+        Some(ShellCall::Sh) => true,
+        Some(ShellCall::ShCheck) => false,
+        None => return Ok(None),
+    };
     let cmd_val = state
         .registers
         .get(caller_base, crate::instruction::Reg(args_start_reg));
@@ -204,7 +183,7 @@ pub(in super::super) fn try_intercept_shell_runtime(
     // the checker — reading the honest .vr signature — had approved
     // the call. One entry point, one contract, both layers.
     if let Some(reason) = spawn_err {
-        if bare == "sh" {
+        if bare_result {
             // Mirror `ShellResult.from_error(SpawnFailed{..})`:
             // empty stdout, the error text as stderr, raw=255<<8.
             let msg = format!("spawn failed for `{cmd_text}`: {reason}");
@@ -220,7 +199,7 @@ pub(in super::super) fn try_intercept_shell_runtime(
         return Ok(Some(build_err_spawn_failed(state, &cmd_text, &reason)?));
     }
 
-    if bare == "sh" {
+    if bare_result {
         return Ok(Some(build_bare_shell_result(
             state,
             status_raw,
