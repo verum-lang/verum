@@ -1,0 +1,51 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, auth, decision
+// @description: Unit tests for auth/decision (combine precedence Deny > Ignore > Allow, name, permits_compile, forces_null)
+
+mount core.database.sqlite.native.ext.hooks.{
+    AdAllow, AdDeny, AdIgnore,
+};
+mount core.database.sqlite.native.auth.decision.{
+    combine, name, permits_compile, forces_null,
+};
+
+@test
+fn test_auth_decision_names_and_predicates() {
+    let d_allow = AdAllow;
+    let d_deny = AdDeny;
+    let d_ignore = AdIgnore;
+
+    assert_eq(name(&d_allow), "ALLOW".clone());
+    assert_eq(name(&d_deny), "DENY".clone());
+    assert_eq(name(&d_ignore), "IGNORE".clone());
+
+    assert(permits_compile(&d_allow));
+    assert(permits_compile(&d_ignore));
+    assert(!permits_compile(&d_deny));
+
+    assert(!forces_null(&d_allow));
+    assert(!forces_null(&d_deny));
+    assert(forces_null(&d_ignore));
+}
+
+@test
+fn test_auth_decision_combine_precedence() {
+    let c1 = combine(AdAllow, AdAllow);
+    assert_eq(name(&c1), "ALLOW".clone());
+
+    let c2 = combine(AdAllow, AdIgnore);
+    let c3 = combine(AdIgnore, AdAllow);
+    assert_eq(name(&c2), "IGNORE".clone());
+    assert_eq(name(&c3), "IGNORE".clone());
+
+    let c4 = combine(AdIgnore, AdDeny);
+    let c5 = combine(AdDeny, AdIgnore);
+    let c6 = combine(AdAllow, AdDeny);
+    let c7 = combine(AdDeny, AdAllow);
+    assert_eq(name(&c4), "DENY".clone());
+    assert_eq(name(&c5), "DENY".clone());
+    assert_eq(name(&c6), "DENY".clone());
+    assert_eq(name(&c7), "DENY".clone());
+}

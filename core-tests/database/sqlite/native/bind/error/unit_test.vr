@@ -1,0 +1,41 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, bind, error
+// @description: Unit tests for bind/error (BindError kinds, SQLite error codes, Eq)
+
+mount core.database.sqlite.native.bind.error.{
+    BindError, BeRange, BeWrongType, BeUnknownName, BeStmtBusy, BeTooLarge,
+    bind_error_kind, sqlite_error_code,
+};
+
+@test
+fn test_bind_error_kinds_and_sqlite_codes() {
+    let e_range = BeRange(0);
+    let e_type = BeWrongType("INTEGER".clone(), "TEXT".clone());
+    let e_name = BeUnknownName(":missing".clone());
+    let e_busy = BeStmtBusy;
+    let e_large = BeTooLarge(2_000_000_000);
+
+    assert_eq(bind_error_kind(&e_range), "range".clone());
+    assert_eq(bind_error_kind(&e_type), "wrong_type".clone());
+    assert_eq(bind_error_kind(&e_name), "unknown_name".clone());
+    assert_eq(bind_error_kind(&e_busy), "stmt_busy".clone());
+    assert_eq(bind_error_kind(&e_large), "too_large".clone());
+
+    assert_eq(sqlite_error_code(&e_range), 25);
+    assert_eq(sqlite_error_code(&e_type), 21);
+    assert_eq(sqlite_error_code(&e_name), 25);
+    assert_eq(sqlite_error_code(&e_busy), 5);
+    assert_eq(sqlite_error_code(&e_large), 18);
+}
+
+@test
+fn test_bind_error_equality() {
+    assert(BeRange(3) == BeRange(3));
+    assert(BeRange(3) != BeRange(4));
+    assert(BeStmtBusy == BeStmtBusy);
+    assert(BeUnknownName(":a".clone()) == BeUnknownName(":a".clone()));
+    assert(BeUnknownName(":a".clone()) != BeUnknownName(":b".clone()));
+    assert(BeTooLarge(100) != BeRange(100));
+}

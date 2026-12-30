@@ -1,0 +1,44 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, uri, parser
+// @description: Unit tests for uri/parser (raw paths, file: URIs with authority/percent-decoding/query params, UriError)
+
+mount core.base.{Result};
+mount core.database.sqlite.native.uri.parser.{
+    UeBadScheme, UeMalformedQuery, UeEmptyPath,
+    uri_error_name, parse,
+};
+
+@test
+fn test_uri_parse_raw_and_file_uris() {
+    let empty = "".clone();
+    assert(parse(&empty) is Result.Ok(_));
+
+    let raw = "/var/data/app.db".clone();
+    assert(parse(&raw) is Result.Ok(_));
+
+    let mem_uri = "file::memory:?cache=shared".clone();
+    assert(parse(&mem_uri) is Result.Ok(_));
+
+    let full_uri = "file://localhost/tmp/my%20app.db?mode=rwc&cache=shared&immutable=0&custom=ok&flagonly".clone();
+    assert(parse(&full_uri) is Result.Ok(_));
+
+    let empty_q = "file:/tmp/db.sqlite?".clone();
+    assert(parse(&empty_q) is Result.Ok(_));
+}
+
+@test
+fn test_uri_error_names_and_equality() {
+    let e1 = UeBadScheme;
+    let e2 = UeMalformedQuery;
+    let e3 = UeEmptyPath;
+    assert_eq(uri_error_name(&e1), "bad_scheme".clone());
+    assert_eq(uri_error_name(&e2), "malformed_query".clone());
+    assert_eq(uri_error_name(&e3), "empty_path".clone());
+    assert(UeBadScheme == UeBadScheme);
+    assert(UeMalformedQuery == UeMalformedQuery);
+    assert(UeEmptyPath == UeEmptyPath);
+    assert(UeBadScheme != UeEmptyPath);
+    assert(UeMalformedQuery != UeBadScheme);
+}

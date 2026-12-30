@@ -1,0 +1,63 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, text_encoding, kind
+// @description: Unit tests for text_encoding/kind (SQLITE_* codes, names, is_utf16, code_unit_bytes, from_numeric)
+
+mount core.database.sqlite.native.text_encoding.kind.{
+    SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_UTF16BE, SQLITE_UTF16_NATIVE, SQLITE_ANY, SQLITE_UTF16_ALIGNED,
+    TeUtf8, TeUtf16Le, TeUtf16Be, TeUtf16Native, TeAny, TeUtf16Aligned,
+    encoding_numeric, encoding_name, is_utf16, code_unit_bytes, from_numeric,
+};
+
+@test
+fn test_text_encoding_numeric_name_and_properties() {
+    let e_u8 = TeUtf8;
+    let e_le = TeUtf16Le;
+    let e_be = TeUtf16Be;
+    let e_nat = TeUtf16Native;
+    let e_any = TeAny;
+    let e_aln = TeUtf16Aligned;
+
+    assert_eq(encoding_numeric(&e_u8), SQLITE_UTF8);
+    assert_eq(encoding_numeric(&e_le), SQLITE_UTF16LE);
+    assert_eq(encoding_numeric(&e_be), SQLITE_UTF16BE);
+    assert_eq(encoding_numeric(&e_nat), SQLITE_UTF16_NATIVE);
+    assert_eq(encoding_numeric(&e_any), SQLITE_ANY);
+    assert_eq(encoding_numeric(&e_aln), SQLITE_UTF16_ALIGNED);
+
+    assert_eq(encoding_name(&e_u8), "UTF8".clone());
+    assert_eq(encoding_name(&e_le), "UTF16LE".clone());
+    assert_eq(encoding_name(&e_be), "UTF16BE".clone());
+    assert_eq(encoding_name(&e_nat), "UTF16".clone());
+    assert_eq(encoding_name(&e_any), "ANY".clone());
+    assert_eq(encoding_name(&e_aln), "UTF16_ALIGNED".clone());
+
+    assert(!is_utf16(&e_u8));
+    assert(!is_utf16(&e_any));
+    assert(is_utf16(&e_le));
+    assert(is_utf16(&e_be));
+    assert(is_utf16(&e_nat));
+    assert(is_utf16(&e_aln));
+
+    assert_eq(code_unit_bytes(&e_u8), 1);
+    assert_eq(code_unit_bytes(&e_le), 2);
+    assert_eq(code_unit_bytes(&e_be), 2);
+}
+
+@test
+fn test_text_encoding_from_numeric_roundtrip_and_fallback() {
+    let r2 = from_numeric(SQLITE_UTF16LE);
+    let r3 = from_numeric(SQLITE_UTF16BE);
+    let r4 = from_numeric(SQLITE_UTF16_NATIVE);
+    let r5 = from_numeric(SQLITE_ANY);
+    let r8 = from_numeric(SQLITE_UTF16_ALIGNED);
+    let r_unknown = from_numeric(99);
+
+    assert_eq(encoding_numeric(&r2), SQLITE_UTF16LE);
+    assert_eq(encoding_numeric(&r3), SQLITE_UTF16BE);
+    assert_eq(encoding_numeric(&r4), SQLITE_UTF16_NATIVE);
+    assert_eq(encoding_numeric(&r5), SQLITE_ANY);
+    assert_eq(encoding_numeric(&r8), SQLITE_UTF16_ALIGNED);
+    assert_eq(encoding_numeric(&r_unknown), SQLITE_UTF8);
+}

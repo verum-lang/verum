@@ -1,0 +1,47 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, export, schema_dump
+// @description: Unit tests for export/schema_dump (Table->Index->View->Trigger ordering, internal sqlite_ filtering, defaults)
+
+mount core.collections.List;
+mount core.database.sqlite.native.export.schema_dump.{
+    SokTable, SokIndex, SokView, SokTrigger,
+    schema_object_kind_name, schema_object, schema_dump_defaults, dump_schema,
+};
+
+@test
+fn test_schema_dump_ordering_and_internal_table_filtering() {
+    let k_t = SokTable;
+    let k_i = SokIndex;
+    let k_v = SokView;
+    let k_tr = SokTrigger;
+    assert_eq(schema_object_kind_name(&k_t), "TABLE".clone());
+    assert_eq(schema_object_kind_name(&k_i), "INDEX".clone());
+    assert_eq(schema_object_kind_name(&k_v), "VIEW".clone());
+    assert_eq(schema_object_kind_name(&k_tr), "TRIGGER".clone());
+
+    // Supply out of order + include internal sqlite_sequence table
+    let mut objs = List.new();
+    objs.push(schema_object(SokTrigger, "tr_a".clone(), "".clone(), "CREATE TRIGGER tr_a AFTER INSERT ON u BEGIN SELECT 1; END".clone()));
+    objs.push(schema_object(SokView, "v_u".clone(), "".clone(), "CREATE VIEW v_u AS SELECT id FROM u".clone()));
+    objs.push(schema_object(SokIndex, "idx_u".clone(), "".clone(), "CREATE INDEX idx_u ON u(id)".clone()));
+    objs.push(schema_object(SokTable, "sqlite_sequence".clone(), "".clone(), "CREATE TABLE sqlite_sequence(name,seq)".clone()));
+    objs.push(schema_object(SokTable, "u".clone(), "".clone(), "CREATE TABLE u(id INT)".clone()));
+
+    let opts = schema_dump_defaults();
+    let sql = dump_schema(&objs, &opts);
+    let expected = "BEGIN;\nCREATE TABLE u(id INT);\nCREATE INDEX idx_u ON u(id);\nCREATE VIEW v_u AS SELECT id FROM u;\nCREATE TRIGGER tr_a AFTER INSERT ON u BEGIN SELECT 1; END;\nCOMMIT;\n".clone();
+    assert_eq(sql, expected);
+}
+
+@test
+fn test_schema_dump_empty_and_internal_only() {
+    let opts = schema_dump_defaults();
+    let empty_objs = List.new();
+    assert_eq(dump_schema(&empty_objs, &opts), "BEGIN;\nCOMMIT;\n".clone());
+
+    let mut internal_only = List.new();
+    internal_only.push(schema_object(SokTable, "sqlite_stat1".clone(), "".clone(), "CREATE TABLE sqlite_stat1(tbl,idx,stat)".clone()));
+    assert_eq(dump_schema(&internal_only, &opts), "BEGIN;\nCOMMIT;\n".clone());
+}

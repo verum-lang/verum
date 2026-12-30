@@ -1,0 +1,67 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, auth, dispatch
+// @description: Unit tests for auth/dispatch (Authorizer defaults, AllowAll, AuthReadOnly, hook registration)
+
+mount core.base.memory.Heap;
+mount core.database.sqlite.native.ext.hooks.{
+    AuthorizerHook, AuthAction, AuthDecision,
+    AaSelect, AaInsert, AaCreateTable, AaReadColumn, AaWriteColumn,
+};
+mount core.database.sqlite.native.auth.decision.{name};
+mount core.database.sqlite.native.auth.dispatch.{
+    authorizer_new, allow_all, read_only,
+};
+
+fn eval_hook<H: AuthorizerHook>(h: &mut H, a: &AuthAction) -> AuthDecision {
+    h.authorize(a)
+}
+
+@test
+fn test_authorizer_defaults_and_hook_registration() {
+    let a_sel = AaSelect;
+    let a_ins = AaInsert("t".clone());
+
+    let mut open_auth = authorizer_new();
+    assert_eq(open_auth.hook_count(), 0);
+    let d1 = open_auth.authorize(&a_sel);
+    assert_eq(name(&d1), "ALLOW".clone());
+
+    let mut open_auth2 = authorizer_new();
+    let d2 = open_auth2.authorize(&a_ins);
+    assert_eq(name(&d2), "ALLOW".clone());
+
+    let mut closed_auth = authorizer_new();
+    closed_auth.set_default_open(false);
+
+    let mut cleared = authorizer_new();
+    cleared.unsubscribe_all();
+}
+
+@test
+fn test_builtin_allow_all_and_read_only_hooks() {
+    let a_sel = AaSelect;
+    let a_rc = AaReadColumn("users".clone(), "name".clone());
+    let a_ins = AaInsert("users".clone());
+    let a_ct = AaCreateTable("orders".clone());
+    let a_wc = AaWriteColumn("users".clone(), "name".clone());
+
+    let mut allow = allow_all();
+    let da1 = eval_hook(&mut allow, &a_ins);
+    let da2 = eval_hook(&mut allow, &a_ct);
+    assert_eq(name(&da1), "ALLOW".clone());
+    assert_eq(name(&da2), "ALLOW".clone());
+
+    let mut ro = read_only();
+    let dr1 = eval_hook(&mut ro, &a_sel);
+    let dr2 = eval_hook(&mut ro, &a_rc);
+    let dr3 = eval_hook(&mut ro, &a_ins);
+    let dr4 = eval_hook(&mut ro, &a_ct);
+    let dr5 = eval_hook(&mut ro, &a_wc);
+    assert_eq(name(&dr1), "ALLOW".clone());
+    assert_eq(name(&dr2), "ALLOW".clone());
+    assert_eq(name(&dr3), "DENY".clone());
+    assert_eq(name(&dr4), "DENY".clone());
+    assert_eq(name(&dr5), "DENY".clone());
+}

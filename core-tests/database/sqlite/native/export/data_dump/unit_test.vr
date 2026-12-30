@@ -1,0 +1,65 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, export, data_dump
+// @description: Unit tests for export/data_dump (INSERT, RFC-4180 CSV with header/quoting, JSONL escaping)
+
+mount core.base.{Text};
+mount core.collections.List;
+mount core.database.sqlite.native.export.value.{
+    ExportValue, EvNull, EvInteger, EvText, EvBlob,
+};
+mount core.database.sqlite.native.export.data_dump.{
+    DfInsert, DfCsv, DfJsonl,
+    dump_format_name, row_dump, render_row, render_csv_header,
+};
+
+@test
+fn test_dump_format_names_and_insert_csv_jsonl_rendering() {
+    let f_ins = DfInsert;
+    let f_csv = DfCsv;
+    let f_jsonl = DfJsonl;
+    assert_eq(dump_format_name(&f_ins), "insert".clone());
+    assert_eq(dump_format_name(&f_csv), "csv".clone());
+    assert_eq(dump_format_name(&f_jsonl), "jsonl".clone());
+
+    let mut cols: List<Text> = List.new();
+    cols.push("id".clone());
+    cols.push("note".clone());
+    cols.push("extra".clone());
+
+    let mut vals: List<ExportValue> = List.new();
+    vals.push(EvInteger(7_i64));
+    vals.push(EvText("a \"b\"\nc".clone()));
+    vals.push(EvNull);
+
+    let row = row_dump("notes".clone(), cols, vals);
+
+    let ins = render_row(&f_ins, &row);
+    assert_eq(ins, "INSERT INTO notes(id, note, extra) VALUES (7, 'a \"b\"\nc', NULL);\n".clone());
+
+    let hdr = render_csv_header(&row);
+    assert_eq(hdr, "\"id\",\"note\",\"extra\"\n".clone());
+
+    let csv = render_row(&f_csv, &row);
+    assert_eq(csv, "7,\"a \"\"b\"\"\nc\",\n".clone());
+
+    let jsonl = render_row(&f_jsonl, &row);
+    assert_eq(jsonl, "{\"id\":7, \"note\":\"a \\\"b\\\"\\nc\", \"extra\":null}\n".clone());
+}
+
+@test
+fn test_data_dump_blob_rendering() {
+    let mut cols: List<Text> = List.new();
+    cols.push("raw".clone());
+    let mut bytes: List<Byte> = List.new();
+    bytes.push(0x0F as Byte);
+    let mut vals: List<ExportValue> = List.new();
+    vals.push(EvBlob(bytes));
+    let row = row_dump("blobs".clone(), cols, vals);
+
+    let f_ins = DfInsert;
+    let f_jsonl = DfJsonl;
+    assert_eq(render_row(&f_ins, &row), "INSERT INTO blobs(raw) VALUES (X'0f');\n".clone());
+    assert_eq(render_row(&f_jsonl, &row), "{\"raw\":\"X'0f'\"}\n".clone());
+}

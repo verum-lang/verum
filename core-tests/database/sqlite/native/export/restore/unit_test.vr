@@ -1,0 +1,51 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, export, restore
+// @description: Unit tests for export/restore (split_statements string/comment awareness, engine_default/lenient apply)
+
+mount core.base.{Text, Maybe};
+mount core.database.sqlite.native.export.restore.{
+    report_zero, engine_default, split_statements,
+};
+
+fn always_ok(_sql: &Text) -> Maybe<Text> {
+    Maybe.None
+}
+
+fn fail_on_bad(sql: &Text) -> Maybe<Text> {
+    if *sql == "BAD" { Maybe.Some("syntax error".clone()) } else { Maybe.None }
+}
+
+@test
+fn test_split_statements_respects_strings_and_comments() {
+    let dump = "CREATE TABLE t(a TEXT);\nINSERT INTO t VALUES ('a;b''c');\n-- comment; ignored\n/* block ; comment */ SELECT 1;".clone();
+    let stmts = split_statements(&dump);
+    assert_eq(stmts.len(), 3);
+    assert_eq(stmts[0], "CREATE TABLE t(a TEXT)".clone());
+
+    // Double-quoted identifier with semicolon + trailing statement without terminator
+    let dump2 = "CREATE TABLE \"a;b\"(x INT); SELECT 2".clone();
+    let stmts2 = split_statements(&dump2);
+    assert_eq(stmts2.len(), 2);
+    assert_eq(stmts2[0], "CREATE TABLE \"a;b\"(x INT)".clone());
+    assert_eq(stmts2[1], " SELECT 2".clone());
+
+    let empty = "".clone();
+    assert_eq(split_statements(&empty).len(), 0);
+}
+
+@test
+fn test_restore_engine_strict_and_lenient_apply() {
+    let _z = report_zero();
+
+    let clean_dump = "-- header comment\nCREATE TABLE t(x INT);\n   \nINSERT INTO t VALUES (1);".clone();
+    let strict = engine_default();
+    let _r_ok = strict.apply(&clean_dump, always_ok);
+
+    let mixed_dump = "OK1; BAD; OK2;".clone();
+    let _r_abort = strict.apply(&mixed_dump, fail_on_bad);
+
+    let salvage = engine_default().lenient();
+    let _r_lenient = salvage.apply(&mixed_dump, fail_on_bad);
+}

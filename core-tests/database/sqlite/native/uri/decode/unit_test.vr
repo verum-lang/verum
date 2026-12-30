@@ -1,0 +1,26 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, uri, decode
+// @description: Unit tests for uri/decode (RFC 3986 percent_decode valid hex, mixed case, and malformed escapes)
+
+mount core.database.sqlite.native.uri.decode.{percent_decode};
+
+@test
+fn test_percent_decode_valid_and_malformed_sequences() {
+    let s1 = "my%20db%2Fname%3F1%262".clone();
+    assert_eq(percent_decode(&s1), "my db/name?1&2".clone());
+
+    let s_hex_case = "%61%41%7a%5A".clone();
+    assert_eq(percent_decode(&s_hex_case), "aAzZ".clone());
+
+    let s_plain = "plain_file.sqlite".clone();
+    assert_eq(percent_decode(&s_plain), "plain_file.sqlite".clone());
+
+    // Malformed / trailing percent sequences are preserved verbatim
+    let s_bad = "bad%ZZ%2".clone();
+    assert_eq(percent_decode(&s_bad), "bad%ZZ%2".clone());
+
+    let s_empty = "".clone();
+    assert_eq(percent_decode(&s_empty), "".clone());
+}

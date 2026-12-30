@@ -1,0 +1,63 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, bind, param
+// @description: Unit tests for bind/param (TypedParam kind names, byte sizes, null check, clone_param)
+
+mount core.collections.List;
+mount core.database.sqlite.native.bind.param.{
+    TpNull, TpInt64, TpReal, TpText, TpBlob, TpZeroBlob,
+    param_kind_name, param_byte_size, is_null_param, clone_param,
+};
+
+@test
+fn test_typed_param_kinds_sizes_and_null_check() {
+    let p_null = TpNull;
+    let p_int = TpInt64(99_i64);
+    let p_real = TpReal(2.5 as Float64);
+    let p_text = TpText("hello".clone());
+    let mut bytes: List<Byte> = List.new();
+    bytes.push(1 as Byte);
+    bytes.push(2 as Byte);
+    bytes.push(3 as Byte);
+    let p_blob = TpBlob(bytes);
+    let p_zero = TpZeroBlob(4096);
+
+    assert_eq(param_kind_name(&p_null), "NULL".clone());
+    assert_eq(param_kind_name(&p_int), "INTEGER".clone());
+    assert_eq(param_kind_name(&p_real), "REAL".clone());
+    assert_eq(param_kind_name(&p_text), "TEXT".clone());
+    assert_eq(param_kind_name(&p_blob), "BLOB".clone());
+    assert_eq(param_kind_name(&p_zero), "ZEROBLOB".clone());
+
+    assert_eq(param_byte_size(&p_null), 0);
+    assert_eq(param_byte_size(&p_int), 8);
+    assert_eq(param_byte_size(&p_real), 8);
+    assert_eq(param_byte_size(&p_text), 5);
+    assert_eq(param_byte_size(&p_blob), 3);
+    assert_eq(param_byte_size(&p_zero), 4096);
+
+    assert(is_null_param(&p_null));
+    assert(!is_null_param(&p_int));
+    assert(!is_null_param(&p_zero));
+}
+
+@test
+fn test_clone_param_preserves_kind_and_size() {
+    let mut bytes: List<Byte> = List.new();
+    bytes.push(0xAA as Byte);
+    bytes.push(0xBB as Byte);
+    let orig = TpBlob(bytes);
+    let copy = clone_param(&orig);
+    assert_eq(param_kind_name(&copy), "BLOB".clone());
+    assert_eq(param_byte_size(&copy), 2);
+
+    let orig_t = TpText("verum".clone());
+    let copy_t = clone_param(&orig_t);
+    assert_eq(param_kind_name(&copy_t), "TEXT".clone());
+    assert_eq(param_byte_size(&copy_t), 5);
+
+    let orig_z = TpZeroBlob(128);
+    let copy_z = clone_param(&orig_z);
+    assert_eq(param_byte_size(&copy_z), 128);
+}

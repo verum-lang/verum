@@ -1,0 +1,87 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, bind, bindset
+// @description: Unit tests for bind/bindset (BindSet bind, range/busy/too-large errors, reset vs clear, lookup)
+
+mount core.base.{Maybe, Result};
+mount core.database.sqlite.native.bind.param.{
+    TpInt64, TpText, TpZeroBlob, param_kind_name, is_null_param,
+};
+mount core.database.sqlite.native.bind.error.{
+    BeRange, BeStmtBusy, BeTooLarge,
+};
+mount core.database.sqlite.native.bind.bindset.{
+    DEFAULT_MAX_PAYLOAD_BYTES, bindset_new,
+};
+
+@test
+fn test_bindset_bind_lookup_reset_and_clear() {
+    let mut bs = bindset_new(2);
+    assert_eq(bs.parameter_count(), 2);
+    assert_eq(bs.populated_count(), 0);
+    assert(!bs.fully_bound());
+
+    // Initial slots are NULL; out-of-range lookup returns None
+    match bs.lookup(1) {
+        Maybe.Some(p) => assert(is_null_param(&p)),
+        Maybe.None    => assert(false),
+    }
+    assert(bs.lookup(0) is Maybe.None);
+    assert(bs.lookup(3) is Maybe.None);
+
+    assert(bs.bind(1, TpInt64(42_i64)) is Result.Ok(_));
+    assert_eq(bs.populated_count(), 1);
+    assert(!bs.fully_bound());
+
+    assert(bs.bind(2, TpText("alice".clone())) is Result.Ok(_));
+    assert_eq(bs.populated_count(), 2);
+    assert(bs.fully_bound());
+
+    match bs.lookup(2) {
+        Maybe.Some(p) => assert_eq(param_kind_name(&p), "TEXT".clone()),
+        Maybe.None    => assert(false),
+    }
+
+    // reset() clears step state while preserving bindings
+    bs.note_step_started();
+    bs.reset();
+    assert_eq(bs.populated_count(), 2);
+    assert(bs.bind(1, TpInt64(100_i64)) is Result.Ok(_));
+
+    // clear() resets every slot to NULL
+    bs.clear();
+    assert_eq(bs.populated_count(), 0);
+    assert(!bs.fully_bound());
+}
+
+@test
+fn test_bindset_error_guards() {
+    let mut bs = bindset_new(2);
+
+    // Out-of-range indices
+    match bs.bind(0, TpInt64(1_i64)) {
+        Result.Err(e) => assert(e == BeRange(0)),
+        Result.Ok(_)  => assert(false),
+    }
+    match bs.bind(3, TpInt64(1_i64)) {
+        Result.Err(e) => assert(e == BeRange(3)),
+        Result.Ok(_)  => assert(false),
+    }
+
+    // Payload exceeding SQLITE_LIMIT_LENGTH
+    let huge = DEFAULT_MAX_PAYLOAD_BYTES + 1;
+    match bs.bind(1, TpZeroBlob(huge)) {
+        Result.Err(e) => assert(e == BeTooLarge(huge)),
+        Result.Ok(_)  => assert(false),
+    }
+
+    // Busy statement refuses binds until finished
+    bs.note_step_started();
+    match bs.bind(1, TpInt64(7_i64)) {
+        Result.Err(e) => assert(e == BeStmtBusy),
+        Result.Ok(_)  => assert(false),
+    }
+    bs.note_step_finished();
+    assert(bs.bind(1, TpInt64(7_i64)) is Result.Ok(_));
+}

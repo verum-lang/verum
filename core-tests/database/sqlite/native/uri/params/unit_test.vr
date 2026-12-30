@@ -1,0 +1,87 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, uri, params
+// @description: Unit tests for uri/params (UriOpenMode, CacheMode, query_param, UriParams merge and known_key_count)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.uri.params.{
+    OmReadOnly, OmReadWrite, OmReadWriteCreate, OmMemory,
+    open_mode_text, parse_mode,
+    CmShared, CmPrivate,
+    cache_mode_text, parse_cache,
+    query_param, uri_params_default,
+};
+
+@test
+fn test_open_mode_and_cache_mode_parsing() {
+    let m_ro = OmReadOnly;
+    let m_rw = OmReadWrite;
+    let m_rwc = OmReadWriteCreate;
+    let m_mem = OmMemory;
+    assert_eq(open_mode_text(&m_ro), "ro".clone());
+    assert_eq(open_mode_text(&m_rw), "rw".clone());
+    assert_eq(open_mode_text(&m_rwc), "rwc".clone());
+    assert_eq(open_mode_text(&m_mem), "memory".clone());
+
+    let k_ro = "ro".clone();
+    let k_rw = "rw".clone();
+    let k_rwc = "rwc".clone();
+    let k_mem = "memory".clone();
+    let k_bad = "invalid".clone();
+    assert(parse_mode(&k_ro) is Maybe.Some(_));
+    assert(parse_mode(&k_rw) is Maybe.Some(_));
+    assert(parse_mode(&k_rwc) is Maybe.Some(_));
+    assert(parse_mode(&k_mem) is Maybe.Some(_));
+    assert(parse_mode(&k_bad) is Maybe.None);
+
+    let c_sh = CmShared;
+    let c_pr = CmPrivate;
+    assert_eq(cache_mode_text(&c_sh), "shared".clone());
+    assert_eq(cache_mode_text(&c_pr), "private".clone());
+
+    let k_sh = "shared".clone();
+    let k_pr = "private".clone();
+    assert(parse_cache(&k_sh) is Maybe.Some(_));
+    assert(parse_cache(&k_pr) is Maybe.Some(_));
+    assert(parse_cache(&k_bad) is Maybe.None);
+}
+
+@test
+fn test_uri_params_merge_known_and_extra_keys() {
+    let _qp = query_param("k".clone(), "v".clone());
+    let mut p = uri_params_default();
+    assert_eq(p.known_key_count(), 0);
+
+    let k_vfs = "vfs".clone();
+    let v_vfs = "unix-dotfile".clone();
+    let k_mode = "mode".clone();
+    let v_mode = "ro".clone();
+    let k_cache = "cache".clone();
+    let v_cache = "shared".clone();
+    let k_psow = "psow".clone();
+    let v_psow = "true".clone();
+    let k_nolock = "nolock".clone();
+    let v_nolock = "0".clone();
+    let k_imm = "immutable".clone();
+    let v_imm = "1".clone();
+    let k_custom = "app_tag".clone();
+    let v_custom = "v2".clone();
+
+    p.merge(&k_vfs, &v_vfs);
+    p.merge(&k_mode, &v_mode);
+    p.merge(&k_cache, &v_cache);
+    p.merge(&k_psow, &v_psow);
+    p.merge(&k_nolock, &v_nolock);
+    p.merge(&k_imm, &v_imm);
+    assert_eq(p.known_key_count(), 6);
+
+    // Unknown extra keys do not affect known_key_count
+    p.merge(&k_custom, &v_custom);
+    assert_eq(p.known_key_count(), 6);
+
+    // Invalid mode clears that known key slot
+    let v_bad = "bogus".clone();
+    p.merge(&k_mode, &v_bad);
+    assert_eq(p.known_key_count(), 5);
+}

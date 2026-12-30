@@ -1,0 +1,97 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, auth, action
+// @description: Unit tests for auth/action (display formatting and is_dml/is_ddl/is_meta/is_read classification)
+
+mount core.database.sqlite.native.ext.hooks.{
+    AaSelect, AaInsert, AaUpdate, AaDelete,
+    AaCreateTable, AaDropTable, AaCreateIndex, AaDropIndex,
+    AaCreateView, AaDropView, AaCreateTrigger, AaDropTrigger,
+    AaPragma, AaAttach, AaDetach,
+    AaTransaction, AaSavepoint, AaCopy,
+    AaFunction, AaReadColumn, AaWriteColumn,
+};
+mount core.database.sqlite.native.auth.action.{
+    display, is_dml, is_ddl, is_meta, is_read,
+};
+
+@test
+fn test_auth_action_display_formatting() {
+    let a_sel = AaSelect;
+    let a_ins = AaInsert("users".clone());
+    let a_upd = AaUpdate("users".clone());
+    let a_del = AaDelete("users".clone());
+    let a_ct = AaCreateTable("orders".clone());
+    let a_dt = AaDropTable("orders".clone());
+    let a_ci = AaCreateIndex("idx_u".clone());
+    let a_di = AaDropIndex("idx_u".clone());
+    let a_cv = AaCreateView("v_u".clone());
+    let a_dv = AaDropView("v_u".clone());
+    let a_ctr = AaCreateTrigger("tr_u".clone());
+    let a_dtr = AaDropTrigger("tr_u".clone());
+    let a_pr = AaPragma("journal_mode".clone());
+    let a_att = AaAttach("aux.db".clone());
+    let a_det = AaDetach("aux".clone());
+    let a_tx = AaTransaction;
+    let a_sp = AaSavepoint;
+    let a_cp = AaCopy;
+    let a_fn = AaFunction("lower".clone());
+    let a_rc = AaReadColumn("users".clone(), "email".clone());
+    let a_wc = AaWriteColumn("users".clone(), "email".clone());
+
+    assert_eq(display(&a_sel), "SELECT".clone());
+    assert_eq(display(&a_ins), "INSERT INTO users".clone());
+    assert_eq(display(&a_upd), "UPDATE users".clone());
+    assert_eq(display(&a_del), "DELETE FROM users".clone());
+    assert_eq(display(&a_ct), "CREATE TABLE orders".clone());
+    assert_eq(display(&a_dt), "DROP TABLE orders".clone());
+    assert_eq(display(&a_ci), "CREATE INDEX idx_u".clone());
+    assert_eq(display(&a_di), "DROP INDEX idx_u".clone());
+    assert_eq(display(&a_cv), "CREATE VIEW v_u".clone());
+    assert_eq(display(&a_dv), "DROP VIEW v_u".clone());
+    assert_eq(display(&a_ctr), "CREATE TRIGGER tr_u".clone());
+    assert_eq(display(&a_dtr), "DROP TRIGGER tr_u".clone());
+    assert_eq(display(&a_pr), "PRAGMA journal_mode".clone());
+    assert_eq(display(&a_att), "ATTACH aux.db".clone());
+    assert_eq(display(&a_det), "DETACH aux".clone());
+    assert_eq(display(&a_tx), "TRANSACTION".clone());
+    assert_eq(display(&a_sp), "SAVEPOINT".clone());
+    assert_eq(display(&a_cp), "COPY".clone());
+    assert_eq(display(&a_fn), "FN lower".clone());
+    assert_eq(display(&a_rc), "READ users.email".clone());
+    assert_eq(display(&a_wc), "WRITE users.email".clone());
+}
+
+@test
+fn test_auth_action_classification_predicates() {
+    let a_ins = AaInsert("t".clone());
+    let a_wc = AaWriteColumn("t".clone(), "c".clone());
+    let a_ct = AaCreateTable("t".clone());
+    let a_dtr = AaDropTrigger("tr".clone());
+    let a_pr = AaPragma("cache_size".clone());
+    let a_tx = AaTransaction;
+    let a_sel = AaSelect;
+    let a_rc = AaReadColumn("t".clone(), "c".clone());
+    let a_fn = AaFunction("abs".clone());
+
+    assert(is_dml(&a_ins));
+    assert(is_dml(&a_wc));
+    assert(!is_dml(&a_sel));
+    assert(!is_dml(&a_ct));
+
+    assert(is_ddl(&a_ct));
+    assert(is_ddl(&a_dtr));
+    assert(!is_ddl(&a_ins));
+    assert(!is_ddl(&a_pr));
+
+    assert(is_meta(&a_pr));
+    assert(is_meta(&a_tx));
+    assert(!is_meta(&a_sel));
+    assert(!is_meta(&a_fn));
+
+    assert(is_read(&a_sel));
+    assert(is_read(&a_rc));
+    assert(!is_read(&a_wc));
+    assert(!is_read(&a_fn));
+}

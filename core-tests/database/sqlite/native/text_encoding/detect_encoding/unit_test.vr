@@ -1,0 +1,56 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, text_encoding, detect_encoding
+// @description: Unit tests for text_encoding/detect_encoding (BOM priority and BOM-less UTF-16LE/BE/UTF-8 heuristics)
+
+mount core.collections.List;
+mount core.database.sqlite.native.text_encoding.kind.{
+    TeUtf8, TeUtf16Le, TeUtf16Be, encoding_name,
+};
+mount core.database.sqlite.native.text_encoding.detect_encoding.{detect_encoding};
+
+@test
+fn test_detect_encoding_bom_and_heuristics() {
+    // UTF-16LE BOM
+    let mut bom_le: List<u8> = List.new();
+    bom_le.push(0xFF as u8);
+    bom_le.push(0xFE as u8);
+    bom_le.push(0x41 as u8);
+    bom_le.push(0x00 as u8);
+    let d1 = detect_encoding(&bom_le);
+    assert_eq(encoding_name(&d1), "UTF16LE".clone());
+
+    // UTF-16BE BOM
+    let mut bom_be: List<u8> = List.new();
+    bom_be.push(0xFE as u8);
+    bom_be.push(0xFF as u8);
+    let d2 = detect_encoding(&bom_be);
+    assert_eq(encoding_name(&d2), "UTF16BE".clone());
+
+    // BOM-less UTF-16LE ASCII ("Hi")
+    let mut raw_le: List<u8> = List.new();
+    raw_le.push(0x48 as u8);
+    raw_le.push(0x00 as u8);
+    raw_le.push(0x69 as u8);
+    raw_le.push(0x00 as u8);
+    let d3 = detect_encoding(&raw_le);
+    assert_eq(encoding_name(&d3), "UTF16LE".clone());
+
+    // BOM-less UTF-16BE ASCII ("Hi")
+    let mut raw_be: List<u8> = List.new();
+    raw_be.push(0x00 as u8);
+    raw_be.push(0x48 as u8);
+    raw_be.push(0x00 as u8);
+    raw_be.push(0x69 as u8);
+    let d4 = detect_encoding(&raw_be);
+    assert_eq(encoding_name(&d4), "UTF16BE".clone());
+
+    // Plain ASCII UTF-8
+    let mut raw_u8: List<u8> = List.new();
+    raw_u8.push(0x53 as u8);
+    raw_u8.push(0x51 as u8);
+    raw_u8.push(0x4C as u8);
+    let d5 = detect_encoding(&raw_u8);
+    assert_eq(encoding_name(&d5), "UTF8".clone());
+}

@@ -1,0 +1,47 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, text_encoding, bom
+// @description: Unit tests for text_encoding/bom (detect_bom and bom_bytes for UTF-8, UTF-16LE, UTF-16BE, and none)
+
+mount core.collections.List;
+mount core.database.sqlite.native.text_encoding.bom.{
+    BkNone, BkUtf8, BkUtf16Le, BkUtf16Be,
+    bom_bytes, detect_bom,
+};
+
+@test
+fn test_detect_bom_all_variants() {
+    let mut b_u8: List<u8> = List.new();
+    b_u8.push(0xEF as u8);
+    b_u8.push(0xBB as u8);
+    b_u8.push(0xBF as u8);
+    b_u8.push(0x41 as u8);
+    let k_u8 = detect_bom(&b_u8);
+    assert(k_u8 is BkUtf8);
+    assert_eq(bom_bytes(&k_u8), 3);
+
+    let mut b_le: List<u8> = List.new();
+    b_le.push(0xFF as u8);
+    b_le.push(0xFE as u8);
+    let k_le = detect_bom(&b_le);
+    assert(k_le is BkUtf16Le);
+    assert_eq(bom_bytes(&k_le), 2);
+
+    let mut b_be: List<u8> = List.new();
+    b_be.push(0xFE as u8);
+    b_be.push(0xFF as u8);
+    let k_be = detect_bom(&b_be);
+    assert(k_be is BkUtf16Be);
+    assert_eq(bom_bytes(&k_be), 2);
+
+    let mut b_plain: List<u8> = List.new();
+    b_plain.push(0x53 as u8);
+    b_plain.push(0x45 as u8);
+    let k_none = detect_bom(&b_plain);
+    assert(k_none is BkNone);
+    assert_eq(bom_bytes(&k_none), 0);
+
+    let empty: List<u8> = List.new();
+    assert(detect_bom(&empty) is BkNone);
+}

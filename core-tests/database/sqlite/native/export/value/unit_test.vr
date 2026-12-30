@@ -1,0 +1,66 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, export, value
+// @description: Unit tests for export/value (ExportValue kind names, SQL literal rendering, text quoting, from_sql_value bridge)
+
+mount core.collections.List;
+mount core.database.sqlite.native.l6_session.sql_value.{
+    VNull, VInt, VReal, VText, VBlob,
+};
+mount core.database.sqlite.native.export.value.{
+    ExportValue, EvNull, EvInteger, EvReal, EvText, EvBlob,
+    ev_kind_name, sv_kind_name, render_sql_literal, quote_sql_text, from_sql_value,
+};
+
+@test
+fn test_export_value_kinds_and_sql_literal_rendering() {
+    let v_null = EvNull;
+    let v_int = EvInteger(-42_i64);
+    let v_real = EvReal(3.25 as Float64);
+    let v_neg_real = EvReal(-1.5 as Float64);
+    let v_text = EvText("O'Reilly".clone());
+    let mut blob: List<Byte> = List.new();
+    blob.push(0x48 as Byte);
+    blob.push(0x69 as Byte);
+    let v_blob = EvBlob(blob);
+
+    assert_eq(ev_kind_name(&v_null), "NULL".clone());
+    assert_eq(sv_kind_name(&v_int), "INTEGER".clone());
+    assert_eq(ev_kind_name(&v_real), "REAL".clone());
+    assert_eq(ev_kind_name(&v_text), "TEXT".clone());
+    assert_eq(ev_kind_name(&v_blob), "BLOB".clone());
+
+    assert_eq(render_sql_literal(&v_null), "NULL".clone());
+    assert_eq(render_sql_literal(&v_int), "-42".clone());
+    assert_eq(render_sql_literal(&v_real), "3.250000".clone());
+    assert_eq(render_sql_literal(&v_neg_real), "-1.500000".clone());
+    assert_eq(render_sql_literal(&v_text), "'O''Reilly'".clone());
+    assert_eq(render_sql_literal(&v_blob), "X'4869'".clone());
+
+    let plain = "plain".clone();
+    assert_eq(quote_sql_text(&plain), "'plain'".clone());
+}
+
+@test
+fn test_from_sql_value_bridge() {
+    let s_null = VNull;
+    let s_int = VInt(123_i64);
+    let s_real = VReal(2.0 as Float64);
+    let s_text = VText("hello".clone());
+    let mut bs: List<Byte> = List.new();
+    bs.push(0xAB as Byte);
+    let s_blob = VBlob(bs);
+
+    let e_null = from_sql_value(&s_null);
+    let e_int = from_sql_value(&s_int);
+    let e_real = from_sql_value(&s_real);
+    let e_text = from_sql_value(&s_text);
+    let e_blob = from_sql_value(&s_blob);
+
+    assert_eq(render_sql_literal(&e_null), "NULL".clone());
+    assert_eq(render_sql_literal(&e_int), "123".clone());
+    assert_eq(render_sql_literal(&e_real), "2.000000".clone());
+    assert_eq(render_sql_literal(&e_text), "'hello'".clone());
+    assert_eq(render_sql_literal(&e_blob), "X'ab'".clone());
+}
