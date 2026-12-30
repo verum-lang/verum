@@ -555,3 +555,88 @@ Separate single-entry process pairs showed lower peak RSS for both text
 applications in all six pairs (−8.38% and −9.15% respectively). Outlines
 used more execution CPU in all six pairs, with a median increase of 3.68%.
 These observations do not measure the RSS slope of a long-running service.
+
+### Full release with both changes (build 133)
+
+This macOS arm64 build added the guarded branch and the byte lifetime
+fix to build 132. The six-file delta has SHA-256
+`2825350303c64bde9cb2930c28b3f4cceb65337ad7d422f9f8033af535a54389`.
+The two-thread build used LLVM 23.1.8 and the normal hosted configuration
+of VBC 2.160. The embedded and no-runtime targets have separate profiles.
+The fresh library matched the byte digest above. All 587 modules decoded.
+The separate runtime gap and panic stub scans found zero sites. The
+staged CLI was 348,694,976 bytes with SHA-256
+`beba05bc3a229b019ea0c952689188bc023b32760a1705b43369e8c92abed239`.
+
+The three applications compiled from source to the same VBC image digests
+as build 132. The release measurement executor replayed eight entries per
+image, reproduced all outputs and matched the live heap sizes in the
+previous table. An independent build with just the second method branch
+accounted for all 3,320,648 fewer published allocations across the eight
+UHM entries (132,825,920 bytes). The logical allocation counts were
+unchanged. Both text programs matched the original allocation counts.
+
+The following comparisons use the **packaged CLIs**. The clean column
+is one start with an empty application cache for build 133. All other
+columns use six warm pairs per workload, in new processes, with equal
+numbers of starts in both orders. Percentages are medians of the ratios
+within pairs. The last column is the number of elapsed time wins.
+
+| Workload | Clean 133 ms | Warm 132 ms | Warm 133 ms | Elapsed | CPU | Peak RSS | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| UHM8 | 5,245 | 2,894.57 | 2,752.07 | −1.62% | −1.77% | +0.19% | 4/6 |
+| Routes, large | 5,970 | 2,765.30 | 2,715.95 | −1.68% | −1.20% | −6.89% | 5/6 |
+| Outlines, large | 4,687 | 1,409.80 | 1,415.96 | +0.75% | +1.17% | −10.76% | 2/6 |
+| Routes, small | 3,380 | 282.87 | 278.74 | −1.22% | −0.41% | +0.16% | 4/6 |
+| Outlines, small | 3,503 | 289.79 | 288.42 | −0.70% | −1.30% | −0.37% | 5/6 |
+| Hello | 403 | 23.62 | 23.87 | +0.60% | −2.34% | −0.11% | 2/6 |
+
+Both large text cases reduced peak RSS in six of six pairs. Outlines used
+more CPU in all six. The short-script gate returned mixed results. Cold
+RSS for large outlines remained 1,801 MiB. Reclaiming VM descriptors
+does not address the compiler's peak memory use.
+
+In the independent six-engine UHM M1 replay, each implementation passed
+its own output oracle on the first run and five repeats. Warm process
+medians were 2,692.1 ms for Verum, 1,013.1 ms for CPython, 617.9 ms for
+Node without JIT, 54.5 ms for Node, 38.1 ms for Deno and 32.4 ms for Bun.
+On two 96-module controls, executors A (132) and B (133) ran in ABBA
+order with two entries per process. Both produced 332542 and zero
+published objects per entry. Median execution CPU changed from 749.7
+to 751.7 ms with calls and 751.0 to 749.3 ms with inline arithmetic.
+These small differences on a shared host do not establish a speedup.
+
+### Which execution paths deserve attention?
+
+A separate macOS sampling experiment captured two windows per executor
+and input, at 0.45 and 1.60 seconds from launch. Each process executed
+the verified program three times. We collected 17,863 main-thread stack
+samples in twelve two-second windows. The following disjoint counts
+classify each sample by the first frame under the dispatch wrappers.
+They include work in descendants. Inlining can change this attribution.
+Timings above exclude profiling.
+
+| Input | First handler | Executor 132 | Executor 133 |
+|---|---|---:|---:|
+| UHM8 | iteration cycle | 34.1% | 37.7% |
+| UHM8 | bound method | 18.9% | 20.9% |
+| Routes | typed drop | 20.6% | 20.7% |
+| Routes | method call | 17.1% | 16.7% |
+| Outlines | extended instruction envelope | 24.5% | 25.5% |
+| Outlines | method call | 17.0% | 16.2% |
+
+A second view counts a family anywhere on the stack. These counts
+**overlap**. UHM had iteration frames in 1,635 of 2,970 samples and
+indexed reads in 1,000 of those 2,970 samples. The next experiment must
+carry values and generation deltas through the entire loop and reproduce
+observable exits. Reducing the number of method result boxes leaves most
+of that work in place.
+
+On outlines the fraction of stacks containing byte-view code rose from
+85/2,972 to 208/2,995. Three separate experiments tried resolving the
+return row once, reusing an exact heap lookup and scanning the contiguous
+register prefix. Their median paired execution CPU changes on outlines
+were +1.66%, +1.82% and +0.77%. None shipped. T6761 tracks eliminating
+the temporary descriptor when the backing storage and every observer
+are accounted for. A possible escape or interruption still needs the
+original materialization and validation semantics.
