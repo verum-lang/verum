@@ -3,47 +3,109 @@
 //! the result. An unresolved or dynamic call keeps the callback unrestricted.
 use super::*;
 
+#[cfg(test)]
+#[path = "../../tests/unit/prelude_snapshot_order.rs"]
+mod prelude_snapshots;
+
 /// Item indices are local to one immutable AST. Registering a source file and
 /// preparing it with its implicit prelude can give the same item different
 /// indices. Cache checks in the one snapshot whose declarations are in scope.
 struct PreparedCallableOwner {
     checker: Box<TypeChecker>,
     source: CallableSource,
-    offsets: Map<usize, (CallableSource, usize)>,
+    original: CallableSource,
+    order: PreparedItemOrder,
+    equivalent: Map<usize, (CallableSource, isize)>,
+}
+
+struct PreparedItemOrder {
+    prefix: usize,
+    // Only a filtered source needs a positional map. Retain original
+    // indices in source order, including declarations with equal spans.
+    retained: Option<List<usize>>,
+}
+
+impl PreparedItemOrder {
+    fn position(&self, item: usize) -> Option<usize> {
+        let rank = match &self.retained {
+            Some(indices) => indices.binary_search(&item).ok()?,
+            None => item,
+        };
+        self.prefix.checked_add(rank)
+    }
 }
 
 impl PreparedCallableOwner {
+    // Registered files and their lexical snapshots can differ by the exact
+    // compiler-generated prefix. Compare the entire suffix before cfg selection.
+    fn source_shift(&self, other: &verum_ast::Module) -> Option<isize> {
+        let original = self.original.module();
+        if original.items.len() == other.items.len() {
+            return (original == other).then_some(0);
+        }
+        let (raw, expanded, sign) = if original.items.len() > other.items.len() {
+            (other, original, 1)
+        } else {
+            (original, other, -1)
+        };
+        let prefix = expanded.items.len() - raw.items.len();
+        if raw.file_id != expanded.file_id || raw.span != expanded.span
+            || raw.attributes != expanded.attributes
+            || !verum_ast::prelude::is_injected_prelude_mount(expanded.items.first()?, raw.file_id)
+            || !verum_ast::prelude::is_injected_prelude_mount(self.source.module().items.first()?, raw.file_id)
+            || verum_ast::prelude::implicit_prelude_path(raw).is_none()
+            || &expanded.items.as_slice()[prefix..] != raw.items.as_slice()
+        {
+            return None;
+        }
+        if raw.is_script() {
+            // Scripts may also receive demand-driven mounts. Only the
+            // canonical injector can certify their exact order and contents.
+            let mut expected = raw.clone();
+            verum_ast::prelude::inject_implicit_prelude_mount(&mut expected);
+            if &expected != expanded { return None; }
+        } else if prefix != 1 {
+            return None;
+        }
+        Some(sign * isize::try_from(prefix).ok()?)
+    }
+
     fn new(checker: Box<TypeChecker>, owner: &Text, original: &CallableSource) -> Option<Self> {
         let source = checker.callable_source_module(owner)?;
-        // prepare_callable_evidence clones original and may prepend the
-        // implicit mount. All original items remain in their original order.
-        let offset = source.module().items.len().checked_sub(original.module().items.len())?;
-        let mut offsets = Map::new();
-        offsets.insert(std::ptr::from_ref(original.module()) as usize, (original.clone(), offset));
-        Some(Self { checker, source, offsets })
+        // Prelude insertion and cfg exclusion can cancel in the total
+        // length while shifting a call onto a neighbouring declaration.
+        let items = &original.module().items;
+        let include = |index: usize| checker.cfg_evaluator.should_include_item(&items[index]);
+        let retained = (0..items.len()).find(|&i| !include(i)).map(|first| {
+            (0..first).chain((first + 1..items.len()).filter(|&i| include(i))).collect::<List<_>>()
+        });
+        let count = retained.as_ref().map_or(items.len(), List::len);
+        let prefix = source.module().items.len().checked_sub(count)?;
+        Some(Self {
+            checker, source, original: original.clone(),
+            order: PreparedItemOrder { prefix, retained },
+            equivalent: Map::new(),
+        })
     }
 
     fn selected_function(&mut self, selected: &SourceFunction, remaining: &mut usize) -> Option<SourceFunction> {
         let original = selected.source.module();
-        let prepared = self.source.module();
-        if std::ptr::eq(original, prepared) { return Some(selected.clone()); }
+        if std::ptr::eq(original, self.source.module()) { return Some(selected.clone()); }
         let key = std::ptr::from_ref(original) as usize;
-        let offset = if let Some((_, offset)) = self.offsets.get(&key) {
-            *offset
+        let shift = if std::ptr::eq(original, self.original.module()) {
+            0
+        } else if let Some((_, shift)) = self.equivalent.get(&key) {
+            *shift
         } else {
             *remaining = remaining.checked_sub(original.items.len())?;
-            let offset = prepared.items.len().checked_sub(original.items.len())?;
-            let mut normalized = original.clone();
-            if offset != 0 {
-                verum_ast::prelude::inject_implicit_prelude_mount(&mut normalized);
-            }
-            if &normalized != prepared { return None; }
-            self.offsets.insert(key, (selected.source.clone(), offset));
-            offset
+            let shift = self.source_shift(original)?;
+            // Keep the snapshot alive for the lifetime of its address key.
+            self.equivalent.insert(key, (selected.source.clone(), shift));
+            shift
         };
         Some(SourceFunction {
             source: self.source.clone(),
-            item: selected.item.checked_add(offset)?,
+            item: self.order.position(selected.item.checked_add_signed(shift)?)?,
             member: selected.member,
         })
     }
@@ -2667,13 +2729,9 @@ impl TypeChecker {
             checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(scope));
             checker.set_current_module_path(name.clone());
             checker.register_stdlib_types_for_module(&parent.ast);
-            let mut module = std::borrow::Cow::Borrowed(&parent.ast);
-            if verum_ast::prelude::implicit_prelude_path(&module)
-                .is_some_and(|path| active.scope.registry.get_by_path(path).is_some())
-            {
-                verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
-            }
-            let errors = checker.prepare_module_declarations(&module);
+            let inject_prelude = verum_ast::prelude::implicit_prelude_path(&parent.ast)
+                .is_some_and(|path| active.scope.registry.get_by_path(path).is_some());
+            let errors = checker.prepare_evidence_declarations(&parent.ast, inject_prelude);
             if !errors.is_empty() || !checker.evidence_has_no_diagnostics() {
                 active.pending.lock().truncate(prior_count);
                 return None;
@@ -2684,14 +2742,10 @@ impl TypeChecker {
         checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(active.clone()));
         checker.set_current_module_path(owner.clone());
         checker.register_stdlib_types_for_module(source);
-        let mut module = std::borrow::Cow::Borrowed(source);
-        if !use_prelude_seed
+        let inject_prelude = !use_prelude_seed
             && verum_ast::prelude::implicit_prelude_path(source)
-                .is_some_and(|path| graph.read().get_by_path(path).is_some())
-        {
-            verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
-        }
-        let valid = checker.prepare_module_declarations(&module).is_empty()
+                .is_some_and(|path| graph.read().get_by_path(path).is_some());
+        let valid = checker.prepare_evidence_declarations(source, inject_prelude).is_empty()
             && checker.evidence_has_no_diagnostics();
         let prepared = &checker.source_type_registration.prepared_source;
         let Some(prepared) = prepared.as_ref().filter(|_| valid).cloned() else {
@@ -2882,7 +2936,7 @@ impl TypeChecker {
         let source = self.callable_source_module(owner)?;
         let mut found = None;
         for (item, entry) in source.module().items.iter().enumerate() {
-            if !self.cfg_evaluator.should_include(&entry.attributes) {
+            if !self.cfg_evaluator.should_include_item(entry) {
                 continue;
             }
             match &entry.kind {

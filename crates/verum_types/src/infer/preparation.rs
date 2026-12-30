@@ -5,6 +5,16 @@ use crate::TypeError;
 use verum_ast::{ItemKind, Module};
 use verum_common::{List, Set, Shared, Text};
 
+#[cfg(test)]
+#[path = "../../tests/unit/prelude_snapshots.rs"]
+mod prelude_snapshots;
+
+fn copy_declaration_source(module: &Module) -> Module {
+    #[cfg(test)]
+    prelude_snapshots::record_copy(module);
+    module.clone()
+}
+
 // Nested detail only. The compiler already accounts for the entire declaration
 // phase. Keep both clock reads and formatting off the normal execution path.
 fn preparation_start() -> Option<std::time::Instant> {
@@ -42,12 +52,39 @@ impl TypeChecker {
     /// The callback runs only after every declaration pass succeeds.
     #[must_use]
     pub fn with_prepared_module(&mut self, module: &Module, bodies: impl FnOnce(&mut Self)) -> List<TypeError> {
+        self.with_prepared_source(module, false, bodies)
+    }
+
+    #[must_use]
+    pub(super) fn prepare_evidence_declarations(
+        &mut self, module: &Module, inject_prelude: bool,
+    ) -> List<TypeError> {
+        self.with_prepared_source(module, inject_prelude, |_| {})
+    }
+
+    fn with_prepared_source(
+        &mut self, source: &Module, inject_prelude: bool, bodies: impl FnOnce(&mut Self),
+    ) -> List<TypeError> {
+        let injected = inject_prelude.then(|| {
+            let mut module = copy_declaration_source(source);
+            verum_ast::prelude::inject_implicit_prelude_mount(&mut module);
+            Shared::new(module)
+        });
+        let module = injected.as_deref().unwrap_or(source);
         self.seed_module_properties(&module.items);
         self.prepare_checked_count_file(module);
         self.register_declared_meta_macros(module);
         let parent = self.current_module_path().clone();
         let mut errors = self.prepare_module_imports(module, parent.as_str());
-        self.with_module_declarations(module, |checker| {
+        // Declaration passes consume the original item sequence. Only the
+        // lexical scope is filtered. Share this preparation's owned source
+        // exactly when those two views agree. A function or type can carry
+        // its cfg on the declaration itself, not on the enclosing item.
+        let lexical = injected.as_ref()
+            .filter(|ast| ast.items.iter().all(|item| self.cfg_evaluator.should_include_item(item)))
+            .cloned()
+            .unwrap_or_else(|| self.selected_declarations(module));
+        self.with_lexical_declarations(lexical, |checker| {
             errors.extend(checker.prepare_module_types_in_source_scope(module));
             errors.extend(checker.prepare_module_values_in_source_scope(module));
             checker.source_type_registration.prepared_source = checker
@@ -146,17 +183,23 @@ impl TypeChecker {
     pub fn with_module_declarations<T>(
         &mut self, module: &Module, prepare: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        self.enter_module_declarations(module);
+        self.with_lexical_declarations(self.selected_declarations(module), prepare)
+    }
+
+    fn with_lexical_declarations<T>(
+        &mut self, selected: Shared<Module>, prepare: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.source_type_registration.local_declarations
+            .push((self.current_module_path.clone(), selected));
         let result = prepare(self);
         self.source_type_registration.local_declarations.pop();
         result
     }
 
-    pub(super) fn enter_module_declarations(&mut self, module: &Module) {
-        let mut selected = module.clone();
-        selected.items.retain(|item| self.cfg_evaluator.should_include(&item.attributes));
-        self.source_type_registration.local_declarations
-            .push((self.current_module_path.clone(), Shared::new(selected)));
+    fn selected_declarations(&self, module: &Module) -> Shared<Module> {
+        let mut selected = copy_declaration_source(module);
+        selected.items.retain(|item| self.cfg_evaluator.should_include_item(item));
+        Shared::new(selected)
     }
 
     fn prepare_module_types_in_source_scope(&mut self, module: &Module) -> List<TypeError> {
