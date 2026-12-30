@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/net/tls13/keyschedule/derive_secret/unit_test.vr — RFC 8446 §7.1
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{HashKind};
+mount core.net.tls13.keyschedule.derive_secret.{
+    LABEL_DERIVED, LABEL_CLIENT_HS_TRAFFIC, LABEL_SERVER_HS_TRAFFIC,
+    derive_secret, derive_secret_with_empty_transcript,
+};
+
+@test
+fn test_tls13_derive_secret_sha256_and_sha384() {
+    assert_eq(LABEL_DERIVED.len(), 7);
+    assert_eq(LABEL_CLIENT_HS_TRAFFIC.len(), 12);
+    assert_eq(LABEL_SERVER_HS_TRAFFIC.len(), 12);
+
+    let secret256: [Byte; 32] = [0x44_u8; 32];
+    let hash256: [Byte; 32] = [0x55_u8; 32];
+    let c_hs = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_CLIENT_HS_TRAFFIC[..], &hash256[..]).unwrap();
+    let s_hs = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_SERVER_HS_TRAFFIC[..], &hash256[..]).unwrap();
+    assert_eq(c_hs.len(), 32);
+    assert_eq(s_hs.len(), 32);
+    assert(c_hs[0] != s_hs[0] || c_hs[1] != s_hs[1]);
+
+    let empty256 = derive_secret_with_empty_transcript(HashKind.Sha256, &secret256[..], &LABEL_DERIVED[..]).unwrap();
+    assert_eq(empty256.len(), 32);
+
+    let secret384: [Byte; 48] = [0x66_u8; 48];
+    let empty384 = derive_secret_with_empty_transcript(HashKind.Sha384, &secret384[..], &LABEL_DERIVED[..]).unwrap();
+    assert_eq(empty384.len(), 48);
+}

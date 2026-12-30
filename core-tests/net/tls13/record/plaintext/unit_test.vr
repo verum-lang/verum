@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/net/tls13/record/plaintext/unit_test.vr — TLSInnerPlaintext framing
+// =============================================================================
+
+mount core.net.tls13.record.content_type.{ContentType};
+mount core.net.tls13.record.plaintext.{
+    MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE,
+    RecordEncodeError, RecordDecodeError,
+    build_inner_plaintext, parse_inner_plaintext,
+};
+
+@test
+fn test_tls13_inner_plaintext_padding_and_errors() {
+    assert_eq(MAX_PLAINTEXT_SIZE, 16384);
+    assert_eq(MAX_CIPHERTEXT_SIZE, 16640);
+
+    let payload: [Byte; 4] = [0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8];
+    let inner = build_inner_plaintext(&payload[..], ContentType.ApplicationData, 7);
+    assert_eq(inner.len(), 4 + 1 + 7);
+
+    let (ct, parsed) = parse_inner_plaintext(inner.as_slice()).unwrap();
+    assert(ct is ContentType.ApplicationData);
+    assert_eq(parsed.len(), 4);
+    assert_eq(parsed[0], 0xDE_u8);
+    assert_eq(parsed[3], 0xEF_u8);
+
+    // Handshake content with zero padding.
+    let hs_inner = build_inner_plaintext(&[0x01_u8, 0x00_u8], ContentType.Handshake, 0);
+    let (ct_hs, hs_out) = parse_inner_plaintext(hs_inner.as_slice()).unwrap();
+    assert(ct_hs is ContentType.Handshake);
+    assert_eq(hs_out.len(), 2);
+
+    // Empty or all-zero inner plaintext returns NoContentType.
+    let empty: [Byte; 0] = [];
+    match parse_inner_plaintext(&empty[..]) {
+        Result.Err(RecordDecodeError.NoContentType) => {},
+        _ => panic("expected NoContentType for empty inner plaintext"),
+    }
+    let zeros: [Byte; 5] = [0_u8; 5];
+    match parse_inner_plaintext(&zeros[..]) {
+        Result.Err(RecordDecodeError.NoContentType) => {},
+        _ => panic("expected NoContentType for all-zero inner plaintext"),
+    }
+
+    assert(RecordEncodeError.FragmentTooLarge(20000) == RecordEncodeError.FragmentTooLarge(20000));
+    assert(!f"{RecordEncodeError.FragmentTooLarge(20000)}".is_empty());
+}

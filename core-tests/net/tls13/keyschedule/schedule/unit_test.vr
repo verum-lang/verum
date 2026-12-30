@@ -1,0 +1,55 @@
+// =============================================================================
+// core-tests/net/tls13/keyschedule/schedule/unit_test.vr — Full RFC 8446 §7.1 chain
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{HashKind};
+mount core.net.tls13.keyschedule.schedule.{
+    SecretBytes, EarlySecret, HandshakeSecret, MasterSecret,
+};
+
+@test
+fn test_tls13_key_schedule_full_progression_and_key_update() {
+    let ch_hash: [Byte; 32] = [0x10_u8; 32];
+    let sh_hash: [Byte; 32] = [0x20_u8; 32];
+    let sf_hash: [Byte; 32] = [0x30_u8; 32];
+    let cf_hash: [Byte; 32] = [0x40_u8; 32];
+    let dhe: [Byte; 32] = [0x50_u8; 32];
+
+    let early = EarlySecret.derive_no_psk(HashKind.Sha256).unwrap();
+    let eem = early.early_exporter_master(&ch_hash[..]).unwrap();
+    assert_eq(eem.len(), 32);
+
+    let hs_in = early.to_handshake_input().unwrap();
+    assert_eq(hs_in.len(), 32);
+    let hs = HandshakeSecret.derive(HashKind.Sha256, hs_in.as_slice(), &dhe[..]).unwrap();
+    let c_hs = hs.client_traffic(&sh_hash[..]).unwrap();
+    let s_hs = hs.server_traffic(&sh_hash[..]).unwrap();
+    let c_fin = c_hs.finished_key().unwrap();
+    let s_fin = s_hs.finished_key().unwrap();
+    assert_eq(c_fin.len(), 32);
+    assert(c_fin.as_slice()[0] != s_fin.as_slice()[0] || c_fin.as_slice()[1] != s_fin.as_slice()[1]);
+
+    let master_in = hs.to_master_input().unwrap();
+    let master = MasterSecret.derive(HashKind.Sha256, master_in.as_slice()).unwrap();
+    let c_ap = master.client_traffic(&sf_hash[..]).unwrap();
+    let _s_ap = master.server_traffic(&sf_hash[..]).unwrap();
+    let exp = master.exporter_master(&sf_hash[..]).unwrap();
+    let res = master.resumption_master(&cf_hash[..]).unwrap();
+    assert_eq(exp.len(), 32);
+    assert_eq(res.len(), 32);
+
+    // Derive AEAD keys (16B key, 12B IV) and reject invalid IV length != 12.
+    assert(c_ap.derive_keys(16, 12).is_ok());
+    assert(c_ap.derive_keys(16, 16).is_err());
+
+    // KeyUpdate advances application traffic secret to a distinct generation.
+    let c_ap_next = c_ap.next_generation().unwrap();
+    let fin0 = c_ap.finished_key().unwrap();
+    let fin1 = c_ap_next.finished_key().unwrap();
+    assert(fin0.as_slice()[0] != fin1.as_slice()[0] || fin0.as_slice()[1] != fin1.as_slice()[1]);
+
+    // SecretBytes accessor round-trip.
+    let sb = SecretBytes.from([1_u8, 2_u8, 3_u8]);
+    assert_eq(sb.len(), 3);
+    assert_eq(sb.as_slice()[2], 3_u8);
+}

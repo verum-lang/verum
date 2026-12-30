@@ -1,0 +1,23 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/zero_rtt_antireplay/unit_test.vr — RFC 8446 §8
+// =============================================================================
+
+mount core.time.instant.{Instant};
+mount core.net.tls13.handshake.zero_rtt_antireplay.{
+    ReplayConfig, ReplayGuard, NoReplayGuard,
+};
+
+@test
+fn test_tls13_zero_rtt_antireplay_config_and_guard() {
+    let cfg = ReplayConfig.default();
+    let bits = cfg.bits_per_bucket();
+    let k = cfg.hash_count();
+    assert(bits > 0);
+    assert_eq(bits % 64, 0);
+    assert(k >= 2 && k <= 16);
+
+    let mut guard = NoReplayGuard.new();
+    let now = Instant.now();
+    assert(guard.try_admit(b"psk-id", b"ch-hash", now.clone()));
+    assert(guard.try_admit(b"psk-id", b"ch-hash", now));
+}

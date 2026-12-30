@@ -1,0 +1,16 @@
+// =============================================================================
+// core-tests/net/quic/transport/batch_io/unit_test.vr — Batch UDP caps & limits
+// =============================================================================
+
+mount core.net.quic.transport.batch_io.{
+    DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE, BatchCapabilities,
+};
+
+@test
+fn test_quic_batch_io_limits_and_capabilities() {
+    assert_eq(DEFAULT_BATCH_SIZE, 64);
+    assert_eq(MAX_BATCH_SIZE, 1024);
+    assert(DEFAULT_BATCH_SIZE < MAX_BATCH_SIZE);
+    let _caps: BatchCapabilities = BatchCapabilities.none();
+    assert(true);
+}

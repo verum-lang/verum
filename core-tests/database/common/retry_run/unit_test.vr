@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/database/common/retry_run/unit_test.vr — run_with_retry_sync
+// =============================================================================
+
+mount core.database.common.error.{DbError, TimeoutPhase};
+mount core.database.common.retry.{RetryPolicy};
+mount core.database.common.retry_run.{run_with_retry_sync};
+
+@test
+fn test_database_retry_run_sync_paths() {
+    let ok_val = run_with_retry_sync(RetryPolicy.default(), || -> Result<Int, DbError> {
+        Result.Ok(77)
+    }).unwrap();
+    assert_eq(ok_val, 77);
+
+    // Non-retryable error returns immediately without retrying.
+    match run_with_retry_sync(RetryPolicy.default(), || -> Result<Int, DbError> {
+        Result.Err(DbError.Cancelled)
+    }) {
+        Result.Err(e) => assert(!e.is_retryable()),
+        Result.Ok(_) => panic("expected Cancelled error"),
+    }
+
+    // Disabled policy executes once and returns retryable error without sleeping.
+    match run_with_retry_sync(RetryPolicy.disabled(), || -> Result<Int, DbError> {
+        Result.Err(DbError.TimedOut { phase: TimeoutPhase.TpAcquire })
+    }) {
+        Result.Err(e) => assert(e.is_retryable()),
+        Result.Ok(_) => panic("expected TimedOut error"),
+    }
+}

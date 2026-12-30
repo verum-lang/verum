@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/ticket_issuer/unit_test.vr — RFC 8446 §4.6.1
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{CipherSuite};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes};
+mount core.net.tls13.handshake.messages.{HandshakeMessage};
+mount core.net.tls13.handshake.resumption.{SessionTicketKey, TicketError};
+mount core.net.tls13.handshake.ticket_issuer.{
+    IssueOptions, IssueError,
+    issue_post_handshake_ticket, issue_post_handshake_tickets,
+};
+
+@test
+fn test_tls13_ticket_issuer_options_batch_and_lifetime_bound() {
+    let stek = SessionTicketKey.generate();
+    let mut res_bytes: List<Byte> = [];
+    let mut i = 0;
+    while i < 32 { res_bytes.push((i as Byte) + 0x20_u8); i = i + 1; }
+    let res_master = SecretBytes.from(res_bytes);
+
+    let opts = IssueOptions.default()
+        .with_lifetime(3600_u32)
+        .with_0rtt_budget(16384_u32)
+        .with_alpn(List.from_slice(b"h3"));
+
+    let single = issue_post_handshake_ticket(
+        &stek,
+        CipherSuite.TlsAes128GcmSha256,
+        &res_master,
+        &opts,
+        1_750_000_000_u64,
+    ).unwrap();
+    assert(single is HandshakeMessage.NewSessionTicketMsg(_));
+
+    let batch = issue_post_handshake_tickets(
+        &stek,
+        CipherSuite.TlsAes128GcmSha256,
+        &res_master,
+        &opts,
+        2,
+        1_750_000_000_u64,
+    ).unwrap();
+    assert_eq(batch.len(), 2);
+
+    // RFC 8446 §4.6.1 caps ticket lifetime at 604_800 seconds (7 days).
+    let too_long = IssueOptions.default().with_lifetime(604_801_u32);
+    match issue_post_handshake_ticket(
+        &stek,
+        CipherSuite.TlsAes128GcmSha256,
+        &res_master,
+        &too_long,
+        1_750_000_000_u64,
+    ) {
+        Result.Err(IssueError.Ticket(TicketError.MalformedTicket)) => {},
+        _ => panic("expected MalformedTicket when lifetime exceeds 7 days"),
+    }
+}

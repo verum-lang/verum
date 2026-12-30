@@ -1,0 +1,18 @@
+// =============================================================================
+// core-tests/database/common/pool/unit_test.vr — Pool modes, stats, sizer config
+// =============================================================================
+
+mount core.database.common.pool.{
+    SessionMode, TransactionMode, StatementMode, PoolStats, AdaptiveSizerConfig,
+};
+
+@test
+fn test_database_pool_modes_stats_and_sizer_config() {
+    let _s: SessionMode = SessionMode();
+    let _t: TransactionMode = TransactionMode();
+    let _st: StatementMode = StatementMode();
+    let _stats: PoolStats = PoolStats.empty();
+    let _cfg0: AdaptiveSizerConfig = AdaptiveSizerConfig.default(0);
+    let _cfg8: AdaptiveSizerConfig = AdaptiveSizerConfig.default(8);
+    assert(true);
+}

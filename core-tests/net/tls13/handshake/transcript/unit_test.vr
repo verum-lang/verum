@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/transcript/unit_test.vr — RFC 8446 §4.4.1
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{HashKind};
+mount core.net.tls13.handshake.transcript.{Transcript};
+
+@test
+fn test_tls13_transcript_snapshot_and_hrr_reseed() {
+    let mut tr = Transcript.new(HashKind.Sha256);
+    assert(tr.hash_kind() is HashKind.Sha256);
+    let empty_snap = tr.snapshot();
+    assert_eq(empty_snap.len(), 32);
+
+    // Snapshot must not mutate the running transcript.
+    tr.append(b"ClientHello1");
+    let snap_a = tr.snapshot();
+    let snap_b = tr.snapshot();
+    assert_eq(snap_a.len(), 32);
+    assert_eq(snap_a[0], snap_b[0]);
+    assert_eq(snap_a[31], snap_b[31]);
+    assert(snap_a[0] != empty_snap[0] || snap_a[1] != empty_snap[1]);
+
+    // reseed_for_hrr wraps Hash(ClientHello1) in synthetic message_hash(254) framing.
+    tr.reseed_for_hrr();
+    let post_hrr = tr.snapshot();
+    assert_eq(post_hrr.len(), 32);
+    assert(post_hrr[0] != snap_a[0] || post_hrr[1] != snap_a[1]);
+
+    // SHA-384 transcript yields 48-byte snapshots.
+    let mut tr384 = Transcript.new(HashKind.Sha384);
+    assert(tr384.hash_kind() is HashKind.Sha384);
+    tr384.append(b"ClientHello384");
+    assert_eq(tr384.snapshot().len(), 48);
+    tr384.reseed_for_hrr();
+    assert_eq(tr384.snapshot().len(), 48);
+}

@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/net/quic/api/server/unit_test.vr — QuicServerError variants & Display
+// =============================================================================
+
+mount core.net.quic.api.server.{QuicServerError};
+mount core.net.quic.api.stream.{QuicStreamError};
+
+@test
+fn test_quic_server_error_variants_eq_and_display() {
+    let e_bind = QuicServerError.Bind("port in use");
+    let e_hs = QuicServerError.Handshake("alpn mismatch");
+    let e_closed = QuicServerError.Closed;
+    let e_stream = QuicServerError.StreamError(QuicStreamError.Closed);
+
+    assert(e_bind == QuicServerError.Bind("port in use"));
+    assert(e_bind != QuicServerError.Bind("other"));
+    assert(e_hs == QuicServerError.Handshake("alpn mismatch"));
+    assert(e_closed == QuicServerError.Closed);
+    assert(e_stream == QuicServerError.StreamError(QuicStreamError.Closed));
+    assert(e_bind != e_closed);
+
+    assert(f"{e_bind}".contains("port in use"));
+    assert(f"{e_hs}".contains("alpn mismatch"));
+    assert(!f"{e_closed}".is_empty());
+    assert(!f"{e_stream}".is_empty());
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/net/tls13/keyschedule/hkdf_label/unit_test.vr — RFC 8446 §7.1
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{HashKind};
+mount core.net.tls13.keyschedule.hkdf_label.{
+    TLS13_LABEL_PREFIX, encode_hkdf_label, hkdf_expand_label,
+};
+
+@test
+fn test_tls13_hkdf_label_encoding_and_expand() {
+    assert_eq(TLS13_LABEL_PREFIX.len(), 6);
+    assert_eq(TLS13_LABEL_PREFIX[0], 0x74_u8); // 't'
+    assert_eq(TLS13_LABEL_PREFIX[5], 0x20_u8); // ' '
+
+    // Wire encoding: uint16(32) || len("tls13 derived")=13 || "tls13 derived" || len(ctx)=0.
+    let encoded = encode_hkdf_label(32, b"derived", &[]);
+    assert_eq(encoded.len(), 2 + 1 + 6 + 7 + 1);
+    assert_eq(encoded[0], 0x00_u8);
+    assert_eq(encoded[1], 0x20_u8);
+    assert_eq(encoded[2], 13_u8);
+    assert_eq(encoded[encoded.len() - 1], 0x00_u8);
+
+    // SHA-256 and SHA-384 HKDF-Expand-Label produce exact requested lengths and domain separation.
+    let prk256: [Byte; 32] = [0x11_u8; 32];
+    let ctx: [Byte; 32] = [0x22_u8; 32];
+    let out_a = hkdf_expand_label(HashKind.Sha256, &prk256[..], b"key", &[], 16).unwrap();
+    let out_b = hkdf_expand_label(HashKind.Sha256, &prk256[..], b"iv", &[], 12).unwrap();
+    let out_c = hkdf_expand_label(HashKind.Sha256, &prk256[..], b"key", &ctx[..], 16).unwrap();
+    assert_eq(out_a.len(), 16);
+    assert_eq(out_b.len(), 12);
+    assert(out_a[0] != out_c[0] || out_a[1] != out_c[1]);
+
+    let prk384: [Byte; 48] = [0x33_u8; 48];
+    let out384 = hkdf_expand_label(HashKind.Sha384, &prk384[..], b"finished", &[], 48).unwrap();
+    assert_eq(out384.len(), 48);
+}

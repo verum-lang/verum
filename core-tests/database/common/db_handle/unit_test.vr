@@ -1,0 +1,45 @@
+// =============================================================================
+// core-tests/database/common/db_handle/unit_test.vr — Capability-typed Database<P, C>
+// =============================================================================
+
+mount core.base.memory.{Shared};
+mount core.database.common.capability.{
+    CAP_READ, CAP_WRITE, CAP_TX, CAP_ADMIN, CAP_NOTIFY, CAP_REPL,
+    DbAdmin, DbReadWriteTx, DbRead, DbNotify, DbReplication,
+};
+mount core.database.common.db_handle.{Database};
+
+@test
+fn test_database_handle_capability_constructors_and_narrowing() {
+    let pool = Shared.new(42);
+
+    let admin: Database<Int, DbAdmin> = Database.from_admin_pool(pool.clone());
+    assert_eq(admin.capability_name(), "admin");
+    assert(admin.capabilities().has(CAP_READ));
+    assert(admin.capabilities().has(CAP_WRITE));
+    assert(admin.capabilities().has(CAP_ADMIN));
+
+    // One-way narrowing: Admin -> ReadWriteTx -> Read.
+    let rw: Database<Int, DbReadWriteTx> = admin.into_readwrite();
+    assert_eq(rw.capability_name(), "read_write_tx");
+    assert(rw.capabilities().has(CAP_READ));
+    assert(rw.capabilities().has(CAP_WRITE));
+    assert(rw.capabilities().has(CAP_TX));
+    assert(!rw.capabilities().has(CAP_ADMIN));
+
+    let ro: Database<Int, DbRead> = rw.into_readonly();
+    assert_eq(ro.capability_name(), "read");
+    assert(ro.capabilities().has(CAP_READ));
+    assert(!ro.capabilities().has(CAP_WRITE));
+
+    // Direct specialized pool constructors.
+    let notify: Database<Int, DbNotify> = Database.from_notify_pool(pool.clone());
+    assert(notify.capabilities().has(CAP_NOTIFY));
+    assert(!notify.capabilities().has(CAP_WRITE));
+
+    let repl: Database<Int, DbReplication> = Database.from_replication_pool(pool.clone());
+    assert(repl.capabilities().has(CAP_REPL));
+
+    let direct_ro: Database<Int, DbRead> = Database.from_readonly_pool(pool);
+    assert_eq(direct_ro.capability_name(), "read");
+}

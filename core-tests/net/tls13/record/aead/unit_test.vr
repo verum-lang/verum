@@ -1,0 +1,71 @@
+// =============================================================================
+// core-tests/net/tls13/record/aead/unit_test.vr — RFC 8446 §5.2-§5.3 AeadState
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{AeadKind};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes};
+mount core.net.tls13.record.content_type.{ContentType};
+mount core.net.tls13.record.aead.{AeadState, Tls13RecordError};
+
+@test
+fn test_tls13_record_aead_seal_open_and_tamper_rejection() {
+    let key16: List<Byte> = [
+        0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8,
+        0x09_u8, 0x0A_u8, 0x0B_u8, 0x0C_u8, 0x0D_u8, 0x0E_u8, 0x0F_u8, 0x10_u8,
+    ];
+    let iv: [Byte; 12] = [0xAA_u8; 12];
+
+    let mut tx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key16.clone()), iv);
+    let mut rx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key16), iv);
+    assert_eq(tx.seq(), 0_u64);
+    assert_eq(rx.seq(), 0_u64);
+
+    // Seal & open first record with 3 bytes of inner padding.
+    let msg = b"hello tls13 record layer";
+    let mut record = tx.seal(&msg[..], ContentType.ApplicationData, 3).unwrap();
+    assert_eq(tx.seq(), 1_u64);
+    assert_eq(record[0], 23_u8); // outer ContentType.ApplicationData
+
+    // Tampered tag must fail with AeadFailure and MUST NOT advance rx.seq().
+    let last = record.len() - 1;
+    record[last] = record[last] ^ 0x01_u8;
+    match rx.open(record.as_slice()) {
+        Result.Err(Tls13RecordError.AeadFailure) => {},
+        _ => panic("expected AeadFailure on modified tag"),
+    }
+    assert_eq(rx.seq(), 0_u64);
+
+    // Restoring tag authenticates and advances rx.seq() to 1.
+    record[last] = record[last] ^ 0x01_u8;
+    let (ct, opened) = rx.open(record.as_slice()).unwrap();
+    assert(ct is ContentType.ApplicationData);
+    assert_eq(rx.seq(), 1_u64);
+    assert_eq(opened.len(), msg.len());
+    assert_eq(opened[0], msg[0]);
+
+    // Wrong outer content type is rejected with BadContentType.
+    let mut bad_ct = record.clone();
+    bad_ct[0] = 22_u8;
+    match rx.open(bad_ct.as_slice()) {
+        Result.Err(Tls13RecordError.BadContentType) => {},
+        _ => panic("expected BadContentType"),
+    }
+
+    // Short record is rejected with CiphertextTooShort.
+    let tiny: [Byte; 4] = [23_u8, 0x03_u8, 0x03_u8, 0x00_u8];
+    match rx.open(&tiny[..]) {
+        Result.Err(Tls13RecordError.CiphertextTooShort) => {},
+        _ => panic("expected CiphertextTooShort"),
+    }
+
+    // ChaCha20-Poly1305 round-trip.
+    let mut key32: List<Byte> = [];
+    let mut i = 0;
+    while i < 32 { key32.push((i as Byte) + 1_u8); i = i + 1; }
+    let mut ctx_tx = AeadState.new(AeadKind.ChaCha20Poly1305, SecretBytes.from(key32.clone()), iv);
+    let mut ctx_rx = AeadState.new(AeadKind.ChaCha20Poly1305, SecretBytes.from(key32), iv);
+    let cc_rec = ctx_tx.seal(b"chacha", ContentType.Handshake, 0).unwrap();
+    let (cc_ct, cc_plain) = ctx_rx.open(cc_rec.as_slice()).unwrap();
+    assert(cc_ct is ContentType.Handshake);
+    assert_eq(cc_plain.len(), 6);
+}

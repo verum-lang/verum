@@ -1,0 +1,59 @@
+// =============================================================================
+// core-tests/net/tls13/record/fragment/unit_test.vr — seal_all & HandshakeReassembler
+// =============================================================================
+
+mount core.net.tls13.cipher_suite.{AeadKind};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes};
+mount core.net.tls13.record.aead.{AeadState};
+mount core.net.tls13.record.content_type.{ContentType};
+mount core.net.tls13.record.fragment.{seal_all, HandshakeReassembler};
+
+@test
+fn test_tls13_record_fragment_seal_all_and_reassembler() {
+    let mut key: List<Byte> = [];
+    let mut i = 0;
+    while i < 16 { key.push(0x2A_u8); i = i + 1; }
+    let iv: [Byte; 12] = [0x11_u8; 12];
+    let mut tx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key.clone()), iv);
+    let mut rx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key), iv);
+
+    // Empty slice emits zero bytes and leaves seq untouched.
+    let empty: [Byte; 0] = [];
+    let none_wire = seal_all(&mut tx, ContentType.ApplicationData, &empty[..]).unwrap();
+    assert_eq(none_wire.len(), 0);
+    assert_eq(tx.seq(), 0_u64);
+
+    // Non-empty slice seals into one AEAD record and opens cleanly.
+    let wire = seal_all(&mut tx, ContentType.ApplicationData, b"fragment-ok").unwrap();
+    assert_eq(tx.seq(), 1_u64);
+    let (ct, plain) = rx.open(wire.as_slice()).unwrap();
+    assert(ct is ContentType.ApplicationData);
+    assert_eq(plain.len(), 11);
+
+    // HandshakeReassembler stitches two messages across split pushes.
+    let mut re = HandshakeReassembler.new();
+    assert_eq(re.buffered(), 0);
+    assert(re.take_next().is_none());
+
+    // Message 1: type=0x08, len=3, body=[0xAA, 0xBB, 0xCC] (7 bytes total).
+    // Message 2: type=0x14, len=2, body=[0x11, 0x22] (6 bytes total).
+    re.push(&[0x08_u8, 0x00_u8, 0x00_u8]); // partial header
+    assert_eq(re.buffered(), 3);
+    assert(re.take_next().is_none());
+
+    re.push(&[0x03_u8, 0xAA_u8, 0xBB_u8]); // still 1 byte short of msg 1
+    assert(re.take_next().is_none());
+
+    re.push(&[0xCC_u8, 0x14_u8, 0x00_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x22_u8]);
+    let m1 = re.take_next().unwrap();
+    assert_eq(m1.len(), 7);
+    assert_eq(m1[0], 0x08_u8);
+    assert_eq(m1[6], 0xCC_u8);
+
+    let m2 = re.take_next().unwrap();
+    assert_eq(m2.len(), 6);
+    assert_eq(m2[0], 0x14_u8);
+    assert_eq(m2[5], 0x22_u8);
+    assert_eq(re.buffered(), 0);
+    assert(re.take_next().is_none());
+}

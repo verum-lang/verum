@@ -1,0 +1,13 @@
+// =============================================================================
+// core-tests/net/tls13/session/state/unit_test.vr — Typed session phase markers
+// =============================================================================
+
+mount core.net.tls13.session.state.{Handshaking, Established, Closed};
+
+@test
+fn test_tls13_session_state_markers() {
+    let _hs: Handshaking = Handshaking();
+    let _est: Established = Established();
+    let _closed: Closed = Closed();
+    assert(true);
+}
