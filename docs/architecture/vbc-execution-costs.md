@@ -980,3 +980,45 @@ a complete turn on the closed graph. The missing fact is whether the
 caller can retain its live cursor and outstanding loans across all
 calls and all exits of a turn, including the branch that skips a call.
 The step count alone gives no wall-time estimate for such a change.
+
+### Publication traffic at constant live size (T6369)
+
+The second entry in each of three archived build 140 census runs ended
+with exactly the same live object count and bytes as the first. Even the
+individual producer balances were flat. Subtracting the two cumulative
+traffic ledgers shows how much the VM still published and retired.
+
+| Input | Objects published | Bytes published | Bytes retired |
+| --- | ---: | ---: | ---: |
+| Eight-file UHM M1 | 826,572 | 68,749,122 | 68,749,122 |
+| Large routes | 1,372,753 | 62,951,455 | 62,951,455 |
+| 129 documents | 549,776 | 27,141,358 | 27,141,358 |
+
+In the M1 image with payload BLAKE3
+`74add2052a9fd724af99fae0b7cb0616d79671fa22fbefde8a6a5a21b2c3a11c`,
+five arrays of 49 floats account for **36,800,000 bytes** of this traffic
+(53.5%). Function 11261, `Density7.from_cholesky`, constructs four at
+PCs 3, 51, 490 and 535. Function 11288 constructs one at PC 1542.
+Each executes 10,000 times. Each publishes a 48-byte descriptor, a
+152-byte initial backing and a 536-byte backing at the corresponding
+`ListPush` (PCs 29, 77, 516, 561 and 1568). The 32-slot intermediate
+backing is already elided. The initial backing alone costs 7,600,000
+published bytes per entry. A direct fill into final storage must preserve
+the logical budget, intermediate states at observable stops, generation
+changes and ownership transfer on return. Merely increasing the capacity
+hint can bypass the very growth path that establishes those facts.
+
+The routes image has a different pattern. `try_alloc` and
+`Text.try_with_capacity` each publish 122,458 objects of 48 bytes at
+their largest sites. The largest single producer on the document input
+is one 2,873,085-byte result from `read_to_string`. Ranking producers by
+both frequency and bytes separates repeated work from reading the input.
+These are VM header and payload charges. Allocator reuse, time per site,
+RSS and the lifetime of aliases require separate measurements.
+
+Use the [retention checker](../../scripts/ci/mixed_workloads/README.md)
+with `--graph-census` and at least two entries to reproduce the
+accounting on a fresh image. Use that image's own dispatch offsets.
+For this retrospective check, the obsolete heap field `collections` was
+verified as zero and removed in memory before validation. The current
+checker still rejects obsolete fields.

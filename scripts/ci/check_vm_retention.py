@@ -3,10 +3,11 @@
 
 import argparse
 import hashlib
+import heapq
 import json
 import re
 import sys
-from collections import Counter
+from collections import Counter, namedtuple
 from pathlib import Path
 
 U32 = (1 << 32) - 1
@@ -14,6 +15,7 @@ U64 = (1 << 64) - 1
 MAX_IMAGE = 64 << 20
 MAX_STEPS = 1_000_000_000
 HEADER = 24  # verum_common::layout::OBJECT_HEADER_SIZE
+UNIT, LIST = 0, 512  # verum_vbc::types::TypeId
 PHASES = {"read_and_verify", "decompress", "decode_and_validate", "prepare_dispatch", "entry_and_vm"}
 HEAP = {
     "allocated", "object_count", "peak_bytes", "total_allocs", "total_bytes",
@@ -148,6 +150,12 @@ GRAPH_EVENTS = GRAPH_EDGES | {"graph_store_block", "graph_indexed_load"}
 CLOSED_UNITS = ("owner", "turns", "steps")
 CLOSED_PREFIX = "iteration_closed_"
 CENSUS_LIMIT = 16 << 20
+PRODUCER_LIMIT = 5
+LOCATION = {"file", "line", "origin", "type_id"}
+TRAFFIC = ("objects", "bytes", "retired_objects", "retired_bytes")
+ORIGIN = ("function_id", "pc", "caller", "return_pc")
+Activity = namedtuple("Activity", "published_objects published_bytes retired_objects retired_bytes "
+                                  "delta_objects delta_bytes")
 
 
 def ledger(rows, name, keys):
@@ -187,10 +195,138 @@ def check_bridge(bridge):
             bridge["null_releases"] + bridge["unknown_releases"], "inconsistent CBGR releases")
 
 
+def dispatch_key(origin):
+    # Use comparable sentinels for deterministic ties, distinct from frame zero.
+    if origin is None:
+        return ()
+    fields("dispatch origin", origin, set(ORIGIN))
+    require((origin["caller"] is None) == (origin["return_pc"] is None), "partial caller")
+    for field in ORIGIN:
+        if field in ("caller", "return_pc") and origin[field] is None:
+            continue
+        unsigned(field, origin[field], maximum=U32)
+    return tuple(-1 if origin[k] is None else origin[k] for k in ORIGIN)
+
+
+def producer_key(row):
+    require(type(row["file"]) is str and 0 < len(row["file"]) <= 4096, "invalid producer file")
+    unsigned("producer line", row["line"], 1, U32)
+    unsigned("producer type", row["type_id"], maximum=U32)
+    return row["file"], row["line"], dispatch_key(row["origin"]), row["type_id"]
+
+
+def reconcile_transfers(live, sizes, reissues):
+    # The only in-place transfer (growth/locals/transfer.rs) issues one
+    # LIST descriptor and one UNIT backing together. Only the latter changes
+    # type. Retirement still debits the original site and original type.
+    changed = 0
+    for key, count in live.items():
+        if count == sizes[key] == 0:
+            continue
+        ty = key[-1]
+        require(ty in (UNIT, LIST), "producer type balance mismatch")
+        other = (*key[:-1], LIST if ty == UNIT else UNIT)
+        require(count == -live[other] and sizes[key] == -sizes[other], "producer balance mismatch")
+        if ty == UNIT:
+            check_size("transferred backing", count, sizes[key])
+            changed += count
+    require(changed <= reissues // 2, "missing backing transfer")
+
+
+def producer_ledger(snapshot, heap, shapes):
+    """Reconcile publications, live groups and registered objects in a fresh VM."""
+    traffic, rows, reissues = (snapshot.get(k) for k in ("traffic", "rows", "reissues"))
+    require(type(traffic) is list and len(traffic) <= 65536, "invalid producer traffic")
+    require(type(rows) is list and len(rows) <= 262144, "invalid live groups")
+    unsigned("reissues", reissues, maximum=heap["elided_allocs"])
+    require(reissues % 2 == 0, "incomplete transfer pair")
+    unsigned("live objects", heap["object_count"], maximum=3 << 20)
+    tagged = 0
+    counts = {}
+    live, sizes, observed = Counter(), Counter(), Counter()
+    for row in traffic:
+        fields("traffic", row, LOCATION | set(TRAFFIC))
+        key = producer_key(row)
+        for field in TRAFFIC:
+            unsigned(field, row[field], int(field == "objects"))
+        n, size, retired, freed = values = tuple(row[k] for k in TRAFFIC)
+        check_size("published", n, size)
+        check_size("retired", retired, freed)
+        check_size("remaining", n - retired, size - freed)
+        # The public file can be a host basename shared by multiple Rust sites.
+        if key in counts:
+            values = tuple(a + b for a, b in zip(counts[key], values))
+        counts[key] = values
+        live[key] += n - retired
+        sizes[key] += size - freed
+    expected = (heap["published_allocs"], heap["published_bytes"],
+                heap["total_frees"] - heap["elided_allocs"], heap["published_bytes"] - heap["allocated"])
+    require(all(sum(v[i] for v in counts.values()) == total for i, total in enumerate(expected)),
+            "traffic disagrees with heap")
+    groups = set()
+    for row in rows:
+        fields("live group", row, LOCATION | {"objects", "bytes", "object_bytes", "reissued"})
+        key = producer_key(row)
+        n, size = row["objects"], row["object_bytes"]
+        unsigned("live group count", n, 1, 3 << 20)
+        unsigned("object_bytes", size, HEADER, HEADER + U32)
+        unsigned("live group bytes", row["bytes"], n * size, n * size)
+        transfer = dispatch_key(row["reissued"])
+        group = key, size, transfer
+        require(group not in groups, "duplicate live group")
+        groups.add(group)
+        if transfer:
+            require(key[-1] == LIST, "unexpected transfer type")
+            tagged += n
+        live[key] -= n
+        sizes[key] -= n * size
+        observed[key[-1], size - HEADER] += n
+    # A transferred object may have retired or changed owner outside dispatch.
+    require(tagged <= reissues, "impossible transfer count")
+    reconcile_transfers(live, sizes, reissues)
+    require(observed == shapes, "live groups disagree with registered shapes")
+    return counts, reissues
+
+
+def producer_interval(before, after, elided):
+    """Retirement can exceed publication at a site even when the heap grows overall."""
+    old, previous = before
+    new, reissues = after
+    require(old.keys() <= new.keys() and previous <= reissues, "lost producer history")
+    require(reissues - previous <= elided, "uncharged transfer")
+    changes = {}
+    for key, values in new.items():
+        n, size, retired, freed = (a - b for a, b in zip(values, old.get(key, (0, 0, 0, 0))))
+        check_size("producer publications", n, size)
+        check_size("producer retirements", retired, freed)
+        if n or retired:
+            changes[key] = Activity(n, size, retired, freed, n - retired, size - freed)
+
+    def top(score):
+        candidates = ((-score(v), k) for k, v in changes.items() if score(v) > 0)
+        result = []
+        for _, key in heapq.nsmallest(PRODUCER_LIMIT, candidates):
+            file, line, origin, ty = key
+            frame = dict(zip(ORIGIN, (None if x == -1 else x for x in origin))) if origin else None
+            result.append(dict(file=file, line=line, origin=frame, published_type_id=ty,
+                               **changes[key]._asdict()))
+        return result
+
+    return dict(active_sites=len(changes), reissues=reissues - previous,
+                published_objects=sum(v.published_objects for v in changes.values()),
+                published_bytes=sum(v.published_bytes for v in changes.values()),
+                retired_objects=sum(v.retired_objects for v in changes.values()),
+                retired_bytes=sum(v.retired_bytes for v in changes.values()),
+                growth_bytes=sum(max(0, v.delta_bytes) for v in changes.values()),
+                release_bytes=sum(max(0, -v.delta_bytes) for v in changes.values()),
+                top_published=top(lambda v: v.published_bytes),
+                top_growth=top(lambda v: v.delta_bytes), top_release=top(lambda v: -v.delta_bytes))
+
+
 def census(snapshot, heap, bridge, shapes):
     require(type(shapes) is list and len(shapes) <= 16384, "invalid allocation shapes")
     count = size = 0
-    seen = set()
+    seen = {}
     for shape in shapes:
         require(type(shape) is list and len(shape) == 3, "invalid allocation shape")
         ty, payload, objects = shape
@@ -198,7 +334,7 @@ def census(snapshot, heap, bridge, shapes):
         unsigned("payload", payload, maximum=U32)
         unsigned("multiplicity", objects, 1)
         require((ty, payload) not in seen, "duplicate allocation shape")
-        seen.add((ty, payload))
+        seen[ty, payload] = objects
         count += objects
         size += objects * (HEADER + payload)
     require((count, size) == (heap["object_count"], heap["allocated"]), "shape totals mismatch")
@@ -259,7 +395,8 @@ def census(snapshot, heap, bridge, shapes):
             require(count <= probes.get(parent, 0), "unmatched private method")
     if "closed_flow_version" in snapshot:
         unsigned("closed_flow_version", snapshot["closed_flow_version"], 1, 1)
-    return probes, runs, totals, admitted, snapshot.get("closed_flow_version")
+    graph = probes, runs, totals, admitted, snapshot.get("closed_flow_version")
+    return graph, producer_ledger(snapshot, heap, seen)
 
 
 def closed_interval(previous, current, steps, version):
@@ -437,17 +574,21 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
             check_heap(current, previous)
             check_tables(current_tables, previous_tables)
             if graph_census:
-                ctor = census(snapshots["after_ctors"], heap["after_ctors"],
-                              bridges["after_ctors"], shapes["after_ctors"])
+                ctor_data = (snapshots["after_ctors"], bridges["after_ctors"], shapes["after_ctors"])
+                # The harness emits the same immutable constructor snapshot at every return.
+                ctor_id = hashlib.sha256(json.dumps(ctor_data, sort_keys=True).encode()).digest()
                 if i == 1:
+                    ctor, last_producers = census(ctor_data[0], heap["after_ctors"], *ctor_data[1:])
                     baseline = ({}, {}, dict.fromkeys(ctor[2], 0), {}, ctor[4])
                     graph_interval(baseline, ctor, row["ctor_instructions"])
-                    ctor_graph = last_graph = ctor
-                require(ctor == ctor_graph, "constructor graph counters changed")
-                graph = census(snapshots["after_entry"], current,
-                               bridges["after_entry"], shapes["after_entry"])
+                    fixed_ctor, last_graph = ctor_id, ctor
+                require(ctor_id == fixed_ctor, "constructor graph counters changed")
+                graph, producers = census(snapshots["after_entry"], current,
+                                          bridges["after_entry"], shapes["after_entry"])
                 interval = graph_interval(last_graph, graph, row["entry_instructions"])
-                last_graph = graph
+                activity = producer_interval(last_producers, producers,
+                                             current["elided_allocs"] - previous["elided_allocs"])
+                last_graph, last_producers = graph, producers
             require(stdout.read(len(answer)) == answer, "stdout mismatch")
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"invocation {i}: {exc}") from exc
@@ -463,6 +604,7 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
         })
         if graph_census:
             samples[-1]["graph"] = interval
+            samples[-1]["producers"] = activity
         if varying:
             samples[-1].update(fixture_slot=slot, entry_instructions=steps,
                                expected_stdout_sha256=hashlib.sha256(answer).hexdigest())

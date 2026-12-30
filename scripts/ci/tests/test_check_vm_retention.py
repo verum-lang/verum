@@ -82,12 +82,24 @@ def traced(i):
                   [dict(caller=1, header=49, target=1, reason="graph_store_block"), n],
                   [dict(caller=1, header=12, target=1, reason="graph_indexed_load"), 3 * n],
                   [dict(caller=1, header=40, target=2, reason="batch_physical"), n]]
+        first = dict(file="vm.rs", line=1, type_id=1, origin=None)
+        second = dict(file="vm.rs", line=1, type_id=2,
+                      origin=dict(function_id=0, pc=0, caller=None, return_pc=None))
+        small = 24 * (objects - 1)
         row["heap_census"][phase] = dict(
             complete=True, live_objects=objects, tracked_objects=objects,
             live_bytes=size, tracked_bytes=size, dropped=0, mismatches=0,
             iteration_losses=0, variant_losses=0, iteration_batches=n, elided_method_frames=3 * n,
             iteration_early_exits=dict.fromkeys(retention.EARLY_EXITS | {"terminal_committed"}, 0),
             iteration_runs=[[run, n]], iteration_probes=probes,
+            reissues=0,
+            rows=[dict(first, objects=objects - 1, object_bytes=24, bytes=small, reissued=None),
+                  dict(second, objects=1, object_bytes=size - small, bytes=size - small, reissued=None)],
+            traffic=[dict(first, objects=objects - 1, bytes=small, retired_objects=0, retired_bytes=0),
+                     dict(second, objects=heap_stats["published_allocs"] - (objects - 1),
+                          bytes=heap_stats["published_bytes"] - small,
+                          retired_objects=heap_stats["total_frees"],
+                          retired_bytes=heap_stats["published_bytes"] - size)],
         )
     return row
 
@@ -107,6 +119,101 @@ def closed_samples():
                     site = dict(caller=1, header=header, target=2, reason="iteration_closed_" + prefix + key)
                     snap["iteration_probes"].append([site, n * amount])
     return rows
+
+
+class Producers(unittest.TestCase):
+    def test_totals_exclude_constructors_and_previous_entries(self):
+        rows = [traced(0), traced(1)]
+        first, second = analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]
+        self.assertEqual(first["producers"]["published_bytes"], 64_617_484 - 51_111)
+        p = second["producers"]
+        self.assertEqual((p["published_bytes"], p["published_objects"]), (64_565_727, 1_411_716))
+        self.assertEqual(p["retired_bytes"], 64_565_727 - second["delta_bytes"])
+        self.assertEqual(p["growth_bytes"] - p["release_bytes"], second["delta_bytes"])
+        self.assertEqual(p["top_growth"][0]["origin"]["pc"], 0)
+        self.assertIsNone(p["top_growth"][1]["origin"])
+        self.assertEqual(p["top_growth"][0]["delta_objects"], 0)
+        self.assertEqual(p["top_release"], [])
+
+    def test_reissue_keeps_original_producer_and_changes_registered_type(self):
+        stats = heap(128, 2, 256, 2, 128)
+        stats.update(elided_allocs=2, elided_bytes=128, total_allocs=4, total_bytes=256, total_frees=2)
+        snap = dict(rows=[], traffic=[], reissues=2)
+        transfer = dict(function_id=4, pc=9, caller=0, return_pc=0)
+        shapes = {(512, 24): 1, (512, 56): 1}
+        for line, ty, size in [(1, 512, 48), (2, 0, 80)]:
+            site = dict(file="vm.rs", line=line, origin=None, objects=1, bytes=size)
+            snap["traffic"].append(dict(site, type_id=ty, retired_objects=0, retired_bytes=0))
+            snap["rows"].append(dict(site, type_id=512, object_bytes=size, reissued=transfer))
+        ledger = retention.producer_ledger(snap, stats, shapes)
+        with self.assertRaisesRegex(ValueError, "uncharged"):
+            retention.producer_interval(({}, 0), ledger, 0)
+        p = retention.producer_interval(({}, 0), ledger, 2)
+        self.assertEqual(p["reissues"], 2)
+        self.assertEqual(p["top_published"][0]["published_type_id"], 0)
+        snap["traffic"][1]["type_id"] = 2
+        with self.assertRaisesRegex(ValueError, "producer type"):
+            retention.producer_ledger(snap, stats, shapes)
+        snap["traffic"][1]["type_id"] = 0
+        snap["rows"][1]["line"] += 1
+        with self.assertRaisesRegex(ValueError, "producer balance"):
+            retention.producer_ledger(snap, stats, shapes)
+
+    def test_shared_host_basename_merges_traffic_but_live_groups_are_unique(self):
+        rows = [traced(0), traced(1)]
+        snap = rows[1]["heap_census"]["after_entry"]
+        for field in ("traffic", "rows"):
+            group = snap[field][0]
+            group["objects"] -= 1
+            group["bytes"] -= 24
+            snap[field].append(dict(group, objects=1, bytes=24))
+            if field == "traffic":
+                analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        with self.assertRaisesRegex(ValueError, "duplicate live group"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_reject_bad_attribution_at_unchanged_heap_totals(self):
+        for mutate in [
+            lambda c: c.pop("traffic"),
+            lambda c: c["rows"][0].update(object_bytes=25),
+            lambda c: c["rows"][1].update(reissued=False),
+            lambda c: c["traffic"][1]["origin"].update(pc=False),
+            lambda c: c["traffic"][1]["origin"].update(caller=0),
+            lambda c: c["traffic"][1].update(line=2),
+            lambda c: c["traffic"][1].update(bytes=c["traffic"][1]["bytes"] + 24,
+                                             retired_bytes=c["traffic"][1]["retired_bytes"] + 24),
+        ]:
+            rows = [traced(0), traced(1)]
+            mutate(rows[-1]["heap_census"]["after_entry"])
+            with self.subTest(line=mutate.__code__.co_firstlineno), self.assertRaises(ValueError):
+                analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        rows = [traced(0), traced(1)]
+        rows[-1]["registered_shapes"]["after_entry"][1][0] += 1
+        with self.assertRaisesRegex(ValueError, "registered shapes"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        rows = [traced(0), traced(1)]
+        ctor = rows[-1]["heap_census"]["after_ctors"]
+        for k in ("traffic", "rows"):
+            ctor[k][0]["line"] += 1
+        with self.assertRaisesRegex(ValueError, "constructor"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_equal_turnover_and_opposite_net_changes_stay_visible(self):
+        old = {("vm.rs", i, (), 1): (2, 64, 1, 32) for i in range(1, 10)}
+        new = {k: (3, 96, 2, 64) for k in reversed(old)}
+        new["vm.rs", 1, (), 1] = (2, 64, 2, 64)
+        new["vm.rs", 2, (), 1] = (3, 96, 1, 32)
+        p = retention.producer_interval((old, 0), (new, 0), 0)
+        self.assertEqual((p["growth_bytes"], p["release_bytes"]), (32, 32))
+        self.assertEqual([s["line"] for s in p["top_published"]], [2, 3, 4, 5, 6])
+        self.assertEqual(p["top_release"][0]["delta_objects"], -1)
+        self.assertEqual(p["top_growth"][0]["delta_objects"], 1)
+        with self.assertRaisesRegex(ValueError, "lost producer"):
+            retention.producer_interval((new, 0), ({k: v for k, v in new.items() if k[1] != 1}, 0), 0)
+        new["vm.rs", 3, (), 1] = (3, 87, 2, 55)
+        new["vm.rs", 4, (), 1] = (3, 89, 2, 57)
+        with self.assertRaisesRegex(ValueError, "producer publications"):
+            retention.producer_interval((old, 0), (new, 0), 0)
 
 
 class GraphCensus(unittest.TestCase):

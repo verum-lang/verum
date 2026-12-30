@@ -212,5 +212,25 @@ for the units of each counter. Validate any required coverage against known
 workload counts separately. Timing runs retain the 64 KiB line limit and reject
 diagnostic fields.
 
+Read `samples[i].producers` for allocation traffic per entry. The checker
+matches the complete live distribution by current type and payload size to
+`registered_shapes`. It also checks publication and retirement counts and
+bytes at each original allocation site. A private list transfer can reissue
+the descriptor and backing with fresh generations and change the backing
+from UNIT to LIST. The original producer keeps the retirement charge.
+
+* `top_published` ranks gross bytes published to the VM object heap.
+  This includes short-lived storage and excludes elided operations.
+* `top_growth` and `top_release` rank positive and negative net changes
+  separately. `growth_bytes - release_bytes` equals the sample's
+  `delta_bytes`. Equal growth and release at different sites can hide
+  a change in the outstanding ownership obligations.
+* Each ranking contains at most five sites. The totals cover every site.
+  Identify a site within its image by file, line, dispatch origin and
+  publication type. The origin includes the enclosing function and return
+  PC when available. Host paths can share a basename and are grouped by
+  their visible identity. The counters cannot establish alias freedom,
+  residence in physical memory or time spent at a site.
+
 Run `python3 -B scripts/ci/tests/test_check_vm_retention.py` to exercise the
 checker without running the VM.
