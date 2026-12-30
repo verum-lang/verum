@@ -1,0 +1,44 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, segment
+// @description: Unit tests for core.database.sqlite.native.fts5.segment (SegmentLevel, level_index, segment_new, append, lookup, merge duplicate terms, mark_persisted)
+
+module core_tests.database.sqlite.native.fts5.segment;
+
+mount core.database.sqlite.native.fts5.posting.{posting, posting_list_empty};
+mount core.database.sqlite.native.fts5.segment.{
+    SegmentLevel, level_index, segment_entry, segment_new,
+};
+
+@test
+fn test_fts5_segment_sorted_append_and_lookup() {
+    assert_eq(level_index(&SegmentLevel.L0), 0);
+    assert_eq(level_index(&SegmentLevel.L1), 1);
+    assert_eq(level_index(&SegmentLevel.L2), 2);
+    assert_eq(level_index(&SegmentLevel.L3), 3);
+
+    let mut seg = segment_new(1_i64, SegmentLevel.L0);
+    assert_eq(seg.term_count(), 0);
+    assert(seg.lookup(&"alpha".clone()).is_none());
+
+    let mut p_beta = posting_list_empty();
+    p_beta.push(posting(2_i64, 0, 1));
+    seg.append(segment_entry("beta".clone(), p_beta));
+
+    let mut p_alpha = posting_list_empty();
+    p_alpha.push(posting(1_i64, 0, 0));
+    seg.append(segment_entry("alpha".clone(), p_alpha));
+
+    // Appending duplicate term merges postings without creating a duplicate term slot
+    let mut p_alpha2 = posting_list_empty();
+    p_alpha2.push(posting(3_i64, 0, 4));
+    seg.append(segment_entry("alpha".clone(), p_alpha2));
+
+    assert_eq(seg.term_count(), 2);
+    assert_eq(seg.lookup(&"alpha".clone()).unwrap(), 0);
+    assert_eq(seg.lookup(&"beta".clone()).unwrap(), 1);
+    assert(seg.lookup(&"gamma".clone()).is_none());
+
+    seg.mark_persisted();
+}

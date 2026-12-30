@@ -1,0 +1,64 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, pragmas, dispatch
+// @description: Unit tests for core.database.sqlite.native.pragmas.dispatch (execute read/write/fn_arg, validation, pragma_list, compile_options, read-only rejection)
+
+module core_tests.database.sqlite.native.pragmas.dispatch;
+
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.pragmas.config.pragma_config_default;
+mount core.database.sqlite.native.pragmas.dispatch.{execute, PragmaResult};
+
+@test
+fn test_pragma_dispatch_read_write_and_validation() {
+    let mut cfg = pragma_config_default();
+
+    // Default page_size is 4096
+    match execute(&mut cfg, &"PAGE_SIZE".clone(), Maybe.None, Maybe.None) {
+        PragmaResult.PrRow(row) => assert(row[0] is Register.RInt(4096_i64)),
+        _ => panic("expected PrRow for page_size"),
+    }
+
+    // Valid power-of-two page_size update succeeds; invalid value errors and preserves previous setting
+    assert(execute(&mut cfg, &"page_size".clone(), Maybe.Some(Register.RInt(8192_i64)), Maybe.None) is PragmaResult.PrEmpty);
+    assert(execute(&mut cfg, &"page_size".clone(), Maybe.Some(Register.RInt(3000_i64)), Maybe.None) is PragmaResult.PrError(_));
+    match execute(&mut cfg, &"page_size".clone(), Maybe.None, Maybe.None) {
+        PragmaResult.PrRow(row) => assert(row[0] is Register.RInt(8192_i64)),
+        _ => panic("expected preserved 8192 page_size"),
+    }
+
+    // Parenthesized argument (fn_arg) works for journal_mode and foreign_keys
+    match execute(&mut cfg, &"journal_mode".clone(), Maybe.None, Maybe.Some("wal".clone())) {
+        PragmaResult.PrRow(row) => match &row[0] {
+            Register.RText(s) => assert_eq(*s, "wal"),
+            _ => panic("expected RText(wal)"),
+        }
+        _ => panic("expected PrRow for journal_mode"),
+    }
+    assert(execute(&mut cfg, &"foreign_keys".clone(), Maybe.None, Maybe.Some("ON".clone())) is PragmaResult.PrEmpty);
+    match execute(&mut cfg, &"foreign_keys".clone(), Maybe.None, Maybe.None) {
+        PragmaResult.PrRow(row) => assert(row[0] is Register.RInt(1_i64)),
+        _ => panic("expected foreign_keys == 1"),
+    }
+
+    // Two arguments rejected; unknown PRAGMA rejected; read-only & connection-only PRAGMAs rejected
+    assert(execute(&mut cfg, &"cache_size".clone(), Maybe.Some(Register.RInt(100_i64)), Maybe.Some("200".clone())) is PragmaResult.PrError(_));
+    assert(execute(&mut cfg, &"no_such_pragma".clone(), Maybe.None, Maybe.None) is PragmaResult.PrError(_));
+    assert(execute(&mut cfg, &"table_info".clone(), Maybe.Some(Register.RText("t".clone())), Maybe.None) is PragmaResult.PrError(_));
+    assert(execute(&mut cfg, &"integrity_check".clone(), Maybe.None, Maybe.None) is PragmaResult.PrError(_));
+}
+
+@test
+fn test_pragma_dispatch_list_and_compile_options() {
+    let mut cfg = pragma_config_default();
+
+    match execute(&mut cfg, &"pragma_list".clone(), Maybe.None, Maybe.None) {
+        PragmaResult.PrRows(rows) => assert_eq(rows.len(), 50),
+        _ => panic("expected PrRows(50) for pragma_list"),
+    }
+    match execute(&mut cfg, &"compile_options".clone(), Maybe.None, Maybe.None) {
+        PragmaResult.PrRows(rows) => assert(rows.len() > 0),
+        _ => panic("expected PrRows for compile_options"),
+    }
+}

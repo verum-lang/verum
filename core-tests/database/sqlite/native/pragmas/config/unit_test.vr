@@ -1,0 +1,52 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, pragmas, config
+// @description: Unit tests for core.database.sqlite.native.pragmas.config (PragmaJournalMode, Synchronous, LockingMode, AutoVacuum, Encoding, pragma_config_default)
+
+module core_tests.database.sqlite.native.pragmas.config;
+
+mount core.database.sqlite.native.pragmas.config.{
+    PragmaJournalMode, journal_mode_name, journal_mode_from_text,
+    Synchronous, synchronous_code, synchronous_from_int,
+    LockingMode, locking_mode_name,
+    AutoVacuum, auto_vacuum_code,
+    Encoding, encoding_name,
+    pragma_config_default,
+};
+
+@test
+fn test_pragma_mode_enums_and_default_config() {
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmDelete), "delete");
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmTruncate), "truncate");
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmPersist), "persist");
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmMemory), "memory");
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmWal), "wal");
+    assert_eq(journal_mode_name(&PragmaJournalMode.JmOff), "off");
+
+    assert(journal_mode_from_text(&"WAL".clone()) is Maybe.Some(PragmaJournalMode.JmWal));
+    assert(journal_mode_from_text(&"Delete".clone()) is Maybe.Some(PragmaJournalMode.JmDelete));
+    assert(journal_mode_from_text(&"bogus".clone()).is_none());
+
+    assert_eq(synchronous_code(&Synchronous.SyncOff), 0);
+    assert_eq(synchronous_code(&Synchronous.SyncNormal), 1);
+    assert_eq(synchronous_code(&Synchronous.SyncFull), 2);
+    assert_eq(synchronous_code(&Synchronous.SyncExtra), 3);
+    assert(synchronous_from_int(0) is Maybe.Some(Synchronous.SyncOff));
+    assert(synchronous_from_int(3) is Maybe.Some(Synchronous.SyncExtra));
+    assert(synchronous_from_int(4).is_none());
+    assert(synchronous_from_int(-1).is_none());
+
+    assert_eq(locking_mode_name(&LockingMode.LmNormal), "normal");
+    assert_eq(locking_mode_name(&LockingMode.LmExclusive), "exclusive");
+
+    assert_eq(auto_vacuum_code(&AutoVacuum.AvNone), 0);
+    assert_eq(auto_vacuum_code(&AutoVacuum.AvFull), 1);
+    assert_eq(auto_vacuum_code(&AutoVacuum.AvIncremental), 2);
+
+    assert_eq(encoding_name(&Encoding.EncUtf8), "UTF-8");
+    assert_eq(encoding_name(&Encoding.EncUtf16Le), "UTF-16le");
+    assert_eq(encoding_name(&Encoding.EncUtf16Be), "UTF-16be");
+
+    let _cfg = pragma_config_default();
+}

@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, vtabs, rtree, bbox
+// @description: Unit tests for core.database.sqlite.native.vtabs.rtree.bbox (BBox constructors, volume, contains, overlaps, union, enlargement, bbox_equal)
+
+module core_tests.database.sqlite.native.vtabs.rtree.bbox;
+
+mount core.database.sqlite.native.vtabs.rtree.bbox.{
+    MAX_DIMS, bbox_1d, bbox_2d, bbox_3d, bbox_equal,
+};
+
+@test
+fn test_bbox_geometry_contains_overlaps_union_and_enlargement() {
+    assert_eq(MAX_DIMS, 5);
+
+    let b1 = bbox_1d(2.0, 7.0);
+    assert_eq(b1.dimensions(), 1);
+    assert(!b1.is_empty());
+    assert_eq(b1.volume(), 5.0);
+
+    let empty = bbox_1d(5.0, 1.0);
+    assert(empty.is_empty());
+    assert_eq(empty.volume(), 0.0);
+    assert(b1.contains(&empty));
+    assert(!empty.overlaps(&b1));
+
+    let a = bbox_2d(0.0, 4.0, 0.0, 3.0);
+    let inner = bbox_2d(1.0, 3.0, 1.0, 2.0);
+    let touch = bbox_2d(4.0, 6.0, 0.0, 3.0);
+    let far = bbox_2d(10.0, 12.0, 10.0, 12.0);
+
+    assert_eq(a.volume(), 12.0);
+    assert(a.contains(&inner));
+    assert(!inner.contains(&a));
+    assert(a.overlaps(&inner));
+    assert(a.overlaps(&touch));
+    assert(!a.overlaps(&far));
+
+    let u = a.union(&touch);
+    assert(bbox_equal(&u, &bbox_2d(0.0, 6.0, 0.0, 3.0)));
+    assert_eq(a.enlargement_to_include(&touch), 6.0);
+
+    let c3 = bbox_3d(0.0, 2.0, 0.0, 3.0, 0.0, 4.0);
+    assert_eq(c3.dimensions(), 3);
+    assert_eq(c3.volume(), 24.0);
+}

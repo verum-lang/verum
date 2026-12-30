@@ -1,0 +1,42 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, stmt_cache, key
+// @description: Unit tests for core.database.sqlite.native.stmt_cache.key (normalise, key_for, keys_equal, positional/named parameter counts)
+
+module core_tests.database.sqlite.native.stmt_cache.key;
+
+mount core.database.sqlite.native.stmt_cache.key.{
+    key_for, normalise, keys_equal,
+};
+
+@test
+fn test_sql_normalisation_preserves_string_literals_and_folds_keywords() {
+    assert_eq(
+        normalise(&"  SELECT   *  FROM  Users  WHERE name = 'Alice  Bob' ;  ".clone()),
+        "select * from users where name = 'Alice  Bob'",
+    );
+    assert_eq(
+        normalise(&"SELECT \"MixedCol\" FROM [MyTable] ;".clone()),
+        "select \"MixedCol\" from [MyTable]",
+    );
+}
+
+@test
+fn test_cache_key_equality_and_parameter_counting() {
+    let k1 = key_for(&"SELECT id FROM t WHERE a = ? AND b = :user AND c = :user AND d = @tag AND e = $id;".clone());
+    let k2 = key_for(&"  select   id   from t where a = ? and b = :user and c = :user and d = @tag and e = $id ".clone());
+    let k3 = key_for(&"SELECT id FROM t WHERE a = ? AND b = ?".clone());
+
+    assert(keys_equal(&k1, &k2));
+    assert(!keys_equal(&k1, &k3));
+    assert_eq(k1.positional_parameter_count(), 1);
+    assert_eq(k1.named_parameter_count(), 3);
+    assert_eq(k3.positional_parameter_count(), 2);
+    assert_eq(k3.named_parameter_count(), 0);
+
+    // Placeholders inside string literals are not counted as parameters
+    let k_lit = key_for(&"SELECT '?' , ':not_param' FROM t WHERE x = ?".clone());
+    assert_eq(k_lit.positional_parameter_count(), 1);
+    assert_eq(k_lit.named_parameter_count(), 0);
+}

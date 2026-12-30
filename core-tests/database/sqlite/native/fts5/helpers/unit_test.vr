@@ -1,0 +1,34 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, helpers
+// @description: Unit tests for core.database.sqlite.native.fts5.helpers (match_range, highlight, snippet)
+
+module core_tests.database.sqlite.native.fts5.helpers;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.fts5.helpers.{
+    MatchRange, match_range, highlight, snippet,
+};
+
+@test
+fn test_fts5_highlight_and_snippet() {
+    let text = "verum makes fast safe code".clone();
+    let mut ranges: List<MatchRange> = List.new();
+    ranges.push(match_range(12, 16)); // "fast"
+    ranges.push(match_range(17, 21)); // "safe"
+
+    let hl = highlight(&text, &ranges, &"[".clone(), &"]".clone());
+    assert_eq(hl, "verum makes [fast] [safe] code");
+
+    let empty: List<MatchRange> = List.new();
+    assert_eq(highlight(&text, &empty, &"[".clone(), &"]".clone()), text);
+    assert_eq(snippet(&text, &empty, &"[".clone(), &"]".clone(), &"...".clone(), 3), text);
+
+    let long_text = "alpha beta gamma delta target epsilon zeta eta theta".clone();
+    let mut r2: List<MatchRange> = List.new();
+    r2.push(match_range(23, 29)); // "target"
+    let snip = snippet(&long_text, &r2, &"<".clone(), &">".clone(), &"...".clone(), 3);
+    assert(snip.contains(&"<target>"));
+    assert(snip.contains(&"..."));
+}

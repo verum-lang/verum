@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, index
+// @description: Unit tests for core.database.sqlite.native.fts5.index (InvertedIndex add_posting, flush, cross-segment ordered lookup, segments_at)
+
+module core_tests.database.sqlite.native.fts5.index;
+
+mount core.database.sqlite.native.fts5.posting.posting;
+mount core.database.sqlite.native.fts5.segment.SegmentLevel;
+mount core.database.sqlite.native.fts5.index.index_new;
+
+@test
+fn test_inverted_index_flush_and_merged_lookup_across_segments() {
+    let mut idx = index_new();
+    assert_eq(idx.segment_count(), 0);
+    assert_eq(idx.buffer_size(), 0);
+    assert_eq(idx.lookup(&"verum".clone()).len(), 0);
+
+    // First batch -> flush to L0 segment #1
+    idx.add_posting("verum".clone(), posting(10_i64, 0, 3));
+    idx.add_posting("sqlite".clone(), posting(5_i64, 1, 0));
+    assert_eq(idx.buffer_size(), 2);
+    let sid1 = idx.flush();
+    assert_eq(sid1, 1_i64);
+    assert_eq(idx.buffer_size(), 0);
+    assert_eq(idx.segment_count(), 1);
+    assert_eq(idx.segments_at(&SegmentLevel.L0), 1);
+    assert_eq(idx.segments_at(&SegmentLevel.L1), 0);
+
+    // Second batch stays in live buffer with an earlier rowid -> lookup merges in ascending order
+    idx.add_posting("verum".clone(), posting(2_i64, 0, 1));
+    idx.add_posting("verum".clone(), posting(10_i64, 0, 0));
+
+    let res = idx.lookup(&"verum".clone());
+    assert_eq(res.term_frequency(), 3);
+    assert_eq(res.unique_rowids(), 2);
+
+    let first = res.get(0).unwrap();
+    let second = res.get(1).unwrap();
+    let third = res.get(2).unwrap();
+    assert_eq(first.rowid, 2_i64);
+    assert_eq(second.rowid, 10_i64);
+    assert_eq(second.position, 0);
+    assert_eq(third.rowid, 10_i64);
+    assert_eq(third.position, 3);
+}

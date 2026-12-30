@@ -1,0 +1,66 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, stmt_cache, policy
+// @description: Unit tests for core.database.sqlite.native.stmt_cache.policy (EvictionPolicy, Lru, Lfu, Fifo, BorrowedPolicy)
+
+module core_tests.database.sqlite.native.stmt_cache.policy;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.stmt_cache.key.key_for;
+mount core.database.sqlite.native.stmt_cache.entry.{CachedStatement, entry_new};
+mount core.database.sqlite.native.stmt_cache.policy.{
+    EvictionPolicy, lru, lfu, fifo, borrow_policy,
+};
+
+fn build_entries() -> List<CachedStatement> {
+    let mut list: List<CachedStatement> = List.new();
+    // index 0: inserted first, touched twice (last_used=500, use_count=2)
+    let mut e0 = entry_new(key_for(&"SELECT 0".clone()), 0, 100_i64);
+    e0.touch(400_i64);
+    e0.touch(500_i64);
+    list.push(e0);
+
+    // index 1: oldest last_used=200, use_count=1
+    let mut e1 = entry_new(key_for(&"SELECT 1".clone()), 1, 150_i64);
+    e1.touch(200_i64);
+    list.push(e1);
+
+    // index 2: newest last_used=600, lowest use_count=0
+    let e2 = entry_new(key_for(&"SELECT 2".clone()), 2, 600_i64);
+    list.push(e2);
+
+    list
+}
+
+@test
+fn test_lru_lfu_fifo_and_all_pinned_victim_selection() {
+    let entries = build_entries();
+
+    let p_lru = lru();
+    assert_eq(p_lru.name(), "lru");
+    assert_eq(p_lru.pick_victim(&entries).unwrap(), 1);
+
+    let p_lfu = lfu();
+    assert_eq(p_lfu.name(), "lfu");
+    assert_eq(p_lfu.pick_victim(&entries).unwrap(), 2);
+
+    let p_fifo = fifo();
+    assert_eq(p_fifo.name(), "fifo");
+    assert_eq(p_fifo.pick_victim(&entries).unwrap(), 0);
+
+    // BorrowedPolicy delegates to a dynamic policy reference
+    let dyn_ref: &dyn EvictionPolicy = &p_lfu;
+    let bp = borrow_policy(dyn_ref);
+    assert_eq(bp.name(), "lfu");
+    assert_eq(bp.pick_victim(&entries).unwrap(), 2);
+
+    // All entries pinned -> None for every policy
+    let mut pinned: List<CachedStatement> = List.new();
+    let mut x = entry_new(key_for(&"SELECT 9".clone()), 9, 10_i64);
+    x.pin();
+    pinned.push(x);
+    assert(p_lru.pick_victim(&pinned).is_none());
+    assert(p_lfu.pick_victim(&pinned).is_none());
+    assert(p_fifo.pick_victim(&pinned).is_none());
+}

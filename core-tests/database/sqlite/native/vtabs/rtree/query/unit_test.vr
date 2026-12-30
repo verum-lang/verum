@@ -1,0 +1,42 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, vtabs, rtree, query
+// @description: Unit tests for core.database.sqlite.native.vtabs.rtree.query (QueryBuilder, op_le, op_ge, build_query, spanning interval & contradictory empty bounds)
+
+module core_tests.database.sqlite.native.vtabs.rtree.query;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.rtree.bbox.bbox_1d;
+mount core.database.sqlite.native.vtabs.rtree.query.{
+    PredicateAtom, op_le, op_ge, builder_new, build_query,
+};
+mount core.database.sqlite.native.vtabs.rtree.tree.rtree_new;
+
+@test
+fn test_rtree_query_builder_spanning_and_contradictory_bounds() {
+    // Classic spanning query: x_min <= 1 AND x_max >= 10 -> candidate probe at 1.0
+    let mut qb = builder_new(1);
+    assert_eq(qb.dim_count(), 1);
+    qb.add(op_le(0, false, 1.0));
+    qb.add(op_ge(0, true, 10.0));
+    let probe = qb.build();
+    assert(!probe.is_empty());
+    assert_eq(probe.min_at(0), 1.0);
+    assert_eq(probe.max_at(0), 1.0);
+
+    let mut tree = rtree_new(1);
+    let _ = tree.insert(1_i64, bbox_1d(0.0, 12.0));
+    let _ = tree.insert(2_i64, bbox_1d(5.0, 15.0));
+    let hits = tree.search(&probe);
+    assert_eq(hits.len(), 1);
+    assert_eq(hits[0], 1_i64);
+
+    // Contradictory bounds on same endpoint: x_min >= 10 AND x_min <= 2 -> empty box
+    let mut bad: List<PredicateAtom> = List.new();
+    bad.push(op_ge(0, false, 10.0));
+    bad.push(op_le(0, false, 2.0));
+    let empty_probe = build_query(1, bad);
+    assert(empty_probe.is_empty());
+    assert_eq(tree.search(&empty_probe).len(), 0);
+}

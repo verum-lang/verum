@@ -1,0 +1,95 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, stmt_cache, cache
+// @description: Unit tests for core.database.sqlite.native.stmt_cache.cache (StatementCache insert/lookup/evict/pin/clear_unpinned/drop_all, stats, CacheError)
+
+module core_tests.database.sqlite.native.stmt_cache.cache;
+
+mount core.database.sqlite.native.stmt_cache.policy.{lru, fifo};
+mount core.database.sqlite.native.stmt_cache.cache.{
+    CacheError, stats_zero, hit_ratio, cache_new,
+};
+
+@test
+fn test_cache_error_and_default_capacity() {
+    let e_ns: CacheError = CacheError.CeNoSpace;
+    let e_ap: CacheError = CacheError.CeAlreadyPinned;
+    assert_eq(e_ns, CacheError.CeNoSpace);
+    assert(e_ns != e_ap);
+    let err_txt = f"{e_ns}";
+    assert(err_txt.contains(&"full"));
+    assert_eq(hit_ratio(&stats_zero(4)), 0.0);
+
+    // Non-positive capacity defaults to 64
+    let def = cache_new(0, fifo());
+    assert_eq(def.capacity(), 64);
+}
+
+@test
+fn test_statement_cache_basic_insert_lookup_and_stats() {
+    let mut c = cache_new(2, lru());
+    assert_eq(c.capacity(), 2);
+    assert_eq(c.current_size(), 0);
+
+    let q1 = "SELECT 1".clone();
+    let q2 = "SELECT 2".clone();
+    let empty_hit = c.lookup(&q1, 10_i64);
+    assert(empty_hit.is_none());
+    assert(c.insert(&q1, 101, 100_i64).is_ok());
+    assert(c.insert(&q2, 102, 200_i64).is_ok());
+    assert_eq(c.current_size(), 2);
+
+    // Normalised hit on q1
+    let q1_norm = "  select   1 ; ".clone();
+    assert_eq(c.lookup(&q1_norm, 300_i64).unwrap(), 101);
+    let st = c.stats_snapshot();
+    assert_eq(st.hits, 1_i64);
+    assert_eq(st.misses, 1_i64);
+    assert(hit_ratio(&st) > 0.49 && hit_ratio(&st) < 0.51);
+}
+
+@test
+fn test_statement_cache_eviction_and_pinning() {
+    let mut c = cache_new(2, lru());
+    let q1 = "SELECT 1".clone();
+    let q2 = "SELECT 2".clone();
+    let q3 = "SELECT 3".clone();
+
+    assert(c.insert(&q1, 101, 100_i64).is_ok());
+    assert(c.insert(&q2, 102, 200_i64).is_ok());
+    assert_eq(c.lookup(&q1, 300_i64).unwrap(), 101);
+
+    // Inserting q3 evicts q2 (oldest last_used_ns)
+    assert(c.insert(&q3, 103, 400_i64).is_ok());
+    assert(c.lookup(&q2, 410_i64).is_none());
+    assert_eq(c.lookup(&q1, 420_i64).unwrap(), 101);
+    assert_eq(c.lookup(&q3, 430_i64).unwrap(), 103);
+
+    // Pin both entries -> inserting another fails with CeNoSpace
+    assert(c.pin(&q1));
+    assert(c.pin(&q3));
+    assert(!c.pin(&"SELECT 999".clone()));
+    assert_eq(c.insert(&q2, 202, 500_i64), Result.Err(CacheError.CeNoSpace));
+    assert_eq(c.stats_snapshot().evictions, 1_i64);
+    assert_eq(c.stats_snapshot().pinned_count, 2);
+}
+
+@test
+fn test_statement_cache_clear_unpinned_and_drop_all() {
+    let mut c = cache_new(4, fifo());
+    let q1 = "SELECT 1".clone();
+    let q2 = "SELECT 2".clone();
+    assert(c.insert(&q1, 11, 10_i64).is_ok());
+    assert(c.insert(&q2, 22, 20_i64).is_ok());
+    assert(c.pin(&q1));
+
+    assert_eq(c.clear_unpinned(), 1);
+    assert_eq(c.current_size(), 1);
+    assert_eq(c.lookup(&q1, 30_i64).unwrap(), 11);
+
+    assert(c.unpin(&q1));
+    assert_eq(c.stats_snapshot().pinned_count, 0);
+    c.drop_all();
+    assert_eq(c.current_size(), 0);
+}

@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, posting
+// @description: Unit tests for core.database.sqlite.native.fts5.posting (Posting ordering, PostingList sorted insert, get, unique_rowids, term_frequency)
+
+module core_tests.database.sqlite.native.fts5.posting;
+
+mount core.database.sqlite.native.fts5.posting.{
+    posting, posting_list_empty,
+};
+
+@test
+fn test_posting_ordering_and_sorted_posting_list() {
+    let p_a = posting(1_i64, 0, 2);
+    let p_b = posting(1_i64, 0, 5);
+    let p_c = posting(1_i64, 1, 0);
+    let p_d = posting(2_i64, 0, 0);
+
+    assert(p_a.precedes(&p_b));
+    assert(p_b.precedes(&p_c));
+    assert(p_c.precedes(&p_d));
+    assert(!p_d.precedes(&p_a));
+
+    // Insert out of order -> PostingList maintains ascending (rowid, col, pos) order
+    let mut pl = posting_list_empty();
+    assert_eq(pl.len(), 0);
+    assert_eq(pl.unique_rowids(), 0);
+    assert(pl.get(0).is_none());
+
+    pl.push(p_d);
+    pl.push(p_b);
+    pl.push(p_a);
+    pl.push(p_c);
+
+    assert_eq(pl.len(), 4);
+    assert_eq(pl.term_frequency(), 4);
+    assert_eq(pl.unique_rowids(), 2);
+
+    let g0 = pl.get(0).unwrap();
+    assert_eq(g0.rowid, 1_i64);
+    assert_eq(g0.column, 0);
+    assert_eq(g0.position, 2);
+
+    let g3 = pl.get(3).unwrap();
+    assert_eq(g3.rowid, 2_i64);
+}

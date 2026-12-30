@@ -1,0 +1,41 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, vtabs, rtree, tree
+// @description: Unit tests for core.database.sqlite.native.vtabs.rtree.tree (VtabRTree insert across node splits, boundary-touching search, delete and root collapse)
+
+module core_tests.database.sqlite.native.vtabs.rtree.tree;
+
+mount core.database.sqlite.native.vtabs.rtree.bbox.bbox_2d;
+mount core.database.sqlite.native.vtabs.rtree.tree.rtree_new;
+
+@test
+fn test_rtree_insert_split_search_and_delete() {
+    let mut tree = rtree_new(2);
+    assert_eq(tree.dimensions(), 2);
+    assert_eq(tree.node_count(), 1);
+
+    // Insert 20 boxes (> RTREE_MAX_CELLS = 16) to force a root split
+    let mut i: Int = 0;
+    while i < 20 {
+        let x = (i * 10) as Float64;
+        let _leaf = tree.insert((i + 1) as Int64, bbox_2d(x, x + 5.0, 0.0, 5.0));
+        i = i + 1;
+    }
+    assert(tree.node_count() >= 3);
+
+    // Exact overlap + touching-boundary probe at x=5.0 matches rowid 1 ([0,5]) only
+    let hit_touch = tree.search(&bbox_2d(5.0, 8.0, 0.0, 5.0));
+    assert_eq(hit_touch.len(), 1);
+    assert_eq(hit_touch[0], 1_i64);
+
+    // Range covering [20, 45] hits rowids 3 ([20,25]), 4 ([30,35]), 5 ([40,45])
+    let hits = tree.search(&bbox_2d(20.0, 45.0, 0.0, 5.0));
+    assert_eq(hits.len(), 3);
+
+    // Delete rowid 4 and verify it disappears; deleting absent rowid returns false
+    assert(tree.delete(4_i64));
+    assert(!tree.delete(999_i64));
+    let hits_after = tree.search(&bbox_2d(20.0, 45.0, 0.0, 5.0));
+    assert_eq(hits_after.len(), 2);
+}

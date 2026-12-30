@@ -1,0 +1,29 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, stmt_cache, entry
+// @description: Unit tests for core.database.sqlite.native.stmt_cache.entry (entry_new, touch, pin, unpin, evictable, last_used_ns, use_count)
+
+module core_tests.database.sqlite.native.stmt_cache.entry;
+
+mount core.database.sqlite.native.stmt_cache.key.key_for;
+mount core.database.sqlite.native.stmt_cache.entry.entry_new;
+
+@test
+fn test_cached_statement_touch_and_pin_lifecycle() {
+    let key = key_for(&"SELECT 1".clone());
+    let mut e = entry_new(key, 42, 1000_i64);
+    assert_eq(e.last_used_ns(), 1000_i64);
+    assert_eq(e.use_count(), 0);
+    assert(e.evictable());
+
+    e.touch(2500_i64);
+    e.touch(3000_i64);
+    assert_eq(e.last_used_ns(), 3000_i64);
+    assert_eq(e.use_count(), 2);
+
+    e.pin();
+    assert(!e.evictable());
+    e.unpin();
+    assert(e.evictable());
+}

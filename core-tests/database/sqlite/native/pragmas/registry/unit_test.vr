@@ -1,0 +1,45 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, pragmas, registry
+// @description: Unit tests for core.database.sqlite.native.pragmas.registry (PragmaKind, pragma_kind_to_name, pragma_from_name, pragma_spec)
+
+module core_tests.database.sqlite.native.pragmas.registry;
+
+mount core.database.sqlite.native.pragmas.registry.{
+    PragmaKind, PragmaScope,
+    pragma_kind_to_name, pragma_from_name, pragma_spec,
+};
+
+@test
+fn test_pragma_registry_lookup_case_folding_and_specs() {
+    assert_eq(pragma_kind_to_name(&PragmaKind.PCacheSize), "cache_size");
+    assert_eq(pragma_kind_to_name(&PragmaKind.PPageSize), "page_size");
+    assert_eq(pragma_kind_to_name(&PragmaKind.PJournalMode), "journal_mode");
+    assert_eq(pragma_kind_to_name(&PragmaKind.PPragmaList), "pragma_list");
+    assert_eq(pragma_kind_to_name(&PragmaKind.PWritableSchema), "writable_schema");
+
+    // Case-insensitive binary search lookup across catalogue
+    assert(pragma_from_name(&"CACHE_SIZE".clone()) is Maybe.Some(PragmaKind.PCacheSize));
+    assert(pragma_from_name(&"Journal_Mode".clone()) is Maybe.Some(PragmaKind.PJournalMode));
+    assert(pragma_from_name(&"integrity_check".clone()) is Maybe.Some(PragmaKind.PIntegrityCheck));
+    assert(pragma_from_name(&"pragma_list".clone()) is Maybe.Some(PragmaKind.PPragmaList));
+    assert(pragma_from_name(&"not_a_real_pragma".clone()).is_none());
+
+    // Scope & settability metadata
+    let sp_cache = pragma_spec(&PragmaKind.PCacheSize);
+    assert(sp_cache.is_settable());
+    assert(sp_cache.scope() is &PragmaScope.SConnection);
+
+    let sp_page = pragma_spec(&PragmaKind.PPageSize);
+    assert(sp_page.is_settable());
+    assert(sp_page.scope() is &PragmaScope.SDatabase);
+
+    let sp_ws = pragma_spec(&PragmaKind.PWritableSchema);
+    assert(sp_ws.is_settable());
+    assert(sp_ws.scope() is &PragmaScope.SDangerous);
+
+    let sp_info = pragma_spec(&PragmaKind.PTableInfo);
+    assert(!sp_info.is_settable());
+    assert(sp_info.scope() is &PragmaScope.SReadOnly);
+}

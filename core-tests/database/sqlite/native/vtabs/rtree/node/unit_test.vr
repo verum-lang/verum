@@ -1,0 +1,31 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, vtabs, rtree, node
+// @description: Unit tests for core.database.sqlite.native.vtabs.rtree.node (RTREE_MAX_CELLS/MIN_CELLS, leaf_new, internal_new, node_id, node_entry_count, node_is_full, node_mbb)
+
+module core_tests.database.sqlite.native.vtabs.rtree.node;
+
+mount core.database.sqlite.native.vtabs.rtree.node.{
+    RTREE_MAX_CELLS, RTREE_MIN_CELLS,
+    leaf_new, internal_new,
+    node_id, node_entry_count, node_is_full, node_mbb,
+};
+
+@test
+fn test_rtree_node_constructors_and_empty_invariants() {
+    assert_eq(RTREE_MAX_CELLS, 16);
+    assert_eq(RTREE_MIN_CELLS, 6);
+
+    let lf = leaf_new(10);
+    assert_eq(node_id(&lf), 10);
+    assert_eq(node_entry_count(&lf), 0);
+    assert(!node_is_full(&lf));
+    assert(node_mbb(&lf).is_none());
+
+    let intr = internal_new(25);
+    assert_eq(node_id(&intr), 25);
+    assert_eq(node_entry_count(&intr), 0);
+    assert(!node_is_full(&intr));
+    assert(node_mbb(&intr).is_none());
+}
