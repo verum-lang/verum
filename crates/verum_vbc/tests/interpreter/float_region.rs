@@ -386,3 +386,39 @@ fn floating_region_checks_the_live_poll_before_retiring_slots() {
         }
     }
 }
+
+#[test]
+fn word_poll_floating_retire() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+
+    let mut vm = frame(&body());
+    let mut oracle = frame(&body());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let objects = s.heap.object_count();
+    s.set_safepoint_gc_threshold(objects + 1);
+    s.global_instruction_count = 257 - STEPS;
+    oracle.state.global_instruction_count = s.global_instruction_count;
+    s.dispatch_deadline = Some(Instant::now());
+    refused(s);
+    s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60));
+    s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+    refused(s);
+    s.config.cancel_flag = None;
+    s.config.max_instructions = 255;
+    refused(s);
+    s.config.max_instructions = 256;
+    ordinary(&mut oracle.state, STEPS);
+    assert!(run(s, &image.bytecode, 0, 0));
+    assert_eq!(snapshot(s), snapshot(&oracle.state));
+    assert_eq!(s.heap.object_count(), objects);
+    // Reuse the plan at equality and above. Neither DropTyped may retire.
+    reset(s, [7., 8., 9.]);
+    s.global_instruction_count = 257 - STEPS;
+    for extra in 1..=2 {
+        s.heap.alloc_byte_literal(b"due").unwrap();
+        refused(s);
+        assert_eq!(s.heap.object_count(), objects + extra);
+    }
+}

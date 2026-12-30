@@ -332,6 +332,7 @@ pub(super) fn run(
         &state.config,
         state.dispatch_deadline,
         state.safepoint_next_threshold,
+        crate::interpreter::dispatch_table::PollHeap::NonGrowing(&state.heap),
         count,
         end,
     ) {

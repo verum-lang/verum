@@ -1568,9 +1568,9 @@ const POLL_MASK: u64 = 0xff;
 
 /// The last check before a bounded, callback-free region publishes its
 /// first write. All newly charged instructions are in (count, end].
-/// A GC policy or mutable cancellation source requires the dispatcher
-/// at every poll, even if below threshold or currently clear. A sweep cannot
-/// inspect borrowed storage, virtual registers or an uncommitted frame.
+/// An active collection policy forces ordinary polls for any region that
+/// can grow the managed heap. A pending collection cannot inspect virtual
+/// registers or an uncommitted frame. A cancellation source is always live.
 /// A monotone deadline can be sampled after evaluation. If already expired
 /// or not armed, replay from entry for the precise wire stop.
 #[inline]
@@ -1579,9 +1579,18 @@ pub(super) fn may_publish(state: &InterpreterState, count: u64, end: u64) -> boo
         &state.config,
         state.dispatch_deadline,
         state.safepoint_next_threshold,
+        PollHeap::MayGrow,
         count,
         end,
     )
+}
+
+/// A private numeric program can only keep or reduce the live object
+/// count. In that case every skipped GC check would see the threshold
+/// unmet if it was unmet on entry. Never apply this to allocating prefixes.
+enum PollHeap<'a> {
+    MayGrow,
+    NonGrowing(&'a super::heap::Heap),
 }
 
 // Scalar programs can hold an exclusive borrow of their cached plan
@@ -1591,13 +1600,15 @@ fn poll_allows(
     config: &crate::interpreter::InterpreterConfig,
     deadline: verum_common::Maybe<std::time::Instant>,
     sweep_threshold: usize,
+    heap: PollHeap<'_>,
     count: u64,
     end: u64,
 ) -> bool {
     if count & !POLL_MASK == end & !POLL_MASK {
         return true;
     }
-    sweep_threshold == 0
+    (sweep_threshold == 0
+        || matches!(heap, PollHeap::NonGrowing(h) if h.object_count() < sweep_threshold))
         && config.cancel_flag.is_none()
         && (config.timeout_ms == 0 || deadline.is_some())
         && deadline.is_none_or(|limit| std::time::Instant::now() < limit)

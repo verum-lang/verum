@@ -439,18 +439,12 @@ fn dynamic_operands_budget_and_zero_divisor_replay_at_the_wire_pc() {
     }
 }
 
-#[test]
-fn warmed_region_keeps_the_wide_result_when_a_full_prefix_reaches_the_poll() {
-    use crate::interpreter::dispatch_table::dispatch_loop_table;
-    use std::sync::{Arc, atomic::AtomicBool};
-
-    // Starting at instruction 248, seven moves put the product at 255.
-    // The poll at 256 precedes both the budget check and the Mod overwrite.
+fn full_prefix() -> [I; 10] {
     let mov = |dst, src| I::Mov {
         dst: Reg(dst),
         src: Reg(src),
     };
-    let body = [
+    [
         mov(3, 1),
         mov(4, 3),
         mov(5, 4),
@@ -461,7 +455,17 @@ fn warmed_region_keeps_the_wide_result_when_a_full_prefix_reaches_the_poll() {
         expr(Mul, 2, 0, 3),
         expr(Mod, 2, 2, 3),
         I::Ret { value: Reg(2) },
-    ];
+    ]
+}
+
+#[test]
+fn warmed_region_keeps_the_wide_result_when_a_full_prefix_reaches_the_poll() {
+    use crate::interpreter::dispatch_table::dispatch_loop_table;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    // Starting at instruction 248, seven moves put the product at 255.
+    // The poll at 256 precedes both the budget check and the Mod overwrite.
+    let body = full_prefix();
     let mut fast = frame(&body);
     let mut slow = frame(&body);
     let image = fast.state.module.clone();
@@ -511,6 +515,92 @@ fn warmed_region_keeps_the_wide_result_when_a_full_prefix_reaches_the_poll() {
                 a.registers.get_generation_epoch(i.into()),
                 b.registers.get_generation_epoch(i.into())
             );
+        }
+    }
+}
+
+#[test]
+fn word_poll_integer_prefix() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+
+    let mut vm = frame(&full_prefix());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let next = s.heap.object_count() + 1;
+    s.set_safepoint_gc_threshold(next);
+    // Warm the same plan below threshold, then grow the heap without
+    // changing the policy or the instruction interval.
+    for (extra, cancel, expired, budget) in [
+        (0, false, false, 256),
+        (0, true, false, 256),
+        (0, false, true, 256),
+        (0, false, false, 255),
+        (1, false, false, 256),
+        (1, false, false, 256),
+    ] {
+        if extra == 1 {
+            s.heap.alloc_byte_literal(b"unrooted").unwrap();
+        }
+        let objects = s.heap.object_count();
+        let crossed = objects < next && !cancel && !expired && budget == 256;
+        s.global_instruction_count = 248;
+        s.set_pc(0);
+        s.config.max_instructions = budget;
+        s.config.cancel_flag = cancel.then(|| Arc::new(AtomicBool::new(false)));
+        s.dispatch_deadline =
+            Some(Instant::now() + Duration::from_secs(if expired { 0 } else { 60 }));
+        let before = marker();
+        assert!(super::super::run(s, &image.bytecode, 0));
+        assert_eq!(s.heap.object_count(), objects);
+        assert_eq!(s.get_reg(Reg(3)).as_i64(), Y);
+        if crossed {
+            assert_eq!(marker(), before + 1);
+            assert_eq!((s.pc(), s.global_instruction_count), (29, 256));
+            assert_eq!(s.get_reg(Reg(2)).as_i64(), 0);
+        } else {
+            // The prefix and Mul are paid, but the Mod overwrite is not.
+            assert_eq!(marker(), before + 2);
+            assert_eq!((s.pc(), s.global_instruction_count), (25, 255));
+            assert_eq!(s.get_reg(Reg(2)).as_i64(), PRODUCT);
+        }
+    }
+}
+
+#[test]
+fn word_poll_integer_float_suffix() {
+    use std::time::{Duration, Instant};
+
+    let mut vm = conversion("to_float", 2.);
+    warm_conversion(&mut vm);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60));
+    let next = s.heap.object_count() + 1;
+    s.set_safepoint_gc_threshold(next);
+    for due in [false, true] {
+        if due {
+            s.heap.alloc_byte_literal(b"due").unwrap();
+        }
+        s.set_pc(0);
+        s.global_instruction_count = 250;
+        s.set_reg(Reg(7), Value::unit());
+        let before = marker();
+        assert!(super::super::run(s, &image.bytecode, 0));
+        if due {
+            // Only the last floating-point move crosses the poll.
+            // Replay from the paid Mul, before publishing any suffix slot.
+            assert_eq!((s.pc(), s.global_instruction_count), (4, 250));
+            assert_eq!(s.get_reg(Reg(2)).as_i64(), PRODUCT);
+            assert!(s.get_reg(Reg(7)).is_unit());
+            assert_eq!(marker(), before + 2);
+        } else {
+            assert_eq!(s.global_instruction_count, 256);
+            assert_eq!(
+                s.get_reg(Reg(7)).try_as_f64(),
+                Some(((PRODUCT + X) % 211) as f64 / 2.)
+            );
+            assert_eq!(marker(), before + 1);
         }
     }
 }
