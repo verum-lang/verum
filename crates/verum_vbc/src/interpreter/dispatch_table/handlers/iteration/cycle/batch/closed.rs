@@ -9,7 +9,7 @@ use crate::{
     instruction::{ExtendedSubOpcode as Ext, Instruction as I},
 };
 use crate::{
-    interpreter::dispatch_table::handlers::{cbgr, cbgr_helpers},
+    interpreter::dispatch_table::handlers::{cbgr, cbgr_helpers, list_storage::DirectStores, memory_collections::Locals},
     interpreter::{
         bound_cache::prefix::Plan as Call, dispatch_table::may_publish, registers::GEN_MAX,
     },
@@ -136,26 +136,39 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
     call: &Call,
     header: u32,
     landing: u32,
-    writes: u64,
+    writes: crate::interpreter::registers::SlotSet<'_>,
     transfer_width: u16,
     due: u64,
     fields: &[Value],
     transfer: FunctionId,
 ) -> bool {
+    // Exactly one failed stage per New. Keep the diagnostic outside live
+    // loans, the loop over projected payloads and the successful commit.
+    #[cfg(feature = "heap_census")]
+    let reason = core::cell::Cell::new("closed_refuse_frame");
+    macro_rules! phase {
+        ($name:literal) => {
+            #[cfg(feature = "heap_census")]
+            reason.set(concat!("closed_refuse_", $name));
+        };
+        ($name:literal, $check:expr) => {{
+            phase!($name);
+            $check
+        }};
+    }
     let mut attempt = || -> Maybe<()> {
         let frame = state.call_stack.current()?;
         let depth = state.call_stack.depth();
-        if depth <= 1
-            || !call.can_repeat()
+        if !call.can_repeat()
             || call.receiver.0 >= frame.reg_count
             || call.receiver == call.dst
             || !state.call_stack.can_push()
-            || !super::super::super::eligible(state, call.target)
-            || state.transient.pending_projection()
+            || phase!("ineligible", !super::super::super::eligible(state, call.target))
+            || phase!("pending", state.transient.pending_projection())
             || state.transient.growth.is_some()
             || state.pending_deref_receiver.is_some()
             || state.pending_call_witness.is_some()
-            || state.method_profile.is_some()
+            || phase!("observer", state.method_profile.is_some())
             || state
                 .exception_handlers
                 .peek()
@@ -164,20 +177,23 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             || env_flags::is_set(Flag::TraceExceptions)
             || env_flags::is_set(Flag::TrapSelfref)
             || env_flags::is_set(Flag::TraceDeref)
-            || !state.config.cbgr_enabled
-            || state.safepoint_next_threshold != 0
-            || state.config.cancel_flag.is_some()
-            || call.registers < transfer_width
+            || phase!("cbgr", !state.config.cbgr_enabled)
+            || phase!("safepoint", state.safepoint_next_threshold != 0)
+            || phase!("cancel", state.config.cancel_flag.is_some())
+            || phase!("width", call.registers < transfer_width)
             || call.registers != state.module.get_function(call.target)?.register_count
-            || env_flags::is_set(Flag::TraceCalls)
+            || phase!("trace", env_flags::is_set(Flag::TraceCalls))
             || env_flags::is_set(Flag::TraceMatchtag)
             || env_flags::is_set(Flag::TraceGvd)
         {
             return None;
         }
+        phase!("producer_slot");
         let index = call.target.0 as usize % super::super::super::Cache::SLOTS;
         let (key, plan) = state.transient.iterations.slots.get(index)?.as_ref()?;
+        phase!("producer_plan");
         let plan = plan.as_deref()?;
+        phase!("producer_shape");
         let update = plan.store?;
         let sum = update.result?;
         let compute = update.compute?;
@@ -188,6 +204,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         {
             return None;
         }
+        phase!("warm_payload");
         let step = transient::warm_return::<true>(
             state,
             call,
@@ -197,6 +214,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             sum.tag,
             landing,
         )?;
+        phase!("terminal_shape");
         let terminal = plan.exit.as_ref()?;
         if terminal.field == update.field {
             return None;
@@ -210,6 +228,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         if empty.fields != 0 || empty.type_id != sum.type_id || empty.tag == sum.tag {
             return None;
         }
+        phase!("warm_empty");
         let exit = transient::warm_return::<false>(
             state,
             call,
@@ -219,12 +238,14 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             empty.tag,
             landing,
         )?;
+        phase!("condition");
         if exit.condition != step.condition
             || exit.condition == call.receiver
             || exit.condition == call.dst
         {
             return None;
         }
+        phase!("cleanup_input");
         let key = Cleanup {
             caller: frame.function,
             after_new: frame.pc,
@@ -244,10 +265,14 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             receiver: call.receiver,
         };
         let cache = &mut state.transient.iterations.cleanups;
+        // A cached negative proof also returns a slot. Keep the original
+        // failure entered by a cold proof until selected() accepts it.
+        phase!("cleanup_cache");
         let slot = cache.slot(key.caller.0 ^ header, key, || {
             // The admitted image fixes the productive constructor and
             // each terminal site. Validate the exact pair once, including
             // when both terminal branches lead to the same consumer.
+            phase!("constructors");
             for constructor in [sum, empty] {
                 extended::validate_make_variant_typed(
                     &state.module,
@@ -265,12 +290,14 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                 .get(..f.bytecode_length as usize)?;
             // The checked transfer restricts the signature to a closed
             // head and a bounded list of concrete arguments. Encode once.
+            phase!("transfer_type");
             let ty = &state.module.get_function(transfer)?.return_type;
             let mut operand = Default::default();
             crate::bytecode::encode_type_ref(ty, &mut operand);
             if !code.get(header as usize + 2..)?.starts_with(&operand) {
                 return None;
             }
+            phase!("cleanup_edge");
             let resume = cleanup(
                 code,
                 exit.end,
@@ -279,6 +306,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                 landing,
                 &operand,
             )?;
+            phase!("schedule");
             let cursor = Cursor {
                 reverse: plan.reverse,
                 relation: plan.relation,
@@ -294,72 +322,88 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             flag,
             resume,
         } = state.transient.iterations.cleanups.selected(slot)?.1;
+        phase!("landing");
         if resume <= header || step.end >= landing || exit.end >= landing {
             return None;
         }
-        let body = step.edge?.closed_body(
-            state,
-            header,
-            call.receiver,
-            [call.dst, step.condition, step.projection?],
-            items.as_slice(),
-            writes,
-        )?;
-        let count = items.len() as u64;
-        if !state
-            .transient
-            .local_lists
-            .permits_owner_prefix(state, writes | body.written(), body.accessed())
-            || !body.accepts_slots()
-            || state
-                .registers
-                .get_generation(frame.reg_base + u32::from(call.receiver.0))
-                >= GEN_MAX
-            || !state.registers.can_repeat_with_calls(
-                state.registers.top() as u32,
-                call.registers,
-                u16::try_from(count + 2).ok()?,
-                body.frame_increments(),
-            )
-        {
-            return None;
-        }
-        // New was already paid. Prefix includes the identity and TryBegin.
-        // The body includes the rename, not the projection. IsVar is the
-        // last instruction of the empty-result proof. Add JmpIf and cleanup.
-        let turn = (8 + u64::from(plan.count)).checked_add(step.distance)?;
-        let end = due
-            .checked_add(turn.checked_mul(count)?)?
-            .checked_add(body.steps())?
-            .checked_add(5 + u64::from(path.steps))?
-            .checked_add(exit.distance)?
-            .checked_add(4)?;
-        let turns = u16::try_from(count).ok()?;
+        phase!("projection_edge");
+        let edge = step.edge?;
+        let turns = u16::try_from(items.len()).ok()?;
+        phase!("projection_link");
+        let stores = edge.owner_stores(state, items.len())?;
         let first = plan.first;
         let caller = frame.reg_base;
         let base = state.registers.top() as u32;
-        let slot = caller + u32::from(call.receiver.0);
-        let receiver =
-            cbgr_helpers::encode_cbgr_ref_mut(slot, state.registers.get_generation(slot));
-        let publish = body.seal();
-        if (state.config.max_instructions != 0 && end > state.config.max_instructions)
-            || !may_publish(state, state.global_instruction_count, end)
-        {
+        let place = caller + u32::from(call.receiver.0);
+        let generation = state.registers.get_generation(place);
+        phase!("receiver_generation");
+        if generation >= GEN_MAX {
             return None;
         }
-        // This is the sole commit point. A vacancy failure is still a
-        // normal New, with its decoded operands and paid PC intact.
-        // A previous call may have populated the plans in a different
-        // frame. Stage this frame's grant even on its first use. No
-        // receiver history changes on a failed allocation.
-        let grant = state.call_stack.stage_nested_receiver(call.receiver)?;
-        let (_, bits) = state.heap.closed_owner(fields.len(), turns, |addr| {
-            !state.cbgr_mutable_ptrs.contains(&addr)
-                && !state.cbgr_allocations.contains(
-                    &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
-                )
-        })?;
-        grant();
+        let receiver = cbgr_helpers::encode_cbgr_ref_mut(place, generation);
+        // New was already paid. Charge every complete iteration and the
+        // terminal branch plus cleanup. The dynamic body cost comes from
+        // only the blocks and callees reached during the preview.
+        phase!("clock");
+        let turn = (8 + u64::from(plan.count)).checked_add(step.distance)?;
+        let overhead = due
+            .checked_add(turn.checked_mul(u64::from(turns))?)?
+            .checked_add(5 + u64::from(path.steps))?
+            .checked_add(exit.distance)?
+            .checked_add(4)?;
+        phase!("prefix_budget");
+        if state.config.max_instructions != 0 && overhead > state.config.max_instructions {
+            return None;
+        }
+        // The same exclusive loan covers the producer, every tentative SetE
+        // and the vacancy check. A late refusal leaves the original New paid
+        // and neither a list mutation nor a receiver grant behind.
+        let ((publish, end), bits) = DirectStores::run_owner(
+            state,
+            call.receiver,
+            fields.len(),
+            turns,
+            stores,
+            #[cfg(feature = "heap_census")]
+            &reason,
+            |s, journal| {
+                phase!("schedule_changed");
+                let schedule = s.transient.iterations.cleanups.selected(slot)?.1;
+                phase!("body");
+                let body = edge.stage_body(
+                    s,
+                    header,
+                    call.receiver,
+                    [call.dst, step.condition, step.projection?],
+                    schedule.items.as_slice(),
+                    writes,
+                    journal,
+                )?;
+                phase!("total_clock");
+                let end = overhead.checked_add(body.steps())?;
+                if phase!("owner_conflict", !body.permits_owner(s, writes))
+                    || phase!("slots", !body.accepts_slots())
+                    || phase!("generation", !s.registers.can_repeat_with_calls(
+                        base,
+                        call.registers,
+                        turns.checked_add(2)?,
+                        body.frame_increments(),
+                    ))
+                    || phase!("budget", s.config.max_instructions != 0 && end > s.config.max_instructions)
+                    || phase!("poll", !may_publish(s, s.global_instruction_count, end))
+                {
+                    return None;
+                }
+                Some((body.seal(), end))
+            },
+        )?;
+        if depth == 1 {
+            // Every productive call and the terminal call issue the same
+            // mutable root loan. The grant bits are already set, but an
+            // earlier shared forward must still be revoked. With no calls
+            // out to the VM this history update is idempotent.
+            Locals::issuing_receiver(state, call.receiver, None);
+        }
         let registers = &mut state.registers;
         // Transfer, productive calls and the empty call all reuse the same
         // dead window. Charge all lifetimes independently, even when the
@@ -402,7 +446,12 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         crate::interpreter::samples::region("iteration_closed_owner");
         Some(())
     };
-    attempt().is_some()
+    let committed = attempt().is_some();
+    #[cfg(feature = "heap_census")]
+    if !committed && let Some(frame) = state.call_stack.current() {
+        state.heap.census_iteration_probe(frame.function, header, call.target, reason.get());
+    }
+    committed
 }
 
 #[cfg(test)]

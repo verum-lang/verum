@@ -17,6 +17,8 @@
 //!
 //! Each frame's registers are accessed relative to a base offset.
 
+mod frame_slots;
+pub(super) use frame_slots::{FrameSlots, SlotSet};
 mod native_scalar;
 pub(super) use native_scalar::{NativeScalarCell, NativeScalarLayout};
 mod task_pages;

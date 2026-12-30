@@ -1,8 +1,10 @@
-//! Run an existing read-only Flow on the caller's private scalar versions.
+//! Run a linked Flow on the caller's private scalar versions.
 //! The link contains no addresses, values or claims about a future branch.
 //! Execution can discard the whole image until the producer commits.
 use super::super::{FunctionId, Heap, Owner, scope::Shadow};
-use super::{Calls, Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
+use super::{Calls, DirectStores, Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
+
+use crate::interpreter::registers::FrameSlots;
 
 // Entry, two arms, a join and up to two call continuations.
 const BLOCKS: usize = 6;
@@ -11,72 +13,89 @@ pub(super) struct Projection {
     caller: FunctionId,
     incoming: [Reg; 4],
     slots: u16,
+    layout: FrameSlots,
     inputs: [u64; BLOCKS],
     descriptors: u64,
     accessed: u64,
+    stores: u8,
 }
 
 impl Projection {
     fn link(flow: &Flow, caller: FunctionId, incoming: [Reg; 4], slots: u16) -> Maybe<Self> {
-        if flow.writes
-            || flow.observer.is_some()
+        if flow.observer.is_some()
             || flow.blocks.len() > BLOCKS
-            || u32::from(slots) > u64::BITS
+            || (flow.calls == Calls::PrivateMethods && u32::from(slots) > u64::BITS)
             || flow.receiver.0 >= slots
         {
             return None;
         }
+        // A writing projection must see the whole set of protected owners
+        // at every store. A single block guarantees that set is stable and
+        // every turn stages exactly the same number of operations. Keep
+        // conditional stores, calls and record projections on ordinary Flow.
+        let stores = if flow.writes {
+            let [block] = flow.blocks.as_slice() else { return None };
+            if flow.calls != Calls::None
+                || !matches!(block.exit, Exit::Back)
+                || block.plan.stores == 0
+                || block.plan.owners.iter().any(|o| !matches!(o, Owner::Register(_)))
+            {
+                return None;
+            }
+            block.plan.stores
+        } else {
+            0
+        };
         let [result, condition, projection, index] = incoming;
         // The same predicate validates every SSA input, owner root,
         // surviving register and call operand in every block. A retired
         // register is also an output, even after a later overwrite.
-        let accessed = std::cell::Cell::new(1u64 << flow.receiver.0);
-        let scalar = |r: Reg| {
-            if r.0 >= slots || r == result || r == flow.receiver {
-                return false;
-            }
-            accessed.set(accessed.get() | (1 << r.0));
-            true
+        let layout = std::cell::RefCell::new(FrameSlots::new(slots)?);
+        let accessed = std::cell::Cell::new(0u64);
+        let visit = |r: Reg| {
+            let bit = layout.borrow_mut().insert(r)?;
+            accessed.set(accessed.get() | bit);
+            Some(bit)
         };
-        if result.0 >= slots
-            || result == flow.receiver
-            || ![condition, projection, index].into_iter().all(scalar)
-        {
+        if result == flow.receiver {
             return None;
         }
-        let mut writes = (1u64 << condition.0) | (1u64 << projection.0) | (1u64 << index.0);
+        visit(result)?;
+        visit(flow.receiver)?;
+        let scalar = |r: Reg| {
+            if r == result || r == flow.receiver {
+                return None;
+            }
+            visit(r)
+        };
+        let allowed = |r| scalar(r).is_some();
+        let mut writes = scalar(condition)? | scalar(projection)? | scalar(index)?;
         let mut roots = 0u64;
         let mut descriptors = 0u64;
         let mut retired = 0u64;
         let mut inputs = [0; BLOCKS];
         for (n, block) in flow.blocks.iter().enumerate() {
             let plan = &block.plan;
-            if plan.stores != 0 || plan.store_owners != 0 || plan.values.len() > VALUES {
+            if plan.stores != stores || (plan.store_owners != 0) != flow.writes
+                || plan.values.len() > VALUES {
                 return None;
             }
             for owner in &plan.owners {
                 let r = owner.root();
-                if !scalar(r) {
-                    return None;
-                }
-                roots |= 1u64 << r.0;
+                roots |= scalar(r)?;
             }
             for (id, def) in plan.values.iter().enumerate() {
                 match *def {
                     ValueDef::IntegerInput(r) | ValueDef::Input(r) => {
-                        if !scalar(r) {
-                            return None;
-                        }
+                        scalar(r)?;
                         inputs[n] |= 1u64 << id;
                     }
-                    ValueDef::Store(..) => return None,
+                    ValueDef::Store(..) if !flow.writes => return None,
                     _ => {}
                 }
             }
             for &(r, id) in &plan.outputs {
-                if !scalar(r) {
-                    return None;
-                }
+                let bit = scalar(r)?;
                 // A surviving GetF is the original List descriptor, never
                 // its backing or the projected iterator. read_roots checks
                 // both the immutable record and the live descriptor again
@@ -85,9 +104,9 @@ impl Projection {
                     if !matches!(plan.owners.get(usize::from(slot))?, Owner::Field(..)) {
                         return None;
                     }
-                    descriptors |= 1u64 << r.0;
+                    descriptors |= bit;
                 }
-                writes |= 1u64 << r.0;
+                writes |= bit;
             }
             for drop in &block.drops {
                 // A later definition can replace Unit. It must still publish
@@ -98,19 +117,19 @@ impl Projection {
                 {
                     return None;
                 }
-                retired |= 1u64 << drop.reg.0;
+                retired |= scalar(drop.reg)?;
             }
             let dst = match block.exit {
-                Exit::Call { site, .. } => site.scalar_destination(scalar)?,
+                Exit::Call { site, .. } => site.scalar_destination(allowed)?,
                 Exit::Method {
                     site,
                     next: Some(_),
-                } if flow.calls == Calls::PrivateMethods => site.scalar_destination(scalar)?,
+                } if flow.calls == Calls::PrivateMethods => site.scalar_destination(allowed)?,
                 Exit::LeaveUnless { .. } if flow.calls == Calls::PrivateMethods => continue,
                 Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
                 _ => continue,
             };
-            writes |= 1u64 << dst.0;
+            writes |= scalar(dst)?;
         }
         (roots & writes == 0 && retired & descriptors == 0).then_some(Self {
             descriptors,
@@ -118,12 +137,18 @@ impl Projection {
             incoming,
             slots,
             inputs,
-            accessed: accessed.get() | (1 << result.0),
+            layout: layout.into_inner(),
+            accessed: accessed.get(),
+            stores,
         })
     }
 }
 
 impl Flow {
+    pub(in super::super) fn owner_stores(&self, turns: usize) -> Maybe<usize> {
+        usize::from(self.closed.as_deref()?.stores).checked_mul(turns)
+    }
+
     pub(in super::super) fn bind_projection(
         &mut self,
         caller: FunctionId,
@@ -147,10 +172,12 @@ impl Flow {
         incoming: [Reg; 4],
         items: &[Value],
         image: &mut Shadow,
+        mut journal: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<(u64, u64)> {
         let proof = self.closed.as_deref()?;
         let parent = state.call_stack.current()?;
-        if proof.caller != parent.function
+        if self.writes != journal.is_some()
+            || proof.caller != parent.function
             || proof.slots != parent.reg_count
             || proof.incoming != incoming
             || self.header != header
@@ -163,10 +190,11 @@ impl Flow {
             .transient
             .local_lists
             .deferred
-            .permits_closed_owner(state, proof.accessed)
+            .permits_closed_owner(state, proof.layout.set(proof.accessed).deferred_mask())
         {
             return None;
         }
+        image.layout = proof.layout;
         image.accessed = proof.accessed;
         let [_, cond, projection, index] = incoming;
         let mut roots = [const { None }; BLOCKS];
@@ -177,9 +205,9 @@ impl Flow {
             if !item.is_inline_int() {
                 return None;
             }
-            image.write(cond, Value::from_bool(false));
-            image.write(projection, item);
-            image.write(index, item);
+            image.write_graph(cond, Value::from_bool(false))?;
+            image.write_graph(projection, item)?;
+            image.write_graph(index, item)?;
             let mut fresh = 0u64;
             let mut at = 0;
             let mut choice = 0;
@@ -198,14 +226,14 @@ impl Flow {
                     parent.reg_base,
                     &mut lanes,
                     ready,
-                    None,
+                    journal.as_deref_mut(),
                     roots[at].as_ref()?,
                 )?;
                 for drop in &block.drops {
-                    let bit = 1u64 << drop.reg.0;
+                    let bit = 1u64 << image.layout.lane(drop.reg)?;
                     let value = match drop.source {
                         Some(id) => lanes[usize::from(id)],
-                        None if fresh & bit != 0 => image.input(state, drop.reg),
+                        None if fresh & bit != 0 => image.input(state, drop.reg)?,
                         None => return None,
                     };
                     let valid = if drop.float {
@@ -220,8 +248,7 @@ impl Flow {
                     fresh &= !bit;
                 }
                 for &(reg, id) in &plan.outputs {
-                    image.write(reg, lanes[usize::from(id)]);
-                    fresh |= 1u64 << reg.0;
+                    fresh |= image.write_graph(reg, lanes[usize::from(id)])?;
                 }
                 // Flow::link accounts for the initial Mov and each taken opcode.
                 // Add only the dynamic cost of the actual callee path.
@@ -243,12 +270,21 @@ impl Flow {
                                 _ => return None,
                             }),
                         };
-                        let (dst, result, extra, delta) =
-                            call.evaluate(|reg| image.input(state, reg))?;
+                        // A selected call may only read the operands admitted
+                        // at link time. An absent lane invalidates the preview.
+                        let missing = std::cell::Cell::new(false);
+                        let (dst, result, extra, delta) = call.evaluate(|reg| {
+                            image.input(state, reg).unwrap_or_else(|| {
+                                missing.set(true);
+                                Value::unit()
+                            })
+                        })?;
+                        if missing.get() {
+                            return None;
+                        }
                         image.add_frame(delta)?;
                         steps = steps.checked_add(extra)?;
-                        image.write(dst, result);
-                        fresh |= 1u64 << dst.0;
+                        fresh |= image.write_graph(dst, result)?;
                         next
                     }
                     Exit::Branch { test, arms } => {

@@ -41,6 +41,10 @@ fn body() -> List<I> {
 }
 
 fn cold_with_main(main: &[I], ops: &[I]) -> Interpreter {
+    cold_with_slots(main, ops, WIDTH)
+}
+
+fn cold_with_slots(main: &[I], ops: &[I], slots: u16) -> Interpreter {
     let mut m = VbcModule::new("move_chain".into());
     let mut ty = TypeDescriptor {
         id: ID,
@@ -69,7 +73,7 @@ fn cold_with_main(main: &[I], ops: &[I]) -> Interpreter {
         f.return_type = TY;
         f.semantic_params = Some(List::from_iter([Some(TY)]));
         f.semantic_return = Some(TY);
-        f.register_count = WIDTH;
+        f.register_count = if id == ROOT { slots } else { WIDTH };
         f.bytecode_offset = m.bytecode.len() as u32;
         f.bytecode_length = encode_instructions_with_fixup(code, &mut m.bytecode) as u32;
         m.add_function(f);
@@ -108,8 +112,9 @@ fn warm(dst: Reg) -> Interpreter {
 fn enter(vm: &mut Interpreter, v: Value) -> &mut InterpreterState {
     let s = &mut vm.state;
     assert!(!s.transient.enter(0, &s.module));
-    s.call_stack.push_frame(ROOT, WIDTH, 0, Reg(0)).unwrap();
-    s.registers.push_frame(WIDTH);
+    let width = s.module.get_function(ROOT).unwrap().register_count;
+    s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    s.registers.push_frame(width);
     s.set_reg(Reg(0), v);
     s.global_instruction_count = 100;
     s
@@ -499,4 +504,47 @@ fn prefix_refuses_exposure_but_preserves_all_names_of_the_owner() {
     };
     let mut vm = warm_setup(&ir);
     assert!(constructor::preview(at_new(&mut vm), Reg(1), ID, 1).is_none());
+}
+
+#[test]
+fn prefix_distinguishes_high_owners_and_fields_across_mask_collisions() {
+    for [owner, field, receiver] in [[77, 78, 81], [77, 141, 205]] {
+        let mut ir = setup();
+        ir[0] = I::New {
+            dst: Reg(owner),
+            type_id: ID.0,
+            field_count: 1,
+        };
+        ir[1] = I::LoadI {
+            dst: Reg(field),
+            value: -13,
+        };
+        ir[2] = I::SetF {
+            obj: Reg(owner),
+            field_idx: 0,
+            value: Reg(field),
+        };
+        ir[3] = I::Call {
+            dst: Reg(owner),
+            func_id: FORWARD.0,
+            args: RegRange::new(Reg(owner), 1),
+        };
+        ir[4] = I::Mov {
+            dst: Reg(receiver),
+            src: Reg(owner),
+        };
+        ir[7] = I::Ret { value: Reg(receiver) };
+        let mut vm = cold_with_slots(&ir, &body(), receiver + 1);
+        for _ in 0..3 {
+            vm.execute_function_with_args(ROOT, &[Value::unit()]).unwrap();
+        }
+        let s = at_new(&mut vm);
+        let plan = constructor::preview(s, Reg(owner), ID, 1).unwrap();
+        assert_eq!(plan.fields[0].try_as_i64(), Some(-13));
+        assert_eq!(plan.writes.count_ones(), 3);
+        assert!(plan.consumed_by(Reg(receiver), Reg(owner)));
+        assert!(!plan.consumed_by(Reg(receiver), Reg(field)));
+        assert!(!plan.consumed_by(Reg(receiver), Reg(owner % 64)));
+        assert!(!plan.consumed_by(Reg(receiver % 64), Reg(owner)));
+    }
 }

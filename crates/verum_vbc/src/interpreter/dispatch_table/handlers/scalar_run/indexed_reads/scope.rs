@@ -1,10 +1,10 @@
 //! Evaluate all indexed reads against private register versions. Publish
 //! only after the producer, both returns and the allocator have committed.
 use super::{
-    InterpreterState, Maybe, Owner, Plan, ReadRoots, Reg, VALUES, Value, ValueDef, cbgr_helpers,
-    transient,
+    DirectStores, InterpreterState, Maybe, Owner, Plan, ReadRoots, Reg, VALUES, Value, ValueDef,
+    cbgr_helpers, transient,
 };
-use crate::interpreter::registers::GEN_MAX;
+use crate::interpreter::registers::{FrameSlots, GEN_MAX, SlotSet};
 
 const SLOTS: usize = u64::BITS as usize;
 const MAX_TURNS: usize = 64;
@@ -40,6 +40,7 @@ impl Plan {
 }
 
 pub(super) struct Shadow {
+    pub(super) layout: FrameSlots,
     written: u64,
     pub(super) accessed: u64,
     slots: [Value; SLOTS],
@@ -54,6 +55,7 @@ pub(super) struct Shadow {
 impl Shadow {
     fn empty(steps: u64) -> Self {
         Self {
+            layout: FrameSlots::DIRECT,
             written: 0,
             // No deferred owner may cross a linear continuation without
             // a complete proof of its inputs and intermediate destinations.
@@ -92,7 +94,7 @@ impl Shadow {
             let (ValueDef::IntegerInput(r) | ValueDef::Input(r)) = node else {
                 return None;
             };
-            let value = self.input(state, r);
+            let value = self.input(state, r)?;
             if !value.is_inline_int()
                 && (matches!(node, ValueDef::IntegerInput(_))
                     || !(value.is_float() || JOIN && (value.is_bool() || value.is_unit())))
@@ -104,21 +106,33 @@ impl Shadow {
         Some(())
     }
 
-    pub(super) fn input(&self, state: &InterpreterState, reg: Reg) -> Value {
-        if self.written & (1u64 << reg.0) != 0 {
-            self.slots[usize::from(reg.0)]
+    pub(super) fn input(&self, state: &InterpreterState, reg: Reg) -> Maybe<Value> {
+        let i = self.layout.lane(reg)?;
+        Some(if self.written & (1u64 << i) != 0 {
+            self.slots[i]
         } else {
             state.get_reg(reg)
-        }
+        })
     }
 
-    pub(super) fn write(&mut self, reg: Reg, value: Value) {
-        self.written |= 1u64 << reg.0;
-        self.slots[usize::from(reg.0)] = value;
+    // The linear plan has already checked every bit against its narrow frame.
+    fn write(&mut self, reg: Reg, value: Value) {
+        self.put(usize::from(reg.0), value);
+    }
+
+    pub(super) fn write_graph(&mut self, reg: Reg, value: Value) -> Maybe<u64> {
+        Some(self.put(self.layout.lane(reg)?, value))
+    }
+
+    fn put(&mut self, i: usize, value: Value) -> u64 {
+        let bit = 1u64 << i;
+        self.written |= bit;
+        self.slots[i] = value;
+        bit
     }
 
     pub(super) fn retire_numeric(&mut self, reg: Reg) -> Maybe<()> {
-        let i = usize::from(reg.0);
+        let i = self.layout.lane(reg)?;
         self.drops[i] = self.drops[i].checked_add(1)?;
         Some(())
     }
@@ -130,10 +144,9 @@ impl Shadow {
         items: &[Value],
     ) -> Maybe<()> {
         let frame = state.call_stack.current()?;
-        let valid = |r: Reg| r.0 < frame.reg_count && usize::from(r.0) < SLOTS;
+        let valid = |r: Reg| r.0 < frame.reg_count;
         let independent = |r: Reg| valid(r) && r != owner && r != result;
-        if usize::from(frame.reg_count) > SLOTS
-            || !state.config.cbgr_enabled
+        if !state.config.cbgr_enabled
             || state.config.count_instructions
             || state.config.trace_enabled
             || state.hessian_input.is_some()
@@ -174,7 +187,8 @@ impl Shadow {
         Self::admitted(state, owner, [result, cond, payload, index], items)?;
         let frame = state.call_stack.current()?;
         let independent = |r: Reg| r.0 < frame.reg_count && r != owner && r != result;
-        if plan.stores != 0
+        if usize::from(frame.reg_count) > SLOTS
+            || plan.stores != 0
             || plan.store_owners != 0
             || plan.values.is_empty()
             || plan.values.len() > VALUES
@@ -295,7 +309,7 @@ impl Shadow {
             plan.evaluate_bound(state, frame.reg_base, &mut lanes, ready, None, &roots)?;
             if let Some(tail) = tail {
                 for (id, r) in tail.external_inputs() {
-                    lanes[id] = image.input(state, r);
+                    lanes[id] = image.input(state, r)?;
                 }
                 tail.evaluate(&state.registers, frame.reg_base, &mut lanes, ready)?;
             }
@@ -359,6 +373,19 @@ impl ClosedBody<'_> {
         self.image.accessed
     }
 
+    pub(in crate::interpreter) fn permits_owner(
+        &self,
+        state: &InterpreterState,
+        prefix: SlotSet<'_>,
+    ) -> bool {
+        state.transient.local_lists.permits_owner_prefix(
+            state,
+            prefix,
+            self.image.layout.set(self.written()),
+            self.image.layout.set(self.accessed()),
+        )
+    }
+
     // Consume once. No borrowed address, callee or register reference may
     // survive the preflight, only values and an exact retirement schedule.
     pub(in crate::interpreter) fn seal(
@@ -379,11 +406,12 @@ impl ClosedBody<'_> {
         self.image.slot_updates().all(|(reg, value, drops)| {
             let scalar =
                 value.is_inline_int() || value.is_float() || value.is_bool() || value.is_unit();
+            let descriptor = self.image.layout.set(self.descriptors).contains(reg);
             if drops == 0 {
-                scalar || (self.descriptors & (1u64 << reg.0) != 0 && value.is_regular_ptr())
+                scalar || (descriptor && value.is_regular_ptr())
             } else {
                 scalar
-                    && self.descriptors & (1u64 << reg.0) == 0
+                    && !descriptor
                     && self.registers.get_generation(self.base + u32::from(reg.0))
                         <= GEN_MAX - u32::from(drops)
             }
@@ -400,7 +428,7 @@ impl Shadow {
             }
             let i = pending.trailing_zeros() as usize;
             pending &= pending - 1;
-            Some((Reg(i as u16), self.slots[i], self.drops[i]))
+            Some((self.layout.physical(i), self.slots[i], self.drops[i]))
         })
     }
 
@@ -422,14 +450,42 @@ impl Shadow {
 }
 
 impl super::ProjectionEdge {
-    pub(in crate::interpreter) fn closed_body<'a>(
+    pub(in crate::interpreter) fn owner_stores(
+        self,
+        state: &InterpreterState,
+        turns: usize,
+    ) -> Maybe<usize> {
+        match self.graph {
+            Some(super::ProjectionGraph::Ordinary(i)) => state.transient.indexed_reads.graphs
+                .get(usize::from(i))?.owner_stores(turns),
+            Some(super::ProjectionGraph::Methods(_)) | None => Some(0),
+        }
+    }
+
+    // A standalone preview cannot publish to the heap. Exercise that
+    // boundary separately from the producer's exclusive owner transaction.
+    #[cfg(test)]
+    pub(in crate::interpreter) fn closed_body<'a, 'p>(
+        self,
+        state: &'a InterpreterState,
+        header: u32,
+        receiver: Reg,
+        incoming: [Reg; 3],
+        items: &[Value],
+        prefix_writes: impl Into<SlotSet<'p>>,
+    ) -> Maybe<ClosedBody<'a>> {
+        self.stage_body(state, header, receiver, incoming, items, prefix_writes.into(), None)
+    }
+
+    pub(in crate::interpreter::dispatch_table::handlers) fn stage_body<'a>(
         self,
         state: &'a InterpreterState,
         header: u32,
         receiver: Reg,
         [result, cond, projection]: [Reg; 3],
         items: &[Value],
-        prefix_writes: u64,
+        prefix_writes: SlotSet<'_>,
+        journal: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<ClosedBody<'a>> {
         if self.next <= header {
             return None;
@@ -437,11 +493,7 @@ impl super::ProjectionEdge {
         let incoming = [result, cond, projection, self.dst];
         // Every immediate produced by the constructor must be replaced
         // before a block can access it.
-        let mut defined = 0u64;
-        for r in [receiver, result, cond] {
-            defined |= 1u64.checked_shl(r.0.into())?;
-        }
-        if prefix_writes & !defined != 0 {
+        if !prefix_writes.only([receiver, result, cond]) {
             return None;
         }
         let cache = &state.transient.indexed_reads;
@@ -454,12 +506,12 @@ impl super::ProjectionEdge {
                 };
                 let mut image = Shadow::empty(0);
                 let (steps, descriptors) = flow.preview_closed(
-                    state, header, receiver, self.next, incoming, items, &mut image,
+                    state, header, receiver, self.next, incoming, items, &mut image, journal,
                 )?;
                 image.steps = steps;
                 (image, descriptors)
             }
-            (None, Some(slot), true) => {
+            (None, Some(slot), true) if journal.is_none() => {
                 let (key, start, plan) = cache.sites.get(usize::from(slot))?.as_ref()?;
                 let plan = plan.as_ref()?;
                 if *key != state.call_stack.current()?.function

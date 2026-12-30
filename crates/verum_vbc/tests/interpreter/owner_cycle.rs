@@ -140,6 +140,31 @@ mod scope {
         fixture_body(branch, slots, false)
     }
 
+    mod store_journal {
+        include!("owner_store_journal.rs");
+    }
+
+    fn frames(m: &crate::VbcModule, slots: u16) -> Interpreter {
+        let mut vm = InterpreterImage::decode(&serialize_module(m).unwrap())
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap();
+        let s = &mut vm.state;
+        s.config.count_instructions = false;
+        s.config.timeout_ms = 0;
+        s.safepoint_next_threshold = 0;
+        assert!(!s.transient.enter(0, &s.module));
+        for _ in 0..2 {
+            s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap();
+            s.registers.push_frame(slots);
+            validate_frame_parameter_convention(s).unwrap();
+        }
+        // Establish independent owner, payload and empty size classes.
+        let _empty = s.heap.alloc(TypeId::UNIT, 8).unwrap();
+        let _payload = s.heap.alloc(TypeId::UNIT, 16).unwrap();
+        vm
+    }
+
     const DOUBLE: FunctionId = FunctionId(3);
 
     fn program(
@@ -359,23 +384,8 @@ mod scope {
 
     fn fixture_body(branch: bool, slots: u16, call: bool) -> (Interpreter, u32) {
         let (m, resume) = program(branch, slots, call, |_, _| {});
-        let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
-            .unwrap()
-            .instantiate(InterpreterConfig::default())
-            .unwrap();
+        let mut vm = frames(&m, slots);
         let s = &mut vm.state;
-        s.config.count_instructions = false;
-        s.config.timeout_ms = 0;
-        s.safepoint_next_threshold = 0;
-        assert!(!s.transient.enter(0, &s.module));
-        for _ in 0..2 {
-            s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap();
-            s.registers.push_frame(slots);
-            validate_frame_parameter_convention(s).unwrap();
-        }
-        // Establish independent owner, payload and empty size classes.
-        let _empty = s.heap.alloc(TypeId::UNIT, 8).unwrap();
-        let _payload = s.heap.alloc(TypeId::UNIT, 16).unwrap();
         let four = Value::from_i64(4);
         let data = words(
             s,
@@ -1488,6 +1498,70 @@ mod scope {
     }
 
     #[test]
+    fn root_owner_requires_the_exact_prior_loan_and_replays_its_generation() {
+        fn at_root() -> (Interpreter, u32) {
+            let (mut vm, resume) = warm();
+            let s = &mut vm.state;
+            let list = s.get_reg(Reg(5));
+            let nested = s.call_stack.pop_frame().unwrap();
+            s.registers.pop_frame(nested.reg_base);
+            s.set_reg(Reg(5), list);
+            assert_eq!(s.call_stack.depth(), 1);
+            // A nested lifetime has prepared both return edges. Even with
+            // a matching bucket, a first root loan must follow dispatch.
+            s.call_stack.borrow_receiver(Reg(24)).unwrap();
+            assert!(s.call_stack.current().unwrap().receiver_may_be_borrowed(Reg(0)));
+            assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+            prepare(s);
+            check_physical_new(s);
+            assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+            finish(s, resume);
+            assert!(s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+            prepare(s);
+            (vm, resume)
+        }
+
+        fn finish(s: &mut InterpreterState, resume: u32) {
+            for _ in 0..STEPS {
+                if s.call_stack.depth() == 1 && s.pc() == resume {
+                    break;
+                }
+                step(s);
+            }
+            assert_eq!((s.call_stack.depth(), s.pc()), (1, resume));
+            assert_eq!(s.global_instruction_count, 160 + STEPS);
+            assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(28.));
+            assert!(s.exception_handlers.peek().is_none());
+        }
+
+        let (mut fast, resume) = at_root();
+        let (mut reference, _) = at_root();
+        let s = &mut fast.state;
+        let before = s.heap.stats().elided_allocs;
+        s.config.max_instructions = 160 + STEPS;
+        step(s);
+        assert_eq!(s.heap.stats().elided_allocs - before, 6);
+        assert_eq!(s.pc(), resume);
+        finish(s, resume);
+
+        let ordinary = &mut reference.state;
+        ordinary.config.max_instructions = 160 + STEPS - 1;
+        check_physical_new(ordinary);
+        ordinary.config.max_instructions = 0;
+        finish(ordinary, resume);
+        for i in 0..SLOTS {
+            let reg = Reg(i);
+            assert_eq!(s.call_stack.current_receiver_may_be_borrowed(reg),
+                ordinary.call_stack.current_receiver_may_be_borrowed(reg));
+            assert_eq!(s.registers.get_generation_epoch(u32::from(i)),
+                ordinary.registers.get_generation_epoch(u32::from(i)));
+            if i != 5 {
+                assert_eq!(s.get_reg(reg).bits(), ordinary.get_reg(reg).bits(), "r{i}");
+            }
+        }
+    }
+
+    #[test]
     fn a_rejected_owner_cannot_mark_a_fresh_or_colliding_receiver() {
         let (mut vm, _) = fresh(SLOTS);
         let s = &mut vm.state;
@@ -1497,12 +1571,12 @@ mod scope {
         assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(24)));
         let (mut vm, _) = fresh(12);
         let s = &mut vm.state;
-        let grant = s.call_stack.stage_nested_receiver(Reg(0)).unwrap();
+        let grant = s.call_stack.stage_owner_receiver(Reg(0)).unwrap();
         drop(grant);
         assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
-        assert!(s.call_stack.stage_nested_receiver(Reg(12)).is_none());
+        assert!(s.call_stack.stage_owner_receiver(Reg(12)).is_none());
         s.call_stack.pop_frame().unwrap();
-        assert!(s.call_stack.stage_nested_receiver(Reg(0)).is_none());
+        assert!(s.call_stack.stage_owner_receiver(Reg(0)).is_none());
         assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
     }
 
@@ -1518,16 +1592,52 @@ mod scope {
         assert!(!s.heap.contains(last.as_ptr()));
         let addr = last.as_ptr::<u8>() as usize;
         s.cbgr_mutable_ptrs.insert(addr);
+        #[cfg(feature = "heap_census")]
+        let before = refusals(s, "closed_refuse_heap");
         check_physical_new(s);
+        #[cfg(feature = "heap_census")]
+        assert_eq!(refusals(s, "closed_refuse_heap"), before.map(|n| n + 1));
         assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
         assert!(s.cbgr_mutable_ptrs.remove(&addr));
+    }
+
+    #[cfg(feature = "heap_census")]
+    fn refusals(s: &InterpreterState, reason: &str) -> [u64; 2] {
+        let report = s.heap.census();
+        assert_eq!(report.iteration_losses, 0);
+        let start = s.module.get_function(CALLER).unwrap().bytecode_offset as usize;
+        let mut pc = start;
+        for _ in 0..10 {
+            decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+        }
+        let header = (pc - start) as u32;
+        assert!(matches!(
+            decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+            I::BindMethodReceiver { .. }
+        ));
+        let mut counts = [0, 0];
+        for (p, count) in &report.iteration_probes {
+            if p.caller == CALLER && p.target == FunctionId(0)
+                && p.reason.starts_with("closed_refuse_")
+            {
+                counts[0] += *count;
+                if p.header == header && p.reason == reason {
+                    counts[1] += *count;
+                }
+            }
+        }
+        counts
     }
 
     #[test]
     fn short_budget_keeps_a_single_paid_new_and_a_physical_owner() {
         let (mut vm, _) = warm();
         vm.state.config.max_instructions = 160 + STEPS - 1;
+        #[cfg(feature = "heap_census")]
+        let before = refusals(&vm.state, "closed_refuse_budget");
         check_physical_new(&mut vm.state);
+        #[cfg(feature = "heap_census")]
+        assert_eq!(refusals(&vm.state, "closed_refuse_budget"), before.map(|n| n + 1));
     }
 
     #[test]

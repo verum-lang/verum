@@ -15,6 +15,8 @@ use verum_common::List;
 
 #[path = "indexed_field_exit.rs"]
 mod field_exit;
+#[path = "indexed_sparse.rs"]
+mod sparse;
 
 // The original target is 31 bytes before this block. Rebase the target to
 // zero without changing any instruction or branch delta in the measured body.

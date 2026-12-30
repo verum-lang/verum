@@ -41,22 +41,29 @@ struct Integer(Id);
 
 impl Integer {
     #[inline]
-    fn get(self, values: &[Value; VALUES]) -> i64 {
-        inline_int_i64(values[self.0 as usize])
+    fn get(self, values: &[Value; VALUES], private: u64, words: &[i64]) -> i64 {
+        let id = usize::from(self.0);
+        if private & (1 << id) != 0 {
+            words[id]
+        } else {
+            inline_int_i64(values[id])
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum ValueDef {
     IntegerInput(Reg),
-    Literal(i32),
+    // Exact i64 wire bits without imposing i64 alignment on every node.
+    Literal([u8; 8]),
+    IntToFloat(Integer),
     Arithmetic(Opcode, Integer, Integer),
     Field(u8),
     // The memory version changes on every SetE, including through aliases.
     Read(u8, Integer, u8),
     Store(u8, Integer, Id, u8),
     Input(Reg),
-    FloatConstant(u32),
+    NumericConstant(u32),
     FloatArithmetic(Opcode, Id, Id),
     FloatTest(Opcode, Id, Id),
     Unit,
@@ -106,8 +113,11 @@ struct Plan {
     values: List<ValueDef>,
     owners: List<Owner>,
     outputs: List<(Reg, Id)>,
-    // Bit i constrains the dynamic result of Read i, not its source register.
+    // Bit i constrains the dynamic result of an indexed or constant-pool
+    // read. A move retains the same value number even if its source is killed.
     integer_reads: u64,
+    // Block-local arithmetic versions. Never a tagged input or an exit.
+    private_integers: u64,
     // Rights are attached to the original operand, before equal owners
     // share storage. Only graph blocks have a proved producer cursor.
     store_owners: u8,
@@ -136,6 +146,7 @@ impl Plan {
             let keep = match *node {
                 ValueDef::IntegerInput(r) | ValueDef::Input(r) => !written(r),
                 ValueDef::Literal(_) | ValueDef::Unit => true,
+                ValueDef::IntToFloat(Integer(a)) => invariant(a),
                 ValueDef::Arithmetic(_, Integer(a), Integer(b))
                 | ValueDef::Equal(Integer(a), Integer(b), _)
                 | ValueDef::FloatTest(_, a, b)
@@ -143,9 +154,11 @@ impl Plan {
                 ValueDef::Read(..)
                 | ValueDef::Field(_)
                 | ValueDef::Store(..)
-                | ValueDef::FloatConstant(_) => false,
+                | ValueDef::NumericConstant(_) => false,
             };
-            if keep {
+            // A private version has no persistent tagged lane. Its consumers
+            // must also be recomputed if this plan is entered again.
+            if keep && self.private_integers & (1_u64 << id) == 0 {
                 stable |= 1_u64 << id;
             }
         }
@@ -181,7 +194,7 @@ impl Plan {
             ValueDef::Input(source) => {
                 return self.intern(ValueDef::IntegerInput(source)).map(Integer);
             }
-            ValueDef::Read(..) => self.integer_reads |= 1u64 << id,
+            ValueDef::Read(..) | ValueDef::NumericConstant(_) => self.integer_reads |= 1u64 << id,
             ValueDef::IntegerInput(_) | ValueDef::Literal(_) | ValueDef::Arithmetic(..) => {}
             _ => return None,
         }
@@ -194,7 +207,8 @@ impl Plan {
                 ValueDef::Read(..)
                 | ValueDef::Input(_)
                 | ValueDef::FloatArithmetic(..)
-                | ValueDef::FloatConstant(_) => Some(id),
+                | ValueDef::IntToFloat(_)
+                | ValueDef::NumericConstant(_) => Some(id),
                 _ => None,
             },
             None => self.intern(ValueDef::Input(reg)),
@@ -256,13 +270,21 @@ impl Plan {
                     self.intern(ValueDef::FloatArithmetic(op, left, right))?,
                 )
             }
-            I::LoadI { dst, value } => {
-                (dst, self.intern(ValueDef::Literal(value.try_into().ok()?))?)
+            I::LoadI { dst, value } if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&value) => {
+                (dst, self.intern(ValueDef::Literal(value.to_le_bytes()))?)
+            }
+            I::CvtIF { dst, src } if self.cursor.is_some() && drops.is_some() && src.0 < slots => {
+                let input = self.integer(src)?;
+                (dst, self.intern(ValueDef::IntToFloat(input))?)
             }
             I::LoadK { dst, const_id } if drops.is_some() => {
-                (dst, self.intern(ValueDef::FloatConstant(const_id))?)
+                (dst, self.intern(ValueDef::NumericConstant(const_id))?)
             }
-            I::BinaryI { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
+            I::BinaryI { dst, a, b, .. }
+                if a.0 < slots
+                    && b.0 < slots
+                    && (op != Opcode::ModI || self.cursor.is_some() && drops.is_some()) =>
+            {
                 let left = self.integer(a)?;
                 let right = self.integer(b)?;
                 (dst, self.intern(ValueDef::Arithmetic(op, left, right))?)
@@ -380,8 +402,9 @@ impl Plan {
         Some((owner, list, backing))
     }
 
-    /// Preflight is side-effect free. Even intermediate integers must fit the
-    /// immediate representation: boxing one would mutate the global box table.
+    /// Preflight is side-effect free. Private integer versions can use all
+    /// 64 bits. Values reaching an observable boundary must still be inline:
+    /// boxing during speculation would modify the thread's integer table.
     fn evaluate(
         &self,
         state: &InterpreterState,
@@ -491,6 +514,20 @@ impl Plan {
             sources,
             protected,
         } = roots;
+        // Numbering is topological. A private producer and all consumers
+        // run in this invocation. Never import an unboxed word through a
+        // tagged carry bank or allow it to become part of a rollback image.
+        let private = self.private_integers;
+        if private & ready != 0 {
+            return None;
+        }
+        let mut scratch;
+        let words: &mut [i64] = if private == 0 {
+            &mut []
+        } else {
+            scratch = [0i64; VALUES];
+            &mut scratch
+        };
         let mut pending = u64::MAX
             .checked_shr((VALUES - self.values.len()) as u32)
             .unwrap_or(0)
@@ -499,6 +536,7 @@ impl Plan {
             let i = pending.trailing_zeros() as usize;
             pending &= pending - 1;
             let value = self.values[i];
+            let integer = |operand: Integer| operand.get(values, private, words);
             values[i] = match value {
                 ValueDef::IntegerInput(reg) => {
                     let value = state.registers.get(base, reg);
@@ -509,18 +547,28 @@ impl Plan {
                 }
                 ValueDef::Field(owner) => fields[owner as usize],
                 ValueDef::Input(reg) => state.registers.get(base, reg),
-                ValueDef::FloatConstant(id) => {
+                ValueDef::NumericConstant(id) => {
+                    // A cached value or a non-immediate literal belongs to
+                    // load_constant. Speculation must not populate that cache
+                    // or issue a boxed handle before the block commits.
                     if matches!(state.literal_cache.get(id as usize), Some(Some(_))) {
                         return None;
                     }
                     match state.module.get_constant(ConstId(id))? {
-                        Constant::Float(n) if n.is_finite() => Value::from_f64(*n),
+                        Constant::Int(n) if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(n) => {
+                            Value::from_i64(*n)
+                        }
+                        Constant::Float(n)
+                            if self.integer_reads & (1u64 << i) == 0 && n.is_finite() =>
+                        {
+                            Value::from_f64(*n)
+                        }
                         _ => return None,
                     }
                 }
                 ValueDef::Unit => Value::unit(),
                 ValueDef::Equal(a, b, negate) => {
-                    Value::from_bool((a.get(values) == b.get(values)) ^ negate)
+                    Value::from_bool((integer(a) == integer(b)) ^ negate)
                 }
                 ValueDef::FloatTest(op, a, b) => {
                     let a = float_arith::direct_operand(values[usize::from(a)])?;
@@ -538,9 +586,14 @@ impl Plan {
                 ValueDef::FloatArithmetic(op, a, b) => {
                     float_arith::direct_binary(op, values[usize::from(a)], values[usize::from(b)])?
                 }
-                ValueDef::Literal(v) => Value::from_i64(i64::from(v)),
+                ValueDef::Literal(v) => Value::from_i64(i64::from_le_bytes(v)),
+                ValueDef::IntToFloat(a) => super::integer_to_float(integer(a)),
                 ValueDef::Arithmetic(op, a, b) => {
-                    let n = arithmetic(op, a.get(values), b.get(values))?;
+                    let n = arithmetic(op, integer(a), integer(b))?;
+                    if private & (1 << i) != 0 {
+                        words[i] = n;
+                        continue;
+                    }
                     if !(MIN_SMALL_INT..=MAX_SMALL_INT).contains(&n) {
                         return None;
                     }
@@ -548,7 +601,7 @@ impl Plan {
                 }
                 ValueDef::Read(owner, idx, _) => {
                     let list = lists[sources[owner as usize]].as_ref()?;
-                    let index = idx.get(values);
+                    let index = integer(idx);
                     let value = match writes.as_deref() {
                         Some(batch) => batch.read(list, index)?,
                         None => list.get(index)?,
@@ -569,7 +622,7 @@ impl Plan {
                     }
                     writes.as_deref_mut()?.stage(
                         fields[slot],
-                        idx.get(values),
+                        integer(idx),
                         values[usize::from(source)],
                         &fields[..self.owners.len()],
                         &protected[..self.owners.len()],

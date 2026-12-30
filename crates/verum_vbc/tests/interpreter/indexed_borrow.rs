@@ -38,7 +38,7 @@ fn descriptor(s: &mut InterpreterState, data: Value, len: i64) -> Value {
     )
 }
 
-fn list(s: &mut InterpreterState, numbers: [i64; 2]) -> (Value, Value) {
+pub(super) fn list(s: &mut InterpreterState, numbers: [i64; 2]) -> (Value, Value) {
     let data = alloc(s, TypeId::UNIT, &numbers.map(Value::from_i64));
     (descriptor(s, data, 2), data)
 }
@@ -142,7 +142,7 @@ fn decline(s: &mut InterpreterState) {
     assert_eq!(elements(s, owner), data);
 }
 
-fn wire(s: &mut InterpreterState) -> Result<(), InterpreterError> {
+pub(super) fn wire(s: &mut InterpreterState) -> Result<(), InterpreterError> {
     while s.pc() != 0 && s.global_instruction_count < s.config.max_instructions {
         let pc = s.pc();
         let op = s.module.bytecode[pc as usize];

@@ -267,14 +267,16 @@ impl CallStack {
         Ok(popped)
     }
 
-    /// Stage the real receiver grant for an uninterrupted nested call. The
-    /// root has separate exact history and a Locals callback, so it must
-    /// use ordinary dispatch. On a fresh bucket reject aliases with other
-    /// registers whose preflight observed the old history. Holding this
-    /// borrow locks the frame until commit. Dropping it records nothing.
+    /// Stage a grant for an uninterrupted owner lifetime. A root must have
+    /// issued the exact loan through dispatch first. A bucket hit alone is
+    /// insufficient and no reservation may grow the root history. For a
+    /// nested frame, reject new aliases with other preflighted registers.
+    /// Holding this borrow locks the frame until commit. Dropping it records
+    /// nothing. The caller must also discharge the root forwarding history.
     #[inline]
-    pub(super) fn stage_nested_receiver(&mut self, register: Reg) -> Option<impl FnOnce() + '_> {
-        if self.frames.len() <= 1 {
+    pub(super) fn stage_owner_receiver(&mut self, register: Reg) -> Option<impl FnOnce() + '_> {
+        let root = self.frames.len() == 1;
+        if root && !self.current_receiver_may_be_borrowed(register) {
             return None;
         }
         let frame = self.frames.last_mut()?;
@@ -282,7 +284,7 @@ impl CallStack {
         let slot = usize::from(register.0);
         if register.0 >= frame.reg_count
             || (!frame.receiver_may_be_borrowed(register)
-                && (slot >= width || slot + width < usize::from(frame.reg_count)))
+                && (root || slot >= width || slot + width < usize::from(frame.reg_count)))
         {
             return None;
         }

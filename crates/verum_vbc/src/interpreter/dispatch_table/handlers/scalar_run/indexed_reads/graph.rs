@@ -112,6 +112,8 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         | Opcode::AddI
         | Opcode::SubI
         | Opcode::MulI
+        | Opcode::ModI
+        | Opcode::CvtIF
         | Opcode::EqI
         | Opcode::NeI
         | Opcode::AddF
@@ -121,6 +123,56 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         _ => return None,
     }
     Some((op, decode_instruction(code, pc).ok()?))
+}
+
+impl Block {
+    /// Only a linked block can keep an untagged intermediate.
+    /// Mov and identity clones share their source number. A single observed
+    /// alias therefore vetoes the entire version, including a retired copy.
+    fn classify_integers(&mut self) -> Maybe<()> {
+        let plan = &mut self.plan;
+        if plan.cursor.is_none() {
+            return None;
+        }
+        let bit = |id: Id| 1u64 << id;
+        let mut arithmetic = 0u64;
+        let mut consumed = 0u64;
+        let mut observed = 0u64;
+        for (i, def) in plan.values.iter().enumerate() {
+            match *def {
+                ValueDef::Arithmetic(_, a, b) => {
+                    arithmetic |= 1u64 << i;
+                    consumed |= bit(a.0) | bit(b.0);
+                }
+                ValueDef::IntToFloat(a) => consumed |= bit(a.0),
+                ValueDef::Read(_, idx, _) => observed |= bit(idx.0),
+                ValueDef::Equal(a, b, _) => observed |= bit(a.0) | bit(b.0),
+                ValueDef::FloatArithmetic(_, a, b) | ValueDef::FloatTest(_, a, b) => {
+                    observed |= bit(a) | bit(b);
+                }
+                // A staged store observes both reaching versions immediately.
+                // They can be overwritten or absent at the exit and still feed
+                // a later GetE through an alias of the same backing.
+                ValueDef::Store(_, idx, source, _) => observed |= bit(idx.0) | bit(source),
+                ValueDef::IntegerInput(_)
+                | ValueDef::Input(_)
+                | ValueDef::Field(_)
+                | ValueDef::Literal(_)
+                | ValueDef::NumericConstant(_)
+                | ValueDef::Unit => {}
+            }
+        }
+        // Every register seen at a join, branch or call has a tagged version.
+        // DropTyped consumes its earlier version even if the slot is rebound.
+        for &(_, id) in &plan.outputs {
+            observed |= bit(id);
+        }
+        for source in self.drops.iter().filter_map(|drop| drop.source) {
+            observed |= bit(source);
+        }
+        plan.private_integers = arithmetic & consumed & !observed;
+        Some(())
+    }
 }
 
 impl Flow {
@@ -370,6 +422,9 @@ impl Flow {
         if guards.next().is_some() || (!reads && !writes) || (methods != 0 && writes) {
             return None;
         }
+        for block in &mut blocks {
+            block.classify_integers()?;
+        }
         // Edges are strictly forward except Back. Count original instructions,
         // including the projection move but no implicit fallthrough charge.
         let mut costs = [1u16; 2];
@@ -557,3 +612,7 @@ pub(super) fn run(
             .set_pc(state.transient.indexed_reads.graphs[index].blocks[at].pc);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/interpreter/indexed_wide.rs"]
+mod indexed_wide;

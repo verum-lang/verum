@@ -1654,3 +1654,76 @@ fn failed_float_restores_only_delayed_slots_before_overlaying_new_reads() {
             .is_none()
     );
 }
+
+// Give the evaluator a pre-numbered graph. The planner has separate tests
+// covering which definitions may stay private. No boxing is permitted even
+// on a late bailout, since the interpreter still owns the original PC.
+#[test]
+fn integer_versions_stay_private_until_an_observable_exit() {
+    use super::{Integer, Opcode, Plan, VALUES};
+    use crate::value::ValueTableUsage;
+
+    let mut vm = frame(&code());
+    let state = &mut vm.state;
+    let hidden = (1 << 3) | (1 << 4);
+    let mut plan = Plan {
+        private_integers: hidden,
+        ..Plan::default()
+    };
+    plan.values.extend([
+        ValueDef::IntegerInput(Reg(2)),
+        ValueDef::IntegerInput(Reg(3)),
+        ValueDef::Literal((1i64 << 31).to_le_bytes()),
+        ValueDef::Arithmetic(Opcode::MulI, Integer(0), Integer(1)),
+        ValueDef::Arithmetic(Opcode::AddI, Integer(3), Integer(0)),
+        ValueDef::Arithmetic(Opcode::ModI, Integer(4), Integer(2)),
+        ValueDef::IntToFloat(Integer(3)),
+    ]);
+    plan.outputs.extend([(Reg(2), 5), (Reg(3), 6)]);
+    let mut lanes = [Value::unit(); VALUES];
+    let before = ValueTableUsage::current_thread();
+    for (a, b) in [
+        (1i64 << 31, 1i64 << 30),
+        (-(1 << 32), 1 << 28),
+        ((1 << 46) - 1, (1 << 45) + 17),
+        (13, -5),
+    ] {
+        state.set_reg(Reg(2), Value::from_i64(a));
+        state.set_reg(Reg(3), Value::from_i64(b));
+        let original = slots(state);
+        let product = a.wrapping_mul(b);
+        let expected = product.wrapping_add(a).wrapping_rem(1 << 31);
+        for _ in 0..3 {
+            plan.evaluate(state, &mut lanes, None, 0, None).unwrap();
+            assert_eq!(lanes[5].try_as_i64(), Some(expected));
+            assert_eq!(lanes[6].bits(), Value::from_f64(product as f64).bits());
+            assert!(lanes[3].is_unit() && lanes[4].is_unit());
+        }
+        assert_slots(state, &original);
+    }
+    state.set_reg(Reg(2), Value::from_i64(1 << 31));
+    state.set_reg(Reg(3), Value::from_i64(1 << 30));
+    let original = slots(state);
+    // A tagged incoming bank cannot supply a private version.
+    assert!(
+        plan.evaluate(state, &mut lanes, None, 1 << 3, None)
+            .is_none()
+    );
+    // A surviving alias makes the full-width product visible.
+    plan.private_integers &= !(1 << 3);
+    plan.outputs.push((Reg(4), 3));
+    assert!(plan.evaluate(state, &mut lanes, None, 0, None).is_none());
+    plan.private_integers = hidden;
+    plan.outputs.pop();
+    // The first invalid arithmetic operation belongs to normal dispatch.
+    plan.values[2] = ValueDef::Literal(0i64.to_le_bytes());
+    assert!(plan.evaluate(state, &mut lanes, None, 0, None).is_none());
+    assert_slots(state, &original);
+    assert_eq!(ValueTableUsage::current_thread(), before);
+    assert_eq!(super::arithmetic(Opcode::ModI, i64::MIN, -1), Some(0));
+    assert_eq!(
+        super::arithmetic(Opcode::DivI, i64::MIN, -1),
+        Some(i64::MIN)
+    );
+    assert_eq!(super::arithmetic(Opcode::DivI, 1, 0), None);
+}

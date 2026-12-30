@@ -73,6 +73,10 @@ pub(super) fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
         Opcode::AddI => a.wrapping_add(b),
         Opcode::SubI => a.wrapping_sub(b),
         Opcode::MulI => a.wrapping_mul(b),
+        // A zero divisor leaves the region uncommitted. The ordinary
+        // instruction is responsible for the exact fault PC and budget.
+        Opcode::DivI if b != 0 => a.wrapping_div(b),
+        Opcode::ModI if b != 0 => a.wrapping_rem(b),
         _ => return None,
     })
 }

@@ -359,17 +359,23 @@ impl Locals {
     pub(in crate::interpreter) fn permits_owner_prefix(
         &self,
         state: &InterpreterState,
-        writes: u64,
-        accesses: u64,
+        prefix: crate::interpreter::registers::SlotSet<'_>,
+        writes: crate::interpreter::registers::SlotSet<'_>,
+        accesses: crate::interpreter::registers::SlotSet<'_>,
     ) -> bool {
         let depth = state.call_stack.depth();
-        let disjoint = |r: Reg| r.0 >= 64 || writes & (1 << r.0) == 0;
+        // Prefix and graph use independent layouts. Compare physical
+        // register identities, including high registers of active locals.
+        let disjoint = |r: Reg| !prefix.contains(r) && !writes.contains(r);
         depth > 0
             && !self.check_direct_frame(depth)
             && !self.check_text_call(depth)
             && !self.departing(depth + 1)
             && !self.departing(depth + 2)
-            && self.deferred.permits_closed_owner(state, writes | accesses)
+            && self.deferred.permits_closed_owner(
+                state,
+                prefix.deferred_mask() | writes.deferred_mask() | accesses.deferred_mask(),
+            )
             && !self.returned.departing(depth)
             && !self.detach.departing(depth)
             && self.append.depth != depth
@@ -417,7 +423,12 @@ impl Locals {
             && !self.owns_storage(depth)
             && receiver.0 < 64
             && dst.0 < 64
-            && self.permits_owner_prefix(state, 1 << dst.0, 1 << receiver.0)
+            && self.permits_owner_prefix(
+                state,
+                (1u64 << dst.0).into(),
+                0u64.into(),
+                (1u64 << receiver.0).into(),
+            )
     }
 
     // Direct calls observed by a parent require a physical frame, even for

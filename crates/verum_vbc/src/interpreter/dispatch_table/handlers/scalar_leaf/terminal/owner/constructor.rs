@@ -10,7 +10,7 @@ use super::{I, InterpreterState, Maybe, Reg, TypeId, TypeKind, Value};
 use crate::{
     bytecode::decode_instruction,
     instruction::{Opcode, RegRange},
-    interpreter::dispatch_table::may_publish,
+    interpreter::{dispatch_table::may_publish, registers::FrameSlots},
     module::FunctionId,
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
@@ -31,6 +31,7 @@ pub(in crate::interpreter::dispatch_table::handlers::scalar_leaf::terminal) stru
 #[derive(Clone, Copy)]
 pub(in crate::interpreter::dispatch_table::handlers::scalar_leaf::terminal) struct Recipe {
     fields: [Value; FIELDS],
+    layout: FrameSlots,
     aliases: u64,
     writes: u64,
     call: closed::Edge,
@@ -58,7 +59,8 @@ fn lower(
         ..
     } = site;
     let count = usize::from(count);
-    let mark = |r: Reg| (r.0 < f.register_count).then(|| 1u64 << r.0);
+    let mut layout = FrameSlots::new(f.register_count)?;
+    let mut mark = |r: Reg| layout.insert(r);
     let ty = module.get_type(owner)?;
     if ty.kind != TypeKind::Record || ty.fields.len() != count || ty.drop_fn.is_some() {
         return None;
@@ -112,7 +114,7 @@ fn lower(
                     aliases |= mark(dst)?;
                     continue;
                 }
-                (dst, slots[usize::from(src.0)])
+                (dst, slots[mark(src)?.trailing_zeros() as usize])
             }
             I::SetF {
                 obj,
@@ -127,7 +129,7 @@ fn lower(
                 {
                     return None;
                 }
-                fields[i] = slots[usize::from(value.0)];
+                fields[i] = slots[mark(value)?.trailing_zeros() as usize];
                 defined |= 1 << i;
                 continue;
             }
@@ -157,6 +159,7 @@ fn lower(
                     return None;
                 }
                 return Some(Recipe {
+                    layout,
                     fields,
                     aliases,
                     writes,
@@ -175,12 +178,13 @@ fn lower(
             return None;
         }
         writes |= bit;
-        slots[usize::from(dst.0)] = scalar;
+        slots[bit.trailing_zeros() as usize] = scalar;
     }
     None
 }
 
 pub(super) struct Prefix {
+    layout: FrameSlots,
     pub(super) fields: [Value; FIELDS],
     pub(super) aliases: u64,
     pub(super) writes: u64,
@@ -193,10 +197,11 @@ pub(super) struct Prefix {
 
 impl Prefix {
     pub(super) fn consumed_by(&self, receiver: Reg, result: Reg) -> bool {
+        let aliases = self.layout.set(self.aliases);
         receiver != result
-            && receiver.0 < 64
-            && result.0 < 64
-            && self.aliases == ((1u64 << receiver.0) | (1u64 << result.0))
+            && self.aliases.count_ones() == 2
+            && aliases.contains(receiver)
+            && aliases.contains(result)
     }
 }
 
@@ -218,7 +223,6 @@ pub(super) fn preview(
         || owner == TypeId::TEXT
         || owner == TypeId::SHARED
         || !(1..=FIELDS).contains(&count)
-        || frame.reg_count as usize > WIDTH
         || frame.reg_count != f.register_count
         || !frame.parameter_convention_checked
         || frame.operand_end != u32::MAX
@@ -252,6 +256,7 @@ pub(super) fn preview(
     let slot = table.slot(pc ^ caller.0, key, || lower(&state.module, f, key))?;
     let (_, recipe) = table.selected(slot)?;
     let Recipe {
+        layout,
         fields,
         aliases,
         writes,
@@ -287,13 +292,14 @@ pub(super) fn preview(
         || !state
             .transient
             .local_lists
-            .permits_owner_prefix(state, writes, 0)
+            .permits_owner_prefix(state, layout.set(writes), 0u64.into(), 0u64.into())
         || (state.config.max_instructions != 0 && end > state.config.max_instructions)
         || !may_publish(state, state.global_instruction_count, end)
     {
         return None;
     }
     Some(Prefix {
+        layout,
         fields,
         aliases,
         writes,
@@ -383,7 +389,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn execute_owner(
         &edge,
         prefix.header,
         prefix.landing,
-        prefix.writes,
+        prefix.layout.set(prefix.writes),
         prefix.transfer_width,
         prefix.end,
         &prefix.fields[..count],

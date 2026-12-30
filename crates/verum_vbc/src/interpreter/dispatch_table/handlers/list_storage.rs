@@ -764,15 +764,18 @@ impl<'a> DirectAppend<'a> {
     }
 }
 
-/// A small ordered write set for one scalar block. Only run() can construct
-/// or publish it. A cached plan never contains addresses or access rights.
+/// A small ordered write set for one scalar block. Only this module can
+/// publish it. A cached plan never contains addresses or access rights.
 pub(super) const STORE_LIMIT: usize = 4;
+
+mod owner;
 
 pub(super) struct DirectStores<'a> {
     state: &'a InterpreterState,
-    cursor: Value,
+    // None only when the producer has no physical cursor.
+    cursor: Option<Value>,
     cursor_field: Option<usize>,
-    pending: [(*mut Value, Value); STORE_LIMIT],
+    pending: &'a mut [(*mut Value, Value)],
     count: usize,
 }
 
@@ -792,22 +795,27 @@ impl DirectStores<'_> {
             Some(receipt) => Some(receipt.store_guard(state)?),
             None => None,
         };
+        let mut pending = [(std::ptr::null_mut(), Value::unit()); STORE_LIMIT];
         let mut batch = DirectStores {
             state,
-            cursor,
+            cursor: Some(cursor),
             cursor_field,
-            pending: [(std::ptr::null_mut(), Value::unit()); STORE_LIMIT],
+            pending: &mut pending,
             count: 0,
         };
         prepare(state, &mut batch)?;
+        Self::publish(&batch.pending[..batch.count]);
+        Some(())
+    }
+
+    fn publish(pending: &[(*mut Value, Value)]) {
         // No calls, reads, polls or fallible work after the first store.
-        for &(slot, value) in &batch.pending[..batch.count] {
+        for &(slot, value) in pending {
             // SAFETY: stage checked each live initialized Value inside this
             // exclusive VM loan. No storage or descriptor can change during
             // preflight. Overlapping stores are replayed in wire order.
             unsafe { slot.write_unaligned(value) };
         }
-        Some(())
     }
 
     pub(super) fn stage(
@@ -827,8 +835,9 @@ impl DirectStores<'_> {
         // Protect every descriptor, projecting record, immutable loan's
         // backing and producer cursor. Each backing is a complete allocation.
         if index >= storage.len
-            || self.cursor.bits() == storage.backing.bits()
-            || self.cursor.bits() == owner.bits()
+            || self.cursor.is_some_and(|cursor| {
+                cursor.bits() == storage.backing.bits() || cursor.bits() == owner.bits()
+            })
             || owners.iter().any(|v| v.bits() == storage.backing.bits())
             || protected.contains(&storage.backing.as_ptr::<u8>().addr())
             || self.cursor_field.is_some_and(|field| {

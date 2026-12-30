@@ -292,13 +292,7 @@ pub(super) fn run(
             }
             Step::Binary(op, a, b) => {
                 let (a, b) = (lanes[usize::from(a)], lanes[usize::from(b)]);
-                // On a zero divisor replay from the first instruction.
-                // The ordinary handler owns the trap PC and every live slot.
-                match op {
-                    Opcode::DivI if b != 0 => a.wrapping_div(b),
-                    Opcode::ModI if b != 0 => a.wrapping_rem(b),
-                    _ => arithmetic(op, a, b)?,
-                }
+                arithmetic(op, a, b)?
             }
         };
     }
