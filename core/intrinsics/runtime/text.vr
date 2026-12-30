@@ -89,6 +89,16 @@ public fn text_split_checked(text: &Text, sep: &Text) -> List<Text>;
 @inline(always)
 public pure fn text_fxhash(text: &Text) -> Int;
 
+/// Byte-exact equality between two borrowed Text values (NUL-safe, zero byte-slice view).
+@intrinsic("text_eq_checked")
+@inline(always)
+public pure fn text_eq_checked(lhs: &Text, rhs: &Text) -> Bool;
+
+/// Lexicographic unsigned byte comparison (-1, 0, or 1) between two borrowed Text values.
+@intrinsic("text_cmp_checked")
+@inline(always)
+public pure fn text_cmp_checked(lhs: &Text, rhs: &Text) -> Int;
+
 /// Get byte length of Text.
 ///
 

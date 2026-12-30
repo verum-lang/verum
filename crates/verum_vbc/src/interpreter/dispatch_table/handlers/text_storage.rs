@@ -564,6 +564,46 @@ pub(super) fn fxhash_checked(
     Ok(hash as i64)
 }
 
+/// Byte-exact equality between two checked borrowed `Text` values without
+/// constructing intermediate `BYTE_SLICE` views. Preserves embedded NULs and
+/// full CBGR validation on references/heap storage.
+pub(super) fn eq_checked(
+    state: &InterpreterState,
+    lhs_val: Value,
+    rhs_val: Value,
+) -> InterpreterResult<bool> {
+    if lhs_val.is_small_string() && rhs_val.is_small_string() {
+        return Ok(lhs_val.to_bits() == rhs_val.to_bits());
+    }
+    let lhs = CheckedTextBytes::resolve(state, lhs_val)?;
+    let rhs = CheckedTextBytes::resolve(state, rhs_val)?;
+    Ok(lhs.as_slice() == rhs.as_slice())
+}
+
+/// Lexicographic unsigned byte comparison (`-1`, `0`, or `1`) between two
+/// checked borrowed `Text` values without constructing intermediate `BYTE_SLICE`
+/// views. Preserves embedded NULs and full CBGR validation.
+pub(super) fn cmp_checked(
+    state: &InterpreterState,
+    lhs_val: Value,
+    rhs_val: Value,
+) -> InterpreterResult<i64> {
+    let ordering = if lhs_val.is_small_string() && rhs_val.is_small_string() {
+        let a = lhs_val.as_small_string();
+        let b = rhs_val.as_small_string();
+        a.as_bytes().cmp(b.as_bytes())
+    } else {
+        let lhs = CheckedTextBytes::resolve(state, lhs_val)?;
+        let rhs = CheckedTextBytes::resolve(state, rhs_val)?;
+        lhs.as_slice().cmp(rhs.as_slice())
+    };
+    Ok(match ordering {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(super) struct TextStorage {
     pub object: heap::Object,

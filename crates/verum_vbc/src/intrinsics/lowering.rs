@@ -1763,6 +1763,7 @@ impl IntrinsicLowering {
             | InlineSequenceId::TextSliceChecked | InlineSequenceId::TextHasPrefix
             | InlineSequenceId::TextHasSuffix | InlineSequenceId::TextTrimChecked
             | InlineSequenceId::TextSplitChecked | InlineSequenceId::TextFxHash
+            | InlineSequenceId::TextEqChecked | InlineSequenceId::TextCmpChecked
             | InlineSequenceId::BytesFindByte | InlineSequenceId::BytesCmp => self.emit(MlirOp {
                 name: match seq_id {
                     InlineSequenceId::TextCopy => "verum.text.copy",
@@ -1775,6 +1776,8 @@ impl IntrinsicLowering {
                     InlineSequenceId::TextTrimChecked => "verum.text.trim_checked",
                     InlineSequenceId::TextSplitChecked => "verum.text.split_checked",
                     InlineSequenceId::TextFxHash => "verum.text.fxhash",
+                    InlineSequenceId::TextEqChecked => "verum.text.eq_checked",
+                    InlineSequenceId::TextCmpChecked => "verum.text.cmp_checked",
                     InlineSequenceId::BytesFindByte => "verum.bytes.find_byte",
                     InlineSequenceId::BytesCmp => "verum.bytes.cmp",
                     _ => "verum.text.release_storage",
@@ -1784,7 +1787,8 @@ impl IntrinsicLowering {
                     InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextAppendReserved => vec![],
                     InlineSequenceId::TextTryZeroOwned
                     | InlineSequenceId::TextHasPrefix
-                    | InlineSequenceId::TextHasSuffix => vec![MlirType::I1],
+                    | InlineSequenceId::TextHasSuffix
+                    | InlineSequenceId::TextEqChecked => vec![MlirType::I1],
                     _ => vec![MlirType::I64],
                 },
                 operands: operands.to_vec(),

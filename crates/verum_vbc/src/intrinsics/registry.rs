@@ -808,6 +808,10 @@ pub enum InlineSequenceId {
     TextSplitChecked,
     /// Compute canonical FxHash (seed 0) over a borrowed Text's bytes without intermediate slice (T6610).
     TextFxHash,
+    /// Byte-exact equality between two borrowed Text values without intermediate byte slices (T6610).
+    TextEqChecked,
+    /// Lexicographic unsigned byte comparison between two borrowed Text values (-1/0/1) (T6610).
+    TextCmpChecked,
     /// Search a checked byte subrange for a needle byte (T6609).
     BytesFindByte,
     /// Lexicographically compare two checked unsigned byte subranges (T6609).
@@ -1968,6 +1972,10 @@ impl Intrinsic {
                 Some((&[OpcodeType::BorrowedText, OpcodeType::BorrowedText], OpcodeType::TextList)),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextFxHash) =>
                 Some((&[OpcodeType::BorrowedText], INT)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextEqChecked) =>
+                Some((&[OpcodeType::BorrowedText, OpcodeType::BorrowedText], Scalar(TypeId::BOOL))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextCmpChecked) =>
+                Some((&[OpcodeType::BorrowedText, OpcodeType::BorrowedText], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte) =>
                 Some((&[ByteSlice, INT, INT, Scalar(TypeId::BYTE)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp) =>
@@ -2067,6 +2075,15 @@ impl Intrinsic {
         ) && module.header.version_minor < crate::format::TEXT_SPLIT_HASH_OPS_VERSION
         {
             return Some("checked Text split/fxhash requires VBC 2.164".into());
+        }
+        if matches!(
+            self.strategy,
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::TextEqChecked | InlineSequenceId::TextCmpChecked
+            )
+        ) && module.header.version_minor < crate::format::TEXT_EQ_CMP_OPS_VERSION
+        {
+            return Some("checked Text eq/cmp requires VBC 2.165".into());
         }
         let abi = || declaration.params.iter().map(|p| Some(&p.type_ref));
         let result = Some(&declaration.return_type);
@@ -2215,7 +2232,9 @@ impl Intrinsic {
                 | InlineSequenceId::BytesCmp
                 | InlineSequenceId::TextHasPrefix
                 | InlineSequenceId::TextHasSuffix
-                | InlineSequenceId::TextFxHash,
+                | InlineSequenceId::TextFxHash
+                | InlineSequenceId::TextEqChecked
+                | InlineSequenceId::TextCmpChecked,
             ) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the
@@ -3552,6 +3571,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextFxHash),
         mlir_op: Some("verum.text.fxhash"),
         doc: "Compute canonical FxHash (seed 0) over a borrowed Text without intermediate byte-slice or hasher allocation",
+    },
+    Intrinsic {
+        name: "text_eq_checked",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextEqChecked),
+        mlir_op: Some("verum.text.eq_checked"),
+        doc: "Byte-exact equality between two borrowed Text values without intermediate byte-slice views",
+    },
+    Intrinsic {
+        name: "text_cmp_checked",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextCmpChecked),
+        mlir_op: Some("verum.text.cmp_checked"),
+        doc: "Lexicographic unsigned byte comparison (-1, 0, or 1) between two borrowed Text values without intermediate byte-slice views",
     },
     Intrinsic {
         name: "bytes_find_byte",

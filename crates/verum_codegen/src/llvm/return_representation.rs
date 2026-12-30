@@ -1187,6 +1187,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved
                         | TextSubOpcode::Slice | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix
                         | TextSubOpcode::Trim | TextSubOpcode::Split | TextSubOpcode::FxHash
+                        | TextSubOpcode::Eq | TextSubOpcode::Cmp
                     )))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instruction, I::Extended { sub_op, .. }

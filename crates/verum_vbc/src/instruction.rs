@@ -9921,6 +9921,12 @@ pub enum TextSubOpcode {
     /// Compute the canonical FxHash (`DefaultHasher` seed 0) over a borrowed Text's bytes.
     /// Format: dst:reg (Int), text:reg (&Text).
     FxHash = 0x3D,
+    /// Byte-exact equality comparison between two borrowed Text values (NUL-safe, zero byte-slice alloc).
+    /// Format: dst:reg (Bool), lhs:reg (&Text), rhs:reg (&Text).
+    Eq = 0x3E,
+    /// Lexicographic unsigned byte comparison between two borrowed Text values (-1, 0, or 1).
+    /// Format: dst:reg (Int), lhs:reg (&Text), rhs:reg (&Text).
+    Cmp = 0x3F,
 }
 
 // =========================================================================
@@ -10010,6 +10016,8 @@ impl TextSubOpcode {
             0x3B => Some(Self::Trim),
             0x3C => Some(Self::Split),
             0x3D => Some(Self::FxHash),
+            0x3E => Some(Self::Eq),
+            0x3F => Some(Self::Cmp),
             _ => None,
         }
     }
@@ -10062,6 +10070,8 @@ impl TextSubOpcode {
             Self::Trim         => m!("TEXT_TRIM",           Construction,   rtext=true,  parse=false),
             Self::Split        => m!("TEXT_SPLIT",          Manipulation,   rtext=false, parse=false),
             Self::FxHash       => m!("TEXT_FXHASH",         Manipulation,   rtext=false, parse=false),
+            Self::Eq           => m!("TEXT_EQ",             Manipulation,   rtext=false, parse=false),
+            Self::Cmp          => m!("TEXT_CMP",            Manipulation,   rtext=false, parse=false),
             Self::AsBytes      => m!("TEXT_AS_BYTES",       Manipulation,   rtext=false, parse=false),
         }
     }
@@ -18950,7 +18960,7 @@ mod tests {
         }
     }
 
-    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 22] = [
+    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 24] = [
         (TextSubOpcode::Copy, 0x00),
         (TextSubOpcode::AdoptOwned, 0x01),
         (TextSubOpcode::ReleaseStorage, 0x02),
@@ -18973,6 +18983,8 @@ mod tests {
         (TextSubOpcode::Trim, 0x3B),
         (TextSubOpcode::Split, 0x3C),
         (TextSubOpcode::FxHash, 0x3D),
+        (TextSubOpcode::Eq, 0x3E),
+        (TextSubOpcode::Cmp, 0x3F),
     ];
 
     #[test]
@@ -19005,7 +19017,8 @@ mod tests {
                 | TextSubOpcode::Capacity | TextSubOpcode::TryZeroOwned
                 | TextSubOpcode::AppendReserved
                 | TextSubOpcode::HasPrefix | TextSubOpcode::HasSuffix
-                | TextSubOpcode::Split | TextSubOpcode::FxHash => TextCategory::Manipulation,
+                | TextSubOpcode::Split | TextSubOpcode::FxHash
+                | TextSubOpcode::Eq | TextSubOpcode::Cmp => TextCategory::Manipulation,
             };
             assert_eq!(op.meta().category, expected);
             assert_eq!(op.category(), expected.as_str());

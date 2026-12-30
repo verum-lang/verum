@@ -589,6 +589,18 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
+        InlineSequenceId::TextEqChecked => {
+            e.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::Eq as u8,
+                operands: extended_operands(dest, args),
+            });
+        }
+        InlineSequenceId::TextCmpChecked => {
+            e.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::Cmp as u8,
+                operands: extended_operands(dest, args),
+            });
+        }
         InlineSequenceId::TextTryZeroOwned => {
             e.emit(Instruction::TextExtended {
                 sub_op: crate::instruction::TextSubOpcode::TryZeroOwned as u8,

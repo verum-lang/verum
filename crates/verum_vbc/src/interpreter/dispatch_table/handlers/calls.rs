@@ -1833,6 +1833,22 @@ fn try_dispatch_intrinsic_function(
                 return Ok(Some(Value::try_from_i64(hash)?));
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextEqChecked))
+            {
+                let lhs = state.registers.get(caller_base, args_start);
+                let rhs = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                let matched = super::text_storage::eq_checked(state, lhs, rhs)?;
+                return Ok(Some(Value::from_bool(matched)));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextCmpChecked))
+            {
+                let lhs = state.registers.get(caller_base, args_start);
+                let rhs = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                let ord = super::text_storage::cmp_checked(state, lhs, rhs)?;
+                return Ok(Some(Value::from_i64(ord)));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::BytesFindByte))
             {
                 let haystack = state.registers.get(caller_base, args_start);

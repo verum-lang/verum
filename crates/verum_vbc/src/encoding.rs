@@ -473,7 +473,7 @@ pub fn decode_text_slice(operands: &[u8]) -> VbcResult<[Reg; 4]> {
     Ok(registers)
 }
 
-/// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`, `Split`):
+/// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`, `Split`, `Eq`, `Cmp`):
 /// `[dst, text, operand]`.
 pub fn decode_text_ternary(operands: &[u8], label: &str) -> VbcResult<[Reg; 3]> {
     let (registers, cursor) = canonical_register_prefix(operands, label)?;

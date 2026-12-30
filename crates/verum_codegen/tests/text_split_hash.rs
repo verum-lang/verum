@@ -34,6 +34,8 @@ fn assert_no_libc_calls(ir: &str, target: &str) {
     for helper in [
         "define internal ptr @verum_text_split_checked",
         "define internal i64 @verum_text_fxhash",
+        "define internal i64 @verum_text_eq_checked",
+        "define internal i64 @verum_text_cmp_checked",
     ] {
         let start = ir
             .find(helper)
@@ -62,6 +64,12 @@ public fn text_split_checked(text: &Text, sep: &Text) -> List<Text>;
 
 @intrinsic("text_fxhash")
 public fn text_fxhash(text: &Text) -> Int;
+
+@intrinsic("text_eq_checked")
+public fn text_eq_checked(lhs: &Text, rhs: &Text) -> Bool;
+
+@intrinsic("text_cmp_checked")
+public fn text_cmp_checked(lhs: &Text, rhs: &Text) -> Int;
 
 @intrinsic("text_byte_len")
 public fn text_byte_len(text: &Text) -> Int;
@@ -132,6 +140,25 @@ fn main() -> Int {{
         score += 64;
     }}
 
+    // 8. Checked Text eq and cmp (Small, Heap, embedded NUL, UTF-8 unsigned bytes)
+    let eq_a = "crates/verum_vbc";
+    let eq_b = "crates/verum_vbc";
+    let eq_c = "crates/verum_vbd";
+    let nul_a = "a\0b";
+    let nul_b = "a\0c";
+    if text_eq_checked(&eq_a, &eq_b)
+        && !text_eq_checked(&eq_a, &eq_c)
+        && text_eq_checked(&p_path[1], &"verum_vbc")
+        && !text_eq_checked(&nul_a, &nul_b)
+        && text_cmp_checked(&eq_a, &eq_b) == 0
+        && text_cmp_checked(&eq_a, &eq_c) == -1
+        && text_cmp_checked(&eq_c, &eq_a) == 1
+        && text_cmp_checked(&"z", &"λ") == -1
+        && text_cmp_checked(&nul_a, &nul_b) == -1
+    {{
+        score += 128;
+    }}
+
     score
 }}
 "#
@@ -159,7 +186,12 @@ fn main() -> Int {{
         assert_no_libc_calls(&ir, target);
 
         // Constant stack: no dynamic allocas inside loops of either helper.
-        for helper_name in ["verum_text_split_checked", "verum_text_fxhash"] {
+        for helper_name in [
+            "verum_text_split_checked",
+            "verum_text_fxhash",
+            "verum_text_eq_checked",
+            "verum_text_cmp_checked",
+        ] {
             let func = lowering.module().get_function(helper_name).unwrap();
             for block in func.get_basic_blocks().into_iter().skip(1) {
                 assert!(
@@ -181,5 +213,5 @@ fn main() -> Int {{
     lower.lower_module(&module).expect("lower host module");
     lower.module().verify().unwrap();
     let status = unsafe { jit::run_main(lower.into_module(), "split_hash_mcjit.vr") }.unwrap();
-    assert_eq!(status, 1 + 2 + 4 + 8 + 16 + 32 + 64);
+    assert_eq!(status, 1 + 2 + 4 + 8 + 16 + 32 + 64 + 128);
 }

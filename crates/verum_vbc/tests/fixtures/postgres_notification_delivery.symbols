@@ -53,7 +53,7 @@ intrinsics/platform.vr target_is_little_endian
 intrinsics/runtime/mem_raw.vr load_byte load_i32 memmove_addr store_byte
 intrinsics/runtime/os.vr __alloc_zeroed_raw __dealloc_raw __io_wait_writable_raw
 intrinsics/runtime/sync.vr compiler_fence spin_hint spin_loop_hint
-intrinsics/runtime/text.vr char_encode_utf8 char_to_lowercase char_to_uppercase int_to_text text_adopt_owned text_append_reserved text_as_bytes text_byte_len text_capacity text_copy text_eq text_fxhash text_has_prefix text_has_suffix text_parse_float text_parse_int text_slice_checked text_split_checked text_trim_checked utf8_decode_char utf8_decode_char_len
+intrinsics/runtime/text.vr char_encode_utf8 char_to_lowercase char_to_uppercase int_to_text text_adopt_owned text_append_reserved text_as_bytes text_byte_len text_capacity text_cmp_checked text_copy text_eq text_eq_checked text_fxhash text_has_prefix text_has_suffix text_parse_float text_parse_int text_slice_checked text_split_checked text_trim_checked utf8_decode_char utf8_decode_char_len
 intrinsics/runtime/time.vr realtime_nanos
 io/mod.vr IoError StreamError
 io/protocols.vr BytesIter Chain Display@IoErrorKind.fmt Display@StreamError.fmt IoErrorKind IoResult Read Read#read Read#read_exact StreamError StreamError.Other StreamError.from_errno StreamError.from_os StreamError.from_raw_os_error StreamError.kind StreamError.message StreamError.new StreamError.with_message Take Write Write#flush Write#write Write#write_all io_error_kind_from_os_code strip_line_ending

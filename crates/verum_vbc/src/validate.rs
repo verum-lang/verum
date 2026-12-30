@@ -1546,6 +1546,33 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TextExtended { sub_op, operands }
+                if matches!(
+                    crate::instruction::TextSubOpcode::from_byte(*sub_op),
+                    Some(
+                        crate::instruction::TextSubOpcode::Eq
+                            | crate::instruction::TextSubOpcode::Cmp
+                    )
+                ) =>
+            {
+                let label = if *sub_op == crate::instruction::TextSubOpcode::Eq.to_byte() {
+                    "Text eq"
+                } else {
+                    "Text cmp"
+                };
+                if self.module.header.version_minor < crate::format::TEXT_EQ_CMP_OPS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: format!("checked {label} requires VBC 2.165"),
+                    });
+                }
+                match crate::encoding::decode_text_ternary(operands, label) {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {
                 if self.module.header.version_minor < crate::format::TEXT_ERASURE_VERSION {

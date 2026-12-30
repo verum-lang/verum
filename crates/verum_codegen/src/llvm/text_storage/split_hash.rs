@@ -452,3 +452,192 @@ pub(in crate::llvm) fn define_split<'ctx>(
     b.build_return(Some(&list_owner)).or_llvm_err()?;
     Ok(function)
 }
+
+/// Pure LLVM IR `i64 @verum_text_eq_checked(i64 %lhs_desc, i64 %rhs_desc)`.
+/// Returns `1` iff both validated Texts have identical byte length and identical
+/// bytes (NUL-safe, zero libc/C shims, constant stack).
+pub(in crate::llvm) fn define_eq<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    let word = context.i64_type();
+    let i8_ty = context.i8_type();
+    let function = get_or_declare_function(
+        module,
+        "verum_text_eq_checked",
+        word.fn_type(&[word.into(), word.into()], false),
+    );
+    if function.get_first_basic_block().is_some() {
+        return Ok(function);
+    }
+    function.set_linkage(Linkage::Internal);
+    let b = context.create_builder();
+    let entry = context.append_basic_block(function, "entry");
+    b.position_at_end(entry);
+
+    let lhs_arg = function
+        .get_nth_param(0)
+        .or_internal("text_eq lhs")?
+        .into_int_value();
+    let rhs_arg = function
+        .get_nth_param(1)
+        .or_internal("text_eq rhs")?
+        .into_int_value();
+    let lhs = append::read(context, module, &b, lhs_arg)?;
+    let rhs = append::read(context, module, &b, rhs_arg)?;
+
+    let zero = word.const_zero();
+    let one = word.const_int(1, false);
+    let len_eq = b
+        .build_int_compare(IntPredicate::EQ, lhs.len, rhs.len, "len_eq")
+        .or_llvm_err()?;
+    let preheader = b.get_insert_block().or_internal("eq preheader")?;
+    let loop_bb = context.append_basic_block(function, "eq_loop");
+    let body_bb = context.append_basic_block(function, "eq_body");
+    let ret_true = context.append_basic_block(function, "eq_true");
+    let ret_false = context.append_basic_block(function, "eq_false");
+    b.build_conditional_branch(len_eq, loop_bb, ret_false)
+        .or_llvm_err()?;
+
+    b.position_at_end(loop_bb);
+    let idx_phi = b.build_phi(word, "idx").or_llvm_err()?;
+    let idx = idx_phi.as_basic_value().into_int_value();
+    let cont = b
+        .build_int_compare(IntPredicate::ULT, idx, lhs.len, "eq_cont")
+        .or_llvm_err()?;
+    b.build_conditional_branch(cont, body_bb, ret_true)
+        .or_llvm_err()?;
+
+    b.position_at_end(body_bb);
+    // SAFETY: `idx < lhs.len == rhs.len` checked above.
+    let lp = unsafe {
+        b.build_in_bounds_gep(i8_ty, lhs.bytes, &[idx], "lp")
+            .or_llvm_err()?
+    };
+    let rp = unsafe {
+        b.build_in_bounds_gep(i8_ty, rhs.bytes, &[idx], "rp")
+            .or_llvm_err()?
+    };
+    let lb = b.build_load(i8_ty, lp, "lb").or_llvm_err()?.into_int_value();
+    let rb = b.build_load(i8_ty, rp, "rb").or_llvm_err()?.into_int_value();
+    let same = b
+        .build_int_compare(IntPredicate::EQ, lb, rb, "same")
+        .or_llvm_err()?;
+    let next_idx = b.build_int_add(idx, one, "next_idx").or_llvm_err()?;
+    b.build_conditional_branch(same, loop_bb, ret_false)
+        .or_llvm_err()?;
+    idx_phi.add_incoming(&[(&zero, preheader), (&next_idx, body_bb)]);
+
+    b.position_at_end(ret_true);
+    b.build_return(Some(&one)).or_llvm_err()?;
+
+    b.position_at_end(ret_false);
+    b.build_return(Some(&zero)).or_llvm_err()?;
+    Ok(function)
+}
+
+/// Pure LLVM IR `i64 @verum_text_cmp_checked(i64 %lhs_desc, i64 %rhs_desc)`.
+/// Lexicographic unsigned byte comparison returning `-1`, `0`, or `1`
+/// (NUL-safe, zero libc/C shims, constant stack).
+pub(in crate::llvm) fn define_cmp<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    let word = context.i64_type();
+    let i8_ty = context.i8_type();
+    let function = get_or_declare_function(
+        module,
+        "verum_text_cmp_checked",
+        word.fn_type(&[word.into(), word.into()], false),
+    );
+    if function.get_first_basic_block().is_some() {
+        return Ok(function);
+    }
+    function.set_linkage(Linkage::Internal);
+    let b = context.create_builder();
+    let entry = context.append_basic_block(function, "entry");
+    b.position_at_end(entry);
+
+    let lhs_arg = function
+        .get_nth_param(0)
+        .or_internal("text_cmp lhs")?
+        .into_int_value();
+    let rhs_arg = function
+        .get_nth_param(1)
+        .or_internal("text_cmp rhs")?
+        .into_int_value();
+    let lhs = append::read(context, module, &b, lhs_arg)?;
+    let rhs = append::read(context, module, &b, rhs_arg)?;
+
+    let zero = word.const_zero();
+    let one = word.const_int(1, false);
+    let neg_one = word.const_int(u64::MAX, true);
+    let lhs_shorter = b
+        .build_int_compare(IntPredicate::ULT, lhs.len, rhs.len, "lhs_shorter")
+        .or_llvm_err()?;
+    let min_len = b
+        .build_select(lhs_shorter, lhs.len, rhs.len, "min_len")
+        .or_llvm_err()?
+        .into_int_value();
+    let preheader = b.get_insert_block().or_internal("cmp preheader")?;
+
+    let loop_bb = context.append_basic_block(function, "cmp_loop");
+    let body_bb = context.append_basic_block(function, "cmp_body");
+    let diff_bb = context.append_basic_block(function, "cmp_diff");
+    let len_bb = context.append_basic_block(function, "cmp_len");
+    b.build_unconditional_branch(loop_bb).or_llvm_err()?;
+
+    b.position_at_end(loop_bb);
+    let idx_phi = b.build_phi(word, "idx").or_llvm_err()?;
+    let idx = idx_phi.as_basic_value().into_int_value();
+    let cont = b
+        .build_int_compare(IntPredicate::ULT, idx, min_len, "cmp_cont")
+        .or_llvm_err()?;
+    b.build_conditional_branch(cont, body_bb, len_bb)
+        .or_llvm_err()?;
+
+    b.position_at_end(body_bb);
+    // SAFETY: `idx < min_len <= min(lhs.len, rhs.len)`.
+    let lp = unsafe {
+        b.build_in_bounds_gep(i8_ty, lhs.bytes, &[idx], "lp")
+            .or_llvm_err()?
+    };
+    let rp = unsafe {
+        b.build_in_bounds_gep(i8_ty, rhs.bytes, &[idx], "rp")
+            .or_llvm_err()?
+    };
+    let lb = b.build_load(i8_ty, lp, "lb").or_llvm_err()?.into_int_value();
+    let rb = b.build_load(i8_ty, rp, "rb").or_llvm_err()?.into_int_value();
+    let same = b
+        .build_int_compare(IntPredicate::EQ, lb, rb, "same")
+        .or_llvm_err()?;
+    let next_idx = b.build_int_add(idx, one, "next_idx").or_llvm_err()?;
+    b.build_conditional_branch(same, loop_bb, diff_bb)
+        .or_llvm_err()?;
+    idx_phi.add_incoming(&[(&zero, preheader), (&next_idx, body_bb)]);
+
+    b.position_at_end(diff_bb);
+    let lb_lt = b
+        .build_int_compare(IntPredicate::ULT, lb, rb, "lb_lt")
+        .or_llvm_err()?;
+    let diff_res = b
+        .build_select(lb_lt, neg_one, one, "diff_res")
+        .or_llvm_err()?
+        .into_int_value();
+    b.build_return(Some(&diff_res)).or_llvm_err()?;
+
+    b.position_at_end(len_bb);
+    let lhs_longer = b
+        .build_int_compare(IntPredicate::UGT, lhs.len, rhs.len, "lhs_longer")
+        .or_llvm_err()?;
+    let gt_or_eq = b
+        .build_select(lhs_longer, one, zero, "gt_or_eq")
+        .or_llvm_err()?
+        .into_int_value();
+    let len_res = b
+        .build_select(lhs_shorter, neg_one, gt_or_eq, "len_res")
+        .or_llvm_err()?
+        .into_int_value();
+    b.build_return(Some(&len_res)).or_llvm_err()?;
+    Ok(function)
+}

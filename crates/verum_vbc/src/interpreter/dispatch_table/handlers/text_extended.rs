@@ -183,6 +183,42 @@ fn text_extended_body(
         state.set_reg(dst, Value::try_from_i64(hash)?);
         return Ok(DispatchResult::Continue);
     }
+    if matches!(sub_op, Some(TextSubOpcode::Eq | TextSubOpcode::Cmp)) {
+        let is_eq = sub_op == Some(TextSubOpcode::Eq);
+        let label = if is_eq { "Text eq" } else { "Text cmp" };
+        let pc = state.pc() as usize;
+        let [dst, lhs, rhs] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_ternary(&bytes[*cursor..], label)?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_EQ_CMP_OPS_VERSION
+            || !function.is_some_and(|f| [dst, lhs, rhs].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc,
+                message: format!("checked {label} requires VBC 2.165 and three in-frame registers"),
+            });
+        }
+        let result = if is_eq {
+            let matched = super::text_storage::eq_checked(
+                state,
+                state.get_reg(lhs),
+                state.get_reg(rhs),
+            )?;
+            Value::from_bool(matched)
+        } else {
+            let ord = super::text_storage::cmp_checked(
+                state,
+                state.get_reg(lhs),
+                state.get_reg(rhs),
+            )?;
+            Value::from_i64(ord)
+        };
+        state.set_reg(dst, result);
+        return Ok(DispatchResult::Continue);
+    }
     let dst = read_reg(state)?;
 
     match sub_op {
@@ -193,7 +229,9 @@ fn text_extended_body(
             | TextSubOpcode::HasSuffix
             | TextSubOpcode::Trim
             | TextSubOpcode::Split
-            | TextSubOpcode::FxHash,
+            | TextSubOpcode::FxHash
+            | TextSubOpcode::Eq
+            | TextSubOpcode::Cmp,
         ) => unreachable!("complete envelope consumed above"),
         Some(TextSubOpcode::AdoptOwned) => {
             let pointer = read_reg(state)?;

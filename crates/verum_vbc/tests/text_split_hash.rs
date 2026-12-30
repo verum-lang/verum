@@ -238,3 +238,109 @@ fn use_hash() -> Int {
         "expected version 2.164 rejection, got: {msg}"
     );
 }
+
+#[test]
+fn checked_text_eq_and_cmp_cover_small_heap_nul_utf8_and_version_gate() {
+    let source = r#"
+@intrinsic("text_eq_checked")
+public fn text_eq_checked(lhs: &Text, rhs: &Text) -> Bool;
+
+@intrinsic("text_cmp_checked")
+public fn text_cmp_checked(lhs: &Text, rhs: &Text) -> Int;
+
+fn check_eq_and_cmp() -> Int {
+    let mut score = 0;
+
+    // 1. SmallString vs SmallString (empty, equal, unequal, length diff)
+    let e1 = "";
+    let e2 = "";
+    let a = "abc";
+    let b = "abc";
+    let c = "abd";
+    let d = "ab";
+    if text_eq_checked(&e1, &e2)
+        && text_eq_checked(&a, &b)
+        && !text_eq_checked(&a, &c)
+        && !text_eq_checked(&a, &d)
+        && !text_eq_checked(&e1, &a)
+    {
+        score = score + 1;
+    }
+
+    // 2. Heap Text vs Heap Text (long > 6 bytes) and SmallString vs Heap Text
+    let h1 = "crates/verum_vbc/src/lib.rs";
+    let h2 = "crates/verum_vbc/src/lib.rs";
+    let h3 = "crates/verum_vbc/src/mod.rs";
+    if text_eq_checked(&h1, &h2)
+        && !text_eq_checked(&h1, &h3)
+        && !text_eq_checked(&a, &h1)
+        && !text_eq_checked(&h1, &a)
+    {
+        score = score + 2;
+    }
+
+    // 3. Embedded NUL bytes (never truncated at NUL!)
+    let n1 = "a\0b";
+    let n2 = "a\0b";
+    let n3 = "a\0c";
+    let n4 = "a";
+    if text_eq_checked(&n1, &n2)
+        && !text_eq_checked(&n1, &n3)
+        && !text_eq_checked(&n1, &n4)
+        && text_cmp_checked(&n1, &n3) == -1
+        && text_cmp_checked(&n3, &n1) == 1
+        && text_cmp_checked(&n4, &n1) == -1
+    {
+        score = score + 4;
+    }
+
+    // 4. Lexicographic unsigned byte comparison (ASCII + UTF-8 > 0x7F)
+    let u1 = "猫";
+    let u2 = "λ";
+    let ascii = "z";
+    if text_cmp_checked(&a, &b) == 0
+        && text_cmp_checked(&a, &c) == -1
+        && text_cmp_checked(&c, &a) == 1
+        && text_cmp_checked(&d, &a) == -1
+        && text_cmp_checked(&a, &d) == 1
+        && text_cmp_checked(&e1, &e2) == 0
+        && text_cmp_checked(&ascii, &u2) == -1
+        && text_cmp_checked(&u2, &u1) == -1
+        && text_cmp_checked(&u1, &u1) == 0
+    {
+        score = score + 8;
+    }
+
+    score
+}
+"#;
+    let mut module = compile_and_roundtrip(source);
+    let fid = find_fn(&module, "check_eq_and_cmp");
+    let f = module.get_function(fid).unwrap();
+    let bc = &module.bytecode[f.bytecode_offset as usize
+        ..f.bytecode_offset as usize + f.bytecode_length as usize];
+    let ops = decode_instructions(bc).expect("decode check_eq_and_cmp");
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Eq as u8
+        )),
+        "expected TextSubOpcode::Eq in bytecode"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Cmp as u8
+        )),
+        "expected TextSubOpcode::Cmp in bytecode"
+    );
+
+    let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).expect("validated vm");
+    assert_eq!(vm.execute_function(fid).unwrap().as_i64(), 1 + 2 + 4 + 8);
+
+    // Negative control: VBC 2.164 must reject Eq and Cmp.
+    module.header.version_minor = verum_vbc::format::TEXT_EQ_CMP_OPS_VERSION - 1;
+    let err = validate_module(&module).expect_err("VBC 2.164 must reject Eq and Cmp");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("2.165"), "expected version 2.165 rejection, got: {msg}");
+}

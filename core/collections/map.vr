@@ -491,9 +491,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// assert_eq(m.get(99).unwrap_or(0), 0);   // explicit fallback
     /// ```
     public fn get(&self, key: K) -> Maybe<V> {
-        match self.lookup_key_index(&key) {
+        let hash = self.make_hash_val(&key);
+        match self.find_index(&key, hash) {
             Maybe.Some(index) => {
-                let slot = unsafe { &*self.slot_address(index) };
+                let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
                 Maybe.Some(slot.value)
             }
             Maybe.None => Maybe.None,
@@ -1744,7 +1745,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
             let hit: Int = @intrinsic("map_storage_probe_hash", self, probed, hash);
             if hit < 0 { return Maybe.None; }
             let index: Int = (start + hit) & mask;
-            let slot = unsafe { &*self.slot_address(index) };
+            let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
             if slot.key.eq(key) { return Maybe.Some(index); }
             probed = hit + 1;
         }

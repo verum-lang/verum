@@ -55,7 +55,7 @@ mount core.intrinsics.runtime.text.{
     text_as_bytes,
     text_adopt_owned, text_release_storage, text_append_reserved,
     text_slice_checked, text_has_prefix, text_has_suffix, text_trim_checked,
-    text_split_checked, text_fxhash,
+    text_split_checked, text_fxhash, text_eq_checked, text_cmp_checked,
 };
 
 // =============================================================================
@@ -3479,18 +3479,9 @@ implement Drop for Text {
 }
 
 implement PartialEq for Text {
+    @inline(always)
     fn eq(&self, other: &Text) -> Bool {
-        let n = text_byte_len(self);
-        if n != text_byte_len(other) {
-            return false;
-        }
-        if n == 0 {
-            return true;
-        }
-        // The intrinsic length bounds both views, including embedded NULs.
-        let self_bytes = text_as_bytes(self);
-        let other_bytes = text_as_bytes(other);
-        bytes_cmp(self_bytes, 0, n, other_bytes, 0, n) == 0
+        text_eq_checked(self, other)
     }
 }
 
@@ -3498,11 +3489,7 @@ implement Eq for Text {}
 
 implement Ord for Text {
     fn cmp(&self, other: &Text) -> Ordering {
-        let n = text_byte_len(self);
-        let m = text_byte_len(other);
-        let self_bytes = text_as_bytes(self);
-        let other_bytes = text_as_bytes(other);
-        let ord = bytes_cmp(self_bytes, 0, n, other_bytes, 0, m);
+        let ord = text_cmp_checked(self, other);
         if ord < 0 {
             Ordering.Less
         } else if ord > 0 {

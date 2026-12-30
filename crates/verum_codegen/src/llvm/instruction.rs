@@ -24019,6 +24019,35 @@ fn lower_text_extended<'ctx>(
             ctx.set_register(dst.0, result);
             Ok(())
         }
+        code if code == verum_vbc::instruction::TextSubOpcode::Eq as u8
+            || code == verum_vbc::instruction::TextSubOpcode::Cmp as u8 =>
+        {
+            let is_eq = code == verum_vbc::instruction::TextSubOpcode::Eq as u8;
+            let label = if is_eq { "Text eq" } else { "Text cmp" };
+            let [dst, lhs, rhs] = verum_vbc::encoding::decode_text_ternary(operands, label)
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid {label}: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, lhs, rhs].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported(format!("{label} register outside the function")));
+            }
+            let lhs_val = ctx.get_register(lhs.0)?;
+            let lhs_desc = ctx.reference_value_view(lhs.0, lhs_val)?;
+            let lhs_i64 = as_i64(ctx, lhs_desc, "text_cmp_lhs")?;
+            let rhs_val = ctx.get_register(rhs.0)?;
+            let rhs_desc = ctx.reference_value_view(rhs.0, rhs_val)?;
+            let rhs_i64 = as_i64(ctx, rhs_desc, "text_cmp_rhs")?;
+            let op = if is_eq {
+                super::text_storage::split_hash::define_eq(ctx.llvm_context(), ctx.get_module())?
+            } else {
+                super::text_storage::split_hash::define_cmp(ctx.llvm_context(), ctx.get_module())?
+            };
+            let result = ctx
+                .builder()
+                .build_call(op, &[lhs_i64.into(), rhs_i64.into()], if is_eq { "text_eq" } else { "text_cmp" })
+                .or_llvm_err()?
+                .basic_value_or("Text eq/cmp result")?;
+            ctx.set_register(dst.0, result);
+            Ok(())
+        }
         0x10 => {
             // ParseInt — the VBC emits (dst, text_ref); the pre-fix arm
             // expected (dst, ptr, len) and bailed on the 2-operand form,
