@@ -2486,6 +2486,24 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, result));
                 }
                 I::MemExtended { sub_op, operands }
+                    if *sub_op == Mem::MapProbeHash as u8 => {
+                    let mut pos = 0;
+                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);
+                    let (Ok(dst), Ok(entries), Ok(cap), Ok(start_probed), Ok(target_hash)) =
+                        (reg(), reg(), reg(), reg(), reg())
+                    else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if pos + 2 != operands.len() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(entries, 1, &state);
+                    use_input(cap, 8, &state);
+                    use_input(start_probed, 8, &state);
+                    use_input(target_hash, 8, &state);
+                    write = Some((dst, R::Unknown));
+                }
+                I::MemExtended { sub_op, operands }
                     if *sub_op == Mem::Replace as u8 => {
                     let mut pos = 0;
                     let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);

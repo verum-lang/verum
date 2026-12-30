@@ -27120,6 +27120,7 @@ fn lower_mem_extended<'ctx>(
         op if op == MemSubOpcode::BytesFindByte.to_byte() => byte_ops::lower_find_byte(ctx, operands),
         op if op == MemSubOpcode::BytesCmp.to_byte() => byte_ops::lower_cmp(ctx, operands),
         op if op == MemSubOpcode::ListStorageTransfer.to_byte() => byte_ops::lower_list_transfer(ctx, operands),
+        op if op == MemSubOpcode::MapProbeHash.to_byte() => byte_ops::lower_map_probe_hash(ctx, operands),
         0x00 => {
             // Alloc: operands = [dst, size, align]
             let dst = read_reg_varlen(operands, &mut pos)?;

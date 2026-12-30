@@ -1767,6 +1767,49 @@ impl<'a> Validator<'a> {
                         Some(("BytesCmp", crate::format::BYTES_SPAN_OPS_VERSION, 7)),
                     Some(MemSubOpcode::ListStorageTransfer) =>
                         Some(("ListStorageTransfer", crate::format::LIST_STORAGE_TRANSFER_VERSION, 6)),
+                    Some(MemSubOpcode::MapProbeHash) => {
+                        if self.module.header.version_minor < crate::format::MAP_PROBE_HASH_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: format!(
+                                    "MapProbeHash requires VBC minor {} or newer",
+                                    crate::format::MAP_PROBE_HASH_VERSION
+                                ),
+                            });
+                        }
+                        let mut offset = 0;
+                        for _ in 0..5 {
+                            match crate::encoding::decode_reg(operands, &mut offset) {
+                                Ok(reg) => self.check_reg(reg, max_reg, &func_name),
+                                Err(error) => {
+                                    self.errors.push(error);
+                                    return;
+                                }
+                            }
+                        }
+                        if offset + 2 != operands.len() {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: "MapProbeHash requires 5 registers and [slot_size, hash_offset] immediates".into(),
+                            });
+                            return;
+                        }
+                        let slot_size = operands[offset] as usize;
+                        let hash_offset = operands[offset + 1] as usize;
+                        if slot_size < 8
+                            || slot_size % 8 != 0
+                            || hash_offset % 8 != 0
+                            || hash_offset + 8 > slot_size
+                        {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: format!(
+                                    "MapProbeHash invalid slot layout: slot_size={slot_size} hash_offset={hash_offset}"
+                                ),
+                            });
+                        }
+                        return;
+                    }
                     Some(_) => None,
                     None => {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

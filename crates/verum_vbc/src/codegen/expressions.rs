@@ -39649,6 +39649,10 @@ impl VbcCodegen {
             self.emit_map_storage_take(operands, args, dest, false)?;
             return Ok(true);
         }
+        if matches!(strategy, CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeHash)) {
+            self.emit_map_storage_probe_hash(operands, args, dest)?;
+            return Ok(true);
+        }
         let pointer = operands.first();
         if matches!(strategy, CodegenStrategy::InlineSequence(InlineSequenceId::DropInPlace))
             && let Some(TypeRef::Reference {
@@ -40288,6 +40292,129 @@ impl VbcCodegen {
         for temp in [address, base, outside, zero, capacity] {
             self.ctx.free_temp(temp);
         }
+        Ok(())
+    }
+
+    fn emit_map_storage_probe_hash(
+        &mut self,
+        operands: &[Expr],
+        args: &[Reg],
+        dest: Reg,
+    ) -> CodegenResult<()> {
+        use crate::types::{CbgrTier, Mutability, TypeRef};
+        let ([owner, _, _], [receiver, start_probed, target_hash]) = (operands, args) else {
+            return Err(CodegenError::internal(
+                "Map probe operation requires an owner, a starting probe distance and a hash",
+            ));
+        };
+        let invalid = || {
+            CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature(
+                    "Map probe operation requires a canonical Map reference".into(),
+                ),
+                owner.span,
+            )
+        };
+        let Some(TypeRef::Reference {
+            mutability: Mutability::Immutable | Mutability::Mutable,
+            tier: CbgrTier::Tier0 | CbgrTier::Tier1,
+            inner: map,
+        }) = self.projection_operand_declaration(owner)
+        else {
+            return Err(invalid());
+        };
+        let map_id = map.base_type_id().ok_or_else(invalid)?;
+        if self.type_name_to_id.get("core.collections.map.Map") != Some(&map_id) {
+            return Err(invalid());
+        }
+        let descriptor = self.type_by_id(map_id).ok_or_else(invalid)?;
+        let map_field = |name: &str| {
+            descriptor
+                .fields
+                .iter()
+                .position(|f| {
+                    self.ctx
+                        .strings
+                        .get(f.name.0 as usize)
+                        .is_some_and(|field| field.as_str() == name)
+                })
+                .and_then(|i| u32::try_from(i).ok())
+                .ok_or_else(invalid)
+        };
+        let capacity_index = map_field("cap")?;
+        let entries_index = map_field("entries")?;
+        let Some(TypeRef::Reference {
+            tier: CbgrTier::Tier2,
+            mutability: Mutability::Mutable,
+            inner: slot,
+        }) = self.declared_field_at(&map, entries_index as usize)
+        else {
+            return Err(invalid());
+        };
+        let slot_id = slot.base_type_id().ok_or_else(invalid)?;
+        if self.type_name_to_id.get("core.collections.map.Slot") != Some(&slot_id) {
+            return Err(invalid());
+        }
+        let (
+            TypeRef::Instantiated {
+                args: table_args, ..
+            },
+            TypeRef::Instantiated {
+                args: slot_args, ..
+            },
+        ) = (&*map, &*slot)
+        else {
+            return Err(invalid());
+        };
+        if table_args.len() != 2 || table_args != slot_args {
+            return Err(invalid());
+        }
+        let slot_desc = self.type_by_id(slot_id).ok_or_else(invalid)?;
+        let slot_size = slot_desc.fields.len() * 8;
+        if slot_desc.fields.len() < 2 || slot_size > u8::MAX as usize {
+            return Err(invalid());
+        }
+        let hash_offset = slot_desc
+            .fields
+            .iter()
+            .position(|f| {
+                self.ctx
+                    .strings
+                    .get(f.name.0 as usize)
+                    .is_some_and(|field| field.as_str() == "hash")
+            })
+            .and_then(|i| u8::try_from(i * 8).ok())
+            .ok_or_else(invalid)?;
+        if usize::from(hash_offset) + 8 > slot_size {
+            return Err(invalid());
+        }
+
+        let entries = self.ctx.alloc_temp();
+        let capacity = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::GetF {
+            dst: entries,
+            obj: *receiver,
+            field_idx: entries_index,
+        });
+        self.ctx.emit(Instruction::GetF {
+            dst: capacity,
+            obj: *receiver,
+            field_idx: capacity_index,
+        });
+        let mut ops = Vec::new();
+        Self::write_reg(&mut ops, dest.0);
+        Self::write_reg(&mut ops, entries.0);
+        Self::write_reg(&mut ops, capacity.0);
+        Self::write_reg(&mut ops, start_probed.0);
+        Self::write_reg(&mut ops, target_hash.0);
+        ops.push(slot_size as u8);
+        ops.push(hash_offset);
+        self.ctx.emit(Instruction::MemExtended {
+            sub_op: crate::instruction::MemSubOpcode::MapProbeHash.to_byte(),
+            operands: ops,
+        });
+        self.ctx.free_temp(capacity);
+        self.ctx.free_temp(entries);
         Ok(())
     }
 
@@ -41381,7 +41508,8 @@ impl VbcCodegen {
 
             InlineSequenceId::MapStorageInit
             | InlineSequenceId::MapStorageTake
-            | InlineSequenceId::MapStorageClearControl => {
+            | InlineSequenceId::MapStorageClearControl
+            | InlineSequenceId::MapStorageProbeHash => {
                 return Err(CodegenError::internal("Map bucket operation requires its declared receiver and slot"));
             }
             InlineSequenceId::PtrOffset | InlineSequenceId::PtrSubSeq => {

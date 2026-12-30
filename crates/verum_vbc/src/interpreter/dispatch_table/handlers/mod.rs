@@ -203,6 +203,7 @@ pub(super) mod ffi_extended;
 pub(super) mod mem_extended;
 mod list_storage;
 mod deque_storage;
+mod map_probe;
 pub(super) mod time_extended;
 pub(super) mod sys_extended;
 pub(super) mod mach_extended;

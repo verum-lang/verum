@@ -788,7 +788,7 @@ impl IntrinsicLowering {
             | InlineSequenceId::VolatileCopy | InlineSequenceId::VolatileSet => None,
             // This query is defined for VBC runtime carriers, not MLIR values.
             InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageEmptyLike | InlineSequenceId::ListStorageRead
-            | InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
+            | InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::MapStorageProbeHash | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
             | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop
             | InlineSequenceId::ListStorageWrite
             | InlineSequenceId::ListStorageMove

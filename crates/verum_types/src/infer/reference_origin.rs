@@ -4481,6 +4481,38 @@ impl TypeChecker {
         })
     }
 
+    pub(super) fn check_map_probe_hash(
+        &mut self,
+        operation: &'static verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[Expr],
+        expression: &Expr,
+    ) -> crate::Result<Type> {
+        let span = expression.span;
+        let [_, owner, start_probed, target_hash] = args else {
+            return Err(crate::TypeError::wrong_arg_count(
+                operation.name.into(),
+                3,
+                args.len().saturating_sub(1),
+                span,
+            ));
+        };
+        self.with_call_place_types(expression, &args[1..], |checker| {
+            let owner_type = checker.synth_expr(owner)?.ty;
+            checker
+                .owned_slot_element(&owner_type, verum_common::well_known_types::WellKnownType::Map, false, owner.span)
+                .ok_or_else(|| crate::TypeError::OtherWithCodeSpanned {
+                    code: "E0444".into(),
+                    msg: format!("{} requires a reference to its declared Map storage", operation.name).into(),
+                    span: owner.span,
+                })?;
+            checker.check_expr(start_probed, &Type::Int)?;
+            checker.check_expr(target_hash, &Type::Int)?;
+            let parameters = [owner_type, Type::Int, Type::Int];
+            checker.check_call_loans(&args[1..], Some(&parameters), None)?;
+            Ok(Type::Int)
+        })
+    }
+
     pub(super) fn check_replace_intrinsic(
         &mut self,
         operation: &'static verum_vbc::intrinsics::registry::Intrinsic,

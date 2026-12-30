@@ -1729,17 +1729,17 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // A tombstone does not end a collision chain. Reusing one can also
     // shorten a live entry's probe distance, so only an empty slot ends lookup.
     fn find_index(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
+        if self.cap == 0 { return Maybe.None; }
         let mask = self.cap - 1;
-        let mut index = hash & mask;
         let mut probed = 0;
-        while probed < self.cap {
+        loop {
+            let hit = @intrinsic("map_storage_probe_hash", self, probed, hash);
+            if hit < 0 { return Maybe.None; }
+            let index = (hash + hit) & mask;
             let slot = unsafe { &*self.slot_address(index) };
-            if slot.hash == EMPTY { return Maybe.None; }
-            if slot.hash == hash && slot.key.eq(key) { return Maybe.Some(index); }
-            index = (index + 1) & mask;
-            probed = probed + 1;
+            if slot.key.eq(key) { return Maybe.Some(index); }
+            probed = hit + 1;
         }
-        Maybe.None
     }
 
     fn take_slot_at(@noescape &mut self, index: Int, next_hash: Int) -> Slot<K, V> {

@@ -1494,6 +1494,8 @@ pub enum InlineSequenceId {
     MapStorageTake,
     /// Reset only the scalar control fields (hash, psl) of a non-occupied Map bucket.
     MapStorageClearControl,
+    /// Checked hash-table probe returning next candidate probe distance or -1 (T6610).
+    MapStorageProbeHash,
     /// Move element ranges within one owner, preserving overlapping regions.
     ListStorageMove,
     /// Contiguous capacity- and width-checked transfer between two Lists (T6610).
@@ -2251,7 +2253,8 @@ impl Intrinsic {
                 | InlineSequenceId::ListStorageTransfer | InlineSequenceId::ListStorageResize
                 | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
                 | InlineSequenceId::DequeStorageWrite | InlineSequenceId::MapStorageInit
-                | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl,
+                | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl
+                | InlineSequenceId::MapStorageProbeHash,
             )
             // Clone setup copies the source encoding and allocates an empty buffer.
             | CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageEmptyLike)
@@ -3852,6 +3855,19 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageClearControl),
         mlir_op: None,
         doc: "Update only the scalar control fields (hash, psl) of a vacant Map bucket",
+    },
+    Intrinsic {
+        name: "map_storage_probe_hash",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeHash),
+        mlir_op: None,
+        doc: "Checked linear-probe hash scan over canonical Map storage returning next candidate probe distance or -1",
     },
     Intrinsic {
         name: "list_storage_move",

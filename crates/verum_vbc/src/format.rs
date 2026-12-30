@@ -256,12 +256,15 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.159 adds checked Text append into reserved storage.
 /// VBC 2.160 adds checked byte-range search (`BytesFindByte`) and comparison (`BytesCmp`).
 /// VBC 2.161 adds checked contiguous cross-List transfer (`ListStorageTransfer`, T6610).
-pub const VERSION_MINOR: u16 = 161;
+/// VBC 2.162 adds checked Map hash-table probe (`MapProbeHash`, T6610).
+pub const VERSION_MINOR: u16 = 162;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with MemExtended.MapProbeHash (T6610).
+pub const MAP_PROBE_HASH_VERSION: u16 = 162;
 /// First version with MemExtended.ListStorageTransfer (T6610).
 pub const LIST_STORAGE_TRANSFER_VERSION: u16 = 161;
 /// First version with MemExtended.BytesFindByte and MemExtended.BytesCmp (T6609).

@@ -997,3 +997,215 @@ pub(super) fn lower_list_transfer<'ctx>(
     ctx.set_register(dst_unit.0, ctx.types().i64_type().const_zero().into());
     Ok(())
 }
+
+/// Emit or fetch the internal `"no-builtins"` Map hash-probe helper:
+/// `i64 @__verum_internal_map_probe_hash(ptr %entries, i64 %cap, i64 %start_probed, i64 %target_hash, i64 %slot_size, i64 %hash_offset)`
+///
+/// Precondition verified by caller: `cap > 0`, `(cap & (cap - 1)) == 0`,
+/// `0 <= start_probed <= cap`, `target_hash > 0`, `entries != null`,
+/// `slot_size >= 8`, `hash_offset + 8 <= slot_size`.
+/// Returns next matching probe distance `probed` (`start_probed <= probed < cap`),
+/// or `-1` on `EMPTY (0)` or full-table exhaustion.
+fn get_or_define_map_probe_hash_helper<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    const NAME: &str = "__verum_internal_map_probe_hash";
+    let module = ctx.get_module();
+    if let Some(existing) = module.get_function(NAME) {
+        return Ok(existing);
+    }
+    let llvm = ctx.llvm_context();
+    let ptr_ty = ctx.types().ptr_type();
+    let i64_ty = ctx.types().i64_type();
+    let i8_ty = llvm.i8_type();
+    let fn_ty = i64_ty.fn_type(
+        &[
+            ptr_ty.into(),
+            i64_ty.into(),
+            i64_ty.into(),
+            i64_ty.into(),
+            i64_ty.into(),
+            i64_ty.into(),
+        ],
+        false,
+    );
+    let func = module.add_function(NAME, fn_ty, Some(Linkage::Internal));
+    let no_builtins = llvm.create_string_attribute("no-builtins", "");
+    func.add_attribute(AttributeLoc::Function, no_builtins);
+
+    let b = llvm.create_builder();
+    let entry = llvm.append_basic_block(func, "entry");
+    let hdr = llvm.append_basic_block(func, "hdr");
+    let body = llvm.append_basic_block(func, "body");
+    let check_hit = llvm.append_basic_block(func, "check_hit");
+    let next_bb = llvm.append_basic_block(func, "next");
+    let found_bb = llvm.append_basic_block(func, "found");
+    let not_found_bb = llvm.append_basic_block(func, "not_found");
+
+    let entries = func.get_nth_param(0).or_internal("missing entries")?.into_pointer_value();
+    let cap = func.get_nth_param(1).or_internal("missing cap")?.into_int_value();
+    let start_probed = func.get_nth_param(2).or_internal("missing start_probed")?.into_int_value();
+    let target_hash = func.get_nth_param(3).or_internal("missing target_hash")?.into_int_value();
+    let slot_size = func.get_nth_param(4).or_internal("missing slot_size")?.into_int_value();
+    let hash_offset = func.get_nth_param(5).or_internal("missing hash_offset")?.into_int_value();
+
+    let zero = i64_ty.const_zero();
+    let one = i64_ty.const_int(1, false);
+    let neg1 = i64_ty.const_int((-1i64) as u64, true);
+
+    b.position_at_end(entry);
+    let mask = b.build_int_sub(cap, one, "mask").or_llvm_err()?;
+    b.build_unconditional_branch(hdr).or_llvm_err()?;
+
+    b.position_at_end(hdr);
+    let p_phi = b.build_phi(i64_ty, "p").or_llvm_err()?;
+    let p = p_phi.as_basic_value().into_int_value();
+    let more = b.build_int_compare(IntPredicate::ULT, p, cap, "more").or_llvm_err()?;
+    b.build_conditional_branch(more, body, not_found_bb).or_llvm_err()?;
+
+    b.position_at_end(body);
+    let sum = b.build_int_add(target_hash, p, "sum").or_llvm_err()?;
+    let idx = b.build_and(sum, mask, "idx").or_llvm_err()?;
+    let slot_off = b.build_int_mul(idx, slot_size, "slot_off").or_llvm_err()?;
+    let byte_off = b.build_int_add(slot_off, hash_offset, "byte_off").or_llvm_err()?;
+    // SAFETY: caller verified `idx < cap`, `entries != null`, and `hash_offset + 8 <= slot_size`.
+    let slot_ptr = unsafe {
+        b.build_in_bounds_gep(i8_ty, entries, &[byte_off], "slot_hash_ptr")
+            .or_llvm_err()?
+    };
+    let loaded = b.build_load(i64_ty, slot_ptr, "slot_hash").or_llvm_err()?;
+    loaded
+        .as_instruction_value()
+        .or_internal("missing slot_hash load")?
+        .set_alignment(1)
+        .map_err(|e| LlvmLoweringError::internal(e.to_string()))?;
+    let slot_hash = loaded.into_int_value();
+    let is_empty = b.build_int_compare(IntPredicate::EQ, slot_hash, zero, "is_empty").or_llvm_err()?;
+    b.build_conditional_branch(is_empty, not_found_bb, check_hit).or_llvm_err()?;
+
+    b.position_at_end(check_hit);
+    let is_hit = b.build_int_compare(IntPredicate::EQ, slot_hash, target_hash, "is_hit").or_llvm_err()?;
+    b.build_conditional_branch(is_hit, found_bb, next_bb).or_llvm_err()?;
+
+    b.position_at_end(next_bb);
+    let p_next = b.build_int_add(p, one, "p_next").or_llvm_err()?;
+    p_phi.add_incoming(&[(&start_probed, entry), (&p_next, next_bb)]);
+    b.build_unconditional_branch(hdr).or_llvm_err()?;
+
+    b.position_at_end(found_bb);
+    b.build_return(Some(&p)).or_llvm_err()?;
+
+    b.position_at_end(not_found_bb);
+    b.build_return(Some(&neg1)).or_llvm_err()?;
+
+    Ok(func)
+}
+
+/// Lower `MemSubOpcode::MapProbeHash` (0x3B, VBC 2.162):
+/// `[dst, entries, cap, start_probed, target_hash, slot_size: u8, hash_offset: u8]`.
+///
+/// Validates layout, `target_hash > 0`, `0 <= start_probed <= cap`, power-of-2
+/// non-zero capacity, and non-null `entries` before calling
+/// `@__verum_internal_map_probe_hash` (zero libc, target-triple agnostic).
+pub(super) fn lower_map_probe_hash<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    if operands.len() < 7 {
+        return Err(LlvmLoweringError::unsupported(
+            "invalid map_storage_probe_hash operand length",
+        ));
+    }
+    let reg_bytes = &operands[..operands.len() - 2];
+    let slot_size = operands[operands.len() - 2] as u64;
+    let hash_offset = operands[operands.len() - 1] as u64;
+    if slot_size < 8
+        || slot_size % 8 != 0
+        || hash_offset % 8 != 0
+        || hash_offset + 8 > slot_size
+    {
+        return Err(LlvmLoweringError::unsupported(format!(
+            "invalid map_storage_probe_hash layout: slot_size={slot_size} hash_offset={hash_offset}"
+        )));
+    }
+    let [dst_reg, entries_reg, cap_reg, start_probed_reg, target_hash_reg] =
+        decode_canonical_regs::<5>(ctx, reg_bytes, "map_storage_probe_hash")?;
+
+    let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mp_entries")?;
+    let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mp_cap")?;
+    let start_probed = as_i64(ctx, ctx.get_register(start_probed_reg.0)?, "mp_start")?;
+    let target_hash = as_i64(ctx, ctx.get_register(target_hash_reg.0)?, "mp_hash")?;
+
+    let helper = get_or_define_map_probe_hash_helper(ctx)?;
+    let llvm = ctx.llvm_context();
+    let i64_ty = ctx.types().i64_type();
+    let zero = i64_ty.const_zero();
+    let one = i64_ty.const_int(1, false);
+    let neg1 = i64_ty.const_int((-1i64) as u64, true);
+    let max_cap = i64_ty.const_int((MAX_ALLOCATION_SIZE as u64) / slot_size, false);
+    let slot_size_val = i64_ty.const_int(slot_size, false);
+    let hash_offset_val = i64_ty.const_int(hash_offset, false);
+
+    let hash_ok = ctx.builder().build_int_compare(IntPredicate::SGT, target_hash, zero, "mp_hash_ok").or_llvm_err()?;
+    let cap_nonneg = ctx.builder().build_int_compare(IntPredicate::SGE, cap, zero, "mp_cap_ge0").or_llvm_err()?;
+    let start_ge0 = ctx.builder().build_int_compare(IntPredicate::SGE, start_probed, zero, "mp_start_ge0").or_llvm_err()?;
+    let start_le_cap = ctx.builder().build_int_compare(IntPredicate::SLE, start_probed, cap, "mp_start_le_cap").or_llvm_err()?;
+    let ok0 = ctx.builder().build_and(hash_ok, cap_nonneg, "mp_ok0").or_llvm_err()?;
+    let ok1 = ctx.builder().build_and(start_ge0, start_le_cap, "mp_ok1").or_llvm_err()?;
+    let common_ok = ctx.builder().build_and(ok0, ok1, "mp_common_ok").or_llvm_err()?;
+
+    let function = ctx.function();
+    let denied = llvm.append_basic_block(function, "mp_denied");
+    let check_empty = llvm.append_basic_block(function, "mp_check_empty");
+    let check_table = llvm.append_basic_block(function, "mp_check_table");
+    let probe_bb = llvm.append_basic_block(function, "mp_probe");
+    let done_bb = llvm.append_basic_block(function, "mp_done");
+
+    ctx.builder().build_conditional_branch(common_ok, check_empty, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(check_empty);
+    let is_empty = ctx.builder().build_int_compare(IntPredicate::EQ, cap, zero, "mp_empty").or_llvm_err()?;
+    ctx.builder().build_conditional_branch(is_empty, done_bb, check_table).or_llvm_err()?;
+
+    ctx.builder().position_at_end(check_table);
+    let cap_m1 = ctx.builder().build_int_sub(cap, one, "mp_cap_m1").or_llvm_err()?;
+    let cap_and = ctx.builder().build_and(cap, cap_m1, "mp_cap_and").or_llvm_err()?;
+    let is_pow2 = ctx.builder().build_int_compare(IntPredicate::EQ, cap_and, zero, "mp_pow2").or_llvm_err()?;
+    let cap_bounded = ctx.builder().build_int_compare(IntPredicate::SLE, cap, max_cap, "mp_cap_bounded").or_llvm_err()?;
+    let entries_int = ctx.builder().build_ptr_to_int(entries, i64_ty, "mp_entries_i").or_llvm_err()?;
+    let nonnull = ctx.builder().build_int_compare(IntPredicate::NE, entries_int, zero, "mp_nonnull").or_llvm_err()?;
+    let t0 = ctx.builder().build_and(is_pow2, cap_bounded, "mp_t0").or_llvm_err()?;
+    let table_ok = ctx.builder().build_and(t0, nonnull, "mp_table_ok").or_llvm_err()?;
+    ctx.builder().build_conditional_branch(table_ok, probe_bb, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(probe_bb);
+    let call_val = ctx
+        .builder()
+        .build_call(
+            helper,
+            &[
+                entries.into(),
+                cap.into(),
+                start_probed.into(),
+                target_hash.into(),
+                slot_size_val.into(),
+                hash_offset_val.into(),
+            ],
+            "mp_res",
+        )
+        .or_llvm_err()?
+        .try_as_basic_value()
+        .basic()
+        .or_internal("map probe helper returned void")?
+        .into_int_value();
+    ctx.builder().build_unconditional_branch(done_bb).or_llvm_err()?;
+
+    ctx.builder().position_at_end(done_bb);
+    let res_phi = ctx.builder().build_phi(i64_ty, "mp_out").or_llvm_err()?;
+    res_phi.add_incoming(&[(&neg1, check_empty), (&call_val, probe_bb)]);
+    ctx.set_register(dst_reg.0, res_phi.as_basic_value());
+    Ok(())
+}
