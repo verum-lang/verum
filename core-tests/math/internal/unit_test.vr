@@ -1,5 +1,5 @@
 // =============================================================================
-// math/internal/unit_test.vr
+// core.math.internal unit tests
 // =============================================================================
 // Unit tests for core.math.internal — checked byte-span copy/fill/compare,
 // ptr_alignment, FFI symbol lookup & arity-checked raw dispatch, NaN-boxed
