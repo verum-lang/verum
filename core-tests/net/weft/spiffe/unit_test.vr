@@ -1,0 +1,45 @@
+// =============================================================================
+// core-tests/net/weft/spiffe/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.spiffe`:
+//   * AuthRejection HTTP status mapping (401/403), public_message, IntoResponse
+//   * AuthMode variants & Clone
+//   * validate_jwt_svid_at & validate_x509_svid_at fail closed on malformed inputs
+// =============================================================================
+
+mount core.prelude.*;
+mount core.security.spiffe.svid.{JwtBundle, X509Bundle};
+mount core.net.weft.error.IntoResponse;
+mount core.net.weft.spiffe.{
+    AuthMode, AuthRejection, validate_jwt_svid_at, validate_x509_svid_at,
+};
+
+@test
+fn test_auth_rejection_statuses_and_modes() {
+    assert_eq(AuthRejection.MissingCredential.http_status(), 401);
+    assert_eq(AuthRejection.InvalidCredential("bad".to_text()).http_status(), 401);
+    assert_eq(AuthRejection.Expired.http_status(), 401);
+    assert_eq(AuthRejection.UntrustedSource.http_status(), 403);
+
+    assert_eq(AuthRejection.MissingCredential.public_message(), "missing credential");
+    assert_eq(AuthRejection.UntrustedSource.public_message(), "untrusted issuer");
+    assert_eq(AuthRejection.Expired.into_response().status_code().code(), 401);
+    assert_eq(AuthRejection.UntrustedSource.into_response().status_code().code(), 403);
+
+    let m = AuthMode.Jwt;
+    let m2 = m.clone();
+    assert(m2 is AuthMode.Jwt);
+    let m3 = AuthMode.Mtls;
+    assert(m3 is AuthMode.Mtls);
+}
+
+@test
+fn test_spiffe_validators_reject_malformed_inputs() {
+    let jbundle = JwtBundle.new("prod.example.org".to_text(), "{\"keys\":[]}".to_text());
+    let bad_jwt = "not-a-jwt".to_text();
+    assert(validate_jwt_svid_at(&bad_jwt, &jbundle, 1_700_000_000).is_err());
+
+    let xbundle = X509Bundle.new("prod.example.org".to_text(), []);
+    let bad_pem = "not-a-pem".to_text();
+    assert(validate_x509_svid_at(&bad_pem, &xbundle, 1_700_000_000).is_err());
+}

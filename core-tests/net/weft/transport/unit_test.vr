@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/net/weft/transport/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.transport`:
+//   * read_deadline disabled on <= 0 ms and enabled on positive ms
+//   * read_deadline_elapsed exact boundary checks (<, ==, >) and None handling
+//   * WeftReadError.TimedOut Display & Debug formatting
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.Duration;
+mount core.time.instant.Instant;
+mount core.net.weft.transport.{
+    WeftReadError, read_deadline, read_deadline_elapsed,
+};
+
+@test
+fn test_read_deadline_and_boundary_elapsed() {
+    assert(read_deadline(0).is_none());
+    assert(read_deadline(-50).is_none());
+    assert(read_deadline(500).is_some());
+
+    let t0 = Instant.from_nanos(1_000_000);
+    let limit = Instant.from_nanos(2_000_000);
+    let t_after = Instant.from_nanos(2_500_000);
+
+    assert(!read_deadline_elapsed(Maybe.None, t_after));
+    assert(!read_deadline_elapsed(Maybe.Some(limit), t0));
+    assert(read_deadline_elapsed(Maybe.Some(limit), limit));
+    assert(read_deadline_elapsed(Maybe.Some(limit), t_after));
+
+    let err = WeftReadError.TimedOut;
+    assert_eq(f"{err}", "weft read timed out");
+    assert_eq(f"{err:?}", "WeftReadError.TimedOut");
+}

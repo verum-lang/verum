@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/term/widget/spinner/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.spinner`:
+//   * SpinnerFrames presets (dots, line, dots_pulse, moon, earth, arrows, blocks)
+//   * SpinnerState lifecycle and StatefulWidget.render into Buffer
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.StatefulWidget;
+mount core.term.widget.spinner.{Spinner, SpinnerFrames, SpinnerState};
+
+@test
+fn test_spinner_frames_presets_and_render() {
+    let (dots_frames, dots_ms) = SpinnerFrames.dots().into_parts();
+    assert(dots_frames.len() > 0);
+    assert(dots_ms > 0);
+
+    let (line_frames, _) = SpinnerFrames.line().into_parts();
+    assert_eq(line_frames.len(), 4);
+
+    let _ = (
+        SpinnerFrames.dots_pulse(),
+        SpinnerFrames.moon(),
+        SpinnerFrames.earth(),
+        SpinnerFrames.arrows(),
+        SpinnerFrames.blocks(),
+    );
+
+    let spinner = Spinner.new(SpinnerFrames.line());
+    let mut state = SpinnerState.new();
+    let mut buf = Buffer.new(10, 1);
+    spinner.render(Rect.new(0, 0, 10, 1), &mut buf, &mut state);
+    state.reset();
+    assert_eq(buf.to_lines().len(), 1);
+}

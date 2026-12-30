@@ -1,0 +1,50 @@
+// =============================================================================
+// core-tests/net/weft/handler/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.handler`:
+//   * WeftRequest.new, path_param, path_param_int, query_param (incl. percent
+//     decoding), header, content_type, body_text, body_bytes, to_http_request
+//   * PathParam.new / into_inner
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.http.{Method, Headers};
+mount core.net.weft.handler.{WeftRequest, PathParam};
+
+@test
+fn test_weft_request_params_query_headers_and_body() {
+    let mut headers = Headers.new();
+    headers.set(&"content-type", &"application/json");
+    headers.set(&"x-req-id", &"req-99");
+
+    let mut req = WeftRequest.new(
+        Method.Post,
+        "/users/42".to_text(),
+        Maybe.Some("q=hello%20world&flag&tag=a+b".to_text()),
+        headers,
+        List.from([0x7B_u8, 0x7D_u8]),
+    );
+    req.path_params.insert("id".to_text(), "42".to_text());
+    req.path_params.insert("slug".to_text(), "alpha".to_text());
+
+    assert_eq(*req.path_param(&"id".to_text()).unwrap(), "42");
+    assert_eq(req.path_param_int(&"id".to_text()).unwrap(), 42);
+    assert(req.path_param_int(&"slug".to_text()).is_none());
+    assert(req.path_param(&"missing".to_text()).is_none());
+
+    assert_eq(req.query_param(&"q".to_text()).unwrap(), "hello world");
+    assert_eq(req.query_param(&"flag".to_text()).unwrap(), "");
+    assert_eq(req.query_param(&"tag".to_text()).unwrap(), "a b");
+    assert(req.query_param(&"absent".to_text()).is_none());
+
+    assert_eq(*req.content_type().unwrap(), "application/json");
+    assert_eq(*req.header(&"x-req-id".to_text()).unwrap(), "req-99");
+    assert_eq(req.body_bytes().len(), 2);
+    assert_eq(req.body_text(), "{}");
+
+    let http_req = req.to_http_request("https://example.org/users/42".to_text());
+    let _ = http_req;
+
+    let pp = PathParam.new(7);
+    assert_eq(pp.into_inner(), 7);
+}

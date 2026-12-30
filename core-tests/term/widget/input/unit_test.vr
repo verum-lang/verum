@@ -1,0 +1,32 @@
+// =============================================================================
+// core-tests/term/widget/input/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.input`:
+//   * TextInput.new / placeholder / mask
+//   * TextInputState.new / with_value / history_cap / has_selection / render
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.StatefulWidget;
+mount core.term.widget.input.{TextInput, TextInputState};
+
+@test
+fn test_text_input_state_and_render() {
+    let input = TextInput.new()
+        .placeholder("Type here...".to_text());
+    let mut st = TextInputState.with_value("verum".to_text()).history_cap(16);
+    assert(!st.has_selection());
+
+    let mut buf = Buffer.new(20, 1);
+    input.render(Rect.new(0, 0, 20, 1), &mut buf, &mut st);
+    let rows = buf.to_lines();
+    assert(rows[0].contains("verum"));
+
+    let masked = TextInput.new().mask('*');
+    let mut st2 = TextInputState.with_value("abc".to_text());
+    let mut buf2 = Buffer.new(10, 1);
+    masked.render(Rect.new(0, 0, 10, 1), &mut buf2, &mut st2);
+    assert(buf2.to_lines()[0].contains("***"));
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// core-tests/term/widget/barchart/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.barchart`:
+//   * Bar.new / label / text_value, BarGroup.new / labeled
+//   * BarChart.new / empty, Widget.render into off-screen Buffer
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.Widget;
+mount core.term.widget.barchart.{Bar, BarGroup, BarChart};
+
+@test
+fn test_barchart_groups_and_render() {
+    let b1 = Bar.new(4.0).label("A".to_text()).text_value("4".to_text());
+    let b2 = Bar.new(8.0).label("B".to_text());
+    let grp = BarGroup.labeled("Q1".to_text(), List.from([b1, b2]));
+    let chart = BarChart.new(List.from([grp]));
+
+    let mut buf = Buffer.new(20, 6);
+    chart.render(Rect.new(0, 0, 20, 6), &mut buf);
+    assert_eq(buf.to_lines().len(), 6);
+
+    let empty = BarChart.empty();
+    let mut buf2 = Buffer.new(10, 4);
+    empty.render(Rect.new(0, 0, 10, 4), &mut buf2);
+    assert_eq(buf2.to_lines().len(), 4);
+}

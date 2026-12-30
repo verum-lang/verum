@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/net/weft/backpressure/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.backpressure`:
+//   * RateLimitLayer token-bucket burst consumption & depletion
+//   * LoadShedLayer default & with_retry_after
+//   * CoDelLayer target/interval sojourn drop thresholds
+//   * ConcurrencyLimitLayer & WfqLayer constructors
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.weft.backpressure.{
+    ConcurrencyLimitLayer, RateLimitLayer, LoadShedLayer, CoDelLayer, WfqLayer,
+};
+
+@test
+fn test_rate_limit_layer_burst_and_depletion() {
+    let limiter = RateLimitLayer.new(0, 3);
+    assert(limiter.try_consume());
+    assert(limiter.try_consume());
+    assert(limiter.try_consume());
+    assert(!limiter.try_consume());
+}
+
+@test
+fn test_load_shed_codel_concurrency_and_wfq_layers() {
+    let shed_def = LoadShedLayer.default();
+    assert_eq(shed_def.retry_after_seconds, 1);
+
+    let shed_custom = LoadShedLayer.with_retry_after(5);
+    assert_eq(shed_custom.retry_after_seconds, 5);
+
+    let codel = CoDelLayer.with_target_interval(5, 100);
+    assert(!codel.should_drop(1));
+    assert(!codel.should_drop(5));
+
+    let _conc = ConcurrencyLimitLayer.new(16);
+    let _wfq = WfqLayer.new();
+}

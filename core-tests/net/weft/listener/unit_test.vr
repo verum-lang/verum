@@ -1,0 +1,50 @@
+// =============================================================================
+// core-tests/net/weft/listener/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.listener`:
+//   * ListenerConfig default & builder methods (drain_grace_ms, reuseport, per_ip_max)
+//   * ConnectionLimiter try_acquire, in_flight tracking, cap enforcement, Drop release
+//   * PerIpLimiter per-IP cap enforcement
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.addr.IpAddr;
+mount core.net.weft.listener.{ListenerConfig, ConnectionLimiter, PerIpLimiter};
+
+@test
+fn test_listener_config_defaults_and_builders() {
+    let cfg = ListenerConfig.default();
+    assert_eq(cfg.max_connections(), 10_000);
+
+    let custom = cfg
+        .with_drain_grace_ms(5_000)
+        .with_reuseport(true)
+        .with_per_ip_max(25);
+    assert_eq(custom.max_connections(), 10_000);
+}
+
+@test
+fn test_connection_limiter_and_per_ip_limiter() {
+    let limiter = ConnectionLimiter.new(2);
+    assert_eq(limiter.in_flight(), 0);
+
+    {
+        let t1 = limiter.try_acquire().unwrap();
+        assert_eq(limiter.in_flight(), 1);
+
+        let t2 = limiter.try_acquire().unwrap();
+        assert_eq(limiter.in_flight(), 2);
+
+        assert(limiter.try_acquire().is_none());
+        assert_eq(limiter.in_flight(), 2);
+        drop(t2);
+        drop(t1);
+    }
+
+    assert_eq(limiter.in_flight(), 0);
+
+    let mut ip_lim = PerIpLimiter.new(1);
+    let peer = IpAddr.v4(127, 0, 0, 1);
+    assert(ip_lim.try_acquire(&peer).is_some());
+    assert(ip_lim.try_acquire(&peer).is_none());
+}

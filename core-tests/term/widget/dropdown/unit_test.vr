@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/term/widget/dropdown/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.dropdown`:
+//   * DropdownState.new / with_selected
+//   * Dropdown.new / placeholder / max_visible / searchable
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.widget.dropdown.{Dropdown, DropdownState};
+
+@test
+fn test_dropdown_state_and_builder() {
+    let s0 = DropdownState.new();
+    let s1 = DropdownState.with_selected(1);
+    let _ = (s0, s1);
+
+    let dd = Dropdown.new(
+        List.from(["alpha".to_text(), "beta".to_text()]),
+        |item: &Text| item.clone(),
+    )
+        .placeholder("Choose...".to_text())
+        .max_visible(5)
+        .searchable(true);
+    let _ = dd;
+}

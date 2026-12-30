@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/term/widget/paragraph/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.paragraph`:
+//   * TextSpan.raw / styled / width / then
+//   * Line.raw / from / spans / width
+//   * Paragraph rendering into off-screen Buffer
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.style.{Color, Style};
+mount core.term.widget.protocol.Widget;
+mount core.term.widget.paragraph.{TextSpan, Line, Paragraph, Wrap};
+
+@test
+fn test_text_span_line_and_paragraph_render() {
+    let s1 = TextSpan.raw("Hello ".to_text());
+    let s2 = TextSpan.styled("Verum".to_text(), Style.new().fg(Color.Cyan));
+    assert_eq(s1.width(), 6);
+    assert_eq(s2.width(), 5);
+
+    let line = s1.then(s2);
+    assert_eq(line.spans().len(), 2);
+    assert_eq(line.width(), 11);
+
+    let para = Paragraph.new()
+        .text(List.from([line, Line.raw("Second".to_text())]));
+    let mut buf = Buffer.new(12, 2);
+    para.render(Rect.new(0, 0, 12, 2), &mut buf);
+    let rows = buf.to_lines();
+    assert(rows[0].contains("Hello Verum"));
+    assert(rows[1].contains("Second"));
+
+    let _w = Wrap.WordWrap;
+}

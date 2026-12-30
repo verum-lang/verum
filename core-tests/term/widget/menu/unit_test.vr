@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/term/widget/menu/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.menu`:
+//   * MenuItem.new / shortcut / disabled / separator / submenu / is_selectable / has_children
+//   * MenuState.new / open_submenu / close_submenu / is_submenu_open
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.widget.menu.{MenuItem, MenuState};
+
+@test
+fn test_menu_item_predicates_and_menu_state() {
+    let open = MenuItem.new("Open".to_text()).shortcut("Ctrl+O".to_text());
+    assert(open.is_selectable());
+    assert(!open.has_children());
+
+    let sep = MenuItem.separator();
+    assert(!sep.is_selectable());
+
+    let dis = MenuItem.new("Archive".to_text()).disabled();
+    assert(!dis.is_selectable());
+
+    let sub = MenuItem.new("Export".to_text())
+        .submenu(List.from([MenuItem.new("JSON".to_text())]));
+    assert(sub.has_children());
+
+    let mut st = MenuState.new();
+    assert(!st.is_submenu_open());
+    st.open_submenu();
+    assert(st.is_submenu_open());
+    st.close_submenu();
+    assert(!st.is_submenu_open());
+}

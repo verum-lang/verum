@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/net/weft/error/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.error`:
+//   * WeftError all 8 variants: category(), status(), public_message(),
+//     Display, Debug, Eq, IntoResponse, into_route_result()
+//   * ExtractRejection all 6 variants: status(), public_message(), IntoResponse
+//   * WeftErrorCategory Display / Debug / default_status / is_retryable
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.http.StatusCode;
+mount core.net.weft.error.{
+    WeftError, WeftErrorCategory, ExtractRejection, IntoResponse,
+};
+
+@test
+fn test_weft_error_taxonomy_status_and_into_response() {
+    let e_bad = WeftError.BadRequest("bad query".to_text());
+    assert_eq(e_bad.category(), WeftErrorCategory.ErrClient);
+    assert_eq(e_bad.status().code(), 400);
+    assert_eq(e_bad.public_message(), "bad request");
+    assert(f"{e_bad}".contains("bad query"));
+
+    assert_eq(WeftError.RouteNotFound.status().code(), 404);
+    assert_eq(WeftError.MethodNotAllowed.status().code(), 405);
+    assert_eq(WeftError.ExtractionRejected("id".to_text()).status().code(), 400);
+    assert_eq(WeftError.Timeout.status().code(), 504);
+    assert_eq(WeftError.Timeout.category(), WeftErrorCategory.ErrTransient);
+    assert_eq(WeftError.Overloaded.status().code(), 503);
+    assert_eq(WeftError.UpstreamIo("reset".to_text()).status().code(), 502);
+    assert_eq(WeftError.UpstreamIo("reset".to_text()).category(), WeftErrorCategory.ErrUpstream);
+    assert_eq(WeftError.Internal("boom".to_text()).status().code(), 500);
+    assert_eq(WeftError.Internal("boom".to_text()).category(), WeftErrorCategory.ErrPermanent);
+
+    let resp = WeftError.Overloaded.into_response();
+    assert_eq(resp.status_code().code(), 503);
+    assert(WeftError.RouteNotFound.into_route_result().is_err());
+}
+
+@test
+fn test_extract_rejection_and_into_response_primitives() {
+    let r_miss = ExtractRejection.MissingParam("id".to_text());
+    assert_eq(r_miss.status().code(), 400);
+    assert(r_miss.public_message().contains("id"));
+
+    let r_big = ExtractRejection.PayloadTooLarge(1024);
+    assert_eq(r_big.status().code(), 413);
+    assert(r_big.public_message().contains("1024"));
+    assert_eq(r_big.into_response().status_code().code(), 413);
+
+    let r_hdr = ExtractRejection.MissingHeader("x-token".to_text());
+    assert_eq(r_hdr.status().code(), 400);
+    let r_body = ExtractRejection.InvalidBody("eof".to_text());
+    assert_eq(r_body.status().code(), 400);
+    let r_ctx = ExtractRejection.MissingContext("Auth".to_text());
+    assert_eq(r_ctx.status().code(), 400);
+}

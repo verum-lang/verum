@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/net/weft/refined_routes/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.refined_routes`:
+//   * int_between + refined_path_int (valid, out-of-range, non-int, missing)
+//   * text_one_of + slug + refined_path_text (valid, invalid chars, missing)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.http.{Method, Headers};
+mount core.net.weft.handler.WeftRequest;
+mount core.net.weft.error.ExtractRejection;
+mount core.net.weft.refined_routes.{
+    int_between, text_one_of, slug, refined_path_int, refined_path_text,
+};
+
+fn req_with_param(k: Text, v: Text) -> WeftRequest {
+    let mut req = WeftRequest.new(Method.Get, "/test".to_text(), Maybe.None, Headers.new(), []);
+    req.path_params.insert(k, v);
+    req
+}
+
+@test
+fn test_refined_path_int_bounds_and_rejections() {
+    let rule = int_between("page".to_text(), 1, 100);
+
+    let ok_req = req_with_param("page".to_text(), "42".to_text());
+    assert_eq(refined_path_int(&ok_req, &rule).unwrap(), 42);
+
+    let low_req = req_with_param("page".to_text(), "0".to_text());
+    assert(refined_path_int(&low_req, &rule) is Result.Err(ExtractRejection.InvalidParam { .. }));
+
+    let bad_req = req_with_param("page".to_text(), "abc".to_text());
+    assert(refined_path_int(&bad_req, &rule) is Result.Err(ExtractRejection.InvalidParam { .. }));
+
+    let empty_req = WeftRequest.new(Method.Get, "/test".to_text(), Maybe.None, Headers.new(), []);
+    assert(refined_path_int(&empty_req, &rule) is Result.Err(ExtractRejection.MissingParam(_)));
+}
+
+@test
+fn test_refined_path_text_one_of_and_slug() {
+    let ver_rule = text_one_of("ver".to_text(), List.from(["v1".to_text(), "v2".to_text()]));
+    let req_v2 = req_with_param("ver".to_text(), "v2".to_text());
+    assert_eq(refined_path_text(&req_v2, &ver_rule).unwrap(), "v2");
+
+    let req_v3 = req_with_param("ver".to_text(), "v3".to_text());
+    assert(refined_path_text(&req_v3, &ver_rule) is Result.Err(ExtractRejection.InvalidParam { .. }));
+
+    let slug_rule = slug("post".to_text());
+    let req_slug_ok = req_with_param("post".to_text(), "verum-101-intro".to_text());
+    assert_eq(refined_path_text(&req_slug_ok, &slug_rule).unwrap(), "verum-101-intro");
+
+    let req_slug_bad = req_with_param("post".to_text(), "bad/slug!".to_text());
+    assert(refined_path_text(&req_slug_bad, &slug_rule) is Result.Err(ExtractRejection.InvalidParam { .. }));
+
+    let req_slug_empty = req_with_param("post".to_text(), "".to_text());
+    assert(refined_path_text(&req_slug_empty, &slug_rule) is Result.Err(ExtractRejection.InvalidParam { .. }));
+}

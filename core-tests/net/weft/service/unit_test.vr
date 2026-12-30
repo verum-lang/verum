@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/net/weft/service/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.service` & `core.net.weft.timeout`:
+//   * ServiceBuilder.new / .build() and Identity.new() / Layer.wrap
+//   * TimeoutLayer.ms / .secs / .new wrapping a Handler
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.Duration;
+mount core.net.http.{Response, StatusCode};
+mount core.net.weft.handler.{WeftRequest, Handler};
+mount core.net.weft.error.WeftError;
+mount core.net.weft.service.{ServiceBuilder, Identity, Layer};
+mount core.net.weft.timeout.TimeoutLayer;
+
+type PingHandler is { code: Int };
+
+implement Send for PingHandler {}
+implement Sync for PingHandler {}
+
+implement Handler for PingHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(Response.new(StatusCode.new(self.code)))
+    }
+}
+
+@test
+fn test_service_builder_identity_and_timeout_layer() {
+    let built = ServiceBuilder.new(PingHandler { code: 201 }).build();
+    assert_eq(built.code, 201);
+
+    let id = Identity.new();
+    let wrapped = id.wrap(built);
+    assert_eq(wrapped.code, 201);
+
+    let t_ms = TimeoutLayer.ms(250);
+    let _t_secs = TimeoutLayer.secs(5);
+    let _t_dur = TimeoutLayer.new(Duration.from_millis(50));
+    let _timed = t_ms.wrap(wrapped);
+}

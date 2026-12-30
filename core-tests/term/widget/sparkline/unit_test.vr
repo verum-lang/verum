@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/term/widget/sparkline/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.sparkline`:
+//   * Sparkline.new / empty, max, direction, bar_set, Widget.render
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.Widget;
+mount core.term.widget.sparkline.{Sparkline, SparkDirection, BarSet};
+
+@test
+fn test_sparkline_render_directions_and_bar_sets() {
+    let sp = Sparkline.new(List.from([0.0, 2.0, 4.0, 8.0, 6.0]))
+        .max(8.0)
+        .direction(SparkDirection.LeftToRight)
+        .bar_set(BarSet.Full);
+    let mut buf = Buffer.new(10, 2);
+    sp.render(Rect.new(0, 0, 10, 2), &mut buf);
+    assert_eq(buf.to_lines().len(), 2);
+
+    let sp_rtl = Sparkline.empty()
+        .data(List.from([1.0, 3.0, 5.0]))
+        .direction(SparkDirection.RightToLeft)
+        .bar_set(BarSet.Half);
+    let mut buf2 = Buffer.new(6, 1);
+    sp_rtl.render(Rect.new(0, 0, 6, 1), &mut buf2);
+    assert_eq(buf2.to_lines().len(), 1);
+}

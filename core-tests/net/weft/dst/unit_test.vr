@@ -1,0 +1,50 @@
+// =============================================================================
+// core-tests/net/weft/dst/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.dst`:
+//   * TestClock seeded start, advance, shared clone observation, as_instant
+//   * SeededRng bit-exact deterministic replay across identical seeds
+//   * SimNetworkConfig default, chaos, and fault-injection builders
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.Duration;
+mount core.net.weft.dst.{TestClock, SeededRng, SimNetworkConfig};
+
+@test
+fn test_clock_advance_and_shared_clone() {
+    let c1 = TestClock.seeded(42_u64);
+    let c2 = c1.clone();
+    assert_eq(c1.now_ns(), 0);
+
+    c1.advance(Duration.from_millis(25));
+    assert_eq(c1.now_ns(), 25_000_000);
+    assert_eq(c2.now_ns(), 25_000_000);
+
+    let inst = c1.as_instant();
+    let _ = inst;
+}
+
+@test
+fn test_seeded_rng_determinism_and_sim_network_config() {
+    let r1 = SeededRng.new(0x1234_5678_u64);
+    let r2 = SeededRng.new(0x1234_5678_u64);
+    let mut i = 0;
+    while i < 8 {
+        assert_eq(r1.next_u64(), r2.next_u64());
+        i = i + 1;
+    }
+    assert_eq(r1.next_u32(), r2.next_u32());
+    let b1 = r1.next_bounded(100);
+    let b2 = r2.next_bounded(100);
+    assert_eq(b1, b2);
+    assert(b1 >= 0 && b1 < 100);
+    assert_eq(r1.flip(), r2.flip());
+
+    let def_cfg = SimNetworkConfig.default();
+    let chaos_cfg = SimNetworkConfig.chaos()
+        .with_packet_loss_permille(50)
+        .with_mean_latency_us(2000)
+        .with_reorder_permille(10);
+    let _ = (def_cfg, chaos_cfg);
+}

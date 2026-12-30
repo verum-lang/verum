@@ -1,0 +1,36 @@
+// =============================================================================
+// core-tests/term/widget/scrollbar/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.scrollbar`:
+//   * ScrollbarState navigation (new, position, next, previous, first, last)
+//   * Scrollbar.vertical() & horizontal() StatefulWidget.render into Buffer
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.StatefulWidget;
+mount core.term.widget.scrollbar.{Scrollbar, ScrollbarOrientation, ScrollbarState};
+
+@test
+fn test_scrollbar_state_navigation_and_render() {
+    let mut st = ScrollbarState.new(100, 20);
+    st.next();
+    st.position(15);
+    st.previous();
+    st.last();
+    st.first();
+
+    let vbar = Scrollbar.vertical();
+    let mut buf_v = Buffer.new(2, 10);
+    vbar.render(Rect.new(0, 0, 2, 10), &mut buf_v, &mut st);
+    assert_eq(buf_v.to_lines().len(), 10);
+
+    let hbar = Scrollbar.horizontal();
+    let mut buf_h = Buffer.new(12, 1);
+    hbar.render(Rect.new(0, 0, 12, 1), &mut buf_h, &mut st);
+    assert_eq(buf_h.to_lines().len(), 1);
+
+    assert(ScrollbarOrientation.Vertical is ScrollbarOrientation.Vertical);
+    assert(ScrollbarOrientation.Horizontal is ScrollbarOrientation.Horizontal);
+}

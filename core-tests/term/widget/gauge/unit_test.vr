@@ -1,0 +1,30 @@
+// =============================================================================
+// core-tests/term/widget/gauge/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.gauge`:
+//   * TermGauge.new, percent, ratio, label_text, use_unicode, Widget.render
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.Widget;
+mount core.term.widget.gauge.TermGauge;
+
+@test
+fn test_term_gauge_render_percent_and_label() {
+    let g = TermGauge.new()
+        .percent(50)
+        .label_text("50%".to_text())
+        .use_unicode(true);
+    let mut buf = Buffer.new(20, 1);
+    g.render(Rect.new(0, 0, 20, 1), &mut buf);
+    let rows = buf.to_lines();
+    assert_eq(rows.len(), 1);
+    assert(rows[0].contains("50%"));
+
+    let g2 = TermGauge.new().ratio(0.25).use_unicode(false);
+    let mut buf2 = Buffer.new(16, 1);
+    g2.render(Rect.new(0, 0, 16, 1), &mut buf2);
+    assert_eq(buf2.to_lines().len(), 1);
+}

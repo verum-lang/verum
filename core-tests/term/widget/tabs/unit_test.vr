@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/term/widget/tabs/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.tabs`:
+//   * Tabs.new, select, divider, padding, Widget.render into Buffer
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.protocol.Widget;
+mount core.term.widget.tabs.Tabs;
+
+@test
+fn test_tabs_selection_divider_and_render() {
+    let tabs = Tabs.new(List.from(["Overview".to_text(), "Logs".to_text(), "Metrics".to_text()]))
+        .select(1)
+        .divider(" | ".to_text())
+        .padding(1, 1);
+    let mut buf = Buffer.new(40, 1);
+    tabs.render(Rect.new(0, 0, 40, 1), &mut buf);
+    let rows = buf.to_lines();
+    assert(rows[0].contains("Overview"));
+    assert(rows[0].contains("Logs"));
+    assert(rows[0].contains("Metrics"));
+}

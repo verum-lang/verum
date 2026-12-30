@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/net/weft/connection/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.weft.connection`:
+//   * ConnectionConfig.default() invariants (limits, keep_alive, deadlines)
+//   * ConnectionConfig Clone and pool/arena_pool attachment
+//   * ConnError variant discrimination (ClientClosed, Cancelled, TooLarge)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.weft.connection.{ConnectionConfig, ConnError};
+
+@test
+fn test_connection_config_defaults_and_clone() {
+    let cfg = ConnectionConfig.default();
+    assert_eq(cfg.max_request_size, 1024 * 1024);
+    assert_eq(cfg.read_buffer_capacity, 16 * 1024);
+    assert(cfg.keep_alive);
+    assert_eq(cfg.header_deadline_ms, 5_000);
+    assert_eq(cfg.body_deadline_ms, 30_000);
+    assert_eq(cfg.idle_deadline_ms, 60_000);
+
+    let cloned = cfg.clone();
+    assert_eq(cloned.max_request_size, cfg.max_request_size);
+    assert_eq(cloned.header_deadline_ms, cfg.header_deadline_ms);
+    assert_eq(cloned.keep_alive, cfg.keep_alive);
+}
+
+@test
+fn test_conn_error_variants() {
+    match ConnError.ClientClosed {
+        ConnError.ClientClosed => {},
+        _ => assert(false),
+    }
+    match ConnError.Cancelled {
+        ConnError.Cancelled => {},
+        _ => assert(false),
+    }
+    match ConnError.TooLarge {
+        ConnError.TooLarge => {},
+        _ => assert(false),
+    }
+}

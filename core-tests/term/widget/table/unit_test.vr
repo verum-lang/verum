@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/term/widget/table/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.widget.table`:
+//   * TableCell.raw / styled, TableRow.new / height / bottom_margin
+//   * TableState.new / with_selected, HighlightSpacing variants
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.Style;
+mount core.term.widget.table.{TableCell, TableRow, TableState, HighlightSpacing};
+
+@test
+fn test_table_cells_rows_and_state() {
+    let _c1 = TableCell.raw("svc".to_text());
+    let _c2 = TableCell.styled("ok".to_text(), Style.new().bold());
+
+    let _row = TableRow.new(List.from(["api".to_text(), "200".to_text()]))
+        .height(2)
+        .bottom_margin(1);
+
+    let s0 = TableState.new();
+    let s1 = TableState.with_selected(2);
+    let _ = (s0, s1);
+
+    assert(HighlightSpacing.Always is HighlightSpacing.Always);
+    assert(HighlightSpacing.WhenSelected is HighlightSpacing.WhenSelected);
+    assert(HighlightSpacing.Never is HighlightSpacing.Never);
+}
