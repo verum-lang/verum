@@ -131,6 +131,7 @@ type JitEntryFn = unsafe extern "C" fn(
     out_val: *mut i64,
     deopt_pc: *mut u32,
     views: *const JitArrayView,
+    retired: *mut u64,
 ) -> u32;
 
 impl CompiledScalarRegion {
@@ -213,6 +214,7 @@ impl CompiledScalarRegion {
             args,
             &[],
             fuel,
+            &mut 0,
         )
     }
 
@@ -230,6 +232,7 @@ impl CompiledScalarRegion {
             args,
             views,
             fuel,
+            &mut 0,
         )
     }
 }
@@ -245,6 +248,7 @@ fn execute_native_entry(
     args: &[i64],
     views: &[JitArrayView],
     fuel: u64,
+    retired: &mut u64,
 ) -> Result<NativeExit, InterpreterError> {
     if args.len() != param_count {
         return Err(InterpreterError::InvalidOperand {
@@ -255,6 +259,7 @@ fn execute_native_entry(
         });
     }
     let reg_count = usize::from(register_count).max(args.len()).max(1);
+    let retired_ptr = std::ptr::from_mut(retired);
     let mut rem_fuel = fuel;
     let mut out_val: i64 = 0;
     let mut deopt_pc: u32 = 0;
@@ -274,7 +279,9 @@ fn execute_native_entry(
         // `JitEntryFn`, `buf` holds `reg_count` i64 slots covering every verified register,
         // and `views_ptr` covers every verified `view_idx` in the region.
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
-        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc, views_ptr) }
+        // SAFETY: the additional output uniquely borrows a live u64 for
+        // this call. Unmetered code ignores it and may use X5 as scratch.
+        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc, views_ptr, retired_ptr) }
     };
     #[cfg(not(target_arch = "aarch64"))]
     let run_slice = |_buf: &mut [i64],
@@ -282,7 +289,7 @@ fn execute_native_entry(
                      _out_val: &mut i64,
                      _deopt_pc: &mut u32|
      -> u32 {
-        let _ = (entry_ptr, views_ptr);
+        let _ = (entry_ptr, views_ptr, retired_ptr);
         unreachable!("native JIT code is only mapped on aarch64");
     };
 
@@ -453,6 +460,7 @@ impl CompiledEntry {
             args,
             &[],
             fuel,
+            &mut 0,
         )
     }
 
@@ -469,6 +477,7 @@ impl CompiledEntry {
             args,
             views,
             fuel,
+            &mut 0,
         )
     }
 }
@@ -486,6 +495,15 @@ enum CompileSlotOutcome {
     Rejected,
 }
 
+/// Completed native transitions from the live VM, per image. Compiling a
+/// function, invoking a standalone entry or declining a view counts neither.
+/// A native-to-native call belongs to its outer frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFrameExits {
+    pub returned: u64,
+    pub deoptimized: u64,
+}
+
 /// Per-image W^X code cache owned by [`InterpreterState`] when opted into
 /// `JitPolicy::AllowNative`.
 ///
@@ -498,6 +516,8 @@ pub struct JitCache {
     verified_functions: usize,
     arena: ExecCodeArena,
     slots: List<JitSlot>,
+    exits: LiveFrameExits,
+    metered: Option<bool>,
 }
 
 impl JitCache {
@@ -511,6 +531,21 @@ impl JitCache {
             verified_functions,
             arena: ExecCodeArena::new(),
             slots,
+            exits: LiveFrameExits::default(),
+            metered: None,
+        }
+    }
+
+    fn select_metering(&mut self, metered: bool) {
+        if let Some(previous) = self.metered.replace(metered)
+            && previous != metered
+        {
+            // Entry points and direct callee links belong to the same arena.
+            // No native frame is active while the dispatcher holds this cache.
+            for slot in self.slots.iter_mut() {
+                *slot = JitSlot::Unseen;
+            }
+            self.arena = ExecCodeArena::new();
         }
     }
 
@@ -527,6 +562,10 @@ impl JitCache {
 
     pub fn arena_code_bytes(&self) -> usize {
         self.arena.total_code_bytes()
+    }
+
+    pub fn live_frame_exits(&self) -> LiveFrameExits {
+        self.exits
     }
 
     pub fn arena_mapped_bytes(&self) -> usize {
@@ -611,12 +650,21 @@ impl JitCache {
             return CompileSlotOutcome::Rejected;
         }
         self.slots[idx] = JitSlot::Compiling;
+        let metered = *self.metered.get_or_insert(false);
         let verified = verify_scalar_region_with_callees(
             module,
             func_id,
             &module.typed_facts,
             depth == 0,
-            &mut |callee_id| self.compile_callee(module, callee_id, depth + 1),
+            &mut |callee_id| {
+                if metered {
+                    // A failing native call would resume at the caller's Call
+                    // and replay the child's steps. Keep separate VM frames.
+                    CalleeResolution::Unavailable
+                } else {
+                    self.compile_callee(module, callee_id, depth + 1)
+                }
+            },
         );
         let region = match verified {
             Ok(r) => r,
@@ -632,7 +680,7 @@ impl JitCache {
             }
         };
 
-        let emitted = emit_aarch64(&region);
+        let emitted = aarch64::emit_region(&region, metered);
         let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
             self.slots[idx] = JitSlot::Rejected;
             return CompileSlotOutcome::Rejected;
@@ -689,6 +737,9 @@ impl JitCache {
 pub(crate) enum LiveJitStep {
     /// Function not eligible or argument unboxing bailed — proceed with Tier-0.
     Skipped,
+    /// Guard failed before the first instruction. Its budget and poll
+    /// already belong to the pending Tier-0 operation.
+    EntryGuard,
     /// Native execution completed the function and produced its return `Value`.
     ReturnedValue(Value),
     /// Native execution exited early (`FuelExhausted`, `DivisionByZero`, or
@@ -754,6 +805,9 @@ pub(crate) fn try_execute_live_frame(
     };
 
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
+        let poll = crate::interpreter::dispatch_table::live_jit_poll_window(state);
+        let metered = max_instructions != 0 || poll.is_some();
+        cache.select_metering(metered);
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
             return Ok(LiveJitStep::Skipped);
         };
@@ -787,28 +841,34 @@ pub(crate) fn try_execute_live_frame(
         } else {
             10_000_000
         };
-        if max_instructions > 0 {
-            let remaining = max_instructions.saturating_sub(state.global_instruction_count);
-            let seg = entry.max_segment_steps.max(1);
-            if !entry.has_backedge() {
-                // Straight-line region (including transitive native BLR callees):
-                // only enter native code when the remaining instruction budget
-                // strictly covers the worst-case transitive step count.
-                if remaining < seg {
-                    return Ok(LiveJitStep::Skipped);
-                }
+        let before = state.global_instruction_count.saturating_sub(1);
+        if metered {
+            // Each paid backedge permits one more segment. Even with zero
+            // fuel the first segment may execute through its final branch.
+            let available = if max_instructions == 0 {
+                u64::MAX
             } else {
-                // Looping region: leave at least one full worst-case segment
-                // headroom so native execution can never overshoot `max_instructions`
-                // before deopting cleanly back to exact Tier-0 counting.
-                let safe_backedges = (remaining / seg).saturating_sub(1);
-                if safe_backedges == 0 {
-                    return Ok(LiveJitStep::Skipped);
-                }
-                fuel = fuel.min(safe_backedges);
+                max_instructions.saturating_sub(before)
+            }.min(poll.unwrap_or(u64::MAX));
+            let segments = available / entry.max_segment_steps;
+            if segments == 0 {
+                return Ok(LiveJitStep::Skipped);
             }
+            fuel = fuel.min(segments - 1);
         }
 
+        let mut retired = 0;
+        let mut run = |args: &[i64]| {
+            execute_native_entry(
+                entry.entry_ptr,
+                param_reps.len(),
+                entry.register_count,
+                args,
+                active_views,
+                fuel,
+                &mut retired,
+            )
+        };
         let exit = if param_reps.len() <= STACK_ARG_WINDOW {
             let mut stack_args = [0i64; STACK_ARG_WINDOW];
             for (idx, &rep) in param_reps.iter().enumerate() {
@@ -822,7 +882,7 @@ pub(crate) fn try_execute_live_frame(
                 };
                 stack_args[idx] = raw;
             }
-            entry.execute_with_views(&stack_args[..param_reps.len()], active_views, fuel)?
+            run(&stack_args[..param_reps.len()])?
         } else {
             let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
             for (idx, &rep) in param_reps.iter().enumerate() {
@@ -836,51 +896,41 @@ pub(crate) fn try_execute_live_frame(
                 };
                 heap_args.push(raw);
             }
-            entry.execute_with_views(heap_args.as_slice(), active_views, fuel)?
+            run(heap_args.as_slice())?
         };
 
+        if metered {
+            if retired == 0 && matches!(
+                &exit,
+                NativeExit::DeoptToTier0 { vbc_pc: 0, .. }
+                    | NativeExit::DivisionByZero { vbc_pc: 0, .. }
+            ) {
+                // No native effects or writes. Keep the original parameter
+                // carriers, first-step charge and any completed poll.
+                return Ok(LiveJitStep::EntryGuard);
+            }
+            // Undo the speculative first charge. A deopt resumes before the
+            // unexecuted command. An exhausted backedge resumes at its target.
+            state.global_instruction_count = before + retired;
+        } else {
+            let consumed = match &exit {
+                NativeExit::Returned { remaining_fuel, .. }
+                | NativeExit::DeoptToTier0 { remaining_fuel, .. } => {
+                    fuel.saturating_sub(*remaining_fuel)
+                }
+                NativeExit::FuelExhausted { .. } => fuel,
+                NativeExit::DivisionByZero { .. } => 0,
+            };
+            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+        }
         match exit {
-            NativeExit::Returned {
-                value,
-                remaining_fuel,
-            } => {
-                state.global_instruction_count = state
-                    .global_instruction_count
-                    .saturating_add(fuel.saturating_sub(remaining_fuel));
+            NativeExit::Returned { value, .. } => {
                 let boxed = box_return_value(value, entry)?;
                 Ok(LiveJitStep::ReturnedValue(boxed))
             }
-            NativeExit::DeoptToTier0 {
-                vbc_pc,
-                regs,
-                remaining_fuel,
-            } => {
-                state.global_instruction_count = state
-                    .global_instruction_count
-                    .saturating_add(fuel.saturating_sub(remaining_fuel));
-                materialize_live_regs(
-                    state,
-                    reg_base,
-                    frame_reg_count,
-                    &regs,
-                    entry.slot_kinds_at_pc(vbc_pc),
-                )?;
-                state.call_stack.set_pc(vbc_pc);
-                Ok(LiveJitStep::Deopted)
-            }
-            NativeExit::FuelExhausted { vbc_pc, regs } => {
-                state.global_instruction_count = state.global_instruction_count.saturating_add(fuel);
-                materialize_live_regs(
-                    state,
-                    reg_base,
-                    frame_reg_count,
-                    &regs,
-                    entry.slot_kinds_at_pc(vbc_pc),
-                )?;
-                state.call_stack.set_pc(vbc_pc);
-                Ok(LiveJitStep::Deopted)
-            }
-            NativeExit::DivisionByZero { vbc_pc, regs } => {
+            NativeExit::DeoptToTier0 { vbc_pc, regs, .. }
+            | NativeExit::FuelExhausted { vbc_pc, regs }
+            | NativeExit::DivisionByZero { vbc_pc, regs } => {
                 materialize_live_regs(
                     state,
                     reg_base,
@@ -894,6 +944,17 @@ pub(crate) fn try_execute_live_frame(
         }
     })();
 
+    // Account once per completed transition, outside the native loop and
+    // only after boxing or register materialization succeeded.
+    match &step_result {
+        Ok(LiveJitStep::ReturnedValue(_)) => {
+            cache.exits.returned = cache.exits.returned.saturating_add(1);
+        }
+        Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard) => {
+            cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
+        }
+        Ok(LiveJitStep::Skipped) | Err(_) => {}
+    }
     state.baseline_jit = Some(cache);
     step_result
 }

@@ -16,7 +16,7 @@ use crate::instruction::{
 use crate::module::{Constant, FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, TypedFactsError, ValueRep};
 use crate::types::{TypeId, TypeRef};
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Set, Text};
 
 /// Maximum VBC register window admitted by the compact baseline emitter.
 /// Keeps every scaled 64-bit load/store offset (`reg * 8 <= 2040`) inside
@@ -431,6 +431,17 @@ pub fn verify_scalar_region(
     })
 }
 
+fn branch_target(instr: &Instruction, next_pc: u32) -> Option<i64> {
+    let offset = match instr {
+        Instruction::Jmp { offset }
+        | Instruction::JmpIf { offset, .. }
+        | Instruction::JmpNot { offset, .. }
+        | Instruction::JmpCmp { offset, .. } => *offset,
+        _ => return None,
+    };
+    Some(i64::from(next_pc) + i64::from(offset))
+}
+
 /// Verify `func_id` in `module` against `facts`, optionally resolving direct
 /// pure-scalar callees into pinned native entry points via `resolve_callee`.
 /// When `allow_entry_cold_deopt` is true, a `() -> ()` entry function containing
@@ -540,6 +551,11 @@ pub fn verify_scalar_region_with_callees(
     let mut pc_to_index: Map<u32, usize> = Map::new();
     let mut has_calls = false;
     let mut has_deopt_ops = false;
+    // Only an impure, parameterless Unit entry needs a loop before deopt.
+    // Before its first reachable backward edge all paths run strictly forward.
+    let mut forward_targets = allow_cold_deopt.then(Set::<i64>::new);
+    let mut falls_through = true;
+    let mut depth_cutoff = None;
     let mut offset = 0usize;
     let reg_limit = desc.register_count;
     let check_reg = |pc: u32, r: crate::instruction::Reg| -> Result<(), JitRejectReason> {
@@ -773,6 +789,10 @@ pub fn verify_scalar_region_with_callees(
                     }
                     CalleeResolution::DepthExceeded => {
                         if allow_cold_deopt {
+                            depth_cutoff = Some(JitRejectReason::CalleeDepthExceeded {
+                                pc,
+                                callee: callee_id,
+                            });
                             deopt_to_tier0 = true;
                             has_deopt_ops = true;
                         } else {
@@ -830,6 +850,26 @@ pub fn verify_scalar_region_with_callees(
             }
         }
 
+        if let Some(targets) = &mut forward_targets {
+            // Consume the incoming edge even if this PC is also a fallthrough.
+            let reached = targets.remove(&i64::from(pc)) || falls_through;
+            let continues = reached && !deopt_to_tier0;
+            falls_through = continues
+                && !matches!(instr, Instruction::Jmp { .. } | Instruction::Ret { .. } | Instruction::RetV);
+            if continues && let Some(target) = branch_target(&instr, next_pc) {
+                if target <= i64::from(pc) {
+                    // Passes 2 and 3 still check boundaries, types and exits.
+                    forward_targets = None;
+                } else {
+                    targets.insert(target);
+                }
+            } else if !falls_through && targets.is_empty() {
+                // No native successor. Avoid resolving dead callees or allocating
+                // the per-PC register matrix. Depth cutoffs stay retryable.
+                return Err(depth_cutoff.unwrap_or(JitRejectReason::NotPureNoAlloc(func_id)));
+            }
+        }
+
         let idx = instructions.len();
         pc_to_index.insert(pc, idx);
         instructions.push(VerifiedInstruction {
@@ -850,15 +890,7 @@ pub fn verify_scalar_region_with_callees(
         if item.deopt_to_tier0 {
             continue;
         }
-        let offset_opt = match &item.instr {
-            Instruction::Jmp { offset }
-            | Instruction::JmpIf { offset, .. }
-            | Instruction::JmpNot { offset, .. }
-            | Instruction::JmpCmp { offset, .. } => Some(*offset),
-            _ => None,
-        };
-        if let Some(rel) = offset_opt {
-            let target = item.next_pc as i64 + rel as i64;
+        if let Some(target) = branch_target(&item.instr, item.next_pc) {
             if target < 0 || target > u32::MAX as i64 {
                 return Err(JitRejectReason::InvalidBranchTarget {
                     pc: item.pc,
@@ -883,6 +915,7 @@ pub fn verify_scalar_region_with_callees(
     if !fact.pure_no_alloc && !has_views {
         if !allow_cold_deopt
             || !has_backedge
+            || forward_targets.is_some()
             || !has_deopt_ops
             || instructions.first().is_none_or(|i| i.deopt_to_tier0)
         {

@@ -62,6 +62,8 @@ const X1: u32 = 1;
 const X2: u32 = 2;
 const X3: u32 = 3;
 const X4: u32 = 4; // views: *const JitArrayView (copied to X24 when has_views)
+const X5: u32 = 5; // retired-step output pointer in metered entries
+const X6: u32 = 6; // exact retirement accumulator, reserved only in call-free metered code
 const X9: u32 = 9; // scratch D (caller-saved)
 const X10: u32 = 10; // scratch A
 const X11: u32 = 11; // scratch B
@@ -948,7 +950,22 @@ fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
 
 /// Emit AArch64 native machine code and exact VBC-to-native PC map for `region`.
 pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
-    if is_fast_leaf_eligible(region) {
+    emit_region(region, false)
+}
+
+// ADD without S preserves NZCV for fused conditional branches.
+fn retire(asm: &mut AArch64Assembler, mut steps: usize) {
+    while steps != 0 {
+        let part = steps.min(4095);
+        asm.emit_add_imm(X6, X6, part as u32);
+        steps -= part;
+    }
+}
+
+pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedAArch64 {
+    // X5 and X6 are caller-saved. A metered child uses a fresh VM frame.
+    assert!(!metered || !region.has_calls);
+    if !metered && is_fast_leaf_eligible(region) {
         return emit_aarch64_fast_leaf(region);
     }
 
@@ -992,9 +1009,20 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
     let mut patches: List<Patch> = List::new();
     let mut epilogue_patches: List<EpiloguePatch> = List::new();
     let mut deopt_stubs: List<DeoptStub> = List::new();
+    let mut segment = 0;
+    let mut unpaid_prefix = List::new();
+    if metered {
+        asm.emit_movz_x(X6, 0, 0);
+    }
 
     for (idx, item) in region.instructions.iter().enumerate() {
         if is_target[idx] {
+            // Only the fallthrough path owes these steps. Branches jump
+            // directly to the label recorded below, after this addition.
+            if metered {
+                retire(&mut asm, idx - segment);
+                segment = idx;
+            }
             cache.clear();
             fused_branch = None;
         }
@@ -1003,6 +1031,18 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
             vbc_pc: item.pc,
             native_offset: asm.byte_pos(),
         });
+
+        if metered {
+            // A guard leaves the failing instruction to Tier 0. An actual
+            // branch (including an exhausted backedge) retires the branch.
+            unpaid_prefix.push(idx - segment);
+            if item.branch_target.is_some()
+                || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV)
+            {
+                retire(&mut asm, idx + 1 - segment);
+                segment = idx + 1;
+            }
+        }
 
         if item.deopt_to_tier0 {
             let b_idx = asm.pos();
@@ -1630,6 +1670,9 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 if track_fuel {
                     asm.emit_str_x(X23, X20, 0);
                 }
+                if metered {
+                    asm.emit_str_x(X6, X5, 0);
+                }
                 asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
                 if is_leaf {
                     asm.emit_ret();
@@ -1645,6 +1688,9 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 if track_fuel {
                     asm.emit_str_x(X23, X20, 0);
                 }
+                if metered {
+                    asm.emit_str_x(X6, X5, 0);
+                }
                 asm.emit_movz_x(X0, STATUS_NORMAL_RETURN as u16, 0);
                 if is_leaf {
                     asm.emit_ret();
@@ -1659,6 +1705,10 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
     }
 
     // Fall-off-end safety return (0).
+    if metered {
+        retire(&mut asm, region.instructions.len() - segment);
+        asm.emit_str_x(X6, X5, 0);
+    }
     asm.emit_movz_x(X10, 0, 0);
     asm.emit_str_x(X10, out_reg, 0);
     if track_fuel {
@@ -1685,6 +1735,13 @@ pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
         asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind);
         if track_fuel {
             asm.emit_str_x(X23, X20, 0);
+        }
+        if metered {
+            if stub.status != STATUS_FUEL_EXHAUSTED {
+                let idx = *region.pc_to_index.get(&stub.vbc_pc).expect("verified exit PC");
+                retire(&mut asm, unpaid_prefix[idx]);
+            }
+            asm.emit_str_x(X6, X5, 0);
         }
         asm.emit_mov_i64(X10, i64::from(stub.vbc_pc));
         asm.emit_str_w(X10, deopt_reg);

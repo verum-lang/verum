@@ -1578,6 +1578,16 @@ static SCALAR_START: [bool; 256] = {
 /// The mask also bounds speculative runs between cancellation and deadline polls.
 const POLL_MASK: u64 = 0xff;
 
+/// The first instruction is already charged. Reserve only steps strictly
+/// before the next observable poll. The caller may have just polled.
+pub(crate) fn live_jit_poll_window(state: &InterpreterState) -> Option<u64> {
+    (state.config.cancel_flag.is_some()
+        || state.dispatch_deadline.is_some()
+        || state.config.timeout_ms != 0
+        || state.safepoint_next_threshold != 0)
+        .then(|| POLL_MASK + 1 - (state.global_instruction_count & POLL_MASK))
+}
+
 /// The last check before a bounded, callback-free region publishes its
 /// first write. All newly charged instructions are in (count, end].
 /// An active collection policy forces ordinary polls for any region that
@@ -1751,7 +1761,8 @@ fn dispatch_until_return_inner(
                                 max_instructions,
                                 timeout_deadline,
                             )? {
-                                crate::jit::LiveJitStep::Skipped => {}
+                                crate::jit::LiveJitStep::Skipped
+                                | crate::jit::LiveJitStep::EntryGuard => {}
                                 crate::jit::LiveJitStep::Deopted => continue 'step,
                                 crate::jit::LiveJitStep::ReturnedValue(val) => {
                                     let result = do_return(state, val);

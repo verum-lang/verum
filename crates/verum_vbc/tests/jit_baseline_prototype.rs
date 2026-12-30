@@ -1095,6 +1095,7 @@ fn flow_sensitive_verifier_allows_disjoint_temp_reuse_and_rejects_mismatched_rea
     assert_eq!(f64::from_bits(value as u64), 5.0);
 }
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1182,6 +1183,7 @@ fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
     assert!(big_cache.arena_mapped_bytes() <= 128 * 1024);
 }
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn jit_cache_depth_cutoff_does_not_poison_deeper_callees() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1339,6 +1341,7 @@ fn live_interpreter_max_instructions_budget_parity_with_baseline_jit() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1428,6 +1431,7 @@ fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     assert!(matches!(exit, NativeExit::DeoptToTier0 { .. }));
 }
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn fast_leaf_register_abi_and_cmp_branch_fusion_match_tier0() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1607,6 +1611,19 @@ fn list_ref_type(elem: verum_vbc::types::TypeId, mutable: bool) -> verum_vbc::ty
     }
 }
 
+const NATIVE_LIST_HOST: bool =
+    cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")));
+
+// A compiled entry can still decline the receiver, deopt before its first
+// store or return via native code. Compare outcomes on every host, including
+// the portable fallback on targets without a baseline emitter.
+fn expected_frame_exits(deopt: bool) -> verum_vbc::jit::LiveFrameExits {
+    verum_vbc::jit::LiveFrameExits {
+        returned: u64::from(NATIVE_LIST_HOST && !deopt),
+        deoptimized: u64::from(NATIVE_LIST_HOST && deopt),
+    }
+}
+
 #[test]
 fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1687,12 +1704,17 @@ fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt
 
     // Must compile into native baseline JIT with 2 verified ArrayView params.
     let mut probe_cache = JitCache::new(&m, 1);
-    let entry = probe_cache
-        .get_or_compile(&m, FunctionId(0))
-        .expect("saxpy_and_l1 with &mut List<Float> + &List<Float> must compile");
-    assert_eq!(entry.view_params().len(), 2);
-    assert!(entry.view_params()[0].writable);
-    assert!(!entry.view_params()[1].writable);
+    if NATIVE_LIST_HOST {
+        let entry = probe_cache
+            .get_or_compile(&m, FunctionId(0))
+            .expect("saxpy_and_l1 with &mut List<Float> + &List<Float> must compile");
+        assert_eq!(entry.view_params().len(), 2);
+        assert!(entry.view_params()[0].writable);
+        assert!(!entry.view_params()[1].writable);
+    } else {
+        assert!(probe_cache.get_or_compile(&m, FunctionId(0)).is_none());
+    }
+    assert_eq!(probe_cache.live_frame_exits(), Default::default());
 
     // 1. Exact bit-for-bit parity with Tier-0 on 128 floats (positive, negative, -0.0).
     let dst_vals: Vec<Value> = (0..128)
@@ -1707,6 +1729,7 @@ fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt
         let mut cfg = InterpreterConfig::default();
         cfg.jit_policy = policy;
         cfg.max_instructions = max_instr;
+        cfg.timeout_ms = 0;
         cfg.count_instructions = false;
         let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
         image.prepare_dispatch();
@@ -1714,21 +1737,15 @@ fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt
         let dl = alloc_test_list(&mut vm, d);
         let sl = alloc_test_list(&mut vm, s);
         let res = vm.execute_function_with_args(FunctionId(0), &[dl, sl, alpha]);
-        let compiled_bytes = vm
-            .state
-            .baseline_jit()
-            .map_or(0, |c| c.arena_code_bytes());
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
         let mutated = read_test_list(dl);
-        (res, mutated, compiled_bytes)
+        (res, mutated, exits, vm.state.global_instruction_count)
     };
 
-    let (t0_res, t0_dst, _) = run_once(JitPolicy::Disabled, &dst_vals, &src_vals, 0);
-    let (jit_res, jit_dst, compiled_bytes) =
-        run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, 0);
-    assert!(
-        compiled_bytes > 0,
-        "saxpy_and_l1 must actually compile and enter native baseline JIT"
-    );
+    let (t0_res, t0_dst, t0_exits, _) = run_once(JitPolicy::Disabled, &dst_vals, &src_vals, 0);
+    let (jit_res, jit_dst, exits, _) = run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, 0);
+    assert_eq!(t0_exits, Default::default());
+    assert_eq!(exits, expected_frame_exits(false));
     let t0_bits = t0_res.unwrap().as_f64().to_bits();
     assert_eq!(jit_res.unwrap().as_f64().to_bits(), t0_bits);
     let expected_acc: f64 = dst_vals
@@ -1745,33 +1762,66 @@ fn checked_float_list_saxpy_and_dot_match_tier0_including_oob_nan_and_fuel_deopt
     // 2. Quiet NaN element deopts cleanly to Tier-0 and preserves NaN result.
     let mut nan_src = src_vals[..8].to_vec();
     nan_src[5] = Value::from_f64(f64::NAN);
-    let (t0_nan, _, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &nan_src, 0);
-    let (jit_nan, _, jit_nan_bytes) =
+    let (t0_nan, _, _, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &nan_src, 0);
+    let (jit_nan, _, jit_nan_exits, _) =
         run_once(JitPolicy::AllowNative, &dst_vals[..8], &nan_src, 0);
-    assert!(jit_nan_bytes > 0);
+    assert_eq!(jit_nan_exits, expected_frame_exits(true));
     assert!(t0_nan.unwrap().as_f64().is_nan());
     assert!(jit_nan.unwrap().as_f64().is_nan());
 
     // 3. Out-of-bounds read (src shorter than dst) deopts at exact GetE PC,
     // raising IndexOutOfBounds while preserving earlier SetE writes [0..4).
-    let (t0_oob, t0_part, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &src_vals[..4], 0);
-    let (jit_oob, jit_part, jit_oob_bytes) =
+    let (t0_oob, t0_part, _, _) = run_once(JitPolicy::Disabled, &dst_vals[..8], &src_vals[..4], 0);
+    let (jit_oob, jit_part, jit_oob_exits, _) =
         run_once(JitPolicy::AllowNative, &dst_vals[..8], &src_vals[..4], 0);
-    assert!(jit_oob_bytes > 0);
+    assert_eq!(jit_oob_exits, expected_frame_exits(true));
     assert!(matches!(t0_oob, Err(InterpreterError::IndexOutOfBounds { index: 4, length: 4 })));
     assert!(matches!(jit_oob, Err(InterpreterError::IndexOutOfBounds { index: 4, length: 4 })));
     for (j, t) in jit_part.iter().zip(t0_part.iter()) {
         assert_eq!(j.to_bits(), t.to_bits());
     }
 
-    // 4. Fuel exhaustion deopts cleanly from the native loop backedge into Tier-0
-    // and enforces InstructionLimitExceeded.
-    let (t0_fuel, _, _) = run_once(JitPolicy::Disabled, &dst_vals, &src_vals, 50);
-    let (jit_fuel, _, jit_fuel_bytes) =
-        run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, 50);
-    assert!(jit_fuel_bytes > 0);
-    assert!(matches!(t0_fuel, Err(InterpreterError::InstructionLimitExceeded { .. })));
-    assert!(matches!(jit_fuel, Err(InterpreterError::InstructionLimitExceeded { .. })));
+    // Vary the cutoff on either side of loop-carried writes. Comparing just
+    // the error kind misses an extra SetE performed before resuming Tier 0.
+    for limit in [1, 16, 32, 49, 50, 51, 63, 64, 127, 255, 256, 257, 1024] {
+        let (t0_fuel, t0_prefix, _, t0_count) =
+            run_once(JitPolicy::Disabled, &dst_vals, &src_vals, limit);
+        let (jit_fuel, jit_prefix, exits, jit_count) =
+            run_once(JitPolicy::AllowNative, &dst_vals, &src_vals, limit);
+        assert_eq!(exits.returned, 0);
+        if limit >= 50 {
+            assert_eq!(exits, expected_frame_exits(true), "limit={limit}");
+        }
+        assert_eq!(jit_count, t0_count, "limit={limit}");
+        assert_eq!(jit_prefix.len(), t0_prefix.len());
+        for (idx, (actual, expected)) in jit_prefix.iter().zip(&t0_prefix).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "limit={limit}, idx={idx}");
+        }
+        for result in [t0_fuel, jit_fuel] {
+            assert!(matches!(result, Err(InterpreterError::InstructionLimitExceeded {
+                count, limit: bound,
+            }) if count == t0_count && bound == limit), "limit={limit}: {result:?}");
+        }
+    }
+
+    // Also cover normal metered completion and a guard in a partially
+    // executed block. In both cases the retired count is observable.
+    for length in [4, 8] {
+        let (plain, _, _, count) =
+            run_once(JitPolicy::Disabled, &dst_vals[..8], &src_vals[..length], 512);
+        let (native, _, exits, steps) =
+            run_once(JitPolicy::AllowNative, &dst_vals[..8], &src_vals[..length], 512);
+        assert_eq!(exits, expected_frame_exits(length == 4));
+        assert_eq!(steps, count);
+        if length == 4 {
+            for result in [plain, native] {
+                assert!(matches!(result,
+                    Err(InterpreterError::IndexOutOfBounds { index: 4, length: 4 })));
+            }
+        } else {
+            assert_eq!(plain.unwrap().to_bits(), native.unwrap().to_bits());
+        }
+    }
 }
 
 #[test]
@@ -1849,10 +1899,9 @@ fn checked_int_list_transform_and_48bit_boxing_deopt_match_tier0() {
                 .unwrap()
                 .as_i64();
             if policy == JitPolicy::AllowNative {
-                assert!(
-                    vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
-                    "scale_ints must compile into native baseline JIT"
-                );
+                let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+                let overflow = vals.iter().any(|v| !Value::from_i64(v * factor).is_inline_int());
+                assert_eq!(exits, expected_frame_exits(overflow));
             }
             let after: Vec<i64> = read_test_list(list).into_iter().map(|v| v.as_i64()).collect();
             (out, after)
@@ -1971,11 +2020,12 @@ fn immutable_list_rejects_sete_and_readonly_ref_bails_to_tier0() {
         hdr.epoch,
         Capabilities::READ_ONLY,
     ));
-    let _ = vm.execute_function_with_args(FunctionId(0), &[ro_ref]);
-    assert!(
-        vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
-        "mut_write must compile so the live CBGR guard is genuinely exercised"
-    );
+    assert!(vm.execute_function_with_args(FunctionId(0), &[ro_ref]).is_err());
+    if NATIVE_LIST_HOST {
+        let cache = vm.state.baseline_jit().unwrap();
+        assert!(cache.arena_code_bytes() > 0);
+        assert_eq!(cache.live_frame_exits(), Default::default());
+    }
     // Read-only ThinRef must NOT have bypassed CBGR via native SetE.
     assert!(
         read_test_list(list)[0].as_i64() == 42,
@@ -2051,6 +2101,8 @@ fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
     let run = |policy: JitPolicy| {
         let mut cfg = InterpreterConfig::default();
         cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
         cfg.count_instructions = false;
         let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
         image.prepare_dispatch();
@@ -2063,10 +2115,8 @@ fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
             .as_f64()
             .to_bits();
         if policy == JitPolicy::AllowNative {
-            assert!(
-                vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
-                "real-compiler saxpy_step must execute through baseline JIT"
-            );
+            let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+            assert_eq!(exits, expected_frame_exits(false));
         }
         let mutated: Vec<u64> = read_test_list(dl).into_iter().map(|v| v.to_bits()).collect();
         (out, mutated)
