@@ -640,3 +640,87 @@ fn value_as_byte_slice_rejects_non_byte_slice_values() {
     let small = Value::from_small_string("abc").unwrap();
     assert!(value_as_byte_slice(&small).is_none());
 }
+
+#[test]
+fn returned_as_bytes_subslice_keeps_managed_text_or_fat_buffer_as_sole_owner() {
+    use verum_vbc::interpreter::{RootCategory, ShadowMarkFilter};
+    use verum_vbc::value::{Capabilities, FatRef};
+    let mut tls = ShadowMarkFilter::all();
+    for &src in RootCategory::ALL {
+        if src != RootCategory::UserTlsSlots {
+            tls = tls.without(src);
+        }
+    }
+    for bytes in [b"abcdefgh".as_slice(), b"abcdefghi".as_slice()] {
+        for ty in [TypeId::UNIT, TypeId::BYTE_LIST] {
+            let n = bytes.len() as i64;
+            let code = encode(&[
+                as_bytes_instr(1, 0),
+                Instruction::LoadI {
+                    dst: Reg(2),
+                    value: 1,
+                },
+                Instruction::LoadI {
+                    dst: Reg(3),
+                    value: n,
+                },
+                cbgr_instr(CBGR_SLICE_SUBSLICE, vec![4, 1, 2, 3]),
+                Instruction::Ret { value: Reg(4) },
+            ]);
+            let mut vm = Interpreter::new(create_module(code, &[]));
+            let backing = vm
+                .state
+                .heap
+                .alloc_with_init(ty, bytes.len(), |p| {
+                    p.copy_from_slice(bytes);
+                })
+                .unwrap();
+            let data = backing.data_ptr();
+            let input = if ty == TypeId::UNIT {
+                let fields = [
+                    Value::from_ptr(data),
+                    Value::from_i64(n),
+                    Value::from_i64(0),
+                ];
+                let text = vm
+                    .state
+                    .heap
+                    .alloc_with_init(TypeId::TEXT, 24, |record| {
+                        for (slot, field) in record.chunks_exact_mut(8).zip(fields) {
+                            slot.copy_from_slice(&field.to_bits().to_ne_bytes());
+                        }
+                    })
+                    .unwrap();
+                Value::from_ptr(text.as_ptr())
+            } else {
+                let mut view = FatRef::slice(
+                    data,
+                    0,
+                    vm.state.heap.current_epoch(),
+                    Capabilities::MUT_EXCLUSIVE,
+                    n as u64,
+                );
+                view.reserved = 1;
+                Value::from_fat_ref(view)
+            };
+            let result = vm
+                .execute_function_with_args(FunctionId(0), &[input])
+                .unwrap();
+            assert_eq!(
+                value_as_byte_slice(&result),
+                Some((data.wrapping_add(1), n as u64 - 1))
+            );
+            vm.state.user_tls_slots.insert(0, result);
+            let mark = vm.state.shadow_mark_with(&tls);
+            assert_eq!(mark.reachable_objects.len(), 2);
+            assert!(mark.is_reachable(result.as_ptr::<u8>().addr()));
+            assert!(mark.is_reachable(backing.as_ptr().addr()));
+            vm.state.user_tls_slots.remove(&0);
+            assert!(
+                vm.state
+                    .shadow_mark_with(&tls)
+                    .is_unreachable(backing.as_ptr().addr())
+            );
+        }
+    }
+}

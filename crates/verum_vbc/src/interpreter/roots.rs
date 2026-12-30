@@ -21,7 +21,7 @@
 
 use super::heap::{
     OBJECT_HEADER_SIZE, ObjectFlags, ObjectHeader, TEXT_RECORD_SIZE, byte_slice_payload,
-    closure_header, text_record_payload, variant_header_pair,
+    closure_header, text_record_cap, text_record_payload, variant_header_pair,
 };
 use super::state::InterpreterState;
 use crate::types::TypeId;
@@ -194,6 +194,7 @@ fn is_packed_scalar(header: &ObjectHeader) -> bool {
 
 struct ShadowTracer<'a> {
     state: &'a InterpreterState,
+    byte_trace: super::heap::ByteTrace,
     marked: Set<usize>,
     worklist: List<NonNull<ObjectHeader>>,
     roots_by_category: Map<RootCategory, usize>,
@@ -205,6 +206,7 @@ impl<'a> ShadowTracer<'a> {
     fn new(state: &'a InterpreterState) -> Self {
         Self {
             state,
+            byte_trace: Default::default(),
             marked: Set::new(),
             worklist: List::new(),
             roots_by_category: Map::new(),
@@ -597,8 +599,11 @@ impl<'a> ShadowTracer<'a> {
                 self.packed_objects_skipped += 1;
                 if size >= TEXT_RECORD_SIZE {
                     // SAFETY: `tid == TEXT` and `size >= TEXT_RECORD_SIZE`.
-                    if let Some((byte_ptr, _)) = unsafe { text_record_payload(base) }
-                        && let Some(owner) = self.state.heap.resolve_live_interior_owner(byte_ptr)
+                    if let Some((ptr, len)) = unsafe { text_record_payload(base) }
+                        // SAFETY: the same live three-slot Text record as above.
+                        && let Some(owner) = self.state.heap.text_buffer_owner(ptr, len, unsafe {
+                            text_record_cap(base)
+                        })
                     {
                         self.mark_header_ptr(owner);
                     }
@@ -612,8 +617,11 @@ impl<'a> ShadowTracer<'a> {
                 self.packed_objects_skipped += 1;
                 if size >= 16 {
                     // SAFETY: `tid == BYTE_SLICE` and `size >= 16`.
-                    let (byte_ptr, _) = unsafe { byte_slice_payload(base) };
-                    if let Some(owner) = self.state.heap.resolve_live_interior_owner(byte_ptr) {
+                    let (ptr, len) = unsafe { byte_slice_payload(base) };
+                    if let Ok(count) = usize::try_from(len)
+                        && let Some(owner) =
+                            self.state.heap.byte_view_owner(ptr, count, &mut self.byte_trace)
+                    {
                         self.mark_header_ptr(owner);
                     }
                 }

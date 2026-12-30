@@ -209,37 +209,61 @@ impl Objects {
     /// object handle. Page lookup is constant time. The successor search
     /// for standalone objects does not visit unrelated live objects.
     pub(super) fn covers_byte_view(&self, address: usize, count: usize) -> bool {
+        self.byte_owner(address, count, None).is_some()
+    }
+
+    /// Return the owner from the same proof of extent used for read access.
+    /// The integer address is only a lookup key, never a source of provenance.
+    #[inline]
+    pub(super) fn byte_owner(
+        &self,
+        address: usize,
+        count: usize,
+        trace: Option<&mut super::ByteTrace>,
+    ) -> Option<NonNull<ObjectHeader>> {
+        let tracing = trace.is_some();
         let (base, bytes) = if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
-            let stride = page.stride();
-            let start = address - address % PAGE_BYTES % stride;
-            let Some(slot) = page.locate(start) else {
-                return false;
-            };
-            (page.pointer(slot), page.class.bytes())
+            let start = address - address % PAGE_BYTES % page.stride();
+            (page.pointer(page.locate(start)?), page.class.bytes())
         } else {
-            let Some((_, owner)) = self.byte_ends.range(address..).next() else {
-                return false;
+            let owner = match self.byte_ends.range(address..).next() {
+                Some((_, &start)) if start <= address => start,
+                _ => self.raw_trace_base(address, trace?)?,
             };
-            let Some(storage) = self.standalone.get(owner) else {
-                return false;
-            };
+            let storage = self.standalone.get(&owner)?;
             (
                 storage.base.cast::<ObjectHeader>(),
                 storage.layout.size() - OBJECT_HEADER_SIZE,
             )
         };
-        let payload = base.as_ptr().addr() + OBJECT_HEADER_SIZE;
-        let Some(pos) = address.checked_sub(payload) else {
-            return false;
-        };
+        let pos = address.checked_sub(base.as_ptr().addr() + OBJECT_HEADER_SIZE)?;
         // SAFETY: exact live standalone entry or occupied page slot.
         let header = unsafe { base.as_ref() };
-        let Some(start) = byte_offset(header.type_id) else {
-            return false;
-        };
+        // A raw FatRef or Text's separate managed buffer may supply a slice
+        // without a canonical byte tag. Keep its owner without granting byte
+        // operations any new authority. Never include typed descriptor bytes.
+        let start = byte_offset(header.type_id).or(tracing.then_some(0))?;
         let size = bytes.min(header.size as usize);
-        pos >= start && size.checked_sub(pos).is_some_and(|room| count <= room)
+        (pos >= start && count <= size.checked_sub(pos)?).then_some(base)
+    }
+
+    // Only a mark that encountered a noncanonical, nonpaged byte source
+    // needs this index. An exact data address needs just one directory probe.
+    // A predecessor is only a candidate, checked against both extents above.
+    #[cold]
+    fn raw_trace_base(&self, address: usize, trace: &mut super::ByteTrace) -> Option<usize> {
+        let last = address.checked_sub(OBJECT_HEADER_SIZE)?;
+        if self.standalone.contains_key(&last) {
+            return Some(last);
+        }
+        let starts = trace.starts.get_or_insert_with(|| {
+            let mut starts: List<usize> = self.standalone.keys().copied().collect();
+            starts.sort_unstable();
+            starts
+        });
+        let i = starts.partition_point(|&base| base <= last);
+        Some(starts[i.checked_sub(1)?])
     }
 
     #[inline]

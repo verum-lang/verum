@@ -287,3 +287,46 @@ fn data_candidates_cannot_wrap_into_an_occupied_page_tail() {
         assert_eq!(heap.backing_view_for(interior, hint).owner, None);
     }
 }
+
+#[test]
+fn tracing_raw_backing_does_not_grant_byte_access_or_index_canonical_storage() {
+    let mut heap = Heap::new();
+    for n in [8usize, 9] {
+        let canonical = heap.alloc_byte_literal(&[0; 9][..n]).unwrap();
+        let mut trace = ByteTrace::default();
+        let tail = canonical.data_ptr().wrapping_add(17);
+        assert_eq!(
+            heap.byte_view_owner(tail, n - 1, &mut trace)
+                .unwrap()
+                .as_ptr(),
+            canonical.as_ptr()
+        );
+        assert!(trace.starts.is_none());
+        for ty in [TypeId::UNIT, TypeId::BYTE_LIST] {
+            let owner = heap.alloc(ty, n).unwrap();
+            let mut trace = ByteTrace::default();
+            let data = owner.data_ptr();
+            let tail = data.wrapping_add(1);
+            assert_eq!(
+                heap.byte_view_owner(data, n, &mut trace).unwrap().as_ptr(),
+                owner.as_ptr()
+            );
+            assert!(trace.starts.is_none());
+            assert_eq!(
+                heap.byte_view_owner(tail, n - 1, &mut trace)
+                    .unwrap()
+                    .as_ptr(),
+                owner.as_ptr()
+            );
+            assert_eq!(trace.starts.is_some(), n == 9);
+            assert!(!heap.covers_byte_view(data, n));
+            assert!(!heap.covers_byte_view(tail, n - 1));
+            assert!(heap.byte_view_owner(tail, n, &mut trace).is_none());
+            assert!(heap.byte_view_owner(data, usize::MAX, &mut trace).is_none());
+            assert!(
+                heap.byte_view_owner(owner.as_ptr().cast(), 1, &mut trace)
+                    .is_none()
+            );
+        }
+    }
+}

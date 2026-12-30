@@ -659,3 +659,124 @@ fn check_reallocated_unit(clone: bool) {
         assert_eq!(vm.state.shadow_mark().is_reachable(child), slots);
     }
 }
+
+#[test]
+fn byte_view_roots_follow_live_payload_ranges_without_scanning_their_bytes() {
+    // Eight bytes qualify for exact pages. Nine use standalone storage.
+    for n in [8usize, 9] {
+        let mut s = new_state();
+        let (victim, tagged) = alloc_record(&mut s, &[Value::unit()]);
+        let mut data = [0u8; 9];
+        data[..8].copy_from_slice(&tagged.to_bits().to_ne_bytes());
+        let bytes = &data[..n];
+        for (owner, offset) in [
+            (s.heap.alloc(TypeId::U8, n).unwrap(), 0),
+            // Raw backing from an adopted host Text or a packed list.
+            (
+                s.heap
+                    .alloc_with_init(TypeId::UNIT, n, |p| p.copy_from_slice(bytes))
+                    .unwrap(),
+                0,
+            ),
+            (
+                s.heap
+                    .alloc_with_init(TypeId::BYTE_LIST, n, |p| p.copy_from_slice(bytes))
+                    .unwrap(),
+                0,
+            ),
+            (s.heap.alloc_byte_literal(bytes).unwrap(), 16),
+            (
+                s.heap.alloc_text(bytes).unwrap(),
+                verum_vbc::interpreter::TEXT_RECORD_SIZE,
+            ),
+        ] {
+            let base = owner.as_ptr().addr();
+            let first = owner.data_ptr().wrapping_add(offset);
+            // Never read the presented ranges. Only the descriptors are roots.
+            for (ptr, len, reachable) in [
+                (first, n as u64, true),
+                (first.wrapping_add(1), (n - 1) as u64, true),
+                (first.wrapping_add(n - 1), 1, true),
+                (first.wrapping_add(1), n as u64, false),
+                (first, n as u64 + 1, false),
+                (first, u64::MAX, false),
+                (first.wrapping_sub(1), 1, false),
+                (first.wrapping_add(n), 1, false),
+                (first.wrapping_add(n), 0, false),
+                (first, 0, false),
+            ] {
+                let view = s.heap.alloc_byte_slice(ptr, len).unwrap();
+                s.user_tls_slots.insert(0, Value::from_ptr(view.as_ptr()));
+                let all = s.shadow_mark();
+                assert!(all.is_reachable(view.as_ptr().addr()));
+                assert_eq!(
+                    all.is_reachable(base),
+                    reachable,
+                    "offset={offset}, n={n}, len={len}"
+                );
+                assert!(!all.is_reachable(victim));
+                assert_eq!(all.reachable_objects.len(), 1 + usize::from(reachable));
+            }
+            let tail = s.heap.alloc_byte_slice(first.wrapping_add(1), 1).unwrap();
+            s.user_tls_slots.insert(0, Value::from_ptr(tail.as_ptr()));
+            assert!(s.shadow_mark().is_reachable(base));
+            let omitted =
+                s.shadow_mark_with(&ShadowMarkFilter::all().without(RootCategory::UserTlsSlots));
+            assert!(omitted.is_unreachable(base));
+            // SAFETY: no further access to the owner. The remaining descriptor
+            // is inspected strictly as a lookup key, never as a byte source.
+            unsafe { s.heap.free(owner) };
+            let dead = s.shadow_mark();
+            assert!(dead.is_reachable(tail.as_ptr().addr()));
+            assert_eq!(dead.reachable_objects.len(), 1);
+            s.user_tls_slots.remove(&0);
+        }
+    }
+}
+
+#[test]
+fn empty_byte_view_at_adjacent_live_header_retains_neither_allocation() {
+    let mut s = new_state();
+    let left = s.heap.alloc(TypeId::U8, 8).unwrap();
+    let right = s.heap.alloc(TypeId::U8, 8).unwrap();
+    let end = left.data_ptr().wrapping_add(8);
+    assert_eq!(end.addr(), right.as_ptr().addr());
+    let view = s.heap.alloc_byte_slice(end, 0).unwrap();
+    s.user_tls_slots.insert(0, Value::from_ptr(view.as_ptr()));
+    let all = s.shadow_mark();
+    assert!(all.is_reachable(view.as_ptr().addr()));
+    assert!(all.is_unreachable(left.as_ptr().addr()));
+    assert!(all.is_unreachable(right.as_ptr().addr()));
+}
+
+#[test]
+fn text_roots_trace_exact_buffer_bounds_including_empty_mutable_capacity() {
+    let mut s = new_state();
+    for (ty, offset, len, cap, reachable) in [
+        (TypeId::U8, 1, 7, 0, true),
+        (TypeId::U8, 1, 8, 0, false),
+        (TypeId::UNIT, 0, 0, 7, true),
+        (TypeId::UNIT, 0, 0, 8, false),
+        (TypeId::UNIT, 0, 8, 7, false),
+    ] {
+        let backing = s.heap.alloc(ty, 8).unwrap();
+        let data = backing.data_ptr().wrapping_add(offset);
+        let fields = [
+            Value::from_ptr(data),
+            Value::from_i64(len),
+            Value::from_i64(cap),
+        ];
+        let text = s
+            .heap
+            .alloc_with_init(TypeId::TEXT, 24, |record| {
+                for (slot, value) in record.chunks_exact_mut(8).zip(fields) {
+                    slot.copy_from_slice(&value.to_bits().to_ne_bytes());
+                }
+            })
+            .unwrap();
+        s.user_tls_slots.insert(0, Value::from_ptr(text.as_ptr()));
+        let all = s.shadow_mark();
+        assert!(all.is_reachable(text.as_ptr().addr()));
+        assert_eq!(all.is_reachable(backing.as_ptr().addr()), reachable);
+    }
+}

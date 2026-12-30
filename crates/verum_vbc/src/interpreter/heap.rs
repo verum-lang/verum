@@ -48,6 +48,13 @@ use super::error::{CbgrViolationKind, InterpreterError, InterpreterResult};
 use crate::types::TypeId;
 use crate::value::Value;
 
+/// Scratch owned by one shadow traversal of an immutably borrowed heap.
+/// Never persist it in the heap or reuse it after a mutation.
+#[derive(Default)]
+pub(super) struct ByteTrace {
+    starts: Option<verum_common::List<usize>>,
+}
+
 mod pages;
 mod counted_growth;
 #[cfg(feature = "heap_census")]
@@ -1844,9 +1851,8 @@ impl Heap {
         None
     }
 
-    /// Resolve an interior byte pointer (e.g., from `TypeId::TEXT` or
-    /// `TypeId::BYTE_SLICE`) back to its live heap owner if it lies inside a
-    /// live allocation's payload. Returns `None` for non-heap/rodata pointers.
+    /// Resolve the conventional offsets of an untyped pointer root. A bounded
+    /// byte descriptor must instead use the range-aware owner checks below.
     pub(super) fn resolve_live_interior_owner(&self, ptr: *const u8) -> Option<NonNull<ObjectHeader>> {
         if ptr.is_null() {
             return None;
@@ -1951,6 +1957,46 @@ impl Heap {
     /// descriptor nor the object header belongs to that readable interval.
     pub(crate) fn covers_byte_view(&self, data: *mut u8, count: usize) -> bool {
         self.objects.covers_byte_view(data.addr(), count)
+    }
+
+    /// An empty slice can point one past its allocation, directly at another
+    /// live header. It has no bytes to keep alive. Never guess a base address.
+    pub(super) fn byte_view_owner(
+        &self,
+        data: *const u8,
+        count: usize,
+        trace: &mut ByteTrace,
+    ) -> Option<NonNull<ObjectHeader>> {
+        if count == 0 || data.is_null() || data.addr().checked_add(count).is_none() {
+            return None;
+        }
+        self.objects.byte_owner(data.addr(), count, Some(trace))
+    }
+
+    /// Match TextStorage's separate managed-buffer contract as well as inline
+    /// bytes. An empty mutable Text still owns its capacity and terminator.
+    pub(super) fn text_buffer_owner(
+        &self,
+        data: *const u8,
+        len: usize,
+        cap: i64,
+    ) -> Option<NonNull<ObjectHeader>> {
+        let cap = usize::try_from(cap).ok()?;
+        let count = match cap {
+            0 => len,
+            n if n >= len => n.checked_add(1)?,
+            _ => return None,
+        };
+        if count == 0 || data.is_null() {
+            return None;
+        }
+        self.objects.byte_owner(data.addr(), count, None).or_else(|| {
+            let backing = self.backing_view_for(data.cast_mut(), count);
+            if backing.data.cast_const() != data || count > backing.payload_size? {
+                return None;
+            }
+            NonNull::new(backing.owner?.cast::<ObjectHeader>())
+        })
     }
 
     /// Resolve an owned allocation base or its exact data address. An empty
