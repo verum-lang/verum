@@ -11,6 +11,9 @@ mod private_scalar_step;
 #[path = "imported.rs"]
 mod imported;
 
+#[path = "window.rs"]
+mod window;
+
 #[cfg(feature = "heap_census")]
 #[path = "step_ownership.rs"]
 mod step_ownership;
@@ -24,6 +27,10 @@ fn compile_walk(source_map: bool) -> (VbcCodegen, VbcModule) {
         fn delayed() { defer { for j in 1..1 {} } }
         fn shifted() { let offset = 1; defer { for j in 1..1 {} } }
     "#;
+    compile_source(source, source_map)
+}
+
+fn compile_source(source: &str, source_map: bool) -> (VbcCodegen, VbcModule) {
     let iterator = selected_stdlib::source_unit(
         "base/iterator.vr",
         "Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range \

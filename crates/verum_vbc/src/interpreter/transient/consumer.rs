@@ -26,7 +26,7 @@ mod step_capture;
 // A proof miss simply retains the allocation. Bound both decoding and the
 // size of the work list independently of VM execution limits.
 const MAX_BYTES: usize = 16 * 1024;
-const MAX_STEPS: usize = 2048;
+const MAX_STEPS: usize = crate::iteration_step::flow::MAX_CONSUMER_STEPS;
 
 // Mirror the first, unconditional resolved-frame path of execute_method_call.
 // The more general try_bound_method can also select later name-based paths;

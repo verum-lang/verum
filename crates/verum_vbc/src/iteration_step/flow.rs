@@ -8,6 +8,9 @@ use crate::{
 };
 use verum_common::Maybe;
 
+/// Planning and replay must bound work even on generated functions.
+pub(crate) const MAX_CONSUMER_STEPS: usize = 2048;
+
 // Ordinary reads before the final projection execute on the real object.
 // Restrict their prefix to single-dispatch, fallthrough-only operations.
 #[derive(Clone, Copy)]
@@ -218,6 +221,10 @@ impl Step {
                 match sub {
                     TextSubOpcode::IntToText | TextSubOpcode::FloatToText => {}
                     TextSubOpcode::ByteLen | TextSubOpcode::AsBytes if views => {}
+                    // Preserve the observer barrier on every live edge.
+                    // An extent read before the producer cannot expose a
+                    // later private result. AsBytes can lend its backing.
+                    TextSubOpcode::ByteLen if vocabulary == Vocabulary::LastUse => {}
                     // extents only reads the source and returns scalars. A
                     // view of the bytes would need its own lifetime proof.
                     TextSubOpcode::ByteLen | TextSubOpcode::Capacity | TextSubOpcode::IsEmpty
@@ -227,7 +234,9 @@ impl Step {
                 let mut cursor = 0;
                 let dst = decode_reg(operands, &mut cursor).ok()?;
                 let src = decode_reg(operands, &mut cursor).ok()?;
-                if cursor != operands.len() {
+                if cursor != operands.len()
+                    || (vocabulary == Vocabulary::LastUse && cursor != reg_size(dst) + reg_size(src))
+                {
                     return None;
                 }
                 inputs(&[src]);

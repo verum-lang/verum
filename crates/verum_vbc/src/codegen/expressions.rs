@@ -116,6 +116,7 @@ enum IterationCursor {
     Native { iterable: Reg, cursor: Reg, limit: Option<Reg> },
     Protocol {
         step: Reg,
+        private_step: bool,
         cursor_unwind: Option<super::value_uses::LocalUnwind>,
         item_unwind: Option<super::value_uses::LocalUnwind>,
     },
@@ -20676,6 +20677,7 @@ impl VbcCodegen {
         // correctly references the heap-allocated iterator object.
         let owns_cursor = converted.is_some();
         let constructor = self.ctx.current_pc();
+        let mut isolated_from = None;
         let conversion = converted.as_ref().filter(|_| bounded_step.is_none()).map(|(id, _)| *id);
         let (iter_val, iterator) = if let Some((id, cursor)) = converted {
             let function = self.ctx.lookup_function_by_id(id).cloned()
@@ -20688,9 +20690,15 @@ impl VbcCodegen {
             }
             let name = self.declared_callable_name(id)
                 .or_internal("selected IntoIterator callable has no declared name")?;
+            let pool = self.ctx.registers.withhold_receiver_pool(&self.ctx.instructions);
+            if !pool.is_empty() {
+                isolated_from = Some(self.ctx.registers.register_count());
+            }
             let value = self.compile_resolved_function_call(
                 &function, None, name.as_str(), std::slice::from_ref(iter), &List::new(),
-            )?;
+            );
+            self.ctx.registers.restore_receiver_pool(pool);
+            let value = value?;
             (value, Some(cursor))
         } else {
             (self.compile_expr(iter)?, self.source_expression_declaration(iter, None, 0))
@@ -20750,8 +20758,20 @@ impl VbcCodegen {
         let loop_ctx = self.ctx.enter_loop(label.map(|s| s.to_string()), None);
 
         let opt_reg = self.ctx.alloc_temp();
-        let tag_reg = self.ctx.alloc_temp();
-        let elem_reg = self.ctx.alloc_temp();
+        // The original cursor temporary must be overwritten even for a
+        // factory conversion. Do not move that write to another register.
+        // A method can lend its receiver without an explicit Ref.
+        let private_step = isolated_from.is_some_and(|base| opt_reg.0 >= base)
+            && opt_reg == iter_val && step_owner.is_some()
+            && item.as_ref().is_some_and(crate::iteration_step::scalar)
+            && !self.ctx.instructions[constructor..].iter().any(|op| matches!(op,
+                Instruction::CallM { receiver: slot, .. } | Instruction::Ref { src: slot, .. }
+                | Instruction::RefLocal { src: slot, .. } if *slot == opt_reg));
+        let (tag_reg, elem_reg) = if private_step {
+            (self.ctx.registers.alloc_fresh(), self.ctx.registers.alloc_fresh())
+        } else {
+            (self.ctx.alloc_temp(), self.ctx.alloc_temp())
+        };
         // Iterator::next owns the loop step even when another protocol on
         // this cursor declares a method with the same name.
         let iterator_protocol = step_owner.and_then(|protocol| self.type_by_id(protocol))
@@ -20800,7 +20820,13 @@ impl VbcCodegen {
             field: 0,
         });
 
-        self.ctx.free_temp(tag_reg);
+        if private_step {
+            // End the shell before any observer, exception or nested call.
+            // The linked consumer checks the complete slot history again.
+            self.ctx.emit(Instruction::LoadUnit { dst: opt_reg });
+        } else {
+            self.ctx.free_temp(tag_reg);
+        }
 
         self.ctx.enter_scope();
         let item_unwind = match item {
@@ -20819,7 +20845,7 @@ impl VbcCodegen {
             control: loop_ctx,
             element: elem_reg,
             cursor: IterationCursor::Protocol {
-                step: opt_reg, cursor_unwind, item_unwind,
+                step: opt_reg, private_step, cursor_unwind, item_unwind,
             },
         })
     }
@@ -21215,11 +21241,17 @@ impl VbcCodegen {
                 self.ctx.free_temp(cursor);
                 if let Some(limit) = limit { self.ctx.free_temp(limit); }
             }
-            IterationCursor::Protocol { step, cursor_unwind, .. } => {
+            IterationCursor::Protocol { step, private_step, cursor_unwind, .. } => {
                 if cursor_unwind.is_some() {
                     self.finish_iteration_owner_scope(cursor_unwind);
                 } else {
                     self.ctx.exit_scope(false);
+                }
+                if private_step {
+                    // On exhaustion, leave cursor cleanup first on the edge.
+                    // Never recycle any of the three slots into a later loan.
+                    self.ctx.emit(Instruction::LoadUnit { dst: step });
+                    return Ok(());
                 }
                 self.ctx.free_temp(step);
             }

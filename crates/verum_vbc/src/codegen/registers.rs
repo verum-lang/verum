@@ -389,6 +389,32 @@ impl RegisterAllocator {
         self.alloc_fresh()
     }
 
+    /// A by-value cursor conversion can reuse the result slot for its first
+    /// step. Keep the previous temporaries out of the constructor if a method
+    /// could still hold one of their addresses. The list is restored by the
+    /// caller before propagating a code generation error.
+    pub(super) fn withhold_receiver_pool(
+        &mut self,
+        prefix: &[crate::instruction::Instruction],
+    ) -> verum_common::List<Reg> {
+        use crate::instruction::Instruction::CallM;
+        // A longer prefix cannot qualify for the linked last-use walk.
+        if self.free_list.is_empty() || prefix.len() >= crate::iteration_step::flow::MAX_CONSUMER_STEPS {
+            return verum_common::List::new();
+        }
+        let receivers: verum_common::Set<_> = prefix.iter().filter_map(|op| {
+            if let CallM { receiver, .. } = op { Some(*receiver) } else { None }
+        }).collect();
+        if !receivers.is_empty() && self.free_list.iter().any(|reg| receivers.contains(reg)) {
+            return self.free_list.drain(..).collect();
+        }
+        verum_common::List::new()
+    }
+
+    pub(super) fn restore_receiver_pool(&mut self, pool: verum_common::List<Reg>) {
+        self.free_list.extend(pool);
+    }
+
     /// A comparison or representation-preserving cast may return the binding's
     /// register directly. Its owner keeps the register until the scope exits.
     pub(super) fn is_local_register(&self, reg: Reg) -> bool {

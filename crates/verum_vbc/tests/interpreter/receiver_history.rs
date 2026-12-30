@@ -10,6 +10,29 @@ fn marked(stack: &CallStack, index: u16) -> bool {
 }
 
 #[test]
+fn result_slot_uses_the_callers_history_while_the_producer_is_active() {
+    let mut stack = CallStack::new();
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(26)));
+    push(&mut stack, 32);
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(26)));
+    stack.borrow_receiver(Reg(2)).unwrap();
+    push(&mut stack, 32);
+    stack.borrow_receiver(Reg(26)).unwrap();
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(2)));
+    assert!(!stack.parent_receiver_may_be_borrowed(Reg(26)));
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(32)));
+    push(&mut stack, 1);
+    // Non-root frames still have only a conservative indication of a loan.
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(2)));
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(26)));
+    stack.pop_frame().unwrap();
+    stack.pop_frame().unwrap();
+    stack.borrow_receiver(Reg(26)).unwrap();
+    push(&mut stack, 1);
+    assert!(stack.parent_receiver_may_be_borrowed(Reg(26)));
+}
+
+#[test]
 fn root_distinguishes_collisions_and_remembers_both_borrows_in_either_order() {
     for (first, second) in [(28, 76), (76, 28), (0, 24), (1023, 999)] {
         let mut stack = CallStack::new();

@@ -311,11 +311,23 @@ impl CallStack {
 
     #[inline]
     pub(super) fn current_receiver_may_be_borrowed(&self, register: Reg) -> bool {
-        let Some(frame) = self.current() else { return true };
+        self.receiver_may_be_borrowed_at(self.frames.len(), register)
+    }
+
+    /// A return value belongs to its caller. While the producer is still
+    /// running, consult that frame's history, including the exact root bits.
+    #[inline]
+    pub(super) fn parent_receiver_may_be_borrowed(&self, register: Reg) -> bool {
+        self.receiver_may_be_borrowed_at(self.frames.len().saturating_sub(1), register)
+    }
+
+    #[inline]
+    fn receiver_may_be_borrowed_at(&self, depth: usize, register: Reg) -> bool {
+        let Some(frame) = self.frames.get(depth.wrapping_sub(1)) else { return true };
         if register.0 >= frame.reg_count {
             return true;
         }
-        if self.frames.len() != 1 {
+        if depth != 1 {
             return frame.receiver_may_be_borrowed(register);
         }
         let bit = usize::from(register.0);

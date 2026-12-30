@@ -474,7 +474,7 @@ pub(super) fn prepare(
     );
     #[cfg(feature = "heap_census")]
     state.heap.variant_guard(Refusal::BorrowedReceiver);
-    if plan.methods.check_receiver && parent.receiver_may_be_borrowed(key.result) {
+    if plan.methods.check_receiver && state.call_stack.parent_receiver_may_be_borrowed(key.result) {
         return None;
     }
     #[cfg(feature = "heap_census")]
@@ -691,7 +691,7 @@ fn checked_return<'a, const PAYLOAD: bool>(
         || !parent.parameter_convention_checked
         || parent.operand_end != u32::MAX
         || call.dst.0 >= parent.reg_count
-        || (plan.methods.check_receiver && parent.receiver_may_be_borrowed(call.dst))
+        || (plan.methods.check_receiver && state.call_stack.current_receiver_may_be_borrowed(call.dst))
         || plan.absent_handler.is_some_and(|pc| {
             !state.exception_handlers.excludes_target(
                 &state.call_stack,
@@ -1029,7 +1029,7 @@ fn discharge(state: &mut InterpreterState, watch: &Watch, expected: u16) {
         || frame.reg_base != t.base
         || frame.operand_end != u32::MAX
         || frame.pc != u32::from(expected)
-        || (t.methods.check_receiver && frame.receiver_may_be_borrowed(t.result))
+        || (t.methods.check_receiver && state.call_stack.current_receiver_may_be_borrowed(t.result))
         || t.result.0 >= frame.reg_count
         || state
             .registers
