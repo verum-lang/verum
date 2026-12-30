@@ -275,3 +275,69 @@ fn cell_borrows_read_and_write_the_same_value_and_expire_with_the_owner() {
         assert!(vm.call(read, &[slot]).is_err());
     }
 }
+
+#[test]
+fn only_the_declared_extractor_consumes_the_cell_before_forwarding() {
+    use verum_vbc::{TypeId, TypeRef, Value};
+    let mut module = VbcModule::new("take".into());
+    let new = method(&mut module, "Heap.new", 1);
+    let take = method(&mut module, "core.base.memory.Heap.into_inner", 0);
+    let calls = [
+        "core.base.memory.Heap.into_inner",
+        "foreign.Heap.into_inner",
+    ]
+    .map(|name| {
+        let target = function(
+            &mut module,
+            name,
+            1,
+            &[
+                I::LoadI {
+                    dst: Reg(1),
+                    value: 41,
+                },
+                I::Ret { value: Reg(1) },
+            ],
+        );
+        let dst = Reg(1);
+        let args = RegRange::new(Reg(0), 1);
+        let func_id = target.0;
+        let mut index = 0;
+        [
+            I::Call { dst, func_id, args },
+            I::CallG {
+                dst,
+                func_id,
+                args,
+                type_args: [TypeRef::Concrete(TypeId::INT)].into(),
+            },
+        ]
+        .map(|call| {
+            index += 1;
+            function(
+                &mut module,
+                &format!("invoke_{}_{index}", target.0),
+                1,
+                &[call, I::Ret { value: dst }],
+            )
+        })
+    });
+    module.header.function_table_count = module.functions.len() as u32;
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    let token = Value::from_small_string("Heap").unwrap();
+    for _ in 0..2 {
+        for i in 0..2 {
+            let cell = vm.call(new, &[token, Value::from_i64(73)]).unwrap();
+            assert_eq!(
+                vm.call(calls[1][i], &[cell]).unwrap().try_as_i64(),
+                Some(41)
+            );
+            assert_eq!(
+                vm.call(calls[0][i], &[cell]).unwrap().try_as_i64(),
+                Some(73)
+            );
+            let second = vm.call(new, &[token, Value::from_i64(37)]).unwrap();
+            assert_eq!(vm.call(take, &[second]).unwrap().try_as_i64(), Some(37));
+        }
+    }
+}

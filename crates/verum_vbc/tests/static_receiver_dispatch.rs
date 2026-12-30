@@ -6,10 +6,12 @@ use verum_vbc::{
     module::{FunctionDescriptor, ParamDescriptor},
 };
 
-fn entry(m: &mut VbcModule, name: &str, arity: usize, op: I) -> FunctionId {
+fn entry(m: &mut VbcModule, name: &str, arity: usize, ops: &[I]) -> FunctionId {
     let name = m.intern_string(name);
     let start = m.bytecode.len() as u32;
-    encode_instruction(&op, &mut m.bytecode);
+    for op in ops {
+        encode_instruction(op, &mut m.bytecode);
+    }
     encode_instruction(&I::Ret { value: Reg(2) }, &mut m.bytecode);
     m.add_function(FunctionDescriptor {
         id: FunctionId(m.functions.len() as u32),
@@ -35,16 +37,16 @@ fn fixture<const N: usize>(
             &mut m,
             &name,
             1 + usize::from(count),
-            I::CallM {
+            &[I::CallM {
                 dst: Reg(2),
                 receiver: Reg(0),
                 method_id,
                 args: RegRange::new(Reg(1), count),
-            },
+            }],
         )
     });
     for &(name, arity, value) in declared {
-        entry(&mut m, name, arity, I::LoadI { dst: Reg(2), value });
+        entry(&mut m, name, arity, &[I::LoadI { dst: Reg(2), value }]);
     }
     m.header.function_table_count = m.functions.len() as u32;
     (Interpreter::try_new_validated(m.into()).unwrap(), ids)
@@ -174,4 +176,54 @@ fn epoch_selectors_require_an_exact_name_before_any_side_effect() {
     let wrong = vm.alloc_string("Epoch\0other").unwrap();
     assert!(vm.call(advance, &[wrong]).is_err());
     assert_eq!(vm.state.heap.epoch() as i64, start + 1);
+}
+
+#[test]
+fn qualified_heap_new_distinguishes_a_text_argument_from_a_type_name() {
+    use verum_vbc::{TypeId, TypeRef, interpreter::InterpreterError};
+
+    let mut m = VbcModule::new("heap_receivers".into());
+    let [dynamic, qualified, consume] =
+        ["dyn:Heap.new", "Heap.new", "Heap.into_inner"].map(|name| {
+            let method_id = m.intern_string(name).0;
+            let ops = [
+                I::SetCallWitness {
+                    type_args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+                },
+                I::CallM {
+                    dst: Reg(2),
+                    receiver: Reg(0),
+                    method_id,
+                    args: RegRange::new(Reg(1), 0),
+                },
+            ];
+            let first = usize::from(name == "Heap.into_inner");
+            entry(&mut m, &format!("invoke_{method_id}"), 1, &ops[first..])
+        });
+    m.header.function_table_count = m.functions.len() as u32;
+    let mut vm = Interpreter::try_new_validated(m.into()).unwrap();
+    for selector in [dynamic, qualified] {
+        let short = vm.alloc_string("Heap").unwrap();
+        let heap = heap_text(&mut vm, "Heap");
+        for item in [short, heap, vm.alloc_string("other").unwrap()] {
+            let cell = vm.call(selector, &[item]).unwrap();
+            assert!(cell.is_regular_ptr());
+            let out = vm.call(consume, &[cell]).unwrap();
+            assert_eq!(out.bits(), item.bits());
+        }
+    }
+
+    // A managed receiver still needs a witness. Its bytes cannot turn
+    // the request into a successful allocation containing Unit.
+    for name in ["dyn:Heap.new", "Heap.new"] {
+        let (mut vm, [allocate, take]) = fixture([(name, 0), ("Heap.into_inner", 0)], &[]);
+        let short = vm.alloc_string("Heap").unwrap();
+        let cell = vm.call(allocate, &[short]).unwrap();
+        assert_eq!(vm.call(take, &[cell]).unwrap().bits(), short.bits());
+        let managed = heap_text(&mut vm, "Heap");
+        assert!(matches!(
+            vm.call(allocate, &[managed]),
+            Err(InterpreterError::InvalidOperand { .. })
+        ));
+    }
 }

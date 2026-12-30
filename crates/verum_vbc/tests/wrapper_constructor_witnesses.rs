@@ -129,7 +129,7 @@ fn dereferenced_arguments_forward_the_declared_protocol_target() {
 fn canonical_allocation_declarations() -> verum_ast::Module {
     use verum_ast::{ItemKind, TypeKind, decl::{ImplItemKind, ImplKind}};
 
-    // Only signatures of the intercepted .new functions are needed here; source
+    // Collect signatures of the intercepted constructors and Heap extraction. Source
     // declaration collection keeps their actual stdlib owner and entire type roster.
     let mut declarations = Parser::new(include_str!("../../../core/base/memory.vr")).parse_module().unwrap();
     declarations.items.retain_mut(|item| match &mut item.kind {
@@ -139,11 +139,13 @@ fn canonical_allocation_declarations() -> verum_ast::Module {
             let ImplKind::Inherent(owner) = &implementation.kind else { return false };
             let TypeKind::Generic { base, .. } = &owner.kind else { return false };
             let TypeKind::Path(path) = &base.kind else { return false };
-            if !path.as_ident().is_some_and(|name| matches!(name.as_str(), "Heap" | "Shared")) {
+            let Some(name) = path.as_ident() else { return false };
+            if !matches!(name.as_str(), "Heap" | "Shared") {
                 return false;
             }
             implementation.items.retain(|member| matches!(&member.kind,
-                ImplItemKind::Function(function) if function.name.as_str() == "new"));
+                ImplItemKind::Function(function) if function.name.as_str() == "new"
+                    || (name.as_str() == "Heap" && function.name.as_str() == "into_inner")));
             !implementation.items.is_empty()
         }
         _ => false,
@@ -541,4 +543,67 @@ fn declared_calls_keep_their_identity_alongside_allocation_types() {
         .execute_function(probe)
         .unwrap();
     assert_eq!(result.try_as_i64(), Some(348));
+}
+
+#[test]
+fn declared_heap_constructor_evaluates_its_text_argument_once() {
+    use verum_vbc::{Instruction, StringId, bytecode::decode_instructions};
+
+    let memory = canonical_allocation_declarations();
+    let client = Parser::new(
+        r#"
+        module allocation_count;
+        mount core.base.memory.Heap;
+        static mut HITS: Int = 0;
+        fn counted(value: Text) -> Text {
+            unsafe { HITS = HITS + 1; }
+            value
+        }
+        fn round_trip(value: Text) -> Text {
+            let cell: Heap<Text> = Heap.new(counted(value));
+            cell.into_inner()
+        }
+        fn hits() -> Int { unsafe { HITS } }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("allocation_count"));
+    cg.collect_unit_declarations(&[&memory, &client]).unwrap();
+    cg.resolve_pending_imports();
+    cg.compile_unit_items(&[&client], ItemFailurePolicy::Strict)
+        .unwrap();
+    let module = cg.finalize_module_from_state().unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    let call = module
+        .find_function_by_name("allocation_count.round_trip")
+        .unwrap();
+    let hits = module
+        .find_function_by_name("allocation_count.hits")
+        .unwrap();
+    let function = module.get_function(call).unwrap();
+    let start = function.bytecode_offset as usize;
+    let end = start + function.bytecode_length as usize;
+    let body = decode_instructions(&module.bytecode[start..end]).unwrap();
+    assert!(
+        body.iter().any(|op| matches!(op,
+            Instruction::CallM { method_id, args, .. }
+                if module.get_string(StringId(*method_id)) == Some("core.base.memory.Heap.new")
+                    && args.count == 1
+        )),
+        "{body:?}"
+    );
+
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    for (n, expected) in ["Heap", "Heap is data too"].into_iter().enumerate() {
+        let item = vm.alloc_string(expected).unwrap();
+        let actual = vm.call(call, &[item]).unwrap();
+        assert_eq!(vm.read_text(actual).as_deref(), Some(expected));
+        assert_eq!(
+            vm.execute_function(hits).unwrap().try_as_i64(),
+            Some((n + 1) as i64)
+        );
+    }
 }

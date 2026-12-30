@@ -16,6 +16,7 @@ use verum_common::well_known_types::WellKnownType;
 #[derive(Clone, Copy)]
 pub(super) enum HeapCellMethod {
     Transfer,
+    Take,
     Borrow { mutable: bool },
 }
 
@@ -25,6 +26,7 @@ pub(super) fn heap_cell_method(name: &str) -> Option<HeapCellMethod> {
     let (ty, method) = name.strip_prefix("dyn:").unwrap_or(name).rsplit_once('.')?;
     let operation = match method {
         "into_raw" | "from_raw" => HeapCellMethod::Transfer,
+        "into_inner" => HeapCellMethod::Take,
         "as_ref" => HeapCellMethod::Borrow { mutable: false },
         "as_mut" => HeapCellMethod::Borrow { mutable: true },
         _ => return None,
@@ -97,6 +99,24 @@ pub(super) fn is_heap_cell(state: &InterpreterState, value: Value) -> bool {
 
 pub(in crate::interpreter) fn wrapper_name_matches(name: &str) -> bool {
     heap_cell_method(name).is_some()
+}
+
+/// Move out of the owning cell before general method dispatch can forward
+/// to the payload. A borrowed slot does not confer ownership of its referent.
+pub(super) fn take_heap_cell(
+    state: &mut InterpreterState,
+    cell: Value,
+) -> InterpreterResult<Option<Value>> {
+    if !is_heap_cell(state, cell) {
+        return Ok(None);
+    }
+    validate_reference(state, cell)?;
+    let slot = cell.as_ptr::<Value>();
+    // SAFETY: the validated live cell owns one initialized Value. Its storage
+    // is retired immediately without dropping the transferred payload.
+    let inner = unsafe { slot.read() };
+    super::ffi_extended::cbgr_user_deallocate(state, slot as i64);
+    Ok(Some(inner))
 }
 
 pub(super) fn transfer_heap_cell(
@@ -217,6 +237,7 @@ pub(super) fn try_intercept_wrapper_call(
     let receiver = state.registers.get(caller_base, Reg(args_start));
     match method {
         Some(HeapCellMethod::Borrow { mutable }) => borrow_heap_cell(state, receiver, mutable),
+        Some(HeapCellMethod::Take) => take_heap_cell(state, receiver),
         Some(HeapCellMethod::Transfer) => transfer_heap_cell(state, receiver),
         None => Ok(None),
     }

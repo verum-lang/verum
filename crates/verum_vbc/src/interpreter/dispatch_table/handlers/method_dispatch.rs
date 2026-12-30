@@ -1629,12 +1629,20 @@ fn execute_method_call(
     // Only that pair gets the second hop: broader fixed-point peeling
     // changes observable &mut write-back semantics (the monad
     // left-identity regressions the first two drafts introduced).
-    if args.count == 0
-        && let Some(super::wrapper_runtime::HeapCellMethod::Borrow { mutable }) = super::wrapper_runtime::heap_cell_method(&method_name)
-        && let Some(reference) = super::wrapper_runtime::borrow_heap_cell(state, receiver, mutable)?
-    {
-        state.set_reg(dst, reference);
-        return Ok(DispatchResult::Continue);
+    if args.count == 0 {
+        use super::wrapper_runtime::{self, HeapCellMethod};
+        let result = match wrapper_runtime::heap_cell_method(&method_name) {
+            Some(HeapCellMethod::Borrow { mutable }) => {
+                wrapper_runtime::borrow_heap_cell(state, receiver, mutable)?
+            }
+            Some(HeapCellMethod::Take) => wrapper_runtime::take_heap_cell(state, receiver)?,
+            None if method_name == "into_inner" => wrapper_runtime::take_heap_cell(state, receiver)?,
+            _ => None,
+        };
+        if let Some(value) = result {
+            state.set_reg(dst, value);
+            return Ok(DispatchResult::Continue);
+        }
     }
     let mut dispatch_receiver = if receiver.is_projected_slot() {
         // Checked sequences retain their owner ticket; only element projections
@@ -2558,15 +2566,21 @@ fn execute_method_call(
         }
     }
 
-    // Only these static operations interpret a receiver as a type name.
-    // The qualified Heap form may also carry a non-text payload. Forwarding
-    // can change method_name after bare_method_name has been bound.
+    // Only static operations need a type token. A qualified constructor
+    // with no separate argument has its payload in the receiver register,
+    // even when that value is the text "Heap".
+    let qualified_heap_new = matches!(method_name.as_str(), "Heap.new" | "dyn:Heap.new");
+    let inspect_receiver = if qualified_heap_new {
+        args.count != 0
+    } else {
+        matches!(
+            bare_method_name.as_str(),
+            "new" | "with_capacity" | "from" | "zero" | "one" | "epsilon"
+                | "current" | "advance" | "max_value"
+        ) || method_name == "now"
+    };
     let inline;
-    let receiver_type_name = if !matches!(
-        bare_method_name.as_str(),
-        "new" | "with_capacity" | "from" | "zero" | "one" | "epsilon"
-            | "current" | "advance" | "max_value"
-    ) && !matches!(method_name.as_str(), "now" | "Heap.new" | "dyn:Heap.new") {
+    let receiver_type_name = if !inspect_receiver {
         None
     } else if receiver.is_small_string() {
         inline = receiver.as_small_string();
@@ -2575,37 +2589,19 @@ fn execute_method_call(
         heap_receiver_name(state, receiver)
     };
 
-    // Handle Heap.new(value) - CBGR allocation
-    // Check for both bare receiver (receiver_type_name = "Heap") and qualified method name (dyn:Heap.new).
-    // The qualified form occurs when codegen emits a dyn: dispatch, in which case the receiver register
-    // holds the value being allocated (not the "Heap" type string).
-    let is_heap_new = (bare_method_name == "new" && receiver_type_name == Some("Heap"))
-        || method_name == "dyn:Heap.new"
-        || method_name == "Heap.new";
-    if is_heap_new {
-        {
-            {
-                // For dyn:Heap.new dispatch: receiver holds the inner value (Heap is a wrapper,
-                // not a real receiver object). For bare Heap.new: receiver is "Heap" string,
-                // inner value is in args[0].
-                let caller_base = state.reg_base();
-                let value = if receiver_type_name == Some("Heap") {
-                    // Bare receiver path: value is in args[0]
-                    if args.count > 0 {
-                        state.registers.get(caller_base, Reg(args.start.0))
-                    } else {
-                        Value::unit()
-                    }
-                } else {
-                    // dyn: dispatch path: receiver is the value itself
-                    receiver
-                };
-
-                let cell = super::wrapper_runtime::allocate_heap_cell(state, value, call_witness_sidecar.as_deref())?;
-                state.set_reg(dst, cell);
-                return Ok(DispatchResult::Continue);
-            }
-        }
+    if qualified_heap_new || (bare_method_name == "new" && receiver_type_name == Some("Heap")) {
+        let value = match (receiver_type_name, args.count) {
+            (Some("Heap"), 0) => Value::unit(),
+            (Some("Heap"), _) => state.registers.get(state.reg_base(), args.start),
+            _ => receiver,
+        };
+        let cell = super::wrapper_runtime::allocate_heap_cell(
+            state,
+            value,
+            call_witness_sidecar.as_deref(),
+        )?;
+        state.set_reg(dst, cell);
+        return Ok(DispatchResult::Continue);
     }
 
     // Handle Text.from(string) - string conversion
@@ -6032,25 +6028,6 @@ fn dispatch_primitive_method(
         let header_addr = data_ptr.wrapping_sub(32); // 32-byte AllocationHeader
         if state.cbgr_allocations.contains(&header_addr) {
             match method {
-                // **Task #18 fix 2026-05-25** — Heap.into_inner intercept.
-                // The stdlib `Heap.into_inner` body reads `self.ptr`
-                // then `ptr_read(self.ptr)`, but `self` for a Heap.new-
-                // produced value is a CBGR data-area pointer (not a
-                // 3-field record).  Method dispatch fails because the
-                // receiver_type_name lookup hits the user-side type
-                // registry where TypeId::HEAP=519 has been re-assigned
-                // to an unrelated stdlib type (see Heap.new TypeId
-                // stamp comment).  Direct intercept reads the stored
-                // Value from the CBGR data slot and frees the
-                // allocation via the dealloc bookkeeping that
-                // sys_dealloc/cbgr_dealloc usually run.
-                "into_inner" if super::wrapper_runtime::is_heap_cell(state, *receiver) => {
-                    super::cbgr::validate_reference(state, *receiver)?;
-                    // SAFETY: only the live, stamped cell stores an initialized Value.
-                    let inner = unsafe { (data_ptr as *const Value).read() };
-                    super::ffi_extended::cbgr_user_deallocate(state, data_ptr as i64);
-                    return Ok(Some(inner));
-                }
                 // AllocationHeader layout: [size:4][align:4][generation:4][epoch:2][caps:2][type_id:4][flags:4][reserved:8]
                 "generation" | "stored_generation" => {
                     let generation = unsafe { *((header_addr + 8) as *const u32) };
