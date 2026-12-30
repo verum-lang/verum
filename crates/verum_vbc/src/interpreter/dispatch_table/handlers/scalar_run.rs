@@ -20,6 +20,7 @@ mod indexed_reads;
 mod integer_region;
 mod loop_region;
 mod method_call;
+pub(super) use method_call::Site as MethodSite;
 pub(in crate::interpreter) use float_region::Cache as FloatCache;
 pub(in crate::interpreter) use indexed_reads::{
     Cache as ReadCache, ObserverImage, ProjectionEdge, TurnValues, run_observers,

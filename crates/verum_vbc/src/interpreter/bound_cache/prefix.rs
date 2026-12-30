@@ -64,6 +64,19 @@ impl Site {
         Some(site)
     }
 
+    /// The body is running in a private register window. Preserve the
+    /// physical boundary checks and use its own declaration as site owner.
+    #[inline]
+    pub(in crate::interpreter) fn projected_numeric(
+        state: &InterpreterState,
+        caller: FunctionId,
+        pc: u32,
+    ) -> Maybe<Self> {
+        let mut key = Self::numeric_opcode(state, pc)?;
+        key.caller = caller;
+        Some(key)
+    }
+
     #[inline]
     pub(in crate::interpreter) fn parent_numeric(state: &InterpreterState, pc: u32) -> Maybe<Self> {
         let mut site = Self::numeric_opcode(state, pc)?;

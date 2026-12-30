@@ -10,7 +10,7 @@ use crate::interpreter::{
 use crate::types::StringId;
 
 #[derive(Clone, Copy)]
-pub(super) struct Site {
+pub(in super::super) struct Site {
     pc: u32,
     resume: u32,
     receiver: Reg,
@@ -21,12 +21,22 @@ pub(super) struct Site {
 
 impl Site {
     pub(super) fn link(pc: usize, resume: usize, inst: I, slots: u16, owner: Reg) -> Maybe<Self> {
+        let site = Self::numeric(pc, resume, &inst, slots)?;
+        (site.dst != owner && site.receiver != owner).then_some(site)
+    }
+
+    pub(in super::super) fn numeric(
+        pc: usize,
+        resume: usize,
+        inst: &I,
+        slots: u16,
+    ) -> Maybe<Self> {
         let I::CallM {
             dst,
             receiver,
             method_id,
             args,
-        } = inst
+        } = *inst
         else {
             return None;
         };
@@ -34,8 +44,6 @@ impl Site {
             || args.count != 0
             || dst.0 >= slots
             || receiver.0 >= slots
-            || dst == owner
-            || receiver == owner
         {
             return None;
         }
@@ -150,6 +158,21 @@ impl Site {
             .bound_cache
             .preview_instance(&state.module, self.selector)?;
         (target == plan.target && declaration.register_count == plan.registers).then_some(target)
+    }
+
+    /// No frame has been installed for this caller. This accepts only
+    /// an exact plain CallM previously dispatched at this opcode.
+    pub(in super::super) fn projected_target(
+        self,
+        state: &InterpreterState,
+        caller: FunctionId,
+        width: u16,
+    ) -> Maybe<FunctionId> {
+        let f = state.module.get_function(caller)?;
+        if f.id != caller || f.register_count != width || self.resume >= f.bytecode_length {
+            return None;
+        }
+        self.preview_target(state, Key::projected_numeric(state, caller, self.pc)?)
     }
 
     pub(super) fn preview(

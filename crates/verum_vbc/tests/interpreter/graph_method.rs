@@ -195,12 +195,13 @@ fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
     let before = snapshot(s);
     assert!(s.call_stack.parent().is_none());
     let call = site.bind(s, CALLER, site.resume).expect("virtual producer");
+    let mut retirement = Default::default();
     for value in [-2.125, 0.0, -0.0, f64::INFINITY] {
         let mut wire = machine(true);
         let (other, _) = enter(&mut wire, Value::from_f64(value));
         execute_wire(other);
         let (dst, answer, extra, delta) = call
-            .evaluate(|reg| {
+            .evaluate(&mut retirement, |reg| {
                 assert_eq!(reg, site.receiver);
                 Value::from_f64(value)
             })
@@ -212,18 +213,18 @@ fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
             s.global_instruction_count + 1 + extra,
             other.global_instruction_count
         );
-        delta.with_delta(|increments| assert_eq!(increments, &[2, 2]));
+        assert_eq!(delta, &[2, 2]);
     }
     let nan = Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a));
     assert!(nan.is_nan_float());
     for value in [nan, Value::from_i64(3), Value::unit()] {
-        assert!(call.evaluate(|_| value).is_none());
+        assert!(call.evaluate(&mut retirement, |_| value).is_none());
     }
     s.config.max_instructions = 19;
     assert!(
         site.bind(s, CALLER, site.resume)
             .unwrap()
-            .evaluate(|_| Value::from_f64(3.0))
+            .evaluate(&mut retirement, |_| Value::from_f64(3.0))
             .is_none()
     );
     assert_eq!(before, snapshot(s));

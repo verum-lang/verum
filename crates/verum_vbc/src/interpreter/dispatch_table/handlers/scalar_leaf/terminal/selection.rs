@@ -4,6 +4,7 @@ use super::{
     ConstId, Constant, FloatOp, I, InterpreterState, List, Maybe, Opcode, Reg,
     SLOTS, STEPS, TypeId, TypeRef, Value, decode_instruction,
 };
+use super::super::super::scalar_run::MethodSite;
 use crate::instruction::CompareOp;
 
 const _: () = assert!(SLOTS <= 32 && STEPS <= 64);
@@ -17,18 +18,22 @@ pub(super) fn control(op: Opcode) -> bool {
 }
 
 // Operand indices address the active path's private register bank.
-// A conditional body has no child frames or observable intermediate exits.
+// Method sites are separate so ordinary nodes retain their compact operands.
 enum Node {
     Copy(u8, u8),
     Compute(u8, FloatOp),
     Compare(u8, CompareOp, u8, u8),
+    Method(u8, u8, u8),
     Drop(u8),
     Test(u8, [u8; 2]),
     Jump(u8),
     Return(u8),
 }
 
-pub(super) struct Graph(List<Node>);
+pub(super) struct Graph {
+    nodes: List<Node>,
+    methods: List<MethodSite>,
+}
 
 #[derive(Clone, Copy)]
 struct Types {
@@ -61,6 +66,10 @@ impl Types {
 }
 
 impl Graph {
+    pub(super) fn is_leaf(&self) -> bool {
+        self.methods.is_empty()
+    }
+
     pub(super) fn build(
         state: &InterpreterState,
         code: &[u8],
@@ -79,7 +88,7 @@ impl Graph {
             let op = match opcode {
                 Opcode::Mov | Opcode::Ret | Opcode::Extended => super::super::decode(code, &mut pc)?.1,
                 Opcode::LoadK | Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF
-                | Opcode::NegF | Opcode::AbsF => decode_instruction(code, &mut pc).ok()?,
+                | Opcode::NegF | Opcode::AbsF | Opcode::CallM => decode_instruction(code, &mut pc).ok()?,
                 _ if control(opcode) => decode_instruction(code, &mut pc).ok()?,
                 _ => return None,
             };
@@ -91,6 +100,7 @@ impl Graph {
         let mut incoming = [None; STEPS];
         incoming[0] = Some(Types { floats: (1u32 << plan.inputs) - 1, predicates: 0 });
         let mut nodes = List::new();
+        let mut methods = List::new();
         let width = plan.width;
         let slot = |reg: Reg| (reg.0 < width).then_some(reg.0 as u8);
         for (index, &(start, end, opcode, ref op)) in wire.iter().enumerate() {
@@ -132,6 +142,16 @@ impl Graph {
                     types.write(dst, true);
                     Node::Compute(dst, FloatOp::Unary(op, src))
                 }
+                I::CallM { receiver, dst, .. } => {
+                    // Only the shape is static. A cold, evicted or changed
+                    // receipt must not become a permanent build rejection.
+                    let src = read(receiver, types.floats)?;
+                    let dst = slot(dst)?;
+                    let index = methods.len() as u8;
+                    methods.push(MethodSite::numeric(start, end, op, width)?);
+                    types.write(dst, true);
+                    Node::Method(dst, src, index)
+                }
                 I::CmpF { op, dst, a, b } => {
                     let (a, b) = (read(a, types.floats)?, read(b, types.floats)?);
                     let dst = slot(dst)?;
@@ -172,31 +192,52 @@ impl Graph {
             types.merge(incoming.get_mut(index + 1)?);
             nodes.push(node);
         }
-        matches!(nodes.last(), Some(Node::Return(_))).then_some(Self(nodes))
+        matches!(nodes.last(), Some(Node::Return(_))).then_some(Self { nodes, methods })
     }
 
     pub(super) fn select(
         &self,
         state: &InterpreterState,
-        inputs: u8,
+        caller: super::FunctionId,
+        outer: &super::Plan,
+        retirement: &mut super::Retirement,
         read: impl Fn(u16) -> Value,
-    ) -> Maybe<(Value, u8, u64)> {
+    ) -> Maybe<(Value, u8)> {
         let mut slots = [Value::unit(); SLOTS];
-        for i in 0..inputs {
+        for i in 0..outer.inputs {
             let v = read(u16::from(i));
             v.try_as_f64()?;
             slots[usize::from(i)] = v;
         }
-        let mut drops = 0;
         let mut pc = 0;
-        for steps in 1..=self.0.len() {
-            let node = &self.0[pc];
+        let mut steps = 0;
+        while steps < STEPS {
+            let node = &self.nodes[pc];
+            steps += 1;
             pc += 1;
             match *node {
                 Node::Copy(dst, src) => slots[usize::from(dst)] = slots[usize::from(src)],
                 Node::Compute(dst, op) => {
                     let v = op.evaluate(state, |i| Some(slots[usize::from(i)]))?;
                     slots[usize::from(dst)] = v;
+                }
+                Node::Method(dst, src, index) => {
+                    let site = self.methods[usize::from(index)];
+                    let target = site.projected_target(state, caller, outer.width)?;
+                    let child = super::method_plan(state, caller, target)?;
+                    steps += usize::from(child.steps);
+                    if steps > STEPS || !child.targets_match(state, target) {
+                        return None;
+                    }
+                    // No recursive dispatch. Its closed Call/CallG children
+                    // are already flattened into this straight-line plan.
+                    let receiver = slots[usize::from(src)];
+                    if !receiver.is_float() {
+                        return None;
+                    }
+                    let result = child.evaluate(state, |_| receiver)?;
+                    retirement.for_frame(outer).record(outer.width, child)?;
+                    slots[usize::from(dst)] = result;
                 }
                 Node::Compare(dst, op, a, b) => {
                     let x = slots[usize::from(a)].as_f64();
@@ -212,13 +253,18 @@ impl Graph {
                 }
                 // The type pass killed the definition. Retire this instance
                 // at commit, even if its slot is later reused on this path.
-                Node::Drop(index) => drops |= 1u64 << index,
+                Node::Drop(index) => {
+                    let dst = outer.drops[usize::from(index)];
+                    let path = retirement.for_frame(outer);
+                    path.drops |= 1u64 << index;
+                    path.increments[usize::from(dst.0)] += 1;
+                }
                 Node::Test(test, arms) => {
                     let taken = slots[usize::from(test)].is_truthy();
                     pc = usize::from(arms[usize::from(taken)]);
                 }
                 Node::Jump(to) => pc = usize::from(to),
-                Node::Return(reg) => return Some((slots[usize::from(reg)], steps as u8, drops)),
+                Node::Return(reg) => return Some((slots[usize::from(reg)], steps as u8)),
             }
         }
         None

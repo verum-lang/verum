@@ -88,6 +88,8 @@ pub(super) fn unary(op: u8) -> Maybe<UnaryFloatOp> {
     // Same scalar operations as unary_f64_with_derivative. Recording
     // and Hessian modes are excluded at entry.
     Some(match MathSubOpcode::from_byte(op)? {
+        MathSubOpcode::ExpF64 => UnaryFloatOp::Exp,
+        MathSubOpcode::LogF64 => UnaryFloatOp::Log,
         MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
         MathSubOpcode::SinF64 => UnaryFloatOp::Sin,
         MathSubOpcode::CosF64 => UnaryFloatOp::Cos,

@@ -205,6 +205,7 @@ impl Flow {
         let [_, cond, projection, index] = incoming;
         let mut roots: [Maybe<super::super::ReadRoots<'_>>; BLOCKS] = [const { None }; BLOCKS];
         let mut calls = [const { None }; BLOCKS];
+        let mut retirement = Default::default();
         let mut lanes = [Value::unit(); VALUES];
         let mut steps = 0u64;
         for &item in items {
@@ -294,7 +295,7 @@ impl Flow {
                         // A selected call may only read the operands admitted
                         // at link time. An absent lane invalidates the preview.
                         let missing = std::cell::Cell::new(false);
-                        let (dst, result, extra, delta) = call.evaluate(|reg| {
+                        let (dst, result, extra, delta) = call.evaluate(&mut retirement, |reg| {
                             image.input(state, reg).unwrap_or_else(|| {
                                 missing.set(true);
                                 Value::unit()
@@ -303,7 +304,7 @@ impl Flow {
                         if missing.get() {
                             return None;
                         }
-                        delta.with_delta(|increments| image.add_frame(increments))?;
+                        image.add_frame(delta)?;
                         steps = steps.checked_add(extra)?;
                         fresh |= image.write_graph(dst, result)?;
                         #[cfg(feature = "heap_census")]

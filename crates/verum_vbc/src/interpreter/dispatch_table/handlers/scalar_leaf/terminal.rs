@@ -574,45 +574,70 @@ enum Entry {
     OwnerMethod(Reg),
 }
 
-// Static plans already contain their complete generation deltas. A
-// conditional plan stores only push/pop, plus one bit per executed drop.
-// Borrow the linear slice unchanged. Only a path with drops needs scratch.
-pub(in crate::interpreter::dispatch_table::handlers) struct Retirement<'a>(&'a Plan, u64);
+// Reuse one caller-owned record across a whole owner loop. The empty
+// variant covers all linear plans without copying any generation array
+// through the return ABI. No plan pointer or receipt outlives a call.
+#[derive(Default)]
+pub(in crate::interpreter::dispatch_table::handlers) struct Retirement(Maybe<Dynamic>);
 
-impl Retirement<'_> {
+struct Dynamic {
+    increments: [u16; SLOTS * 2],
+    drops: u64,
+    width: u8,
+    depth: u8,
+}
+
+impl Retirement {
     #[inline]
-    pub(in crate::interpreter::dispatch_table::handlers) fn with_delta<R>(
-        self,
-        consume: impl FnOnce(&[u16]) -> R,
-    ) -> R {
-        if self.1 == 0 {
-            return consume(&self.0.increments);
-        }
-        self.conditional(consume)
+    fn for_frame(&mut self, plan: &Plan) -> &mut Dynamic {
+        self.0.get_or_insert_with(|| {
+            let mut increments = [0; SLOTS * 2];
+            increments[..usize::from(plan.width)].fill(2);
+            Dynamic { increments, drops: 0, width: plan.width as u8, depth: 0 }
+        })
     }
 
-    fn conditional<R>(self, consume: impl FnOnce(&[u16]) -> R) -> R {
-        let Self(plan, mut mask) = self;
-        // The conditional graph owns one frame, with at most STEPS drops.
-        debug_assert!(plan.selection.is_some() && plan.calls.is_empty());
-        let mut delta = [2u16; SLOTS];
-        while mask != 0 {
-            let reg = plan.drops[mask.trailing_zeros() as usize];
-            delta[usize::from(reg.0)] += 1;
-            mask &= mask - 1;
+    fn delta<'a>(&'a self, plan: &'a Plan) -> &'a [u16] {
+        match &self.0 {
+            None => plan.increments.as_slice(),
+            Some(path) => &path.increments[..usize::from(path.width)],
         }
-        consume(&delta[..usize::from(plan.width)])
+    }
+}
+
+impl Dynamic {
+    fn record(&mut self, outer: u16, child: &Plan) -> Maybe<()> {
+        // Each child reuses the same window. Its increments already include
+        // the closed direct children. The expanded path has <= STEPS ops.
+        let start = usize::from(outer);
+        let end = start + child.increments.len();
+        let dst = self.increments.get_mut(start..end)?;
+        for (total, amount) in dst.iter_mut().zip(&child.increments) {
+            *total += *amount;
+        }
+        self.width = self.width.max(end as u8);
+        self.depth = self.depth.max(1 + u8::from(!child.calls.is_empty()));
+        Some(())
     }
 }
 
 impl Plan {
+    #[inline]
+    fn targets_match(&self, state: &InterpreterState, id: FunctionId) -> bool {
+        self.calls.iter().all(|edge| {
+            edge.selected(state, id).is_some_and(|body| body.target == edge.target)
+        })
+    }
+
     fn complete(
         &self,
         state: &InterpreterState,
         id: FunctionId,
         entry: Entry,
+        retirement: &mut Retirement,
         input: impl Fn(u16) -> Value,
-    ) -> Maybe<(Value, u64, u64)> {
+    ) -> Maybe<(Value, u64)> {
+        retirement.0 = None;
         let count = state.global_instruction_count;
         let entered = matches!(entry, Entry::Frame);
         let selected = if let Some(graph) = &self.selection {
@@ -629,19 +654,25 @@ impl Plan {
             {
                 return None;
             }
-            Some(graph.select(state, self.inputs, &input)?)
+            Some(graph.select(state, id, self, retirement, &input)?)
         } else {
             None
         };
-        let executed = selected.map_or(self.steps, |(_, steps, _)| steps);
+        let executed = selected.map_or(self.steps, |(_, steps)| steps);
+        let extra_depth = retirement.0.as_ref().map_or(0, |path| path.depth);
         let steps =
             u64::from(executed) + u64::from(matches!(entry, Entry::Graph)) - u64::from(entered);
         let end = count.checked_add(steps)?;
         let depth = state.call_stack.depth();
         let outer = depth + usize::from(!entered);
-        if !state
-            .call_stack
-            .can_push_frames(usize::from(!entered) + usize::from(!self.calls.is_empty()))
+        let nested = usize::from(!self.calls.is_empty()).max(usize::from(extra_depth));
+        let locals = &state.transient.local_lists;
+        if !state.call_stack.can_push_frames(usize::from(!entered) + nested)
+            || (extra_depth > 0 && (state.transient.pending_projection()
+                || locals.observing_buffer()
+                || !locals.permits_direct_return(outer, None)))
+            || (extra_depth > 1 && (locals.departing(outer + 2)
+                || !locals.permits_direct_return(outer + 1, None)))
             || state.pending_call_witness.is_some()
             || state
                 .exception_handlers
@@ -650,10 +681,7 @@ impl Plan {
             || state.transient.local_lists.departing(outer)
             || state.transient.local_lists.departing(outer + 1)
             || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-            || self.calls.iter().any(|edge| {
-                edge.selected(state, id)
-                    .is_none_or(|body| body.target != edge.target)
-            })
+            || !self.targets_match(state, id)
         {
             return None;
         }
@@ -662,7 +690,7 @@ impl Plan {
                 let arg = input(0);
                 owner.accepts(state, arg).then_some(arg)?
             }
-            (_, Some((v, _, _))) => v,
+            (_, Some((v, _))) => v,
             _ => self.evaluate(state, input)?,
         };
         // Never skip a mutable cancellation poll. An expired deadline
@@ -683,7 +711,7 @@ impl Plan {
         ) {
             return None;
         }
-        Some((value, end, selected.map_or(0, |(_, _, drops)| drops)))
+        Some((value, end))
     }
 }
 
@@ -796,7 +824,7 @@ fn admitted(
                     state,
                     args,
                     dst,
-                    plan.calls.is_empty(),
+                    plan.calls.is_empty() && plan.selection.as_ref().is_none_or(|g| g.is_leaf()),
                 )
             })
     {
@@ -874,10 +902,11 @@ impl<'a> PrivateCall<'a> {
         Some(Self { state, plan, target, inputs, dst })
     }
 
-    pub(in crate::interpreter::dispatch_table::handlers) fn evaluate(
-        &self,
+    pub(in crate::interpreter::dispatch_table::handlers) fn evaluate<'s>(
+        &'s self,
+        retirement: &'s mut Retirement,
         read: impl Fn(Reg) -> Value,
-    ) -> Maybe<(Reg, Value, u64, Retirement<'_>)> {
+    ) -> Maybe<(Reg, Value, u64, &'s [u16])> {
         // Only the selected edge is stable across iterations. The shadow
         // register can change its carrier, even on a receiver/dst alias.
         let (start, receiver) = match self.inputs {
@@ -891,10 +920,10 @@ impl<'a> PrivateCall<'a> {
             }
         };
         let input = |i| receiver.unwrap_or_else(|| read(Reg(start.0 + i)));
-        let (value, end, drops) = self.plan.complete(self.state, self.target, Entry::Graph, input)?;
+        let (value, end) = self.plan.complete(self.state, self.target, Entry::Graph, retirement, input)?;
         // The loop path already includes the Call or CallM instruction.
         let extra = end.checked_sub(self.state.global_instruction_count)?.checked_sub(1)?;
-        Some((self.dst, value, extra, Retirement(self.plan, drops)))
+        Some((self.dst, value, extra, retirement.delta(self.plan)))
     }
 }
 
@@ -927,12 +956,11 @@ fn call(
         }
         state.get_reg(Reg(args.start.0 + (i - has_receiver)))
     };
-    let Some((value, end, drops)) = plan.complete(state, id, entry, read) else {
+    let mut retirement = Retirement::default();
+    let Some((value, end)) = plan.complete(state, id, entry, &mut retirement, read) else {
         return false;
     };
-    if !Retirement(plan, drops)
-        .with_delta(|delta| state.registers.try_retire_scalar_frames(base, delta))
-    {
+    if !state.registers.try_retire_scalar_frames(base, retirement.delta(plan)) {
         return false;
     }
     if let Some(owner) = transfer {
@@ -997,17 +1025,17 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     {
         return None;
     }
-    let (value, end, drops) = plan.complete(state, id, Entry::Frame, |i| state.get_reg(Reg(i)))?;
-    if !state.registers.try_retire_scalar_frames(
-        child,
-        &plan.increments.as_slice()[usize::from(plan.width)..],
-    ) {
+    let mut retirement = Retirement::default();
+    let (value, end) = plan.complete(state, id, Entry::Frame, &mut retirement, |i| state.get_reg(Reg(i)))?;
+    let delta = &retirement.delta(plan)[usize::from(plan.width)..];
+    if !state.registers.try_retire_scalar_frames(child, delta) {
         return None;
     }
     // Both frames are private until retirement. No register address can
     // have escaped and no poll, callback or recoverable exit remains.
     // Preserve all generations; only the scalar result crosses the return.
     state.context_stack.end_scope(depth + 1);
+    let drops = retirement.0.as_ref().map_or(0, |path| path.drops);
     for (i, &reg) in plan.drops.iter().enumerate() {
         if plan.selection.is_none() || drops & (1u64 << i) != 0 {
             cbgr::retire_register(&mut state.registers, base, reg);
@@ -1038,6 +1066,30 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
 #[path = "../../../../../tests/interpreter/scalar_terminal.rs"]
 mod tests;
 
+// Both a suspended parent and a private caller must consume the same
+// verified, by-value unary plan. A child cannot start another selection.
+fn method_plan(
+    state: &InterpreterState,
+    caller: FunctionId,
+    id: FunctionId,
+) -> Maybe<&Plan> {
+    let cache = &state.transient.leaves.terminal;
+    let index = cache.index.get(id.0 as usize)?.checked_sub(1)?;
+    let plan = cache.plans.get(usize::from(index))?;
+    if plan.inputs != 1
+        || plan.transfer.is_some()
+        || plan.selection.is_some()
+        || plan.width != state.module.get_function(id)?.register_count
+        || !eligible(state, id)
+        || !transient::verified_entry(state, caller)
+        || !state.conventions.checked_value_edge(&state.module, caller, id)
+        || env_flags::is_set(Flag::TraceCalls)
+    {
+        return None;
+    }
+    Some(plan)
+}
+
 /// The producer is still live. Conservatively reserve one extra frame when
 /// checking the stack limit. No method dispatch, register mutation, owner
 /// handoff or retirement can occur before the final commit.
@@ -1046,27 +1098,12 @@ pub(in crate::interpreter::dispatch_table::handlers) fn preview_method(
     id: FunctionId,
     receiver: Value,
 ) -> Maybe<(Value, u64, &[u16])> {
-    let cache = &state.transient.leaves.terminal;
-    let index = cache.index.get(id.0 as usize)?.checked_sub(1)?;
-    let plan = cache.plans.get(usize::from(index))?;
     let caller = state.call_stack.parent()?;
-    if plan.inputs != 1
-        || plan.transfer.is_some()
-        || plan.selection.is_some()
-        || !eligible(state, id)
-        || !transient::verified_entry(state, caller.function)
-        || !state
-            .conventions
-            .checked_value_edge(&state.module, caller.function, id)
-        || state
-            .transient
-            .local_lists
-            .departing(state.call_stack.depth())
-        || env_flags::is_set(Flag::TraceCalls)
-    {
+    let plan = method_plan(state, caller.function, id)?;
+    if state.transient.local_lists.departing(state.call_stack.depth()) {
         return None;
     }
-    let (value, end, _) = plan.complete(state, id, Entry::Graph, |_| receiver)?;
+    let (value, end) = plan.complete(state, id, Entry::Graph, &mut Retirement::default(), |_| receiver)?;
     Some((
         value,
         end.checked_sub(state.global_instruction_count)?,

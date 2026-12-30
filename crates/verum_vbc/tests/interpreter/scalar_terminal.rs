@@ -136,12 +136,14 @@ fn machine(op: BitwiseOp, mask: u64) -> Interpreter {
 
 fn cold(mut m: VbcModule) -> Interpreter {
     m.header.function_table_count = m.functions.len() as u32;
-    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+    InterpreterImage::decode(&serialize_module(&m).unwrap())
         .unwrap()
-        .instantiate(InterpreterConfig::default())
-        .unwrap();
-    vm.state.config.count_instructions = false;
-    vm
+        .instantiate(InterpreterConfig {
+            count_instructions: false,
+            jit_policy: crate::jit::JitPolicy::Disabled,
+            ..InterpreterConfig::default()
+        })
+        .unwrap()
 }
 
 fn instantiate(m: VbcModule) -> Interpreter {
@@ -794,47 +796,54 @@ fn a_conditional_after_a_literal_and_drop_requires_a_new_definition() {
     }
 }
 
+fn conditional_parent() -> VbcModule {
+    use crate::instruction::CompareOp;
+    let mut m = VbcModule::new("method_identity".into());
+    let exp = m.intern_string("Float.exp");
+    let ln = m.intern_string("Float.ln");
+    let threshold = m.add_constant(Constant::Float(20.0));
+    let one = m.add_constant(Constant::Float(1.0));
+    let call = |receiver, method_id| I::CallM {
+        dst: Reg(4),
+        receiver: Reg(receiver),
+        method_id,
+        args: RegRange::default(),
+    };
+    let ty = TypeId::FLOAT;
+    function(
+        &mut m,
+        "compute",
+        ty,
+        ty,
+        WIDTH,
+        &[
+            I::LoadK { dst: Reg(2), const_id: threshold.0 },
+            I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
+            I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(ty) },
+            I::JmpNot { cond: Reg(3), offset: 4 },
+            I::Mov { dst: Reg(3), src: Reg(0) },
+            I::Mov { dst: Reg(1), src: Reg(3) },
+            I::Jmp { offset: 7 },
+            I::LoadK { dst: Reg(2), const_id: one.0 },
+            call(0, exp.0),
+            I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(5), a: Reg(2), b: Reg(4) },
+            call(5, ln.0),
+            I::Mov { dst: Reg(5), src: Reg(4) },
+            I::Mov { dst: Reg(1), src: Reg(5) },
+            I::Mov { dst: Reg(2), src: Reg(1) },
+            I::Ret { value: Reg(2) },
+        ],
+    );
+    m
+}
+
 #[test]
 fn conditional_float_callm_is_bound_to_the_declaring_image() {
-    use crate::instruction::{CompareOp, UnaryFloatOp};
+    use crate::instruction::UnaryFloatOp;
 
     fn machine_for_image(exp_body: UnaryFloatOp, counted: bool) -> Interpreter {
-        let mut m = VbcModule::new("method_identity".into());
-        let exp = m.intern_string("Float.exp");
-        let ln = m.intern_string("Float.ln");
-        let threshold = m.add_constant(Constant::Float(20.0));
-        let one = m.add_constant(Constant::Float(1.0));
-        let call = |receiver, method_id| I::CallM {
-            dst: Reg(4),
-            receiver: Reg(receiver),
-            method_id,
-            args: RegRange::default(),
-        };
+        let mut m = conditional_parent();
         let ty = TypeId::FLOAT;
-        function(
-            &mut m,
-            "compute",
-            ty,
-            ty,
-            WIDTH,
-            &[
-                I::LoadK { dst: Reg(2), const_id: threshold.0 },
-                I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
-                I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(ty) },
-                I::JmpNot { cond: Reg(3), offset: 4 },
-                I::Mov { dst: Reg(3), src: Reg(0) },
-                I::Mov { dst: Reg(1), src: Reg(3) },
-                I::Jmp { offset: 7 },
-                I::LoadK { dst: Reg(2), const_id: one.0 },
-                call(0, exp.0),
-                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(5), a: Reg(2), b: Reg(4) },
-                call(5, ln.0),
-                I::Mov { dst: Reg(5), src: Reg(4) },
-                I::Mov { dst: Reg(1), src: Reg(5) },
-                I::Mov { dst: Reg(2), src: Reg(1) },
-                I::Ret { value: Reg(2) },
-            ],
-        );
         let receiver = m.intern_string("self");
         for (name, op) in [("Float.exp", exp_body), ("Float.ln", UnaryFloatOp::Log)] {
             let index = m.functions.len();
@@ -1007,10 +1016,6 @@ fn unrepresentable_float_literal_fails_at_load_before_publishing_the_call_result
 }
 
 fn closed_machine(op: crate::instruction::MathSubOpcode) -> Interpreter {
-    use crate::{
-        bytecode::encode_instruction,
-        types::{TypeParamDescriptor, TypeParamId},
-    };
     let mut m = VbcModule::new("scalar_closed".into());
     function(
         &mut m,
@@ -1036,8 +1041,17 @@ fn closed_machine(op: crate::instruction::MathSubOpcode) -> Interpreter {
             I::Ret { value: Reg(3) },
         ],
     );
-    let mut f = FunctionDescriptor::new(m.intern_string("project"));
-    f.id = FunctionId(1);
+    append_generic_unary(&mut m, "project", op);
+    instantiate(m)
+}
+
+fn append_generic_unary(m: &mut VbcModule, name: &str, op: crate::instruction::MathSubOpcode) {
+    use crate::{
+        bytecode::encode_instruction,
+        types::{TypeParamDescriptor, TypeParamId},
+    };
+    let mut f = FunctionDescriptor::new(m.intern_string(name));
+    f.id = FunctionId(m.functions.len() as u32);
     f.is_generic = true;
     f.has_source_body = true;
     f.type_params.push(TypeParamDescriptor {
@@ -1080,13 +1094,227 @@ fn closed_machine(op: crate::instruction::MathSubOpcode) -> Interpreter {
     f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
     assert_eq!(f.bytecode_length, 25);
     m.add_function(f);
-    instantiate(m)
+}
+
+// Both methods forward through a concrete CallG. The two nested calls
+// reuse the same physical windows, including the dropped generic input.
+fn wrapped_methods(first: crate::instruction::MathSubOpcode, counted: bool) -> Interpreter {
+    use crate::instruction::MathSubOpcode;
+    let mut m = conditional_parent();
+    let receiver = m.intern_string("self");
+    for (name, target) in [("Float.exp", 3), ("Float.ln", 4)] {
+        let slot = m.functions.len();
+        function(
+            &mut m,
+            name,
+            TypeId::FLOAT,
+            TypeId::FLOAT,
+            4,
+            &[
+                I::Mov { dst: Reg(1), src: Reg(0) },
+                I::CallG {
+                    dst: Reg(2),
+                    func_id: target,
+                    type_args: vec![TypeRef::Concrete(TypeId::FLOAT)],
+                    args: RegRange::new(Reg(1), 1),
+                },
+                I::Mov { dst: Reg(3), src: Reg(2) },
+                I::Ret { value: Reg(3) },
+            ],
+        );
+        m.functions[slot].has_source_body = true;
+        m.functions[slot].params[0].name = receiver;
+    }
+    append_generic_unary(&mut m, "first", first);
+    append_generic_unary(&mut m, "second", MathSubOpcode::LogF64);
+    let mut vm = cold(m);
+    vm.state.config.count_instructions = counted;
+    for _ in 0..3 {
+        vm.execute_function_with_args(ROOT, &[Value::from_f64(0.0)]).unwrap();
+    }
+    vm
+}
+
+#[test]
+fn conditional_method_graph_retires_exactly_the_selected_windows() {
+    use crate::instruction::MathSubOpcode::{ExpF64, SqrtF64};
+    for (op, n, steps) in [
+        (ExpF64, -0.0, 32),
+        (SqrtF64, 0.0, 32), // Same selector, different selected operation.
+        (ExpF64, 20.0, 32),
+        (ExpF64, 21.0, 9),
+        (ExpF64, f64::NEG_INFINITY, 32),
+        (ExpF64, f64::INFINITY, 9),
+    ] {
+        let mut fast = wrapped_methods(op, false);
+        let mut slow = wrapped_methods(op, true);
+        let input = Value::from_f64(n);
+        let a = enter(&mut fast, input);
+        let b = enter(&mut slow, input);
+        let (actual_steps, expected) = sequential(b);
+        assert_eq!(actual_steps, steps);
+        a.config.max_instructions = steps;
+        let (_, out) = terminal_return(a, ROOT).expect("selected method graph");
+        let DispatchResult::FinalReturn(actual) = out.unwrap() else { panic!("return") };
+        assert_eq!(actual.to_bits(), expected.to_bits());
+        assert_eq!(a.global_instruction_count, steps);
+        for s in [&mut *a, &mut *b] {
+            assert_eq!(s.call_stack.depth(), 0);
+            assert!(s.exception_handlers.is_empty());
+            assert_eq!(s.registers.top(), 0);
+            s.registers.push_frame(WIDTH + 4 + 3);
+        }
+        for slot in 0..u32::from(WIDTH + 4 + 3) {
+            assert_eq!(
+                a.registers.get_generation_epoch(slot),
+                b.registers.get_generation_epoch(slot),
+                "slot {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+fn private_method_graph_keeps_the_parent_call_separate() {
+    use crate::instruction::MathSubOpcode::ExpF64;
+    let mut vm = wrapped_methods(ExpF64, false);
+    let s = enter(&mut vm, Value::from_f64(0.0));
+    let bind = |s: &InterpreterState| {
+        let args = RegRange::new(Reg(0), 1);
+        let call = super::PrivateCall::bind(s, ROOT, args, Reg(0)).unwrap();
+        let mut retirement = Default::default();
+        let (dst, result, steps, delta) = call.evaluate(&mut retirement, |r| s.get_reg(r))?;
+        assert_eq!(dst, Reg(0));
+        assert_eq!(result.to_bits(), Value::from_f64(2.0_f64.ln()).to_bits());
+        assert_eq!(delta, &[2, 2, 3, 2, 2, 2, 4, 4, 4, 4, 6, 4, 4]);
+        Some(steps)
+    };
+    // One already charged instruction, the pending outer Call and its body.
+    s.config.max_instructions = 33;
+    assert_eq!(bind(s), None);
+    s.config.max_instructions = 34;
+    assert_eq!(bind(s), Some(32));
+    assert_eq!(s.global_instruction_count, 1);
+    assert_eq!(s.pc(), 0);
+    assert_eq!(s.get_reg(Reg(0)).as_f64(), 0.0);
+    assert_eq!(s.registers.top(), WIDTH as usize);
+
+    let mut vm = wrapped_methods(ExpF64, false);
+    vm.state.call_stack = crate::interpreter::CallStack::with_max_depth(2);
+    let s = enter(&mut vm, Value::from_f64(0.0));
+    assert!(terminal_return(s, ROOT).is_none());
+    assert_eq!((s.pc(), s.call_stack.depth()), (0, 1));
+}
+
+#[test]
+fn conditional_method_graph_rejects_bad_target_witness_and_unpaid_paths() {
+    use crate::instruction::MathSubOpcode::ExpF64;
+    use crate::interpreter::bound_cache::prefix::Site;
+    let mut vm = wrapped_methods(ExpF64, false);
+    let input = Value::from_f64(0.0);
+    let s = enter(&mut vm, input);
+    let generation = s.registers.get_generation_epoch(2);
+    let refuses = |s: &mut InterpreterState| {
+        assert!(terminal_return(s, ROOT).is_none());
+        assert_eq!(s.get_reg(Reg(0)).to_bits(), input.to_bits());
+        assert!(s.get_reg(Reg(2)).is_unit());
+        assert_eq!(s.registers.get_generation_epoch(2), generation);
+        assert_eq!(s.global_instruction_count, 1);
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.pc(), 0);
+        assert!(s.exception_handlers.is_empty());
+    };
+    for limit in 1..32 {
+        s.config.max_instructions = limit;
+        refuses(s);
+    }
+    s.config.max_instructions = 32;
+    let mut pc = 0;
+    let mut last = None;
+    let f = s.module.get_function(ROOT).unwrap();
+    let start = f.bytecode_offset as usize;
+    let code = &s.module.bytecode.as_slice()[start..start + f.bytecode_length as usize];
+    while pc < code.len() {
+        let pos = pc;
+        if matches!(super::decode_instruction(code, &mut pc).unwrap(), I::CallM { .. }) {
+            last = Some(pos as u32);
+        }
+    }
+    let key = Site::projected_numeric(s, ROOT, last.unwrap()).unwrap();
+    let correct = s.bound_cache.prefix(&s.module, key).unwrap();
+    assert_eq!(correct.target, FunctionId(2));
+    let mut wrong = correct.clone();
+    wrong.target = FunctionId(1);
+    s.bound_cache.record_prefix(&s.module, key, wrong);
+    refuses(s);
+    s.bound_cache.record_prefix(&s.module, key, correct);
+    let method = usize::from(s.transient.leaves.terminal.index[2] - 1);
+    s.transient.leaves.terminal.plans[method].calls[0].witness = Some(TypeId::U64);
+    refuses(s);
+    s.transient.leaves.terminal.plans[method].calls[0].witness = Some(TypeId::FLOAT);
+    let direct_calls = std::mem::take(&mut s.direct_calls);
+    refuses(s);
+    s.direct_calls = direct_calls;
+    s.bound_cache = Default::default();
+    refuses(s);
+
+    // The other branch must not ask for either evicted method.
+    s.set_reg(Reg(0), Value::from_f64(21.0));
+    s.config.max_instructions = 9;
+    let (_, out) = terminal_return(s, ROOT).expect("no selected method");
+    assert!(matches!(out.unwrap(), DispatchResult::FinalReturn(v) if v.as_f64() == 21.0));
+    assert_eq!(s.global_instruction_count, 9);
+}
+
+#[test]
+fn conditional_method_budget_replays_the_exact_handler_and_generic_frame() {
+    use crate::instruction::MathSubOpcode::ExpF64;
+    // Warm both before setting the per-entry meter. The fast VM has
+    // selected both methods. The counted VM still uses physical frames.
+    for limit in 1..32 {
+        let mut fast = wrapped_methods(ExpF64, false);
+        let mut wire = wrapped_methods(ExpF64, true);
+        for vm in [&mut fast, &mut wire] {
+            vm.state.global_instruction_count = 0;
+            vm.state.config.max_instructions = limit;
+            let result = vm.execute_function_with_args(ROOT, &[Value::from_f64(0.0)]);
+            assert!(matches!(result,
+                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+            ), "limit {limit}");
+            let s = &vm.state;
+            let witnesses = s.call_stack.current_generic_witnesses();
+            let handler = s.exception_handlers.peek();
+            // A paid CallG has already attached Float. A paid TryBegin
+            // owns the landing pad until TryEnd, including the typed drop.
+            if matches!(limit, 8..=13 | 20..=25) {
+                assert_eq!(witnesses.unwrap(), &[TypeRef::Concrete(TypeId::FLOAT)]);
+            } else {
+                assert!(witnesses.is_none());
+            }
+            if matches!(limit, 9..=12 | 21..=24) {
+                let h = handler.unwrap();
+                assert_eq!((h.handler_pc, h.stack_depth, h.reg_base), (18, 3, 10));
+                assert_eq!(h.func_id, FunctionId(if limit < 20 { 3 } else { 4 }));
+            } else {
+                assert!(handler.is_none());
+            }
+        }
+        let (a, b) = (&fast.state, &wire.state);
+        assert_eq!(a.pc(), b.pc(), "limit {limit}");
+        assert_eq!(a.call_stack.depth(), b.call_stack.depth());
+        assert_eq!(a.call_stack.current().unwrap().function, b.call_stack.current().unwrap().function);
+        assert_eq!(a.registers.top(), b.registers.top());
+        for slot in 0..a.registers.top() as u32 {
+            assert_eq!(a.registers.get_absolute(slot).to_bits(), b.registers.get_absolute(slot).to_bits());
+            assert_eq!(a.registers.get_generation_epoch(slot), b.registers.get_generation_epoch(slot));
+        }
+    }
 }
 
 #[test]
 fn closed_call_selection_rechecks_witness_and_retires_exact_slots() {
-    use crate::instruction::MathSubOpcode::{SinF64, SqrtF64};
-    for op in [SinF64, SqrtF64] {
+    use crate::instruction::MathSubOpcode::{ExpF64, LogF64, SinF64, SqrtF64};
+    for op in [SinF64, SqrtF64, ExpF64, LogF64] {
         for x in [-0.0f64, 2.25, 0.000001] {
             let mut fast = closed_machine(op);
             let mut slow = closed_machine(op);
@@ -1146,6 +1374,30 @@ fn closed_call_refuses_unpaid_fuel_wrong_or_missing_receipt_and_pending_cancel()
     assert!(terminal_return(s, ROOT).is_none());
     assert_eq!(s.pc(), 0);
     assert_eq!(s.get_reg(Reg(0)), initial);
+}
+
+#[test]
+fn closed_math_respects_drop_work_even_for_a_trivial_witness() {
+    use crate::instruction::MathSubOpcode::{ExpF64, LogF64};
+    for op in [ExpF64, LogF64] {
+        let mut vm = closed_machine(op);
+        let input = Value::from_f64(2.0);
+        let s = enter(&mut vm, input);
+        let work = s.config.typed_copy_limits.max_work;
+        let generation = s.registers.get_generation_epoch(0);
+        // A valid closed plan is already selected. Recheck the work
+        // limit on every entry, including the drop in the child frame.
+        assert!(super::lookup(s, ROOT).is_some());
+        s.config.typed_copy_limits.max_work = 0;
+        assert!(terminal_return(s, ROOT).is_none());
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+        assert_eq!(s.get_reg(Reg(0)).bits(), input.bits());
+        assert_eq!(s.registers.get_generation_epoch(0), generation);
+        assert!(s.exception_handlers.is_empty());
+        s.config.typed_copy_limits.max_work = work;
+        assert!(terminal_return(s, ROOT).is_some());
+        assert_eq!(s.global_instruction_count, 10);
+    }
 }
 
 #[test]
@@ -1543,6 +1795,9 @@ fn conditional_private_call_rechecks_the_path_and_the_paid_handler_matches_dispa
     for vm in [&mut fast, &mut slow] {
         // instantiate ran the first input. This second path prepares the
         // callee plan. start_edge checks the caller's convention below.
+        let cache = &vm.state.transient.leaves.terminal;
+        assert_eq!(cache.index.get(ROOT.0 as usize), Some(&super::SEEN));
+        assert!(cache.plans.is_empty());
         vm.execute_function_with_args(ROOT, &[Value::from_f64(21.0)]).unwrap();
         assert_eq!(vm.state.transient.leaves.terminal.plans.len(), 1);
     }
@@ -1552,21 +1807,22 @@ fn conditional_private_call_rechecks_the_path_and_the_paid_handler_matches_dispa
     b.config.count_instructions = true;
     let args = RegRange::new(Reg(0), 1);
     a.config.max_instructions = 9;
+    let mut retirement = Default::default();
     {
         // The private graph has not yet paid for Call. Only the shorter
         // branch fits. Reuse the same binding but read the active input.
         let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
-        assert!(binding.evaluate(|_| input).is_none());
-        assert!(binding.evaluate(|_| Value::from_bool(false)).is_none());
-        let (dst, value, extra, delta) = binding.evaluate(|_| Value::from_f64(21.)).unwrap();
+        assert!(binding.evaluate(&mut retirement, |_| input).is_none());
+        assert!(binding.evaluate(&mut retirement, |_| Value::from_bool(false)).is_none());
+        let (dst, value, extra, delta) = binding.evaluate(&mut retirement, |_| Value::from_f64(21.)).unwrap();
         assert_eq!((dst, value.bits(), extra), (Reg(0), Value::from_f64(21.).bits(), 7));
-        delta.with_delta(|d| assert_eq!(d, &[2, 2, 3, 2, 2, 2]));
+        assert_eq!(delta, &[2, 2, 3, 2, 2, 2]);
     }
     a.config.max_instructions = 10;
     let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
-    let (_, result, extra, delta) = binding.evaluate(|_| input).unwrap();
+    let (_, result, extra, delta) = binding.evaluate(&mut retirement, |_| input).unwrap();
     assert_eq!((result.bits(), extra), (Value::from_f64(21.).bits(), 8));
-    delta.with_delta(|d| assert_eq!(d, &[2, 2, 4, 2, 2, 2]));
+    assert_eq!(delta, &[2, 2, 4, 2, 2, 2]);
     assert_eq!((a.pc(), a.global_instruction_count, a.get_reg(Reg(0)).bits()), (1, 1, input.bits()));
 
     a.config.max_instructions = 9;
