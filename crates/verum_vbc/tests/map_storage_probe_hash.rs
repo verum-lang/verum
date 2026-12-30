@@ -101,11 +101,12 @@ implement<K, V> Map<K, V> {
     fn find_slot_by_key(&self, target_key: Int, hash: Int) -> Int {
         if self.cap == 0 { return -1; }
         let mask = self.cap - 1;
+        let start = hash & mask;
         let mut probed = 0;
         loop {
             let hit = self.probe(probed, hash);
             if hit < 0 { return -1; }
-            let idx = (hash + hit) & mask;
+            let idx = (start + hit) & mask;
             let k = unsafe { (*self.entries.offset(idx)).key };
             if k == target_key { return idx; }
             probed = hit + 1;
@@ -123,11 +124,7 @@ public fn exercise_probe_cases() -> Int {
     };
     if empty_map.probe(0, 42) != -1 { return 1; }
 
-    // 2. Cap = 4 table (4 * 32 = 128 bytes):
-    //    slot 0: occupied hash=103 key=202 (wrapped from slot 3)
-    //    slot 1: EMPTY (0)
-    //    slot 2: occupied hash=103 key=101 (collision chain continues past wrap? no, starts at 3)
-    //    Let's lay out a clean wraparound + tombstone + collision chain starting at hash=7 (7 & 3 == 3):
+    // Four buckets, first searched at 7 & 3 == 3.
     //      slot 3 (probed=0): TOMBSTONE (-1)
     //      slot 0 (probed=1): hash=7, key=111 (first hash match, wrong key)
     //      slot 1 (probed=2): hash=7, key=222 (second hash match, right key!)
@@ -169,6 +166,22 @@ public fn exercise_probe_cases() -> Int {
     // Full table with no EMPTY and no match for h_big_other -> exhausts all 4 slots -> -1
     if m.probe(0, h_big_other) != -1 { return 11; }
     if m.find_slot_by_key(999, h_big) != 2 { return 12; }
+
+    // Reuse the four scalar slots with a different full hash in the home
+    // bucket. Both exact matches wrap past the maximum signed hash.
+    m.clear_bucket(0, EMPTY);
+    m.clear_bucket(1, EMPTY);
+    m.clear_bucket(2, EMPTY);
+    m.len = 3;
+    m.tombstones = 0;
+    let largest: Int = 9223372036854775807;
+    m.init_bucket(3, Slot { key: 300, value: 1, hash: 9223372036854775803, psl: 0 });
+    m.init_bucket(0, Slot { key: 301, value: 2, hash: largest, psl: 1 });
+    m.init_bucket(1, Slot { key: 302, value: 3, hash: largest, psl: 2 });
+    if m.probe(0, largest) != 1 { return 13; }
+    if m.probe(2, largest) != 2 { return 14; }
+    if m.find_slot_by_key(302, largest) != 1 { return 15; }
+    if m.find_slot_by_key(300, largest) != -1 { return 16; }
 
     0
 }

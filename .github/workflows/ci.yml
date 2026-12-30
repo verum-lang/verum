@@ -572,7 +572,8 @@ jobs:
         run: |
           cargo test --locked -p verum_vbc --features codegen --test map_storage_probe_hash
           cargo test --locked -p verum_vbc --features codegen --test map_mutable_value_slots -- \
-            public_map_cursors_report_remaining_entries absent_keys_never_create_a_reference_or_entry
+            public_map_cursors_report_remaining_entries absent_keys_never_create_a_reference_or_entry \
+            full_width_hash_collisions_wrap_without_boxing_probe_arithmetic
 
       - name: Upload vbc test log
         if: failure()

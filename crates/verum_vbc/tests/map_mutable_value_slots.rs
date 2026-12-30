@@ -532,11 +532,41 @@ fn mounted_collection_suppliers_are_checked_at_their_own_declarations() {
     assert_eq!(inspect(&units, true), count);
 }
 
+// T6780. Keep the test callers in the Map module so they can use the real
+// private helpers. Supply the full hash explicitly to force exact collisions
+// and separate the cost of creating the hash and table from the lookup.
+const COLLIDING_HASH_CALLERS: &str = r#"
+fn seeded_collision_table(hash: Int) -> Map<Int, Int> {
+    let mut table: Map<Int, Int> = Map.with_capacity(8);
+    let home = table.insert_vacant(11, 41, hash);
+    let wrapped = table.insert_vacant(22, 73, hash);
+    assert_eq(home, table.capacity() - 1);
+    assert_eq(wrapped, 0);
+    table
+}
+
+fn repeated_collision_lookup(table: Map<Int, Int>, hash: Int, other: Int, rounds: Int) -> Int {
+    let mut count = 0;
+    while count < rounds {
+        let index = match table.find_index(&22, hash) {
+            Maybe.Some(index) => index,
+            Maybe.None => return -1,
+        };
+        if index != 0 { return -2; }
+        if table.find_index(&33, hash) is Maybe.Some(_) { return -3; }
+        if table.find_index(&22, other) is Maybe.Some(_) { return -4; }
+        count += 1;
+    }
+    count
+}
+"#;
+
 fn source() -> Arc<VbcModule> {
     static MODULE: OnceLock<Arc<VbcModule>> = OnceLock::new();
     MODULE
         .get_or_init(|| {
-            let map = Parser::new(PRODUCTION_MAP)
+            let source = format!("{PRODUCTION_MAP}\n{COLLIDING_HASH_CALLERS}");
+            let map = Parser::new(&source)
                 .parse_module()
                 .expect("production Map grammar");
             let caller = Parser::new(CALLER).parse_module().expect("caller grammar");
@@ -1187,6 +1217,36 @@ fn replacing_a_variant_replaces_the_stored_value() {
 #[test]
 fn nested_variant_mutation_is_observable_through_the_original_map() {
     check("nested_payload_mutation", 173711);
+}
+
+#[test]
+fn full_width_hash_collisions_wrap_without_boxing_probe_arithmetic() {
+    use verum_vbc::value::{BoxedIntegerCapacityGuard, Value, ValueTableUsage};
+
+    for (route, module) in [("source", source()), ("wire", wire())] {
+        let seed = module.find_function_by_name("core.collections.map.seeded_collision_table").unwrap();
+        let lookup = module.find_function_by_name("core.collections.map.repeated_collision_lookup").unwrap();
+        let mut vm = Interpreter::new(module);
+        // Both hashes start in the last bucket. Only MAX + 1 overflows i64.
+        let hashes = [Value::from_i64((1_i64 << 62) - 1), Value::from_i64(i64::MAX)];
+        for [hash, other] in [hashes, [hashes[1], hashes[0]]] {
+            let table = vm.execute_function_with_args(seed, &[hash]).unwrap();
+            let before = ValueTableUsage::current_thread();
+            // Reject even transient boxes that frame cleanup might retire.
+            let _guard = BoxedIntegerCapacityGuard::with_max_entries(
+                before.boxed_i64.entries as u64,
+                before.boxed_i128.entries as u64,
+            );
+            let rounds = 64;
+            let result = vm
+                .execute_function_with_args(lookup, &[table, hash, other, Value::from_i64(rounds)])
+                .unwrap_or_else(|err| panic!("{route}, hash={hash:?}: {err:?}"));
+            assert_eq!(result.try_as_i64(), Some(rounds), "{route}, hash={hash:?}");
+            let after = ValueTableUsage::current_thread();
+            assert_eq!(after.boxed_i64, before.boxed_i64, "{route}, hash={hash:?}");
+            assert_eq!(after.boxed_i128, before.boxed_i128, "{route}, hash={hash:?}");
+        }
+    }
 }
 
 #[test]
