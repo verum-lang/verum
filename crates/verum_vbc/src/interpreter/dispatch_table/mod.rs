@@ -633,6 +633,9 @@ pub(crate) fn do_return(
     if state.transient.local_lists.departing(departing_depth) {
         handlers::memory_collections::Locals::finish(state, value);
     }
+    if departing_depth == 2 && state.transient.local_lists.has_value_handoff() {
+        handlers::memory_collections::Locals::finish_value(state, value);
+    }
     let frame = match state.call_stack.pop_frame() {
         Ok(f) => f,
         Err(_) => {

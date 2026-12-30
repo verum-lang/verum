@@ -1044,9 +1044,13 @@ fn enter_method_frame(
     } else {
         state.transient.local_lists.selected_disjoint_mutable(state.call_stack.depth());
     }
-    enter_method_body(
+    let entered = enter_method_body(
         state, target, reg_count, dst, args, takes_self.then_some(self_value), witnesses,
-    )
+    )?;
+    if shape == Receiver::Value && self_value.is_regular_ptr() && state.call_stack.depth() == 2 {
+        super::memory_collections::Locals::entered_value(state, receiver_reg, self_value, args);
+    }
+    Ok(entered)
 }
 
 fn execute_method_call(

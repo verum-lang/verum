@@ -19,6 +19,7 @@ mod returns;
 mod temporary_text;
 mod terminal;
 mod transfer;
+mod value_handoff;
 
 // An unrelated operand can carry the current generation exactly, including
 // when that number happens to equal the no-check marker. After truncation,
@@ -109,6 +110,7 @@ pub(in crate::interpreter) struct Locals {
     views: byte_views::Views,
     text: temporary_text::Owners,
     receivers: receiver_history::History,
+    handoff: value_handoff::Handoffs,
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
@@ -130,6 +132,7 @@ impl Locals {
 
     pub(in crate::interpreter) fn interrupt(&mut self) {
         self.closed = None;
+        self.handoff.cancel();
         self.detach.cancel();
         self.append.clear();
         self.append.entry = None;
