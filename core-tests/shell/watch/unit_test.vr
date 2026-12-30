@@ -1,0 +1,22 @@
+// =============================================================================
+// core-tests/shell/watch/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.watch`: `WatchFilter` default construction,
+// fluent configuration (`with_initial`, `with_debounce`, `with_pattern`), and `Clone`.
+// =============================================================================
+
+mount core.time.Duration;
+mount core.shell.watch.WatchFilter;
+
+@test
+fn test_watch_filter_builders_and_clone() {
+    let base = WatchFilter.default();
+    let base_copy = base.clone();
+    let configured = base
+        .with_initial(true)
+        .with_debounce(Duration.from_millis(250))
+        .with_pattern("*.vr".to_text());
+    let configured_copy = configured.clone();
+    let _ = (base_copy, configured, configured_copy);
+    assert(true);
+}

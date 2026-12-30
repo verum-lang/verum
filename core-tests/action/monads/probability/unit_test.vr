@@ -1,0 +1,28 @@
+// =============================================================================
+// core-tests/action/monads/probability/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.action.monads.probability`: `prob_unit`,
+// `prob_bernoulli`, `prob_strength`, `prob_total_weight`, `prob_float_eq`,
+// and `prob_unit_weight_bps`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.monads.probability.{
+    prob_unit, prob_bernoulli, prob_strength,
+    prob_total_weight, prob_float_eq, prob_unit_weight_bps,
+};
+
+@test
+fn test_probability_monad_weights_and_strength() {
+    assert_eq(prob_unit_weight_bps(), 1000);
+
+    let u = prob_unit(42);
+    assert(prob_float_eq(prob_total_weight(u), 1.0));
+
+    let coin = prob_bernoulli(0.25);
+    assert(prob_float_eq(prob_total_weight(coin), 1.0));
+
+    let label = 5;
+    let paired = prob_strength(&label, prob_bernoulli(0.5));
+    assert(prob_float_eq(prob_total_weight(paired), 1.0));
+}

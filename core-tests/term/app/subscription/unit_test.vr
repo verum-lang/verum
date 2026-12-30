@@ -1,0 +1,33 @@
+// =============================================================================
+// core-tests/term/app/subscription/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.app.subscription`: `Subscription` factory
+// constructors (`none`, `interval`, `every`, `once`, `batch`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.{Duration, Instant};
+mount core.term.app.subscription.{Subscription, none, interval, every, once, batch};
+
+fn tick_msg() -> Int { 1 }
+fn stamp_msg(_t: Instant) -> Int { 2 }
+fn once_msg() -> Int { 3 }
+
+@test
+fn test_subscription_constructors_and_batch() {
+    let s_none: Subscription<Int> = none();
+    assert(s_none is Subscription.None);
+
+    let s_int: Subscription<Int> = interval(Duration.millis(100), tick_msg);
+    assert(s_int is Subscription.Interval(_, _));
+
+    let s_every: Subscription<Int> = every(Duration.millis(200), stamp_msg);
+    assert(s_every is Subscription.Every(_, _));
+
+    let s_once: Subscription<Int> = once(Duration.millis(50), once_msg);
+    assert(s_once is Subscription.Once(_, _));
+
+    let subs: List<Subscription<Int>> = [none(), interval(Duration.millis(10), tick_msg)];
+    let combined = batch(subs);
+    assert(combined is Subscription.Batch(_));
+}

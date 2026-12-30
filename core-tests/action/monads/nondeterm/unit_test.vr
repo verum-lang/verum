@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/action/monads/nondeterm/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.action.monads.nondeterm`: monad unit, zero,
+// combine, strength, and list round-trips.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.monads.nondeterm.{
+    Nondeterm, nondeterm_unit, nondeterm_zero,
+    nondeterm_strength, nondeterm_combine, nondeterm_from_list, nondeterm_to_list,
+};
+
+@test
+fn test_nondeterm_monad_combinators() {
+    let u = nondeterm_unit(7);
+    let ul = nondeterm_to_list(u);
+    assert_eq(ul.len(), 1);
+    assert_eq(ul[0], 7);
+
+    let z: Nondeterm<Int> = nondeterm_zero();
+    assert_eq(nondeterm_to_list(z).len(), 0);
+
+    let merged = nondeterm_combine(nondeterm_from_list([1, 2]), nondeterm_from_list([3]));
+    let ml = nondeterm_to_list(merged);
+    assert_eq(ml.len(), 3);
+    assert_eq(ml[0], 1);
+    assert_eq(ml[1], 2);
+    assert_eq(ml[2], 3);
+
+    let tag = 99;
+    let paired = nondeterm_strength(&tag, nondeterm_from_list([1, 2]));
+    let pl = nondeterm_to_list(paired);
+    assert_eq(pl.len(), 2);
+    assert_eq(pl[0].0, 99);
+    assert_eq(pl[0].1, 1);
+    assert_eq(pl[1].1, 2);
+}

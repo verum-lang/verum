@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/term/render/buffer/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.render.buffer`: `Buffer` allocation, bounds,
+// `set_string`, `set_style`, `fill`, `merge`, `reset`, and `to_lines`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.style.color.Color;
+mount core.term.style.style.Style;
+mount core.term.render.buffer.Buffer;
+
+@test
+fn test_buffer_operations_and_merge() {
+    let mut buf = Buffer.new(10, 3);
+    assert_eq(buf.width(), 10);
+    assert_eq(buf.height(), 3);
+    assert(buf.in_bounds(0, 0));
+    assert(buf.in_bounds(9, 2));
+    assert(!buf.in_bounds(-1, 0));
+    assert(!buf.in_bounds(10, 0));
+    assert(!buf.in_bounds(0, 3));
+
+    let st = Style.new().fg(Color.Green).bold();
+    let end_col = buf.set_string(1, 0, &"Hi".to_text(), st);
+    assert_eq(end_col, 3);
+    assert_eq(*buf.get(1, 0).grapheme(), "H");
+    assert_eq(*buf.get(2, 0).grapheme(), "i");
+
+    let lines = buf.to_lines();
+    assert_eq(lines.len(), 3);
+
+    let mut overlay = Buffer.from_rect(Rect.new(0, 0, 2, 1));
+    overlay.fill(&"X".to_text(), Style.new());
+    buf.merge(&overlay, Rect.new(4, 1, 2, 1));
+    assert_eq(*buf.get(4, 1).grapheme(), "X");
+    assert_eq(*buf.get(5, 1).grapheme(), "X");
+
+    buf.set_style(Rect.new(0, 0, 2, 1), Style.new().fg(Color.Red));
+    buf.reset();
+    assert_eq(*buf.get(1, 0).grapheme(), " ");
+}

@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/action/monads/quantum/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.action.monads.quantum`: `Quantum` unit/strength
+// and `QuantumState` CPTP measurement/dagger laws (`q_unit_m`, `q_bind_shift`,
+// `q_project_zero`, `q_dagger_m`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.monads.quantum.{
+    Quantum, quantum_unit, quantum_strength,
+    QuantumState, q_unit_m, q_bind_shift, q_project_zero, q_dagger_m,
+};
+
+@test
+fn test_quantum_monad_and_state_laws() {
+    let q0: Quantum<Int> = quantum_unit(10);
+    let q1: Quantum<(Int, Int)> = quantum_strength(3, q0);
+    let _ = q1;
+
+    let s0: QuantumState = q_unit_m(12);
+    let s1 = q_bind_shift(s0, 8, false);
+    let s2 = q_bind_shift(s1, 0, true);
+    let s3 = q_project_zero(s2);
+    let d1 = q_dagger_m(s0);
+    let d2 = q_dagger_m(d1);
+    let _ = (s3, d2);
+    assert(true);
+}

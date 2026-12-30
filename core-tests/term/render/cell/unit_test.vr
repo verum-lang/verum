@@ -1,0 +1,45 @@
+// =============================================================================
+// core-tests/term/render/cell/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.render.cell`: `RenderCell` mutation/reset,
+// equality, and Unicode display width (`codepoint_width`, `grapheme_width`,
+// `char_display_width`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.style.Style;
+mount core.term.render.cell.{
+    RenderCell, grapheme_width, codepoint_width, char_display_width,
+};
+
+@test
+fn test_render_cell_lifecycle_and_unicode_widths() {
+    let mut cell: RenderCell = RenderCell.EMPTY;
+    let empty_ref: RenderCell = RenderCell.EMPTY;
+    assert_eq(*cell.grapheme(), " ");
+    assert(!cell.is_continuation());
+    assert_eq(cell.width(), 1);
+
+    let bold = Style.new().bold();
+    cell.set_char(&"A".to_text(), bold);
+    assert_eq(*cell.grapheme(), "A");
+    assert_eq(cell.style(), bold);
+    assert(!cell.eq(&empty_ref));
+
+    cell.set_continuation(Style.new());
+    assert(cell.is_continuation());
+
+    cell.reset();
+    assert(!cell.is_continuation());
+    assert_eq(*cell.grapheme(), " ");
+
+    // ASCII, C0 control, combining mark, and CJK fullwidth codepoints
+    assert_eq(codepoint_width(0x41), 1);    // 'A'
+    assert_eq(codepoint_width(0x00), 0);    // NUL
+    assert_eq(codepoint_width(0x0301), 0);  // combining acute accent
+    assert_eq(codepoint_width(0x4E2D), 2);  // '中' CJK ideograph
+
+    assert_eq(grapheme_width(&"A".to_text()), 1);
+    assert_eq(grapheme_width(&"中".to_text()), 2);
+    assert_eq(char_display_width(&"A".to_text()), 1);
+}
