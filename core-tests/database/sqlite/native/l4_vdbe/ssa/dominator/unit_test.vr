@@ -1,0 +1,59 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, dominator
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.dominator (Cooper-Harvey-Kennedy DomTree: immediate_dominator, dominates, dominance frontiers, unreachable blocks)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.dominator;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, ssa_value, value_id};
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.SsaInst;
+mount core.database.sqlite.native.l4_vdbe.ssa.block.{block_id, block_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.cfg.cfg_new;
+mount core.database.sqlite.native.l4_vdbe.ssa.dominator.{DomTree, build_dom_tree};
+
+@test
+fn test_dominator_tree_diamond_and_unreachable() {
+    // Diamond CFG: b0 -> {b1, b2} -> b3, plus unreachable b4
+    let mut cfg = cfg_new();
+    let b0 = cfg.entry_id();
+    let b1 = cfg.new_block();
+    let b2 = cfg.new_block();
+    let b3 = cfg.new_block();
+    let b4 = cfg.new_block(); // unreachable
+
+    let cond = ssa_value(value_id(1), SValueKind.SkBool);
+    cfg.get_mut(&b0).set_terminator(SsaInst.IBranch(cond, b1.clone(), b2.clone()));
+    cfg.get_mut(&b1).set_terminator(SsaInst.IJump(b3.clone()));
+    cfg.get_mut(&b2).set_terminator(SsaInst.IJump(b3.clone()));
+    cfg.get_mut(&b3).set_terminator(SsaInst.IHalt(0, "".clone()));
+    cfg.get_mut(&b4).set_terminator(SsaInst.IHalt(0, "".clone()));
+
+    let dom = build_dom_tree(&cfg);
+
+    // Entry and unreachable have no immediate dominator
+    assert(dom.immediate_dominator(&b0) is Maybe.None);
+    assert(dom.immediate_dominator(&b4) is Maybe.None);
+    assert(dom.immediate_dominator(&block_id(99)) is Maybe.None);
+
+    // b0 immediately dominates b1, b2, and join b3
+    match dom.immediate_dominator(&b1) { Maybe.Some(p) => assert_eq(block_id_raw(&p), 0), Maybe.None => panic("expected idom(b1)=b0") }
+    match dom.immediate_dominator(&b2) { Maybe.Some(p) => assert_eq(block_id_raw(&p), 0), Maybe.None => panic("expected idom(b2)=b0") }
+    match dom.immediate_dominator(&b3) { Maybe.Some(p) => assert_eq(block_id_raw(&p), 0), Maybe.None => panic("expected idom(b3)=b0") }
+
+    // Dominance relation
+    assert(dom.dominates(&b0, &b0));
+    assert(dom.dominates(&b0, &b3));
+    assert(!dom.dominates(&b1, &b3));
+    assert(!dom.dominates(&b2, &b3));
+    assert(!dom.dominates(&b0, &b4));
+
+    // Dominance frontiers: DF(b1) = {b3}, DF(b2) = {b3}, DF(b0) = {}
+    assert_eq(dom.frontier_of(&b0).len(), 0);
+    let df1 = dom.frontier_of(&b1);
+    assert_eq(df1.len(), 1);
+    assert_eq(block_id_raw(&df1[0]), 3);
+    let df2 = dom.frontier_of(&b2);
+    assert_eq(df2.len(), 1);
+    assert_eq(block_id_raw(&df2[0]), 3);
+}

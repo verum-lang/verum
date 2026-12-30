@@ -1,0 +1,55 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, savepoint
+// @description: Unit tests for core.database.sqlite.native.l1_pager.savepoint (push, nested shadowing, release, rollback_to, top, clear, error guards)
+
+module core_tests.database.sqlite.native.l1_pager.savepoint;
+
+mount core.database.sqlite.native.l1_pager.savepoint.{
+    SavepointError, PagerSavepointStack, savepoint_stack_new,
+};
+
+@test
+fn test_savepoint_empty_and_validation() {
+    let mut sp = savepoint_stack_new();
+    assert_eq(sp.depth(), 0);
+    assert_eq(sp.find(&"s1".clone()), -1);
+    assert(sp.top() == Result.Err(SavepointError.Empty));
+    assert(sp.push(&"".clone(), 0) is Result.Err(SavepointError.BadName(_)));
+    assert(sp.release(&"missing".clone()) == Result.Err(SavepointError.NotFound("missing".clone())));
+    assert(sp.rollback_to(&"missing".clone()) == Result.Err(SavepointError.NotFound("missing".clone())));
+}
+
+@test
+fn test_savepoint_nested_shadowing_rollback_and_release() {
+    let mut sp = savepoint_stack_new();
+    assert(sp.push(&"outer".clone(), 10) is Result.Ok(_));
+    assert(sp.push(&"dup".clone(), 20) is Result.Ok(_));
+    assert(sp.push(&"dup".clone(), 35) is Result.Ok(_));
+    assert(sp.push(&"inner".clone(), 50) is Result.Ok(_));
+    assert_eq(sp.depth(), 4);
+
+    // find() returns innermost occurrence of shadowed name "dup" (index 2)
+    assert_eq(sp.find(&"dup".clone()), 2);
+    assert(sp.top() is Result.Ok(_));
+
+    // ROLLBACK TO innermost "dup" pops "inner" but keeps innermost "dup" and returns frame 35
+    assert(sp.rollback_to(&"dup".clone()) == Result.Ok(35));
+    assert_eq(sp.depth(), 3);
+
+    // RELEASE innermost "dup" pops only index 2 (1 entry), uncovering outer "dup" at index 1
+    assert(sp.release(&"dup".clone()) == Result.Ok(1));
+    assert_eq(sp.depth(), 2);
+    assert_eq(sp.find(&"dup".clone()), 1);
+
+    // RELEASE "outer" pops both remaining entries
+    assert(sp.release(&"outer".clone()) == Result.Ok(2));
+    assert_eq(sp.depth(), 0);
+
+    // Clear wipes arbitrary stack
+    assert(sp.push(&"a".clone(), 1) is Result.Ok(_));
+    assert(sp.push(&"b".clone(), 2) is Result.Ok(_));
+    sp.clear();
+    assert_eq(sp.depth(), 0);
+}

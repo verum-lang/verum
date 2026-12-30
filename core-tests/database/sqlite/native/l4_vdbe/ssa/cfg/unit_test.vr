@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, cfg
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.cfg (cfg_new, new_block, get, try_get_mut, total_instr_count, compute_preds)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.cfg;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, ssa_value, value_id};
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.SsaInst;
+mount core.database.sqlite.native.l4_vdbe.ssa.block.{block_id, block_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.cfg.{Cfg, cfg_new};
+
+@test
+fn test_cfg_diamond_predecessors_and_counts() {
+    let mut cfg = cfg_new();
+    assert_eq(cfg.block_count(), 1);
+    let b0 = cfg.entry_id();
+    assert_eq(block_id_raw(&b0), 0);
+
+    let b1 = cfg.new_block();
+    let b2 = cfg.new_block();
+    let b3 = cfg.new_block();
+    assert_eq(cfg.block_count(), 4);
+    assert(cfg.try_get_mut(block_id(99)) is Maybe.None);
+
+    let cond = ssa_value(value_id(1), SValueKind.SkBool);
+    cfg.get_mut(&b0).push_inst(SsaInst.IIntImm(cond.clone(), 1_i64));
+    cfg.get_mut(&b0).set_terminator(SsaInst.IBranch(cond, b1.clone(), b2.clone()));
+    cfg.get_mut(&b1).set_terminator(SsaInst.IJump(b3.clone()));
+    cfg.get_mut(&b2).set_terminator(SsaInst.IJump(b3.clone()));
+    cfg.get_mut(&b3).set_terminator(SsaInst.IHalt(0, "".clone()));
+
+    // 1 body inst + 4 terminators = 5 total instructions
+    assert_eq(cfg.total_instr_count(), 5);
+
+    cfg.compute_preds();
+    assert_eq(cfg.get(&b0).predecessor_count(), 0);
+    assert_eq(cfg.get(&b1).predecessor_count(), 1);
+    assert_eq(cfg.get(&b2).predecessor_count(), 1);
+    assert_eq(cfg.get(&b3).predecessor_count(), 2);
+
+    match cfg.get(&b1).predecessor_at(0) {
+        Maybe.Some(p) => assert_eq(block_id_raw(&p), 0),
+        Maybe.None => panic("expected predecessor 0 for b1"),
+    }
+}

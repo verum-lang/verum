@@ -1,0 +1,40 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, block
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.block (BlockId, BasicBlock push_inst, set_terminator, successors, instr_count)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.block;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, ssa_value, value_id};
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.SsaInst;
+mount core.database.sqlite.native.l4_vdbe.ssa.block.{
+    BlockId, BasicBlock, block_id, block_id_raw, block_id_eq, block_new,
+};
+
+@test
+fn test_block_id_and_basic_block_lifecycle() {
+    let b0 = block_id(0);
+    let b1 = block_id(1);
+    let b2 = block_id(2);
+    assert_eq(block_id_raw(&b0), 0);
+    assert(block_id_eq(&b0, &b0.clone()));
+    assert(!block_id_eq(&b0, &b1));
+
+    let mut blk = block_new(b0.clone());
+    // Placeholder IHalt terminator counts as 1 instruction with 0 successors
+    assert_eq(blk.instr_count(), 1);
+    assert_eq(blk.successors().len(), 0);
+    assert_eq(blk.predecessor_count(), 0);
+    assert(blk.predecessor_at(0) is Maybe.None);
+
+    let v1 = ssa_value(value_id(1), SValueKind.SkInt);
+    blk.push_inst(SsaInst.IIntImm(v1.clone(), 1_i64));
+    assert_eq(blk.instr_count(), 2);
+
+    blk.set_terminator(SsaInst.IBranch(v1.clone(), b1.clone(), b2.clone()));
+    let succs = blk.successors();
+    assert_eq(succs.len(), 2);
+    assert(block_id_eq(&succs[0], &b1));
+    assert(block_id_eq(&succs[1], &b2));
+}

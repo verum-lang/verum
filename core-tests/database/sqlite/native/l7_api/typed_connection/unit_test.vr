@@ -1,0 +1,58 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, typed_connection
+// @description: Unit tests for core.database.sqlite.native.l7_api.typed_connection (open_memory_{readonly,readwrite,admin}, capability_name, demote_to_write, demote_to_read)
+
+module core_tests.database.sqlite.native.l7_api.typed_connection;
+
+mount core.database.sqlite.native.l6_session.connection.{ConnectionError, ConnectionMode};
+mount core.database.sqlite.native.l7_api.typed_connection.{
+    open_memory_readonly, open_memory_readwrite, open_memory_admin,
+};
+
+@test
+fn test_open_memory_capabilities_and_accessors() {
+    let q_sql = "SELECT 1".clone();
+    let dml_sql = "INSERT INTO t VALUES (1)".clone();
+    let ddl_sql = "CREATE TABLE t (x INT)".clone();
+
+    let ro = open_memory_readonly().unwrap();
+    assert_eq(ro.capability_name(), "read");
+    assert_eq(ro.path_text().clone(), ":memory:");
+    assert(!ro.is_in_tx());
+    assert_eq(ro.tx_depth(), 0);
+    assert_eq(ro.schema_generation(), 0);
+    assert(ro.as_untyped().mode() is ConnectionMode.CmRead);
+    assert(ro.execute_query_stub(&q_sql) is Result.Err(ConnectionError.IoFailure(_)));
+
+    let mut rw = open_memory_readwrite().unwrap();
+    assert_eq(rw.capability_name(), "write");
+    assert(rw.as_untyped().mode() is ConnectionMode.CmWrite);
+    assert(rw.execute_dml_stub(&dml_sql) is Result.Err(ConnectionError.IoFailure(_)));
+
+    let mut adm = open_memory_admin().unwrap();
+    assert_eq(adm.capability_name(), "admin");
+    assert(adm.as_untyped().mode() is ConnectionMode.CmAdmin);
+    assert(adm.execute_ddl_stub(&ddl_sql) is Result.Err(ConnectionError.IoFailure(_)));
+}
+
+@test
+fn test_capability_demotion_narrows_type_and_runtime_mode() {
+    let adm = open_memory_admin().unwrap();
+    assert(adm.as_untyped().mode() is ConnectionMode.CmAdmin);
+
+    let rw = adm.demote_to_write();
+    assert_eq(rw.capability_name(), "write");
+    assert(rw.as_untyped().mode() is ConnectionMode.CmWrite);
+
+    let ro = rw.demote_to_read();
+    assert_eq(ro.capability_name(), "read");
+    assert(ro.as_untyped().mode() is ConnectionMode.CmRead);
+
+    // Direct admin -> read demotion
+    let adm2 = open_memory_admin().unwrap();
+    let ro2 = adm2.demote_to_read();
+    assert_eq(ro2.capability_name(), "read");
+    assert(ro2.as_untyped().mode() is ConnectionMode.CmRead);
+}

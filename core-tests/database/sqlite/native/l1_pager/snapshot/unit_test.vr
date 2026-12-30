@@ -1,0 +1,48 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, snapshot
+// @description: Unit tests for core.database.sqlite.native.l1_pager.snapshot (SnapshotView, overlay lookup, freshness, monotonicity, ensure_fresh)
+
+module core_tests.database.sqlite.native.l1_pager.snapshot;
+
+mount core.collections.map.Map;
+mount core.database.sqlite.native.l1_pager.snapshot.{
+    SnapshotView, SnapshotError,
+    snapshot_new, snapshot_with_overlay,
+    snapshot_sees_at_least, ensure_fresh,
+};
+
+@test
+fn test_snapshot_new_and_monotonicity() {
+    let s1 = snapshot_new(5, 1, 100);
+    let s2 = snapshot_new(12, 2, 101);
+    assert_eq(s1.watermark(), 5);
+    assert_eq(s1.generation(), 1);
+    assert_eq(s1.epoch_id(), 100);
+    assert_eq(s1.overlay_size(), 0);
+    assert_eq(s1.lookup(1), -1);
+
+    assert(s1.is_fresh(5));
+    assert(!s1.is_fresh(6));
+    assert(ensure_fresh(&s1, 5) == Result.Ok(()));
+    assert(ensure_fresh(&s1, 12) == Result.Err(SnapshotError.Stale(12, 5)));
+
+    assert(snapshot_sees_at_least(&s2, &s1));
+    assert(snapshot_sees_at_least(&s1, &s1));
+    assert(!snapshot_sees_at_least(&s1, &s2));
+}
+
+@test
+fn test_snapshot_with_overlay_lookup() {
+    let mut overlay: Map<Int, Int> = Map.new();
+    let _ = overlay.insert(1, 32);
+    let _ = overlay.insert(7, 8256);
+
+    let snap = snapshot_with_overlay(9, 3, 200, overlay);
+    assert_eq(snap.overlay_size(), 2);
+    assert_eq(snap.lookup(1), 32);
+    assert_eq(snap.lookup(7), 8256);
+    assert_eq(snap.lookup(99), -1);
+    assert(snap.is_fresh(9));
+}

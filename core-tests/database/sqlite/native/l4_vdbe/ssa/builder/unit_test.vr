@@ -1,0 +1,67 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, builder
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.builder (SsaBuilder, emit_int_imm, emit_null, emit_arith, emit_result_row, emit_halt, finalize)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.builder;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, kind_eq, value_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.block.block_id_raw;
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.CursorOpKind;
+mount core.database.sqlite.native.l4_vdbe.ssa.builder.{
+    SsaBuilder, ArithOp,
+    ssa_builder_new, emit_int_imm, emit_null, emit_const,
+    emit_arith, emit_cursor_open, emit_column, emit_result_row,
+    emit_halt, emit_jump,
+};
+
+@test
+fn test_ssa_builder_arithmetic_and_finalize() {
+    let mut b = ssa_builder_new("SELECT 10 + 32".clone());
+    assert_eq(block_id_raw(&b.current_block_id()), 0);
+    assert_eq(b.block_count(), 1);
+
+    let v0 = emit_int_imm(&mut b, 0, 10_i64);
+    let v1 = emit_int_imm(&mut b, 1, 32_i64);
+    assert(kind_eq(&v0.kind(), &SValueKind.SkInt));
+    assert_eq(value_id_raw(&v0.id()), 1);
+    assert_eq(value_id_raw(&v1.id()), 2);
+
+    let sum = emit_arith(&mut b, ArithOp.AoAdd, 2, 0, 1);
+    assert_eq(value_id_raw(&sum.id()), 3);
+    assert(b.read_reg(2) is Maybe.Some(_));
+    assert(b.read_reg(9) is Maybe.None);
+
+    let _null_v = emit_null(&mut b, 3);
+    let _c = emit_const(&mut b, 4, SValueKind.SkText, 0);
+    emit_cursor_open(&mut b, 0, CursorOpKind.CoOpenRead, 2, 1);
+    let _col = emit_column(&mut b, 5, 0, 0);
+    emit_result_row(&mut b, 2, 1);
+
+    // Terminate entry block with halt (opens fresh successor block 1)
+    let next = emit_halt(&mut b, 0, "".clone());
+    assert_eq(block_id_raw(&next), 1);
+    assert_eq(b.block_count(), 2);
+
+    // Reaching defs reset across block boundary
+    assert(b.read_reg(2) is Maybe.None);
+
+    let prog = b.finalize();
+    assert_eq(prog.block_count(), 2);
+    assert(prog.total_instr_count() >= 10);
+}
+
+@test
+fn test_ssa_builder_jump_computes_predecessors() {
+    let mut b = ssa_builder_new("SELECT 1".clone());
+    let entry = b.current_block_id();
+    // Emit jump from block 0 to block 1 (which terminate() allocates as id 1)
+    let target = emit_jump(&mut b, core.database.sqlite.native.l4_vdbe.ssa.block.block_id(1));
+    assert_eq(block_id_raw(&target), 1);
+    let _after = emit_halt(&mut b, 0, "".clone());
+
+    let prog = b.finalize();
+    assert_eq(prog.graph().get(&entry).predecessor_count(), 0);
+    assert_eq(prog.graph().get(&target).predecessor_count(), 1);
+}

@@ -1,0 +1,97 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, wal_index
+// @description: Unit tests for core.database.sqlite.native.l1_pager.wal_index (hash slots, append/find frame clamps, reader marks, backfill bounds, checkpoint reset)
+
+module core_tests.database.sqlite.native.l1_pager.wal_index;
+
+mount core.database.sqlite.native.l1_pager.wal_index.{
+    HASHTABLE_NPAGE, HASHTABLE_NSLOT, N_READER_MARK, READMARK_NOT_USED, WALINDEX_HDR_VERSION,
+    wal_hash_slot, wal_index_new,
+};
+
+@test
+fn test_wal_index_constants_and_hash_slot() {
+    assert_eq(HASHTABLE_NPAGE, 4096);
+    assert_eq(HASHTABLE_NSLOT, 8192);
+    assert_eq(N_READER_MARK, 5);
+    assert_eq(WALINDEX_HDR_VERSION, 3007000);
+
+    let s1 = wal_hash_slot(1);
+    assert_eq(s1, 383);
+    let s2 = wal_hash_slot(100);
+    assert(s2 >= 0 && s2 < HASHTABLE_NSLOT);
+}
+
+@test
+fn test_wal_index_append_find_clamps_and_commit() {
+    let mut idx = wal_index_new(4096);
+    assert(!idx.is_initialised());
+    assert_eq(idx.mx_frame(), 0);
+    assert_eq(idx.n_page(), 0);
+    assert_eq(idx.n_backfill(), 0);
+    assert_eq(idx.size_bytes(), 136);
+
+    // Append two versions of page 5 (frames 1 and 3) and page 9 (frame 2)
+    idx.append_frame(5, 1);
+    idx.append_frame(9, 2);
+    idx.append_frame(5, 3);
+    idx.commit_header(3, 10_u32, 0x1111_u32, 0x2222_u32);
+
+    assert(idx.is_initialised());
+    assert_eq(idx.mx_frame(), 3);
+    assert_eq(idx.n_page(), 10);
+    assert_eq(idx.size_bytes(), 136 + 32768);
+
+    // Full snapshot sees newest frame 3 for page 5, frame 2 for page 9
+    assert(idx.find_frame(5, 3, 0) == Maybe.Some(3));
+    assert(idx.find_frame(9, 3, 0) == Maybe.Some(2));
+    assert(idx.find_frame(99, 3, 0) is Maybe.None);
+
+    // Earlier snapshot clamped at mx_frame=2 sees frame 1 for page 5
+    assert(idx.find_frame(5, 2, 0) == Maybe.Some(1));
+    // Backfill clamp excludes frames <= n_backfill_clamp
+    assert(idx.find_frame(9, 3, 2) is Maybe.None);
+    assert(idx.find_frame(5, 3, 2) == Maybe.Some(3));
+}
+
+@test
+fn test_wal_index_reader_marks_backfill_and_reset() {
+    let mut idx = wal_index_new(4096);
+    idx.append_frame(1, 1);
+    idx.append_frame(2, 2);
+    idx.commit_header(2, 4_u32, 1_u32, 2_u32);
+
+    // Two readers at mx_frame=2 share the same slot
+    let slot_a = idx.try_acquire_reader_mark();
+    let slot_b = idx.try_acquire_reader_mark();
+    assert(slot_a >= 1 && slot_a < N_READER_MARK);
+    assert_eq(slot_a, slot_b);
+    assert_eq(idx.min_active_reader_mark(), 2);
+
+    // Writer advances to mx_frame=5; backfill is clamped to min reader mark (2)
+    idx.append_frame(3, 3);
+    idx.append_frame(4, 4);
+    idx.append_frame(5, 5);
+    idx.commit_header(5, 6_u32, 1_u32, 2_u32);
+    assert(idx.advance_backfill(5));
+    assert_eq(idx.n_backfill(), 2);
+
+    // Releasing first reader keeps mark active; releasing second frees it
+    idx.release_reader_mark(slot_a);
+    assert_eq(idx.min_active_reader_mark(), 2);
+    idx.release_reader_mark(slot_b);
+    assert_eq(idx.min_active_reader_mark(), READMARK_NOT_USED);
+
+    // Now backfill can advance through frame 5
+    assert(idx.advance_backfill(5));
+    assert_eq(idx.n_backfill(), 5);
+
+    // Reset after checkpoint clears frames, sections, backfill, and re-arms init=false
+    idx.reset_after_checkpoint(9_u32, 10_u32);
+    assert(!idx.is_initialised());
+    assert_eq(idx.mx_frame(), 0);
+    assert_eq(idx.n_backfill(), 0);
+    assert_eq(idx.size_bytes(), 136);
+}

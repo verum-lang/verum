@@ -1,0 +1,86 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, inst
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.inst (CmpKind, inst_is_terminator, inst_terminator_targets, inst_dst, inst_operands)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.inst;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, SsaValue, ssa_value, value_id, value_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.block.{block_id, block_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.{
+    CmpKind, CursorOpKind, SsaInst,
+    cmp_kind_name, inst_is_terminator, inst_terminator_targets, inst_dst, inst_operands,
+};
+
+@test
+fn test_cmp_kind_names() {
+    assert_eq(cmp_kind_name(&CmpKind.CkEq), "Eq");
+    assert_eq(cmp_kind_name(&CmpKind.CkNe), "Ne");
+    assert_eq(cmp_kind_name(&CmpKind.CkLt), "Lt");
+    assert_eq(cmp_kind_name(&CmpKind.CkLe), "Le");
+    assert_eq(cmp_kind_name(&CmpKind.CkGt), "Gt");
+    assert_eq(cmp_kind_name(&CmpKind.CkGe), "Ge");
+}
+
+@test
+fn test_terminator_and_targets() {
+    let cond = ssa_value(value_id(1), SValueKind.SkBool);
+    let b1 = block_id(1);
+    let b2 = block_id(2);
+
+    let br_distinct = SsaInst.IBranch(cond.clone(), b1.clone(), b2.clone());
+    assert(inst_is_terminator(&br_distinct));
+    let t2 = inst_terminator_targets(&br_distinct);
+    assert_eq(t2.len(), 2);
+    assert_eq(block_id_raw(&t2[0]), 1);
+    assert_eq(block_id_raw(&t2[1]), 2);
+
+    // Same target on both arms deduplicates to 1 successor
+    let br_same = SsaInst.IBranch(cond.clone(), b1.clone(), b1.clone());
+    assert_eq(inst_terminator_targets(&br_same).len(), 1);
+
+    assert(inst_is_terminator(&SsaInst.IJump(b2.clone())));
+    assert_eq(inst_terminator_targets(&SsaInst.IJump(b2.clone())).len(), 1);
+    assert(inst_is_terminator(&SsaInst.IYield(b1.clone())));
+    assert_eq(inst_terminator_targets(&SsaInst.IYield(b1.clone())).len(), 1);
+    assert(inst_is_terminator(&SsaInst.IHalt(0, "".clone())));
+    assert_eq(inst_terminator_targets(&SsaInst.IHalt(0, "".clone())).len(), 0);
+    assert(inst_is_terminator(&SsaInst.IReturn(value_id(9))));
+    assert_eq(inst_terminator_targets(&SsaInst.IReturn(value_id(9))).len(), 0);
+}
+
+@test
+fn test_inst_dst_and_operands() {
+    let v1 = ssa_value(value_id(1), SValueKind.SkInt);
+    let v2 = ssa_value(value_id(2), SValueKind.SkInt);
+    let v3 = ssa_value(value_id(3), SValueKind.SkInt);
+
+    let imm = SsaInst.IIntImm(v1.clone(), 10_i64);
+    assert(!inst_is_terminator(&imm));
+    assert(inst_dst(&imm) is Maybe.Some(_));
+    assert_eq(inst_operands(&imm).len(), 0);
+
+    let add = SsaInst.IAdd(v3.clone(), v1.clone(), v2.clone());
+    match inst_dst(&add) {
+        Maybe.Some(d) => assert_eq(value_id_raw(&d.id()), 3),
+        Maybe.None => panic("expected dst v3"),
+    }
+    let ops = inst_operands(&add);
+    assert_eq(ops.len(), 2);
+    assert_eq(value_id_raw(&ops[0].id()), 1);
+    assert_eq(value_id_raw(&ops[1].id()), 2);
+
+    // Side-effecting instructions produce no dst
+    let open = SsaInst.ICursorOpen(0, CursorOpKind.CoOpenRead, 2, 3);
+    assert(inst_dst(&open) is Maybe.None);
+    assert_eq(inst_operands(&open).len(), 0);
+
+    let mut row_vals: List<SsaValue> = List.new();
+    row_vals.push(v1.clone());
+    row_vals.push(v3.clone());
+    let rr = SsaInst.IResultRow(row_vals);
+    assert(inst_dst(&rr) is Maybe.None);
+    assert_eq(inst_operands(&rr).len(), 2);
+}

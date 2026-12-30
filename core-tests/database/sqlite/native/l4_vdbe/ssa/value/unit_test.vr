@@ -1,0 +1,51 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, value
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.value (SValueKind, compatibility, ValueId, SsaValue)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.value;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{
+    SValueKind, ValueId, SsaValue,
+    kind_name, kinds_compatible, kind_eq,
+    value_id, value_id_raw, value_id_eq,
+    ssa_value, ssa_value_eq,
+};
+
+@test
+fn test_kind_names_equality_and_compatibility() {
+    assert_eq(kind_name(&SValueKind.SkNull), "Null");
+    assert_eq(kind_name(&SValueKind.SkInt), "Int");
+    assert_eq(kind_name(&SValueKind.SkReal), "Real");
+    assert_eq(kind_name(&SValueKind.SkText), "Text");
+    assert_eq(kind_name(&SValueKind.SkBlob), "Blob");
+    assert_eq(kind_name(&SValueKind.SkBool), "Bool");
+    assert_eq(kind_name(&SValueKind.SkRowId), "RowId");
+    assert_eq(kind_name(&SValueKind.SkAny), "Any");
+
+    assert(kind_eq(&SValueKind.SkInt, &SValueKind.SkInt));
+    assert(!kind_eq(&SValueKind.SkInt, &SValueKind.SkReal));
+    assert(kinds_compatible(&SValueKind.SkInt, &SValueKind.SkInt));
+    assert(!kinds_compatible(&SValueKind.SkInt, &SValueKind.SkText));
+    assert(kinds_compatible(&SValueKind.SkAny, &SValueKind.SkText));
+    assert(kinds_compatible(&SValueKind.SkBlob, &SValueKind.SkAny));
+}
+
+@test
+fn test_value_id_and_ssa_value() {
+    let id1 = value_id(1);
+    let id1b = value_id(1);
+    let id2 = value_id(2);
+    assert_eq(value_id_raw(&id1), 1);
+    assert(value_id_eq(&id1, &id1b));
+    assert(!value_id_eq(&id1, &id2));
+
+    let v1 = ssa_value(id1, SValueKind.SkInt);
+    let v1_clone = v1.clone();
+    let v2 = ssa_value(id2, SValueKind.SkInt);
+    assert(value_id_eq(&v1.id(), &id1));
+    assert(kind_eq(&v1.kind(), &SValueKind.SkInt));
+    assert(ssa_value_eq(&v1, &v1_clone));
+    assert(!ssa_value_eq(&v1, &v2));
+}

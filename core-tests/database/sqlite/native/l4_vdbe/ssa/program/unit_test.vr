@@ -1,0 +1,28 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, program
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.program (ssa_program_new, fresh_value_id, block_count, total_instr_count, graph, get_cursor_decl)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.program;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.value_id_raw;
+mount core.database.sqlite.native.l4_vdbe.ssa.block.block_id_raw;
+mount core.database.sqlite.native.l4_vdbe.ssa.program.{SsaProgram, ssa_program_new};
+
+@test
+fn test_ssa_program_creation_and_value_allocation() {
+    let mut prog = ssa_program_new("SELECT 1 + 2".clone());
+    assert_eq(prog.block_count(), 1);
+    assert_eq(prog.total_instr_count(), 1);
+    assert_eq(block_id_raw(&prog.graph().entry_id()), 0);
+    assert(prog.get_cursor_decl(0) is Maybe.None);
+
+    // ValueId(0) is reserved; first allocated id is 1
+    assert_eq(prog.value_count(), 1);
+    let v1 = prog.fresh_value_id();
+    let v2 = prog.fresh_value_id();
+    assert_eq(value_id_raw(&v1), 1);
+    assert_eq(value_id_raw(&v2), 2);
+    assert_eq(prog.value_count(), 3);
+}

@@ -1,0 +1,46 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, typed_database
+// @description: Unit tests for core.database.sqlite.typed_database (capability-bounded Database<SqlitePool, C> constructors and CapabilitySet lattice)
+
+module core_tests.database.sqlite.typed_database;
+
+mount core.database.common.capability.CapabilitySet;
+mount core.database.common.error.AdapterId;
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.sqlite.adapter.SqliteConfig;
+mount core.database.sqlite.pool.SqlitePool;
+mount core.database.sqlite.typed_database.{
+    sqlite_readonly_database_from_pool,
+    sqlite_database_from_pool,
+    sqlite_admin_database_from_pool,
+};
+
+fn sqlite_pool(cfg: SqliteConfig) -> SqlitePool {
+    let pcfg = PoolConfig.default(AdapterId.AdSqlite).with_min(1).with_max(2);
+    SqlitePool.launch(cfg, pcfg).unwrap()
+}
+
+@test
+fn test_sqlite_typed_database_capability_lattice() {
+    // Note: foreign protocol methods on Database<SqlitePool, C> (SqliteReadDatabase.query_rows, etc.)
+    // are tracked under T6737 (foreign protocol impls in baked stdlib) and T6844 (SqliteTxScope E312).
+    let db_ro = sqlite_readonly_database_from_pool(sqlite_pool(SqliteConfig.in_memory_readonly()));
+    let db_rw = sqlite_database_from_pool(sqlite_pool(SqliteConfig.in_memory_readwrite()));
+    let db_admin = sqlite_admin_database_from_pool(sqlite_pool(SqliteConfig.in_memory_admin()));
+
+    let ro_caps = CapabilitySet.read_only();
+    let rw_caps = CapabilitySet.read_write_tx();
+    let admin_caps = CapabilitySet.admin();
+
+    assert(db_ro.capabilities().is_subset_of(&ro_caps));
+    assert(db_ro.capabilities().is_subset_of(&rw_caps));
+    assert(db_rw.capabilities().is_subset_of(&rw_caps));
+    assert(db_rw.capabilities().is_subset_of(&admin_caps));
+    assert(!db_rw.capabilities().is_subset_of(&ro_caps));
+    assert(!db_admin.capabilities().is_subset_of(&rw_caps));
+    assert(db_ro.capabilities().render().len() > 0);
+    assert(db_rw.capabilities().render().len() > 0);
+    assert(db_admin.capabilities().render().len() > 0);
+}
