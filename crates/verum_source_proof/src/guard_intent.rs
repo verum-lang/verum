@@ -435,6 +435,7 @@ pub mod plan;
 fn inspect<T>(
     source: &str,
     declaration: &str,
+    expected_result: Primitive,
     visit: impl FnOnce(&FunctionDecl, Params, &Expr) -> Result<T>,
 ) -> Result<T> {
     if source.len() > admission::MAX_BYTES {
@@ -466,7 +467,7 @@ fn inspect<T>(
         }
         let (params, ret) = signature(source, f)?;
         if f.name.as_str() == declaration {
-            if ret != Primitive::Bool {
+            if ret != expected_result {
                 return Err(Error::WrongType);
             }
             selected = Some((f, params));
@@ -484,7 +485,7 @@ fn inspect<T>(
 }
 
 fn parse_guard(source: &str, declaration: &str) -> Result<ParsedGuard> {
-    inspect(source, declaration, |f, parameters, body| {
+    inspect(source, declaration, Primitive::Bool, |f, parameters, body| {
         parse_projection(source, declaration, f, parameters, body)
     })
 }

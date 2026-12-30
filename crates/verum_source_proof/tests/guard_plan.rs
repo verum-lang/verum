@@ -203,6 +203,7 @@ fn evaluate(
             Ge(i, j) => params[i] >= params[j],
             Literal(flag) => flag,
             Result => result,
+            Integer(_) => panic!("unexpected integer operation in Boolean projection"),
             Not => !values.pop().unwrap(),
             And | Or | Implies => {
                 let b = values.pop().unwrap();
@@ -249,4 +250,146 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
         }
         assert_eq!(failures, expected);
     }
+}
+
+// The same address renew_deadline/ensures[1] occurs in all four cases.
+// Check the expected *input* and the expected *body* before considering a
+// candidate. This is deliberately not an evaluation of unbounded source Int.
+#[test]
+fn renew_deadline_domain_and_body_are_independent_before_dispatch() {
+    use verum_common::List;
+    use verum_source_proof::guard_intent::plan::{IntOp as I, build_integer};
+
+    let owner = "renew_deadline";
+    let requirement = SOURCE.lines().nth(60).unwrap();
+    let rejection = SOURCE.lines().nth(62).unwrap();
+    let branch = SOURCE.lines().nth(64).unwrap();
+    assert_eq!(SOURCE.matches(requirement).count(), 1);
+    assert_eq!(SOURCE.matches(branch).count(), 1);
+    assert!(branch.ends_with("now < expires_at {"));
+    assert!(rejection.ends_with(" -> result == expires_at"));
+
+    let int = |i| Integer(I::Param(i));
+    let k = |n| Integer(I::Constant(n));
+    let guard = |comparison| [
+        Atom(Flag(0)), int(1), int(4), Integer(I::Eq), And,
+        int(2), int(5), Integer(I::Eq), And, int(6), int(3), Integer(comparison), And,
+    ];
+    let mut expected_denial = List::from(guard(I::Lt).as_slice());
+    expected_denial.extend([Not, Result, int(3), Integer(I::Eq), Implies]);
+
+    let mut approved = List::new();
+    for narrow in [false, true] {
+        let mut domain = List::from([
+            int(2), k(0), Integer(I::Ge),
+            int(6), k(0), Integer(I::Ge), And,
+            int(6), k(1_000_000_000_000), Integer(I::Le), And,
+            int(3), k(0), Integer(I::Ge), And,
+            int(7), k(1), Integer(I::Ge), And,
+            int(7), k(3600), Integer(I::Le), And,
+        ].as_slice());
+        if narrow {
+            domain.extend([int(6), int(3), Integer(I::Ne), And]);
+        }
+        for inclusive in [false, true] {
+            let test = guard(if inclusive { I::Le } else { I::Lt });
+            let mut expected_body = List::from(test.as_slice());
+            expected_body.extend([int(6), int(7), Integer(I::Add), int(3), Integer(I::Select)]);
+            let mut source = verum_common::Text::from(SOURCE);
+            if narrow {
+                let restricted = format!("{requirement} && now != expires_at");
+                source = source.replace(requirement, &restricted);
+            }
+            if inclusive {
+                source = source.replace(branch, &branch.replace("now <", "now <="));
+            }
+            assert_eq!(source.as_str().lines().nth(62), Some(rejection));
+            assert_eq!(build(&source, owner), Err(Error::WrongType));
+            assert_eq!(extract(&source, owner, 1), Err(Error::WrongType));
+            let plan = build_integer(&source, owner).unwrap();
+            assert_eq!(plan.schema, "verum-int-plan/1");
+            assert_eq!(plan.context.result_type, Primitive::Int);
+            assert_eq!(plan.context.arithmetic, "source_int_unresolved");
+            let variables = [
+                "has_holder", "holder_id", "cur_fence", "expires_at",
+                "req_owner", "req_fence", "now", "ttl",
+            ];
+            assert_eq!(plan.context.parameters.len(), variables.len());
+            for (idx, expected) in variables.iter().enumerate() {
+                let (name, ty) = &plan.context.parameters[idx];
+                assert_eq!(name.as_str(), *expected);
+                let expected_type = if idx == 0 { Primitive::Bool } else { Primitive::Int };
+                assert_eq!(*ty, expected_type);
+            }
+            assert_eq!(plan.context.requires.len(), 1);
+            assert_eq!(plan.context.requires[0].postfix, domain);
+            assert_eq!(plan.context.result_equals.postfix, expected_body);
+            assert_eq!(plan.ensures.len(), 2);
+            let clause = &plan.ensures[1];
+            assert_eq!(clause.index, 1);
+            assert_eq!(clause.conjuncts.len(), 1);
+            assert_eq!(clause.conjuncts[0].formula.postfix, expected_denial);
+            assert!(plan.input_domain.is_some());
+            approved.push((narrow, inclusive, source, plan));
+        }
+    }
+
+    for (narrow, inclusive, source, reviewed) in &approved {
+        reviewed.check_binding(source, reviewed.ensures.as_slice()).unwrap();
+        for (other_domain, other_body, candidate, reported) in &approved {
+            assert_eq!(reviewed.input_domain == reported.input_domain, narrow == other_domain);
+            if (narrow, inclusive) == (other_domain, other_body) {
+                continue;
+            }
+            if narrow == other_domain {
+                assert_eq!(reviewed.ensures[1].span, reported.ensures[1].span);
+            }
+            assert_ne!(
+                reviewed.ensures[1].conjuncts[0].id,
+                reported.ensures[1].conjuncts[0].id,
+            );
+            assert_eq!(
+                reviewed.check_binding(candidate, reported.ensures.as_slice()),
+                Err(Error::ChangedContext),
+            );
+            let mut swapped = reviewed.ensures.clone();
+            swapped[1] = reported.ensures[1].clone();
+            assert_eq!(
+                reviewed.check_binding(source, swapped.as_slice()),
+                Err(Error::ChangedRoot),
+            );
+        }
+    }
+}
+
+#[test]
+fn premise_ids_bind_order_and_type_without_folding_duplicate_clauses() {
+    use verum_source_proof::guard_intent::plan::build_integer;
+    let owner = "release_keeps_fence";
+    let repeated = SOURCE.replace(
+        "requires cur_fence >= 0 && cur_fence <= 1000000000",
+        "requires cur_fence >= 0\n    requires cur_fence >= 0",
+    );
+    let baseline = build_integer(&repeated, owner).unwrap();
+    let original = baseline.input_domain.as_ref().unwrap();
+    assert_eq!(original.premise_ids.len(), 2);
+    assert_ne!(original.premise_ids[0], original.premise_ids[1]);
+    let changed = repeated.replace(
+        "requires cur_fence >= 0\n    requires cur_fence >= 0",
+        "requires cur_fence >= 0\n    requires cur_fence > 0",
+    );
+    let revised = build_integer(&changed, owner).unwrap();
+    let other = revised.input_domain.as_ref().unwrap();
+    assert_ne!(original.id, other.id);
+    assert_eq!(original.premise_ids[0], other.premise_ids[0]);
+    assert_ne!(original.premise_ids[1], other.premise_ids[1]);
+    assert_eq!(
+        baseline.check_binding(&changed, revised.ensures.as_slice()),
+        Err(Error::ChangedContext)
+    );
+    let ill_typed = repeated.replace(
+        "release_keeps_fence(cur_fence: Int)",
+        "release_keeps_fence(cur_fence: Bool)",
+    );
+    assert_eq!(build_integer(&ill_typed, owner), Err(Error::WrongType));
 }

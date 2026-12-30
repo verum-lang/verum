@@ -1,4 +1,4 @@
-//! Preflight trace for pure Bool expressions, independent of projection
+//! Preflight trace for pure Bool and Int expressions, independent of projection
 //! availability. No operator resolution, VC discharge or certificate here.
 use super::{
     BinOp, Error, Expr, ExprKind, List, LiteralKind, Params, Predicate, Primitive, Result,
@@ -18,6 +18,23 @@ pub enum Op {
     And,
     Or,
     Implies,
+    Integer(IntOp),
+}
+
+/// Source syntax only. Never interpret Add as unbounded addition or as
+/// machine arithmetic without a separate, independently checked elaboration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum IntOp {
+    Param(usize),
+    Constant(i64),
+    Add,
+    Eq,
+    Ne,
+    Ge,
+    Lt,
+    Le,
+    Gt,
+    Select,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -54,10 +71,51 @@ pub struct Context {
     pub result_equals: Formula,
 }
 
+/// The identity of a declared domain can be compared across changes to the
+/// body. It cannot authorize a proof for another implementation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InputDomain {
+    pub id: Text,
+    /// One ID per requires clause, in declaration order, including duplicates.
+    pub premise_ids: List<Text>,
+}
+
+impl InputDomain {
+    fn from_context(context: &Context) -> Result<Self> {
+        // Hash the parameter telescope once, independently of source offsets.
+        // Each premise remains identifiable if another clause is edited.
+        let signature = digest(&(
+            "verum-int-signature/1",
+            &context.owner.declaration,
+            &context.parameters,
+            context.result_type,
+            context.declared_mode,
+            context.arithmetic,
+            &context.elaborator,
+            &context.checker,
+        ))?;
+        let mut premise_ids = List::new();
+        for (index, premise) in context.requires.iter().enumerate() {
+            premise_ids.push(digest(&(
+                "verum-int-requires/1",
+                &signature,
+                index,
+                &premise.postfix,
+            ))?);
+        }
+        let id = digest(&("verum-int-input/1", signature, &premise_ids))?;
+        Ok(Self { id, premise_ids })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub schema: &'static str,
     pub context: Context,
+    /// Exact ordered input restrictions of the Int preflight, independent
+    /// of the implementation. Never a cache key for proving a postcondition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_domain: verum_common::Maybe<InputDomain>,
     pub ensures: List<Slot>,
 }
 
@@ -66,7 +124,7 @@ impl Plan {
     /// only that this ordered manifest and source agree, never that a
     /// backend actually checked each component of the merged obligation.
     pub fn check_binding(&self, source: &str, reported: &[Slot]) -> Result<()> {
-        if self != &build(source, &self.context.owner.declaration)? {
+        if self != &build_for(source, &self.context.owner.declaration, self.context.result_type)? {
             return Err(Error::ChangedContext);
         }
         if self.ensures.as_slice() != reported {
@@ -92,47 +150,98 @@ fn formula(
     root: &Expr,
     post: bool,
     left: &mut usize,
+    expected: Primitive,
+    result_type: Primitive,
 ) -> Result<Formula> {
+    use verum_ast::expr::ConditionKind;
+    use Primitive::{Bool, Int};
+
     enum Visit<'a> {
-        Read(&'a Expr),
+        Read(&'a Expr, Primitive),
         Emit(Op),
     }
-    let mut stack = List::from_single(Visit::Read(root));
+    let mut stack = List::from_single(Visit::Read(root, expected));
     let mut postfix = List::new();
     while let Some(next) = stack.pop() {
         if stack.len() >= admission::MAX_DEPTH {
             return Err(Error::Limit);
         }
         charge(left)?;
-        let expr = match next {
-            Visit::Read(expr) => strip(expr),
+        let (expr, need) = match next {
+            Visit::Read(expr, ty) => (strip(expr), ty),
             Visit::Emit(op) => {
                 postfix.push(op);
                 continue;
             }
         };
         let atom = match &expr.kind {
-            ExprKind::Path(_) if post && name(expr)? == "result" => Op::Result,
-            ExprKind::Path(_) => Op::Atom(Predicate::Flag(slot(params, expr, Primitive::Bool)?)),
-            ExprKind::Literal(value) => match &value.kind {
-                LiteralKind::Bool(flag) => Op::Literal(*flag),
+            ExprKind::Path(_) if post && name(expr)? == "result" => {
+                if need != result_type {
+                    return Err(Error::WrongType);
+                }
+                Op::Result
+            }
+            ExprKind::Path(_) => match need {
+                Bool => Op::Atom(Predicate::Flag(slot(params, expr, Bool)?)),
+                Int => Op::Integer(IntOp::Param(slot(params, expr, Int)?)),
+            },
+            ExprKind::Literal(value) => match (&value.kind, need) {
+                (LiteralKind::Bool(flag), Bool) => Op::Literal(*flag),
+                (LiteralKind::Int(n), Int) if n.suffix.is_none() => {
+                    let k = i64::try_from(n.value).map_err(|_| Error::Unsupported)?;
+                    Op::Integer(IntOp::Constant(k))
+                }
                 _ => return Err(Error::WrongType),
             },
-            ExprKind::Unary { op: UnOp::Not, expr } => {
+            ExprKind::Unary { op: UnOp::Not, expr } if need == Bool => {
                 stack.push(Visit::Emit(Op::Not));
-                stack.push(Visit::Read(expr));
+                stack.push(Visit::Read(expr, Bool));
+                continue;
+            }
+            ExprKind::If { condition, then_branch, else_branch: Some(other) } if need == Int => {
+                let [ConditionKind::Expr(guard)] = condition.conditions.as_slice() else {
+                    return Err(Error::Unsupported);
+                };
+                let ExprKind::Block(other) = &other.kind else {
+                    return Err(Error::Unsupported);
+                };
+                if !then_branch.stmts.is_empty() || !other.stmts.is_empty() {
+                    return Err(Error::Unsupported);
+                }
+                let yes = then_branch.expr.as_deref().ok_or(Error::Unsupported)?;
+                let no = other.expr.as_deref().ok_or(Error::Unsupported)?;
+                stack.push(Visit::Emit(Op::Integer(IntOp::Select)));
+                stack.push(Visit::Read(no, Int));
+                stack.push(Visit::Read(yes, Int));
+                stack.push(Visit::Read(guard, Bool));
                 continue;
             }
             ExprKind::Binary { op, left: x, right: y } => match op {
-                BinOp::Imply | BinOp::And | BinOp::Or => {
+                BinOp::Imply | BinOp::And | BinOp::Or if need == Bool => {
                     let op = match op {
                         BinOp::Imply => Op::Implies,
                         BinOp::And => Op::And,
                         _ => Op::Or,
                     };
                     stack.push(Visit::Emit(op));
-                    stack.push(Visit::Read(y));
-                    stack.push(Visit::Read(x));
+                    stack.push(Visit::Read(y, Bool));
+                    stack.push(Visit::Read(x, Bool));
+                    continue;
+                }
+                _ if result_type == Int => {
+                    let op = match (op, need) {
+                        (BinOp::Add, Int) => IntOp::Add,
+                        (BinOp::Eq, Bool) => IntOp::Eq,
+                        (BinOp::Ne, Bool) => IntOp::Ne,
+                        (BinOp::Ge, Bool) => IntOp::Ge,
+                        (BinOp::Lt, Bool) => IntOp::Lt,
+                        (BinOp::Le, Bool) => IntOp::Le,
+                        (BinOp::Gt, Bool) => IntOp::Gt,
+                        _ => return Err(Error::Unsupported),
+                    };
+                    stack.push(Visit::Emit(Op::Integer(op)));
+                    stack.push(Visit::Read(y, Int));
+                    stack.push(Visit::Read(x, Int));
                     continue;
                 }
                 BinOp::Ge if matches!(&strip(y).kind, ExprKind::Literal(value)
@@ -164,7 +273,16 @@ fn formula(
 /// Split only top-level conjunctions within a postcondition. Never split
 /// inside an implication, a negation, an antecedent or a disjunction.
 pub fn build(source: &str, declaration: &str) -> Result<Plan> {
-    inspect(source, declaration, |f, params, body| {
+    build_for(source, declaration, Primitive::Bool)
+}
+
+/// Inventory for a pure Int result. No projection, worker or solver is invoked.
+pub fn build_integer(source: &str, declaration: &str) -> Result<Plan> {
+    build_for(source, declaration, Primitive::Int)
+}
+
+fn build_for(source: &str, declaration: &str, result_type: Primitive) -> Result<Plan> {
+    inspect(source, declaration, result_type, |f, params, body| {
         if f.ensures.is_empty() {
             return Err(Error::Missing);
         }
@@ -177,7 +295,9 @@ pub fn build(source: &str, declaration: &str) -> Result<Plan> {
             if !f.span.contains(e.span) {
                 return Err(Error::InvalidSpan);
             }
-            requires.push(formula(source, &params, e, false, &mut left)?);
+            requires.push(formula(
+                source, &params, e, false, &mut left, Primitive::Bool, result_type,
+            )?);
         }
         let context = Context {
             owner: SourceBinding {
@@ -185,16 +305,21 @@ pub fn build(source: &str, declaration: &str) -> Result<Plan> {
                 declaration: declaration.into(),
                 span: Some(location(source, f.span)?),
             },
-            result_type: Primitive::Bool,
+            result_type,
             declared_mode: "formal",
             arithmetic: "source_int_unresolved",
             elaborator: elaborator_identity().into(),
             checker: admission::checker_identity().into(),
             requires,
-            result_equals: formula(source, &params, body, false, &mut left)?,
+            result_equals: formula(
+                source, &params, body, false, &mut left, result_type, result_type,
+            )?,
             parameters: params,
         };
-        let schema = "verum-guard-plan/1";
+        let (schema, input_domain) = match result_type {
+            Primitive::Bool => ("verum-guard-plan/1", None),
+            Primitive::Int => ("verum-int-plan/1", Some(InputDomain::from_context(&context)?)),
+        };
         let context_id = digest(&(schema, &context))?;
         let mut ensures = List::new();
         for (index, clause) in f.ensures.iter().enumerate() {
@@ -218,13 +343,15 @@ pub fn build(source: &str, declaration: &str) -> Result<Plan> {
                 if !clause.span.contains(expr.span) {
                     return Err(Error::InvalidSpan);
                 }
-                let formula = formula(source, &context.parameters, expr, true, &mut left)?;
+                let formula = formula(
+                    source, &context.parameters, expr, true, &mut left, Primitive::Bool, result_type,
+                )?;
                 let ordinal = conjuncts.len();
                 let key = digest(&("guard-component/1", &context_id, &id, ordinal, &formula))?;
                 conjuncts.push(Component { index: ordinal, id: key, formula });
             }
             ensures.push(Slot { index, id, span, conjuncts });
         }
-        Ok(Plan { schema, context, ensures })
+        Ok(Plan { schema, context, input_domain, ensures })
     })
 }
