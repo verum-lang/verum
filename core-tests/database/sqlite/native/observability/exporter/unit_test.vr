@@ -1,0 +1,50 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, observability, exporter
+// @description: Unit tests for core.database.sqlite.native.observability.exporter (PrometheusExporter, JsonLineExporter, SqliteOtlpExporter)
+
+module core_tests.database.sqlite.native.observability.exporter;
+
+mount core.database.sqlite.native.observability.registry.registry_new;
+mount core.database.sqlite.native.observability.exporter.{
+    MetricExporter, prometheus, json_lines, otlp, otlp_export,
+};
+
+@test
+fn test_prometheus_jsonl_and_otlp_exporters() {
+    let mut reg = registry_new();
+    reg.add_counter("queries_total".clone(), 7_i64);
+    reg.set_gauge("open_cursors".clone(), 2_i64);
+    reg.observe("query_latency_ns".clone(), 5000_i64);
+
+    // Prometheus text exposition format
+    let prom = prometheus();
+    assert_eq(prom.name(), "prometheus");
+    let prom_txt = prom.render(&reg);
+    assert(prom_txt.contains(&"# TYPE queries_total counter"));
+    assert(prom_txt.contains(&"queries_total 7"));
+    assert(prom_txt.contains(&"# TYPE open_cursors gauge"));
+    assert(prom_txt.contains(&"open_cursors 2"));
+    assert(prom_txt.contains(&"# TYPE query_latency_ns histogram"));
+    assert(prom_txt.contains(&"query_latency_ns_bucket{le=\"+Inf\"} 1"));
+    assert(prom_txt.contains(&"query_latency_ns_sum 5000"));
+    assert(prom_txt.contains(&"query_latency_ns_count 1"));
+
+    // JSON-lines format (including JSON string escaping of quotes/backslashes)
+    let mut esc_reg = registry_new();
+    esc_reg.inc_counter("q\"a\\b".clone());
+    let jl = json_lines();
+    assert_eq(jl.name(), "jsonl");
+    let jl_txt = jl.render(&reg);
+    assert(jl_txt.contains(&"\"type\":\"counter\",\"name\":\"queries_total\",\"value\":7"));
+    assert(jl_txt.contains(&"\"type\":\"gauge\",\"name\":\"open_cursors\",\"value\":2"));
+    assert(jl_txt.contains(&"\"type\":\"histogram\",\"name\":\"query_latency_ns\",\"count\":1,\"sum_ns\":5000"));
+    let esc_txt = jl.render(&esc_reg);
+    assert(esc_txt.contains(&"\"q\\\"a\\\\b\""));
+
+    // OTLP-shaped records
+    let o = otlp();
+    let pts = otlp_export(&o, &reg);
+    assert_eq(pts.len(), 3);
+}

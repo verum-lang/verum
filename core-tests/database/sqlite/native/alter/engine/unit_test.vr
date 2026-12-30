@@ -1,0 +1,118 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, alter, engine
+// @description: Unit tests for core.database.sqlite.native.alter.engine (generate_sql with quote escaping, AlterEngine state machine, failure paths)
+
+module core_tests.database.sqlite.native.alter.engine;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.alter.op.{
+    column_def, rename_table, rename_column, add_column, drop_column, alter_default,
+};
+mount core.database.sqlite.native.alter.validator.{
+    AlterValidationError, AlterSchemaSnapshot, column_shape, table_shape, snapshot_new,
+};
+mount core.database.sqlite.native.alter.delta.SchemaDelta;
+mount core.database.sqlite.native.alter.engine.{
+    AlterEngineFailure, AlterEnginePhase, phase_name, engine_new, generate_sql,
+};
+
+fn runner_ok(_sql: &Text) -> Maybe<Text> { Maybe.None }
+fn runner_fail(_sql: &Text) -> Maybe<Text> { Maybe.Some("disk full".clone()) }
+
+fn sample_snapshot() -> AlterSchemaSnapshot {
+    let mut snap = snapshot_new();
+    let mut cols = List.new();
+    cols.push(column_shape("id".clone(), true));
+    cols.push(column_shape("name".clone(), false));
+    snap.add_table(table_shape("users".clone(), cols));
+    snap
+}
+
+@test
+fn test_generate_sql_all_variants_and_identifier_quoting() {
+    assert_eq(
+        generate_sql(&rename_table("a\"b".clone(), "c\"d".clone())),
+        "ALTER TABLE \"a\"\"b\" RENAME TO \"c\"\"d\"",
+    );
+    assert_eq(
+        generate_sql(&rename_column("users".clone(), "old".clone(), "new".clone())),
+        "ALTER TABLE \"users\" RENAME COLUMN \"old\" TO \"new\"",
+    );
+    let col = column_def("bio".clone(), "TEXT".clone())
+        .require_not_null()
+        .with_default("''".clone())
+        .unique();
+    assert_eq(
+        generate_sql(&add_column("users".clone(), col)),
+        "ALTER TABLE \"users\" ADD COLUMN \"bio\" TEXT NOT NULL DEFAULT '' UNIQUE",
+    );
+    assert_eq(
+        generate_sql(&drop_column("users".clone(), "old".clone())),
+        "ALTER TABLE \"users\" DROP COLUMN \"old\"",
+    );
+    assert_eq(
+        generate_sql(&alter_default("users".clone(), "name".clone(), Maybe.Some("'anon'".clone()))),
+        "ALTER TABLE \"users\" ALTER COLUMN \"name\" SET DEFAULT 'anon'",
+    );
+    assert_eq(
+        generate_sql(&alter_default("users".clone(), "name".clone(), Maybe.None)),
+        "ALTER TABLE \"users\" ALTER COLUMN \"name\" DROP DEFAULT",
+    );
+}
+
+@test
+fn test_alter_engine_lifecycle_and_failure_states() {
+    let snap = sample_snapshot();
+
+    // Happy path: Init -> Validating -> GeneratingSql -> Executing -> ApplyingDelta -> Done
+    let mut eng = engine_new(rename_column("users".clone(), "name".clone(), "full_name".clone()));
+    assert_eq(phase_name(&eng.current_phase()), "init");
+    assert(!eng.is_terminal());
+    assert(eng.delta().is_none());
+
+    eng.step(&snap, runner_ok);
+    assert_eq(phase_name(&eng.current_phase()), "validating");
+    eng.step(&snap, runner_ok);
+    assert_eq(phase_name(&eng.current_phase()), "generating_sql");
+    eng.step(&snap, runner_ok);
+    assert_eq(phase_name(&eng.current_phase()), "executing");
+    eng.step(&snap, runner_ok);
+    assert_eq(phase_name(&eng.current_phase()), "applying_delta");
+    assert(eng.delta().is_some());
+    eng.step(&snap, runner_ok);
+    assert_eq(phase_name(&eng.current_phase()), "done");
+    assert(eng.is_terminal());
+    match eng.delta() {
+        Maybe.Some(SchemaDelta.SdColumnRenamed(t, o, n)) => {
+            assert_eq(t, "users");
+            assert_eq(o, "name");
+            assert_eq(n, "full_name");
+        }
+        _ => panic("expected SdColumnRenamed delta"),
+    }
+    // Further steps on terminal engine are no-ops
+    eng.step(&snap, runner_fail);
+    assert_eq(phase_name(&eng.current_phase()), "done");
+
+    // Validation failure skips execution and preserves structured AlterValidationError
+    let mut bad_val = engine_new(drop_column("users".clone(), "id".clone()));
+    while !bad_val.is_terminal() { bad_val.step(&snap, runner_ok); }
+    match bad_val.current_phase() {
+        AlterEnginePhase.EpFailed(AlterEngineFailure.AefValidation(e)) => {
+            assert_eq(e, AlterValidationError.VePrimaryKey("users".clone(), "id".clone()));
+        }
+        _ => panic("expected EpFailed(AefValidation(VePrimaryKey))"),
+    }
+
+    // Execution failure surfaces AefExecution
+    let mut bad_exec = engine_new(rename_table("users".clone(), "people".clone()));
+    while !bad_exec.is_terminal() { bad_exec.step(&snap, runner_fail); }
+    match bad_exec.current_phase() {
+        AlterEnginePhase.EpFailed(AlterEngineFailure.AefExecution(msg)) => {
+            assert_eq(msg, "disk full");
+        }
+        _ => panic("expected EpFailed(AefExecution)"),
+    }
+}

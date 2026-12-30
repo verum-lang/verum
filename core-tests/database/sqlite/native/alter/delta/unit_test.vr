@@ -1,0 +1,88 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, alter, delta
+// @description: Unit tests for core.database.sqlite.native.alter.delta (delta_from, dep_kind_name, dependent_object, ImpactReport)
+
+module core_tests.database.sqlite.native.alter.delta;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.alter.op.{
+    column_def, rename_table, rename_column, add_column, drop_column, alter_default,
+};
+mount core.database.sqlite.native.alter.delta.{
+    SchemaDelta, delta_from,
+    DependentObjectKind, dep_kind_name, dependent_object,
+    report_for,
+};
+
+@test
+fn test_delta_from_all_alter_ops() {
+    match delta_from(&rename_table("a".clone(), "b".clone())) {
+        SchemaDelta.SdTableRenamed(old, new) => {
+            assert_eq(old, "a");
+            assert_eq(new, "b");
+        }
+        _ => panic("expected SdTableRenamed"),
+    }
+    match delta_from(&rename_column("t".clone(), "c1".clone(), "c2".clone())) {
+        SchemaDelta.SdColumnRenamed(t, old, new) => {
+            assert_eq(t, "t");
+            assert_eq(old, "c1");
+            assert_eq(new, "c2");
+        }
+        _ => panic("expected SdColumnRenamed"),
+    }
+    match delta_from(&add_column("t".clone(), column_def("c3".clone(), "INT".clone()))) {
+        SchemaDelta.SdColumnAdded(t, c) => {
+            assert_eq(t, "t");
+            assert_eq(c, "c3");
+        }
+        _ => panic("expected SdColumnAdded"),
+    }
+    match delta_from(&drop_column("t".clone(), "c3".clone())) {
+        SchemaDelta.SdColumnDropped(t, c) => {
+            assert_eq(t, "t");
+            assert_eq(c, "c3");
+        }
+        _ => panic("expected SdColumnDropped"),
+    }
+    match delta_from(&alter_default("t".clone(), "c1".clone(), Maybe.Some("42".clone()))) {
+        SchemaDelta.SdColumnDefaultChanged(t, c, d) => {
+            assert_eq(t, "t");
+            assert_eq(c, "c1");
+            match d {
+                Maybe.Some(v) => assert_eq(v, "42"),
+                Maybe.None => panic("expected Some default"),
+            }
+        }
+        _ => panic("expected SdColumnDefaultChanged"),
+    }
+}
+
+@test
+fn test_impact_report_counts_and_rewrite_hints() {
+    assert_eq(dep_kind_name(&DependentObjectKind.DkTrigger), "trigger");
+    assert_eq(dep_kind_name(&DependentObjectKind.DkView), "view");
+    assert_eq(dep_kind_name(&DependentObjectKind.DkIndex), "index");
+    assert_eq(dep_kind_name(&DependentObjectKind.DkForeignKey), "foreign_key");
+
+    let d = delta_from(&rename_table("users".clone(), "accounts".clone()));
+    let mut deps = List.new();
+    deps.push(dependent_object(DependentObjectKind.DkView, "v_active".clone(), "SELECT * FROM users".clone()));
+    deps.push(dependent_object(DependentObjectKind.DkView, "v_admin".clone(), "SELECT id FROM users".clone()));
+    deps.push(dependent_object(DependentObjectKind.DkTrigger, "trg_audit".clone(), "CREATE TRIGGER trg_audit ON users".clone()));
+    deps.push(dependent_object(DependentObjectKind.DkIndex, "idx_email".clone(), "CREATE INDEX idx_email ON users(email)".clone()));
+
+    let mut report = report_for(d, deps);
+    assert_eq(report.affected_count(), 4);
+    assert_eq(report.affects_kind(&"view".clone()), 2);
+    assert_eq(report.affects_kind(&"trigger".clone()), 1);
+    assert_eq(report.affects_kind(&"index".clone()), 1);
+    assert_eq(report.affects_kind(&"foreign_key".clone()), 0);
+    assert_eq(report.rewrite_hint_count(), 0);
+
+    report.add_hint("FROM users".clone(), "FROM accounts".clone());
+    report.add_hint("ON users".clone(), "ON accounts".clone());
+    assert_eq(report.rewrite_hint_count(), 2);
+}

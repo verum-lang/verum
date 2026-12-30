@@ -1,0 +1,50 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, observability, registry
+// @description: Unit tests for core.database.sqlite.native.observability.registry (MetricRegistry get-or-create, counters/gauges/histograms, register_defaults)
+
+module core_tests.database.sqlite.native.observability.registry;
+
+mount core.database.sqlite.native.observability.registry.{
+    registry_new, register_defaults,
+};
+
+@test
+fn test_metric_registry_crud_and_defaults() {
+    let mut reg = registry_new();
+    assert_eq(reg.counter_count(), 0);
+    assert_eq(reg.gauge_count(), 0);
+    assert_eq(reg.histogram_count(), 0);
+    assert(reg.counter_value(&"missing".clone()).is_none());
+    assert(reg.gauge_value(&"missing".clone()).is_none());
+    assert(reg.histogram_observations(&"missing".clone()).is_none());
+
+    // Get-or-create returns the same index for repeated names
+    let c0 = reg.counter("hits".clone());
+    let c0_again = reg.counter("hits".clone());
+    assert_eq(c0, 0);
+    assert_eq(c0_again, 0);
+    reg.inc_counter("hits".clone());
+    reg.add_counter("hits".clone(), 9_i64);
+    assert_eq(reg.counter_count(), 1);
+    assert_eq(reg.counter_value(&"hits".clone()).unwrap(), 10_i64);
+
+    let g0 = reg.gauge("cursors".clone());
+    assert_eq(g0, 0);
+    reg.set_gauge("cursors".clone(), 4_i64);
+    assert_eq(reg.gauge_value(&"cursors".clone()).unwrap(), 4_i64);
+
+    let h0 = reg.histogram("lat".clone());
+    assert_eq(h0, 0);
+    reg.observe("lat".clone(), 1000_i64);
+    reg.observe("lat".clone(), 2000_i64);
+    assert_eq(reg.histogram_observations(&"lat".clone()).unwrap(), 2_i64);
+
+    // register_defaults populates the built-in SQLite connection metrics
+    let mut def = registry_new();
+    register_defaults(&mut def);
+    assert(def.counter_count() >= 2);
+    assert_eq(def.counter_value(&"queries_total".clone()).unwrap(), 0_i64);
+    assert_eq(def.counter_value(&"queries_failed".clone()).unwrap(), 0_i64);
+}

@@ -1,0 +1,76 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, observability, metric
+// @description: Unit tests for core.database.sqlite.native.observability.metric (MetricObsCounter, MetricObsGauge, MetricObsHistogram)
+
+module core_tests.database.sqlite.native.observability.metric;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.observability.metric.{
+    NS_PER_US, NS_PER_MS, NS_PER_S,
+    counter_new, gauge_new, default_bucket_bounds_ns,
+    histogram_new, histogram_default,
+};
+
+@test
+fn test_counter_and_gauge_operations() {
+    assert_eq(NS_PER_US, 1000_i64);
+    assert_eq(NS_PER_MS, 1000000_i64);
+    assert_eq(NS_PER_S, 1000000000_i64);
+
+    let mut c = counter_new("queries_total".clone());
+    assert_eq(c.get(), 0_i64);
+    c.inc();
+    c.add(4_i64);
+    assert_eq(c.get(), 5_i64);
+
+    let mut g = gauge_new("open_cursors".clone());
+    assert_eq(g.get(), 0_i64);
+    g.set(10_i64);
+    g.inc();
+    g.add(4_i64);
+    g.dec();
+    g.sub(6_i64);
+    assert_eq(g.get(), 8_i64);
+}
+
+@test
+fn test_histogram_buckets_mean_cumulative_and_quantiles() {
+    let bounds = default_bucket_bounds_ns();
+    assert_eq(bounds.len(), 7);
+    assert_eq(bounds[0], 10_i64 * NS_PER_US);
+    assert_eq(bounds[6], 10_i64 * NS_PER_S);
+
+    let mut h = histogram_default("query_latency_ns".clone());
+    assert_eq(h.bucket_count(), 8);
+    assert_eq(h.count(), 0_i64);
+    assert_eq(h.sum(), 0_i64);
+    assert_eq(h.mean_ns(), 0_i64);
+    assert_eq(h.approx_quantile_ns(0.5), 0_i64);
+
+    // Observe into bucket 0 (<= 10us), bucket 2 (<= 1ms), and overflow (> 10s)
+    h.observe(5_i64 * NS_PER_US);
+    h.observe(500_i64 * NS_PER_US);
+    h.observe(20_i64 * NS_PER_S);
+
+    assert_eq(h.count(), 3_i64);
+    assert_eq(h.sum(), 5_i64 * NS_PER_US + 500_i64 * NS_PER_US + 20_i64 * NS_PER_S);
+    assert_eq(h.cumulative(0), 1_i64);
+    assert_eq(h.cumulative(1), 1_i64);
+    assert_eq(h.cumulative(2), 2_i64);
+    assert_eq(h.cumulative(6), 2_i64);
+    assert_eq(h.cumulative(7), 3_i64);
+    assert_eq(h.approx_quantile_ns(0.5), NS_PER_MS);
+    assert_eq(h.approx_quantile_ns(0.99), 10_i64 * NS_PER_S);
+
+    // Custom 2-bound histogram
+    let mut custom_bounds: List<Int64> = List.new();
+    custom_bounds.push(100_i64);
+    custom_bounds.push(500_i64);
+    let mut ch = histogram_new("custom".clone(), custom_bounds);
+    assert_eq(ch.bucket_count(), 3);
+    ch.observe(50_i64);
+    ch.observe(150_i64);
+    assert_eq(ch.mean_ns(), 100_i64);
+}

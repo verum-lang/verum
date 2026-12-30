@@ -1,0 +1,52 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, observability, span
+// @description: Unit tests for core.database.sqlite.native.observability.span (ObservabilitySpanKind, ObservabilitySpanStatus, TraceCtx, TracingSpan, BufferingSink)
+
+module core_tests.database.sqlite.native.observability.span;
+
+mount core.database.sqlite.native.observability.span.{
+    ObservabilitySpanKind, span_kind_name,
+    ObservabilitySpanStatus, span_status_name,
+    trace_ctx_root, trace_ctx_child,
+    attr_text, attr_int,
+    span_start, SpanSink, buffering_sink,
+};
+
+@test
+fn test_span_kinds_statuses_lifecycle_and_buffering_sink() {
+    assert_eq(span_kind_name(&ObservabilitySpanKind.SkInternal), "internal");
+    assert_eq(span_kind_name(&ObservabilitySpanKind.SkClient), "client");
+    assert_eq(span_kind_name(&ObservabilitySpanKind.SkServer), "server");
+    assert_eq(span_kind_name(&ObservabilitySpanKind.SkProducer), "producer");
+    assert_eq(span_kind_name(&ObservabilitySpanKind.SkConsumer), "consumer");
+
+    assert_eq(span_status_name(&ObservabilitySpanStatus.SsUnset), "unset");
+    assert_eq(span_status_name(&ObservabilitySpanStatus.SsOk), "ok");
+    assert_eq(span_status_name(&ObservabilitySpanStatus.SsError("boom".clone())), "error");
+
+    let root = trace_ctx_root(10_i64, 20_i64);
+    let child = trace_ctx_child(&root, 101_i64);
+
+    let mut sp = span_start("compile".clone(), ObservabilitySpanKind.SkInternal, &root, 101_i64, 1000_i64);
+    assert(!sp.is_ended());
+    assert_eq(sp.duration_ns(), 0_i64);
+    sp.set_attribute(attr_text("sql".clone(), "SELECT 1".clone()));
+    sp.set_attribute(attr_int("rows".clone(), 1_i64));
+    sp.end(1450_i64);
+    assert(sp.is_ended());
+    assert_eq(sp.duration_ns(), 450_i64);
+
+    let mut err_sp = span_start("exec".clone(), ObservabilitySpanKind.SkClient, &child, 102_i64, 2000_i64);
+    err_sp.end_with_error(2300_i64, "busy".clone());
+    assert(err_sp.is_ended());
+    assert_eq(err_sp.duration_ns(), 300_i64);
+
+    let mut sink = buffering_sink();
+    assert_eq(sink.name(), "buffering");
+    assert_eq(sink.buffered_count(), 0);
+    sink.on_span_end(&sp);
+    sink.on_span_end(&err_sp);
+    assert_eq(sink.buffered_count(), 2);
+}

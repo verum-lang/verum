@@ -1,0 +1,100 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, encryption, kdf
+// @description: Unit tests for core.database.sqlite.native.encryption.kdf (RawKey, Pbkdf2Sha256, ScryptSimple, KdfCapability, KdfParams, KdfError)
+
+module core_tests.database.sqlite.native.encryption.kdf;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.encryption.kdf.{
+    KdfError, KdfCapability, KdfParams, KeyDerivation,
+    supported_kdf_names, kdf_capability_by_name, params_default,
+    raw_key, pbkdf2_sha256, scrypt_simple,
+};
+
+fn make_bytes(len: Int, seed: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < len {
+        out.push(((seed + i) & 255) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+@test
+fn test_kdf_capabilities_and_params() {
+    let names = supported_kdf_names();
+    assert_eq(names.len(), 2);
+    assert_eq(names[0], "raw");
+    assert_eq(names[1], "pbkdf2-sha256");
+
+    assert_eq(kdf_capability_by_name(&"raw".clone()), KdfCapability.Supported);
+    assert_eq(kdf_capability_by_name(&"pbkdf2-sha256".clone()), KdfCapability.Supported);
+    assert(!kdf_capability_by_name(&"scrypt".clone()).is_supported());
+    assert(kdf_capability_by_name(&"scrypt".clone()) is KdfCapability.Unsupported(_));
+    assert(kdf_capability_by_name(&"unknown".clone()) is KdfCapability.Unsupported(_));
+
+    let def = params_default();
+    assert_eq(def.salt().len(), 16);
+    assert_eq(def.cost(), 256000);
+    assert_eq(def.key_len(), 32);
+
+    let custom = def.with_salt(make_bytes(8, 10)).with_cost(1000).with_key_len(16);
+    assert_eq(custom.salt().len(), 8);
+    assert_eq(custom.cost(), 1000);
+    assert_eq(custom.key_len(), 16);
+
+    let e_bad = KdfError.KeBadParams("low".clone());
+    let e_uns = KdfError.KeUnsupported("no".clone());
+    let e_wk = KdfError.KeWeakKey;
+    assert(f"{e_bad}".contains(&"low"));
+    assert(f"{e_uns}".contains(&"no"));
+    assert(f"{e_wk}".contains(&"weak"));
+    assert_eq(e_wk, KdfError.KeWeakKey);
+    assert(e_bad != e_wk);
+}
+
+@test
+fn test_raw_pbkdf2_and_scrypt_derivation() {
+    let secret32 = make_bytes(32, 1);
+    let secret16 = make_bytes(16, 1);
+    let p32 = params_default().with_cost(1000).with_key_len(32);
+
+    // RawKey
+    let rk = raw_key();
+    assert_eq(rk.name(), "raw");
+    assert(rk.is_supported());
+    let derived_raw = rk.derive(&secret32, &p32).unwrap();
+    assert_eq(derived_raw.len(), 32);
+    assert_eq(derived_raw[0], 1 as Byte);
+    assert_eq(derived_raw[31], 32 as Byte);
+    assert(rk.derive(&secret16, &p32) is Result.Err(KdfError.KeBadParams(_)));
+
+    // Pbkdf2Sha256 (cost=1000 minimal valid RFC 8018 derivation)
+    let pb = pbkdf2_sha256();
+    assert_eq(pb.name(), "pbkdf2-sha256");
+    assert(pb.is_supported());
+    let p_low = params_default().with_cost(999).with_key_len(32);
+    assert(pb.derive(&secret16, &p_low) is Result.Err(KdfError.KeBadParams(_)));
+    let p_zero = params_default().with_cost(1000).with_key_len(0);
+    assert(pb.derive(&secret16, &p_zero) is Result.Err(KdfError.KeBadParams(_)));
+
+    let dk1 = pb.derive(&secret16, &p32).unwrap();
+    let dk2 = pb.derive(&secret16, &p32).unwrap();
+    assert_eq(dk1.len(), 32);
+    let mut i: Int = 0;
+    while i < 32 {
+        assert_eq(dk1[i], dk2[i]);
+        i = i + 1;
+    }
+
+    // ScryptSimple explicitly refuses without silent fallback
+    let sc = scrypt_simple();
+    assert_eq(sc.name(), "scrypt");
+    assert(!sc.is_supported());
+    let p_tiny = params_default().with_cost(8).with_key_len(32);
+    assert(sc.derive(&secret16, &p_tiny) is Result.Err(KdfError.KeBadParams(_)));
+    assert(sc.derive(&secret16, &p32) is Result.Err(KdfError.KeUnsupported(_)));
+}

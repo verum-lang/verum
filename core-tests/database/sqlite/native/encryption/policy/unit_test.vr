@@ -1,0 +1,37 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, encryption, policy
+// @description: Unit tests for core.database.sqlite.native.encryption.policy (EncryptionPolicy, policy_name, should_encrypt)
+
+module core_tests.database.sqlite.native.encryption.policy;
+
+mount core.database.sqlite.native.encryption.policy.{
+    EncryptionPolicy, policy_name, should_encrypt,
+};
+
+@test
+fn test_encryption_policy_names_and_page_selection() {
+    let all = EncryptionPolicy.EpEncryptAll;
+    let user_only = EncryptionPolicy.EpUserPagesOnly;
+    let none = EncryptionPolicy.EpNone;
+
+    assert_eq(policy_name(&all), "encrypt_all");
+    assert_eq(policy_name(&user_only), "user_pages_only");
+    assert_eq(policy_name(&none), "none");
+
+    // EpEncryptAll encrypts page 1 (header) and user pages
+    assert(should_encrypt(&all, 1));
+    assert(should_encrypt(&all, 2));
+    assert(should_encrypt(&all, 100));
+
+    // EpUserPagesOnly skips page 1 so external tools can detect header format
+    assert(!should_encrypt(&user_only, 0));
+    assert(!should_encrypt(&user_only, 1));
+    assert(should_encrypt(&user_only, 2));
+    assert(should_encrypt(&user_only, 99));
+
+    // EpNone never encrypts
+    assert(!should_encrypt(&none, 1));
+    assert(!should_encrypt(&none, 2));
+}

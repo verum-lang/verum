@@ -1,0 +1,89 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, alter, validator
+// @description: Unit tests for core.database.sqlite.native.alter.validator (AlterSchemaSnapshot, validate, all 6 AlterValidationError variants)
+
+module core_tests.database.sqlite.native.alter.validator;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.alter.op.{
+    column_def, rename_table, rename_column, add_column, drop_column, alter_default,
+};
+mount core.database.sqlite.native.alter.validator.{
+    AlterValidationError, error_kind,
+    column_shape, table_shape, snapshot_new, validate,
+};
+
+fn build_snapshot() -> core.database.sqlite.native.alter.validator.AlterSchemaSnapshot {
+    let mut snap = snapshot_new();
+
+    let mut ucols = List.new();
+    ucols.push(column_shape("id".clone(), true));
+    ucols.push(column_shape("email".clone(), false));
+    let users = table_shape("users".clone(), ucols)
+        .mark_non_empty()
+        .referenced_by("orders".clone());
+    snap.add_table(users);
+
+    let mut ocols = List.new();
+    ocols.push(column_shape("id".clone(), true));
+    ocols.push(column_shape("note".clone(), false));
+    let orders = table_shape("orders".clone(), ocols);
+    snap.add_table(orders);
+
+    snap
+}
+
+@test
+fn test_validator_valid_and_all_six_error_variants() {
+    let snap = build_snapshot();
+    assert_eq(snap.table_count(), 2);
+    assert(snap.table(&"users".clone()).is_some());
+    assert(snap.table(&"missing".clone()).is_none());
+
+    // Valid operations
+    assert(validate(&rename_table("users".clone(), "accounts".clone()), &snap).is_ok());
+    assert(validate(&rename_column("users".clone(), "email".clone(), "mail".clone()), &snap).is_ok());
+    let valid_col = column_def("bio".clone(), "TEXT".clone()).require_not_null().with_default("''".clone());
+    assert(validate(&add_column("users".clone(), valid_col), &snap).is_ok());
+    // Empty table allows NOT NULL without DEFAULT
+    let empty_nn = column_def("tag".clone(), "TEXT".clone()).require_not_null();
+    assert(validate(&add_column("orders".clone(), empty_nn), &snap).is_ok());
+    assert(validate(&drop_column("orders".clone(), "note".clone()), &snap).is_ok());
+    assert(validate(&alter_default("orders".clone(), "note".clone(), Maybe.None), &snap).is_ok());
+
+    // 1. VeNoSuchTable
+    let e1 = validate(&rename_table("ghost".clone(), "x".clone()), &snap).unwrap_err();
+    assert_eq(error_kind(&e1), "no_such_table");
+    assert_eq(e1, AlterValidationError.VeNoSuchTable("ghost".clone()));
+    assert(f"{e1}".contains(&"ghost"));
+
+    // 2. VeNoSuchColumn
+    let e2 = validate(&rename_column("users".clone(), "nope".clone(), "y".clone()), &snap).unwrap_err();
+    assert_eq(error_kind(&e2), "no_such_column");
+    assert_eq(e2, AlterValidationError.VeNoSuchColumn("users".clone(), "nope".clone()));
+
+    // 3. VeDuplicateName (table & column)
+    let e3 = validate(&rename_table("users".clone(), "orders".clone()), &snap).unwrap_err();
+    assert_eq(error_kind(&e3), "duplicate_name");
+    assert_eq(e3, AlterValidationError.VeDuplicateName("orders".clone()));
+    let e3b = validate(&add_column("users".clone(), column_def("email".clone(), "TEXT".clone())), &snap).unwrap_err();
+    assert_eq(error_kind(&e3b), "duplicate_name");
+
+    // 4. VeNotNullWithoutDefault on populated table
+    let bad_nn = column_def("tier".clone(), "INT".clone()).require_not_null();
+    let e4 = validate(&add_column("users".clone(), bad_nn), &snap).unwrap_err();
+    assert_eq(error_kind(&e4), "not_null_without_default");
+    assert_eq(e4, AlterValidationError.VeNotNullWithoutDefault("users".clone(), "tier".clone()));
+
+    // 5. VePrimaryKey on DROP COLUMN of PK
+    let e5 = validate(&drop_column("orders".clone(), "id".clone()), &snap).unwrap_err();
+    assert_eq(error_kind(&e5), "primary_key");
+    assert_eq(e5, AlterValidationError.VePrimaryKey("orders".clone(), "id".clone()));
+
+    // 6. VeForeignKey on DROP COLUMN of table with inbound FK
+    let e6 = validate(&drop_column("users".clone(), "email".clone()), &snap).unwrap_err();
+    assert_eq(error_kind(&e6), "foreign_key");
+    assert_eq(e6, AlterValidationError.VeForeignKey("users".clone(), "email".clone()));
+}

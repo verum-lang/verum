@@ -1,0 +1,60 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, encryption, key_ring
+// @description: Unit tests for core.database.sqlite.native.encryption.key_ring (KeyRing install, lookup, current, rotation, retire)
+
+module core_tests.database.sqlite.native.encryption.key_ring;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.encryption.key_ring.{
+    key_entry, key_ring_new,
+};
+
+fn key_bytes(tag: Int) -> List<Byte> {
+    let mut b: List<Byte> = List.new();
+    b.push(tag as Byte);
+    b.push((tag + 1) as Byte);
+    b
+}
+
+@test
+fn test_key_ring_install_rotate_lookup_and_retire() {
+    let mut ring = key_ring_new();
+    assert_eq(ring.key_count(), 0);
+    assert(ring.current().is_none());
+    assert(ring.lookup(1).is_none());
+    assert(!ring.retire(1));
+
+    // key_entry constructor produces a valid KeyEntry
+    let _standalone = key_entry(99, key_bytes(9), 100_i64);
+
+    // Install first key -> active (current)
+    let id1 = ring.install(key_bytes(10), 1000_i64);
+    assert_eq(id1, 1);
+    assert_eq(ring.key_count(), 1);
+    assert(ring.current().is_some());
+    assert(ring.lookup(id1).is_some());
+    // Active key cannot be retired
+    assert(!ring.retire(id1));
+    assert_eq(ring.key_count(), 1);
+
+    // Rotate: install second key -> id1 becomes historical, id2 becomes active
+    let id2 = ring.install(key_bytes(20), 2000_i64);
+    assert_eq(id2, 2);
+    assert_eq(ring.key_count(), 2);
+    assert(ring.lookup(id1).is_some());
+    assert(ring.lookup(id2).is_some());
+    assert(ring.current().is_some());
+
+    // Current key (id2) still refuses retirement; historical key (id1) retires cleanly
+    assert(!ring.retire(id2));
+    assert(ring.retire(id1));
+    assert_eq(ring.key_count(), 1);
+    assert(ring.lookup(id1).is_none());
+    assert(ring.lookup(id2).is_some());
+    assert(ring.current().is_some());
+
+    // Retiring already-retired id returns false
+    assert(!ring.retire(id1));
+}

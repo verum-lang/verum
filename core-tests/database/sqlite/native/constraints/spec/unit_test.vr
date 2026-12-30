@@ -1,0 +1,81 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, constraints, spec
+// @description: Unit tests for core.database.sqlite.native.constraints.spec (CheckConstraint, NotNull, Unique, PrimaryKey, ForeignKey, GeneratedColumn, ConstraintSet)
+
+module core_tests.database.sqlite.native.constraints.spec;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.constraints.conflict.OnConflict;
+mount core.database.sqlite.native.constraints.spec.{
+    FkAction, fk_action_name, GeneratedKind,
+    check_new, not_null_new, unique_new, primary_key_new,
+    foreign_key_new, generated_new, constraint_set_new,
+};
+
+@test
+fn test_constraint_constructors_defaults_and_fk_actions() {
+    assert_eq(fk_action_name(&FkAction.FkNoAction), "NO ACTION");
+    assert_eq(fk_action_name(&FkAction.FkRestrict), "RESTRICT");
+    assert_eq(fk_action_name(&FkAction.FkSetNull), "SET NULL");
+    assert_eq(fk_action_name(&FkAction.FkSetDefault), "SET DEFAULT");
+    assert_eq(fk_action_name(&FkAction.FkCascade), "CASCADE");
+
+    let mut chk = check_new("age >= 0".clone());
+    assert(chk.name.is_none());
+    assert_eq(chk.expr_sql, "age >= 0");
+    assert(chk.on_conflict is OnConflict.OcAbort);
+    chk.on_conflict = OnConflict.OcIgnore;
+    assert(chk.on_conflict is OnConflict.OcIgnore);
+
+    let nn = not_null_new("email".clone());
+    assert_eq(nn.column, "email");
+    assert(nn.on_conflict is OnConflict.OcAbort);
+
+    let mut ucols: List<Text> = List.new();
+    ucols.push("email".clone());
+    let uq = unique_new(ucols);
+    assert(uq.name.is_none());
+    assert_eq(uq.columns.len(), 1);
+    assert(uq.on_conflict is OnConflict.OcAbort);
+
+    let mut pkcols: List<Text> = List.new();
+    pkcols.push("id".clone());
+    let pk = primary_key_new(pkcols);
+    assert_eq(pk.columns.len(), 1);
+    assert(!pk.autoincrement);
+    assert(pk.on_conflict is OnConflict.OcAbort);
+
+    let mut fcols: List<Text> = List.new();
+    fcols.push("org_id".clone());
+    let mut tcols: List<Text> = List.new();
+    tcols.push("id".clone());
+    let fk = foreign_key_new(fcols, "orgs".clone(), tcols);
+    assert_eq(fk.target_table, "orgs");
+    assert(fk.on_update is FkAction.FkNoAction);
+    assert(fk.on_delete is FkAction.FkNoAction);
+    assert(!fk.deferrable);
+    assert(!fk.initially_deferred);
+
+    let gc = generated_new("full_name".clone(), "first || ' ' || last".clone(), GeneratedKind.GcVirtual);
+    assert_eq(gc.column, "full_name");
+    assert(gc.kind is GeneratedKind.GcVirtual);
+
+    let mut set = constraint_set_new();
+    assert_eq(set.checks.len(), 0);
+    assert_eq(set.not_nulls.len(), 0);
+    assert_eq(set.uniques.len(), 0);
+    assert(set.primary_key.is_none());
+    assert_eq(set.foreign_keys.len(), 0);
+    assert_eq(set.generated_columns.len(), 0);
+
+    set.checks.push(chk);
+    set.not_nulls.push(nn);
+    set.uniques.push(uq);
+    set.primary_key = Maybe.Some(pk);
+    set.foreign_keys.push(fk);
+    set.generated_columns.push(gc);
+    assert_eq(set.checks.len(), 1);
+    assert(set.primary_key.is_some());
+}

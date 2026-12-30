@@ -1,0 +1,141 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, encryption, cipher
+// @description: Unit tests for core.database.sqlite.native.encryption.cipher (NullCipher, AesGcmCipher, Chacha20Cipher, CipherError)
+
+module core_tests.database.sqlite.native.encryption.cipher;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.encryption.cipher.{
+    CipherError, PageCipher,
+    NullCipher, null_cipher,
+    AES_GCM_NONCE_BYTES, AES_GCM_TAG_BYTES, AES_KEY_BYTES,
+    AesGcmCipher, aes_gcm_cipher,
+    CHACHA_NONCE_BYTES, CHACHA_TAG_BYTES,
+    Chacha20Cipher, chacha20_cipher,
+};
+
+fn make_key(seed: Int) -> List<Byte> {
+    let mut k: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < 32 {
+        k.push(((seed + i * 7) & 255) as Byte);
+        i = i + 1;
+    }
+    k
+}
+
+fn make_page(len: Int, seed: Int) -> List<Byte> {
+    let mut p: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < len {
+        p.push(((seed + i * 13) & 255) as Byte);
+        i = i + 1;
+    }
+    p
+}
+
+fn bytes_equal(a: &List<Byte>, b: &List<Byte>) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i: Int = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+@test
+fn test_null_cipher_and_error_traits() {
+    assert_eq(AES_GCM_NONCE_BYTES, 12);
+    assert_eq(AES_GCM_TAG_BYTES, 16);
+    assert_eq(AES_KEY_BYTES, 32);
+    assert_eq(CHACHA_NONCE_BYTES, 12);
+    assert_eq(CHACHA_TAG_BYTES, 16);
+
+    let nc = null_cipher();
+    assert_eq(nc.name(), "null");
+    assert_eq(nc.overhead_bytes(), 0);
+    let pt = make_page(64, 5);
+    let ct = nc.encrypt(1, &pt).unwrap();
+    assert(bytes_equal(&pt, &ct));
+    let dec = nc.decrypt(1, &ct).unwrap();
+    assert(bytes_equal(&pt, &dec));
+
+    // CipherError Display / Debug / Eq: WrongKey and AuthFailure hide oracle detail
+    let e1 = CipherError.CeWrongKey;
+    let e2 = CipherError.CeAuthFailure;
+    let e3 = CipherError.CeMalformedPage;
+    let e4 = CipherError.CeUnsupported("bad".clone());
+    assert_eq(f"{e1}", "sqlite page decryption failed");
+    assert_eq(f"{e2}", "sqlite page decryption failed");
+    assert_eq(f"{e3}", "sqlite encrypted page malformed");
+    assert(f"{e4}".contains(&"bad"));
+    assert_eq(e1, CipherError.CeWrongKey);
+    assert(e1 != e2);
+    assert_eq(e4, CipherError.CeUnsupported("bad".clone()));
+}
+
+@test
+fn test_aes_gcm_cipher_roundtrip_and_auth_guards() {
+    // Reject wrong key length
+    let mut short_key: List<Byte> = List.new();
+    short_key.push(1 as Byte);
+    assert(aes_gcm_cipher(short_key) is Result.Err(CipherError.CeUnsupported(_)));
+
+    let c1 = aes_gcm_cipher(make_key(11)).unwrap();
+    let c2 = aes_gcm_cipher(make_key(99)).unwrap();
+    assert_eq(c1.name(), "aes-256-gcm");
+    assert_eq(c1.overhead_bytes(), 28);
+
+    let pt = make_page(128, 3);
+    let ct = c1.encrypt(42, &pt).unwrap();
+    assert_eq(ct.len(), 128 + 28);
+
+    let dec = c1.decrypt(42, &ct).unwrap();
+    assert(bytes_equal(&pt, &dec));
+
+    // Wrong key fails with CeAuthFailure
+    assert_eq(c2.decrypt(42, &ct), Result.Err(CipherError.CeAuthFailure));
+
+    // Tampered ciphertext/tag fails with CeAuthFailure
+    let mut tampered: List<Byte> = List.new();
+    tampered.extend_from_slice(ct.as_slice());
+    let last = tampered.len() - 1;
+    tampered[last] = ((tampered[last] as Int) ^ 1) as Byte;
+    assert_eq(c1.decrypt(42, &tampered), Result.Err(CipherError.CeAuthFailure));
+
+    // Truncated frame fails with CeMalformedPage
+    let tiny = make_page(27, 0);
+    assert_eq(c1.decrypt(42, &tiny), Result.Err(CipherError.CeMalformedPage));
+}
+
+@test
+fn test_chacha20_cipher_roundtrip_and_auth_guards() {
+    let mut short_key: List<Byte> = List.new();
+    short_key.push(2 as Byte);
+    assert(chacha20_cipher(short_key) is Result.Err(CipherError.CeUnsupported(_)));
+
+    let c1 = chacha20_cipher(make_key(21)).unwrap();
+    let c2 = chacha20_cipher(make_key(77)).unwrap();
+    assert_eq(c1.name(), "chacha20-poly1305");
+    assert_eq(c1.overhead_bytes(), 28);
+
+    let pt = make_page(96, 9);
+    let ct = c1.encrypt(7, &pt).unwrap();
+    assert_eq(ct.len(), 96 + 28);
+
+    let dec = c1.decrypt(7, &ct).unwrap();
+    assert(bytes_equal(&pt, &dec));
+
+    assert_eq(c2.decrypt(7, &ct), Result.Err(CipherError.CeAuthFailure));
+
+    let mut tampered: List<Byte> = List.new();
+    tampered.extend_from_slice(ct.as_slice());
+    tampered[15] = ((tampered[15] as Int) ^ 0x80) as Byte;
+    assert_eq(c1.decrypt(7, &tampered), Result.Err(CipherError.CeAuthFailure));
+
+    let tiny = make_page(10, 0);
+    assert_eq(c1.decrypt(7, &tiny), Result.Err(CipherError.CeMalformedPage));
+}

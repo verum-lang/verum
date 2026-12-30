@@ -1,0 +1,44 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, alter, op
+// @description: Unit tests for core.database.sqlite.native.alter.op (AlterColumnDef, AlterOp builders, op_name, op_target_table)
+
+module core_tests.database.sqlite.native.alter.op;
+
+mount core.database.sqlite.native.alter.op.{
+    AlterOp, column_def, op_name, op_target_table,
+    rename_table, rename_column, add_column, drop_column, alter_default,
+};
+
+@test
+fn test_alter_op_builders_names_and_target_tables() {
+    let op_rt = rename_table("old_t".clone(), "new_t".clone());
+    assert_eq(op_name(&op_rt), "RENAME TABLE");
+    assert_eq(op_target_table(&op_rt), "old_t");
+    assert(op_rt is AlterOp.AoRenameTable(_, _));
+
+    let op_rc = rename_column("users".clone(), "nick".clone(), "handle".clone());
+    assert_eq(op_name(&op_rc), "RENAME COLUMN");
+    assert_eq(op_target_table(&op_rc), "users");
+    assert(op_rc is AlterOp.AoRenameColumn(_, _, _));
+
+    let def = column_def("bio".clone(), "TEXT".clone())
+        .require_not_null()
+        .with_default("''".clone())
+        .unique();
+    let op_add = add_column("users".clone(), def);
+    assert_eq(op_name(&op_add), "ADD COLUMN");
+    assert_eq(op_target_table(&op_add), "users");
+    assert(op_add is AlterOp.AoAddColumn(_, _));
+
+    let op_drop = drop_column("users".clone(), "legacy".clone());
+    assert_eq(op_name(&op_drop), "DROP COLUMN");
+    assert_eq(op_target_table(&op_drop), "users");
+    assert(op_drop is AlterOp.AoDropColumn(_, _));
+
+    let op_def = alter_default("users".clone(), "role".clone(), Maybe.Some("'member'".clone()));
+    assert_eq(op_name(&op_def), "ALTER COLUMN DEFAULT");
+    assert_eq(op_target_table(&op_def), "users");
+    assert(op_def is AlterOp.AoAlterColumnDefault(_, _, _));
+}

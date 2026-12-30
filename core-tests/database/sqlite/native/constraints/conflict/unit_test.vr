@@ -1,0 +1,44 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, constraints, conflict
+// @description: Unit tests for core.database.sqlite.native.constraints.conflict (OnConflict, on_conflict_name, on_conflict_from_name, decision_for)
+
+module core_tests.database.sqlite.native.constraints.conflict;
+
+mount core.database.sqlite.native.constraints.conflict.{
+    OnConflict, on_conflict_name, on_conflict_from_name,
+    ViolationDecision, decision_for,
+};
+
+@test
+fn test_on_conflict_names_case_insensitive_parsing_and_decisions() {
+    assert_eq(on_conflict_name(&OnConflict.OcAbort), "ABORT");
+    assert_eq(on_conflict_name(&OnConflict.OcFail), "FAIL");
+    assert_eq(on_conflict_name(&OnConflict.OcIgnore), "IGNORE");
+    assert_eq(on_conflict_name(&OnConflict.OcReplace), "REPLACE");
+    assert_eq(on_conflict_name(&OnConflict.OcRollback), "ROLLBACK");
+
+    assert(on_conflict_from_name(&"abort".clone()) is Maybe.Some(OnConflict.OcAbort));
+    assert(on_conflict_from_name(&"FAIL".clone()) is Maybe.Some(OnConflict.OcFail));
+    assert(on_conflict_from_name(&"IgNoRe".clone()) is Maybe.Some(OnConflict.OcIgnore));
+    assert(on_conflict_from_name(&"Replace".clone()) is Maybe.Some(OnConflict.OcReplace));
+    assert(on_conflict_from_name(&"ROLLBACK".clone()) is Maybe.Some(OnConflict.OcRollback));
+    assert(on_conflict_from_name(&"unknown".clone()).is_none());
+    assert(on_conflict_from_name(&"".clone()).is_none());
+
+    match decision_for(&OnConflict.OcAbort, "dup".clone()) {
+        ViolationDecision.VdRaiseError(m) => assert_eq(m, "dup"),
+        _ => panic("expected VdRaiseError for OcAbort"),
+    }
+    match decision_for(&OnConflict.OcFail, "fail_msg".clone()) {
+        ViolationDecision.VdRaiseError(m) => assert_eq(m, "fail_msg"),
+        _ => panic("expected VdRaiseError for OcFail"),
+    }
+    assert(decision_for(&OnConflict.OcIgnore, "ignored".clone()) is ViolationDecision.VdSilentlySkipRow);
+    assert(decision_for(&OnConflict.OcReplace, "repl".clone()) is ViolationDecision.VdReplaceExisting);
+    match decision_for(&OnConflict.OcRollback, "rb".clone()) {
+        ViolationDecision.VdAbortAndRollbackTxn(m) => assert_eq(m, "rb"),
+        _ => panic("expected VdAbortAndRollbackTxn for OcRollback"),
+    }
+}

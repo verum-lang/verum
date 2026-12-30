@@ -1,0 +1,98 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, constraints, enforce
+// @description: Unit tests for core.database.sqlite.native.constraints.enforce (enforce_check, enforce_not_null, enforce_unique, enforce_primary_key, enforce_foreign_key)
+
+module core_tests.database.sqlite.native.constraints.enforce;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.constraints.conflict.{OnConflict, ViolationDecision};
+mount core.database.sqlite.native.constraints.spec.{
+    check_new, not_null_new, unique_new, primary_key_new, foreign_key_new,
+};
+mount core.database.sqlite.native.constraints.enforce.{
+    enforce_check, enforce_not_null, enforce_unique, enforce_primary_key, enforce_foreign_key,
+};
+
+@test
+fn test_enforce_check_and_not_null() {
+    let table = "users".clone();
+
+    let mut chk = check_new("age >= 18".clone());
+    assert(enforce_check(&table, &chk, true).is_none());
+    match enforce_check(&table, &chk, false) {
+        Maybe.Some(ViolationDecision.VdRaiseError(m)) => {
+            assert(m.contains(&"CHECK constraint failed"));
+            assert(m.contains(&"<unnamed CHECK>"));
+        }
+        _ => panic("expected unnamed CHECK VdRaiseError"),
+    }
+    chk.name = Maybe.Some("chk_adult".clone());
+    chk.on_conflict = OnConflict.OcRollback;
+    match enforce_check(&table, &chk, false) {
+        Maybe.Some(ViolationDecision.VdAbortAndRollbackTxn(m)) => {
+            assert(m.contains(&"chk_adult"));
+        }
+        _ => panic("expected named CHECK VdAbortAndRollbackTxn"),
+    }
+
+    let mut nn = not_null_new("email".clone());
+    assert(enforce_not_null(&table, &nn, &Register.RInt(1_i64)).is_none());
+    match enforce_not_null(&table, &nn, &Register.RNull) {
+        Maybe.Some(ViolationDecision.VdRaiseError(m)) => {
+            assert(m.contains(&"NOT NULL constraint failed"));
+            assert(m.contains(&"email"));
+        }
+        _ => panic("expected NOT NULL VdRaiseError"),
+    }
+    nn.on_conflict = OnConflict.OcIgnore;
+    assert(enforce_not_null(&table, &nn, &Register.RNull) is Maybe.Some(ViolationDecision.VdSilentlySkipRow));
+}
+
+@test
+fn test_enforce_unique_primary_key_and_foreign_key() {
+    let table = "orders".clone();
+
+    let mut ucols: List<Text> = List.new();
+    ucols.push("tenant".clone());
+    ucols.push("code".clone());
+    let mut uq = unique_new(ucols);
+    assert(enforce_unique(&table, &uq, false).is_none());
+    match enforce_unique(&table, &uq, true) {
+        Maybe.Some(ViolationDecision.VdRaiseError(m)) => {
+            assert(m.contains(&"UNIQUE constraint failed"));
+            assert(m.contains(&"tenant, code"));
+        }
+        _ => panic("expected UNIQUE VdRaiseError"),
+    }
+    uq.on_conflict = OnConflict.OcReplace;
+    assert(enforce_unique(&table, &uq, true) is Maybe.Some(ViolationDecision.VdReplaceExisting));
+
+    let mut pkcols: List<Text> = List.new();
+    pkcols.push("id".clone());
+    let pk = primary_key_new(pkcols);
+    assert(enforce_primary_key(&table, &pk, false).is_none());
+    match enforce_primary_key(&table, &pk, true) {
+        Maybe.Some(ViolationDecision.VdRaiseError(m)) => {
+            assert(m.contains(&"PRIMARY KEY constraint failed"));
+            assert(m.contains(&"id"));
+        }
+        _ => panic("expected PRIMARY KEY VdRaiseError"),
+    }
+
+    let mut fcols: List<Text> = List.new();
+    fcols.push("user_id".clone());
+    let mut tcols: List<Text> = List.new();
+    tcols.push("id".clone());
+    let fk = foreign_key_new(fcols, "users".clone(), tcols);
+    assert(enforce_foreign_key(&table, &fk, true).is_none());
+    match enforce_foreign_key(&table, &fk, false) {
+        Maybe.Some(ViolationDecision.VdRaiseError(m)) => {
+            assert(m.contains(&"FOREIGN KEY constraint failed"));
+            assert(m.contains(&"users"));
+        }
+        _ => panic("expected FOREIGN KEY VdRaiseError"),
+    }
+}

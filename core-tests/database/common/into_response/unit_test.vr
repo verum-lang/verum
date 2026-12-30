@@ -1,0 +1,111 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, common, into_response, weft, http
+// @description: Unit tests for core.database.common.into_response (IntoResponse for DbError across all ConstraintKind and ErrorCategory mappings)
+
+module core_tests.database.common.into_response;
+
+mount core.net.http.Response;
+mount core.net.weft.error.IntoResponse;
+mount core.database.common.error.{
+    AdapterId, AdapterSpecific, AuthErrorKind, ConnectionErrorKind, DbError, SqlState, TimeoutPhase,
+};
+// Ensure the foreign impl `IntoResponse for DbError` is linked into this unit.
+mount core.database.common.into_response.*;
+
+fn to_resp<T: IntoResponse>(x: T) -> Response {
+    x.into_response()
+}
+
+fn query_err(code: Text, msg: Text) -> DbError {
+    DbError.QueryFailed {
+        sql_state: SqlState.parse(&code).unwrap(),
+        message: msg,
+        position: Maybe.None,
+    }
+}
+
+@test
+fn test_constraint_violations_map_to_409_and_422_without_leaking_sql() {
+    // 23505 (unique) -> 409 Conflict
+    let r_uq = to_resp(query_err("23505".clone(), "SECRET SQL DETAIL".clone()));
+    assert_eq(r_uq.status_code().code(), 409);
+    assert_eq(r_uq.body_text(), "conflict");
+
+    // 23503 (foreign key) -> 409
+    let r_fk = to_resp(query_err("23503".clone(), "SECRET FK".clone()));
+    assert_eq(r_fk.status_code().code(), 409);
+    assert_eq(r_fk.body_text(), "foreign key violation");
+
+    // 23001 (restrict) -> 409
+    let r_rs = to_resp(query_err("23001".clone(), "SECRET RESTRICT".clone()));
+    assert_eq(r_rs.status_code().code(), 409);
+    assert_eq(r_rs.body_text(), "restrict violation");
+
+    // 23502 (not null) -> 422
+    let r_nn = to_resp(query_err("23502".clone(), "SECRET NN".clone()));
+    assert_eq(r_nn.status_code().code(), 422);
+    assert_eq(r_nn.body_text(), "missing required field");
+
+    // Client-side RefinementViolated (CkCheck) -> 422
+    let r_chk = to_resp(DbError.RefinementViolated {
+        column: "age".clone(),
+        predicate: "age >= 18".clone(),
+    });
+    assert_eq(r_chk.status_code().code(), 422);
+    assert_eq(r_chk.body_text(), "validation failed");
+
+    // 22003 (data exception) -> 422
+    let r_de = to_resp(query_err("22003".clone(), "numeric overflow".clone()));
+    assert_eq(r_de.status_code().code(), 422);
+    assert_eq(r_de.body_text(), "value out of range");
+
+    // Generic 23000 (CkOther) -> 400
+    let r_ot = to_resp(query_err("23000".clone(), "generic integrity".clone()));
+    assert_eq(r_ot.status_code().code(), 400);
+}
+
+@test
+fn test_error_categories_map_to_canonical_http_statuses() {
+    // TimedOut -> EcTransient -> 503
+    let r_tr = to_resp(DbError.TimedOut { phase: TimeoutPhase.TpAcquire });
+    assert_eq(r_tr.status_code().code(), 503);
+    assert_eq(r_tr.body_text(), "service temporarily unavailable");
+
+    // ConnectionFailed -> EcTransient -> 503
+    let r_conn = to_resp(DbError.ConnectionFailed {
+        source: ConnectionErrorKind.CekConnectRefused,
+        adapter: AdapterId.AdPostgres,
+    });
+    assert_eq(r_conn.status_code().code(), 503);
+    assert_eq(r_conn.body_text(), "service temporarily unavailable");
+
+    // AuthFailed -> EcSecurity -> 403
+    let r_sec = to_resp(DbError.AuthFailed { kind: AuthErrorKind.AekBadCredentials });
+    assert_eq(r_sec.status_code().code(), 403);
+    assert_eq(r_sec.body_text(), "access denied");
+
+    // Non-retryable, non-integrity QueryFailed (XX000) -> EcUpstream -> 502
+    let r_up = to_resp(query_err("XX000".clone(), "internal crash".clone()));
+    assert_eq(r_up.status_code().code(), 502);
+    assert_eq(r_up.body_text(), "upstream error");
+
+    // Cancelled -> EcClient (non-constraint) -> 400 with safe message
+    let r_can = to_resp(DbError.Cancelled);
+    assert_eq(r_can.status_code().code(), 400);
+    assert_eq(r_can.body_text(), "query cancelled");
+
+    // Retryable adapter error -> EcTransient -> 503; non-retryable -> EcUpstream -> 502
+    let r_ad_retry = to_resp(DbError.Adapter(AdapterSpecific.new(
+        AdapterId.AdMysql, "1213".clone(), "deadlock".clone(), true,
+    )));
+    assert_eq(r_ad_retry.status_code().code(), 503);
+    assert_eq(r_ad_retry.body_text(), "service temporarily unavailable");
+
+    let r_ad_fatal = to_resp(DbError.Adapter(AdapterSpecific.new(
+        AdapterId.AdSqlite, "IOERR".clone(), "disk fault".clone(), false,
+    )));
+    assert_eq(r_ad_fatal.status_code().code(), 502);
+    assert_eq(r_ad_fatal.body_text(), "upstream error");
+}
