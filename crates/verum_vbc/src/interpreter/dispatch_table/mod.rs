@@ -1580,6 +1580,62 @@ static SCALAR_START: [bool; 256] = {
 /// The mask also bounds speculative runs between cancellation and deadline polls.
 const POLL_MASK: u64 = 0xff;
 
+enum BudgetStop {
+    Fuel,
+    Cancel,
+    Deadline,
+}
+
+impl BudgetStop {
+    // Keep the large error and optional profiling out of the hot return channel.
+    #[cold]
+    fn error<const SAMPLED: bool>(self, state: &InterpreterState, max: u64) -> InterpreterError {
+        let (limit, _reason) = match self {
+            // Zero means cancellation or timeout in the error channel. Unlimited
+            // dispatch still cannot count an instruction after u64::MAX.
+            Self::Fuel => (if max == 0 { u64::MAX } else { max }, "fuel"),
+            Self::Cancel => (0, "cancel"),
+            Self::Deadline => (0, "deadline"),
+        };
+        #[cfg(feature = "dispatch_samples")]
+        if SAMPLED {
+            samples::fault(state, _reason);
+        }
+        InterpreterError::InstructionLimitExceeded {
+            count: state.global_instruction_count,
+            limit,
+        }
+    }
+}
+
+/// Charge one attempted instruction. A finite limit still reports limit + 1
+/// when representable. Never publish zero or poll on an unrepresentable step.
+#[inline(always)]
+fn charge_step(
+    state: &mut InterpreterState,
+    max: u64,
+    deadline: Option<std::time::Instant>,
+) -> Option<BudgetStop> {
+    let Some(next) = state.global_instruction_count.checked_add(1) else {
+        return Some(BudgetStop::Fuel);
+    };
+    state.global_instruction_count = next;
+    if next & POLL_MASK == 0 {
+        if let Some(ref flag) = state.config.cancel_flag
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some(BudgetStop::Cancel);
+        }
+        if let Some(deadline) = deadline
+            && std::time::Instant::now() >= deadline
+        {
+            return Some(BudgetStop::Deadline);
+        }
+        state.maybe_collect_at_safepoint();
+    }
+    (max != 0 && next > max).then_some(BudgetStop::Fuel)
+}
+
 /// The first instruction is already charged. Reserve only steps strictly
 /// before the next observable poll. The caller may have just polled.
 pub(crate) fn live_jit_poll_window(state: &InterpreterState) -> Option<u64> {
@@ -1681,46 +1737,8 @@ fn dispatch_until_return_inner(
         let mut cached_bc: &[u8] = &[];
 
         'step: loop {
-            state.global_instruction_count += 1;
-            // Cooperative cancellation: check external flag every 256 instructions (~2.5μs)
-            if state.global_instruction_count & POLL_MASK == 0 {
-                if let Some(ref flag) = state.config.cancel_flag
-                    && flag.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    #[cfg(feature = "dispatch_samples")]
-                    samples::fault(state, "cancel");
-                    return Err(InterpreterError::InstructionLimitExceeded {
-                        count: state.global_instruction_count,
-                        limit: 0,
-                    });
-                }
-                // Wall-clock timeout: surface as
-                // `InstructionLimitExceeded` with `limit = 0` since
-                // the time-based ceiling has no instruction-count
-                // analogue. The interpreter API uses one fail-closed
-                // error shape for any "abort because budget
-                // exhausted" case — consistent triage in the caller.
-                if let Some(deadline) = timeout_deadline
-                    && std::time::Instant::now() >= deadline
-                {
-                    #[cfg(feature = "dispatch_samples")]
-                    samples::fault(state, "deadline");
-                    return Err(InterpreterError::InstructionLimitExceeded {
-                        count: state.global_instruction_count,
-                        limit: 0,
-                    });
-                }
-                // Opt-in non-moving safepoint sweep (T6606); single predicted-not-taken
-                // check when VERUM_SAFEPOINT_GC_THRESHOLD is unset / 0.
-                state.maybe_collect_at_safepoint();
-            }
-            if max_instructions > 0 && state.global_instruction_count > max_instructions {
-                #[cfg(feature = "dispatch_samples")]
-                samples::fault(state, "fuel");
-                return Err(InterpreterError::InstructionLimitExceeded {
-                    count: state.global_instruction_count,
-                    limit: max_instructions,
-                });
+            if let Some(stop) = charge_step(state, max_instructions, timeout_deadline) {
+                return Err(stop.error::<true>(state, max_instructions));
             }
 
             // Refresh outer pinned module or archive links if a handler swapped them.
@@ -2176,33 +2194,8 @@ where
                 });
             }
 
-            state.global_instruction_count += 1;
-            if state.global_instruction_count & POLL_MASK == 0 {
-                if let Some(ref flag) = state.config.cancel_flag
-                    && flag.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return Err(InterpreterError::InstructionLimitExceeded {
-                        count: state.global_instruction_count,
-                        limit: 0,
-                    });
-                }
-                if let Some(deadline) = timeout_deadline
-                    && std::time::Instant::now() >= deadline
-                {
-                    return Err(InterpreterError::InstructionLimitExceeded {
-                        count: state.global_instruction_count,
-                        limit: 0,
-                    });
-                }
-                // Opt-in non-moving safepoint sweep (T6606); single predicted-not-taken
-                // check when VERUM_SAFEPOINT_GC_THRESHOLD is unset / 0.
-                state.maybe_collect_at_safepoint();
-            }
-            if max_instructions > 0 && state.global_instruction_count > max_instructions {
-                return Err(InterpreterError::InstructionLimitExceeded {
-                    count: state.global_instruction_count,
-                    limit: max_instructions,
-                });
+            if let Some(stop) = charge_step(state, max_instructions, timeout_deadline) {
+                return Err(stop.error::<false>(state, max_instructions));
             }
 
             let opcode_byte = cached_bc[pc];
