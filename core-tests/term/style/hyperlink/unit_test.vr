@@ -1,0 +1,21 @@
+// =============================================================================
+// core-tests/term/style/hyperlink/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.hyperlink`: OSC-8 URI injection guard
+// (`is_safe_uri_for_osc`) across valid URIs and C0/DEL control characters.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.hyperlink.is_safe_uri_for_osc;
+
+@test
+fn test_hyperlink_osc_safety_guard() {
+    assert(is_safe_uri_for_osc(&"https://verum-lang.org/docs".to_text()));
+    assert(is_safe_uri_for_osc(&"mailto:dev@verum-lang.org".to_text()));
+    assert(is_safe_uri_for_osc(&"".to_text()));
+    assert(!is_safe_uri_for_osc(&"https://example.com\x07title".to_text()));
+    assert(!is_safe_uri_for_osc(&"https://example.com\x1b\\evil".to_text()));
+    assert(!is_safe_uri_for_osc(&"https://example.com\ninjected".to_text()));
+    assert(!is_safe_uri_for_osc(&"https://example.com\rinjected".to_text()));
+    assert(!is_safe_uri_for_osc(&"https://example.com\x7f".to_text()));
+}

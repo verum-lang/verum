@@ -1,0 +1,48 @@
+// =============================================================================
+// core-tests/term/event/mouse/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.event.mouse`: SGR mouse parsing (buttons,
+// releases, modifiers, scroll, invalid inputs) and enable/disable sequences.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.event.keys.Modifiers;
+mount core.term.event.types.{MouseButton, MouseEventKind};
+mount core.term.event.mouse.{
+    parse_sgr_mouse, mouse_enable_sequence, mouse_disable_sequence,
+};
+
+@test
+fn test_sgr_mouse_parse_and_sequences() {
+    // Left button press at 1-indexed (10, 5) => 0-indexed (9, 4)
+    let press_params: List<Int> = [0, 10, 5];
+    let ev = parse_sgr_mouse(&press_params, 0x4D_u8).unwrap();
+    assert(ev.kind() is MouseEventKind.Down(MouseButton.Left));
+    let (x, y) = ev.position();
+    assert_eq(x, 9);
+    assert_eq(y, 4);
+
+    // Right button release with Shift+Ctrl (2 | 4 | 16 = 22)
+    let rel_params: List<Int> = [22, 1, 1];
+    let rel = parse_sgr_mouse(&rel_params, 0x6D_u8).unwrap();
+    assert(rel.kind() is MouseEventKind.Up(MouseButton.Right));
+    assert(rel.modifiers().contains(Modifiers.SHIFT));
+    assert(rel.modifiers().contains(Modifiers.CTRL));
+
+    // Scroll up (64)
+    let scroll_params: List<Int> = [64, 3, 4];
+    let sc = parse_sgr_mouse(&scroll_params, 0x4D_u8).unwrap();
+    assert(sc.kind() is MouseEventKind.ScrollUp);
+
+    // Invalid inputs rejected
+    let bad_len: List<Int> = [0, 1];
+    assert(parse_sgr_mouse(&bad_len, 0x4D_u8).is_none());
+    let zero_coord: List<Int> = [0, 0, 1];
+    assert(parse_sgr_mouse(&zero_coord, 0x4D_u8).is_none());
+    let bad_final: List<Int> = [0, 1, 1];
+    assert(parse_sgr_mouse(&bad_final, 0x58_u8).is_none());
+
+    assert(mouse_enable_sequence().len() > 0);
+    assert(mouse_disable_sequence().len() > 0);
+    assert(mouse_enable_sequence() != mouse_disable_sequence());
+}

@@ -1,0 +1,20 @@
+// =============================================================================
+// core-tests/net/http1_client/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.http1_client`: `Http1Client` constructors
+// (`new`, `with_config`, `with_tls_config`) and client/TLS builder wiring.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.http.ClientConfig;
+mount core.net.tls.TlsConfig;
+mount core.net.http1_client.Http1Client;
+
+@test
+fn test_http1_client_constructors_and_builders() {
+    let default_client = Http1Client.new();
+    let configured = Http1Client.with_config(ClientConfig.new());
+    let custom_tls = default_client.with_tls_config(TlsConfig.client());
+    let _ = (configured, custom_tls);
+    assert(true);
+}

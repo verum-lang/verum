@@ -1,0 +1,25 @@
+// =============================================================================
+// core-tests/term/style/color_utils/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.color_utils`: `hex`, `rgb`, `gray`,
+// and `hex_gradient`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.color.{Color, Rgb};
+mount core.term.style.color_utils.{hex, rgb, gray, hex_gradient};
+
+@test
+fn test_color_utils_hex_rgb_gray_and_gradient() {
+    let c_hex = hex("#ff8000".to_text());
+    assert_eq(c_hex, Color.TrueColor(Rgb.new(255_u8, 128_u8, 0_u8)));
+
+    let c_rgb = rgb(10, 20, 30);
+    assert_eq(c_rgb, Color.TrueColor(Rgb.new(10_u8, 20_u8, 30_u8)));
+
+    let g = gray(128);
+    assert_eq(g, Color.TrueColor(Rgb.new(128_u8, 128_u8, 128_u8)));
+
+    let grad = hex_gradient("#000000".to_text(), "#ffffff".to_text(), 3);
+    assert_eq(grad.len(), 3);
+}

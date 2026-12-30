@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/term/layout/grid/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.layout.grid`: `GridLayout` 2D track sizing
+// (`Fixed`, `Fr`, `Auto`) and cell geometry.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.layout.grid.{GridLayout, GridTrack};
+
+@test
+fn test_grid_layout_2x2_compute() {
+    let area = Rect.new(0, 0, 80, 24);
+    let cols: List<GridTrack> = [GridTrack.Fixed(20), GridTrack.Fr(1.0)];
+    let rows: List<GridTrack> = [GridTrack.Fixed(4), GridTrack.Auto];
+    let grid = GridLayout.new(cols, rows).column_gap(2).row_gap(2);
+    let cells = grid.compute(&area);
+    assert_eq(cells.len(), 2);
+    assert_eq(cells[0].len(), 2);
+    assert_eq(cells[1].len(), 2);
+    assert_eq(cells[0][0].width(), 20);
+    assert_eq(cells[0][0].height(), 4);
+    assert_eq(cells[0][1].width(), 58);
+    assert_eq(cells[1][0].height(), 18);
+}

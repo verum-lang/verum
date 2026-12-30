@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/term/style/modifier/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.modifier`: bitflag set algebra
+// (`union`, `intersection`, `difference`, `symmetric_difference`, `insert`, `remove`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.modifier.Modifier;
+
+@test
+fn test_modifier_bitflag_algebra() {
+    let empty: Modifier = Modifier.new();
+    assert(empty.is_empty());
+    assert_eq(empty, Modifier.NONE);
+
+    let bold_m: Modifier = Modifier.BOLD;
+    let italic_m: Modifier = Modifier.ITALIC;
+    let under_m: Modifier = Modifier.UNDERLINED;
+
+    let bi: Modifier = bold_m.union(italic_m);
+    assert(!bi.is_empty());
+    assert(bi.contains(Modifier.BOLD));
+    assert(bi.contains(Modifier.ITALIC));
+    assert(!bi.contains(Modifier.UNDERLINED));
+
+    let iu: Modifier = italic_m.insert(under_m);
+    assert_eq(bi.intersection(iu), Modifier.ITALIC);
+    assert_eq(bi.difference(iu), Modifier.BOLD);
+    assert_eq(bi.symmetric_difference(iu), bold_m.union(under_m));
+
+    let removed = bi.remove(Modifier.BOLD);
+    assert_eq(removed, Modifier.ITALIC);
+}

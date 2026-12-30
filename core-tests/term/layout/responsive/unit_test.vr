@@ -1,0 +1,33 @@
+// =============================================================================
+// core-tests/term/layout/responsive/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.layout.responsive`: breakpoints, matching,
+// and `responsive` / `responsive4` selection across terminal widths.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.responsive.{
+    MOBILE, TABLET, DESKTOP, WIDE,
+    current_breakpoint, matches_breakpoint, responsive, responsive4,
+};
+
+@test
+fn test_responsive_breakpoints_and_selection() {
+    assert_eq(current_breakpoint(40), MOBILE);
+    assert_eq(current_breakpoint(80), TABLET);
+    assert_eq(current_breakpoint(120), DESKTOP);
+    assert_eq(current_breakpoint(180), WIDE);
+
+    assert(matches_breakpoint(100, &MOBILE));
+    assert(matches_breakpoint(100, &TABLET));
+    assert(!matches_breakpoint(100, &DESKTOP));
+
+    assert_eq(responsive(60, 1, 2, 3), 1);
+    assert_eq(responsive(90, 1, 2, 3), 2);
+    assert_eq(responsive(140, 1, 2, 3), 3);
+
+    assert_eq(responsive4(60, 1, 2, 3, 4), 1);
+    assert_eq(responsive4(90, 1, 2, 3, 4), 2);
+    assert_eq(responsive4(130, 1, 2, 3, 4), 3);
+    assert_eq(responsive4(170, 1, 2, 3, 4), 4);
+}

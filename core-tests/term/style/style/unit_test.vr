@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/term/style/style/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.style`: fluent `Style` builders,
+// modifier toggles, equality, `patch()`, and `reset()`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.color.Color;
+mount core.term.style.modifier.Modifier;
+mount core.term.style.style.Style;
+
+@test
+fn test_style_fluent_builders_and_modifiers() {
+    let base = Style.new();
+    assert_eq(base, Style.DEFAULT);
+    assert(!base.has_fg());
+    assert(!base.has_bg());
+
+    let styled = Style.new()
+        .fg(Color.Green)
+        .bg(Color.Black)
+        .bold()
+        .italic()
+        .underlined();
+    assert(styled.has_fg());
+    assert(styled.has_bg());
+    assert(styled.has_modifier(Modifier.BOLD));
+    assert(styled.has_modifier(Modifier.ITALIC));
+    assert(styled.has_modifier(Modifier.UNDERLINED));
+    assert(styled != Style.DEFAULT);
+
+    let patched = base.patch(styled);
+    assert_eq(patched, styled);
+
+    let cleared = styled.patch(Style.new().not_bold());
+    assert(!cleared.has_modifier(Modifier.BOLD));
+    assert(cleared.has_modifier(Modifier.ITALIC));
+
+    let reset = Style.reset();
+    assert(reset.has_fg());
+    assert(reset.has_bg());
+}

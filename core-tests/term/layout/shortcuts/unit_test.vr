@@ -1,0 +1,44 @@
+// =============================================================================
+// core-tests/term/layout/shortcuts/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.layout.shortcuts`: `header_body_footer`,
+// `sidebar_main`, `centered`, `equal_columns`, `equal_rows`, `percentage_split`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.layout.shortcuts.{
+    header_body_footer, sidebar_main, centered,
+    equal_columns, equal_rows, percentage_split, percentage_rows,
+};
+
+@test
+fn test_layout_shortcuts_geometry() {
+    let screen = Rect.new(0, 0, 100, 40);
+
+    let (hdr, body, ftr) = header_body_footer(screen, 3, 2);
+    assert_eq(hdr.height(), 3);
+    assert_eq(body.height(), 35);
+    assert_eq(ftr.height(), 2);
+
+    let (side, main_area) = sidebar_main(screen, 25);
+    assert_eq(side.width(), 25);
+    assert_eq(main_area.width(), 75);
+
+    let modal = centered(screen, 40, 10);
+    assert_eq(modal.width(), 40);
+    assert_eq(modal.height(), 10);
+    assert_eq(modal.left(), 30);
+    assert_eq(modal.top(), 15);
+
+    let cols = equal_columns(screen, 4);
+    assert_eq(cols.len(), 4);
+    let rows = equal_rows(screen, 4);
+    assert_eq(rows.len(), 4);
+
+    let pcts: List<Int> = [25, 75];
+    let split_c = percentage_split(screen, &pcts);
+    assert_eq(split_c.len(), 2);
+    let split_r = percentage_rows(screen, &pcts);
+    assert_eq(split_r.len(), 2);
+}

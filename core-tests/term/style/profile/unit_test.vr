@@ -1,0 +1,40 @@
+// =============================================================================
+// core-tests/term/style/profile/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.profile`: `ColorProfile`, `adapt_color`,
+// `darken`, `lighten`, `lerp_color`, and `gradient`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.color.{Color, Rgb};
+mount core.term.style.profile.{
+    ColorProfile, adapt_color, darken, lighten, lerp_color, gradient,
+};
+
+@test
+fn test_color_profile_adaptation_and_color_math() {
+    let orange = Rgb.new(255_u8, 128_u8, 0_u8);
+    let tc = Color.TrueColor(orange);
+
+    assert(adapt_color(tc, ColorProfile.NoColor) is Color.Reset);
+    assert(adapt_color(tc, ColorProfile.TrueColor) is Color.TrueColor(_));
+    assert(adapt_color(tc, ColorProfile.Ansi256) is Color.Ansi256(_));
+
+    let black = darken(orange, 1.0);
+    assert_eq(black.r as Int, 0);
+    assert_eq(black.g as Int, 0);
+    assert_eq(black.b as Int, 0);
+
+    let white = lighten(orange, 1.0);
+    assert_eq(white.r as Int, 255);
+    assert_eq(white.g as Int, 255);
+    assert_eq(white.b as Int, 255);
+
+    let mid = lerp_color(Rgb.new(0_u8, 0_u8, 0_u8), Rgb.new(200_u8, 100_u8, 50_u8), 0.5);
+    assert_eq(mid.r as Int, 100);
+    assert_eq(mid.g as Int, 50);
+    assert_eq(mid.b as Int, 25);
+
+    let g = gradient(Rgb.new(0_u8, 0_u8, 0_u8), Rgb.new(255_u8, 255_u8, 255_u8), 5);
+    assert_eq(g.len(), 5);
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/term/style/theme/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.theme`: `Theme.dark()`, `Theme.light()`,
+// `Theme.auto_detect()`, and named role lookup.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.color.Rgb;
+mount core.term.style.style.Style;
+mount core.term.style.theme.Theme;
+
+@test
+fn test_theme_presets_auto_detect_and_roles() {
+    let dark = Theme.dark();
+    let light = Theme.light();
+    let auto_dark = Theme.auto_detect(Maybe.Some(Rgb.new(10_u8, 12_u8, 16_u8)));
+    let auto_light = Theme.auto_detect(Maybe.Some(Rgb.new(250_u8, 250_u8, 250_u8)));
+    let auto_none = Theme.auto_detect(Maybe.None);
+
+    let dark_primary = dark.role(&"primary".to_text());
+    let auto_dark_primary = auto_dark.role(&"primary".to_text());
+    let light_primary = light.role(&"primary".to_text());
+    let auto_light_primary = auto_light.role(&"primary".to_text());
+    let auto_none_primary = auto_none.role(&"primary".to_text());
+
+    assert(dark_primary.has_fg());
+    assert(light_primary.has_fg());
+    assert_eq(auto_dark_primary, dark_primary);
+    assert_eq(auto_light_primary, light_primary);
+    assert_eq(auto_none_primary, dark_primary);
+
+    let missing_role = dark.role(&"nonexistent".to_text());
+    assert_eq(missing_role, Style.DEFAULT);
+}

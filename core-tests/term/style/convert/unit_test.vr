@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/term/style/convert/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.convert`: sRGB/linear, RGB/HSL
+// round-trips, and hex parsing helpers.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.convert.{
+    srgb_to_linear, linear_to_srgb, rgb_to_hsl, hsl_to_rgb,
+    parse_hex_pair, hex_digit,
+};
+
+@test
+fn test_color_space_conversions_and_hex_helpers() {
+    assert_eq(srgb_to_linear(0.0), 0.0);
+    assert_eq(linear_to_srgb(0.0), 0.0);
+    let lin = srgb_to_linear(0.5);
+    let back = linear_to_srgb(lin);
+    let diff = if back > 0.5 { back - 0.5 } else { 0.5 - back };
+    assert(diff < 0.001);
+
+    let (h, s, l) = rgb_to_hsl(1.0, 0.0, 0.0);
+    assert(h >= 0.0 && h <= 360.0);
+    assert(s > 0.99);
+    assert(l > 0.49 && l < 0.51);
+    let (r, g, b) = hsl_to_rgb(h, s, l);
+    assert(r > 0.99);
+    assert(g < 0.01);
+    assert(b < 0.01);
+
+    assert_eq(parse_hex_pair(&"ff".to_text()), Maybe.Some(255_u8));
+    assert_eq(parse_hex_pair(&"0A".to_text()), Maybe.Some(10_u8));
+    assert(parse_hex_pair(&"zz".to_text()).is_none());
+    assert_eq(hex_digit(0x39_u8), Maybe.Some(9));
+    assert_eq(hex_digit(0x61_u8), Maybe.Some(10));
+    assert(hex_digit(0x21_u8).is_none());
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/term/layout/flex/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.layout.flex`: `FlexLayout` row/column sizing,
+// `FlexItem` fixed/grow/percentage builders, and gap spacing.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.layout.rect.Rect;
+mount core.term.layout.flex.{FlexLayout, FlexItem, JustifyContent, AlignItems};
+
+@test
+fn test_flex_row_and_column_layout_compute() {
+    let area = Rect.new(0, 0, 100, 20);
+    let items: List<FlexItem> = [
+        FlexItem.new().fixed(20),
+        FlexItem.new().grow(1.0),
+        FlexItem.new().fixed(10),
+    ];
+    let rects = FlexLayout.row()
+        .gap(5)
+        .justify(JustifyContent.FlexStart)
+        .align_items(AlignItems.Stretch)
+        .compute(area, &items);
+    assert_eq(rects.len(), 3);
+    assert_eq(rects[0].width(), 20);
+    assert_eq(rects[2].width(), 10);
+    assert_eq(rects[1].width(), 60);
+
+    let col_items: List<FlexItem> = [
+        FlexItem.new().fixed(4),
+        FlexItem.new().grow(1.0),
+    ];
+    let col_rects = FlexLayout.column().compute(area, &col_items);
+    assert_eq(col_rects.len(), 2);
+    assert_eq(col_rects[0].height(), 4);
+    assert_eq(col_rects[1].height(), 16);
+}

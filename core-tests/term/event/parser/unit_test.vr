@@ -1,0 +1,41 @@
+// =============================================================================
+// core-tests/term/event/parser/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.event.parser`: `InputParser` ASCII key
+// decoding, CSI arrow sequences, pending queue draining, and `reset()`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.event.keys.KeyCode;
+mount core.term.event.types.{Event, KeyEvent};
+mount core.term.event.parser.InputParser;
+
+@test
+fn test_input_parser_ascii_and_csi_arrows() {
+    let mut parser = InputParser.new();
+    assert(!parser.has_pending());
+    assert(parser.next_event().is_none());
+
+    // Plain ASCII 'a' + CSI Up arrow (\x1b[A)
+    let input: [Byte; 4] = [0x61_u8, 0x1B_u8, 0x5B_u8, 0x41_u8];
+    let emitted = parser.feed(&input[..]);
+    assert_eq(emitted, 2);
+    assert(parser.has_pending());
+
+    let e1 = parser.next_event().unwrap();
+    let k1: KeyEvent = e1.as_key().unwrap();
+    assert(k1.code() is KeyCode.Char('a'));
+
+    let e2 = parser.next_event().unwrap();
+    let k2: KeyEvent = e2.as_key().unwrap();
+    assert(k2.code() is KeyCode.Up);
+
+    assert(!parser.has_pending());
+    assert(parser.next_event().is_none());
+
+    // Reset clears any partial escape state cleanly.
+    let esc_only: [Byte; 1] = [0x1B_u8];
+    let _ = parser.feed(&esc_only[..]);
+    parser.reset();
+    assert(!parser.has_pending());
+}

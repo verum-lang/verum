@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/term/style/text_builder/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.style.text_builder`: modifier and named
+// color span helper constructors.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.term.style.color.Color;
+mount core.term.style.modifier.Modifier;
+mount core.term.style.text_builder.{
+    bold, italic, dim, underlined, crossed_out, reversed,
+    fg, bg, red, green, blue, yellow, cyan, magenta, white, grey,
+};
+
+@test
+fn test_text_builder_modifier_and_color_helpers() {
+    let b = bold("hi".to_text());
+    assert_eq(*b.content(), "hi");
+    assert_eq(b.width(), 2);
+    assert(b.style().has_modifier(Modifier.BOLD));
+
+    assert(italic("a".to_text()).style().has_modifier(Modifier.ITALIC));
+    assert(dim("a".to_text()).style().has_modifier(Modifier.DIM));
+    assert(underlined("a".to_text()).style().has_modifier(Modifier.UNDERLINED));
+    assert(crossed_out("a".to_text()).style().has_modifier(Modifier.CROSSED_OUT));
+    assert(reversed("a".to_text()).style().has_modifier(Modifier.REVERSED));
+
+    assert(red("r".to_text()).style().has_fg());
+    assert(green("g".to_text()).style().has_fg());
+    assert(blue("b".to_text()).style().has_fg());
+    assert(yellow("y".to_text()).style().has_fg());
+    assert(cyan("c".to_text()).style().has_fg());
+    assert(magenta("m".to_text()).style().has_fg());
+    assert(white("w".to_text()).style().has_fg());
+    assert(grey("x".to_text()).style().has_fg());
+    assert(fg("f".to_text(), Color.Cyan).style().has_fg());
+    assert(bg("k".to_text(), Color.Black).style().has_bg());
+}
