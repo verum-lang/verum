@@ -398,6 +398,34 @@ writable parent.
 
 ### Checking the fixed GST worker policy
 
+One source candidate for rebuilding this direct protocol is Verum
+`0333c7d8bf7847030f13027bf9653339e95ec214`. Its checker inputs and
+elaborator source digest match the policy above. Several revisions can
+share those inputs. They cannot identify the original build flags or
+establish compatibility of a new binary on Linux.
+
+In an isolated clean checkout of that revision on Ubuntu 24.04 x86_64,
+prepare the pinned toolchain and the Cargo cache first. Set a private
+absolute `CARGO_TARGET_DIR`. With the network disabled, run
+
+```sh
+set -eu
+test "$(git rev-parse HEAD)" = 0333c7d8bf7847030f13027bf9653339e95ec214
+test -z "$(git status --porcelain)"
+echo '9e969675b39849937f7208ef806189b8a47704c019763ed065c0a59f95c1536e  Cargo.lock' | sha256sum -c -
+test -n "${CARGO_TARGET_DIR:?private target directory required}"
+cargo +nightly-2026-08-20 build --frozen --release -j 1 -p verum_proof --features process --bin verum-proof
+cargo +nightly-2026-08-20 build --frozen --release -j 1 -p verum_source_proof --bin verum-source-replay
+BIN="$CARGO_TARGET_DIR/release"
+sha256sum "$BIN/verum-source-replay" "$BIN/verum-proof"
+```
+
+Take the resulting digests through independent approval. Run the gate
+from the current Verum checkout. The candidate revision predates the
+gate and the source supervisor. It supports direct `--worker` and
+`--check-requires`. A full CLI and the standard library have a separate
+build and qualification process.
+
 To test a Linux rebuild against the established direct protocol, use
 `--require-gst-policy` with the GST Git checkout. This separate mode requires
 the reviewed checker and elaborator identities, which a newer checkout may
