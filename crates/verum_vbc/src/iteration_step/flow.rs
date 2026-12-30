@@ -34,6 +34,7 @@ pub(crate) enum Prefix {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Vocabulary {
     Ordinary,
+    Record,
     Views,
     Detached,
     Iteration,
@@ -117,6 +118,22 @@ impl Step {
                 None
             }
             I::Nop | I::TryEnd => None,
+            I::MathExtended {
+                sub_op,
+                ref operands,
+            } if vocabulary == Vocabulary::Record => {
+                // A reader may compute on a projected element. Preserve its
+                // exact input so borrowing the record or array here fails.
+                let (_, dst, src) = crate::jit::verify::decode_unary_math_f64(sub_op, operands)?;
+                if dst.0 > Reg::MAX
+                    || src.0 > Reg::MAX
+                    || operands.len() != reg_size(dst) + reg_size(src)
+                {
+                    return None;
+                }
+                inputs(&[src]);
+                Some(dst)
+            }
             I::CbgrExtended {
                 sub_op,
                 ref operands,

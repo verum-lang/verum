@@ -109,6 +109,11 @@ impl<'a> Body<'a> {
                 step
             } else {
                 let mut step = Step::decode(at, pc, &op, f.register_count, vocabulary)?;
+                if vocabulary == Vocabulary::Record
+                    && let I::Call { func_id, args, .. } = op
+                {
+                    step.exact_call = record_readers::positional_target(module, func_id, args.count);
+                }
                 if vocabulary == Vocabulary::LastUse
                     && let I::CallG { func_id, .. } = op
                 {

@@ -8,7 +8,10 @@ use super::{
 };
 use crate::{
     interpreter::{
-        InterpreterState, dispatch_table::handlers::direct_calls, transient::verified_entry,
+        InterpreterState,
+        dispatch_table::handlers::{direct_calls, permits_native_body},
+        env_flags::{self, Flag},
+        transient::verified_entry,
     },
     types::{CbgrTier, Mutability, TypeId, TypeKind},
 };
@@ -25,24 +28,56 @@ struct Loan {
     mutable: bool,
 }
 
+/// A compiled reader may never enter the interpreter at a nested Call.
+/// Prove the operand window from its immutable wire and the shared route
+/// selector, independently of JIT compilation or branch coverage. Leave
+/// unresolved sites subject to the existing runtime selection requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderCall {
+    Positional(FunctionId),
+    Observed(FunctionId, u16),
+}
+
+pub(super) fn positional_target(module: &VbcModule, raw: u32, count: u8) -> Maybe<FunctionId> {
+    let target = module.resolved_function_id(raw);
+    if target.0 != raw
+        || crate::stub_ranges::is_stub_id(raw)
+        || crate::stub_ranges::is_xmod_name_reference(raw)
+        || crate::stub_ranges::is_remap_poison(raw)
+    {
+        return None;
+    }
+    let f = module.get_function(target)?;
+    (f.id == target
+        && f.params.len() == usize::from(count)
+        && !f.requires_intrinsic_implementation()
+        && permits_native_body(module, f))
+    .then_some(target)
+}
+
 #[derive(Debug, Default)]
 pub(in crate::interpreter) struct RecordReaders {
     readers: List<Loan>,
-    sites: List<(FunctionId, u16)>,
+    sites: List<ReaderCall>,
     work: usize,
 }
 
 impl RecordReaders {
     pub(in crate::interpreter) fn permitted(&self, state: &InterpreterState) -> bool {
         !self.readers.is_empty()
+            && state.pending_call_witness.is_none()
+            && !env_flags::is_set(Flag::TraceCalls)
+            && !env_flags::is_set(Flag::TraceProcess)
             && self
                 .readers
                 .iter()
                 .all(|loan| verified_entry(state, loan.callee))
-            && self
-                .sites
-                .iter()
-                .all(|&(id, pc)| direct_calls::Sites::reads_only_arguments(state, id, pc))
+            && self.sites.iter().all(|&site| match site {
+                ReaderCall::Positional(target) => verified_entry(state, target),
+                ReaderCall::Observed(id, pc) => {
+                    direct_calls::Sites::reads_only_arguments(state, id, pc)
+                }
+            })
     }
 
     // The caller proves the edge into this frame and excludes other aliases
@@ -136,7 +171,7 @@ impl RecordReaders {
         {
             return None;
         }
-        let body = Body::read(module, f)?;
+        let body = Body::read_with(module, f, super::Vocabulary::Record, None)?;
         self.charge(body.steps.len())?;
         let mut labels = vec![false; body.steps.len()];
         for step in &body.steps {
@@ -154,7 +189,10 @@ impl RecordReaders {
                     if self.sites.len() == MAX_SITES {
                         return None;
                     }
-                    self.sites.push((callee, (step.pc + 1).try_into().ok()?));
+                    self.sites.push(match step.exact_call {
+                        Some(target) => ReaderCall::Positional(target),
+                        None => ReaderCall::Observed(callee, (step.pc + 1).try_into().ok()?),
+                    });
                 } else if step.exact_call.is_none() && !(step.plain_method && args.count == 0) {
                     return None;
                 }

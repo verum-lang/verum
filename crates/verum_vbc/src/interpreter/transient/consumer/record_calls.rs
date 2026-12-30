@@ -125,6 +125,14 @@ impl RecordPlan {
                 I::RefLocal { dst, src } if src == binding => {
                     plan.loan(module, &body, i, dst, owner, true)?
                 }
+                I::Mov { src, dst }
+                    if src == binding
+                        && dst != binding
+                        && dst != output
+                        && usize::from(dst.0) >= parent.arity() =>
+                {
+                    plan.direct_loan(module, &body, i, dst, owner)?
+                }
                 _ => return None,
             }
         }
@@ -163,6 +171,53 @@ impl RecordPlan {
             return Some(ReceiverHistory::CheckFrame);
         }
         Some(ReceiverHistory::Isolated { absent: None })
+    }
+
+    // A shared parameter can receive the handle directly. Unlike a Ref,
+    // this copy survives retirement of the binding with no generation check.
+    // Require an unaddressable argument and a single entry to its only use.
+    fn direct_loan(
+        &mut self,
+        module: &VbcModule,
+        body: &Body<'_>,
+        index: usize,
+        arg: Reg,
+        owner: TypeId,
+    ) -> Maybe<()> {
+        let call = index + 1;
+        let mut pc = body.steps.get(call)?.pc;
+        let I::Call { func_id, args, dst } = decode_instruction(body.wire, &mut pc).ok()? else {
+            return None;
+        };
+        if args.count != 1
+            || args.start != arg
+            || dst == arg
+            || dst == self.binding
+            || body.steps.iter().any(|step| {
+                // After DropTyped the active ticket no longer guards implicit
+                // operands, even for methods with an empty argument range.
+                step.plain_method
+                    || step.target == Some(call)
+                    || step.borrow == Some(arg)
+                    || step.receiver == Some(arg)
+            })
+        {
+            return None;
+        }
+        let target = module.resolved_function_id(func_id);
+        if module.get_function(target)?.arity() != 1 {
+            return None;
+        }
+        // Include every handler and back edge. The caller's ordinary Call
+        // site and all nested reader sites still require dispatch evidence.
+        dead(body, call + 1, arg, None)?;
+        self.loans.get_or_insert_with(RecordReaders::default).add(
+            module,
+            target,
+            Reg(0),
+            owner,
+            false,
+        )
     }
 
     // Follow a loan to its exact parameter. Other arguments can be prepared
@@ -246,3 +301,7 @@ fn dead(body: &Body<'_>, start: usize, reg: Reg, absent: Maybe<usize>) -> Maybe<
         Some(step.writes != Some(reg))
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/record_calls.rs"]
+mod tests;

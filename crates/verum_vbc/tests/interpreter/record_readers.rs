@@ -105,6 +105,88 @@ fn extraction_can_feed_a_separate_result_but_the_field_cannot() {
 }
 
 #[test]
+fn unary_math_reads_only_the_projected_element() {
+    use crate::instruction::MathSubOpcode;
+    use verum_common::Heap;
+
+    let accepts = |sub_op: MathSubOpcode, operands: &[u8]| {
+        let mut module = fixture();
+        let array = TypeRef::Array {
+            element: Heap::new(TypeRef::Concrete(TypeId::FLOAT)),
+            length: 2,
+        };
+        let field = &mut module.types[0].fields[0];
+        field.type_ref = array.clone();
+        field.declaration_type = Some(array);
+        let ops = [
+            I::LoadI {
+                dst: INDEX,
+                value: 0,
+            },
+            project(),
+            read(),
+            I::MathExtended {
+                sub_op: sub_op as u8,
+                operands: operands.to_vec(),
+            },
+            I::Ret { value: Reg(4) },
+        ];
+        let id = reader(&mut module, Mutability::Immutable, &ops);
+        RecordReaders::default()
+            .add(&module, id, ROOT, RECORD, false)
+            .is_some()
+    };
+    let element = VALUE.0 as u8;
+    for op in [MathSubOpcode::SqrtF64, MathSubOpcode::AbsF64] {
+        assert!(accepts(op, &[4, element]));
+        for bytes in [
+            &[4, ROOT.0 as u8][..],
+            &[4, FIELD.0 as u8],
+            &[ROOT.0 as u8, element],
+            &[4],
+            &[4, 0x80],
+            &[4, element, 0],
+            &[0x80, 4, element],
+            &[4, 0x80, element],
+            &[8, element],
+            &[4, 8],
+        ] {
+            assert!(!accepts(op, bytes), "{op:?} {bytes:?}");
+        }
+    }
+    assert!(!accepts(MathSubOpcode::SinF64, &[4, element]));
+}
+
+#[test]
+fn unary_math_has_bounded_operands_only_in_the_record_vocabulary() {
+    use crate::instruction::MathSubOpcode;
+    use crate::iteration_step::flow::{Step, Vocabulary};
+
+    let decode = |kind, bytes: &[u8]| {
+        let op = I::MathExtended {
+            sub_op: MathSubOpcode::SqrtF64 as u8,
+            operands: bytes.to_vec(),
+        };
+        Step::decode(0, 3 + bytes.len(), &op, u16::MAX, kind)
+    };
+    let bytes = [0x80, 128, 0xbf, 0xff];
+    let step = decode(Vocabulary::Record, &bytes).unwrap();
+    assert_eq!(step.writes, Some(Reg(128)));
+    assert!(step.reads_explicitly(Reg(Reg::MAX)));
+    assert!(decode(Vocabulary::Record, &[0xc0, 0, 3]).is_none());
+    assert!(decode(Vocabulary::Record, &[4, 0xc0, 0]).is_none());
+    for kind in [
+        Vocabulary::Ordinary,
+        Vocabulary::Views,
+        Vocabulary::Detached,
+        Vocabulary::Iteration,
+        Vocabulary::LastUse,
+    ] {
+        assert!(decode(kind, &bytes).is_none());
+    }
+}
+
+#[test]
 fn numeric_store_needs_both_permissions_and_a_dominating_scalar() {
     let mut ops = [
         I::LoadI {
@@ -193,6 +275,18 @@ fn unbound_methods_must_not_observe_an_alias() {
         src: FIELD,
     };
     assert!(!allows(Mutability::Immutable, &ops, false));
+}
+
+#[test]
+fn positional_calls_require_an_exact_non_intercepted_body() {
+    let mut module = fixture();
+    let leaf = reader(&mut module, Mutability::Immutable, &[I::RetV]);
+    assert_eq!(positional_target(&module, leaf.0, 1), Some(leaf));
+    assert_eq!(positional_target(&module, leaf.0, 0), None);
+    assert_eq!(positional_target(&module, u32::MAX, 1), None);
+    let name = module.intern_string("foreign.Char.make_ascii_uppercase");
+    module.functions[leaf.0 as usize].name = name;
+    assert_eq!(positional_target(&module, leaf.0, 1), None);
 }
 
 #[test]

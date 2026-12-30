@@ -3540,8 +3540,8 @@ fn float_method_abs_sqrt_direct_lowering_and_jit_record_plan_retention_parity() 
     //    `Density7.is_hermitian` and `Density7.integration_l1` into baseline JIT.
     // 2. Repeatedly constructing `Density7` and calling view-forwarding native JIT
     //    methods (`d_diff -> coh_e -> purity`, `reflexivity -> purity`) retains the
-    //    EXACT same live heap object count under `AllowNative` as under `Disabled`
-    //    (proving `RecordReaders::permitted` sees verified native call sites).
+    //    same live heap under both policies. Independently bound the growth
+    //    within each VM, since equally leaking implementations also agree.
     let src = r#"
 type Density7 is {
     re: [Float; 49],
@@ -3699,11 +3699,19 @@ fn run_loop(n: Int) -> Float {
         img.prepare_dispatch();
         let mut vm = img.instantiate(cfg).expect("instantiate");
         let nz = vm.execute_function(abs_nz_id).unwrap().as_f64();
+        vm.execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(1)])
+            .unwrap();
+        let before = (vm.state.heap.object_count(), vm.state.heap.allocated());
         let out = vm
             .execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(iters)])
             .unwrap()
             .as_f64();
         let live = vm.state.heap.object_count();
+        assert_eq!(
+            (live, vm.state.heap.allocated()),
+            before,
+            "retained temporary records or arrays after warmup, policy {policy:?}"
+        );
         let exits = vm
             .state
             .baseline_jit()
