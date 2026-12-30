@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/net/h3/streaming/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.streaming`: `H3DataSink`/`H3DataDrain`
+// credit & cancellation flow, and `BytesWriter`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.async.cancellation.CancellationToken;
+mount core.net.h3.streaming.{H3DataSink, BytesWriter};
+
+@test
+fn test_h3_streaming_sink_drain_and_bytes_writer() {
+    let token = CancellationToken.new();
+    let (sink, drain) = H3DataSink.with_drain(4096, token);
+    assert_eq(sink.bytes_written(), 0);
+    assert(!sink.is_finished());
+    assert(!sink.is_cancelled());
+    assert(!drain.is_cancelled());
+
+    sink.grant_credit(1024);
+    assert_eq(drain.take_pending().len(), 0);
+    drain.acknowledge(0);
+
+    drain.cancel();
+    assert(drain.is_cancelled());
+    assert(sink.is_cancelled());
+
+    let writer = BytesWriter.new([1_u8, 2_u8, 3_u8]);
+    let _ = writer;
+}

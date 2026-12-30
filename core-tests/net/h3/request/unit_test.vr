@@ -1,0 +1,42 @@
+// =============================================================================
+// core-tests/net/h3/request/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.request`: `H3Method` round-trips,
+// `H3Request.{get, post, with_header, to_field_list}`, `H3Response`, and
+// `parse_request_from_fields` / `parse_response_from_fields`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.h3.request.{
+    H3Method, H3Request, H3Response,
+    parse_request_from_fields, parse_response_from_fields,
+};
+
+@test
+fn test_h3_method_request_and_response_roundtrip() {
+    assert_eq(H3Method.Get.as_text(), "GET");
+    assert_eq(H3Method.Post.as_text(), "POST");
+    assert(H3Method.from_text(&"GET".to_text()) is H3Method.Get);
+    assert(H3Method.from_text(&"DELETE".to_text()) is H3Method.Delete);
+    assert(H3Method.from_text(&"CUSTOM".to_text()) is H3Method.Other(_));
+
+    let req = H3Request.get("api.verum-lang.org".to_text(), "/v1/status".to_text())
+        .with_header("accept".to_text(), "application/json".to_text());
+    assert_eq(*req.authority(), "api.verum-lang.org");
+    assert_eq(*req.path(), "/v1/status");
+    assert_eq(req.body_bytes().len(), 0);
+
+    let req_fields = req.to_field_list();
+    let parsed_req = parse_request_from_fields(&req_fields, List.new()).unwrap();
+    assert_eq(*parsed_req.authority(), "api.verum-lang.org");
+    assert_eq(*parsed_req.path(), "/v1/status");
+
+    let post_req = H3Request.post("api.verum-lang.org".to_text(), "/v1/items".to_text(), [1_u8, 2_u8, 3_u8]);
+    assert_eq(post_req.body_bytes().len(), 3);
+
+    let resp = H3Response.status(200_u16)
+        .with_header("content-type".to_text(), "text/plain".to_text());
+    let resp_fields = resp.to_field_list();
+    let parsed_resp = parse_response_from_fields(&resp_fields, List.new());
+    assert(parsed_resp.is_some());
+}

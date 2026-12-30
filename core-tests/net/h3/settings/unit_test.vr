@@ -1,0 +1,28 @@
+// =============================================================================
+// core-tests/net/h3/settings/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.settings`: `H3Settings.defaults()`,
+// `with_field_section_limit`, `from_entries`, and `to_entries` round-trips.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.h3.settings.H3Settings;
+
+@test
+fn test_h3_settings_defaults_limits_and_roundtrip() {
+    let def = H3Settings.defaults();
+    assert(def.field_section_limit().is_none());
+
+    let limited = def.with_field_section_limit(16384_u64).unwrap();
+    assert_eq(limited.field_section_limit(), Maybe.Some(16384_u64));
+
+    let entries = limited.to_entries();
+    assert(entries.len() >= 1);
+
+    let restored = H3Settings.from_entries(&entries).unwrap();
+    assert_eq(restored.field_section_limit(), Maybe.Some(16384_u64));
+
+    let empty_entries: List<(UInt64, UInt64)> = [];
+    let empty_s = H3Settings.from_entries(&empty_entries).unwrap();
+    assert(empty_s.field_section_limit().is_none());
+}

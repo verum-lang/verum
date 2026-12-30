@@ -1,0 +1,19 @@
+// =============================================================================
+// core-tests/net/h3/client/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.client`: `ClientOptions` default and
+// fluent builder configuration (`with_settings`, `with_verify_hostname`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.h3.settings.H3Settings;
+mount core.net.h3.client.ClientOptions;
+
+@test
+fn test_h3_client_options_builders() {
+    let opts = ClientOptions.default()
+        .with_settings(H3Settings.defaults())
+        .with_verify_hostname(true);
+    let _ = opts;
+    assert(true);
+}

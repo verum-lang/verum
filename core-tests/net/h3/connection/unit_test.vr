@@ -1,0 +1,46 @@
+// =============================================================================
+// core-tests/net/h3/connection/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.connection`: `H3Connection.new_client` /
+// `new_server`, outbound control-stream SETTINGS emission, and request/response
+// framing state transitions.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.h3.settings.H3Settings;
+mount core.net.h3.request.{H3Request, H3Response};
+mount core.net.h3.connection.{H3Connection, H3Role};
+
+@test
+fn test_h3_connection_client_server_handshake_and_request() {
+    let mut client = H3Connection.new_client(H3Settings.defaults());
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    let _ = (H3Role.ClientEnd, H3Role.ServerEnd);
+
+    // Both endpoints emit initial unidirectional control/QPACK setup streams.
+    let client_init = client.drain_outbound();
+    let server_init = server.drain_outbound();
+    assert(client_init.len() >= 1);
+    assert(server_init.len() >= 1);
+
+    // Feed client unidirectional control streams into server and vice versa.
+    for w in client_init {
+        let (sid, data, _fin) = w.into_parts();
+        let _ = server.on_uni_stream(sid, data.as_slice());
+    }
+    for w in server_init {
+        let (sid, data, _fin) = w.into_parts();
+        let _ = client.on_uni_stream(sid, data.as_slice());
+    }
+
+    assert(client.peer_settings().is_some());
+    assert(server.peer_settings().is_some());
+
+    let req = H3Request.get("example.com".to_text(), "/hello".to_text());
+    let stream_id = client.send_request(&req).unwrap();
+    let req_writes = client.drain_outbound();
+    assert(req_writes.len() >= 1);
+
+    let resp = H3Response.status(204_u16);
+    assert(server.send_response(stream_id, &resp).is_ok());
+}

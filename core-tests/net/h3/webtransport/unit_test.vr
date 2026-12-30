@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/net/h3/webtransport/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.webtransport`: `SessionId`,
+// `WtConnectRequest.from_h3_headers`, and `WtSession` lifecycle counters.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.async.cancellation.CancellationToken;
+mount core.net.h3.qpack.decoder.QpackHeaderField;
+mount core.net.h3.webtransport.{SessionId, WtConnectRequest, WtSession};
+
+@test
+fn test_webtransport_session_id_connect_and_counters() {
+    let sid = SessionId.from_stream_id(4_u64);
+    assert_eq(sid.raw(), 4_u64);
+
+    let token = CancellationToken.new();
+    let session = WtSession.new(sid, token);
+    assert_eq(session.session_id().raw(), 4_u64);
+    assert(!session.is_closed());
+    assert_eq(session.streams_opened_count(), 0);
+    assert_eq(session.datagrams_sent_count(), 0);
+    assert_eq(session.datagrams_recv_count(), 0);
+
+    session.record_datagram_recv();
+    assert_eq(session.datagrams_recv_count(), 1);
+
+    let empty_headers: List<QpackHeaderField> = [];
+    assert(WtConnectRequest.from_h3_headers(&empty_headers).is_none());
+}

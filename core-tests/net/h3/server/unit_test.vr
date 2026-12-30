@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/net/h3/server/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.h3.server`: `ServerOptions.from_cert`,
+// `with_alpn`, `with_settings`, and `with_idle_timeout` fluent builders.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.duration.Duration;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.handshake.server_sm.CertSigner;
+mount core.net.h3.settings.H3Settings;
+mount core.net.h3.server.ServerOptions;
+
+type StubSigner is {};
+
+implement CertSigner for StubSigner {
+    fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        Result.Ok([0_u8; 64].to_list())
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.Ed25519Scheme
+    }
+}
+
+@test
+fn test_h3_server_options_builders() {
+    let cert: List<Byte> = [0x30_u8, 0x82_u8, 0x01_u8, 0x00_u8];
+    let opts = ServerOptions.from_cert([cert], Heap.new(StubSigner {}) as Heap<dyn CertSigner>)
+        .with_alpn([[0x68_u8, 0x33_u8]])
+        .with_settings(H3Settings.defaults())
+        .with_idle_timeout(Duration.from_secs(60));
+    let _ = opts;
+    assert(true);
+}

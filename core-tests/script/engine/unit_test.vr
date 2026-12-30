@@ -1,0 +1,57 @@
+// =============================================================================
+// core-tests/script/engine/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.script.engine`: `Engine.new()`, `sandboxed()`,
+// `eval` across scalar result types, `call`, `load` (`Session`), `stdout()`,
+// `World`, and `ErrorKind` classification.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.intrinsics.runtime.tier.is_interpreted;
+mount core.script.engine.{Engine, ScriptValue, ScriptResult, ErrorKind, World};
+
+@test
+fn test_script_engine_eval_call_session_and_world() {
+    if !is_interpreted() { return; }
+
+    let eng = Engine.new();
+    match eng.eval("fn main() -> Int { 40 + 2 }".to_text()) {
+        ScriptResult.Ok(ScriptValue.Int(v)) => assert_eq(v, 42),
+        _ => panic("expected ScriptResult.Ok(Int(42))"),
+    }
+    assert(eng.last_error_kind() is ErrorKind.NoError);
+
+    match eng.eval("fn main() -> Bool { 3 > 2 }".to_text()) {
+        ScriptResult.Ok(ScriptValue.Bool(b)) => assert(b),
+        _ => panic("expected ScriptResult.Ok(Bool(true))"),
+    }
+
+    match eng.eval("fn main() -> Text { \"verum\" }".to_text()) {
+        ScriptResult.Ok(ScriptValue.Text(t)) => assert_eq(t, "verum"),
+        _ => panic("expected ScriptResult.Ok(Text)"),
+    }
+
+    let _ = eng.eval("fn main() { print(\"hello-script\"); }".to_text());
+    assert(eng.stdout().contains("hello-script"));
+
+    match eng.call("fn compute() -> Int { 6 * 7 }".to_text(), "compute".to_text()) {
+        ScriptResult.Ok(ScriptValue.Int(v)) => assert_eq(v, 42),
+        _ => panic("expected call() == 42"),
+    }
+
+    let sess = eng.load("fn double_ten() -> Int { 20 }".to_text());
+    match sess.call("double_ten".to_text()) {
+        ScriptResult.Ok(ScriptValue.Int(v)) => assert_eq(v, 20),
+        _ => panic("expected session.call() == 20"),
+    }
+
+    let bad = eng.eval("fn main( { broken".to_text());
+    assert(bad is ScriptResult.Err(_));
+    assert(eng.last_error_kind() is ErrorKind.Compile);
+
+    let world = World.new();
+    match world.eval("fn main() -> Int { 7 + 8 }".to_text()) {
+        ScriptResult.Ok(ScriptValue.Int(v)) => assert_eq(v, 15),
+        _ => panic("expected World.eval() == 15"),
+    }
+}
