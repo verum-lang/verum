@@ -1,0 +1,43 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, replication, protocol
+// @description: Unit tests for core.database.sqlite.native.replication.protocol (ProtocolErrorCode, Hello, RequestFrames, ReplicationMessage, validate_hello)
+
+module core_tests.database.sqlite.native.replication.protocol;
+
+mount core.database.sqlite.native.replication.role.ReplicationRole;
+mount core.database.sqlite.native.replication.protocol.{
+    PROTOCOL_VERSION,
+    ProtocolErrorCode, protocol_error_name,
+    Hello, RequestFrames, ReplicationMessage, message_kind, validate_hello,
+};
+
+@test
+fn test_replication_protocol_messages_and_hello_validation() {
+    assert_eq(PROTOCOL_VERSION, 1);
+
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecRoleRefused), "ROLE_REFUSED");
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecEpochMismatch), "EPOCH_MISMATCH");
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecPositionAhead), "POSITION_AHEAD");
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecAuthFailure), "AUTH_FAILURE");
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecVersionUnsupported), "VERSION_UNSUPPORTED");
+    assert_eq(protocol_error_name(&ProtocolErrorCode.PecInternal), "INTERNAL");
+
+    let ok_rep = Hello.new("rep-1".clone(), 0_i64, ReplicationRole.RoleReplica, PROTOCOL_VERSION);
+    let ok_stb = Hello.new("stb-1".clone(), 0_i64, ReplicationRole.RoleStandby, PROTOCOL_VERSION);
+    let bad_ver = Hello.new("rep-1".clone(), 0_i64, ReplicationRole.RoleReplica, 99);
+    let bad_id = Hello.new("".clone(), 0_i64, ReplicationRole.RoleReplica, PROTOCOL_VERSION);
+    let bad_role = Hello.new("rep-1".clone(), 0_i64, ReplicationRole.RolePrimary, PROTOCOL_VERSION);
+
+    assert(validate_hello(&ok_rep).is_none());
+    assert(validate_hello(&ok_stb).is_none());
+    assert(validate_hello(&bad_ver) is Maybe.Some(ProtocolErrorCode.PecVersionUnsupported));
+    assert(validate_hello(&bad_id) is Maybe.Some(ProtocolErrorCode.PecAuthFailure));
+    assert(validate_hello(&bad_role) is Maybe.Some(ProtocolErrorCode.PecRoleRefused));
+
+    let msg_h = ReplicationMessage.MsgHello(ok_rep);
+    let msg_r = ReplicationMessage.MsgRequestFrames(RequestFrames.new(10_i64, 100));
+    assert_eq(message_kind(&msg_h), "HELLO");
+    assert_eq(message_kind(&msg_r), "REQUEST_FRAMES");
+}

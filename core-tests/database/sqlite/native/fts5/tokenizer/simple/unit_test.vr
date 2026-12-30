@@ -1,0 +1,20 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, tokenizer, simple
+// @description: Unit tests for core.database.sqlite.native.fts5.tokenizer.simple (SimpleTokenizer name and tokenization)
+
+module core_tests.database.sqlite.native.fts5.tokenizer.simple;
+
+mount core.database.sqlite.native.fts5.tokenizer.core.Tokenizer;
+mount core.database.sqlite.native.fts5.tokenizer.simple.simple_tokenizer;
+
+@test
+fn test_simple_tokenizer_splits_ascii_words_and_skips_punctuation() {
+    let tok = simple_tokenizer();
+    assert_eq(tok.name(), "simple");
+
+    assert_eq(tok.tokenize(&"".clone()).len(), 0);
+    assert_eq(tok.tokenize(&"   --- !!!  ".clone()).len(), 0);
+    assert_eq(tok.tokenize(&"Hello, Verum_123 world!".clone()).len(), 3);
+}

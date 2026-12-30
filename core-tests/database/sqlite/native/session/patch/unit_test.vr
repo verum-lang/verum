@@ -1,0 +1,71 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, session, patch
+// @description: Unit tests for core.database.sqlite.native.session.patch (from_changeset, PatchCell unchanged vs NULL vs modified, INSERT/UPDATE/DELETE projection)
+
+module core_tests.database.sqlite.native.session.patch;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.session.change.{
+    SessionChangeOp, change_insert, change_update, change_delete, changeset_empty,
+};
+mount core.database.sqlite.native.session.patch.{
+    patchset_empty, from_changeset,
+};
+
+fn pk3() -> List<Bool> {
+    let mut m: List<Bool> = List.new();
+    m.push(true);
+    m.push(false);
+    m.push(false);
+    m
+}
+
+fn row3(id: Int64, a: Register, b: Register) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(id));
+    r.push(a);
+    r.push(b);
+    r
+}
+
+@test
+fn test_patchset_projection_distinguishes_unchanged_from_sql_null() {
+    assert_eq(patchset_empty().len(), 0);
+
+    let mut cs = changeset_empty();
+    cs.record(change_insert("t".clone(), pk3(), row3(1_i64, Register.RText("a".clone()), Register.RInt(10_i64))));
+    // Update: col 0 unchanged (PK), col 1 changed to SQL NULL, col 2 unchanged (10)
+    cs.record(change_update(
+        "t".clone(),
+        pk3(),
+        row3(1_i64, Register.RText("a".clone()), Register.RInt(10_i64)),
+        row3(1_i64, Register.RNull, Register.RInt(10_i64)),
+    ));
+    cs.record(change_delete("t".clone(), pk3(), row3(1_i64, Register.RNull, Register.RInt(10_i64))));
+
+    let ps = from_changeset(&cs);
+    assert_eq(ps.len(), 3);
+    let entries = ps.entries();
+
+    // INSERT carries all 3 cells as Some(_)
+    assert(entries[0].operation() is SessionChangeOp.OpInsert);
+    assert_eq(*entries[0].table_name(), "t");
+    assert_eq(entries[0].primary_key().len(), 1);
+    assert_eq(entries[0].cells().len(), 3);
+    assert(entries[0].cells()[1].value().is_some());
+
+    // UPDATE: cell 0 None (unchanged), cell 1 Some(RNull) (explicit SQL NULL), cell 2 None (unchanged)
+    assert(entries[1].operation() is SessionChangeOp.OpUpdate);
+    let ucells = entries[1].cells();
+    assert(ucells[0].value().is_none());
+    assert(ucells[1].value() is &Maybe.Some(Register.RNull));
+    assert(ucells[2].value().is_none());
+
+    // DELETE carries PK values and 0 new cells
+    assert(entries[2].operation() is SessionChangeOp.OpDelete);
+    assert_eq(entries[2].cells().len(), 0);
+    assert_eq(entries[2].primary_key().len(), 1);
+}

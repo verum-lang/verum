@@ -1,0 +1,56 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, replication, frame
+// @description: Unit tests for core.database.sqlite.native.replication.frame (ReplicationFrameHeader, WalFrameRecord, frame_precedes, frame_position, FrameBatch)
+
+module core_tests.database.sqlite.native.replication.frame;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.replication.frame.{
+    ReplicationFrameHeader, frame_record, frame_precedes, frame_position, batch_empty,
+};
+
+fn payload_bytes(n: Int) -> List<Byte> {
+    let mut b: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < n { b.push((i & 255) as Byte); i = i + 1; }
+    b
+}
+
+@test
+fn test_wal_frame_record_ordering_positions_and_batch() {
+    let h1 = ReplicationFrameHeader.new(1, 0, 11, 22, 33, 44);
+    let h2 = ReplicationFrameHeader.new(2, 5, 11, 22, 55, 66);
+
+    let f1 = frame_record(1_i64, 0_i64, h1, payload_bytes(16));
+    let f2 = frame_record(1_i64, 1_i64, h2.clone(), payload_bytes(16));
+    let f3 = frame_record(2_i64, 0_i64, h2, payload_bytes(8));
+
+    assert_eq(f1.epoch(), 1_i64);
+    assert_eq(f1.page_no(), 1);
+    assert(!f1.is_commit());
+    assert_eq(f1.payload_len(), 16);
+    assert(f2.is_commit());
+
+    assert(frame_precedes(&f1, &f2));
+    assert(frame_precedes(&f2, &f3));
+    assert(!frame_precedes(&f3, &f1));
+    assert(frame_position(&f1) < frame_position(&f2));
+    assert(frame_position(&f2) < frame_position(&f3));
+
+    let mut batch = batch_empty();
+    assert_eq(batch.frame_count(), 0);
+    assert(!batch.ends_at_commit());
+    assert(batch.last_position().is_none());
+
+    batch.append(f1);
+    assert_eq(batch.frame_count(), 1);
+    assert(!batch.ends_at_commit());
+
+    let p2 = frame_position(&f2);
+    batch.append(f2);
+    assert_eq(batch.frame_count(), 2);
+    assert(batch.ends_at_commit());
+    assert_eq(batch.last_position().unwrap(), p2);
+}

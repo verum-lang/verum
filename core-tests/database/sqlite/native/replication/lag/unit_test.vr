@@ -1,0 +1,38 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, replication, lag
+// @description: Unit tests for core.database.sqlite.native.replication.lag (LagSeverity, LagThresholds, classify, LagTracker)
+
+module core_tests.database.sqlite.native.replication.lag;
+
+mount core.database.sqlite.native.replication.lag.{
+    LagSeverity, severity_name, thresholds_default, classify, lag_tracker_new,
+};
+
+@test
+fn test_lag_severity_thresholds_and_tracker() {
+    assert_eq(severity_name(&LagSeverity.LsHealthy), "healthy");
+    assert_eq(severity_name(&LagSeverity.LsWarning), "warning");
+    assert_eq(severity_name(&LagSeverity.LsCritical), "critical");
+
+    let th = thresholds_default();
+    assert_eq(th.warning_frames(), 1000_i64);
+    assert_eq(th.critical_frames(), 10000_i64);
+
+    let _s_ok = classify("r1".clone(), 0_i64, 0_i64, &th);
+    let _s_warn = classify("r1".clone(), 1500_i64, 0_i64, &th);
+    let _s_crit = classify("r1".clone(), 0_i64, 40_000_000_000_i64, &th);
+
+    let mut tracker = lag_tracker_new();
+    assert_eq(tracker.replica_count(), 0);
+    assert(tracker.snapshot(&"r1".clone(), 1000_i64).is_none());
+
+    tracker.record_replica_ack(&"r1".clone(), 10_i64, 1000_i64);
+    tracker.record_replica_ack(&"r2".clone(), 5_i64, 1000_i64);
+    assert_eq(tracker.replica_count(), 2);
+
+    tracker.record_primary_commit(20_i64);
+    assert(tracker.snapshot(&"r1".clone(), 2000_i64).is_some());
+    assert_eq(tracker.snapshot_all(2000_i64).len(), 2);
+}

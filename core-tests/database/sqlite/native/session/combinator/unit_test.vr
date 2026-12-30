@@ -1,0 +1,66 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, session, combinator
+// @description: Unit tests for core.database.sqlite.native.session.combinator (invert, concat, strip_table, filter)
+
+module core_tests.database.sqlite.native.session.combinator;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.session.change.{
+    Change, SessionChangeOp, change_insert, change_update, change_delete, changeset_empty,
+};
+mount core.database.sqlite.native.session.combinator.{
+    invert, concat, strip_table, filter,
+};
+
+fn pk1() -> List<Bool> {
+    let mut m: List<Bool> = List.new();
+    m.push(true);
+    m
+}
+
+fn r1(v: Int64) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(v));
+    r
+}
+
+fn only_inserts(c: &Change) -> Bool {
+    c.operation() is SessionChangeOp.OpInsert
+}
+
+@test
+fn test_changeset_invert_concat_strip_and_filter() {
+    let mut a = changeset_empty();
+    a.record(change_insert("users".clone(), pk1(), r1(1_i64)));
+    a.record(change_update("users".clone(), pk1(), r1(1_i64), r1(2_i64)));
+
+    let mut b = changeset_empty();
+    b.record(change_delete("orders".clone(), pk1(), r1(9_i64)));
+
+    // concat preserves order: [INS users, UPD users, DEL orders]
+    let ab = concat(&a, &b);
+    assert_eq(ab.len(), 3);
+
+    // invert reverses order & flips ops: [INS orders(9), UPD users(2->1), DEL users(1)]
+    let inv = invert(&ab);
+    assert_eq(inv.len(), 3);
+    assert(inv.entries()[0].operation() is SessionChangeOp.OpInsert);
+    assert_eq(*inv.entries()[0].table_name(), "orders");
+    assert(inv.entries()[1].operation() is SessionChangeOp.OpUpdate);
+    assert(inv.entries()[1].old_values()[0] is Register.RInt(2_i64));
+    assert(inv.entries()[1].new_values()[0] is Register.RInt(1_i64));
+    assert(inv.entries()[2].operation() is SessionChangeOp.OpDelete);
+
+    // strip_table removes only matching table
+    let no_users = strip_table(&ab, &"users".clone());
+    assert_eq(no_users.len(), 1);
+    assert_eq(*no_users.entries()[0].table_name(), "orders");
+
+    // filter retains matching changes
+    let ins_only = filter(&ab, only_inserts);
+    assert_eq(ins_only.len(), 1);
+    assert(ins_only.entries()[0].operation() is SessionChangeOp.OpInsert);
+}

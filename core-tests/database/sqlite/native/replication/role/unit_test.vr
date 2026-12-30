@@ -1,0 +1,43 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, replication, role
+// @description: Unit tests for core.database.sqlite.native.replication.role (ReplicationRole capabilities and try_promote state machine)
+
+module core_tests.database.sqlite.native.replication.role;
+
+mount core.database.sqlite.native.replication.role.{
+    ReplicationRole, role_name, role_accepts_writes, role_accepts_reads,
+    role_emits_wal, role_consumes_wal,
+    PromotionResult, try_promote,
+};
+
+@test
+fn test_replication_roles_capabilities_and_promotions() {
+    let p = ReplicationRole.RolePrimary;
+    let r = ReplicationRole.RoleReplica;
+    let s = ReplicationRole.RoleStandby;
+    let w = ReplicationRole.RoleWitness;
+
+    assert_eq(role_name(&p), "primary");
+    assert_eq(role_name(&r), "replica");
+    assert_eq(role_name(&s), "standby");
+    assert_eq(role_name(&w), "witness");
+
+    assert(role_accepts_writes(&p) && !role_accepts_writes(&r) && !role_accepts_writes(&s) && !role_accepts_writes(&w));
+    assert(role_accepts_reads(&p) && role_accepts_reads(&r) && !role_accepts_reads(&s) && !role_accepts_reads(&w));
+    assert(role_emits_wal(&p) && !role_emits_wal(&r));
+    assert(!role_consumes_wal(&p) && role_consumes_wal(&r));
+
+    // Legal promotions / demotions
+    assert(try_promote(&p, &s) is PromotionResult.PrAllowed);
+    assert(try_promote(&r, &p) is PromotionResult.PrAllowed);
+    assert(try_promote(&s, &p) is PromotionResult.PrAllowed);
+    assert(try_promote(&s, &r) is PromotionResult.PrAllowed);
+
+    // Illegal transitions rejected
+    assert(try_promote(&p, &r) is PromotionResult.PrRejected(_));
+    assert(try_promote(&r, &s) is PromotionResult.PrRejected(_));
+    assert(try_promote(&s, &w) is PromotionResult.PrRejected(_));
+    assert(try_promote(&w, &p) is PromotionResult.PrRejected(_));
+}

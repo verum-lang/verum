@@ -1,0 +1,25 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, tokenizer, trigram
+// @description: Unit tests for core.database.sqlite.native.fts5.tokenizer.trigram (TrigramTokenizer 3-byte sliding windows and short inputs)
+
+module core_tests.database.sqlite.native.fts5.tokenizer.trigram;
+
+mount core.database.sqlite.native.fts5.tokenizer.core.Tokenizer;
+mount core.database.sqlite.native.fts5.tokenizer.trigram.trigram_tokenizer;
+
+@test
+fn test_trigram_tokenizer_window_counts() {
+    let tok = trigram_tokenizer();
+    assert_eq(tok.name(), "trigram");
+
+    // Inputs shorter than 3 bytes yield 0 trigrams
+    assert_eq(tok.tokenize(&"".clone()).len(), 0);
+    assert_eq(tok.tokenize(&"ab".clone()).len(), 0);
+
+    // N bytes (>= 3) yields N - 2 trigrams
+    assert_eq(tok.tokenize(&"abc".clone()).len(), 1);
+    assert_eq(tok.tokenize(&"Verum".clone()).len(), 3);
+    assert_eq(tok.tokenize(&"sqlite".clone()).len(), 4);
+}

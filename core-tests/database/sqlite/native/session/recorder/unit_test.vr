@@ -1,0 +1,62 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, session, recorder
+// @description: Unit tests for core.database.sqlite.native.session.recorder (Session attach/detach, pause/resume, record_insert/update/delete, take_changeset)
+
+module core_tests.database.sqlite.native.session.recorder;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.session.change.SessionChangeOp;
+mount core.database.sqlite.native.session.recorder.{
+    attached_table, session_new,
+};
+
+fn pk1() -> List<Bool> {
+    let mut m: List<Bool> = List.new();
+    m.push(true);
+    m
+}
+
+fn r1(v: Int64) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(v));
+    r
+}
+
+@test
+fn test_session_recorder_attach_pause_capture_and_take() {
+    let mut s = session_new();
+    assert_eq(s.attached_count(), 0);
+    assert_eq(s.change_count(), 0);
+
+    // Unattached tables are silently ignored
+    s.record_insert("ignored".clone(), r1(1_i64));
+    assert_eq(s.change_count(), 0);
+
+    // Idempotent attach
+    s.attach(attached_table("users".clone(), pk1()));
+    s.attach(attached_table("users".clone(), pk1()));
+    assert_eq(s.attached_count(), 1);
+
+    s.record_insert("users".clone(), r1(1_i64));
+    s.record_update("users".clone(), r1(1_i64), r1(2_i64));
+    s.pause();
+    s.record_delete("users".clone(), r1(2_i64));
+    s.resume();
+    s.record_delete("users".clone(), r1(2_i64));
+    s.enable_indirect(true);
+
+    assert_eq(s.change_count(), 3);
+    let cs = s.take_changeset();
+    assert_eq(s.change_count(), 0);
+    assert_eq(cs.len(), 3);
+    assert(cs.entries()[0].operation() is SessionChangeOp.OpInsert);
+    assert(cs.entries()[1].operation() is SessionChangeOp.OpUpdate);
+    assert(cs.entries()[2].operation() is SessionChangeOp.OpDelete);
+
+    assert(s.detach(&"users".clone()));
+    assert(!s.detach(&"users".clone()));
+    assert_eq(s.attached_count(), 0);
+}

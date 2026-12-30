@@ -1,0 +1,28 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, tokenizer, core
+// @description: Unit tests for core.database.sqlite.native.fts5.tokenizer.core (token, is_word_byte, lowercase_byte)
+
+module core_tests.database.sqlite.native.fts5.tokenizer.core;
+
+mount core.database.sqlite.native.fts5.tokenizer.core.{
+    token, is_word_byte, lowercase_byte,
+};
+
+@test
+fn test_fts5_tokenizer_core_byte_helpers() {
+    let _tok = token("verum".clone(), 0, 5, 0);
+
+    assert(is_word_byte(97 as Byte));  // 'a'
+    assert(is_word_byte(90 as Byte));  // 'Z'
+    assert(is_word_byte(53 as Byte));  // '5'
+    assert(is_word_byte(95 as Byte));  // '_'
+    assert(!is_word_byte(32 as Byte)); // ' '
+    assert(!is_word_byte(45 as Byte)); // '-'
+
+    assert_eq(lowercase_byte(65 as Byte), 97 as Byte);  // 'A' -> 'a'
+    assert_eq(lowercase_byte(90 as Byte), 122 as Byte); // 'Z' -> 'z'
+    assert_eq(lowercase_byte(97 as Byte), 97 as Byte);  // 'a' unchanged
+    assert_eq(lowercase_byte(48 as Byte), 48 as Byte);  // '0' unchanged
+}

@@ -1,0 +1,30 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, tokenizer, porter
+// @description: Unit tests for core.database.sqlite.native.fts5.tokenizer.porter (PorterTokenizer and porter_stem suffix rules)
+
+module core_tests.database.sqlite.native.fts5.tokenizer.porter;
+
+mount core.database.sqlite.native.fts5.tokenizer.core.Tokenizer;
+mount core.database.sqlite.native.fts5.tokenizer.porter.{
+    porter_tokenizer, porter_stem,
+};
+
+@test
+fn test_porter_stemmer_rules_and_tokenizer() {
+    let tok = porter_tokenizer();
+    assert_eq(tok.name(), "porter");
+    assert_eq(tok.tokenize(&"Caresses ponies cats!".clone()).len(), 3);
+
+    // Step 1a: SSES -> SS, IES -> I, SS -> SS, S -> empty
+    assert_eq(porter_stem(&"caresses".clone()), "caress");
+    assert_eq(porter_stem(&"ponies".clone()), "poni");
+    assert_eq(porter_stem(&"caress".clone()), "caress");
+    assert_eq(porter_stem(&"cats".clone()), "cat");
+    assert_eq(porter_stem(&"a".clone()), "a");
+
+    // Step 5: trailing 'e' when len > 3
+    assert_eq(porter_stem(&"rate".clone()), "rat");
+    assert_eq(porter_stem(&"ace".clone()), "ace");
+}

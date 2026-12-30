@@ -1,0 +1,70 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, session, change
+// @description: Unit tests for core.database.sqlite.native.session.change (SessionChangeOp, Change constructors, primary_key, pk_matches, ChangeSet grouping/summary)
+
+module core_tests.database.sqlite.native.session.change;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.session.change.{
+    SessionChangeOp, change_op_name, change_op_code,
+    change_insert, change_update, change_delete, changeset_empty,
+};
+
+fn pk2() -> List<Bool> {
+    let mut m: List<Bool> = List.new();
+    m.push(true);
+    m.push(false);
+    m
+}
+
+fn row_pair(id: Int64, name: Text) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(id));
+    r.push(Register.RText(name));
+    r
+}
+
+@test
+fn test_change_ops_primary_key_and_pk_matches() {
+    assert_eq(change_op_name(&SessionChangeOp.OpInsert), "INSERT");
+    assert_eq(change_op_name(&SessionChangeOp.OpUpdate), "UPDATE");
+    assert_eq(change_op_name(&SessionChangeOp.OpDelete), "DELETE");
+    assert_eq(change_op_code(&SessionChangeOp.OpInsert), 18);
+    assert_eq(change_op_code(&SessionChangeOp.OpUpdate), 23);
+    assert_eq(change_op_code(&SessionChangeOp.OpDelete), 9);
+
+    let ins = change_insert("users".clone(), pk2(), row_pair(1_i64, "alice".clone()));
+    let upd = change_update("users".clone(), pk2(), row_pair(1_i64, "alice".clone()), row_pair(1_i64, "alicia".clone()));
+    let del = change_delete("users".clone(), pk2(), row_pair(2_i64, "bob".clone()));
+
+    assert_eq(ins.column_count(), 2);
+    assert(ins.operation() is SessionChangeOp.OpInsert);
+    assert_eq(*ins.table_name(), "users");
+    assert_eq(ins.old_values().len(), 0);
+    assert_eq(ins.new_values().len(), 2);
+
+    let pk = ins.primary_key();
+    assert_eq(pk.len(), 1);
+    assert(pk[0] is Register.RInt(1_i64));
+    assert(ins.pk_matches(&upd));
+    assert(!ins.pk_matches(&del));
+
+    let mut cs = changeset_empty();
+    assert(cs.is_empty());
+    cs.record(ins);
+    cs.record(upd);
+    cs.record(change_insert("orders".clone(), pk2(), row_pair(10_i64, "x".clone())));
+    assert_eq(cs.len(), 3);
+    assert_eq(cs.entries().len(), 3);
+    assert_eq(cs.iter().len(), 3);
+
+    let summary = cs.table_summary();
+    assert_eq(summary.len(), 2);
+    assert_eq(summary[0].0, "users");
+    assert_eq(summary[0].1, 2);
+    assert_eq(summary[1].0, "orders");
+    assert_eq(summary[1].1, 1);
+}

@@ -1,0 +1,82 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, replication, stream
+// @description: Unit tests for core.database.sqlite.native.replication.stream (StreamProducer multi-replica outbox/ack/epoch, StreamConsumer apply_batch, error guards)
+
+module core_tests.database.sqlite.native.replication.stream;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.replication.frame.{
+    ReplicationFrameHeader, WalFrameRecord, frame_record, frame_position,
+};
+mount core.database.sqlite.native.replication.stream.{
+    ReplicationStreamError, producer_new, consumer_new,
+};
+
+fn apply_ok(_f: &WalFrameRecord) -> Maybe<Text> { Maybe.None }
+fn apply_fail(_f: &WalFrameRecord) -> Maybe<Text> { Maybe.Some("io err".clone()) }
+
+fn dummy_payload() -> List<Byte> {
+    let mut b: List<Byte> = List.new();
+    b.push(1 as Byte);
+    b.push(2 as Byte);
+    b
+}
+
+@test
+fn test_stream_producer_outbox_isolation_ack_and_consumer_apply() {
+    let mut prod = producer_new(1_i64);
+    assert_eq(prod.current_epoch(), 1_i64);
+    assert_eq(prod.replica_count(), 0);
+
+    prod.add_replica("r1".clone());
+    prod.add_replica("r1".clone()); // idempotent
+    prod.add_replica("r2".clone());
+    assert_eq(prod.replica_count(), 2);
+
+    let h = ReplicationFrameHeader.new(1, 1, 0, 0, 0, 0);
+    let seq0 = prod.enqueue_frame(h.clone(), dummy_payload());
+    let seq1 = prod.enqueue_frame(h.clone(), dummy_payload());
+    assert_eq(seq0, 0_i64);
+    assert_eq(seq1, 1_i64);
+
+    // Acking frame 0 on r1 removes only frame 0; future position is rejected
+    let f0 = frame_record(1_i64, 0_i64, h.clone(), dummy_payload());
+    let p0 = frame_position(&f0);
+    assert(prod.ack(&"r1".clone(), p0));
+    assert(!prod.ack(&"r1".clone(), p0 + 999_i64));
+
+    // Draining r1 yields only frame 1; r2 still has both frames
+    let b1 = prod.drain(&"r1".clone()).unwrap();
+    assert_eq(b1.frame_count(), 1);
+    let b2 = prod.drain(&"r2".clone()).unwrap();
+    assert_eq(b2.frame_count(), 2);
+
+    // Consumer applies b2 cleanly, then rejects stale/out-of-order and older epoch
+    let mut cons = consumer_new();
+    assert_eq(cons.apply_batch(&b2, apply_ok).unwrap(), 2);
+    assert(cons.apply_frame(&f0, apply_ok) is Result.Err(ReplicationStreamError.SeOutOfOrder(_, _)));
+
+    let old_epoch = frame_record(0_i64, 99_i64, h.clone(), dummy_payload());
+    assert_eq(
+        cons.apply_frame(&old_epoch, apply_ok),
+        Result.Err(ReplicationStreamError.SeEpochMismatch(1_i64, 0_i64)),
+    );
+
+    // Failing applier preserves consumer position so the frame can be retried
+    prod.advance_epoch();
+    assert_eq(prod.current_epoch(), 2_i64);
+    let f_e2 = frame_record(2_i64, 0_i64, h, dummy_payload());
+    let before = cons.applied();
+    assert_eq(
+        cons.apply_frame(&f_e2, apply_fail),
+        Result.Err(ReplicationStreamError.SeApplyFailed("io err".clone())),
+    );
+    assert_eq(cons.applied(), before);
+    assert(cons.apply_frame(&f_e2, apply_ok).is_ok());
+
+    assert(prod.drop_replica(&"r2".clone()));
+    assert(!prod.drop_replica(&"r2".clone()));
+    assert_eq(prod.replica_count(), 1);
+}

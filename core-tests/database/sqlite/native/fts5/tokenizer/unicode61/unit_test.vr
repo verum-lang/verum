@@ -1,0 +1,24 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, fts5, tokenizer, unicode61
+// @description: Unit tests for core.database.sqlite.native.fts5.tokenizer.unicode61 (Unicode61Tokenizer default and diacritics-stripped configs)
+
+module core_tests.database.sqlite.native.fts5.tokenizer.unicode61;
+
+mount core.database.sqlite.native.fts5.tokenizer.core.Tokenizer;
+mount core.database.sqlite.native.fts5.tokenizer.unicode61.{
+    unicode61_tokenizer, unicode61_with_diacritics_stripped,
+};
+
+@test
+fn test_unicode61_tokenizer_ascii_and_utf8_tokens() {
+    let tok = unicode61_tokenizer();
+    assert_eq(tok.name(), "unicode61");
+    assert_eq(tok.tokenize(&"".clone()).len(), 0);
+    assert_eq(tok.tokenize(&"café naïve_db 42!".clone()).len(), 3);
+
+    let stripped = unicode61_with_diacritics_stripped();
+    assert_eq(stripped.name(), "unicode61");
+    assert_eq(stripped.tokenize(&"hello world".clone()).len(), 2);
+}

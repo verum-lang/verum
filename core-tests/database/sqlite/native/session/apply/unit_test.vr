@@ -1,0 +1,85 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, session, apply
+// @description: Unit tests for core.database.sqlite.native.session.apply (Conflict, SessionConflictResolution, AbortAlways, SkipOnConflict, ReplaceOnPkConflict, apply)
+
+module core_tests.database.sqlite.native.session.apply;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.session.change.{
+    Change, change_insert, changeset_empty,
+};
+mount core.database.sqlite.native.session.apply.{
+    Conflict, conflict_name,
+    SessionConflictResolution, resolution_name,
+    ConflictResolver, abort_always, skip_on_conflict, replace_on_pk_conflict,
+    ApplyDecision, apply,
+};
+
+fn pk1() -> List<Bool> {
+    let mut m: List<Bool> = List.new();
+    m.push(true);
+    m
+}
+
+fn r1(v: Int64) -> List<Register> {
+    let mut r: List<Register> = List.new();
+    r.push(Register.RInt(v));
+    r
+}
+
+fn no_conflict(_c: &Change) -> Maybe<Conflict> { Maybe.None }
+fn always_pk_conflict(_c: &Change) -> Maybe<Conflict> { Maybe.Some(Conflict.CfConflict) }
+fn apply_ok(_c: &Change) -> Bool { true }
+
+@test
+fn test_conflict_names_and_apply_with_resolvers() {
+    assert_eq(conflict_name(&Conflict.CfDataMismatch), "DATA");
+    assert_eq(conflict_name(&Conflict.CfNotFound), "NOTFOUND");
+    assert_eq(conflict_name(&Conflict.CfConflict), "CONFLICT");
+    assert_eq(conflict_name(&Conflict.CfConstraint), "CONSTRAINT");
+    assert_eq(conflict_name(&Conflict.CfForeignKey), "FOREIGN_KEY");
+    assert_eq(conflict_name(&Conflict.CfReplaceFailed), "REPLACE_FAILED");
+
+    assert_eq(resolution_name(&SessionConflictResolution.CrSkip), "SKIP");
+    assert_eq(resolution_name(&SessionConflictResolution.CrReplace), "REPLACE");
+    assert_eq(resolution_name(&SessionConflictResolution.CrAbort), "ABORT");
+    assert_eq(resolution_name(&SessionConflictResolution.CrOmit), "OMIT");
+
+    let mut cs = changeset_empty();
+    cs.record(change_insert("t".clone(), pk1(), r1(1_i64)));
+    cs.record(change_insert("t".clone(), pk1(), r1(2_i64)));
+
+    // Clean apply
+    let mut ab = abort_always();
+    assert_eq(ab.name(), "abort_always");
+    let (rep_ok, dec_ok) = apply(&cs, &mut ab, no_conflict, apply_ok);
+    assert_eq(rep_ok.applied, 2);
+    assert(!rep_ok.aborted);
+    assert_eq(dec_ok.len(), 2);
+
+    // Abort stops on first conflict
+    let (rep_ab, dec_ab) = apply(&cs, &mut ab, always_pk_conflict, apply_ok);
+    assert(rep_ab.aborted);
+    assert(rep_ab.abort_reason is Maybe.Some(Conflict.CfConflict));
+    assert_eq(dec_ab.len(), 1);
+    assert(dec_ab[0] is ApplyDecision.AdAborted(_, _));
+
+    // Skip skips all conflicting changes
+    let mut sk = skip_on_conflict();
+    assert_eq(sk.name(), "skip_on_conflict");
+    let (rep_sk, dec_sk) = apply(&cs, &mut sk, always_pk_conflict, apply_ok);
+    assert_eq(rep_sk.skipped, 2);
+    assert(!rep_sk.aborted);
+    assert_eq(dec_sk.len(), 2);
+
+    // Replace replaces PK conflicts
+    let mut rp = replace_on_pk_conflict();
+    assert_eq(rp.name(), "replace_on_pk_conflict");
+    let (rep_rp, dec_rp) = apply(&cs, &mut rp, always_pk_conflict, apply_ok);
+    assert_eq(rep_rp.replaced, 2);
+    assert(!rep_rp.aborted);
+    assert_eq(dec_rp.len(), 2);
+}
