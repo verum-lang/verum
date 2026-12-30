@@ -1,0 +1,46 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, from_register_vm
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.from_register_vm (lift_vdbe_to_ssa linear, branch+phi, and invalid register count error)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.from_register_vm;
+
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.program_new;
+mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
+
+@test
+fn test_lift_vdbe_to_ssa_linear_and_branch() {
+    // Simple SELECT 10 + 32
+    let mut p = program_new("SELECT 10 + 32".clone(), 3);
+    let _ = p.emit(Opcode.Integer(10, 0));
+    let _ = p.emit(Opcode.Integer(32, 1));
+    let _ = p.emit(Opcode.Add(0, 1, 2));
+    let _ = p.emit(Opcode.ResultRow(2, 1));
+    let _ = p.emit(Opcode.Halt(0, -1));
+
+    let ssa = lift_vdbe_to_ssa(&p).unwrap();
+    assert_eq(ssa.block_count(), 1);
+    assert(ssa.total_instr_count() >= 5);
+
+    // Branching program with join block reading register written on both arms (exercises phi resolution)
+    let mut br = program_new("SELECT CASE WHEN 1 THEN 10 ELSE 20 END".clone(), 2);
+    let _ = br.emit(Opcode.Integer(1, 0));
+    let _ = br.emit(Opcode.If(0, 4));
+    let _ = br.emit(Opcode.Integer(20, 1));
+    let _ = br.emit(Opcode.Goto(5));
+    let _ = br.emit(Opcode.Integer(10, 1));
+    let _ = br.emit(Opcode.ResultRow(1, 1));
+    let _ = br.emit(Opcode.Halt(0, -1));
+
+    let ssa_br = lift_vdbe_to_ssa(&br).unwrap();
+    assert_eq(ssa_br.block_count(), 4);
+    assert(ssa_br.total_instr_count() >= 8);
+}
+
+@test
+fn test_lift_vdbe_to_ssa_rejects_negative_registers() {
+    let bad = program_new("BAD".clone(), -1);
+    assert(lift_vdbe_to_ssa(&bad) is Result.Err(_));
+}

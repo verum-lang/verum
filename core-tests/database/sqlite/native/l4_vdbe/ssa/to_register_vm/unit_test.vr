@@ -1,0 +1,74 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, to_register_vm
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.to_register_vm (full VDBE -> lift -> optimize -> lower -> VDBE interpreter execution round-trip)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.to_register_vm;
+
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.program_new;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.interpreter.{StepResult, vdbe_state_new, run_until_row};
+mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
+mount core.database.sqlite.native.l4_vdbe.ssa.optimizer.optimize_ssa;
+mount core.database.sqlite.native.l4_vdbe.ssa.to_register_vm.lower_ssa_to_vdbe;
+
+@test
+fn test_roundtrip_lift_optimize_lower_and_execute_arithmetic() {
+    // Original VDBE: r0 = 15, r1 = 27, r2 = r0 + r1, dead r3 = 999, ResultRow(r2, 1), Halt
+    let mut orig = program_new("SELECT 15 + 27".clone(), 4);
+    let _ = orig.emit(Opcode.Integer(15, 0));
+    let _ = orig.emit(Opcode.Integer(27, 1));
+    let _ = orig.emit(Opcode.Add(0, 1, 2));
+    let _ = orig.emit(Opcode.Integer(999, 3));
+    let _ = orig.emit(Opcode.ResultRow(2, 1));
+    let _ = orig.emit(Opcode.Halt(0, -1));
+
+    let mut ssa = lift_vdbe_to_ssa(&orig).unwrap();
+    let _rep = optimize_ssa(&mut ssa);
+    let lowered = lower_ssa_to_vdbe(&ssa);
+    assert(lowered.instruction_count() > 0);
+
+    let mut state = vdbe_state_new(&lowered);
+    match run_until_row(&mut state, &lowered, 1000) {
+        StepResult.Row(start, n) => {
+            assert_eq(n, 1);
+            match state.reg(start) {
+                Register.RInt(v) => assert_eq(v, 42_i64),
+                _ => panic("expected lowered SSA result RInt(42)"),
+            }
+        }
+        _ => panic("expected StepResult.Row from lowered SSA program"),
+    }
+    assert(run_until_row(&mut state, &lowered, 1000) is StepResult.Done);
+}
+
+@test
+fn test_roundtrip_branch_with_phi_lowering_executes() {
+    // If r0 (1) goto 4 else r1 = 20, goto 5; 4: r1 = 10; 5: ResultRow(r1, 1), Halt
+    let mut orig = program_new("SELECT CASE WHEN 1 THEN 10 ELSE 20 END".clone(), 2);
+    let _ = orig.emit(Opcode.Integer(1, 0));
+    let _ = orig.emit(Opcode.If(0, 4));
+    let _ = orig.emit(Opcode.Integer(20, 1));
+    let _ = orig.emit(Opcode.Goto(5));
+    let _ = orig.emit(Opcode.Integer(10, 1));
+    let _ = orig.emit(Opcode.ResultRow(1, 1));
+    let _ = orig.emit(Opcode.Halt(0, -1));
+
+    let mut ssa = lift_vdbe_to_ssa(&orig).unwrap();
+    let _rep = optimize_ssa(&mut ssa);
+    let lowered = lower_ssa_to_vdbe(&ssa);
+
+    let mut state = vdbe_state_new(&lowered);
+    match run_until_row(&mut state, &lowered, 1000) {
+        StepResult.Row(start, n) => {
+            assert_eq(n, 1);
+            match state.reg(start) {
+                Register.RInt(v) => assert_eq(v, 10_i64),
+                _ => panic("expected lowered branch result RInt(10)"),
+            }
+        }
+        _ => panic("expected StepResult.Row from lowered branch program"),
+    }
+}

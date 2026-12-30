@@ -1,0 +1,102 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, journal, rollback
+// @description: Unit tests for core.database.sqlite.native.l1_pager.journal.rollback (header/record parse+serialize, checksum, rollback_replay, error guards)
+
+module core_tests.database.sqlite.native.l1_pager.journal.rollback;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.journal.rollback.{
+    ROLLBACK_HEADER_SIZE, RollbackError,
+    rollback_magic, rollback_serialize_header, rollback_parse_header,
+    rollback_record_checksum, rollback_serialize_record, rollback_parse_record,
+    rollback_replay,
+};
+
+fn push_u32_be(out: &mut List<Byte>, v: UInt32) {
+    out.push(((v >> 24) & 0xFF_u32) as Byte);
+    out.push(((v >> 16) & 0xFF_u32) as Byte);
+    out.push(((v >> 8) & 0xFF_u32) as Byte);
+    out.push((v & 0xFF_u32) as Byte);
+}
+
+fn build_raw_header(n_rec: UInt32, nonce: UInt32, init_pages: UInt32, sector: UInt32, page_size: UInt32) -> List<Byte> {
+    let mut out = rollback_magic();
+    push_u32_be(&mut out, n_rec);
+    push_u32_be(&mut out, nonce);
+    push_u32_be(&mut out, init_pages);
+    push_u32_be(&mut out, sector);
+    push_u32_be(&mut out, page_size);
+    out
+}
+
+fn filled_page(size: Int, val: Byte) -> List<Byte> {
+    let mut p: List<Byte> = List.new();
+    let mut i = 0;
+    while i < size { p.push(val); i = i + 1; }
+    p
+}
+
+@test
+fn test_rollback_header_roundtrip_and_errors() {
+    assert_eq(ROLLBACK_HEADER_SIZE, 28);
+    assert_eq(rollback_magic().len(), 8);
+
+    let raw = build_raw_header(2_u32, 0x12345678_u32, 5_u32, 4096_u32, 512_u32);
+    assert_eq(raw.len(), 28);
+
+    let parsed = rollback_parse_header(raw.as_slice()).unwrap();
+    let re_encoded = rollback_serialize_header(&parsed);
+    assert_eq(re_encoded.len(), 28);
+    let mut i = 0;
+    while i < 28 {
+        assert_eq(re_encoded[i], raw[i]);
+        i = i + 1;
+    }
+
+    // Short buffer and bad magic
+    let empty: List<Byte> = List.new();
+    assert(rollback_parse_header(empty.as_slice()) == Result.Err(RollbackError.ShortBuffer));
+    let mut bad = raw.clone();
+    bad[0] = 0x00_u8;
+    assert(rollback_parse_header(bad.as_slice()) == Result.Err(RollbackError.BadMagic));
+}
+
+@test
+fn test_rollback_record_checksum_and_replay() {
+    let page_size = 512;
+    let nonce = 0x42_u32;
+    let p1 = filled_page(page_size, 0x11_u8);
+    let p2 = filled_page(page_size, 0x22_u8);
+
+    let ck1 = rollback_record_checksum(nonce, p1.as_slice());
+    let ck2 = rollback_record_checksum(nonce, p2.as_slice());
+    assert(ck1 != ck2);
+
+    let r1 = rollback_serialize_record(1_u32, nonce, p1.as_slice());
+    let r2 = rollback_serialize_record(2_u32, nonce, p2.as_slice());
+    assert_eq(r1.len(), 4 + page_size + 4);
+
+    let (pn1, bytes1) = rollback_parse_record(r1.as_slice(), 0, page_size, nonce).unwrap();
+    assert_eq(pn1, 1_u32);
+    assert_eq(bytes1.len(), page_size);
+    assert_eq(bytes1[0], 0x11_u8);
+
+    // Corrupting a checksummed byte fails with BadChecksum
+    let mut corrupt = r1.clone();
+    corrupt[4 + 312] = 0xFF_u8;
+    assert(rollback_parse_record(corrupt.as_slice(), 0, page_size, nonce) is Result.Err(RollbackError.BadChecksum(_, _, _)));
+
+    // Full journal replay over 2 records
+    let mut journal = build_raw_header(2_u32, nonce, 4_u32, 512_u32, page_size as UInt32);
+    let mut i = 0;
+    while i < r1.len() { journal.push(r1[i]); i = i + 1; }
+    i = 0;
+    while i < r2.len() { journal.push(r2[i]); i = i + 1; }
+
+    let replayed = rollback_replay(journal.as_slice()).unwrap();
+    assert_eq(replayed.len(), 2);
+    assert_eq(replayed[0].0, 1_u32);
+    assert_eq(replayed[1].0, 2_u32);
+}

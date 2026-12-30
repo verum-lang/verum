@@ -1,0 +1,92 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l3_btree, record_compare
+// @description: Unit tests for core.database.sqlite.native.l3_btree.record_compare (RecordSchema, BINARY/NOCASE/RTRIM/DESC record ordering, type-class hierarchy, truncated-record errors)
+
+module core_tests.database.sqlite.native.l3_btree.record_compare;
+
+mount core.base.ordering.Ordering;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l2_record.collation.CollationKind;
+mount core.database.sqlite.native.l2_record.record.{SerialType, encode_record_header};
+mount core.database.sqlite.native.l3_btree.record_compare.{
+    RecordCompareError,
+    record_schema_binary, record_schema_from_choices,
+    cmp_records_with_schema, cmp_byte_records,
+};
+
+fn make_text_record(s: &Text) -> List<Byte> {
+    let raw = s.as_bytes();
+    let mut sts: List<SerialType> = List.new();
+    sts.push(SerialType.StText(raw.len()));
+    let mut out = encode_record_header(&sts);
+    let mut i = 0;
+    while i < raw.len() { out.push(raw[i]); i = i + 1; }
+    out
+}
+
+fn make_null_record() -> List<Byte> {
+    let mut sts: List<SerialType> = List.new();
+    sts.push(SerialType.StNull);
+    encode_record_header(&sts)
+}
+
+fn make_int8_record(v: Byte) -> List<Byte> {
+    let mut sts: List<SerialType> = List.new();
+    sts.push(SerialType.StInt8);
+    let mut out = encode_record_header(&sts);
+    out.push(v);
+    out
+}
+
+@test
+fn test_record_compare_collations_and_desc() {
+    let upper = make_text_record(&"Hello".clone());
+    let lower = make_text_record(&"hello".clone());
+    let padded = make_text_record(&"hello   ".clone());
+
+    // BINARY: 'H' (0x48) < 'h' (0x68)
+    let bin_schema = record_schema_binary(1);
+    assert(cmp_records_with_schema(&upper, &lower, &bin_schema, Maybe.None).unwrap() is Ordering.Less);
+
+    // NOCASE: "Hello" == "hello"
+    let mut colls: List<CollationKind> = List.new();
+    colls.push(CollationKind.Nocase);
+    let mut descs: List<Bool> = List.new();
+    descs.push(false);
+    let nocase_schema = record_schema_from_choices(&colls, &descs, 1);
+    assert(cmp_records_with_schema(&upper, &lower, &nocase_schema, Maybe.None).unwrap() is Ordering.Equal);
+
+    // RTRIM: "hello" == "hello   "
+    let mut rtrim_colls: List<CollationKind> = List.new();
+    rtrim_colls.push(CollationKind.Rtrim);
+    let rtrim_schema = record_schema_from_choices(&rtrim_colls, &descs, 1);
+    assert(cmp_records_with_schema(&lower, &padded, &rtrim_schema, Maybe.None).unwrap() is Ordering.Equal);
+
+    // DESC reverses BINARY ordering: "Hello" > "hello"
+    let mut bin_colls: List<CollationKind> = List.new();
+    bin_colls.push(CollationKind.Binary);
+    let mut desc_flags: List<Bool> = List.new();
+    desc_flags.push(true);
+    let desc_schema = record_schema_from_choices(&bin_colls, &desc_flags, 1);
+    assert(cmp_records_with_schema(&upper, &lower, &desc_schema, Maybe.None).unwrap() is Ordering.Greater);
+}
+
+@test
+fn test_record_compare_type_classes_and_truncation() {
+    let r_null = make_null_record();
+    let r_int = make_int8_record(5_u8);
+    let r_txt = make_text_record(&"5".clone());
+    let schema = record_schema_binary(1);
+
+    // SQLite §9.4: NULL < NUMERIC < TEXT
+    assert(cmp_byte_records(&r_null, &r_int, &schema, Maybe.None) is Ordering.Less);
+    assert(cmp_byte_records(&r_int, &r_txt, &schema, Maybe.None) is Ordering.Less);
+    assert(cmp_byte_records(&r_txt, &r_null, &schema, Maybe.None) is Ordering.Greater);
+
+    // Truncated payload produces RcShortPayload
+    let mut trunc = r_txt.clone();
+    let _ = trunc.pop();
+    assert(cmp_records_with_schema(&trunc, &r_txt, &schema, Maybe.None) is Result.Err(RecordCompareError.RcShortPayload(_)));
+}

@@ -1,0 +1,68 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l6_session, statement
+// @description: Unit tests for core.database.sqlite.native.l6_session.statement (prepare, bind_*, step, column, reset, clear_bindings, introspection, syntax error)
+
+module core_tests.database.sqlite.native.l6_session.statement;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.interpreter.StepResult;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l6_session.statement.{
+    StmtError, prepare,
+};
+
+@test
+fn test_prepare_step_reset_and_bind_variants() {
+    let sql = "SELECT ?1, ?2, ?3, ?4".clone();
+    let mut stmt = prepare(&sql).unwrap();
+    assert_eq(stmt.sql_text().clone(), sql);
+    assert(!stmt.is_done());
+    assert(stmt.instruction_count() > 0);
+    assert_eq(stmt.program_counter(), 0);
+    assert_eq(stmt.cursor_count(), 0);
+
+    stmt.bind_int(1, 99_i64);
+    stmt.bind_real(2, 3.5);
+    stmt.bind_text(3, "loom".clone());
+    let mut blob: List<Byte> = List.new();
+    blob.push(0xFE_u8);
+    stmt.bind_blob(4, blob);
+
+    match stmt.step() {
+        StepResult.Row(_, cols) => assert_eq(cols, 4),
+        _ => panic("expected Row with 4 columns"),
+    }
+    match stmt.column(0) { Register.RInt(v) => assert_eq(v, 99_i64), _ => panic("expected RInt(99)") }
+    match stmt.column(1) { Register.RReal(x) => assert_eq(x, 3.5), _ => panic("expected RReal(3.5)") }
+    match stmt.column(2) { Register.RText(s) => assert_eq(s, "loom"), _ => panic("expected RText(loom)") }
+    match stmt.column(3) { Register.RBlob(b) => assert_eq(b[0], 0xFE_u8), _ => panic("expected RBlob(0xFE)") }
+    // Out-of-range column returns RNull
+    assert(stmt.column(-1) is Register.RNull);
+    assert(stmt.column(9) is Register.RNull);
+
+    assert(stmt.step() is StepResult.Done);
+    assert(stmt.is_done());
+
+    // Reset rewinds pc=0 and preserves bindings
+    stmt.reset();
+    assert(!stmt.is_done());
+    assert_eq(stmt.program_counter(), 0);
+    assert(stmt.step() is StepResult.Row(_, _));
+    match stmt.column(0) { Register.RInt(v) => assert_eq(v, 99_i64), _ => panic("expected preserved 99") }
+
+    // clear_bindings + bind_null clears parameters to RNull
+    stmt.reset();
+    stmt.clear_bindings();
+    stmt.bind_null(1);
+    assert(stmt.step() is StepResult.Row(_, _));
+    assert(stmt.column(0) is Register.RNull);
+    assert(stmt.column(2) is Register.RNull);
+}
+
+@test
+fn test_prepare_invalid_sql_returns_compile_error() {
+    let bad = "SELECT FROM WHERE ???".clone();
+    assert(prepare(&bad) is Result.Err(StmtError.StmtCompile(_)));
+}

@@ -1,0 +1,43 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, optimizer
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.optimizer (optimize_ssa fixpoint composition of DCE + jump threading)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.optimizer;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.block.{block_id, block_id_raw};
+mount core.database.sqlite.native.l4_vdbe.ssa.builder.{
+    ArithOp, ssa_builder_new, emit_int_imm, emit_arith, emit_branch, emit_jump, emit_halt,
+};
+mount core.database.sqlite.native.l4_vdbe.ssa.optimizer.optimize_ssa;
+
+@test
+fn test_optimize_ssa_composes_dce_and_jump_threading_to_fixpoint() {
+    // b0: r0 = 1; branch r0 ? b1 : b3
+    // b1: dead_a = 7; dead_b = dead_a + dead_a; jump b2
+    // b2: halt(0)
+    // b3: halt(2)
+    // Notice the synergy: DCE empties b1 (removing dead_a & dead_b),
+    // which exposes b1 as an empty trampoline, then jump-threading threads b0 -> b2,
+    // and folding b0's branch makes r0 unused so a follow-up DCE removes r0!
+    let mut b = ssa_builder_new("SELECT 1".clone());
+    let _ = emit_int_imm(&mut b, 0, 1_i64);
+    let _b1 = emit_branch(&mut b, 0, block_id(1), block_id(3));
+    let _ = emit_int_imm(&mut b, 1, 7_i64);
+    let _ = emit_arith(&mut b, ArithOp.AoAdd, 2, 1, 1);
+    let _b2 = emit_jump(&mut b, block_id(2));
+    let _b3 = emit_halt(&mut b, 0, "".clone());
+    let _b4 = emit_halt(&mut b, 2, "unreachable".clone());
+
+    let mut prog = b.finalize();
+    let before = prog.total_instr_count();
+    let _rep = optimize_ssa(&mut prog);
+
+    // All 3 dead definitions (r0, dead_a, dead_b) removed
+    assert_eq(before - prog.total_instr_count(), 3);
+    // Entry block now jumps directly to b2
+    let succs0 = prog.graph().get(&block_id(0)).successors();
+    assert_eq(succs0.len(), 1);
+    assert_eq(block_id_raw(&succs0[0]), 2);
+}

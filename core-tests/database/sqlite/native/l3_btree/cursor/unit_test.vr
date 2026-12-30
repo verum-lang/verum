@@ -1,0 +1,58 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l3_btree, cursor
+// @description: Unit tests for core.database.sqlite.native.l3_btree.cursor (cursor_new, cursor_root, descend/ascend, bump_cell, mark_at_end, invalidate)
+
+module core_tests.database.sqlite.native.l3_btree.cursor;
+
+mount core.database.sqlite.native.l3_btree.btree.{BtreeKind, btree_new};
+mount core.database.sqlite.native.l3_btree.cursor.{
+    cursor_new, cursor_root, cursor_is_valid, cursor_is_at_end,
+    cursor_depth, cursor_current_page, cursor_current_cell,
+};
+
+@test
+fn test_btree_cursor_navigation_lifecycle() {
+    let tree = btree_new(BtreeKind.TableBtree, 2, 4096, 0).unwrap();
+    let mut cur = cursor_new(&tree);
+
+    assert(!cursor_is_valid(&cur));
+    assert(!cursor_is_at_end(&cur));
+    assert_eq(cursor_depth(&cur), 0);
+    assert_eq(cursor_current_page(&cur), -1);
+    assert_eq(cursor_current_cell(&cur), -1);
+
+    assert(cursor_root(&mut cur) is Result.Ok(_));
+    assert(cursor_is_valid(&cur));
+    assert(!cursor_is_at_end(&cur));
+    assert_eq(cursor_depth(&cur), 1);
+    assert_eq(cursor_current_page(&cur), 2);
+    assert_eq(cursor_current_cell(&cur), 0);
+
+    // Bump cell on root, descend to leaf page 5, bump cell there
+    cur.bump_cell(3);
+    assert_eq(cursor_current_cell(&cur), 3);
+    cur.descend(5);
+    assert_eq(cursor_depth(&cur), 2);
+    assert_eq(cursor_current_page(&cur), 5);
+    assert_eq(cursor_current_cell(&cur), 0);
+    cur.bump_cell(2);
+    assert_eq(cursor_current_cell(&cur), 2);
+
+    // Ascend returns to root at cell 3
+    cur.ascend();
+    assert_eq(cursor_depth(&cur), 1);
+    assert_eq(cursor_current_page(&cur), 2);
+    assert_eq(cursor_current_cell(&cur), 3);
+
+    // Mark at end & invalidate
+    cur.mark_at_end();
+    assert(!cursor_is_valid(&cur));
+    assert(cursor_is_at_end(&cur));
+
+    cur.invalidate();
+    assert(!cursor_is_valid(&cur));
+    assert(!cursor_is_at_end(&cur));
+    assert_eq(cursor_depth(&cur), 0);
+}

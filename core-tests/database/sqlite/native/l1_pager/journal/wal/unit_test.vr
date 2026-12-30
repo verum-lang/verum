@@ -1,0 +1,100 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, journal, wal
+// @description: Unit tests for core.database.sqlite.native.l1_pager.journal.wal (WAL constants, wal_new, header/frame header parse+serialize round-trips, rolling checksums)
+
+module core_tests.database.sqlite.native.l1_pager.journal.wal;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.journal.wal.{
+    WAL_MAGIC_LE, WAL_MAGIC_BE, WAL_FORMAT_VERSION, WAL_HEADER_SIZE, WAL_FRAME_HEADER_SIZE,
+    WalChecksum,
+    wal_new, wal_header_serialize, wal_header_parse,
+    wal_frame_header_serialize, wal_frame_header_parse,
+    wal_running_checksum,
+};
+
+fn push_u32_be(out: &mut List<Byte>, v: UInt32) {
+    out.push(((v >> 24) & 0xFF_u32) as Byte);
+    out.push(((v >> 16) & 0xFF_u32) as Byte);
+    out.push(((v >> 8) & 0xFF_u32) as Byte);
+    out.push((v & 0xFF_u32) as Byte);
+}
+
+@test
+fn test_wal_constants_and_header_roundtrip() {
+    assert_eq(WAL_MAGIC_LE, 0x377F0682_u32);
+    assert_eq(WAL_MAGIC_BE, 0x377F0683_u32);
+    assert_eq(WAL_FORMAT_VERSION, 3007000_u32);
+    assert_eq(WAL_HEADER_SIZE, 32);
+    assert_eq(WAL_FRAME_HEADER_SIZE, 24);
+
+    let _wal = wal_new(4096_u32, 0x11223344_u32, 0x55667788_u32, 1_u32);
+
+    // Build canonical 32-byte WAL header and verify parse -> serialize byte-for-byte identity
+    let mut raw: List<Byte> = List.new();
+    push_u32_be(&mut raw, WAL_MAGIC_LE);
+    push_u32_be(&mut raw, WAL_FORMAT_VERSION);
+    push_u32_be(&mut raw, 4096_u32);
+    push_u32_be(&mut raw, 1_u32);
+    push_u32_be(&mut raw, 0x11223344_u32);
+    push_u32_be(&mut raw, 0x55667788_u32);
+    let seed = wal_running_checksum(WalChecksum.from_words(0_u32, 0_u32, false), raw.as_slice());
+    push_u32_be(&mut raw, seed.words().0);
+    push_u32_be(&mut raw, seed.words().1);
+    assert_eq(raw.len(), WAL_HEADER_SIZE);
+
+    let parsed = wal_header_parse(raw.as_slice()).unwrap();
+    let re_encoded = wal_header_serialize(&parsed);
+    assert_eq(re_encoded.len(), WAL_HEADER_SIZE);
+    let mut i = 0;
+    while i < WAL_HEADER_SIZE {
+        assert_eq(re_encoded[i], raw[i]);
+        i = i + 1;
+    }
+
+    // Short buffer and bad magic rejected
+    let short: List<Byte> = List.new();
+    assert(wal_header_parse(short.as_slice()) is Result.Err(_));
+    let mut bad = raw.clone();
+    bad[0] = 0x00_u8;
+    assert(wal_header_parse(bad.as_slice()) is Result.Err(_));
+}
+
+@test
+fn test_wal_frame_header_and_running_checksum() {
+    let mut raw: List<Byte> = List.new();
+    push_u32_be(&mut raw, 7_u32);
+    push_u32_be(&mut raw, 12_u32);
+    push_u32_be(&mut raw, 0xAABBCCDD_u32);
+    push_u32_be(&mut raw, 0x01020304_u32);
+    push_u32_be(&mut raw, 111_u32);
+    push_u32_be(&mut raw, 222_u32);
+    assert_eq(raw.len(), WAL_FRAME_HEADER_SIZE);
+
+    let parsed = wal_frame_header_parse(raw.as_slice()).unwrap();
+    let re_encoded = wal_frame_header_serialize(&parsed);
+    assert_eq(re_encoded.len(), WAL_FRAME_HEADER_SIZE);
+    let mut i = 0;
+    while i < WAL_FRAME_HEADER_SIZE {
+        assert_eq(re_encoded[i], raw[i]);
+        i = i + 1;
+    }
+
+    // Short frame header rejected
+    let mut short: List<Byte> = List.new();
+    short.push(1_u8);
+    assert(wal_frame_header_parse(short.as_slice()) is Result.Err(_));
+
+    // Rolling checksum deterministic across LE and BE modes
+    let mut data: List<Byte> = List.new();
+    let mut k = 0;
+    while k < 16 { data.push((k + 1) as Byte); k = k + 1; }
+    let c_le = wal_running_checksum(WalChecksum.from_words(0_u32, 0_u32, false), data.as_slice());
+    let c_be = wal_running_checksum(WalChecksum.from_words(0_u32, 0_u32, true), data.as_slice());
+    let c_le2 = wal_running_checksum(WalChecksum.from_words(0_u32, 0_u32, false), data.as_slice());
+    assert_eq(c_le.words().0, c_le2.words().0);
+    assert_eq(c_le.words().1, c_le2.words().1);
+    assert(c_le.words().0 != c_be.words().0 || c_le.words().1 != c_be.words().1);
+}

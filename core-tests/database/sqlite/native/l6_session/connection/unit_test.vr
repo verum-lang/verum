@@ -1,0 +1,70 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l6_session, connection
+// @description: Unit tests for core.database.sqlite.native.l6_session.connection (ConnectionMode helpers, open_memory variants, capability guards, transaction entry/error checks)
+
+module core_tests.database.sqlite.native.l6_session.connection;
+
+mount core.database.sqlite.native.l6_session.connection.{
+    ConnectionMode, TxMode, ConnectionError,
+    mode_can_write, mode_can_ddl, mode_name, tx_state_autocommit,
+    open_readonly_memory, open_readwrite_memory, open_admin_memory,
+};
+
+@test
+fn test_connection_mode_helpers_and_guards() {
+    assert(!mode_can_write(ConnectionMode.CmRead));
+    assert(mode_can_write(ConnectionMode.CmWrite));
+    assert(mode_can_write(ConnectionMode.CmAdmin));
+
+    assert(!mode_can_ddl(ConnectionMode.CmRead));
+    assert(!mode_can_ddl(ConnectionMode.CmWrite));
+    assert(mode_can_ddl(ConnectionMode.CmAdmin));
+
+    assert_eq(mode_name(ConnectionMode.CmRead), "read");
+    assert_eq(mode_name(ConnectionMode.CmWrite), "write");
+    assert_eq(mode_name(ConnectionMode.CmAdmin), "admin");
+
+    let _auto = tx_state_autocommit();
+
+    let ro = open_readonly_memory().unwrap();
+    assert(ro.mode() is ConnectionMode.CmRead);
+    assert_eq(ro.path_text().clone(), ":memory:");
+    assert_eq(ro.schema_generation(), 0);
+    assert(!ro.is_in_tx());
+    assert_eq(ro.tx_depth(), 0);
+    assert(ro.ensure_writable() == Result.Err(ConnectionError.NotWritable));
+    assert(ro.ensure_admin() == Result.Err(ConnectionError.NotAdmin));
+
+    let rw = open_readwrite_memory().unwrap();
+    assert(rw.ensure_writable() == Result.Ok(()));
+    assert(rw.ensure_admin() == Result.Err(ConnectionError.NotAdmin));
+
+    let adm = open_admin_memory().unwrap();
+    assert(adm.ensure_writable() == Result.Ok(()));
+    assert(adm.ensure_admin() == Result.Ok(()));
+}
+
+@test
+fn test_connection_transaction_entry_and_guards() {
+    // Note: chaining multiple &mut self calls on the same SqliteNativeConnection
+    // currently triggers E312 due to fn(&T) slots inside its FnRegistry field (same class as T6841).
+    let mut ro = open_readonly_memory().unwrap();
+    assert(ro.begin_tx(TxMode.TmDeferred) == Result.Err(ConnectionError.NotWritable));
+
+    let mut c_commit = open_admin_memory().unwrap();
+    assert(c_commit.commit_tx() == Result.Err(ConnectionError.TxNotActive));
+
+    let mut c_rollback = open_admin_memory().unwrap();
+    assert(c_rollback.rollback_tx() == Result.Err(ConnectionError.TxNotActive));
+
+    let mut c_def = open_admin_memory().unwrap();
+    assert(c_def.begin_tx(TxMode.TmDeferred) == Result.Ok(()));
+
+    let mut c_imm = open_admin_memory().unwrap();
+    assert(c_imm.begin_tx(TxMode.TmImmediate) == Result.Ok(()));
+
+    let mut c_exc = open_admin_memory().unwrap();
+    assert(c_exc.begin_tx(TxMode.TmExclusive) == Result.Ok(()));
+}

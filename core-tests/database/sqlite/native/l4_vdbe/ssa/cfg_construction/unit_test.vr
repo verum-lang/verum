@@ -1,0 +1,65 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, cfg_construction
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.cfg_construction (build_cfg_skeleton leaders, block splitting, empty/branch/loop programs)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.cfg_construction;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.ssa.block.block_id_raw;
+mount core.database.sqlite.native.l4_vdbe.ssa.cfg_construction.build_cfg_skeleton;
+
+@test
+fn test_cfg_skeleton_empty_and_linear() {
+    let empty: List<Opcode> = List.new();
+    let sk_empty = build_cfg_skeleton(&empty);
+    assert_eq(sk_empty.block_count(), 0);
+    assert(sk_empty.block_for_instruction(0) is Maybe.None);
+
+    let mut linear: List<Opcode> = List.new();
+    linear.push(Opcode.Integer(1, 0));
+    linear.push(Opcode.Integer(2, 1));
+    linear.push(Opcode.Add(0, 1, 2));
+    linear.push(Opcode.Halt(0, -1));
+    let sk_lin = build_cfg_skeleton(&linear);
+    assert_eq(sk_lin.block_count(), 1);
+    assert_eq(block_id_raw(&sk_lin.block_for_instruction(0).unwrap()), 0);
+    assert_eq(block_id_raw(&sk_lin.block_for_instruction(3).unwrap()), 0);
+}
+
+@test
+fn test_cfg_skeleton_branch_and_backedge_to_entry() {
+    // 0: Integer(1, 0)
+    // 1: If(0, 4)          -> splits block after 1; target 4 is a leader
+    // 2: Integer(10, 1)
+    // 3: Goto(5)           -> splits block after 3; target 5 is a leader
+    // 4: Integer(20, 1)
+    // 5: Halt(0, -1)
+    let mut ops: List<Opcode> = List.new();
+    ops.push(Opcode.Integer(1, 0));
+    ops.push(Opcode.If(0, 4));
+    ops.push(Opcode.Integer(10, 1));
+    ops.push(Opcode.Goto(5));
+    ops.push(Opcode.Integer(20, 1));
+    ops.push(Opcode.Halt(0, -1));
+
+    let sk = build_cfg_skeleton(&ops);
+    assert_eq(sk.block_count(), 4);
+    assert_eq(block_id_raw(&sk.block_for_instruction(0).unwrap()), 0);
+    assert_eq(block_id_raw(&sk.block_for_instruction(1).unwrap()), 0);
+    assert_eq(block_id_raw(&sk.block_for_instruction(2).unwrap()), 1);
+    assert_eq(block_id_raw(&sk.block_for_instruction(4).unwrap()), 2);
+    assert_eq(block_id_raw(&sk.block_for_instruction(5).unwrap()), 3);
+
+    // Back-edge targeting instruction 0 inserts synthetic entry block 0
+    let mut loop_ops: List<Opcode> = List.new();
+    loop_ops.push(Opcode.Noop);
+    loop_ops.push(Opcode.If(0, 0));
+    loop_ops.push(Opcode.Halt(0, -1));
+    let sk_loop = build_cfg_skeleton(&loop_ops);
+    assert_eq(sk_loop.block_count(), 3);
+    assert_eq(block_id_raw(&sk_loop.block_for_instruction(0).unwrap()), 1);
+    assert_eq(block_id_raw(&sk_loop.block_for_instruction(2).unwrap()), 2);
+}

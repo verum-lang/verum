@@ -1,0 +1,120 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l1_pager, recovery
+// @description: Unit tests for core.database.sqlite.native.l1_pager.recovery (wal_scan validation, empty WAL, full commit recovery, uncommitted tail exclusion)
+
+module core_tests.database.sqlite.native.l1_pager.recovery;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.journal.wal.{
+    WAL_MAGIC_LE, WAL_FORMAT_VERSION, WAL_HEADER_SIZE, WAL_FRAME_HEADER_SIZE,
+    WalChecksum, wal_running_checksum,
+};
+mount core.database.sqlite.native.l1_pager.recovery.{
+    RecoveryError, wal_scan, plan_has_recoverable_commit,
+};
+
+fn push_u32_be(out: &mut List<Byte>, v: UInt32) {
+    out.push(((v >> 24) & 0xFF_u32) as Byte);
+    out.push(((v >> 16) & 0xFF_u32) as Byte);
+    out.push(((v >> 8) & 0xFF_u32) as Byte);
+    out.push((v & 0xFF_u32) as Byte);
+}
+
+fn build_wal_header(page_size: UInt32, s1: UInt32, s2: UInt32) -> (List<Byte>, WalChecksum) {
+    let mut raw: List<Byte> = List.new();
+    push_u32_be(&mut raw, WAL_MAGIC_LE);
+    push_u32_be(&mut raw, WAL_FORMAT_VERSION);
+    push_u32_be(&mut raw, page_size);
+    push_u32_be(&mut raw, 0_u32);
+    push_u32_be(&mut raw, s1);
+    push_u32_be(&mut raw, s2);
+    let seed = wal_running_checksum(WalChecksum.from_words(0_u32, 0_u32, false), raw.as_slice());
+    push_u32_be(&mut raw, seed.words().0);
+    push_u32_be(&mut raw, seed.words().1);
+    (raw, seed)
+}
+
+fn build_frame(
+    running: &mut WalChecksum,
+    page_no: UInt32,
+    db_size: UInt32,
+    salt_1: UInt32,
+    salt_2: UInt32,
+    payload: &[Byte],
+) -> List<Byte> {
+    let mut prefix: List<Byte> = List.new();
+    push_u32_be(&mut prefix, page_no);
+    push_u32_be(&mut prefix, db_size);
+
+    let after_hdr = wal_running_checksum(running.clone(), prefix.as_slice());
+    let next = wal_running_checksum(after_hdr, payload);
+    *running = next.clone();
+    let (c1, c2) = next.words();
+
+    let mut out: List<Byte> = List.new();
+    push_u32_be(&mut out, page_no);
+    push_u32_be(&mut out, db_size);
+    push_u32_be(&mut out, salt_1);
+    push_u32_be(&mut out, salt_2);
+    push_u32_be(&mut out, c1);
+    push_u32_be(&mut out, c2);
+    let mut i = 0;
+    while i < payload.len() { out.push(payload[i]); i = i + 1; }
+    out
+}
+
+@test
+fn test_wal_scan_error_guards() {
+    let empty: List<Byte> = List.new();
+    assert(wal_scan(empty.as_slice(), 0) == Result.Err(RecoveryError.ZeroPageSize));
+    assert(wal_scan(empty.as_slice(), 512) == Result.Err(RecoveryError.ShortFile(0)));
+
+    let mut bad: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 32 { bad.push(0_u8); i = i + 1; }
+    assert(wal_scan(bad.as_slice(), 512) == Result.Err(RecoveryError.BadMagic));
+}
+
+@test
+fn test_wal_scan_commit_and_uncommitted_tail() {
+    let page_size = 512;
+    let s1 = 0x10203040_u32;
+    let s2 = 0x50607080_u32;
+    let (mut stream, mut running) = build_wal_header(page_size as UInt32, s1, s2);
+
+    // Header-only WAL has 0 valid frames and no recoverable commit
+    let p_empty = wal_scan(stream.as_slice(), page_size).unwrap();
+    assert_eq(p_empty.valid_frames(), 0);
+    assert_eq(p_empty.last_commit(), -1);
+    assert(!plan_has_recoverable_commit(&p_empty));
+
+    // Append frame 0 (page 1, non-commit), frame 1 (page 2, commit db_size=2), frame 2 (page 3, uncommitted)
+    let mut payload: List<Byte> = List.new();
+    let mut k = 0;
+    while k < page_size { payload.push((k & 0xFF) as Byte); k = k + 1; }
+
+    let f0 = build_frame(&mut running, 1_u32, 0_u32, s1, s2, payload.as_slice());
+    let f1 = build_frame(&mut running, 2_u32, 2_u32, s1, s2, payload.as_slice());
+    let f2 = build_frame(&mut running, 3_u32, 0_u32, s1, s2, payload.as_slice());
+
+    let mut i = 0;
+    while i < f0.len() { stream.push(f0[i]); i = i + 1; }
+    i = 0;
+    while i < f1.len() { stream.push(f1[i]); i = i + 1; }
+    i = 0;
+    while i < f2.len() { stream.push(f2[i]); i = i + 1; }
+
+    let plan = wal_scan(stream.as_slice(), page_size).unwrap();
+    assert(plan_has_recoverable_commit(&plan));
+    assert_eq(plan.valid_frames(), 3);
+    assert_eq(plan.last_commit(), 1);
+    assert_eq(plan.database_pages(), 2);
+
+    // Pages 1 and 2 are published at their exact file offsets; uncommitted page 3 is excluded
+    let stride = WAL_FRAME_HEADER_SIZE + page_size;
+    assert(plan.offset_for(1) == Maybe.Some(WAL_HEADER_SIZE));
+    assert(plan.offset_for(2) == Maybe.Some(WAL_HEADER_SIZE + stride));
+    assert(plan.offset_for(3) is Maybe.None);
+}

@@ -1,0 +1,57 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l4_vdbe, ssa, dce
+// @description: Unit tests for core.database.sqlite.native.l4_vdbe.ssa.dce (has_side_effect classification and run_dce dead instruction elimination)
+
+module core_tests.database.sqlite.native.l4_vdbe.ssa.dce;
+
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{SValueKind, ssa_value, value_id};
+mount core.database.sqlite.native.l4_vdbe.ssa.inst.SsaInst;
+mount core.database.sqlite.native.l4_vdbe.ssa.builder.{
+    ArithOp, ssa_builder_new, emit_int_imm, emit_arith, emit_result_row, emit_halt,
+};
+mount core.database.sqlite.native.l4_vdbe.ssa.dce.{has_side_effect, run_dce};
+
+@test
+fn test_has_side_effect_classification() {
+    let v1 = ssa_value(value_id(1), SValueKind.SkInt);
+    let v2 = ssa_value(value_id(2), SValueKind.SkInt);
+    let v3 = ssa_value(value_id(3), SValueKind.SkInt);
+
+    assert(!has_side_effect(&SsaInst.IIntImm(v1.clone(), 5_i64)));
+    assert(!has_side_effect(&SsaInst.INull(v1.clone())));
+    assert(!has_side_effect(&SsaInst.IAdd(v3, v1, v2)));
+
+    assert(has_side_effect(&SsaInst.IHalt(0, "".clone())));
+    assert(has_side_effect(&SsaInst.ITransactionCommit));
+    assert(has_side_effect(&SsaInst.ICursorDelete(0)));
+}
+
+@test
+fn test_run_dce_eliminates_dead_chain_and_keeps_live_result() {
+    let mut b = ssa_builder_new("SELECT 10 + 20".clone());
+    // Live chain: r0=10, r1=20, r2=r0+r1, ResultRow(r2)
+    let _ = emit_int_imm(&mut b, 0, 10_i64);
+    let _ = emit_int_imm(&mut b, 1, 20_i64);
+    let _ = emit_arith(&mut b, ArithOp.AoAdd, 2, 0, 1);
+    emit_result_row(&mut b, 2, 1);
+
+    // Dead chain: r3=99, r4=100, r5=r3*r4 (never used)
+    let _ = emit_int_imm(&mut b, 3, 99_i64);
+    let _ = emit_int_imm(&mut b, 4, 100_i64);
+    let _ = emit_arith(&mut b, ArithOp.AoMul, 5, 3, 4);
+    let _ = emit_halt(&mut b, 0, "".clone());
+
+    let mut prog = b.finalize();
+    let before = prog.total_instr_count();
+    let _report = run_dce(&mut prog);
+    let after = prog.total_instr_count();
+
+    // Exactly 3 dead instructions eliminated
+    assert_eq(before - after, 3);
+
+    // Second run is a fixed point (0 further deletions)
+    let _report2 = run_dce(&mut prog);
+    assert_eq(prog.total_instr_count(), after);
+}

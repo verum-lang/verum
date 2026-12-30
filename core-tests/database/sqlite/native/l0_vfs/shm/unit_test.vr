@@ -1,0 +1,94 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l0_vfs, shm
+// @description: Unit tests for core.database.sqlite.native.l0_vfs.shm (InMemoryShm & MappedFileShm map/extend, read-after-write, shared/exclusive lock conflicts, unmap)
+
+module core_tests.database.sqlite.native.l0_vfs.shm;
+
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{ShmLockFlags, VfsErrorKind};
+mount core.database.sqlite.native.l0_vfs.shm.{
+    SHM_REGION_SIZE, SHM_NLOCK, ShmSegment,
+    in_memory_shm, mapped_file_shm,
+};
+
+fn shm_flags(lock: Bool, exclusive: Bool) -> ShmLockFlags {
+    ShmLockFlags { lock: lock, exclusive: exclusive }
+}
+
+@test
+fn test_in_memory_shm_map_write_read_and_unmap() {
+    assert_eq(SHM_REGION_SIZE, 32768);
+    assert_eq(SHM_NLOCK, 8);
+
+    let mut shm = in_memory_shm();
+
+    // Wrong size rejected
+    assert(shm.map(0, 1024, true) is Result.Err(_));
+    // Missing region with extend=false returns NotFound
+    match shm.map(0, SHM_REGION_SIZE, false) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.NotFound),
+        Result.Ok(_) => panic("expected NotFound when extend=false"),
+    }
+
+    // Extend allocates zero-filled 32 KiB region; writes persist across remaps
+    {
+        let region = shm.map(0, SHM_REGION_SIZE, true).unwrap();
+        assert_eq(region.len(), SHM_REGION_SIZE);
+        assert_eq(region[0], 0_u8);
+        region[0] = 0xAB_u8;
+        region[4095] = 0xCD_u8;
+    }
+    shm.barrier();
+    {
+        let region = shm.map(0, SHM_REGION_SIZE, false).unwrap();
+        assert_eq(region[0], 0xAB_u8);
+        assert_eq(region[4095], 0xCD_u8);
+    }
+
+    // Unmap with delete_flag=true closes segment permanently
+    shm.unmap(true);
+    match shm.map(0, SHM_REGION_SIZE, true) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.Closed),
+        Result.Ok(_) => panic("expected Closed after delete unmap"),
+    }
+}
+
+@test
+fn test_shm_locking_and_mapped_file_shm() {
+    let mut shm = mapped_file_shm(&"/tmp/test-wal.shm".clone());
+
+    // Out-of-bounds lock range rejected
+    assert(shm.lock(-1, 1, shm_flags(true, true)) is Result.Err(_));
+    assert(shm.lock(7, 2, shm_flags(true, true)) is Result.Err(_));
+
+    // Shared locks stack; exclusive conflicts while shared held
+    assert(shm.lock(1, 2, shm_flags(true, false)) is Result.Ok(_));
+    assert(shm.lock(1, 1, shm_flags(true, false)) is Result.Ok(_));
+    match shm.lock(1, 1, shm_flags(true, true)) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.LockConflict),
+        Result.Ok(_) => panic("expected LockConflict on exclusive while shared held"),
+    }
+
+    // Release both shared locks, then exclusive succeeds and blocks shared
+    assert(shm.lock(1, 2, shm_flags(false, false)) is Result.Ok(_));
+    assert(shm.lock(1, 1, shm_flags(false, false)) is Result.Ok(_));
+    assert(shm.lock(1, 1, shm_flags(true, true)) is Result.Ok(_));
+    match shm.lock(1, 1, shm_flags(true, false)) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.LockConflict),
+        Result.Ok(_) => panic("expected LockConflict on shared while exclusive held"),
+    }
+    assert(shm.lock(1, 1, shm_flags(false, true)) is Result.Ok(_));
+
+    // MappedFileShm region write persists
+    {
+        let r = shm.map(1, SHM_REGION_SIZE, true).unwrap();
+        r[7] = 0x5A_u8;
+    }
+    {
+        let r = shm.map(1, SHM_REGION_SIZE, false).unwrap();
+        assert_eq(r[7], 0x5A_u8);
+    }
+    shm.barrier();
+    shm.unmap(false);
+}
