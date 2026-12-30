@@ -294,7 +294,7 @@ fn compile_stdlib_module(path: &str) -> Result<crate::VbcModule, String> {
 fn compile_stdlib_entry(path: &str, core_root: &str) -> Result<(crate::VbcModule, bool), String> {
     // Keep the physical path for loading and diagnostics. The compiler
     // needs the same logical group it would get as a mounted source.
-    let mut files = super::MountedSourceFiles::new(core_root, Default::default(), None)
+    let mut files = super::MountedSourceFiles::new(core_root, &[], None)
         .map_err(|e| format!("Reading stdlib root {core_root}: {e}"))?;
     let parent = files
         .parent_for(path)

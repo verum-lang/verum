@@ -52,17 +52,6 @@ impl VbcCodegen {
 }
 
 impl super::MountedSourceFiles<'_> {
-    /// Keep the caller's unexpanded header. Member selection removes
-    /// disabled module declarations, which still constrain a directory walk.
-    pub(super) fn remember_header(&mut self, path: &str, module: &verum_ast::Module) {
-        let path = std::path::Path::new(path);
-        if path.file_name().is_some_and(|name| name == "mod.vr")
-            && let Some(file) = self.filesystem.canonicalize(path)
-        {
-            self.headers.insert(file.into(), module.clone());
-        }
-    }
-
     /// A backing file can be gated by any ancestor's external module
     /// declaration even when the file itself has no attributes. Resolve
     /// from the manifest down before opening any excluded subtree.
@@ -72,12 +61,19 @@ impl super::MountedSourceFiles<'_> {
         cfg: &verum_ast::cfg::CfgEvaluator,
     ) -> CodegenResult<bool> {
         use std::path::Path;
-        use verum_ast::cfg::SourceModuleSelection;
         let Some(canonical) = self.filesystem.canonicalize(file) else {
             // In-memory project entries need not have a backing path.
             return Ok(true);
         };
-        let file = Path::new(&canonical);
+        self.selected_canonical(Path::new(&canonical), cfg)
+    }
+
+    pub(super) fn selected_canonical(
+        &mut self,
+        file: &std::path::Path,
+        cfg: &verum_ast::cfg::CfgEvaluator,
+    ) -> CodegenResult<bool> {
+        use verum_ast::cfg::SourceModuleSelection;
         let (Some(root), Some(directory)) = (&self.mount_root, file.parent()) else {
             return Ok(true);
         };
@@ -109,16 +105,14 @@ impl super::MountedSourceFiles<'_> {
                 SourceModuleSelection::unrestricted()
             };
             let header = dir.join("mod.vr");
-            if selection.include && self.filesystem.canonicalize(&header).is_some() {
+            if selection.include && let Some(key) = self.filesystem.canonicalize(&header) {
                 let path = header
                     .to_str()
                     .ok_or_else(|| CodegenError::internal("invalid mounted module header path"))?;
-                if !self.headers.contains_key(&header) {
-                    let parsed = self.parse(path)?;
-                    self.headers.insert(header.clone(), parsed);
-                }
-                let parent = self.parent_for(path).unwrap_or_default();
-                let source = &self.headers[&header];
+                let key = std::path::PathBuf::from(key);
+                let parent = self.parent_for_key(&key).unwrap_or_default();
+                self.prepare(path, &key)?;
+                let source = &self.parsed[&key];
                 let owner = VbcCodegen::source_file_module_path(&parent, &header, source);
                 let local = cfg
                     .source_module_selection(source, &owner)

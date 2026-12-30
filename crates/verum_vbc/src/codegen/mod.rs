@@ -329,11 +329,17 @@ mod mount_cost {
     /// list — path-candidate construction, `canonicalize`, glob directory
     /// walks.  Separated from parse/collect because it was the single
     /// largest share (96.5 s of 172 s) and nothing named it.
-    pub(super) fn add_discover(took: Duration) {
-        if !enabled() {
-            return;
+    pub(super) fn discover_start() -> (std::time::Instant, u64) {
+        (std::time::Instant::now(), PARSE_NS.get())
+    }
+
+    pub(super) fn add_discover((start, parsed): (std::time::Instant, u64)) {
+        if enabled() {
+            // Probing an inline scope can also be the first parse of its file.
+            let parse_ns = PARSE_NS.get().saturating_sub(parsed);
+            let exclusive = (start.elapsed().as_nanos() as u64).saturating_sub(parse_ns);
+            DISCOVER_NS.set(DISCOVER_NS.get() + exclusive);
         }
-        DISCOVER_NS.set(DISCOVER_NS.get() + took.as_nanos() as u64);
     }
 
     pub(super) fn add_parse(bytes: usize, took: Duration) {
@@ -744,9 +750,12 @@ pub struct SourceMountSession<'a> {
 struct MountedSourceFiles<'a> {
     filesystem: mount_filesystem::MountFilesystem,
     mount_root: Option<std::path::PathBuf>,
-    headers: Map<std::path::PathBuf, Module>,
+    // A single physical syntax tree per selected file in this resolution.
+    // Inline lookups borrow it in any DFS phase. Only completed dependencies
+    // enter declaration order, never a speculative parent or synthetic scope.
+    parsed: Map<std::path::PathBuf, std::borrow::Cow<'a, Module>>,
     directories: Map<std::path::PathBuf, verum_ast::cfg::SourceModuleSelection>,
-    modules: Vec<Module>,
+    order: verum_common::List<std::path::PathBuf>,
     owners: std::collections::HashMap<verum_ast::FileId, String>,
     inline_globs: Set<Text>,
     qualified_sources: verum_common::List<Text>,
@@ -758,19 +767,61 @@ struct MountedSourceFiles<'a> {
 }
 
 impl<'a> MountedSourceFiles<'a> {
-    fn new(root: &str, entry_ids: Set<verum_ast::FileId>, session: Option<SourceMountSession<'a>>) -> CodegenResult<Self> {
-        let mut files = Self { filesystem: Default::default(), modules: Vec::new(), owners: Default::default(),
-            mount_root: None, headers: Map::new(), directories: Map::new(),
-            inline_globs: Set::new(), qualified_sources: Default::default(), root: None, entry_ids, session, next_id: 0,
-            sources: Map::new() };
+    fn new(
+        root: &str,
+        entries: &[(&'a Module, &str)],
+        session: Option<SourceMountSession<'a>>,
+    ) -> CodegenResult<Self> {
+        let mut files = Self {
+            filesystem: Default::default(),
+            mount_root: None,
+            parsed: Map::new(),
+            directories: Map::new(),
+            order: Default::default(),
+            owners: Default::default(),
+            inline_globs: Set::new(),
+            qualified_sources: Default::default(),
+            root: None,
+            entry_ids: entries.iter().map(|(m, _)| m.file_id).collect(),
+            session,
+            next_id: 0,
+            sources: Map::new(),
+        };
+        // Entries are authoritative even for the root manifest. Borrow the
+        // original declaration before cfg pruning or prelude injection.
+        for &(module, path) in entries {
+            if let Some(key) = files.filesystem.canonicalize(path) {
+                let entry = files.parsed.entry(key.into())
+                    .or_insert(std::borrow::Cow::Borrowed(module));
+                if !std::ptr::eq(entry.as_ref(), module) {
+                    return Err(CodegenError::with_span(
+                        CodegenErrorKind::InvalidSourceMount(vec![format!(
+                            "multiple supplied sources resolve to the same file at '{path}'"
+                        )]),
+                        module.span,
+                    ));
+                }
+            } else if std::path::Path::new(path).is_file() {
+                // A differently cased name on a folding filesystem cannot be
+                // treated as virtual. A sibling could then bypass both its
+                // supplied contents and the cfg gates on its ancestors.
+                return Err(CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceMount(vec![format!(
+                        "cannot resolve the exact spelling of supplied file '{path}'"
+                    )]),
+                    module.span,
+                ));
+            }
+        }
         if let Ok(path) = std::fs::canonicalize(root) {
             files.mount_root = Some(path.clone());
             let header = path.join("mod.vr");
-            if header.is_file() {
-                let module = files.parse(header.to_str().ok_or_else(||
-                    CodegenError::internal("invalid root module source path"))?)?;
-                files.root = VbcCodegen::extract_source_module_name(&module).map(|name| (path, name));
-                files.headers.insert(header, module);
+            if let Some(key) = files.filesystem.canonicalize(&header) {
+                let file = header.to_str().ok_or_else(||
+                    CodegenError::internal("invalid root module source path"))?;
+                let key = std::path::PathBuf::from(key);
+                files.prepare(file, &key)?;
+                files.root = VbcCodegen::extract_source_module_name(&files.parsed[&key]).map(|name| (path, name));
             }
         }
         Ok(files)
@@ -778,8 +829,12 @@ impl<'a> MountedSourceFiles<'a> {
 
     fn parent_for(&mut self, file: &str) -> Option<String> {
         let file = self.filesystem.canonicalize(file)?;
+        self.parent_for_key(std::path::Path::new(&file))
+    }
+
+    fn parent_for_key(&self, file: &std::path::Path) -> Option<String> {
         let (root, name) = self.root.as_ref()?;
-        let directory = std::path::Path::new(&file).parent()?.strip_prefix(root).ok()?;
+        let directory = file.parent()?.strip_prefix(root).ok()?;
         let mut parent = name.clone();
         for part in directory {
             parent.push('.');
@@ -788,11 +843,17 @@ impl<'a> MountedSourceFiles<'a> {
         Some(parent)
     }
 
-    fn retain_owner(&mut self, file: &str, module: &Module) {
-        if let Some(parent) = self.parent_for(file) {
-            let owner = VbcCodegen::source_file_module_path(&parent, std::path::Path::new(file), module);
-            self.owners.insert(module.file_id, owner);
+    fn identity(&mut self, path: &str) -> CodegenResult<std::path::PathBuf> {
+        self.filesystem.canonicalize(path).map(Into::into)
+            .ok_or_else(|| CodegenError::internal(format!("missing mounted file {path}")))
+    }
+
+    fn prepare(&mut self, path: &str, key: &std::path::PathBuf) -> CodegenResult<()> {
+        if !self.parsed.contains_key(key) {
+            let module = self.parse(path)?;
+            self.parsed.insert(key.clone(), std::borrow::Cow::Owned(module));
         }
+        Ok(())
     }
 
     fn register(&mut self) -> CodegenResult<verum_ast::FileId> {
@@ -810,13 +871,6 @@ impl<'a> MountedSourceFiles<'a> {
     }
 
     fn parse(&mut self, path: &str) -> CodegenResult<Module> {
-        // Reuse the exact source snapshot that authorized the directory.
-        if std::path::Path::new(path).file_name().is_some_and(|name| name == "mod.vr")
-            && let Some(file) = self.filesystem.canonicalize(path)
-            && let Some(header) = self.headers.remove(&std::path::PathBuf::from(file))
-        {
-            return Ok(header);
-        }
         let snapshot = if let Some(session) = &self.session {
             (session.open)(std::path::Path::new(path))?
         } else {
@@ -9069,8 +9123,7 @@ impl VbcCodegen {
         if !self.selected_source_module(module, &self.config.module_name)? {
             return self.build_module().map(|module| (module, false));
         }
-        let mut files = MountedSourceFiles::new(core_root, std::iter::once(module.file_id).collect(), None)?;
-        files.remember_header(source_path, module);
+        let mut files = MountedSourceFiles::new(core_root, &[(module, source_path)], None)?;
         if !files.selected_path(source_path, &self.cfg_evaluator)? {
             return self.build_module().map(|module| (module, false));
         }
@@ -9740,11 +9793,7 @@ impl VbcCodegen {
         core_root: &str,
         session: Option<SourceMountSession<'_>>,
     ) -> CodegenResult<()> {
-        let ids = roots.iter().map(|(module, _)| module.file_id).collect();
-        let mut files = MountedSourceFiles::new(core_root, ids, session)?;
-        for &(module, path) in roots {
-            files.remember_header(path, module);
-        }
+        let files = MountedSourceFiles::new(core_root, roots, session)?;
         self.resolve_mounted_sources(roots, core_root, files, Default::default(), None)
     }
 
@@ -9756,18 +9805,20 @@ impl VbcCodegen {
         let mut entries = Vec::new();
         let mut resolved_files = Set::<Text>::new();
         for &(module, path) in roots {
+            // An inactive entry is still authoritative. A sibling mount
+            // cannot reopen the file and reintroduce its disk contents.
+            if let Some(canonical) = imported.filesystem.canonicalize(path) {
+                resolved_files.insert(canonical.into());
+            }
             if !self.selected_source_module(module, &self.config.module_name)?
                 || !imported.selected_path(path, &self.cfg_evaluator)? { continue; }
-            if let Ok(canonical) = std::fs::canonicalize(path) {
-                resolved_files.insert(canonical.to_string_lossy().as_ref().into());
-            }
             entries.push((module, path));
         }
         let Some((_, source_path)) = entries.first() else { return Ok(()); };
         mount_cost::reset();
         let t0 = std::time::Instant::now();
         for &(module, path) in &entries {
-            self.visit_mounts(module, path, core_root, &mut resolved_files, &mut imported)?;
+            self.visit_mounts(Some(module), path, core_root, &mut resolved_files, &mut imported)?;
         }
         // Explicit mounts have precedence. An additional absolute call edge
         // loads its signature without creating new unqualified bindings.
@@ -9781,7 +9832,10 @@ impl VbcCodegen {
         let mut scanned = 0;
         loop {
             if retained.is_some() && let Some((_, root)) = &imported.root {
-                for module in &mut imported.modules[scanned..] {
+                for key in &imported.order.as_slice()[scanned..] {
+                    let Some(std::borrow::Cow::Owned(module)) = imported.parsed.get_mut(key) else {
+                        return Err(CodegenError::internal("missing mounted source during call resolution"));
+                    };
                     let selected = match imported.owners.get(&module.file_id) {
                         Some(owner) => self.selected_source_owner(module, owner)?,
                         None => self.selected_source_module(module, &self.config.module_name)?,
@@ -9790,7 +9844,7 @@ impl VbcCodegen {
                         pending_calls.extend(self.qualified_call_owners(module, root));
                     }
                 }
-                scanned = imported.modules.len();
+                scanned = imported.order.len();
             }
             if let Some((_, root)) = &imported.root {
                 for owner in std::mem::take(&mut pending_calls) {
@@ -9816,14 +9870,10 @@ impl VbcCodegen {
             while let Some(path) = imported.qualified_sources.pop() {
                 let file = path.as_str();
                 if !imported.selected_path(file, &self.cfg_evaluator)? { continue; }
-                let mut dependency = imported.parse(file)?;
-                if call_files.contains(&path) { scoped.insert(dependency.file_id); }
-                imported.retain_owner(file, &dependency);
-                self.visit_mounts(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
-                verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
-                imported.modules.push(dependency);
+                let id = self.visit_mounts(None, file, core_root, &mut resolved_files, &mut imported)?;
+                if call_files.contains(&path) { scoped.insert(id); }
             }
-            if retained.is_none() || scanned == imported.modules.len() || imported.root.is_none() {
+            if retained.is_none() || scanned == imported.order.len() || imported.root.is_none() {
                 break;
             }
         }
@@ -9831,24 +9881,25 @@ impl VbcCodegen {
         // Keep only target-selected modules. Check this exact source snapshot
         // before registering signatures or computing definition identities.
         // Declaration-only mounts do not request a body check.
-        let mut active = 0;
-        for index in 0..imported.modules.len() {
-            let module = &imported.modules[index];
+        let mut modules = verum_common::List::with_capacity(imported.order.len());
+        for key in imported.order {
+            let Some(std::borrow::Cow::Owned(mut module)) = imported.parsed.remove(&key) else {
+                return Err(CodegenError::internal("missing or repeated mounted source in declaration order"));
+            };
             let selected = match imported.owners.get(&module.file_id) {
-                Some(owner) => self.selected_source_owner(module, owner)?,
-                None => self.selected_source_module(module, &parent)?,
+                Some(owner) => self.selected_source_owner(&module, owner)?,
+                None => self.selected_source_module(&module, &parent)?,
             };
             if selected {
-                self.prepare_source_items(&mut imported.modules[index])?;
-                imported.modules.swap(index, active);
-                active += 1;
+                self.prepare_source_items(&mut module)?;
+                modules.push(module);
             }
         }
-        imported.modules.truncate(active);
+        drop(imported.parsed);
         if let Some(inputs) = retained.as_deref() {
-            (inputs.check)(&mut imported.modules, self.config.target_config.clone())?;
+            (inputs.check)(modules.as_mut_slice(), self.config.target_config.clone())?;
         }
-        let files: verum_common::List<_> = imported.modules.iter().map(|module| (parent.as_str(), module)).collect();
+        let files: verum_common::List<_> = modules.iter().map(|module| (parent.as_str(), module)).collect();
         let graph: Vec<_> = entries.iter().map(|&(module, _)| (parent.as_str(), module))
             .chain(files.iter().copied()).collect();
         let collect = std::time::Instant::now();
@@ -9861,7 +9912,7 @@ impl VbcCodegen {
         let result = self.prepare_owned_unit_declarations(&graph)
             .and_then(|()| self.collect_prepared_owned_declarations(&files));
         if let Some(retained) = retained && result.is_ok() {
-            for module in imported.modules {
+            for module in modules {
                 let owner = self.source_file_owner(&module, &parent);
                 retained.units.insert(module.file_id, (Text::from(owner), module));
             }

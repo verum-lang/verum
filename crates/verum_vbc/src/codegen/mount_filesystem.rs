@@ -54,12 +54,14 @@ impl MountFilesystem {
         };
         for part in path.components() {
             if let Component::Normal(name) = part {
-                let entries = if self.memoize {
+                let entries = if !self.memoize {
+                    &read_names(&parent)
+                } else if let Some(cached) = self.directories.get(&parent) {
+                    cached
+                } else {
                     self.directories
                         .entry(parent.clone())
                         .or_insert_with(|| read_names(&parent))
-                } else {
-                    &mut read_names(&parent)
                 };
                 if !entries.as_ref()?.contains(name) {
                     return None;

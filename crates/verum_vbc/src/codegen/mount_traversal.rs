@@ -18,6 +18,11 @@ enum Request {
     Glob(Text),
 }
 
+enum ScanSource<'a> {
+    Supplied(&'a Module),
+    Dependency(std::path::PathBuf),
+}
+
 struct Scan {
     path: Text,
     owner: Text,
@@ -25,7 +30,9 @@ struct Scan {
     files: List<Text>,
     next_file: usize,
     /// Roots have their own pass. Inline scopes contribute only their mounts.
-    dependency: Maybe<Module>,
+    dependency: Maybe<std::path::PathBuf>,
+    span: verum_ast::Span,
+    file_id: verum_ast::FileId,
 }
 
 impl VbcCodegen {
@@ -128,11 +135,28 @@ impl VbcCodegen {
 
     fn begin_mount_scan(
         &self,
-        module: &Module,
+        source: ScanSource<'_>,
         path: &str,
         imported: &mut MountedSourceFiles<'_>,
         root: &str,
     ) -> CodegenResult<Scan> {
+        let (module, parent, dependency) = match source {
+            ScanSource::Supplied(entry) => (entry, imported.parent_for(path), None),
+            ScanSource::Dependency(key) => {
+                let parent = imported.parent_for_key(&key);
+                imported.prepare(path, &key)?;
+                let Some(std::borrow::Cow::Owned(module)) = imported.parsed.get(&key) else {
+                    return Err(CodegenError::internal(format!(
+                        "entry scheduled as mounted dependency: {path}"
+                    )));
+                };
+                if let Some(owner) = &parent {
+                    let name = Self::source_file_module_path(owner, std::path::Path::new(path), module);
+                    imported.owners.insert(module.file_id, name);
+                }
+                (module, parent, Some(key))
+            }
+        };
         let selected = match imported.owners.get(&module.file_id) {
             Some(owner) => self.selected_source_owner(module, owner)?,
             None => self.selected_source_module(module, &self.config.module_name)?,
@@ -142,7 +166,7 @@ impl VbcCodegen {
             .get(&module.file_id)
             .cloned()
             .or_else(|| {
-                imported.parent_for(path).map(|parent| {
+                parent.map(|parent| {
                     Self::source_file_module_path(&parent, std::path::Path::new(path), module)
                 })
             })
@@ -157,31 +181,39 @@ impl VbcCodegen {
             },
             files: List::new(),
             next_file: 0,
-            dependency: None,
+            dependency,
+            span: module.span,
+            file_id: module.file_id,
         })
     }
 
     pub(super) fn visit_mounts(
         &mut self,
-        module: &Module,
+        module: Maybe<&Module>,
         source: &str,
         core_root: &str,
         visited: &mut Set<Text>,
         imported: &mut MountedSourceFiles<'_>,
-    ) -> CodegenResult<()> {
+    ) -> CodegenResult<verum_ast::FileId> {
         let root = imported
             .root
             .as_ref()
             .map(|(_, owner)| Text::from(owner.as_str()))
             .unwrap_or_default();
         let mut active = List::new();
-        let first = std::time::Instant::now();
-        active.push(self.begin_mount_scan(module, source, imported, &root)?);
-        mount_cost::add_discover(first.elapsed());
+        let first = mount_cost::discover_start();
+        let input = match module {
+            Some(entry) => ScanSource::Supplied(entry),
+            None => ScanSource::Dependency(imported.identity(source)?),
+        };
+        let entry = self.begin_mount_scan(input, source, imported, &root)?;
+        let (file_id, span) = (entry.file_id, entry.span);
+        active.push(entry);
+        mount_cost::add_discover(first);
         while let Some(scan) = active.last_mut() {
             // Inline declarations take effect *at* the glob. Ordinary files
             // wait until all direct edges in their parent have been claimed.
-            let started = std::time::Instant::now();
+            let started = mount_cost::discover_start();
             let mut child = None;
             while let Some(request) = scan.requests.pop() {
                 let (Request::File(written) | Request::Glob(written) | Request::Provider(written)) =
@@ -217,7 +249,9 @@ impl VbcCodegen {
                         imported,
                         &scan.owner,
                     )? {
-                        child = Some(self.begin_mount_scan(&inline, &file, imported, &root)?);
+                        child = Some(self.begin_mount_scan(
+                            ScanSource::Supplied(&inline), &file, imported, &root,
+                        )?);
                         break;
                     }
                 } else {
@@ -237,19 +271,19 @@ impl VbcCodegen {
                     }
                 }
             }
-            mount_cost::add_discover(started.elapsed());
+            mount_cost::add_discover(started);
             if child.is_none() {
                 while let Some(file) = scan.files.get(scan.next_file) {
                     scan.next_file += 1;
-                    if !imported.selected_path(file, &self.cfg_evaluator)? {
+                    let key = imported.identity(file)?;
+                    if !imported.selected_canonical(&key, &self.cfg_evaluator)? {
                         continue;
                     }
-                    let dep = imported.parse(file)?;
-                    imported.retain_owner(file, &dep);
-                    let started = std::time::Instant::now();
-                    let mut next = self.begin_mount_scan(&dep, file, imported, &root)?;
-                    mount_cost::add_discover(started.elapsed());
-                    next.dependency = Some(dep);
+                    let started = mount_cost::discover_start();
+                    let next = self.begin_mount_scan(
+                        ScanSource::Dependency(key), file, imported, &root,
+                    )?;
+                    mount_cost::add_discover(started);
                     child = Some(next);
                     break;
                 }
@@ -261,16 +295,19 @@ impl VbcCodegen {
                             "source mount exceeds {MAX_ACTIVE_SCANS} active modules at '{}'",
                             next.owner
                         )]),
-                        module.span,
+                        span,
                     ));
                 }
                 active.push(next);
-            } else if let Some(mut dep) = active.pop().and_then(|frame| frame.dependency) {
-                verum_ast::prelude::inject_implicit_prelude_mount(&mut dep);
-                imported.modules.push(dep);
+            } else if let Some(key) = active.pop().and_then(|frame| frame.dependency) {
+                let Some(std::borrow::Cow::Owned(dep)) = imported.parsed.get_mut(&key) else {
+                    return Err(CodegenError::internal("missing source at the end of mount traversal"));
+                };
+                verum_ast::prelude::inject_implicit_prelude_mount(dep);
+                imported.order.push(key);
             }
         }
-        Ok(())
+        Ok(file_id)
     }
     /// Resolve a file or nested inline module using its actual declaration
     /// owner. A containing file is evidence for an inline path, never a reason
@@ -307,22 +344,24 @@ impl VbcCodegen {
             format!("{root_owner}.{written}")
         };
         for candidate in candidates {
-            if imported.filesystem.canonicalize(&candidate).is_none() {
+            let Some(key) = imported.filesystem.canonicalize(&candidate) else {
                 continue;
-            }
-            if !imported.selected_path(&candidate, &self.cfg_evaluator)? {
+            };
+            let key = std::path::PathBuf::from(key);
+            if !imported.selected_canonical(&key, &self.cfg_evaluator)? {
                 return Ok(None);
             }
-            let parent_module = imported.parse(&candidate)?;
+            imported.prepare(&candidate, &key)?;
             let parent = imported
-                .parent_for(&candidate)
+                .parent_for_key(&key)
                 .unwrap_or_else(|| root_owner.clone());
+            let parent_module = &imported.parsed[&key];
             let mut owner = Self::source_file_module_path(
                 &parent,
                 std::path::Path::new(&candidate),
-                &parent_module,
+                parent_module,
             );
-            if !self.selected_source_owner(&parent_module, &owner)? {
+            if !self.selected_source_owner(parent_module, &owner)? {
                 return Ok(None);
             }
             if target == owner {
@@ -371,9 +410,10 @@ impl VbcCodegen {
                 .filter(|item| matches!(&item.kind, ItemKind::Mount(_)))
                 .cloned()
                 .collect();
+            let span = parent_module.span;
             let id = imported.register()?;
             imported.owners.insert(id, owner);
-            let synthetic = verum_ast::Module::new(mounts, id, parent_module.span);
+            let synthetic = verum_ast::Module::new(mounts, id, span);
             return Ok(Some((synthetic, candidate.into())));
         }
         Ok(None)

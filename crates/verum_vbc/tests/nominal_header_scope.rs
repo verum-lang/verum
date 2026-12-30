@@ -120,6 +120,96 @@ fn source_unit_mounts_share_the_selected_file_across_consumers() {
 }
 
 #[test]
+fn inline_globs_borrow_a_single_header_before_during_and_after_the_file_scan() {
+    use std::cell::Cell;
+    use verum_ast::{FileId, SourceFile};
+    use verum_common::Shared;
+    use verum_vbc::codegen::{CodegenError, ItemFailurePolicy, SourceMountSession};
+    use verum_vbc::types::TypeRef;
+
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    for name in ["mod.vr", "inner.vr", "storage.vr"] {
+        // Only the session snapshots below authorize the declarations.
+        std::fs::write(core.join(name), "module disk_decoy;").unwrap();
+    }
+    let parse = |source, id| verum_fast_parser::FastParser::new()
+        .parse_module_str(source, FileId::new(id)).unwrap();
+    let ordinary = parse("module app.entry; mount core;", 3);
+    let inline = parse(
+        "module app.reader; mount core.api.*;
+         public fn carry<T>(x: Parcel<T>) -> Parcel<T> { x }", 4,
+    );
+
+    for inline_first in [false, true] {
+        for restricted in [false, true] {
+            let root_opens = Cell::new(0);
+            let fresh = Cell::new(80);
+            let allocate_id = || {
+                let id = fresh.get();
+                fresh.set(id + 1);
+                FileId::new(id)
+            };
+            let visibility = if restricted { "public(cog)" } else { "public" };
+            let header = format!(
+                "module core; mount core.inner;
+                 {visibility} module api {{ public mount core.storage.Parcel; }}"
+            );
+            let open = |path: &std::path::Path| {
+                let (id, source) = if path.ends_with("core/mod.vr") {
+                    root_opens.set(root_opens.get() + 1);
+                    (31, header.as_str())
+                } else if path.ends_with("core/inner.vr") {
+                    // While core is still on the DFS stack, the same inline
+                    // scope is visible here even in the restricted case.
+                    (32, "module core.inner; mount core.api.*;")
+                } else if path.ends_with("core/storage.vr") {
+                    (33, "module core.storage; public type Parcel<T> is { value: T };")
+                } else {
+                    return Err(CodegenError::internal(format!("unexpected source {path:?}")));
+                };
+                Ok(Shared::new(SourceFile::new(
+                    FileId::new(id), path.display().to_string(), source.to_owned(),
+                )))
+            };
+            let mut roots = [(&ordinary, "entry.vr"), (&inline, "reader.vr")];
+            if inline_first { roots.reverse(); }
+            let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+            cg.initialize();
+            let resolution = cg.resolve_unit_mounts(
+                &roots, core.to_str().unwrap(),
+                Some(SourceMountSession { open: &open, allocate_id: &allocate_id }),
+            );
+            assert_eq!(root_opens.get(), 1, "inline first: {inline_first}, visibility: {visibility}");
+            if restricted {
+                let error = resolution.unwrap_err();
+                assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceMount(messages)
+                    if messages.iter().any(|m| m.contains("core.api") && m.contains("app.reader"))),
+                    "{error:?}");
+                assert_eq!(error.span.unwrap().file_id, FileId::new(31));
+                // Even after an authorized consumer, a duplicate must check visibility.
+                assert_eq!(fresh.get(), if inline_first { 80 } else { 81 });
+                continue;
+            }
+            resolution.unwrap();
+            assert_eq!(fresh.get(), 81, "one synthetic scope, distinct from the header");
+            let entries = roots.map(|(module, _)| module);
+            cg.collect_unit_declarations(&entries).unwrap();
+            cg.compile_unit_items(&entries, ItemFailurePolicy::Strict).unwrap();
+            let image = cg.finalize_module_from_state().unwrap();
+            let id = image.find_function_by_name("app.reader.carry").unwrap();
+            let function = image.get_function(id).unwrap();
+            let Some(TypeRef::Instantiated { base, .. }) = &function.semantic_parameter_types().unwrap()[0] else {
+                panic!("expected the declaration from core.storage");
+            };
+            let ty = image.get_type(*base).unwrap();
+            assert_eq!(ty.origin_module.and_then(|s| image.get_string(s)), Some("core.storage"));
+        }
+    }
+}
+
+#[test]
 fn mounted_program_keeps_exact_transitive_bodies_and_rejects_an_unlinked_forward() {
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
