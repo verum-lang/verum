@@ -1796,6 +1796,21 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 }
             }
             Instruction::Call { dst, args, .. } => {
+                if item.native_callee.is_none()
+                    && let Some(const_bits) = item.const_bits
+                {
+                    // Verified 2-instruction zero-arg scalar constant getter
+                    // (e.g. `const EPS: Float`). The Call instruction itself is
+                    // accounted for by the enclosing metered segment; add the
+                    // exact 2 callee instructions (load + ret) here.
+                    if metered {
+                        retire(&mut asm, 2);
+                    }
+                    cache.invalidate(dst.0);
+                    asm.emit_mov_i64(X10, const_bits);
+                    asm.emit_str_x(X10, regs_reg, dst.0);
+                    continue;
+                }
                 let nc = item.native_callee.expect("verified native callee");
                 if let Some(fast_ptr) = nc.fast_entry_ptr {
                     // Fast register-only leaf call: zero stack frame, zero status check,

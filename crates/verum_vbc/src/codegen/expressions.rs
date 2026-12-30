@@ -4722,6 +4722,16 @@ impl VbcCodegen {
             | BinOp::ShrAssign => unreachable!(),
         }
 
+        if is_float
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+            && let Some(span) = result_span
+        {
+            self.ctx.declared_result_types.insert(
+                span,
+                Some(crate::types::TypeRef::Concrete(crate::types::TypeId::FLOAT)),
+            );
+        }
+
         if op.is_comparison() || (is_text && matches!(op, BinOp::Add | BinOp::Concat)) {
             self.retire_observed_operand(left, left_reg, left_declaration.as_ref());
             self.retire_observed_operand(right, right_reg, right_declaration.as_ref());
@@ -18466,6 +18476,12 @@ impl VbcCodegen {
                 sidecar_args.as_ref().map(|v| v.len())
             );
         }
+        enum DirectFloatUnary {
+            Abs,
+            Sqrt,
+            Exp,
+            Ln,
+        }
         let plain_float_unary = if args.is_empty()
             && receiver_slots == 1
             && !reference_receiver
@@ -18491,6 +18507,10 @@ impl VbcCodegen {
                                 | "core.base.primitives.Float.abs"
                                 | "Float.sqrt"
                                 | "core.base.primitives.Float.sqrt"
+                                | "Float.exp"
+                                | "core.base.primitives.Float.exp"
+                                | "Float.ln"
+                                | "core.base.primitives.Float.ln"
                         )
                     )
             })
@@ -18499,28 +18519,53 @@ impl VbcCodegen {
                 .as_deref()
                 .unwrap_or(effective_method_name.as_str());
             match selector {
-                "abs" | "Float.abs" | "core.base.primitives.Float.abs" => Some(false),
-                "sqrt" | "Float.sqrt" | "core.base.primitives.Float.sqrt" => Some(true),
+                "abs" | "Float.abs" | "core.base.primitives.Float.abs" => {
+                    Some(DirectFloatUnary::Abs)
+                }
+                "sqrt" | "Float.sqrt" | "core.base.primitives.Float.sqrt" => {
+                    Some(DirectFloatUnary::Sqrt)
+                }
+                "exp" | "Float.exp" | "core.base.primitives.Float.exp" => {
+                    Some(DirectFloatUnary::Exp)
+                }
+                "ln" | "Float.ln" | "core.base.primitives.Float.ln" => {
+                    Some(DirectFloatUnary::Ln)
+                }
                 _ => None,
             }
         } else {
             None
         };
-        if let Some(is_sqrt) = plain_float_unary {
-            if is_sqrt {
-                let mut operands = Vec::new();
-                Self::write_reg(&mut operands, result.0);
-                Self::write_reg(&mut operands, actual_receiver.0);
-                self.ctx.emit(Instruction::MathExtended {
-                    sub_op: crate::instruction::MathSubOpcode::SqrtF64 as u8,
-                    operands,
-                });
-            } else {
-                self.ctx.emit(Instruction::UnaryF {
-                    op: UnaryFloatOp::Abs,
-                    dst: result,
-                    src: actual_receiver,
-                });
+        if let Some(op) = plain_float_unary {
+            match op {
+                DirectFloatUnary::Abs => {
+                    self.ctx.emit(Instruction::UnaryF {
+                        op: UnaryFloatOp::Abs,
+                        dst: result,
+                        src: actual_receiver,
+                    });
+                }
+                DirectFloatUnary::Sqrt | DirectFloatUnary::Exp | DirectFloatUnary::Ln => {
+                    let sub_op = match op {
+                        DirectFloatUnary::Sqrt => crate::instruction::MathSubOpcode::SqrtF64,
+                        DirectFloatUnary::Exp => crate::instruction::MathSubOpcode::ExpF64,
+                        DirectFloatUnary::Ln => crate::instruction::MathSubOpcode::LogF64,
+                        DirectFloatUnary::Abs => unreachable!(),
+                    };
+                    let mut operands = Vec::new();
+                    Self::write_reg(&mut operands, result.0);
+                    Self::write_reg(&mut operands, actual_receiver.0);
+                    self.ctx.emit(Instruction::MathExtended {
+                        sub_op: sub_op as u8,
+                        operands,
+                    });
+                }
+            }
+            if let Some(span) = self.ctx.selected_call_result_span {
+                self.ctx.declared_result_types.insert(
+                    span,
+                    Some(crate::types::TypeRef::Concrete(crate::types::TypeId::FLOAT)),
+                );
             }
             let _ = method_id;
         } else if let Some(func_id) = devirt_func_id {

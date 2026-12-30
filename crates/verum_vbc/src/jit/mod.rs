@@ -832,6 +832,14 @@ impl JitCache {
             &module.typed_facts,
             depth == 0,
             &mut |callee_id| {
+                if depth >= MAX_CALLEE_COMPILE_DEPTH {
+                    return CalleeResolution::DepthExceeded;
+                }
+                if let Some((kind, bits)) =
+                    verify::classify_const_getter(module, callee_id, &module.typed_facts)
+                {
+                    return CalleeResolution::ConstGetter { bits, kind };
+                }
                 if metered {
                     // A failing native call would resume at the caller's Call
                     // and replay the child's steps. Keep separate VM frames.
@@ -879,6 +887,11 @@ impl JitCache {
             .fold(region.instructions.len() as u64, |acc, instr| {
                 match instr.native_callee {
                     Some(nc) => acc.saturating_add(nc.callee_max_segment_steps),
+                    None if matches!(instr.instr, crate::instruction::Instruction::Call { .. })
+                        && instr.const_bits.is_some() =>
+                    {
+                        acc.saturating_add(2)
+                    }
                     None => acc,
                 }
             })
