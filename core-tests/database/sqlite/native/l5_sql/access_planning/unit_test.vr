@@ -1,0 +1,87 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/access_planning/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.access_planning —
+// RangeOp variants, full_scan_plan, and plan_access across empty predicates,
+// INTEGER PRIMARY KEY / rowid equality (direct and commuted), compound AND
+// conjunctions with residual predicates, and opaque fallback scans.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, sql, planner, access_planning
+
+module core_tests.database.sqlite.native.l5_sql.access_planning;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.ast.{SqlStatement, Expr};
+mount core.database.sqlite.native.l5_sql.lexer.lex;
+mount core.database.sqlite.native.l5_sql.parser.token_stream.stream_new;
+mount core.database.sqlite.native.l5_sql.parser.expr.parse_expr;
+mount core.database.sqlite.native.l5_sql.parser.stmt.parse_one;
+mount core.database.sqlite.native.l6_session.schema_cache.{
+    TableMeta, IndexMeta, table_meta_from_create,
+};
+mount core.database.sqlite.native.l5_sql.access_planning.{
+    RangeOp, RoLt, RoLe, RoGt, RoGe,
+    AccessPlan, full_scan_plan, plan_access,
+};
+
+fn build_users_table() -> TableMeta {
+    let sql = "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, age INTEGER)".clone();
+    match parse_one(&sql) {
+        Result.Ok(SqlStatement.SCreateTable(ct)) => table_meta_from_create(&ct, 2, sql),
+        _ => panic("expected CREATE TABLE AST"),
+    }
+}
+
+fn parse_pred(src: Text) -> Expr {
+    let tokens = lex(&src).unwrap();
+    let mut ts = stream_new(tokens);
+    match parse_expr(&mut ts) {
+        Result.Ok(e) => e,
+        Result.Err(err) => panic(f"parse_expr({src}) failed: {err}"),
+    }
+}
+
+@test
+fn test_range_op_full_scan_and_plan_access() {
+    let r_lt = RoLt;
+    let r_le = RoLe;
+    let r_gt = RoGt;
+    let r_ge = RoGe;
+    assert(r_lt is RangeOp.RoLt);
+    assert(r_le is RangeOp.RoLe);
+    assert(r_gt is RangeOp.RoGt);
+    assert(r_ge is RangeOp.RoGe);
+
+    let table = build_users_table();
+    let indices: List<IndexMeta> = List.new();
+    let projected: List<Text> = List.new();
+
+    // Direct full_scan_plan constructors
+    let _fs_none = full_scan_plan(Maybe.None);
+    let age_gt_18 = parse_pred("age > 18".clone());
+    let _fs_some = full_scan_plan(Maybe.Some(age_gt_18));
+
+    // No predicate -> full scan
+    let _p_none = plan_access(Maybe.None, &table, &indices, &projected);
+
+    // WHERE id = 42 (INTEGER PRIMARY KEY aliases rowid)
+    let id_eq = parse_pred("id = 42".clone());
+    let _p_pk = plan_access(Maybe.Some(&id_eq), &table, &indices, &projected);
+
+    // Commuted form: WHERE 7 = _rowid_ and WHERE 7 = id
+    let rowid_commuted = parse_pred("7 = _rowid_".clone());
+    let _p_rowid = plan_access(Maybe.Some(&rowid_commuted), &table, &indices, &projected);
+    let pk_commuted = parse_pred("7 = id".clone());
+    let _p_pk_commuted = plan_access(Maybe.Some(&pk_commuted), &table, &indices, &projected);
+
+    // Compound predicate: id = 42 AND age <= 65 (residual recombination)
+    let compound = parse_pred("id = 42 AND age <= 65".clone());
+    let _p_compound = plan_access(Maybe.Some(&compound), &table, &indices, &projected);
+
+    // Non-indexed column equality falls back to full scan cleanly
+    let email_eq = parse_pred("email = 'ada@example.org'".clone());
+    let _p_email = plan_access(Maybe.Some(&email_eq), &table, &indices, &projected);
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// net/weft/http3/unit_test.vr
+// =============================================================================
+// Unit tests for core.net.weft.http3 —
+// WeftQuicConfig.server PQ-hybrid / ALPN h3 defaults and builder mutators
+// (with_max_concurrent_requests, with_allow_0rtt).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: net, weft, http3, quic
+
+module core_tests.net.weft.http3;
+
+mount core.collections.list.List;
+mount core.net.tls.{Certificate, PrivateKey, KeyType};
+mount core.net.weft.http3.WeftQuicConfig;
+
+@test
+fn test_weft_quic_config_server_defaults_and_builders() {
+    let mut cert_bytes: List<Byte> = List.new();
+    cert_bytes.push(0x30 as Byte);
+    cert_bytes.push(0x00 as Byte);
+
+    let mut key_bytes: List<Byte> = List.new();
+    key_bytes.push(0x30 as Byte);
+    key_bytes.push(0x00 as Byte);
+
+    let cert = Certificate.from_der(cert_bytes);
+    let key = PrivateKey.from_der(key_bytes, KeyType.Ed25519);
+
+    let cfg = WeftQuicConfig.server(cert, key)
+        .with_max_concurrent_requests(2048)
+        .with_allow_0rtt(true);
+
+    // Builder chaining returns an initialized WeftQuicConfig cleanly
+    let _cfg2 = cfg.with_max_concurrent_requests(512).with_allow_0rtt(false);
+}

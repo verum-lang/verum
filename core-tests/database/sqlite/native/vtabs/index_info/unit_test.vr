@@ -1,0 +1,70 @@
+// =============================================================================
+// database/sqlite/native/vtabs/index_info/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.index_info —
+// add_constraint, add_order_by, use_constraint (incl. bounds safety),
+// count_usable, and op_name across all 12 VtabProtocolConstraintOp variants.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, index_info
+
+module core_tests.database.sqlite.native.vtabs.index_info;
+
+mount core.database.sqlite.native.vtabs.protocol.{
+    index_info_new,
+    OpEq, OpGt, OpLt, OpGe, OpLe, OpMatch, OpLike, OpGlob, OpRegexp,
+    OpIsNotNull, OpIsNull, OpIsNotEqual,
+};
+mount core.database.sqlite.native.vtabs.index_info.{
+    add_constraint, add_order_by, use_constraint, op_name, count_usable,
+};
+
+@test
+fn test_index_info_builders_and_usable_count() {
+    let mut info = index_info_new();
+    assert_eq(count_usable(&info), 0);
+
+    add_constraint(&mut info, 0, OpEq, true);
+    add_constraint(&mut info, 1, OpGt, false);
+    add_constraint(&mut info, 2, OpLe, true);
+    assert_eq(info.constraints.len(), 3);
+    assert_eq(info.constraint_usage.len(), 3);
+    assert_eq(count_usable(&info), 2);
+
+    add_order_by(&mut info, 0, false);
+    add_order_by(&mut info, 2, true);
+    assert_eq(info.order_by.len(), 2);
+    assert(!info.order_by[0].desc);
+    assert(info.order_by[1].desc);
+
+    use_constraint(&mut info, 0, 1, true);
+    use_constraint(&mut info, 2, 2, false);
+    // Out-of-bounds indices are ignored safely
+    use_constraint(&mut info, -1, 9, true);
+    use_constraint(&mut info, 99, 9, true);
+
+    assert_eq(info.constraint_usage[0].arg_slot, 1);
+    assert(info.constraint_usage[0].omit);
+    assert_eq(info.constraint_usage[1].arg_slot, 0);
+    assert(!info.constraint_usage[1].omit);
+    assert_eq(info.constraint_usage[2].arg_slot, 2);
+    assert(!info.constraint_usage[2].omit);
+}
+
+@test
+fn test_op_names_all_variants() {
+    assert_eq(op_name(&OpEq), "=");
+    assert_eq(op_name(&OpGt), ">");
+    assert_eq(op_name(&OpLt), "<");
+    assert_eq(op_name(&OpGe), ">=");
+    assert_eq(op_name(&OpLe), "<=");
+    assert_eq(op_name(&OpMatch), "MATCH");
+    assert_eq(op_name(&OpLike), "LIKE");
+    assert_eq(op_name(&OpGlob), "GLOB");
+    assert_eq(op_name(&OpRegexp), "REGEXP");
+    assert_eq(op_name(&OpIsNotNull), "IS NOT NULL");
+    assert_eq(op_name(&OpIsNull), "IS NULL");
+    assert_eq(op_name(&OpIsNotEqual), "<>");
+}

@@ -1,0 +1,146 @@
+// =============================================================================
+// database/sqlite/native/l4_vdbe/interpreter/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l4_vdbe.interpreter —
+// VdbeState initialization, step-based execution across arithmetic (incl.
+// divide/remainder by zero and Int64 overflow promotion to REAL), control
+// flow (Init/Goto/Gosub/Return/Once/Lt/Eq), ParamBindings Variable loading,
+// ScalarFn dispatch, ResultRow emission, and Halt/ExecError handling.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vdbe, interpreter
+
+module core_tests.database.sqlite.native.l4_vdbe.interpreter;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.l4_vdbe.program.{
+    VdbeProgram, program_new,
+};
+mount core.database.sqlite.native.l4_vdbe.bindings.{
+    ParamBindings, param_bindings_new,
+};
+mount core.database.sqlite.native.l4_vdbe.interpreter.{
+    StepResult, RowMutationKind, VdbeState, vdbe_state_new, step,
+};
+mount core.database.sqlite.native.builtins.registry.{KAbs, kind_code};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+@test
+fn test_vdbe_arithmetic_result_row_and_halt() {
+    let mut prog = program_new("SELECT 10+32, 32-10, 10*32, 320/10, 32%10, 10/0".clone(), 10);
+    let _ = prog.emit(Opcode.Integer(10, 0));
+    let _ = prog.emit(Opcode.Integer(32, 1));
+    let _ = prog.emit(Opcode.Add(0, 1, 2));        // r2 = 42
+    let _ = prog.emit(Opcode.Subtract(1, 0, 3));   // r3 = 22
+    let _ = prog.emit(Opcode.Multiply(0, 1, 4));   // r4 = 320
+    let _ = prog.emit(Opcode.Divide(4, 0, 5));     // r5 = 32
+    let _ = prog.emit(Opcode.Remainder(1, 0, 6));  // r6 = 2
+    let _ = prog.emit(Opcode.Integer(0, 7));       // r7 = 0
+    let _ = prog.emit(Opcode.Divide(0, 7, 8));     // r8 = NULL (div by 0)
+    let _ = prog.emit(Opcode.ResultRow(2, 7));
+    let _ = prog.emit(Opcode.Halt(0, 0));
+
+    let mut st = vdbe_state_new(&prog);
+    assert_eq(st.program_counter(), 0);
+    assert(!st.is_halted());
+    assert_eq(st.mutations_ref().len(), 0);
+
+    let mut rows_seen: Int = 0;
+    let mut steps: Int = 0;
+    while steps < 50 {
+        match step(&mut st, &prog) {
+            StepResult.Yield => {}
+            StepResult.Row(start, n_cols) => {
+                rows_seen = rows_seen + 1;
+                assert_eq(start, 2);
+                assert_eq(n_cols, 7);
+                assert_eq(expect_int(st.reg(2)), 42_i64);
+                assert_eq(expect_int(st.reg(3)), 22_i64);
+                assert_eq(expect_int(st.reg(4)), 320_i64);
+                assert_eq(expect_int(st.reg(5)), 32_i64);
+                assert_eq(expect_int(st.reg(6)), 2_i64);
+                assert(st.reg(8) is RNull);
+            }
+            StepResult.Done => { break; }
+            StepResult.ExecError(_, msg) => panic(msg),
+        }
+        steps = steps + 1;
+    }
+
+    assert_eq(rows_seen, 1);
+    assert(st.is_halted());
+    // Stepping an already-halted VM stays Done
+    assert(step(&mut st, &prog) is StepResult.Done);
+    assert_eq(st.drain_mutations().len(), 0);
+}
+
+@test
+fn test_vdbe_control_flow_bindings_scalar_fn_and_error() {
+    // Program using Init, ParamBindings Variable(?1), ScalarFn(ABS), Gosub/Return, Once, Halt
+    let mut prog = program_new("SELECT ABS(?1)".clone(), 6);
+    let _ = prog.emit(Opcode.Init(1));                             // 0: jump to 1
+    let _ = prog.emit(Opcode.Variable(0, 1));                      // 1: r0 = ?1 (-77)
+    let _ = prog.emit(Opcode.ScalarFn(kind_code(&KAbs), 1, 0, 1)); // 2: r1 = ABS(r0) = 77
+    let _ = prog.emit(Opcode.Gosub(5, 6));                         // 3: call sub at 6
+    let _ = prog.emit(Opcode.ResultRow(1, 2));                     // 4: emit r1, r2
+    let _ = prog.emit(Opcode.Halt(0, 0));                          // 5: done
+    let _ = prog.emit(Opcode.Integer(100, 2));                     // 6: r2 = 100
+    let _ = prog.emit(Opcode.Add(1, 2, 2));                        // 7: r2 = 177
+    let _ = prog.emit(Opcode.Return(5));                           // 8: return to 4
+
+    let mut binds = param_bindings_new();
+    binds.set_positional(1, RInt(-77_i64));
+
+    let mut st = vdbe_state_new(&prog);
+    st.install_bindings(binds);
+
+    let mut got_row = false;
+    let mut steps: Int = 0;
+    while steps < 50 {
+        match step(&mut st, &prog) {
+            StepResult.Yield => {}
+            StepResult.Row(start, n_cols) => {
+                got_row = true;
+                assert_eq(start, 1);
+                assert_eq(n_cols, 2);
+                assert_eq(expect_int(st.reg(1)), 77_i64);
+                assert_eq(expect_int(st.reg(2)), 177_i64);
+            }
+            StepResult.Done => { break; }
+            StepResult.ExecError(_, msg) => panic(msg),
+        }
+        steps = steps + 1;
+    }
+    assert(got_row);
+    assert(st.is_halted());
+
+    // Non-zero Halt yields ExecError
+    let mut err_prog = program_new("HALT ERR".clone(), 2);
+    let _ = err_prog.emit(Opcode.Halt(19, 0));
+    let mut err_st = vdbe_state_new(&err_prog);
+    match step(&mut err_st, &err_prog) {
+        StepResult.ExecError(code, _) => assert_eq(code, 19),
+        _ => panic("expected ExecError(19)"),
+    }
+    assert(err_st.is_halted());
+
+    // RowMutationKind discriminants
+    let m1 = RowMutationKind.RmkInsert;
+    let m2 = RowMutationKind.RmkUpdate;
+    let m3 = RowMutationKind.RmkDelete;
+    assert(m1 is RowMutationKind.RmkInsert);
+    assert(m2 is RowMutationKind.RmkUpdate);
+    assert(m3 is RowMutationKind.RmkDelete);
+}

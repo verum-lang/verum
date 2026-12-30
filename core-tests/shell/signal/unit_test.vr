@@ -1,0 +1,60 @@
+// =============================================================================
+// shell/signal/unit_test.vr
+// =============================================================================
+// Unit tests for core.shell.signal —
+// uncatchable signal rejection (SIGKILL / SIGSTOP) via trap and SignalGuard,
+// scoped with_signal_ignored return-value forwarding, and SignalGuard RAII
+// install/release on SIGUSR1/SIGUSR2.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: shell, signal
+
+module core_tests.shell.signal;
+
+mount core.sys.signal.{Signal, SignalError};
+mount core.shell.signal.{
+    trap, with_trap, with_signal_ignored, SignalGuard,
+};
+
+@test
+fn test_uncatchable_signals_rejected_and_scoped_wrappers() {
+    // SIGKILL and SIGSTOP cannot be caught or guarded
+    let r_kill = trap(Signal.Kill, || {});
+    assert(r_kill is Result.Err(SignalError.Uncatchable(Signal.Kill)));
+
+    let r_stop = trap(Signal.Stop, || {});
+    assert(r_stop is Result.Err(SignalError.Uncatchable(Signal.Stop)));
+
+    match SignalGuard.install(Signal.Kill, || {}) {
+        Result.Ok(g) => {
+            g.release();
+            panic("expected SIGKILL to be uncatchable");
+        }
+        Result.Err(e) => assert(e is SignalError.Uncatchable(Signal.Kill)),
+    }
+
+    match SignalGuard.install(Signal.Stop, || {}) {
+        Result.Ok(g) => {
+            g.release();
+            panic("expected SIGSTOP to be uncatchable");
+        }
+        Result.Err(e) => assert(e is SignalError.Uncatchable(Signal.Stop)),
+    }
+
+    // Scoped ignore preserves body return value cleanly
+    let val = with_signal_ignored(Signal.Winch, || 42);
+    assert_eq(val, 42);
+
+    // Scoped trap on SIGUSR1 installs, runs body, and restores cleanly
+    let trapped = with_trap(Signal.Usr1, || {}, || 99);
+    assert_eq(trapped, 99);
+
+    // Explicit SignalGuard install + release on SIGUSR2
+    let guard = match SignalGuard.install(Signal.Usr2, || {}) {
+        Result.Ok(g) => g,
+        Result.Err(_) => panic("expected SIGUSR2 guard install to succeed"),
+    };
+    guard.release();
+}

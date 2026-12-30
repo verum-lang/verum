@@ -1,0 +1,115 @@
+// =============================================================================
+// database/sqlite/native/vtabs/csv/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.csv —
+// RFC-4180 parsing (quotes, doubled "" escapes, CRLF/LF, unclosed quote),
+// TSV trimming, schema inference (header vs positional), and CsvCursor scan.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, csv
+
+module core_tests.database.sqlite.native.vtabs.csv;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RText};
+mount core.database.sqlite.native.vtabs.csv.{
+    CsvOptions, options_default, options_tsv,
+    CsvError, CeUnclosedQuote, CeBadEscape, CeShortRow,
+    CsvRow, parse_row_at, parse_all, infer_schema,
+    CsvCursor, cursor_from,
+};
+
+fn text_to_bytes(s: &Text) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let bs = s.as_bytes();
+    let mut i: Int = 0;
+    while i < bs.len() {
+        out.push(bs[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_csv_parse_schema_and_cursor() {
+    let raw = "name,note\r\nAda,\"hello, \"\"world\"\"\"\nBob,plain\n\n".clone();
+    let buf = text_to_bytes(&raw);
+    let opts = options_default();
+
+    let rows = parse_all(&buf, &opts).unwrap();
+    assert_eq(rows.len(), 3);
+
+    // Header-inferred schema
+    let sch = infer_schema(&rows, &opts);
+    assert_eq(sch.columns.len(), 2);
+    assert_eq(sch.columns[0].name, "name");
+    assert_eq(sch.columns[1].name, "note");
+    assert_eq(sch.create_sql, "CREATE TABLE csv(name, note)");
+
+    // Empty rows schema
+    let empty_rows: List<CsvRow> = List.new();
+    let empty_sch = infer_schema(&empty_rows, &opts);
+    assert_eq(empty_sch.columns.len(), 0);
+    assert_eq(empty_sch.create_sql, "CREATE TABLE csv()");
+
+    // Cursor skips header when has_header == true
+    let mut cur = cursor_from(rows, true);
+    assert(!cur.eof());
+    assert_eq(expect_text(cur.column(0)), "Ada");
+    assert_eq(expect_text(cur.column(1)), "hello, \"world\"");
+    assert_eq(cur.rowid(), 2_i64);
+    assert(cur.column(99) is RNull);
+
+    assert(cur.next_row().is_ok());
+    assert(!cur.eof());
+    assert_eq(expect_text(cur.column(0)), "Bob");
+    assert_eq(expect_text(cur.column(1)), "plain");
+
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+
+    // filter() rewinds back to first data row
+    let idx = "".clone();
+    let no_args: List<Register> = List.new();
+    assert(cur.filter(0, &idx, &no_args).is_ok());
+    assert(!cur.eof());
+    assert_eq(expect_text(cur.column(0)), "Ada");
+}
+
+@test
+fn test_tsv_options_and_error_diagnostics() {
+    let raw = " k \t v \n 1 \t two \n".clone();
+    let buf = text_to_bytes(&raw);
+    let tsv = options_tsv();
+    let rows = parse_all(&buf, &tsv).unwrap();
+    assert_eq(rows.len(), 2);
+
+    let sch = infer_schema(&rows, &tsv);
+    assert_eq(sch.columns[0].name, "k");
+    assert_eq(sch.columns[1].name, "v");
+
+    let cur = cursor_from(rows, true);
+    assert_eq(expect_text(cur.column(0)), "1");
+    assert_eq(expect_text(cur.column(1)), "two");
+
+    // Unclosed quote triggers CeUnclosedQuote
+    let bad = text_to_bytes(&"a,\"unclosed".clone());
+    let def = options_default();
+    let err = match parse_row_at(&bad, 0, &def) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected CeUnclosedQuote"),
+    };
+    assert_eq(err, CeUnclosedQuote(0));
+    assert(err != CeBadEscape(0));
+    assert(err != CeShortRow(0));
+    assert(f"{err}".len() > 0);
+}

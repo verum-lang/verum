@@ -1,0 +1,66 @@
+// =============================================================================
+// database/sqlite/native/vtabs/pragma_table/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.pragma_table —
+// schemas for pragma_table_info, pragma_index_list, pragma_index_info, and
+// pragma_foreign_key_list, plus TableInfoCursor EOF/rewind protocol.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, pragma
+
+module core_tests.database.sqlite.native.vtabs.pragma_table;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull};
+mount core.database.sqlite.native.vtabs.pragma_table.{
+    table_info_schema, index_list_schema, index_info_schema,
+    foreign_key_list_schema,
+    PragmaTableColumnInfo, TableInfoCursor, table_info_cursor,
+};
+
+@test
+fn test_pragma_vtab_schemas_and_cursor() {
+    let ti = table_info_schema();
+    assert_eq(ti.columns.len(), 8);
+    assert_eq(ti.columns[0].name, "cid");
+    assert_eq(ti.columns[1].name, "name");
+    assert_eq(ti.columns[5].name, "pk");
+    assert(!ti.columns[5].is_hidden);
+    assert(ti.columns[6].is_hidden);
+    assert(ti.columns[7].is_hidden);
+    assert(ti.create_sql.contains("pragma_table_info"));
+
+    let il = index_list_schema();
+    assert_eq(il.columns.len(), 5);
+    assert_eq(il.columns[0].name, "seq");
+    assert_eq(il.columns[2].name, "unique");
+    assert(il.create_sql.contains("pragma_index_list"));
+
+    let ii = index_info_schema();
+    assert_eq(ii.columns.len(), 3);
+    assert_eq(ii.columns[0].name, "seqno");
+    assert_eq(ii.columns[2].name, "name");
+    assert(ii.create_sql.contains("pragma_index_info"));
+
+    let fk = foreign_key_list_schema();
+    assert_eq(fk.columns.len(), 8);
+    assert_eq(fk.columns[0].name, "id");
+    assert_eq(fk.columns[2].name, "table");
+    assert_eq(fk.columns[6].name, "on_delete");
+    assert(fk.create_sql.contains("pragma_foreign_key_list"));
+
+    let empty: List<PragmaTableColumnInfo> = List.new();
+    let mut cur = table_info_cursor(empty);
+    assert(cur.eof());
+    assert(cur.column(0) is RNull);
+    assert_eq(cur.rowid(), 0_i64);
+
+    let idx = "".clone();
+    let args: List<Register> = List.new();
+    assert(cur.filter(0, &idx, &args).is_ok());
+    assert(cur.eof());
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+}

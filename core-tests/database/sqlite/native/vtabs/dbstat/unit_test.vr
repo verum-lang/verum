@@ -1,0 +1,74 @@
+// =============================================================================
+// database/sqlite/native/vtabs/dbstat/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.dbstat —
+// 10-column dbstat schema, empty cursor EOF behavior, and synthetic baseline
+// cursor row/column/rewind protocol.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, dbstat
+
+module core_tests.database.sqlite.native.vtabs.dbstat;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RInt, RText};
+mount core.database.sqlite.native.vtabs.dbstat.{
+    schema, DbstatCursor, cursor_new, cursor_with_synthetic_baseline,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_dbstat_schema_and_cursor() {
+    let sch = schema();
+    assert_eq(sch.columns.len(), 10);
+    assert_eq(sch.columns[0].name, "name");
+    assert_eq(sch.columns[2].name, "pageno");
+    assert_eq(sch.columns[9].name, "pgsize");
+    assert(sch.create_sql.contains("dbstat"));
+
+    let empty = cursor_new();
+    assert(empty.eof());
+    assert(empty.column(0) is RNull);
+    assert_eq(empty.rowid(), 0_i64);
+
+    let mut cur = cursor_with_synthetic_baseline(4096);
+    assert(!cur.eof());
+    assert_eq(cur.rowid(), 1_i64);
+    assert_eq(expect_text(cur.column(0)), "main");
+    assert_eq(expect_text(cur.column(1)), "/");
+    assert_eq(expect_int(cur.column(2)), 1_i64);
+    assert_eq(expect_text(cur.column(3)), "internal");
+    assert_eq(expect_int(cur.column(4)), 0_i64);
+    assert_eq(expect_int(cur.column(5)), 0_i64);
+    assert_eq(expect_int(cur.column(6)), 3996_i64);
+    assert_eq(expect_int(cur.column(7)), 0_i64);
+    assert_eq(expect_int(cur.column(8)), 0_i64);
+    assert_eq(expect_int(cur.column(9)), 4096_i64);
+    assert(cur.column(10) is RNull);
+
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+    assert_eq(cur.rowid(), 0_i64);
+
+    // filter() resets cursor back to first page
+    let idx = "".clone();
+    let args: List<Register> = List.new();
+    assert(cur.filter(0, &idx, &args).is_ok());
+    assert(!cur.eof());
+    assert_eq(cur.rowid(), 1_i64);
+}

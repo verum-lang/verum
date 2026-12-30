@@ -1,0 +1,164 @@
+// =============================================================================
+// database/sqlite/native/vtabs/json_each/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.json_each —
+// 10-column schema, json_each immediate-child iteration (array, object, scalar),
+// json_tree recursive walk with parent/fullkey/path, and input error handling.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, json
+
+module core_tests.database.sqlite.native.vtabs.json_each;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.{
+    Register, RNull, RInt, RReal, RText,
+};
+mount core.database.sqlite.native.vtabs.protocol.{VtabError, VtabConstraint};
+mount core.database.sqlite.native.vtabs.json_each.{
+    schema, EachCursor, cursor_new,
+};
+
+fn expect_int(r: Register) -> Int64 {
+    match r {
+        RInt(n) => n,
+        _ => panic("expected RInt"),
+    }
+}
+
+fn expect_text(r: Register) -> Text {
+    match r {
+        RText(s) => s,
+        _ => panic("expected RText"),
+    }
+}
+
+@test
+fn test_json_each_schema_array_object_and_scalar() {
+    let sch = schema();
+    assert_eq(sch.columns.len(), 10);
+    assert_eq(sch.columns[0].name, "key");
+    assert_eq(sch.columns[6].name, "fullkey");
+    assert(sch.columns[8].is_hidden);
+    assert(sch.columns[9].is_hidden);
+
+    let idx = "".clone();
+    let mut cur = cursor_new(false);
+
+    // Array walk: immediate children with integer keys 0, 1
+    let mut args_arr: List<Register> = List.new();
+    args_arr.push(RText("[\"alpha\",true]".clone()));
+    assert(cur.filter(0, &idx, &args_arr).is_ok());
+
+    assert(!cur.eof());
+    assert_eq(expect_int(cur.column(0)), 0_i64);
+    assert_eq(expect_text(cur.column(1)), "alpha");
+    assert_eq(expect_text(cur.column(2)), "text");
+    assert_eq(expect_text(cur.column(3)), "alpha");
+    assert_eq(cur.rowid(), 0_i64);
+    assert(cur.column(5) is RNull);
+    assert_eq(expect_text(cur.column(6)), "$[0]");
+    assert_eq(expect_text(cur.column(7)), "$");
+
+    assert(cur.next_row().is_ok());
+    assert(!cur.eof());
+    assert_eq(expect_int(cur.column(0)), 1_i64);
+    assert_eq(expect_int(cur.column(1)), 1_i64);
+    assert_eq(expect_text(cur.column(2)), "true");
+    assert_eq(expect_text(cur.column(6)), "$[1]");
+
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+
+    // Object walk: string keys
+    let mut args_obj: List<Register> = List.new();
+    args_obj.push(RText("{\"k\":\"v\",\"n\":null}".clone()));
+    assert(cur.filter(0, &idx, &args_obj).is_ok());
+    assert_eq(expect_text(cur.column(0)), "k");
+    assert_eq(expect_text(cur.column(1)), "v");
+    assert_eq(expect_text(cur.column(6)), "$.k");
+    assert(cur.next_row().is_ok());
+    assert_eq(expect_text(cur.column(0)), "n");
+    assert(cur.column(1) is RNull);
+    assert_eq(expect_text(cur.column(2)), "null");
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+
+    // Scalar input yields one root row
+    let mut args_sc: List<Register> = List.new();
+    args_sc.push(RText("\"solo\"".clone()));
+    assert(cur.filter(0, &idx, &args_sc).is_ok());
+    assert(cur.column(0) is RNull);
+    assert_eq(expect_text(cur.column(1)), "solo");
+    assert_eq(expect_text(cur.column(6)), "$");
+    assert(cur.next_row().is_ok());
+    assert(cur.eof());
+}
+
+@test
+fn test_json_tree_recursive_and_error_cases() {
+    let idx = "".clone();
+    let mut tree = cursor_new(true);
+
+    // Recursive walk of {"a":["x","y"]} -> 4 nodes: $, $.a, $.a[0], $.a[1]
+    let mut args: List<Register> = List.new();
+    args.push(RText("{\"a\":[\"x\",\"y\"]}".clone()));
+    assert(tree.filter(0, &idx, &args).is_ok());
+
+    // Node 0: root object ($), parent=NULL, atom=NULL
+    assert_eq(expect_text(tree.column(2)), "object");
+    assert(tree.column(3) is RNull);
+    assert_eq(expect_int(tree.column(4)), 0_i64);
+    assert(tree.column(5) is RNull);
+    assert_eq(expect_text(tree.column(6)), "$");
+
+    // Node 1: $.a array, parent=0, atom=NULL
+    assert(tree.next_row().is_ok());
+    assert_eq(expect_text(tree.column(2)), "array");
+    assert(tree.column(3) is RNull);
+    assert_eq(expect_int(tree.column(5)), 0_i64);
+    assert_eq(expect_text(tree.column(6)), "$.a");
+    assert_eq(expect_text(tree.column(7)), "$");
+
+    // Node 2: $.a[0] = "x", parent=1, atom="x"
+    assert(tree.next_row().is_ok());
+    assert_eq(expect_text(tree.column(1)), "x");
+    assert_eq(expect_text(tree.column(3)), "x");
+    assert_eq(expect_int(tree.column(5)), 1_i64);
+    assert_eq(expect_text(tree.column(6)), "$.a[0]");
+    assert_eq(expect_text(tree.column(7)), "$.a");
+
+    // Node 3: $.a[1] = "y", parent=1
+    assert(tree.next_row().is_ok());
+    assert_eq(expect_text(tree.column(1)), "y");
+    assert_eq(expect_text(tree.column(6)), "$.a[1]");
+
+    assert(tree.next_row().is_ok());
+    assert(tree.eof());
+
+    // Error paths: empty args, non-text arg, invalid JSON
+    let empty_args: List<Register> = List.new();
+    let e1 = match tree.filter(0, &idx, &empty_args) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected missing arg error"),
+    };
+    assert(e1 is VtabConstraint(_));
+
+    let mut non_txt: List<Register> = List.new();
+    non_txt.push(RInt(1_i64));
+    let e2 = match tree.filter(0, &idx, &non_txt) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected non-text error"),
+    };
+    assert(e2 is VtabConstraint(_));
+
+    let mut bad_json: List<Register> = List.new();
+    bad_json.push(RText("{broken".clone()));
+    let e3 = match tree.filter(0, &idx, &bad_json) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected invalid JSON error"),
+    };
+    assert(e3 is VtabConstraint(_));
+}

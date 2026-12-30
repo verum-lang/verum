@@ -1,0 +1,81 @@
+// =============================================================================
+// database/sqlite/native/vtabs/protocol/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.protocol —
+// VtabError variants (Display/Eq), VtabColumn/VtabSchema construction,
+// VtabProtocolConstraintOp variants, and index_info_new defaults.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, protocol
+
+module core_tests.database.sqlite.native.vtabs.protocol;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.vtabs.protocol.{
+    VtabError, VtabUnsupported, VtabConstraint, VtabSchemaInvalid, VtabIo, VtabInternal,
+    VtabColumn, VtabSchema,
+    VtabProtocolConstraintOp, OpEq, OpGt, OpLe, OpLt, OpGe, OpMatch, OpLike,
+    OpGlob, OpRegexp, OpIsNotNull, OpIsNull, OpIsNotEqual,
+    Constraint, ConstraintUsage, OrderBy, IndexInfo, index_info_new,
+};
+
+@test
+fn test_vtab_error_variants_and_equality() {
+    let e1 = VtabUnsupported("ro".clone());
+    let e2 = VtabConstraint("bad arg".clone());
+    let e3 = VtabSchemaInvalid("bad sql".clone());
+    let e4 = VtabIo("disk".clone());
+    let e5 = VtabInternal("boom".clone());
+
+    assert_eq(e1, VtabUnsupported("ro".clone()));
+    assert_eq(e2, VtabConstraint("bad arg".clone()));
+    assert_eq(e3, VtabSchemaInvalid("bad sql".clone()));
+    assert_eq(e4, VtabIo("disk".clone()));
+    assert_eq(e5, VtabInternal("boom".clone()));
+    assert(e1 != e2);
+    assert(e3 != e4);
+
+    assert(f"{e1}".len() > 0);
+    assert(f"{e2}".len() > 0);
+    assert(f"{e3}".len() > 0);
+    assert(f"{e4}".len() > 0);
+    assert(f"{e5}".len() > 0);
+}
+
+@test
+fn test_schema_and_index_info_defaults() {
+    let mut cols: List<VtabColumn> = List.new();
+    cols.push(VtabColumn { name: "id".clone(), affinity: "INTEGER".clone(), is_hidden: false });
+    cols.push(VtabColumn { name: "arg".clone(), affinity: "TEXT".clone(), is_hidden: true });
+
+    let sch = VtabSchema {
+        create_sql: "CREATE TABLE t(id, arg hidden)".clone(),
+        columns: cols,
+    };
+    assert_eq(sch.columns.len(), 2);
+    assert_eq(sch.columns[0].name, "id");
+    assert(!sch.columns[0].is_hidden);
+    assert(sch.columns[1].is_hidden);
+
+    let info = index_info_new();
+    assert_eq(info.constraints.len(), 0);
+    assert_eq(info.order_by.len(), 0);
+    assert_eq(info.constraint_usage.len(), 0);
+    assert_eq(info.index_num, 0);
+    assert(!info.needs_to_free);
+    assert(!info.order_consumed);
+    assert_eq(info.estimated_cost, 1000000.0);
+    assert_eq(info.estimated_rows, 25_i64);
+
+    let c = Constraint { column: 0, op: OpEq, usable: true };
+    let u = ConstraintUsage { arg_slot: 1, omit: true };
+    let ob = OrderBy { column: 0, desc: false };
+    assert_eq(c.column, 0);
+    assert(c.op is OpEq);
+    assert(c.usable);
+    assert_eq(u.arg_slot, 1);
+    assert(u.omit);
+    assert(!ob.desc);
+}

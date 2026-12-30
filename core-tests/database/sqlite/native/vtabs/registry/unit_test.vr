@@ -1,0 +1,69 @@
+// =============================================================================
+// database/sqlite/native/vtabs/registry/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.vtabs.registry —
+// BUILTIN_* discriminators, registry_new, registry_with_builtins (8 modules),
+// case-insensitive find, user registration, and duplicate rejection.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, vtabs, registry
+
+module core_tests.database.sqlite.native.vtabs.registry;
+
+mount core.database.sqlite.native.vtabs.protocol.{VtabError, VtabUnsupported};
+mount core.database.sqlite.native.vtabs.registry.{
+    BUILTIN_DBSTAT, BUILTIN_GENERATE_SERIES, BUILTIN_PRAGMA_TABLE_INFO,
+    BUILTIN_PRAGMA_INDEX_LIST, BUILTIN_PRAGMA_INDEX_INFO,
+    BUILTIN_PRAGMA_FOREIGN_KEY_LIST, BUILTIN_JSON_EACH, BUILTIN_JSON_TREE,
+    BUILTIN_USER_REGISTERED,
+    VtabRegistry, registry_new, registry_with_builtins,
+};
+
+@test
+fn test_vtab_registry_builtins_lookup_and_registration() {
+    assert_eq(BUILTIN_DBSTAT, 0);
+    assert_eq(BUILTIN_GENERATE_SERIES, 1);
+    assert_eq(BUILTIN_PRAGMA_TABLE_INFO, 2);
+    assert_eq(BUILTIN_PRAGMA_INDEX_LIST, 3);
+    assert_eq(BUILTIN_PRAGMA_INDEX_INFO, 4);
+    assert_eq(BUILTIN_PRAGMA_FOREIGN_KEY_LIST, 5);
+    assert_eq(BUILTIN_JSON_EACH, 6);
+    assert_eq(BUILTIN_JSON_TREE, 7);
+    assert_eq(BUILTIN_USER_REGISTERED, 100);
+
+    let empty = registry_new();
+    assert_eq(empty.count(), 0);
+    assert_eq(empty.names().len(), 0);
+    assert(empty.find(&"dbstat".clone()) is Maybe.None);
+
+    let mut reg = registry_with_builtins();
+    assert_eq(reg.count(), 8);
+    let ns = reg.names();
+    assert_eq(ns.len(), 8);
+    assert_eq(ns[0], "dbstat");
+    assert_eq(ns[1], "generate_series");
+
+    // Case-insensitive lookups for built-ins
+    assert(reg.find(&"DBSTAT".clone()).is_some());
+    assert(reg.find(&"Generate_Series".clone()).is_some());
+    assert(reg.find(&"JSON_EACH".clone()).is_some());
+    assert(reg.find(&"JSON_TREE".clone()).is_some());
+    assert(reg.find(&"PRAGMA_TABLE_INFO".clone()).is_some());
+    assert(reg.find(&"unknown_vtab".clone()).is_none());
+
+    // Register a custom writable vtab module
+    let custom = "metrics_vtab".clone();
+    let custom_upper = "METRICS_VTAB".clone();
+    assert(reg.register(&custom, true).is_ok());
+    assert_eq(reg.count(), 9);
+    assert(reg.find(&custom_upper).is_some());
+
+    // Duplicate registration (even with different case) is rejected
+    let dup = match reg.register(&custom_upper, false) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("expected duplicate registration error"),
+    };
+    assert(dup is VtabUnsupported(_));
+}
