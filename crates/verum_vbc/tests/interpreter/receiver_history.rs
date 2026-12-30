@@ -234,3 +234,65 @@ fn no_proof_for_absent_or_out_of_range_receivers() {
     assert!(marked(&stack, u16::MAX - 1));
     assert!(marked(&stack, u16::MAX));
 }
+
+// A protocol step has three distinct destinations. Protecting just the
+// returned sum does not isolate its tag test or projected payload.
+// This is a register-file counterexample, independent of source programs.
+#[cfg(feature = "codegen")]
+#[test]
+fn a_fresh_step_does_not_make_an_old_receiver_private_for_the_tag_or_item() {
+    use crate::{codegen::RegisterAllocator, interpreter::registers::RegisterFile, value::Value};
+
+    for old in [Reg(0), Reg(5)] {
+        let mut alloc = RegisterAllocator::new();
+        let _ = alloc.reserve(old.0);
+        assert_eq!(alloc.alloc_temp(), old);
+        alloc.free_temp(old);
+        let sum = alloc.alloc_fresh();
+        let tag = alloc.alloc_fresh();
+        let item = alloc.alloc_fresh();
+        let width = alloc.register_count();
+        let mut stack = CallStack::new();
+        push(&mut stack, width);
+        let mut file = RegisterFile::new();
+        let base = file.try_push_frame(width).unwrap();
+        let physical = file.physical_slot(base + u32::from(old.0));
+        let (generation, epoch) = file.get_generation_epoch(physical);
+        let reference = Value::cbgr_regref(physical, generation, false);
+        file.set(base, old, Value::from_i64(17));
+        stack.borrow_receiver(old).unwrap();
+
+        let private = |slots: [Reg; 3]| slots.iter().all(|r| !marked(&stack, r.0));
+        assert!(private([sum, tag, item]));
+        assert!(!private([old, tag, item]));
+        assert!(!private([sum, old, item]));
+        assert!(!private([sum, tag, old]));
+
+        // A separate private window preserves the prior observed value.
+        file.set(base, tag, Value::from_bool(false));
+        file.set(base, item, Value::from_i64(23));
+        file.set(base, sum, Value::unit());
+        assert_eq!(file.get_absolute(physical).try_as_i64(), Some(17));
+
+        // Either substitution is observable through the original grant,
+        // including after an apparent kill by an intervening Unit store.
+        for write in [Value::from_bool(true), Value::from_i64(23)] {
+            file.set(base, old, Value::unit());
+            file.set(base, old, write);
+            assert!(marked(&stack, old.0));
+            assert!(file.validate_ref(
+                reference.cbgr_regref_abs(),
+                reference.cbgr_regref_generation(),
+                epoch,
+            ));
+            assert_eq!(
+                file.get_absolute(reference.cbgr_regref_abs()).to_bits(),
+                write.to_bits()
+            );
+        }
+        // Contrast with a real lifetime transition in this test only.
+        file.bump_generation(physical);
+        assert!(!file.validate_ref(physical, generation, epoch));
+        assert!(marked(&stack, old.0));
+    }
+}

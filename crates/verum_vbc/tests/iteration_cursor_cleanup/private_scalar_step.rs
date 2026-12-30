@@ -553,3 +553,48 @@ fn refusal_identifies_the_observer_in_linked_and_wire_only_bodies() {
         Err(StepRefusal::ExpectedMethod)
     );
 }
+
+#[test]
+fn early_step_clear_cannot_move_cleanup_or_cancel_an_implicit_loan() {
+    let mut f = Loop::new();
+    let site = f.site;
+    let call = site.call;
+    let clear = I::LoadUnit { dst: site.result };
+    // The empty edge still enters cursor cleanup first. Both normal
+    // continuations overwrite the dead shell before any further use.
+    f.code[call + 4] = clear.clone();
+    f.code[call + 11] = clear.clone();
+    replace(&mut f.module, site.caller, &f.code);
+    site.accept(&f.module);
+
+    f.reject(10, clear);
+    f.reject(
+        4,
+        I::Mov {
+            dst: f.scratch,
+            src: site.result,
+        },
+    );
+    f.reject(
+        11,
+        I::Mov {
+            dst: f.scratch,
+            src: site.result,
+        },
+    );
+
+    // A previous method call can lend the slot without an explicit Ref.
+    // A Unit write after the new projection never discharges that grant.
+    let mut previous = f.code[call].clone();
+    let I::CallM { dst, receiver, .. } = &mut previous else {
+        unreachable!()
+    };
+    *dst = f.scratch;
+    *receiver = site.result;
+    f.code[call - 2] = previous;
+    replace(&mut f.module, site.caller, &f.code);
+    assert!(matches!(
+        private_scalar_step(&f.module, site.caller, call, site.producer),
+        Err(StepRefusal::SlotAlias(at)) if at.ordinal == call - 2
+    ));
+}
