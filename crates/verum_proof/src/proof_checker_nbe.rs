@@ -487,10 +487,24 @@ pub fn apply_induct(scrutinee: Value, motive: Value, cases: Vec<Value>) -> Value
                     for (field, argument) in fields.fields.iter().zip(args) {
                         result = apply_value(result, argument.clone());
                         if matches!(field, FieldValue::Recursive | FieldValue::RecursiveAt(_)) {
-                            result = apply_value(
-                                result,
-                                apply_induct(argument.clone(), motive.clone(), cases.clone()),
-                            );
+                            // A nested recursor often uses the predecessor but
+                            // discards its induction hypothesis. Forcing that
+                            // argument would traverse every discarded subtree.
+                            // Keep a slot for the unused binder so all captured
+                            // indices retain their meaning. The placeholder is
+                            // unreachable, even under dependent binders. A
+                            // stuck application still needs the actual IH.
+                            let hypothesis = match &result {
+                                Value::VLam { body, .. }
+                                    if !crate::proof_checker::contains_free_by(
+                                        &body.body, 0, &|index| index == 0,
+                                    ) =>
+                                {
+                                    Value::VNeutral(Neutral::NVar(body.env.len()))
+                                }
+                                _ => apply_induct(argument.clone(), motive.clone(), cases.clone()),
+                            };
+                            result = apply_value(result, hypothesis);
                         }
                     }
                     return result;
