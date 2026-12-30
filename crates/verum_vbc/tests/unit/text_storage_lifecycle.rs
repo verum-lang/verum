@@ -342,3 +342,157 @@ fn reserved_append_validates_both_borrows_before_publishing_any_byte() {
     original.destroy(&mut vm.state).unwrap();
     TextStorage::checked(&vm.state, destination).unwrap().destroy(&mut vm.state).unwrap();
 }
+
+#[test]
+fn split_preserves_checked_bytes_and_allocates_only_the_exact_result() {
+    let mut vm = vm();
+    // A storage receipt does not authenticate UTF-8. Neither operand may
+    // be lossily transcoded or unchecked-cast to str by the searcher.
+    let source = owned(&mut vm, b"\xfe\0\xff\xfe\xff\xfe\xfe\0", 8);
+    let sep = owned(&mut vm, b"\xff\xfe", 2);
+    let before = vm.state.heap.stats().total_allocs;
+    let result = split_checked(&mut vm.state, source, sep).unwrap();
+    // Two non-small segments, one inline empty string, list and backing.
+    assert_eq!(vm.state.heap.stats().total_allocs - before, 4);
+    let object = |v: Value| {
+        let header = vm.state.heap.get_live_header(v.as_ptr::<u8>().addr()).unwrap();
+        // SAFETY: exact membership in this heap was checked above.
+        unsafe { heap::Object::from_raw(header.as_ptr()) }.unwrap()
+    };
+    let list = object(result);
+    assert_eq!(list.type_id(), TypeId::LIST);
+    assert_eq!(list.size() as usize, 3 * size_of::<Value>());
+    // SAFETY: the checked list has three initialized Value slots.
+    let [len, cap, storage] = unsafe { list.data_ptr().cast::<[Value; 3]>().read() };
+    assert_eq!(len.try_as_i64(), Some(3));
+    assert_eq!(cap, len);
+    let backing = object(storage);
+    assert!(backing.header().has_unit_slots());
+    assert_eq!(backing.size() as usize, 3 * size_of::<Value>());
+    // SAFETY: the exact UNIT backing has three initialized Value slots.
+    let fields = unsafe { backing.data_ptr().cast::<[Value; 3]>().read() };
+    assert_ne!(fields[0], fields[2]);
+    for (field, expected) in fields.into_iter().zip([b"\xfe\0".as_slice(), b"", b"\xfe\0"]) {
+        let value = CheckedTextBytes::resolve(&vm.state, field).unwrap();
+        assert_eq!(value.as_slice(), expected);
+    }
+}
+
+#[test]
+fn split_cursor_resumes_without_losing_empty_fields_or_overlapping_matches() {
+    let mut vm = vm();
+    for delimiter in ["/", "αβ", "aa"] {
+        let sep = vm.alloc_string(delimiter).unwrap();
+        for count in [0, 1, 7, 8, 9, 16, 513] {
+            let input = format!("{}a", delimiter.repeat(count));
+            let source = vm.alloc_string(&input).unwrap();
+            let result = split_checked(&mut vm.state, source, sep).unwrap();
+            let fields = vm.state.list_elements(result).unwrap();
+            assert_eq!(fields.len(), count + 1);
+            for (field, expected) in fields.into_iter().zip(input.split(delimiter)) {
+                assert_eq!(vm.read_text(field).as_deref(), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_long_common_prefix_includes_the_last_possible_match() {
+    let mut vm = vm();
+    let prefix = "a".repeat(4096);
+    let sep = vm.alloc_string(&format!("{}b", "a".repeat(512))).unwrap();
+    let no_match = vm.alloc_string(&prefix).unwrap();
+    let match_at_end = vm.alloc_string(&format!("{prefix}b")).unwrap();
+    for (input, count, size) in [(no_match, 1, 4096), (match_at_end, 2, 3584)] {
+        let value = split_checked(&mut vm.state, input, sep).unwrap();
+        let fields = vm.state.list_elements(value).unwrap();
+        assert_eq!(fields.len(), count);
+        assert_eq!(vm.read_text(fields[0]).as_deref(), Some(&prefix[..size]));
+        if count == 2 {
+            assert_eq!(vm.read_text(fields[1]).as_deref(), Some(""));
+        }
+    }
+}
+
+#[test]
+fn split_failed_allocation_retires_only_the_unpublished_prefix() {
+    fn fail(state: &mut InterpreterState, value: Value, stop: usize) -> InterpreterResult<()> {
+        let source = CheckedTextBytes::resolve(state, value)?;
+        let mut out = SplitOutput::new(state, 5)?;
+        for (start, end) in [(0, 7), (7, 8), (8, 10), (10, 10)].into_iter().take(stop) {
+            out.push(&source, start, end)?;
+        }
+        // Force a real allocator refusal without exhausting host memory.
+        // Propagate it with the prefix still pending, as on a failed push.
+        out.state.heap.alloc(TypeId::TEXT, heap::MAX_ALLOCATION_SIZE + 1)?;
+        unreachable!("oversized allocations must fail")
+    }
+
+    let mut vm = vm();
+    let src = owned(&mut vm, b"1234567a\0b", 16);
+    let live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    for (stop, expected) in [2, 3, 3, 4, 4].into_iter().enumerate() {
+        let before = vm.state.heap.stats().clone();
+        let error = fail(&mut vm.state, src, stop).unwrap_err();
+        assert!(matches!(error, InterpreterError::OutOfMemory { .. }));
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, expected);
+        assert_eq!(after.total_frees - before.total_frees, expected);
+        assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), live);
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), 1);
+        assert_storage(&vm, src, b"1234567a\0b", 16);
+    }
+    let source = CheckedTextBytes::resolve(&vm.state, src).unwrap();
+    let mut out = SplitOutput::new(&mut vm.state, 2).unwrap();
+    out.push(&source, 0, 7).unwrap();
+    assert!(out.publish().is_err());
+    assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), live);
+    assert_storage(&vm, src, b"1234567a\0b", 16);
+}
+
+#[test]
+fn split_refuses_revoked_or_stale_input_before_any_allocation() {
+    use super::super::cbgr_helpers::encode_cbgr_ref;
+    let mut vm = vm();
+    vm.state.config.cbgr_enabled = true;
+    let value = owned(&mut vm, b"prefix/field", 16);
+    let sep = Value::from_small_string("/").unwrap();
+    let slot = vm.state.registers.push_frame(1);
+    vm.state.registers.set_absolute(slot, value);
+    let stale = encode_cbgr_ref(slot, vm.state.registers.get_generation(slot));
+    vm.state.registers.bump_generation(slot);
+    let storage = TextStorage::checked(&vm.state, value).unwrap();
+    let before = vm.state.heap.stats().total_allocs;
+    assert!(split_checked(&mut vm.state, stale, sep).is_err());
+    assert!(split_checked(&mut vm.state, sep, stale).is_err());
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(
+        &mut vm.state, storage.data as i64,
+    ).is_some());
+    assert!(split_checked(&mut vm.state, value, sep).is_err());
+    assert!(split_checked(&mut vm.state, sep, value).is_err());
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
+fn revoked_empty_text_cannot_supply_an_operand_but_can_still_be_released() {
+    let mut vm = vm();
+    let sep = Value::from_small_string("/").unwrap();
+    for capacity in [0, 16] {
+        let value = owned(&mut vm, b"", capacity);
+        let storage = TextStorage::checked(&vm.state, value).unwrap();
+        assert!(!storage.data.is_null());
+        assert_eq!(fxhash_checked(&vm.state, value).unwrap(), 0);
+        assert!(super::super::ffi_extended::cbgr_user_invalidate(
+            &mut vm.state, storage.data as i64,
+        ).is_some());
+        let before = vm.state.heap.stats().total_allocs;
+        assert!(fxhash_checked(&vm.state, value).is_err());
+        assert!(split_checked(&mut vm.state, value, sep).is_err());
+        assert!(split_checked(&mut vm.state, sep, value).is_err());
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+        storage.release_contents(&mut vm.state).unwrap();
+        assert_eq!(fxhash_checked(&vm.state, value).unwrap(), 0);
+        TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
+    }
+}

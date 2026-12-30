@@ -6,6 +6,9 @@ use super::super::super::{
 };
 use crate::{types::TypeId, value::{Capabilities, Value}};
 
+use std::mem::size_of;
+use verum_common::Maybe;
+
 fn invalid(message: &str) -> InterpreterError {
     InterpreterError::InvalidOperand { message: message.into() }
 }
@@ -187,7 +190,7 @@ pub(super) fn append_reserved(
 }
 
 /// Validated read-only byte view over a live Text value (SmallString or heap).
-/// Never exposes a guest pointer and holds no borrow across allocation.
+/// Never exposes a guest pointer. Only non-moving allocations may intervene.
 enum CheckedTextBytes {
     Small(crate::value::SmallString),
     Heap { ptr: *const u8, len: usize },
@@ -415,69 +418,135 @@ pub(super) fn split_checked(
     let sep = CheckedTextBytes::resolve(state, sep_val)?;
     let haystack = source.as_slice();
     let needle = sep.as_slice();
-    let hlen = haystack.len();
-    let nlen = needle.len();
+    // Text promises UTF-8 at the language boundary, but storage receipts
+    // certify byte extents and permissions only. Keep the byte semantics
+    // even for raw VM producers. Empty separators never split in Verum.
+    if needle.is_empty() || needle.len() > haystack.len() {
+        let mut out = SplitOutput::new(state, 1)?;
+        out.push(&source, 0, haystack.len())?;
+        return out.publish();
+    }
+    if let [byte] = needle {
+        return split_matches(state, &source, 1, memchr::memchr_iter(*byte, haystack));
+    }
+    split_matches(state, &source, needle.len(), memchr::memmem::find_iter(haystack, needle))
+}
 
-    // Collect exact `(start, end)` byte ranges before allocating any VM objects.
-    // Inline stack capacity of 16 covers nearly all path/line splits without Rust heap traffic.
-    let mut spans: smallvec::SmallVec<[(usize, usize); 16]> = smallvec::SmallVec::new();
-    if nlen == 0 || nlen > hlen {
-        spans.push((0, hlen));
-    } else if nlen == 1 {
-        let delim = needle[0];
-        let mut start = 0usize;
-        for (i, &b) in haystack.iter().enumerate() {
-            if b == delim {
-                spans.push((start, i));
-                start = i + 1;
-            }
+/// Preserve the first few offsets so short paths need a single scan.
+/// For long inputs count only the tail, then resume at the same cursor.
+/// Non-overlapping matches consume at least one byte each. Both work and
+/// result size are linear, and scratch space is independent of field count.
+fn split_matches(
+    state: &mut InterpreterState,
+    source: &CheckedTextBytes,
+    width: usize,
+    mut matches: impl Iterator<Item = usize> + Clone,
+) -> InterpreterResult<Value> {
+    let mut prefix = [0; 8];
+    let mut used = 0;
+    for pos in matches.by_ref().take(prefix.len()) {
+        prefix[used] = pos;
+        used += 1;
+    }
+    let remaining = if used == prefix.len() { matches.clone().count() } else { 0 };
+    let mut out = SplitOutput::new(state, used + remaining + 1)?;
+    let mut start = 0;
+    for &end in &prefix[..used] {
+        out.push(source, start, end)?;
+        start = end + width;
+    }
+    if remaining != 0 {
+        for end in matches {
+            out.push(source, start, end)?;
+            start = end + width;
         }
-        spans.push((start, hlen));
-    } else {
-        let first = needle[0];
-        let mut start = 0usize;
-        let mut pos = 0usize;
-        let last_start = hlen - nlen;
-        while pos <= last_start {
-            if haystack[pos] == first && haystack[pos..pos + nlen] == *needle {
-                spans.push((start, pos));
-                pos += nlen;
-                start = pos;
-            } else {
-                pos += 1;
-            }
+    }
+    out.push(source, start, source.as_slice().len())?;
+    out.publish()
+}
+
+/// Own the unpublished prefix, including its backing and list descriptor.
+/// Only push may populate a slot, and each non-inline value it writes is
+/// a distinct alloc_text allocation with its bytes in the same object.
+/// No borrowed input, bridge allocation or prior list is ever retired here.
+struct SplitOutput<'a> {
+    state: &'a mut InterpreterState,
+    backing: Maybe<heap::Object>,
+    list: Maybe<heap::Object>,
+    initialized: usize,
+}
+
+impl<'a> SplitOutput<'a> {
+    fn new(state: &'a mut InterpreterState, count: usize) -> InterpreterResult<Self> {
+        let backing = state.heap.alloc_array(TypeId::UNIT, count)?;
+        state.record_allocation();
+        let mut out = Self { state, backing: Some(backing), list: None, initialized: 0 };
+        out.list = Some(out.state.heap.alloc(TypeId::LIST, 3 * size_of::<Value>())?);
+        out.state.record_allocation();
+        Ok(out)
+    }
+
+    fn push(&mut self, source: &CheckedTextBytes, start: usize, end: usize) -> InterpreterResult<()> {
+        let backing = self.backing.as_ref().expect("unpublished split");
+        if self.initialized >= backing.size() as usize / size_of::<Value>()
+            || start > end || end > source.as_slice().len()
+        {
+            return Err(invalid("Text split exceeded its checked extent"));
         }
-        spans.push((start, hlen));
+        // The validated source remains live. Allocation neither calls guest
+        // code nor moves existing objects in this heap.
+        let text = materialize_text_subslice(self.state, source, start, end)?;
+        // SAFETY: the exact slot array is exclusive and the next index fits.
+        unsafe { backing.data_ptr().cast::<Value>().add(self.initialized).write(text) };
+        self.initialized += 1;
+        Ok(())
     }
 
-    let count = spans.len();
-    let backing = state.heap.alloc_array(TypeId::UNIT, count)?;
-    state.record_allocation();
-    let backing_ptr = backing.as_ptr().cast::<u8>();
-    let list_obj = state
-        .heap
-        .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
-    state.record_allocation();
-
-    // Materialize each segment into the exact backing buffer. Note: the VM heap
-    // is non-moving and allocations do not trigger collection, so `source`
-    // remains valid for the entire loop.
-    // SAFETY: `backing` has capacity `count * size_of::<Value>()`.
-    let slots = unsafe { backing_ptr.add(heap::OBJECT_HEADER_SIZE).cast::<Value>() };
-    for (idx, &(s, e)) in spans.iter().enumerate() {
-        let elem = materialize_text_subslice(state, &source, s, e)?;
-        // SAFETY: `idx < count` verified by loop bounds over `spans`.
-        unsafe { slots.add(idx).write(elem) };
+    fn publish(mut self) -> InterpreterResult<Value> {
+        let backing = self.backing.as_ref().expect("unpublished split");
+        let list = self.list.as_ref().expect("allocated split descriptor");
+        if self.initialized != backing.size() as usize / size_of::<Value>() {
+            return Err(invalid("Text split did not fill its checked extent"));
+        }
+        let count = Value::from_i64(self.initialized as i64);
+        // SAFETY: all slots are initialized and this fresh descriptor
+        // has exactly three fields. No guest code runs before transfer.
+        unsafe {
+            let fields = list.data_ptr().cast::<Value>();
+            fields.write(count);
+            fields.add(1).write(count);
+            fields.add(2).write(Value::from_ptr(backing.as_ptr()));
+        }
+        let value = Value::from_ptr(list.as_ptr());
+        self.backing = None;
+        self.list = None;
+        Ok(value)
     }
+}
 
-    // SAFETY: `list_obj` has 3 `Value` fields: `[len, cap, backing_ptr]`.
-    unsafe {
-        let fields = list_obj.data_ptr().cast::<Value>();
-        fields.write(Value::from_i64(count as i64));
-        fields.add(1).write(Value::from_i64(count as i64));
-        fields.add(2).write(Value::from_ptr(backing_ptr));
+impl Drop for SplitOutput<'_> {
+    fn drop(&mut self) {
+        let Some(backing) = self.backing.take() else { return };
+        // SAFETY: only push initialized this prefix. Its non-small strings
+        // are distinct, unpublished TEXT_INLINE records allocated by this
+        // heap. No through-reference writes or user calls can intervene.
+        unsafe {
+            let slots = backing.data_ptr().cast::<Value>();
+            for index in (0..self.initialized).rev() {
+                let text = slots.add(index).read();
+                if !text.is_small_string() {
+                    let header = self.state.heap.get_live_header(text.as_ptr::<u8>().addr())
+                        .expect("live split field");
+                    let object = heap::Object::from_raw(header.as_ptr()).expect("split field");
+                    self.state.heap.free(object);
+                }
+            }
+            if let Some(list) = self.list.take() {
+                self.state.heap.free(list);
+            }
+            self.state.heap.free(backing);
+        }
     }
-    Ok(Value::from_ptr(list_obj.as_ptr().cast::<u8>()))
 }
 
 /// Compute canonical FxHash (seed 0) directly over a checked borrowed `Text`
@@ -626,7 +695,11 @@ impl TextStorage {
         self.validate_release(state)?;
         let header = self.object.header();
         require(header.capabilities, Capabilities::READ)?;
-        if !self.inline && self.len != 0 {
+        // An owned allocation still contains its terminator when len and
+        // capacity are both zero. Its release receipt survives revocation.
+        let has_owner = !self.data.is_null()
+            && header.flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER);
+        if !self.inline && (self.len != 0 || has_owner) {
             if let Some((base, _)) = super::cbgr::bridge_extent(state, self.data.addr()) {
                 check_bridge_access(state, base, Capabilities::READ)?;
             } else {

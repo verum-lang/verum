@@ -5229,6 +5229,7 @@ dependencies = [
  "libffi",
  "libloading 0.9.1",
  "lz4_flex",
+ "memchr",
  "metal",
  "objc",
  "parking_lot 0.13.0",
