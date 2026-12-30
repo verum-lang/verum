@@ -410,3 +410,350 @@ mod cache_entries {
         assert_eq!(compact(&module).module().entry_main(), tie);
     }
 }
+
+#[test]
+fn live_type_pruning_drops_dead_nominal_methods_and_preserves_live_methods_and_deref() {
+    use verum_vbc::module::ParamDescriptor;
+
+    let mut module = VbcModule::new("live_type_prune".to_string());
+    let self_sid = module.intern_string("self");
+    let live_tid = add_dummy_type(&mut module, "LiveBox");
+    let dead_tid = add_dummy_type(&mut module, "DeadBox");
+
+    // 10 dead nominal types with competing `.compute` and `.deref` methods.
+    for i in 0..10 {
+        let tid = add_dummy_type(&mut module, &format!("UnusedType{i}"));
+        let fid = add_fn(
+            &mut module,
+            &format!("core.unused.UnusedType{i}.compute"),
+            2,
+            &[
+                Instruction::LoadI { dst: Reg(0), value: i },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+        module.functions[fid.0 as usize].parent_type = Some(tid);
+        module.functions[fid.0 as usize].params.push(ParamDescriptor {
+            name: self_sid,
+            type_ref: TypeRef::Concrete(tid),
+            ..Default::default()
+        });
+    }
+
+    // DeadBox.compute + DeadBox.deref must be pruned because DeadBox is never live.
+    let dead_compute = add_fn(
+        &mut module,
+        "app.DeadBox.compute",
+        2,
+        &[
+            Instruction::LoadI { dst: Reg(0), value: -1 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    module.functions[dead_compute.0 as usize].parent_type = Some(dead_tid);
+    module.functions[dead_compute.0 as usize].params.push(ParamDescriptor {
+        name: self_sid,
+        type_ref: TypeRef::Concrete(dead_tid),
+        ..Default::default()
+    });
+    let dead_deref = add_fn(
+        &mut module,
+        "app.DeadBox.deref",
+        2,
+        &[Instruction::Ret { value: Reg(0) }],
+    );
+    module.functions[dead_deref.0 as usize].parent_type = Some(dead_tid);
+    module.functions[dead_deref.0 as usize].params.push(ParamDescriptor {
+        name: self_sid,
+        type_ref: TypeRef::Concrete(dead_tid),
+        ..Default::default()
+    });
+
+    // LiveBox.compute + LiveBox.deref must BOTH survive because LiveBox is constructed.
+    let live_compute = add_fn(
+        &mut module,
+        "app.LiveBox.compute",
+        2,
+        &[
+            Instruction::LoadI { dst: Reg(0), value: 77 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    module.functions[live_compute.0 as usize].parent_type = Some(live_tid);
+    module.functions[live_compute.0 as usize].params.push(ParamDescriptor {
+        name: self_sid,
+        type_ref: TypeRef::Concrete(live_tid),
+        ..Default::default()
+    });
+    let live_deref = add_fn(
+        &mut module,
+        "app.LiveBox.deref",
+        2,
+        &[Instruction::Ret { value: Reg(0) }],
+    );
+    module.functions[live_deref.0 as usize].parent_type = Some(live_tid);
+    module.functions[live_deref.0 as usize].params.push(ParamDescriptor {
+        name: self_sid,
+        type_ref: TypeRef::Concrete(live_tid),
+        ..Default::default()
+    });
+
+    let compute_sid = module.intern_string("compute");
+    add_fn(
+        &mut module,
+        "main",
+        4,
+        &[
+            Instruction::New {
+                dst: Reg(1),
+                type_id: live_tid.0,
+                field_count: 0,
+            },
+            Instruction::CallM {
+                dst: Reg(0),
+                receiver: Reg(1),
+                method_id: compute_sid.0,
+                args: RegRange {
+                    start: Reg(2),
+                    count: 0,
+                },
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let module = finalize(&module);
+    let (mut pruned, stats) =
+        prune_for_interpreter_cache_with_stats(&module, 4).expect("should prune dead nominal methods");
+    assert_eq!(stats.functions_after, 3, "only main + LiveBox.compute + LiveBox.deref survive");
+    assert_eq!(stats.types_after, 1, "only LiveBox survives");
+    assert!(pruned.find_function_by_name("app.LiveBox.compute").is_some());
+    assert!(pruned.find_function_by_name("app.LiveBox.deref").is_some());
+    assert!(pruned.find_function_by_name("app.DeadBox.compute").is_none());
+    assert!(pruned.find_function_by_name("app.DeadBox.deref").is_none());
+
+    let bytes = serialize_interpreter_cache(&mut pruned).expect("serialize VEX1");
+    let mut image = InterpreterImage::decode_cache(&bytes).expect("strict decode_cache");
+    image.prepare_dispatch();
+    let main_id = image.module().find_function_by_name("main").unwrap();
+    let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+    assert_eq!(vm.execute_function(main_id).unwrap().as_i64(), 77);
+}
+
+#[test]
+fn compacts_string_table_and_constant_pool_while_preserving_execution() {
+    use verum_vbc::module::Constant;
+
+    let mut module = VbcModule::new("string_const_compact".to_string());
+    // Seed 30 dead functions each referencing a unique dead string constant.
+    for i in 0..30 {
+        let s = module.intern_string(&format!("very_long_dead_stdlib_payload_string_{i:04}"));
+        let cid = module.add_constant(Constant::String(s));
+        add_fn(
+            &mut module,
+            &format!("dead_mod.dead_fn_{i}"),
+            2,
+            &[
+                Instruction::LoadK {
+                    dst: Reg(0),
+                    const_id: cid.0,
+                },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+    }
+    let live_c = module.add_constant(Constant::Int(123456789));
+    let live_str = module.intern_string("live_const_str");
+    let live_str_c = module.add_constant(Constant::String(live_str));
+    add_fn(
+        &mut module,
+        "main",
+        3,
+        &[
+            Instruction::LoadK {
+                dst: Reg(1),
+                const_id: live_str_c.0,
+            },
+            Instruction::LoadK {
+                dst: Reg(0),
+                const_id: live_c.0,
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let module = finalize(&module);
+    let strings_before = module.strings.len();
+    let consts_before = module.constants.len();
+    let (mut pruned, stats) =
+        prune_for_interpreter_cache_with_stats(&module, 4).expect("should prune dead strings & consts");
+    assert_eq!(stats.functions_after, 1);
+    assert!(
+        pruned.strings.len() * 3 < strings_before,
+        "expected string pool compaction: {} -> {}",
+        strings_before,
+        pruned.strings.len()
+    );
+    assert_eq!(pruned.constants.len(), 2, "only the two live constants survive (was {consts_before})");
+
+    let bytes = serialize_interpreter_cache(&mut pruned).expect("serialize VEX1");
+    let mut image = InterpreterImage::decode_cache(&bytes).expect("strict decode_cache");
+    image.prepare_dispatch();
+    let main_id = image.module().find_function_by_name("main").unwrap();
+    let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+    assert_eq!(vm.execute_function(main_id).unwrap().as_i64(), 123456789);
+}
+
+#[test]
+fn demand_gates_pure_static_ctors_and_retains_live_and_side_effecting_ctors() {
+    let mut module = VbcModule::new("ctor_demand".to_string());
+    // 10 dead pure static-slot ctors for unread slots 10..20.
+    for slot in 10u16..20 {
+        let ctor = add_fn(
+            &mut module,
+            &format!("__tls_init_DEAD_{slot}"),
+            2,
+            &[
+                Instruction::LoadI { dst: Reg(0), value: i64::from(slot) },
+                Instruction::ProgramStaticSet { slot, value: Reg(0) },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+        module.global_ctors.push((ctor, 0));
+    }
+    // Live pure static-slot ctor for slot 3 (read by `main`).
+    let live_ctor = add_fn(
+        &mut module,
+        "__tls_init_LIVE_3",
+        2,
+        &[
+            Instruction::LoadI { dst: Reg(0), value: 42 },
+            Instruction::ProgramStaticSet { slot: 3, value: Reg(0) },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    module.global_ctors.push((live_ctor, 0));
+
+    // Negative control: side-effecting ctor (user Assert not guarding TypeResource)
+    // MUST be retained unconditionally even though its slot 99 is never read.
+    let assert_msg = module.intern_string("ctor side-effect check");
+    let side_effect_ctor = add_fn(
+        &mut module,
+        "user_side_effect_ctor",
+        2,
+        &[
+            Instruction::LoadTrue { dst: Reg(0) },
+            Instruction::Assert { cond: Reg(0), message_id: assert_msg.0 },
+            Instruction::LoadI { dst: Reg(1), value: 99 },
+            Instruction::ProgramStaticSet { slot: 99, value: Reg(1) },
+            Instruction::Ret { value: Reg(1) },
+        ],
+    );
+    module.global_ctors.push((side_effect_ctor, 0));
+
+    add_fn(
+        &mut module,
+        "main",
+        2,
+        &[
+            Instruction::ProgramStaticGet { dst: Reg(0), slot: 3 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let module = finalize(&module);
+    let (mut pruned, stats) =
+        prune_for_interpreter_cache_with_stats(&module, 4).expect("should prune unread pure ctors");
+    assert_eq!(stats.functions_after, 3, "only main + live_ctor + side_effect_ctor survive");
+    assert_eq!(pruned.global_ctors.len(), 2, "live ctor and side-effect ctor stay in global_ctors");
+    assert!(pruned.find_function_by_name("__tls_init_LIVE_3").is_some());
+    assert!(pruned.find_function_by_name("user_side_effect_ctor").is_some());
+    assert!(pruned.find_function_by_name("__tls_init_DEAD_10").is_none());
+
+    let bytes = serialize_interpreter_cache(&mut pruned).expect("serialize VEX1");
+    let mut image = InterpreterImage::decode_cache(&bytes).expect("strict decode_cache");
+    image.prepare_dispatch();
+    let main_id = image.module().find_function_by_name("main").unwrap();
+    let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+    vm.run_global_ctors().unwrap();
+    assert_eq!(vm.execute_function(main_id).unwrap().as_i64(), 42);
+}
+
+#[test]
+fn retains_structural_context_only_when_referenced() {
+    use verum_ast::{FileId, ItemKind};
+    use verum_common::Heap;
+    use verum_ast::method_dispatch::MethodDispatch;
+    use verum_vbc::types::VariantDescriptor;
+
+    let parsed = verum_fast_parser::FastParser::new()
+        .parse_module_str("fn ping() -> Int;", FileId::new(0))
+        .expect("parse protocol operation");
+    let ItemKind::Function(method) = parsed.items.into_iter().next().unwrap().kind else {
+        panic!("expected function declaration");
+    };
+
+    let mut module = VbcModule::new("ctx_demand".to_string());
+    let mut add_ctx = |name: &str| -> (TypeId, verum_vbc::types::StringId) {
+        let id = TypeId(TypeId::FIRST_USER + module.types.len() as u32);
+        let name_sid = module.intern_string(name);
+        let mut td = TypeDescriptor {
+            id,
+            name: name_sid,
+            kind: TypeKind::Protocol,
+            ..Default::default()
+        };
+        td.variants.push(VariantDescriptor {
+            name: module.intern_string(method.name.as_str()),
+            method_dispatch: Some(MethodDispatch::from_declaration(&method)),
+            payload: Some(TypeRef::Function {
+                is_async: false,
+                params: Default::default(),
+                return_type: Heap::new(TypeRef::Concrete(TypeId::INT)),
+                contexts: Default::default(),
+            }),
+            ..Default::default()
+        });
+        td.structural_context_methods = Some(std::iter::once(method.clone()).collect());
+        module.types.push(td);
+        (id, name_sid)
+    };
+    let (unused_ctx, _) = add_ctx("UnusedCtx");
+    let (used_ctx, used_ctx_name) = add_ctx("UsedCtx");
+
+    for i in 0..8 {
+        add_fn(
+            &mut module,
+            &format!("dead_{i}"),
+            1,
+            &[
+                Instruction::LoadI { dst: Reg(0), value: i },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+    }
+    add_fn(
+        &mut module,
+        "main",
+        2,
+        &[
+            Instruction::CtxGet {
+                dst: Reg(1),
+                ctx_type: used_ctx_name.0,
+            },
+            Instruction::LoadI { dst: Reg(0), value: 7 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let module = finalize(&module);
+    let (mut pruned, stats) =
+        prune_for_interpreter_cache_with_stats(&module, 4).expect("should prune unused structural context");
+    assert_eq!(stats.functions_after, 1);
+    assert!(pruned.get_type(used_ctx).is_some(), "referenced structural context must survive");
+    assert!(pruned.get_type(unused_ctx).is_none(), "unreferenced structural context must be pruned");
+    let bytes = serialize_interpreter_cache(&mut pruned).expect("serialize VEX1");
+    let decoded = InterpreterImage::decode_cache(&bytes).expect("strict decode_cache");
+    assert!(decoded.module().get_type(used_ctx).is_some());
+    assert!(decoded.module().get_type(unused_ctx).is_none());
+}

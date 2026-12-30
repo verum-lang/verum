@@ -29,12 +29,14 @@
 //!   before returning the compacted module.
 
 use crate::bytecode::{RelocationLayout, decode_instruction, decode_relocatable};
-use crate::bytecode_remap::{IdRemap, rewrite_instruction_ids};
-use crate::instruction::{Instruction, MemSubOpcode};
+use crate::bytecode_remap::{IdRemap, rewrite_instruction_ids, rewrite_named_operands};
+use crate::instruction::{Instruction, MemSubOpcode, SystemSubOpcode};
 use crate::module::{
-    Constant, ContextIds, FunctionDescriptor, FunctionId, SourceMap, SourceMapEntry, VbcModule,
+    ConstId, Constant, ContextIds, FunctionDescriptor, FunctionId, SourceMap, SourceMapEntry,
+    StringTable, VbcModule,
 };
-use crate::types::{ProtocolId, TypeDescriptor, TypeId, TypeRef};
+use crate::types::{ProtocolId, StringId, TypeDescriptor, TypeId, TypeRef};
+use std::collections::VecDeque;
 use verum_common::{List, Map, OrderedMap, Set, Text};
 
 /// Minimum total function count before cache compaction is attempted.
@@ -57,17 +59,76 @@ pub struct CachePruneStats {
     pub bytecode_bytes_after: usize,
 }
 
-struct FunctionIdRemap<'a> {
-    old_to_new: &'a Map<u32, u32>,
+struct CompactRemap<'a> {
+    old_to_new_fn: &'a Map<u32, u32>,
+    old_to_new_const: &'a Map<u32, u32>,
 }
 
-impl IdRemap for FunctionIdRemap<'_> {
+impl IdRemap for CompactRemap<'_> {
     fn map_function(&self, src: FunctionId) -> FunctionId {
-        self.old_to_new
+        self.old_to_new_fn
             .get(&src.0)
             .copied()
             .map(FunctionId)
             .unwrap_or(src)
+    }
+
+    fn map_const(&self, src: ConstId) -> ConstId {
+        self.old_to_new_const
+            .get(&src.0)
+            .copied()
+            .map(ConstId)
+            .unwrap_or(src)
+    }
+}
+
+struct StringCompactor<'a> {
+    orig: &'a StringTable,
+    new_table: StringTable,
+    map: Map<u32, StringId>,
+}
+
+impl<'a> StringCompactor<'a> {
+    fn new(orig: &'a StringTable, module_name: &str) -> Self {
+        let mut new_table = StringTable::new();
+        if !module_name.is_empty() {
+            new_table.intern(module_name);
+        }
+        let mut map = Map::new();
+        map.insert(StringId::EMPTY.0, StringId::EMPTY);
+        Self {
+            orig,
+            new_table,
+            map,
+        }
+    }
+
+    fn map_strict(&mut self, src: StringId) -> Option<StringId> {
+        if src == StringId::EMPTY {
+            return Some(StringId::EMPTY);
+        }
+        if let Some(&dst) = self.map.get(&src.0) {
+            return Some(dst);
+        }
+        let s = self.orig.get(src)?;
+        let dst = self.new_table.intern(s);
+        self.map.insert(src.0, dst);
+        Some(dst)
+    }
+
+    fn map_opt_strict(&mut self, src: Option<StringId>) -> Option<Option<StringId>> {
+        match src {
+            None => Some(None),
+            Some(sid) => Some(Some(self.map_strict(sid)?)),
+        }
+    }
+
+    fn map_lenient(&mut self, src: StringId) -> StringId {
+        self.map_strict(src).unwrap_or(StringId::EMPTY)
+    }
+
+    fn finish(self) -> StringTable {
+        self.new_table
     }
 }
 
@@ -96,9 +157,13 @@ pub fn prune_for_interpreter_cache_with_stats(
     if module.functions.len() < min_functions {
         return None;
     }
-    // Bail out on precompiled specialization/variant tables that carry separate
-    // bytecode offsets into `module.bytecode`.
-    if !module.specializations.is_empty() || !module.function_variants.is_empty() {
+    // Bail out on precompiled specialization/variant tables or populated
+    // framework provenance tables that carry separate string/bytecode offsets.
+    if !module.specializations.is_empty()
+        || !module.function_variants.is_empty()
+        || !module.framework_provenance.citations.is_empty()
+        || !module.framework_provenance.translations.is_empty()
+    {
         return None;
     }
     // Require dense consecutive FunctionIds and zero func_id_base.
@@ -122,68 +187,86 @@ pub fn prune_for_interpreter_cache_with_stats(
     }
 
     let trace = std::env::var_os("VERUM_TRACE_CACHE_PRUNE").is_some();
-    // Round 1 conservative function reachability walk.
-    let mut reach = crate::reachability::analyze_with_roots(module, &entry_roots).ok()?;
-    if trace {
-        eprintln!(
-            "[cache_prune] entry_roots={} round1 reachable={}/{}",
-            entry_roots.len(),
-            reach.reachable_ids.len(),
-            module.functions.len()
-        );
-    }
-
-    // Scan the original wire once for dynamic access and explicit type roots.
-    let mut keep_types = initial_type_roots(module);
-    let Some(mut fact_wire_bodies) =
-        collect_body_facts(module, &reach.reachable_ids, &mut keep_types, true)
-    else {
+    // Closed-world live-type interpreter reachability walk (T6605).
+    // Preserves every dynamic dispatch edge reachable from live types while
+    // preventing generic/bare CallM sites from pulling methods of dead nominal
+    // types across unrelated stdlib modules.
+    let Some(mut walk) = ClosedWorldWalk::new(module, &entry_roots) else {
+        return None;
+    };
+    if !walk.drain_queue() {
         if trace {
             eprintln!("[cache_prune] bail: dynamic reflection or eval reachable");
         }
         return None;
-    };
-    close_type_descriptors(module, &mut keep_types);
-    let closed_type_count = keep_types.len();
+    }
+    if trace {
+        eprintln!(
+            "[cache_prune] entry_roots={} round1 reachable={}/{} live_types={}/{} ctors_deferred_left={} live_slots={} all_static_live={}",
+            entry_roots.len(),
+            walk.reachable_ids.len(),
+            module.functions.len(),
+            walk.keep_types.len(),
+            module.types.len(),
+            walk.deferred_static_ctors.len(),
+            walk.live_static_slots.len(),
+            walk.all_static_slots_live,
+        );
+    }
+
+    // Retain Alias/Sum/source_declaration types required by `NominalPureOutputs`
+    // for pure `source_signature`s already reached in Round 1 so any lifecycle
+    // hooks they carry are scanned in Round 2 below rather than discovered late.
+    let mut pure_sig_types: Set<TypeId> = Set::new();
+    collect_pure_signature_types(module, &walk.reachable_ids, &mut pure_sig_types);
+    for tid in pure_sig_types {
+        walk.mark_type_live(tid);
+    }
+    if !walk.drain_queue() {
+        if trace {
+            eprintln!("[cache_prune] bail: dynamic reflection or eval reachable via pure-signature type");
+        }
+        return None;
+    }
 
     // Expand lifecycle roots once. The final type pass below requires every
     // retained hook to have been covered by this execution graph.
-    let mut extra_closure_roots = entry_roots;
-    let mut extra_added = false;
+    let mut hook_roots: Vec<u32> = Vec::new();
     for td in &module.types {
-        if !keep_types.contains(&td.id) {
+        if !walk.keep_types.contains(&td.id) {
             continue;
         }
         for hook in [td.drop_fn, td.clone_fn].into_iter().flatten() {
             if hook != u32::MAX
                 && (hook as usize) < module.functions.len()
-                && !reach.reachable_ids.contains(&hook)
+                && !walk.reachable_ids.contains(&hook)
             {
-                extra_closure_roots.push(hook);
-                extra_added = true;
+                hook_roots.push(hook);
             }
         }
     }
-    if extra_added {
-        let expanded = crate::reachability::analyze_with_roots(module, &extra_closure_roots).ok()?;
-        // Reuse the closed seeds only for a monotone extension of the same image.
-        if !reach.reachable_ids.is_subset(&expanded.reachable_ids) {
+    if !hook_roots.is_empty() {
+        for hook in hook_roots {
+            walk.enqueue_func(hook);
+        }
+        if !walk.drain_queue() {
+            if trace {
+                eprintln!("[cache_prune] bail: dynamic reflection or eval reachable via lifecycle hook");
+            }
             return None;
         }
-        fact_wire_bodies += collect_body_facts(
-            module,
-            expanded.reachable_ids.difference(&reach.reachable_ids),
-            &mut keep_types,
-            true,
-        )?;
-        reach = expanded;
     }
+
+    let reachable_ids = walk.reachable_ids;
+    let mut keep_types = walk.keep_types;
+    let mut fact_wire_bodies = walk.fact_wire_bodies;
+    let closed_type_count = keep_types.len();
 
     // Close kept functions over lexical parent chains (`callable_identity` requires
     // every ancestor of a retained callable to survive in the same module).
     let mut keep_funcs: Set<u32> = Set::new();
-    let mut work: Vec<u32> = Vec::with_capacity(reach.reachable_ids.len());
-    for &fid in &reach.reachable_ids {
+    let mut work: Vec<u32> = Vec::with_capacity(reachable_ids.len());
+    for &fid in &reachable_ids {
         if (fid as usize) < module.functions.len() && keep_funcs.insert(fid) {
             work.push(fid);
         }
@@ -212,7 +295,7 @@ pub fn prune_for_interpreter_cache_with_stats(
     // Parent-only declarations supply type roots but are not execution roots.
     fact_wire_bodies += collect_body_facts(
         module,
-        keep_funcs.iter().filter(|id| !reach.reachable_ids.contains(*id)),
+        keep_funcs.iter().filter(|id| !reachable_ids.contains(*id)),
         &mut keep_types,
         false,
     )?;
@@ -229,7 +312,13 @@ pub fn prune_for_interpreter_cache_with_stats(
         keep_funcs.iter().filter(|&&id| module.functions[id as usize].bytecode_length != 0).count(),
     );
     if trace {
-        eprintln!("[cache_prune] fact_wire_bodies={fact_wire_bodies}");
+        eprintln!(
+            "[cache_prune] final funcs={}/{} types={}/{} fact_wire_bodies={fact_wire_bodies}",
+            keep_funcs.len(),
+            module.functions.len(),
+            keep_types.len(),
+            module.types.len(),
+        );
     }
 
     // Deterministic ascending order for dense FunctionId reassignment `0..K`.
@@ -239,13 +328,92 @@ pub fn prune_for_interpreter_cache_with_stats(
     for (new_idx, &old_fid) in kept_fids.iter().enumerate() {
         old_to_new.insert(old_fid, new_idx as u32);
     }
-    let remap = FunctionIdRemap {
-        old_to_new: &old_to_new,
+
+    // Compact `StringTable` and `constants` alongside `functions` and `types`
+    // so cached `VEX1` images do not retain tens of thousands of dead stdlib
+    // strings and constant entries.
+    let mut str_compactor = StringCompactor::new(&module.strings, &module.name);
+    let mut old_to_new_const: Map<u32, u32> = Map::new();
+    let mut new_constants: Vec<Constant> = Vec::new();
+    let intern_const = |old_cid: ConstId,
+                            old_to_new_const: &mut Map<u32, u32>,
+                            new_constants: &mut Vec<Constant>,
+                            str_compactor: &mut StringCompactor<'_>|
+     -> Option<ConstId> {
+        let mut stack: Vec<u32> = vec![old_cid.0];
+        let mut order: Vec<u32> = Vec::new();
+        let mut visiting: Set<u32> = Set::new();
+        while let Some(cid) = stack.pop() {
+            if old_to_new_const.contains_key(&cid) {
+                continue;
+            }
+            if !visiting.insert(cid) {
+                continue;
+            }
+            let c = module.constants.get(cid as usize)?;
+            order.push(cid);
+            if let Constant::Array(elems) = c {
+                for e in elems {
+                    if !old_to_new_const.contains_key(&e.0) {
+                        stack.push(e.0);
+                    }
+                }
+            }
+        }
+        // Assign IDs for newly discovered constants in reverse post-order so
+        // nested `Constant::Array` elements are mapped before their parent.
+        for &cid in order.iter().rev() {
+            if old_to_new_const.contains_key(&cid) {
+                continue;
+            }
+            let new_idx = u32::try_from(new_constants.len()).ok()?;
+            old_to_new_const.insert(cid, new_idx);
+            let mapped = match module.constants.get(cid as usize)? {
+                Constant::Int(v) => Constant::Int(*v),
+                Constant::Int128 { raw, signed } => Constant::Int128 {
+                    raw: *raw,
+                    signed: *signed,
+                },
+                Constant::Float(v) => Constant::Float(*v),
+                Constant::String(sid) => Constant::String(str_compactor.map_lenient(*sid)),
+                Constant::Type(tr) => Constant::Type(tr.clone()),
+                Constant::Function(fid) => Constant::Function(
+                    old_to_new
+                        .get(&fid.0)
+                        .copied()
+                        .map(FunctionId)
+                        .unwrap_or(*fid),
+                ),
+                Constant::Protocol(pid) => Constant::Protocol(*pid),
+                Constant::Array(elems) => {
+                    let mut mapped_elems = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        mapped_elems.push(ConstId(*old_to_new_const.get(&e.0)?));
+                    }
+                    Constant::Array(mapped_elems)
+                }
+                Constant::Bytes(b) => Constant::Bytes(b.clone()),
+            };
+            new_constants.push(mapped);
+        }
+        old_to_new_const.get(&old_cid.0).copied().map(ConstId)
     };
 
-    // Re-encode kept function bodies, update `ValueUsePlan::body_hash`, and
-    // track exact instruction-boundary byte maps for `SourceMap` relocation.
-    let mut new_bytecode: Vec<u8> = Vec::with_capacity(module.bytecode.len() / 4);
+    // Preserve any `Constant::Function` entries (already seeded as roots).
+    for (cid, c) in module.constants.iter().enumerate() {
+        if matches!(c, Constant::Function(_)) {
+            intern_const(
+                ConstId(cid as u32),
+                &mut old_to_new_const,
+                &mut new_constants,
+                &mut str_compactor,
+            )?;
+        }
+    }
+
+    // Re-encode kept function bodies, update `ValueUsePlan::body_hash`, compact
+    // `StringId`/`ConstId` operands, and track instruction offsets for `SourceMap`.
+    let mut new_bytecode: Vec<u8> = Vec::with_capacity(module.bytecode.len() / 8);
     let mut new_functions: List<FunctionDescriptor> = List::with_capacity(kept_fids.len());
     let mut referenced_ext_fids: Set<u32> = Set::new();
     let mut layout = RelocationLayout::default();
@@ -256,10 +424,36 @@ pub fn prune_for_interpreter_cache_with_stats(
         let mut desc = module.functions[old_fid as usize].clone();
         desc.id = FunctionId(new_idx as u32);
         desc.instructions = None;
-        if let Some(identity) = &mut desc.declaration_identity
-            && let Some(parent) = identity.lexical_parent
-        {
-            identity.lexical_parent = Some(FunctionId(*old_to_new.get(&parent.0)?));
+        desc.name = str_compactor.map_lenient(desc.name);
+        desc.origin_module = str_compactor.map_opt_strict(desc.origin_module)?;
+        desc.intrinsic_name = str_compactor.map_opt_strict(desc.intrinsic_name)?;
+        desc.return_type_name = desc
+            .return_type_name
+            .map(|sid| str_compactor.map_lenient(sid));
+        if let Some(identity) = &mut desc.declaration_identity {
+            identity.source_name = str_compactor.map_strict(identity.source_name)?;
+            if let Some(parent) = identity.lexical_parent {
+                identity.lexical_parent = Some(FunctionId(*old_to_new.get(&parent.0)?));
+            }
+        }
+        for tp in &mut desc.type_params {
+            tp.name = str_compactor.map_lenient(tp.name);
+        }
+        for p in &mut desc.params {
+            p.name = str_compactor.map_lenient(p.name);
+            p.type_name = str_compactor.map_lenient(p.type_name);
+            if let Some(def_cid) = p.default {
+                p.default = Some(intern_const(
+                    def_cid,
+                    &mut old_to_new_const,
+                    &mut new_constants,
+                    &mut str_compactor,
+                )?);
+            }
+        }
+        desc.register_type_hints.clear();
+        for dv in &mut desc.debug_variables {
+            dv.name = str_compactor.map_lenient(dv.name);
         }
 
         if desc.bytecode_length > 0 {
@@ -277,9 +471,39 @@ pub fn prune_for_interpreter_cache_with_stats(
             }
 
             let mut instrs = decode_relocatable(orig_bytes).ok()?;
+            // Register all constants referenced by this body before rewriting.
+            for instr in &instrs {
+                match instr {
+                    Instruction::LoadK { const_id, .. } => {
+                        intern_const(
+                            ConstId(*const_id),
+                            &mut old_to_new_const,
+                            &mut new_constants,
+                            &mut str_compactor,
+                        )?;
+                    }
+                    Instruction::MetaQuote { bytes_const_id, .. } => {
+                        intern_const(
+                            ConstId(*bytes_const_id),
+                            &mut old_to_new_const,
+                            &mut new_constants,
+                            &mut str_compactor,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+            let remap = CompactRemap {
+                old_to_new_fn: &old_to_new,
+                old_to_new_const: &old_to_new_const,
+            };
             for instr in &mut instrs {
                 collect_external_func_refs(instr, &mut referenced_ext_fids);
                 rewrite_instruction_ids(instr, &remap);
+                rewrite_named_operands(instr, |id| {
+                    str_compactor.map_strict(StringId(id)).map(|s| s.0)
+                })
+                .ok()?;
             }
 
             let new_start = new_bytecode.len();
@@ -317,7 +541,7 @@ pub fn prune_for_interpreter_cache_with_stats(
     }
 
     // Compact `TypeTable`, keeping sparse `TypeId`s intact and remapping
-    // `drop_fn`, `clone_fn`, and protocol method vtable slots.
+    // `drop_fn`, `clone_fn`, protocol method vtable slots, and `StringId`s.
     let mut remap_slot_opt = |id: u32| -> Option<u32> {
         if id == u32::MAX {
             return None;
@@ -339,6 +563,38 @@ pub fn prune_for_interpreter_cache_with_stats(
             continue;
         }
         let mut cloned = td.clone();
+        if let Some(name) = module.strings.get(cloned.name) {
+            kept_type_names.insert(name.to_owned());
+        }
+        cloned.name = str_compactor.map_lenient(cloned.name);
+        cloned.origin_module = str_compactor.map_opt_strict(cloned.origin_module)?;
+        cloned.alias_target_name = cloned
+            .alias_target_name
+            .map(|sid| str_compactor.map_lenient(sid));
+        for tp in &mut cloned.type_params {
+            tp.name = str_compactor.map_lenient(tp.name);
+        }
+        for field in &mut cloned.fields {
+            field.name = str_compactor.map_lenient(field.name);
+            field.type_name = str_compactor.map_lenient(field.type_name);
+            field.refinement_src = str_compactor.map_lenient(field.refinement_src);
+            field.refinement_binding = str_compactor.map_lenient(field.refinement_binding);
+            field.declared_visibility = field
+                .declared_visibility
+                .and_then(|policy| policy.remap_scope(|scope| str_compactor.map_strict(scope)));
+        }
+        for variant in &mut cloned.variants {
+            variant.name = str_compactor.map_lenient(variant.name);
+            for vf in &mut variant.fields {
+                vf.name = str_compactor.map_lenient(vf.name);
+                vf.type_name = str_compactor.map_lenient(vf.type_name);
+                vf.refinement_src = str_compactor.map_lenient(vf.refinement_src);
+                vf.refinement_binding = str_compactor.map_lenient(vf.refinement_binding);
+                vf.declared_visibility = vf
+                    .declared_visibility
+                    .and_then(|policy| policy.remap_scope(|scope| str_compactor.map_strict(scope)));
+            }
+        }
         // A hook, lexical ancestor or pure signature can introduce a type
         // with another hook. A parent-only slot is not proof of reachability.
         // Keep the original image if the new edge was never checked.
@@ -353,7 +609,7 @@ pub fn prune_for_interpreter_cache_with_stats(
             } else {
                 module.resolve_band_id(id)?.0
             };
-            if !reach.reachable_ids.contains(&target) || !old_to_new.contains_key(&target) {
+            if !reachable_ids.contains(&target) || !old_to_new.contains_key(&target) {
                 if trace {
                     eprintln!("[cache_prune] bail: unscanned lifecycle hook {id} on {:?}", td.id);
                 }
@@ -366,6 +622,8 @@ pub fn prune_for_interpreter_cache_with_stats(
             .iter_mut()
             .chain(&mut cloned.blanket_implementations)
         {
+            row.remap_strings(|sid| str_compactor.map_strict(sid).ok_or(()))
+                .ok()?;
             for slot in &mut row.methods {
                 if *slot == u32::MAX {
                     continue;
@@ -373,28 +631,19 @@ pub fn prune_for_interpreter_cache_with_stats(
                 *slot = remap_slot_opt(*slot).unwrap_or(u32::MAX);
             }
         }
-        if let Some(name) = module.strings.get(cloned.name) {
-            kept_type_names.insert(name.to_owned());
-        }
         new_types.push(cloned);
     }
 
-    // Assemble pruned module preserving untouched pools (`strings`, FFI, etc.).
+    // Assemble pruned module with compacted functions, types, constants, and strings.
     let mut pruned = module.clone();
     pruned.functions = crate::module::FunctionTable::from(new_functions);
     pruned.types = crate::module::TypeTable::from(Vec::from(new_types));
     pruned.bytecode = new_bytecode;
+    pruned.constants = new_constants;
     pruned.resolved_band_map.clear();
     pruned.resolved_protocol_dispatch.clear();
 
-    // Remap constants (FunctionId refs).
-    for c in &mut pruned.constants {
-        if let Constant::Function(fid) = c {
-            *fid = remap.map_function(*fid);
-        }
-    }
-
-    // Remap ctors / dtors (all are implicit roots).
+    // Remap ctors / dtors.
     pruned.global_ctors = module
         .global_ctors
         .iter()
@@ -406,24 +655,54 @@ pub fn prune_for_interpreter_cache_with_stats(
         .filter_map(|&(fid, prio)| old_to_new.get(&fid.0).map(|&n| (FunctionId(n), prio)))
         .collect();
 
-    // Remap mount_aliases.
+    // Remap context_names, mount_aliases, external_function_names, FFI, and cfg_keys.
+    for sid in &mut pruned.context_names {
+        *sid = str_compactor.map_lenient(*sid);
+    }
     pruned.mount_aliases = module
         .mount_aliases
         .iter()
         .filter_map(|&(alias, fid, target)| {
-            old_to_new
-                .get(&fid.0)
-                .map(|&n| (alias, FunctionId(n), target))
+            old_to_new.get(&fid.0).map(|&n| {
+                (
+                    str_compactor.map_lenient(alias),
+                    FunctionId(n),
+                    str_compactor.map_lenient(target),
+                )
+            })
         })
         .collect();
-
-    // Keep only external_function_names actually referenced by surviving code/types.
     pruned.external_function_names = module
         .external_function_names
         .iter()
         .copied()
         .filter(|(fid, _)| referenced_ext_fids.contains(&fid.0))
-        .collect();
+        .map(|(fid, sid)| Some((fid, str_compactor.map_strict(sid)?)))
+        .collect::<Option<Vec<_>>>()?;
+    for library in &mut pruned.ffi_libraries {
+        library.name = str_compactor.map_strict(library.name)?;
+        library.version = str_compactor.map_opt_strict(library.version)?;
+    }
+    for layout in &mut pruned.ffi_layouts {
+        layout.name = str_compactor.map_strict(layout.name)?;
+    }
+    for symbol in &mut pruned.ffi_symbols {
+        symbol.name = str_compactor.map_strict(symbol.name)?;
+        symbol.wrapper_fn = symbol
+            .wrapper_fn
+            .and_then(|fid| old_to_new.get(&fid.0).copied().map(FunctionId));
+    }
+    for cfg in &mut pruned.cfg_keys {
+        if let Some(crate::cfg_key::TargetOs::Other(sid)) = &mut cfg.os {
+            *sid = str_compactor.map_lenient(*sid);
+        }
+        if let Some(crate::cfg_key::TargetArch::Other(sid)) = &mut cfg.arch {
+            *sid = str_compactor.map_lenient(*sid);
+        }
+        for f in &mut cfg.features {
+            *f = str_compactor.map_lenient(*f);
+        }
+    }
 
     // Prune `type_field_layouts` to surviving types.
     if !pruned.type_field_layouts.is_empty() {
@@ -431,6 +710,40 @@ pub fn prune_for_interpreter_cache_with_stats(
             .type_field_layouts
             .retain(|name, _| kept_type_names.contains(name));
     }
+
+    // Remap `SourceMap` entries and file `StringId`s.
+    if let Some(orig_sm) = &module.source_map {
+        offset_map.sort_unstable_by_key(|(start, _, _)| *start);
+        let mut entries: Vec<SourceMapEntry> = Vec::new();
+        for entry in &orig_sm.entries {
+            let pos = offset_map.partition_point(|(_, end, _)| *end <= entry.bytecode_offset);
+            if let Some((start, end, pairs)) = offset_map.get(pos)
+                && entry.bytecode_offset >= *start
+                && entry.bytecode_offset < *end
+                && !pairs.is_empty()
+            {
+                let ip = pairs.partition_point(|(old_off, _)| *old_off <= entry.bytecode_offset);
+                let mapped = if ip == 0 {
+                    pairs[0].1
+                } else {
+                    pairs[ip - 1].1
+                };
+                entries.push(SourceMapEntry {
+                    bytecode_offset: mapped,
+                    ..*entry
+                });
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.bytecode_offset);
+        let files = orig_sm
+            .files
+            .iter()
+            .map(|&sid| str_compactor.map_lenient(sid))
+            .collect();
+        pruned.source_map = Some(SourceMap { files, entries });
+    }
+
+    pruned.strings = str_compactor.finish();
 
     // Prune `declaration_type_bindings` to owners referenced by surviving types
     // or surviving functions with `source_signature`.
@@ -471,36 +784,6 @@ pub fn prune_for_interpreter_cache_with_stats(
             }
         }
         pruned.declaration_type_bindings = new_bindings;
-    }
-
-    // Remap `SourceMap` entries to new instruction offsets.
-    if let Some(orig_sm) = &module.source_map {
-        offset_map.sort_unstable_by_key(|(start, _, _)| *start);
-        let mut entries: Vec<SourceMapEntry> = Vec::new();
-        for entry in &orig_sm.entries {
-            let pos = offset_map.partition_point(|(_, end, _)| *end <= entry.bytecode_offset);
-            if let Some((start, end, pairs)) = offset_map.get(pos)
-                && entry.bytecode_offset >= *start
-                && entry.bytecode_offset < *end
-                && !pairs.is_empty()
-            {
-                let ip = pairs.partition_point(|(old_off, _)| *old_off <= entry.bytecode_offset);
-                let mapped = if ip == 0 {
-                    pairs[0].1
-                } else {
-                    pairs[ip - 1].1
-                };
-                entries.push(SourceMapEntry {
-                    bytecode_offset: mapped,
-                    ..*entry
-                });
-            }
-        }
-        entries.sort_unstable_by_key(|e| e.bytecode_offset);
-        pruned.source_map = Some(SourceMap {
-            files: orig_sm.files.clone(),
-            entries,
-        });
     }
 
     // Remap surviving `typed_facts` entries and re-stamp bytecode digests.
@@ -559,6 +842,1080 @@ pub fn prune_for_interpreter_cache_with_stats(
     Some((pruned, stats))
 }
 
+/// Closed-world, live-type-scoped interpreter reachability walk (T6605).
+///
+/// Unlike whole-library [`crate::reachability::analyze_with_roots`], a cached
+/// executable `VEX1` image runs from known entry roots in a closed module with
+/// no precompiled specializations and no dynamic reflection/eval. Any concrete
+/// receiver reaching an open generic or dynamic `CallM`/`CallV` site must belong
+/// to a type that is live in this closed executable (builtins `< FIRST_USER`,
+/// structural contexts, FFI layouts, types named in reachable descriptors or
+/// instructions, static string-receiver type names, or types transitively
+/// reachable through live `TypeDescriptor` fields/variants/aliases/protocols).
+struct ClosedWorldWalk<'a> {
+    module: &'a VbcModule,
+    by_id: Map<u32, usize>,
+    type_by_id: Map<TypeId, usize>,
+    type_ids_by_name: Map<Text, Vec<TypeId>>,
+    external_names: Map<u32, &'a str>,
+    funcs_by_type_and_bare: Map<(TypeId, &'a str), Vec<u32>>,
+    always_live_by_bare: Map<&'a str, Vec<u32>>,
+    deref_by_type: Map<TypeId, Vec<u32>>,
+    ranked_sites: Option<crate::mono::RankedClosureSites>,
+    scanned_invocations: Set<TypeRef>,
+    scanned_drops: Set<TypeRef>,
+    reachable_ids: Set<u32>,
+    func_queue: VecDeque<u32>,
+    keep_types: Set<TypeId>,
+    type_queue: VecDeque<TypeId>,
+    live_virtual_slots: Set<u32>,
+    live_bare_methods: Set<(String, u8)>,
+    live_protocol_methods: Set<(ProtocolId, String, u8)>,
+    deferred_static_ctors: Map<u16, Vec<u32>>,
+    live_static_slots: Set<u16>,
+    all_static_slots_live: bool,
+    fact_wire_bodies: usize,
+}
+
+impl<'a> ClosedWorldWalk<'a> {
+    fn new(module: &'a VbcModule, entry_roots: &[u32]) -> Option<Self> {
+        let mut by_id: Map<u32, usize> = Map::with_capacity(module.functions.len());
+        for (pos, f) in module.functions.iter().enumerate() {
+            by_id.insert(f.id.0, pos);
+        }
+        let mut type_by_id: Map<TypeId, usize> = Map::with_capacity(module.types.len());
+        let mut type_ids_by_name: Map<Text, Vec<TypeId>> = Map::new();
+        for (idx, td) in module.types.iter().enumerate() {
+            type_by_id.entry(td.id).or_insert(idx);
+            if let Some(name) = module.strings.get(td.name)
+                && !name.is_empty()
+            {
+                type_ids_by_name
+                    .entry(Text::from(name))
+                    .or_default()
+                    .push(td.id);
+                if let Ok(owner) =
+                    crate::module::declaration_origin(&module.name, td.origin_module, |id| {
+                        module.strings.get(id)
+                    })
+                    && !owner.is_empty()
+                {
+                    let qual = verum_common::qualified_name::qualify_module_name(owner, name);
+                    type_ids_by_name.entry(qual).or_default().push(td.id);
+                }
+            }
+        }
+        let external_names: Map<u32, &'a str> = module
+            .external_function_names
+            .iter()
+            .filter_map(|(fid, sid)| module.strings.get(*sid).map(|s| (fid.0, s)))
+            .collect();
+
+        let mut funcs_by_type_and_bare: Map<(TypeId, &'a str), Vec<u32>> = Map::new();
+        let mut always_live_by_bare: Map<&'a str, Vec<u32>> = Map::new();
+        let mut deref_by_type: Map<TypeId, Vec<u32>> = Map::new();
+
+        for f in &module.functions {
+            let Some(name) = module.strings.get(f.name) else {
+                continue;
+            };
+            let linkage = name.rsplit('.').next().unwrap_or(name);
+            let bare = linkage.split("$mono$").next().unwrap_or(linkage);
+            let extra_source = f
+                .source_signature
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .filter(|&s| s != bare);
+
+            // Classify the callable's receiver ownership once.
+            let mut owner_types: Vec<TypeId> = Vec::new();
+            let mut always_live = false;
+            if let Some(pid) = f.parent_type {
+                owner_types.push(pid);
+            } else if let Some(recv) = &f.source_receiver {
+                if let Some(tid) = nominal_head_type_id(recv) {
+                    owner_types.push(tid);
+                } else {
+                    always_live = true;
+                }
+            } else if name == bare {
+                // Exact dotless free function.
+                always_live = true;
+            } else {
+                let prefix = name.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+                let owner_seg = prefix.rsplit('.').next().unwrap_or(prefix);
+                let single_upper_blanket = owner_seg.len() == 1
+                    && owner_seg
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase());
+                if single_upper_blanket || is_builtin_owner_name(owner_seg) {
+                    always_live = true;
+                } else if let Some(tids) = type_ids_by_name
+                    .get(&Text::from(prefix))
+                    .or_else(|| type_ids_by_name.get(&Text::from(owner_seg)))
+                {
+                    owner_types.extend_from_slice(tids);
+                } else if f
+                    .params
+                    .first()
+                    .and_then(|p| module.strings.get(p.name))
+                    == Some("self")
+                {
+                    // Unowned method taking `self`: retain conservatively.
+                    always_live = true;
+                }
+                // Otherwise dotted module-level free function (e.g.
+                // `core.security.transparency_log.new`): reachable via direct
+                // calls or exact qualified selectors, never via unrelated bare CallM.
+            }
+
+            let is_deref_hook = matches!(bare, "deref" | "deref_mut") && f.params.len() == 1;
+            if always_live {
+                always_live_by_bare.entry(bare).or_default().push(f.id.0);
+                if let Some(src) = extra_source {
+                    always_live_by_bare.entry(src).or_default().push(f.id.0);
+                }
+            } else {
+                for &tid in &owner_types {
+                    funcs_by_type_and_bare
+                        .entry((tid, bare))
+                        .or_default()
+                        .push(f.id.0);
+                    if let Some(src) = extra_source {
+                        funcs_by_type_and_bare
+                            .entry((tid, src))
+                            .or_default()
+                            .push(f.id.0);
+                    }
+                    if is_deref_hook {
+                        deref_by_type.entry(tid).or_default().push(f.id.0);
+                    }
+                }
+            }
+        }
+
+        let ranked_sites = crate::mono::RankedClosureSites::collect(
+            module,
+            crate::mono::MonoPhaseConfig::default().max_instantiations,
+        )
+        .ok()?;
+
+        let mut walk = Self {
+            module,
+            by_id,
+            type_by_id,
+            type_ids_by_name,
+            external_names,
+            funcs_by_type_and_bare,
+            always_live_by_bare,
+            deref_by_type,
+            ranked_sites,
+            scanned_invocations: Set::new(),
+            scanned_drops: Set::new(),
+            reachable_ids: Set::new(),
+            func_queue: VecDeque::new(),
+            keep_types: Set::new(),
+            type_queue: VecDeque::new(),
+            live_virtual_slots: Set::new(),
+            live_bare_methods: Set::new(),
+            live_protocol_methods: Set::new(),
+            deferred_static_ctors: Map::new(),
+            live_static_slots: Set::new(),
+            all_static_slots_live: false,
+            fact_wire_bodies: 0,
+        };
+
+        // Seed initial always-live types (builtins, FFI layouts).
+        for tid in initial_type_roots(module) {
+            walk.mark_type_live(tid);
+        }
+        walk.drain_types();
+
+        // Seed executable roots + implicit roots.
+        // Pure single-static-slot initializers (e.g. stdlib `__tls_init_*`)
+        // are deferred until reachable code touches their static slot; any
+        // constructor with observable side effects, multiple slots, or unknown
+        // callees is retained unconditionally.
+        for &id in entry_roots {
+            walk.enqueue_func(id);
+        }
+        for &(fid, _) in &module.global_ctors {
+            if let Some(slot) = walk.classify_pure_static_slot_ctor(fid.0) {
+                walk.deferred_static_ctors
+                    .entry(slot)
+                    .or_default()
+                    .push(fid.0);
+            } else {
+                walk.enqueue_func(fid.0);
+            }
+        }
+        for &(fid, _) in &module.global_dtors {
+            walk.enqueue_func(fid.0);
+        }
+        for c in &module.constants {
+            if let Constant::Function(fid) = c {
+                walk.enqueue_func(fid.0);
+            }
+        }
+        for fid in module.mount_alias_roots() {
+            walk.enqueue_func(fid.0);
+        }
+        Some(walk)
+    }
+
+    fn resolve_fn(&self, id: u32) -> Option<u32> {
+        if self.by_id.contains_key(&id) {
+            return Some(id);
+        }
+        if crate::stub_ranges::is_xmod_name_reference(id) || crate::stub_ranges::is_stub_id(id) {
+            if let Some(&name) = self.external_names.get(&id)
+                && let Some(fid) = self.module.resolve_carried_call(name)
+            {
+                return Some(fid.0);
+            }
+        }
+        None
+    }
+
+    fn enqueue_func(&mut self, id: u32) {
+        if self.by_id.contains_key(&id) && self.reachable_ids.insert(id) {
+            self.func_queue.push_back(id);
+        }
+    }
+
+    fn mark_type_live(&mut self, tid: TypeId) {
+        if self.keep_types.insert(tid) {
+            self.type_queue.push_back(tid);
+        }
+    }
+
+    fn mark_type_name_live(&mut self, name: &str) {
+        if let Some(tids) = self.type_ids_by_name.get(&Text::from(name)) {
+            let ids: Vec<TypeId> = tids.clone();
+            for tid in ids {
+                self.mark_type_live(tid);
+            }
+        }
+    }
+
+    fn mark_static_slot_live(&mut self, slot: u16) {
+        if !self.live_static_slots.insert(slot) {
+            return;
+        }
+        if let Some(ctors) = self.deferred_static_ctors.remove(&slot) {
+            for fid in ctors {
+                self.enqueue_func(fid);
+            }
+        }
+    }
+
+    fn mark_all_static_slots_live(&mut self) {
+        if self.all_static_slots_live {
+            return;
+        }
+        self.all_static_slots_live = true;
+        let remaining: Vec<Vec<u32>> = self.deferred_static_ctors.values().cloned().collect();
+        self.deferred_static_ctors.clear();
+        for ctors in remaining {
+            for fid in ctors {
+                self.enqueue_func(fid);
+            }
+        }
+    }
+
+    /// Classify a `global_ctor` as a strictly pure single-static-slot
+    /// initializer returning `Some(slot)`. Fails closed (`None`) on any
+    /// observable side effect, I/O, FFI, syscall, panic, dynamic call,
+    /// multiple static slots, or impure callee.
+    fn classify_pure_static_slot_ctor(&self, fid: u32) -> Option<u16> {
+        let mut target_slot: Option<u16> = None;
+        let mut visited: Set<u32> = Set::new();
+        self.verify_pure_ctor_body(fid, true, &mut target_slot, &mut visited, 0)?;
+        target_slot
+    }
+
+    fn verify_pure_ctor_body(
+        &self,
+        fid: u32,
+        allow_slot_write: bool,
+        target_slot: &mut Option<u16>,
+        visited: &mut Set<u32>,
+        depth: usize,
+    ) -> Option<()> {
+        const MAX_HELPER_DEPTH: usize = 4;
+        if depth > MAX_HELPER_DEPTH {
+            return None;
+        }
+        if !visited.insert(fid) {
+            // Reject recursion inside pure ctor verification.
+            return None;
+        }
+        let &pos = self.by_id.get(&fid)?;
+        let desc = &self.module.functions[pos];
+        if desc.bytecode_length == 0 {
+            return None;
+        }
+        let start = desc.bytecode_offset as usize;
+        let end = start.checked_add(desc.bytecode_length as usize)?;
+        let bytes = self.module.bytecode.get(start..end)?;
+        let instrs = crate::bytecode::decode_instructions(bytes).ok()?;
+        let mut slot_ptr_regs: Set<u16> = Set::new();
+        let mut type_resource_regs: Set<u16> = Set::new();
+        let mut type_resource_cond_regs: Set<u16> = Set::new();
+
+        for instr in &instrs {
+            match instr {
+                Instruction::TypeResource { dst, .. } => {
+                    type_resource_regs.insert(dst.0);
+                }
+                Instruction::CmpI { dst, a, b, .. } => {
+                    if type_resource_regs.contains(&a.0) || type_resource_regs.contains(&b.0) {
+                        type_resource_cond_regs.insert(dst.0);
+                    }
+                }
+                Instruction::Assert { cond, .. }
+                    if type_resource_cond_regs.contains(&cond.0) => {}
+                Instruction::Nop
+                | Instruction::Mov { .. }
+                | Instruction::LoadI { .. }
+                | Instruction::LoadF { .. }
+                | Instruction::LoadTrue { .. }
+                | Instruction::LoadFalse { .. }
+                | Instruction::LoadNil { .. }
+                | Instruction::LoadUnit { .. }
+                | Instruction::LoadSmallI { .. }
+                | Instruction::LoadK { .. }
+                | Instruction::LoadT { .. }
+                | Instruction::BinaryI { .. }
+                | Instruction::BinaryF { .. }
+                | Instruction::UnaryI { .. }
+                | Instruction::UnaryF { .. }
+                | Instruction::CmpF { .. }
+                | Instruction::Not { .. }
+                | Instruction::CvtIF { .. }
+                | Instruction::CvtFI { .. }
+                | Instruction::CvtIC { .. }
+                | Instruction::CvtCI { .. }
+                | Instruction::CvtBI { .. }
+                | Instruction::Jmp { .. }
+                | Instruction::JmpIf { .. }
+                | Instruction::JmpNot { .. }
+                | Instruction::JmpCmp { .. }
+                | Instruction::New { .. }
+                | Instruction::NewG { .. }
+                | Instruction::SetF { .. }
+                | Instruction::GetF { .. }
+                | Instruction::NewList { .. }
+                | Instruction::ListPush { .. }
+                | Instruction::SetE { .. }
+                | Instruction::GetE { .. }
+                | Instruction::MakeVariant { .. }
+                | Instruction::MakeVariantTyped { .. }
+                | Instruction::Pack { .. }
+                | Instruction::Unpack { .. }
+                | Instruction::NewClosure { .. }
+                | Instruction::LocalStorage { .. }
+                | Instruction::DropTyped { .. }
+                | Instruction::CloneTyped { .. }
+                | Instruction::RetainCopy { .. }
+                | Instruction::HeapSlot { .. }
+                | Instruction::RefLocal { .. }
+                | Instruction::Deref { .. }
+                | Instruction::DerefMut { .. }
+                | Instruction::TryBegin { .. }
+                | Instruction::TryEnd
+                | Instruction::GetException { .. }
+                | Instruction::DiscardException { .. }
+                | Instruction::RethrowException
+                | Instruction::Ret { .. }
+                | Instruction::RetV => {}
+                Instruction::ProgramStaticSet { slot, .. } if allow_slot_write => {
+                    if let Some(prev) = *target_slot {
+                        if prev != *slot {
+                            return None;
+                        }
+                    } else {
+                        *target_slot = Some(*slot);
+                    }
+                }
+                Instruction::StaticSlotRef {
+                    dst,
+                    slot,
+                    thread_local: false,
+                    ..
+                } if allow_slot_write => {
+                    if let Some(prev) = *target_slot {
+                        if prev != *slot {
+                            return None;
+                        }
+                    } else {
+                        *target_slot = Some(*slot);
+                    }
+                    slot_ptr_regs.insert(dst.0);
+                }
+                Instruction::MemExtended { sub_op, operands }
+                    if allow_slot_write
+                        && (*sub_op == MemSubOpcode::StaticMutAddr as u8
+                            || *sub_op == MemSubOpcode::StaticMutAddrSized as u8) =>
+                {
+                    let (dst, slot) = decode_static_mut_slot(operands)?;
+                    if let Some(prev) = *target_slot {
+                        if prev != slot {
+                            return None;
+                        }
+                    } else {
+                        *target_slot = Some(slot);
+                    }
+                    slot_ptr_regs.insert(dst.0);
+                }
+                Instruction::MemExtended { sub_op, operands }
+                    if allow_slot_write && *sub_op == MemSubOpcode::PtrWrite as u8 =>
+                {
+                    let ptr_reg = decode_ptr_write_target(operands)?;
+                    if !slot_ptr_regs.contains(&ptr_reg.0) {
+                        return None;
+                    }
+                }
+                Instruction::Call { func_id, .. } | Instruction::CallG { func_id, .. } => {
+                    let callee = if let Some(id) = self.module.resolve_band_id(*func_id) {
+                        id.0
+                    } else if crate::stub_ranges::is_stub_id(*func_id)
+                        || crate::stub_ranges::is_xmod_name_reference(*func_id)
+                    {
+                        self.resolve_fn(*func_id)?
+                    } else {
+                        func_id
+                            .checked_add(desc.func_id_base)
+                            .and_then(|raw| self.resolve_fn(raw))?
+                    };
+                    // Helpers invoked by a ctor must be strictly pure with zero
+                    // static writes of their own.
+                    self.verify_pure_ctor_body(callee, false, target_slot, visited, depth + 1)?;
+                }
+                _ => return None,
+            }
+        }
+        visited.remove(&fid);
+        Some(())
+    }
+
+    fn drain_types(&mut self) {
+        while let Some(tid) = self.type_queue.pop_front() {
+            // Transitively keep referenced TypeDescriptors.
+            if let Some(&pos) = self.type_by_id.get(&tid) {
+                let td = &self.module.types[pos];
+                let mut discovered: Set<TypeId> = Set::new();
+                collect_type_desc_type_ids(td, &mut discovered);
+                for next in discovered {
+                    self.mark_type_live(next);
+                }
+
+                // Re-check recorded CallV slots against this newly live type.
+                let vslots: Vec<u32> = self.live_virtual_slots.iter().copied().collect();
+                for slot in vslots {
+                    let (proto, method) = crate::instruction::virtual_dispatch_indices(slot);
+                    if let Some(&raw) = td
+                        .protocols
+                        .get(proto)
+                        .and_then(|t| t.methods.get(method))
+                        && let Some(resolved) = self.resolve_fn(raw)
+                    {
+                        self.enqueue_func(resolved);
+                    }
+                }
+
+                // Re-check recorded dyn:Proto.method calls against this newly live type.
+                let pmethods: Vec<(ProtocolId, String, u8)> =
+                    self.live_protocol_methods.iter().cloned().collect();
+                for (pid, bare, ac) in pmethods {
+                    self.enqueue_protocol_method_for_type(tid, pid, &bare, ac);
+                }
+            }
+
+            // Retain 1-param `.deref`/`.deref_mut` hooks on live types so
+            // one-hop Deref auto-forwarding never loses its target.
+            if let Some(derefs) = self.deref_by_type.get(&tid).cloned() {
+                for fid in derefs {
+                    self.enqueue_func(fid);
+                }
+            }
+
+            // Re-check recorded bare-name CallM requests against this newly live type.
+            let bmethods: Vec<(String, u8)> = self.live_bare_methods.iter().cloned().collect();
+            for (bare, ac) in bmethods {
+                self.enqueue_type_bare_candidates(tid, &bare, ac);
+            }
+        }
+    }
+
+    fn matches_callm_arity(&self, fid: u32, bare: &str, ac: u8) -> bool {
+        let Some(&pos) = self.by_id.get(&fid) else {
+            return false;
+        };
+        let f = &self.module.functions[pos];
+        let pc = f.params.len();
+        let ac_usize = ac as usize;
+        let exact_free = self.module.strings.get(f.name) == Some(bare);
+        pc == ac_usize
+            || pc == ac_usize + 1
+            || exact_free
+            || f.params.iter().any(|p| p.default.is_some())
+    }
+
+    fn enqueue_type_bare_candidates(&mut self, tid: TypeId, bare: &str, ac: u8) {
+        if let Some(ids) = self.funcs_by_type_and_bare.get(&(tid, bare)).cloned() {
+            for fid in ids {
+                if self.matches_callm_arity(fid, bare, ac) {
+                    self.enqueue_func(fid);
+                }
+            }
+        }
+    }
+
+    fn enqueue_always_live_bare_candidates(&mut self, bare: &str, ac: u8) {
+        if let Some(ids) = self.always_live_by_bare.get(&bare).cloned() {
+            for fid in ids {
+                if self.matches_callm_arity(fid, bare, ac) {
+                    self.enqueue_func(fid);
+                }
+            }
+        }
+    }
+
+    fn enqueue_protocol_method_for_type(
+        &mut self,
+        tid: TypeId,
+        pid: ProtocolId,
+        bare: &str,
+        ac: u8,
+    ) {
+        if let Some(&pos) = self.type_by_id.get(&tid) {
+            let td = &self.module.types[pos];
+            let mut to_enqueue: Vec<u32> = Vec::new();
+            for row in td.protocols.iter().chain(&td.blanket_implementations) {
+                if row.protocol != pid {
+                    continue;
+                }
+                for &raw in &row.methods {
+                    if raw == u32::MAX {
+                        continue;
+                    }
+                    if let Some(resolved) = self.resolve_fn(raw)
+                        && let Some(&fpos) = self.by_id.get(&resolved)
+                        && let Some(fname) = self.module.strings.get(self.module.functions[fpos].name)
+                    {
+                        let linkage = fname.rsplit('.').next().unwrap_or(fname);
+                        let linkage = linkage.split("$mono$").next().unwrap_or(linkage);
+                        let src_match = self.module.functions[fpos]
+                            .source_signature
+                            .as_ref()
+                            .is_some_and(|s| s.name.as_str() == bare);
+                        if (linkage == bare || src_match)
+                            && self.matches_callm_arity(resolved, bare, ac)
+                        {
+                            to_enqueue.push(resolved);
+                        }
+                    }
+                }
+            }
+            for fid in to_enqueue {
+                self.enqueue_func(fid);
+            }
+        }
+        // Also cover inherent methods / protocol defaults attached to `tid`
+        // (including `tid == TypeId(pid.0)` for protocol default bodies).
+        self.enqueue_type_bare_candidates(tid, bare, ac);
+    }
+
+    fn record_bare_method(&mut self, bare: &str, ac: u8) {
+        if !self.live_bare_methods.insert((bare.to_owned(), ac)) {
+            return;
+        }
+        self.enqueue_always_live_bare_candidates(bare, ac);
+        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
+        for tid in live {
+            self.enqueue_type_bare_candidates(tid, bare, ac);
+        }
+    }
+
+    fn record_protocol_method(&mut self, pid: ProtocolId, bare: &str, ac: u8) {
+        self.mark_type_live(TypeId(pid.0));
+        if !self
+            .live_protocol_methods
+            .insert((pid, bare.to_owned(), ac))
+        {
+            return;
+        }
+        self.enqueue_always_live_bare_candidates(bare, ac);
+        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
+        for tid in live {
+            self.enqueue_protocol_method_for_type(tid, pid, bare, ac);
+        }
+    }
+
+    fn retain_formatter_write_str(&mut self) {
+        if let Some(id) = self.module.find_function_by_name("Formatter.write_str") {
+            self.enqueue_func(id.0);
+        }
+        let suffix_ids: Vec<u32> = self
+            .module
+            .functions_with_suffix("Formatter.write_str")
+            .filter_map(|(id, f, _)| (f.bytecode_length > 0).then_some(id.0))
+            .collect();
+        for id in suffix_ids {
+            self.enqueue_func(id);
+        }
+    }
+
+    fn drain_queue(&mut self) -> bool {
+        loop {
+            self.drain_types();
+            let Some(fid) = self.func_queue.pop_front() else {
+                break;
+            };
+            if !self.visit_function(fid) {
+                return false;
+            }
+        }
+        self.drain_types();
+        true
+    }
+
+    fn visit_function(&mut self, fid: u32) -> bool {
+        let Some(&pos) = self.by_id.get(&fid) else {
+            return true;
+        };
+        let desc = &self.module.functions[pos];
+        if let Some(name) = self.module.strings.get(desc.name)
+            && name.contains("script_engine_eval")
+        {
+            return false;
+        }
+
+        // Collect all types referenced in the function descriptor.
+        let mut desc_types: Set<TypeId> = Set::new();
+        collect_func_desc_type_ids(desc, self.module, &mut desc_types);
+        for tid in desc_types {
+            self.mark_type_live(tid);
+        }
+
+        if desc.bytecode_length == 0 {
+            return true;
+        }
+        let start = desc.bytecode_offset as usize;
+        let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
+            return false;
+        };
+        let Some(bytes) = self.module.bytecode.get(start..end) else {
+            return false;
+        };
+        self.fact_wire_bodies += 1;
+
+        let Ok(instrs) = crate::bytecode::decode_instructions(bytes) else {
+            return false;
+        };
+        let func_base = desc.func_id_base;
+
+        for (index, instr) in instrs.iter().enumerate() {
+            if matches!(instr, Instruction::MetaReflect { .. }) {
+                return false;
+            }
+
+            // Collect explicit type operands from this instruction.
+            let mut instr_types: Set<TypeId> = Set::new();
+            collect_instr_type_ids(instr, self.module, &mut instr_types);
+            for tid in instr_types {
+                self.mark_type_live(tid);
+            }
+
+            // Static-call string receivers (`LOAD_K "TypeName"` + `CallM "method"`).
+            if let Instruction::LoadK { const_id, .. } = instr
+                && let Some(Constant::String(sid)) = self.module.constants.get(*const_id as usize)
+                && let Some(s) = self.module.strings.get(*sid)
+            {
+                self.mark_type_name_live(s);
+            }
+
+            // Destruction glue.
+            if let Some(ty) = crate::drop_plan::destruction_operand(instr) {
+                if self.scanned_drops.insert(ty.clone())
+                    && let Ok(plan) = crate::drop_plan::build(self.module, ty)
+                {
+                    let mut glue_ids: Vec<u32> = Vec::new();
+                    plan.visit_glue(|function, args| {
+                        if let Some(target) =
+                            crate::drop_plan::native_glue(self.module, function, args)
+                        {
+                            glue_ids.push(target.0);
+                        }
+                    });
+                    for gid in glue_ids {
+                        self.enqueue_func(gid);
+                    }
+                }
+                if ty.is_generic() {
+                    self.record_bare_method("drop", 0);
+                }
+            }
+            if let Instruction::CloneTyped { type_ref, .. }
+            | Instruction::RetainCopy { type_ref, .. } = instr
+                && type_ref.is_generic()
+            {
+                self.record_bare_method("clone", 0);
+            }
+
+            match instr {
+                Instruction::ProvideContextMethods {
+                    ctx_type,
+                    receiver,
+                    methods,
+                    ..
+                } => {
+                    for (member, target) in methods.iter().enumerate() {
+                        let Ok(concrete) = self.module.specialized_context_method(
+                            *ctx_type, member, receiver, *target,
+                        ) else {
+                            return false;
+                        };
+                        let selected = concrete.unwrap_or(*target);
+                        self.enqueue_func(selected.0);
+                    }
+                }
+                Instruction::CallClosureTyped { type_ref, .. } => {
+                    if let Some(sites) = &self.ranked_sites
+                        && self.scanned_invocations.insert(type_ref.clone())
+                    {
+                        let mut act_ids: Vec<u32> = Vec::new();
+                        for family in sites.formations() {
+                            if let Some(id) = family.activation(self.module, type_ref) {
+                                act_ids.push(id.0);
+                            }
+                        }
+                        for id in act_ids {
+                            self.enqueue_func(id);
+                        }
+                    }
+                }
+                Instruction::Call { func_id, .. }
+                | Instruction::TailCall { func_id, .. }
+                | Instruction::NewClosure { func_id, .. }
+                | Instruction::CallG { func_id, .. }
+                | Instruction::GenCreate { func_id, .. }
+                | Instruction::Spawn { func_id, .. } => {
+                    if let Some(id) = self.module.resolve_band_id(*func_id) {
+                        self.enqueue_func(id.0);
+                    } else if crate::stub_ranges::is_stub_id(*func_id)
+                        || crate::stub_ranges::is_xmod_name_reference(*func_id)
+                    {
+                        if let Some(id) = self.resolve_fn(*func_id) {
+                            self.enqueue_func(id);
+                        }
+                    } else if let Some(id) =
+                        func_id.checked_add(func_base).and_then(|raw| self.resolve_fn(raw))
+                    {
+                        self.enqueue_func(id);
+                    }
+                }
+                Instruction::New { type_id, .. } | Instruction::NewG { type_id, .. } => {
+                    let tid = TypeId(*type_id);
+                    self.mark_type_live(tid);
+                    if let Some(&tpos) = self.type_by_id.get(&tid)
+                        && let Some(drop_fn) = self.module.types[tpos].drop_fn
+                        && drop_fn != u32::MAX
+                        && let Some(resolved) = self.resolve_fn(drop_fn)
+                    {
+                        self.enqueue_func(resolved);
+                    }
+                }
+                Instruction::CallV { vtable_slot, .. } => {
+                    if self.live_virtual_slots.insert(*vtable_slot) {
+                        let (proto, method) =
+                            crate::instruction::virtual_dispatch_indices(*vtable_slot);
+                        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
+                        for tid in live {
+                            if let Some(&tpos) = self.type_by_id.get(&tid)
+                                && let Some(&raw) = self.module.types[tpos]
+                                    .protocols
+                                    .get(proto)
+                                    .and_then(|t| t.methods.get(method))
+                                && let Some(resolved) = self.resolve_fn(raw)
+                            {
+                                self.enqueue_func(resolved);
+                            }
+                        }
+                    }
+                }
+                Instruction::BinaryG { protocol_id, .. } if *protocol_id > 0 => {
+                    if let Some(id) = self.resolve_fn(*protocol_id) {
+                        self.enqueue_func(id);
+                    }
+                }
+                Instruction::ProgramStaticGet { slot, .. }
+                | Instruction::ProgramStaticSet { slot, .. } => {
+                    self.mark_static_slot_live(*slot);
+                }
+                Instruction::StaticSlotRef {
+                    slot,
+                    thread_local: false,
+                    ..
+                } => {
+                    self.mark_static_slot_live(*slot);
+                }
+                Instruction::MemExtended { sub_op, operands }
+                    if *sub_op == MemSubOpcode::StaticMutAddr as u8
+                        || *sub_op == MemSubOpcode::StaticMutAddrSized as u8 =>
+                {
+                    if let Some((_, slot)) = decode_static_mut_slot(operands) {
+                        self.mark_static_slot_live(slot);
+                    } else {
+                        self.mark_all_static_slots_live();
+                    }
+                }
+                Instruction::CallM {
+                    method_id, args, ..
+                } => {
+                    self.visit_call_m(&instrs, index, StringId(*method_id), args.count);
+                }
+                Instruction::FfiExtended { sub_op, operands }
+                    if *sub_op == SystemSubOpcode::CreateCallback as u8 =>
+                {
+                    let mut cursor = 0usize;
+                    if let Some(&b0) = operands.first() {
+                        cursor += if b0 & 0x80 != 0 { 2 } else { 1 };
+                    }
+                    if operands.len() >= cursor + 4 {
+                        let fn_id = u32::from_le_bytes([
+                            operands[cursor],
+                            operands[cursor + 1],
+                            operands[cursor + 2],
+                            operands[cursor + 3],
+                        ]);
+                        if let Some(rid) = self.resolve_fn(fn_id) {
+                            self.enqueue_func(rid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn visit_call_m(
+        &mut self,
+        instrs: &[Instruction],
+        index: usize,
+        method: StringId,
+        argc: u8,
+    ) {
+        let Some(name) = self.module.strings.get(method) else {
+            return;
+        };
+        let bare = name.rsplit(['.', ':']).next().unwrap_or(name);
+
+        // Implicit runtime edges triggered by specific method names.
+        if bare == "collect" || bare == "from_iter" {
+            self.record_bare_method("next", 0);
+        }
+        if bare == "fmt" || bare == "fmt_debug" {
+            self.retain_formatter_write_str();
+        }
+        if bare == "sort" || bare == "sort_by" {
+            self.record_bare_method("cmp", 1);
+        }
+
+        // Case 1: Proven closed target set (same exact authority as reachability.rs).
+        if let Some(targets) =
+            crate::mono::closed_method_bodies_with_defer(self.module, instrs, index, false)
+        {
+            for id in targets {
+                self.enqueue_func(id.0);
+            }
+            return;
+        }
+
+        let prefix = index.checked_sub(1).and_then(|i| instrs.get(i));
+
+        // Case 2: Open SetCallWitness on a unique qualified source declaration
+        // (e.g. generic `List.push` calling `core.collections.list.List.grow`
+        // with `[Generic(0)]`). Because `module.specializations` is empty, the
+        // interpreter executes that exact generic declaration directly with
+        // substituted runtime witnesses.
+        if matches!(prefix, Some(Instruction::SetCallWitness { .. }))
+            && name.contains('.')
+            && !name.starts_with("dyn:")
+            && let Ok(Some((target_id, _))) = self.module.witnessed_source_declaration(method, argc)
+        {
+            self.enqueue_func(target_id.0);
+            if let Some(short) = two_segment_suffix(name)
+                && let Some(short_id) = self.module.find_function_by_name(&short)
+            {
+                self.enqueue_func(short_id.0);
+            }
+            return;
+        }
+
+        // Case 3: Open BindMethodReceiver / BindProtocolReceiver whose outer
+        // receiver type is a concrete non-wrapper nominal type with no Deref
+        // forwarding (e.g. `List<T>`, `Map<K, V>`, `Maybe<T>`, `Range<T>`).
+        if let Some(
+            Instruction::BindMethodReceiver { type_ref }
+            | Instruction::BindProtocolReceiver {
+                receiver: type_ref, ..
+            },
+        ) = prefix
+            && let Some(head_tid) = nominal_head_type_id(type_ref)
+            && !matches!(head_tid, TypeId::HEAP | TypeId::SHARED | TypeId::PTR)
+            && !self.deref_by_type.contains_key(&head_tid)
+        {
+            self.mark_type_live(head_tid);
+            if name.contains('.') && !name.starts_with("dyn:") {
+                if let Some(id) = self.module.find_function_by_name(name) {
+                    self.enqueue_func(id.0);
+                }
+                if let Some(short) = two_segment_suffix(name)
+                    && let Some(id) = self.module.find_function_by_name(&short)
+                {
+                    self.enqueue_func(id.0);
+                }
+            }
+            self.enqueue_type_bare_candidates(head_tid, bare, argc);
+            self.enqueue_always_live_bare_candidates(bare, argc);
+            if name.starts_with("dyn:")
+                && let Ok(Some(obj)) = self.module.nominal_protocol_receiver(method)
+                && let Some(bound) = obj.bounds.first()
+            {
+                self.enqueue_protocol_method_for_type(head_tid, bound.protocol, bare, argc);
+            }
+            return;
+        }
+
+        // Case 4: Dynamic protocol dispatch (`dyn:Proto.method`), whether
+        // preceded by an open generic receiver (`BindMethodReceiver(Generic(0))`)
+        // or unwitnessed (`&Proto`). Scoped to `live_types`!
+        if name.starts_with("dyn:") {
+            if let Ok(Some(obj)) = self.module.nominal_protocol_receiver(method)
+                && let Some(bound) = obj.bounds.first()
+            {
+                self.record_protocol_method(bound.protocol, bare, argc);
+                return;
+            }
+            self.record_bare_method(bare, argc);
+            return;
+        }
+
+        // Case 5: Qualified non-`dyn:` selector without a witness (e.g.
+        // `core.text.text.Text.push` after `RefLocal`). Unless the qualifier is
+        // a Deref-forwarding wrapper (`Heap`/`Shared`/type with `.deref`), it
+        // dispatches to that qualified owner (or exact/two-segment match).
+        if name.contains('.') {
+            let mut matched_exact = false;
+            if let Some(id) = self.module.find_function_by_name(name) {
+                self.enqueue_func(id.0);
+                matched_exact = true;
+            }
+            if let Some(short) = two_segment_suffix(name)
+                && let Some(id) = self.module.find_function_by_name(&short)
+            {
+                self.enqueue_func(id.0);
+                matched_exact = true;
+            }
+            let qualifier = name.rsplit_once('.').map(|(q, _)| q).unwrap_or("");
+            let owner_seg = qualifier.rsplit('.').next().unwrap_or(qualifier);
+            self.mark_type_name_live(qualifier);
+            self.mark_type_name_live(owner_seg);
+            let qual_key = Text::from(qualifier);
+            let seg_key = Text::from(owner_seg);
+            let is_deref_wrapper = matches!(owner_seg, "Heap" | "Shared")
+                || self
+                    .type_ids_by_name
+                    .get(&qual_key)
+                    .or_else(|| self.type_ids_by_name.get(&seg_key))
+                    .is_some_and(|tids| tids.iter().any(|t| self.deref_by_type.contains_key(t)));
+            if matched_exact && !is_deref_wrapper {
+                if let Some(tids) = self
+                    .type_ids_by_name
+                    .get(&qual_key)
+                    .or_else(|| self.type_ids_by_name.get(&seg_key))
+                    .cloned()
+                {
+                    for tid in tids {
+                        self.enqueue_type_bare_candidates(tid, bare, argc);
+                    }
+                }
+                self.enqueue_always_live_bare_candidates(bare, argc);
+                return;
+            }
+        }
+
+        // Case 6: Unqualified bare CallM or Deref-forwarding wrapper -> scoped
+        // conservatively to all live types + always-live blankets/free fns.
+        self.record_bare_method(bare, argc);
+    }
+}
+
+fn decode_static_mut_slot(operands: &[u8]) -> Option<(crate::instruction::Reg, u16)> {
+    let mut cur = 0usize;
+    let dst = crate::encoding::decode_reg(operands, &mut cur).ok()?;
+    let lo = *operands.get(cur)?;
+    let hi = *operands.get(cur + 1)?;
+    Some((dst, u16::from_le_bytes([lo, hi])))
+}
+
+fn decode_ptr_write_target(operands: &[u8]) -> Option<crate::instruction::Reg> {
+    let mut cur = 0usize;
+    let ptr_reg = crate::encoding::decode_reg(operands, &mut cur).ok()?;
+    let _val_reg = crate::encoding::decode_reg(operands, &mut cur).ok()?;
+    Some(ptr_reg)
+}
+
+fn nominal_head_type_id(mut ty: &TypeRef) -> Option<TypeId> {
+    while let TypeRef::Reference { inner, .. } = ty {
+        ty = inner;
+    }
+    match ty {
+        TypeRef::Concrete(id) => Some(*id),
+        TypeRef::Instantiated { base, .. } => Some(*base),
+        _ => None,
+    }
+}
+
+fn two_segment_suffix(name: &str) -> Option<String> {
+    let mut parts = name.rsplit('.');
+    let method_seg = parts.next()?;
+    let type_seg = parts.next()?;
+    let _module_seg = parts.next()?;
+    Some(format!("{type_seg}.{method_seg}"))
+}
+
+fn is_builtin_owner_name(owner: &str) -> bool {
+    TypeId::from_well_known_scalar_name(owner).is_some()
+        || matches!(
+            owner,
+            "Int"
+                | "Float"
+                | "Bool"
+                | "Char"
+                | "Byte"
+                | "Text"
+                | "List"
+                | "Map"
+                | "Set"
+                | "Deque"
+                | "Heap"
+                | "Shared"
+                | "Maybe"
+                | "Result"
+                | "Range"
+                | "Slice"
+                | "Unit"
+                | "Ptr"
+                | "Formatter"
+                | "Ordering"
+        )
+}
+
 fn collect_body_facts<'a>(
     module: &VbcModule,
     functions: impl IntoIterator<Item = &'a u32>,
@@ -576,7 +1933,7 @@ fn collect_body_facts<'a>(
         {
             return None;
         }
-        collect_func_desc_type_ids(desc, keep_types);
+        collect_func_desc_type_ids(desc, module, keep_types);
         if desc.bytecode_length == 0 {
             continue;
         }
@@ -603,11 +1960,12 @@ fn collect_body_facts<'a>(
 fn initial_type_roots(module: &VbcModule) -> Set<TypeId> {
     let mut keep_types: Set<TypeId> = Set::new();
 
-    // Always retain builtin/reserved descriptors (< FIRST_USER) and structural
-    // context operation catalogues (looked up by StringId in CallContextMethod /
-    // ProvideContextMethods rather than by TypeId).
+    // Always retain builtin/reserved descriptors (< FIRST_USER). Structural
+    // context catalogues (`structural_context_methods`) are retained on demand
+    // whenever reachable code references them via `CtxGet` / `CtxProvide` /
+    // `ProvideContextMethods` / `CallContextMethod` or `FunctionDescriptor.contexts`.
     for td in &module.types {
-        if td.id.0 < TypeId::FIRST_USER || td.structural_context_methods.is_some() {
+        if td.id.0 < TypeId::FIRST_USER {
             keep_types.insert(td.id);
         }
     }
@@ -630,6 +1988,7 @@ fn collect_pure_signature_types(
     keep_funcs: &Set<u32>,
     keep_types: &mut Set<TypeId>,
 ) {
+    use verum_ast::source_signature::{PureWriteEvidence, pure_write_evidence};
     let mut pure_owners: Set<Text> = Set::new();
     for &fid in keep_funcs {
         let Some(desc) = module.functions.get(fid as usize) else {
@@ -637,6 +1996,7 @@ fn collect_pure_signature_types(
         };
         if let Some(sig) = &desc.source_signature
             && sig.is_pure
+            && pure_write_evidence(sig) != Some(PureWriteEvidence::Body)
             && let Ok(owner) =
                 crate::module::declaration_origin(&module.name, desc.origin_module, |id| {
                     module.strings.get(id)
@@ -657,6 +2017,16 @@ fn collect_pure_signature_types(
         }
     }
     for td in &module.types {
+        // `callable_identity::validate_module` only indexes `source_declaration`
+        // records and archived `Alias`/`Sum` storage layouts into `NominalPureOutputs`.
+        if td.source_declaration.is_none()
+            && !matches!(
+                td.kind,
+                crate::types::TypeKind::Alias | crate::types::TypeKind::Sum
+            )
+        {
+            continue;
+        }
         let Ok(owner) =
             crate::module::declaration_origin(&module.name, td.origin_module, |id| {
                 module.strings.get(id)
@@ -698,9 +2068,35 @@ fn close_type_descriptors(module: &VbcModule, keep_types: &mut Set<TypeId>) {
     }
 }
 
-fn collect_func_desc_type_ids(desc: &FunctionDescriptor, out: &mut Set<TypeId>) {
+fn collect_context_type_id(ctx_type: u32, module: &VbcModule, out: &mut Set<TypeId>) {
+    if let Ok(td) = module.structural_context(ctx_type) {
+        out.insert(td.id);
+        return;
+    }
+    if let Some(name) = module.strings.get(StringId(ctx_type)) {
+        if let Some(Some(tid)) = module.qualified_declaration_id(name) {
+            out.insert(tid);
+        }
+        for td in &module.types {
+            if module.strings.get(td.name) == Some(name) {
+                out.insert(td.id);
+            }
+        }
+    }
+}
+
+fn collect_func_desc_type_ids(
+    desc: &FunctionDescriptor,
+    module: &VbcModule,
+    out: &mut Set<TypeId>,
+) {
     if let Some(parent) = desc.parent_type {
         out.insert(parent);
+    }
+    for &ctx in &desc.contexts {
+        if let Some(&sid) = module.context_names.get(ctx.0 as usize) {
+            collect_context_type_id(sid.0, module, out);
+        }
     }
     for tp in &desc.type_params {
         for b in &tp.bounds {
@@ -853,8 +2249,16 @@ fn collect_type_ref_ids(ty: &TypeRef, out: &mut Set<TypeId>) {
 
 fn collect_instr_type_ids(instr: &Instruction, module: &VbcModule, out: &mut Set<TypeId>) {
     match instr {
-        Instruction::ProvideContextMethods { receiver, .. } => {
+        Instruction::ProvideContextMethods {
+            ctx_type, receiver, ..
+        } => {
+            collect_context_type_id(*ctx_type, module, out);
             collect_type_ref_ids(receiver, out);
+        }
+        Instruction::CallContextMethod { ctx_type, .. }
+        | Instruction::CtxGet { ctx_type, .. }
+        | Instruction::CtxProvide { ctx_type, .. } => {
+            collect_context_type_id(*ctx_type, module, out);
         }
         Instruction::ScalarBitcast { source, target, .. } => {
             collect_type_ref_ids(source, out);
