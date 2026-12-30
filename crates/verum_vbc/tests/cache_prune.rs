@@ -541,6 +541,103 @@ fn live_type_pruning_drops_dead_nominal_methods_and_preserves_live_methods_and_d
 }
 
 #[test]
+fn open_callm_joins_early_and_late_receivers_by_name_and_arity() {
+    use verum_vbc::module::ParamDescriptor;
+
+    fn method(m: &mut VbcModule, owner: &str, argc: usize, result: i64) -> TypeId {
+        let tid = add_dummy_type(m, owner);
+        let id = add_fn(
+            m,
+            &format!("app.{owner}.compute"),
+            6,
+            &[
+                Instruction::LoadI { dst: Reg(5), value: result },
+                Instruction::Ret { value: Reg(5) },
+            ],
+        );
+        m.functions[id.0 as usize].parent_type = Some(tid);
+        for i in 0..=argc {
+            let name = m.intern_string(["self", "a", "b", "c", "d"][i]);
+            m.functions[id.0 as usize].params.push(ParamDescriptor {
+                name,
+                type_ref: TypeRef::Concrete(if i == 0 { tid } else { TypeId::INT }),
+                ..Default::default()
+            });
+        }
+        tid
+    }
+
+    fn execute(mut module: VbcModule) -> i64 {
+        let bytes = serialize_interpreter_cache(&mut module).unwrap();
+        let mut image = InterpreterImage::decode_cache(&bytes).unwrap();
+        image.prepare_dispatch();
+        let main = image.module().find_function_by_name("main").unwrap();
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+        vm.execute_function(main).unwrap().as_i64()
+    }
+
+    let mut m = VbcModule::new("app".to_string());
+    let early_zero = method(&mut m, "EarlyZero", 0, 11);
+    let early_pair = method(&mut m, "EarlyPair", 2, 12);
+    let late_zero = method(&mut m, "LateZero", 0, 13);
+    let late_pair = method(&mut m, "LatePair", 2, 73);
+    let wrong = method(&mut m, "WrongArity", 4, -1);
+    method(&mut m, "Dead", 0, -2);
+    let method_id = m.intern_string("compute").0;
+    let new = |dst, tid: TypeId| Instruction::New { dst: Reg(dst), type_id: tid.0, field_count: 0 };
+    let call = |count| Instruction::CallM {
+        dst: Reg(0),
+        receiver: Reg(1),
+        method_id,
+        args: RegRange { start: Reg(3), count },
+    };
+    let later = add_fn(
+        &mut m,
+        "later",
+        6,
+        &[
+            new(1, late_pair),
+            new(2, late_zero),
+            Instruction::LoadI { dst: Reg(3), value: 3 },
+            Instruction::LoadI { dst: Reg(4), value: 5 },
+            call(2),
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    add_fn(
+        &mut m,
+        "main",
+        6,
+        &[
+            new(1, early_zero),
+            new(2, early_pair),
+            new(5, wrong),
+            call(0),
+            Instruction::Call {
+                dst: Reg(3),
+                func_id: later.0,
+                args: RegRange { start: Reg(1), count: 0 },
+            },
+            Instruction::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(0), b: Reg(3) },
+            Instruction::Ret { value: Reg(4) },
+        ],
+    );
+
+    let original = finalize(&m);
+    let (pruned, stats) = prune_for_interpreter_cache_with_stats(&original, 1).unwrap();
+    assert_eq!(stats.functions_after, 6);
+    assert_eq!(stats.types_after, 5);
+    // These two conservative edges cannot be observed by executing main alone.
+    // EarlyPair predates the two-argument call. LateZero follows the zero-argument call.
+    assert!(pruned.find_function_by_name("app.EarlyPair.compute").is_some());
+    assert!(pruned.find_function_by_name("app.LateZero.compute").is_some());
+    assert!(pruned.find_function_by_name("app.WrongArity.compute").is_none());
+    assert!(pruned.find_function_by_name("app.Dead.compute").is_none());
+    assert_eq!(execute(original), 84);
+    assert_eq!(execute(pruned), 84);
+}
+
+#[test]
 fn compacts_string_table_and_constant_pool_while_preserving_execution() {
     use verum_vbc::module::Constant;
 
@@ -810,6 +907,88 @@ fn dependency_program() -> VbcModule {
     }
     // Exercise the ordinary wire reader that supplies module.dependencies.
     finalize(&module)
+}
+
+#[test]
+fn cache_keeps_the_full_image_for_unrelocated_execution_metadata() {
+    use verum_vbc::metadata::{
+        device::ValueId,
+        distribution::CollectiveOp,
+        shape::{DType, InstructionId, StaticShape},
+    };
+
+    // Function 1 disappears during ordinary pruning. Its derivative marker
+    // must never become dangling, even if all the bytecode itself validates.
+    let original = dependency_program();
+    assert_eq!(
+        prune_for_interpreter_cache_with_stats(&original, 4).unwrap().1.functions_after,
+        1,
+    );
+    for section in ["autodiff", "shape", "mlir", "device", "distribution"] {
+        let mut input = original.clone();
+        match section {
+            "autodiff" => input.autodiff_graph.differentiable_functions.push(FunctionId(1)),
+            "shape" => input.shape_metadata.add_static_shape(
+                InstructionId(0),
+                StaticShape::from_static(&[4], DType::F32),
+            ),
+            "mlir" => input.mlir_hints.mark_lowerable(InstructionId(0)),
+            "device" => input.device_hints.pinned_allocations.push(ValueId(0)),
+            "distribution" => input.distribution.add_collective(CollectiveOp::broadcast(ValueId(0))),
+            _ => unreachable!(),
+        }
+        let bytes = serialize_module(&input).unwrap();
+        assert!(prune_for_interpreter_cache_with_stats(&input, 4).is_none(), "{section}");
+        assert_eq!(serialize_module(&input).unwrap(), bytes, "{section}");
+    }
+}
+
+#[test]
+fn direct_assembly_relocates_metadata_without_changing_the_source_image() {
+    use verum_vbc::{
+        module::{SourceMap, SourceMapEntry},
+        typed_facts::TypedExecutionFacts,
+    };
+    let mut source = dependency_program();
+    source.source_dir = Some("source-root".into());
+    source.field_id_to_name.push("sample".into());
+    let path = source.intern_string("sample.vr");
+    let live = SourceMapEntry {
+        bytecode_offset: source.functions[0].bytecode_offset,
+        file_idx: 0,
+        line: 12,
+        column: 3,
+    };
+    let dead = SourceMapEntry {
+        bytecode_offset: source.functions[1].bytecode_offset,
+        line: 27,
+        ..live
+    };
+    source.source_map = Some(SourceMap {
+        files: vec![path],
+        entries: vec![live, dead],
+    });
+    source.typed_facts = TypedExecutionFacts::derive_for_module(&source);
+    let original = serialize_module(&source).unwrap();
+    let (mut image, stats) = prune_for_interpreter_cache_with_stats(&source, 4).unwrap();
+    assert_eq!(stats.functions_after, 1);
+    assert_eq!(image.source_dir, source.source_dir);
+    assert_eq!(image.field_id_to_name, source.field_id_to_name);
+    assert_eq!(image.name, source.name);
+    assert!(image.typed_facts.get(FunctionId(0)).is_some());
+    assert!(image.typed_facts.get(FunctionId(1)).is_none());
+    let map = image.source_map.as_ref().unwrap();
+    assert_eq!(map.entries.as_slice(), &[live]);
+    assert_eq!(image.get_string(map.files[0]), Some("sample.vr"));
+    assert_ne!(path, map.files[0]);
+    assert_eq!(source.source_map.as_ref().unwrap().entries.as_slice(), &[live, dead]);
+    assert_eq!(serialize_module(&source).unwrap(), original);
+
+    let bytes = serialize_interpreter_cache(&mut image).unwrap();
+    let mut decoded = InterpreterImage::decode_cache(&bytes).unwrap();
+    decoded.prepare_dispatch();
+    let mut vm = decoded.instantiate(InterpreterConfig::default()).unwrap();
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().as_i64(), 17);
 }
 
 #[test]

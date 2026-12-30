@@ -12,16 +12,14 @@
 //! publication while preserving every runtime, CBGR, context, protocol,
 //! lexical-scope, and source-map invariant:
 //!
-//! - Uses the canonical conservative walk [`crate::reachability::analyze_with_roots`],
-//!   extended with lexical-parent chains and reachable types' `drop_fn`/`clone_fn`.
+//! - Uses a closed-world worklist over declarations, method requests and
+//!   live types, including lexical parents and reachable lifecycle hooks.
 //! - Bails out conservatively (returns `None`, falling back to unpruned
 //!   serialization) when dynamic reflection/eval (`script_engine_eval`,
 //!   `MetaReflect`), unverified lifecycle hooks, non-consecutive function IDs,
 //!   precompiled specialization/variant tables, or missing entry roots appear.
-//! - Keeps `TypeId` and `StringId` values unchanged (sparse `TypeId` lookup via
-//!   `TypeTable::positions()`), eliminating dead `TypeDescriptor` rows, dead
-//!   `FunctionDescriptor` rows, dead bytecode, and dead `declaration_type_bindings`
-//!   owners without risking named-operand string drift.
+//! - Keeps sparse `TypeId` identities. Relocates function, constant and
+//!   string operands, including declaration owners and dependency names.
 //! - Re-seals `ValueUsePlan::body_hash` and `TypedExecutionFacts` digests against
 //!   the re-encoded bytecode, remaps `SourceMap` entries per instruction, and
 //!   runs strict fail-closed validation (`validate_for_interpreter`,
@@ -37,7 +35,7 @@ use crate::module::{
 };
 use crate::types::{ProtocolId, StringId, TypeDescriptor, TypeId, TypeRef};
 use std::collections::VecDeque;
-use verum_common::{List, Map, OrderedMap, Set, Text};
+use verum_common::{List, Map, Maybe, OrderedMap, Set, Text};
 
 /// Minimum total function count before cache compaction is attempted.
 pub const DEFAULT_MIN_PRUNE_FUNCTIONS: usize = 64;
@@ -163,6 +161,18 @@ pub fn prune_for_interpreter_cache_with_stats(
         || !module.function_variants.is_empty()
         || !module.framework_provenance.citations.is_empty()
         || !module.framework_provenance.translations.is_empty()
+    {
+        return None;
+    }
+    // These extensions carry input function, instruction, block and value IDs.
+    // Copying them through a renumbering could associate a derivative or
+    // placement with the wrong code. Keep the original executable until each
+    // populated section has an explicit relocation policy (T6849).
+    if !module.autodiff_graph.is_empty()
+        || !module.shape_metadata.is_empty()
+        || !module.mlir_hints.is_empty()
+        || !module.device_hints.is_empty()
+        || !module.distribution.is_empty()
     {
         return None;
     }
@@ -557,14 +567,14 @@ pub fn prune_for_interpreter_cache_with_stats(
     };
 
     let mut new_types: List<TypeDescriptor> = List::new();
-    let mut kept_type_names: Set<String> = Set::new();
+    let mut kept_type_names: Set<&str> = Set::new();
     for td in &module.types {
         if !keep_types.contains(&td.id) {
             continue;
         }
         let mut cloned = td.clone();
         if let Some(name) = module.strings.get(cloned.name) {
-            kept_type_names.insert(name.to_owned());
+            kept_type_names.insert(name);
         }
         cloned.name = str_compactor.map_lenient(cloned.name);
         cloned.origin_module = str_compactor.map_opt_strict(cloned.origin_module)?;
@@ -634,32 +644,24 @@ pub fn prune_for_interpreter_cache_with_stats(
         new_types.push(cloned);
     }
 
-    // Assemble pruned module with compacted functions, types, constants, and strings.
-    let mut pruned = module.clone();
-    pruned.functions = crate::module::FunctionTable::from(new_functions);
-    pruned.types = crate::module::TypeTable::from(Vec::from(new_types));
-    pruned.bytecode = new_bytecode;
-    pruned.constants = new_constants;
-    pruned.resolved_band_map.clear();
-    pruned.resolved_protocol_dispatch.clear();
-
     // Remap ctors / dtors.
-    pruned.global_ctors = module
+    let global_ctors = module
         .global_ctors
         .iter()
         .filter_map(|&(fid, prio)| old_to_new.get(&fid.0).map(|&n| (FunctionId(n), prio)))
         .collect();
-    pruned.global_dtors = module
+    let global_dtors = module
         .global_dtors
         .iter()
         .filter_map(|&(fid, prio)| old_to_new.get(&fid.0).map(|&n| (FunctionId(n), prio)))
         .collect();
 
     // Remap context_names, mount_aliases, external_function_names, FFI, and cfg_keys.
-    for sid in &mut pruned.context_names {
+    let mut context_names = module.context_names.clone();
+    for sid in &mut context_names {
         *sid = str_compactor.map_lenient(*sid);
     }
-    pruned.mount_aliases = module
+    let mount_aliases = module
         .mount_aliases
         .iter()
         .filter_map(|&(alias, fid, target)| {
@@ -672,27 +674,31 @@ pub fn prune_for_interpreter_cache_with_stats(
             })
         })
         .collect();
-    pruned.external_function_names = module
+    let external_function_names = module
         .external_function_names
         .iter()
         .copied()
         .filter(|(fid, _)| referenced_ext_fids.contains(&fid.0))
         .map(|(fid, sid)| Some((fid, str_compactor.map_strict(sid)?)))
         .collect::<Option<Vec<_>>>()?;
-    for library in &mut pruned.ffi_libraries {
+    let mut ffi_libraries = module.ffi_libraries.clone();
+    for library in &mut ffi_libraries {
         library.name = str_compactor.map_strict(library.name)?;
         library.version = str_compactor.map_opt_strict(library.version)?;
     }
-    for layout in &mut pruned.ffi_layouts {
+    let mut ffi_layouts = module.ffi_layouts.clone();
+    for layout in &mut ffi_layouts {
         layout.name = str_compactor.map_strict(layout.name)?;
     }
-    for symbol in &mut pruned.ffi_symbols {
+    let mut ffi_symbols = module.ffi_symbols.clone();
+    for symbol in &mut ffi_symbols {
         symbol.name = str_compactor.map_strict(symbol.name)?;
         symbol.wrapper_fn = symbol
             .wrapper_fn
             .and_then(|fid| old_to_new.get(&fid.0).copied().map(FunctionId));
     }
-    for cfg in &mut pruned.cfg_keys {
+    let mut cfg_keys = module.cfg_keys.clone();
+    for cfg in &mut cfg_keys {
         if let Some(crate::cfg_key::TargetOs::Other(sid)) = &mut cfg.os {
             *sid = str_compactor.map_lenient(*sid);
         }
@@ -704,15 +710,13 @@ pub fn prune_for_interpreter_cache_with_stats(
         }
     }
 
-    // Prune `type_field_layouts` to surviving types.
-    if !pruned.type_field_layouts.is_empty() {
-        pruned
-            .type_field_layouts
-            .retain(|name, _| kept_type_names.contains(name));
-    }
+    let type_field_layouts = module.type_field_layouts.iter()
+        .filter(|(name, _)| kept_type_names.contains(&name.as_str()))
+        .map(|(name, fields)| (name.clone(), fields.clone()))
+        .collect();
 
     // Remap `SourceMap` entries and file `StringId`s.
-    if let Some(orig_sm) = &module.source_map {
+    let source_map = module.source_map.as_ref().map(|orig_sm| {
         offset_map.sort_unstable_by_key(|(start, _, _)| *start);
         let mut entries: Vec<SourceMapEntry> = Vec::new();
         for entry in &orig_sm.entries {
@@ -740,15 +744,63 @@ pub fn prune_for_interpreter_cache_with_stats(
             .iter()
             .map(|&sid| str_compactor.map_lenient(sid))
             .collect();
-        pruned.source_map = Some(SourceMap { files, entries });
-    }
+        SourceMap { files, entries }
+    });
 
     // Preserve dependency order and content hashes. A dependency may be
     // the only reference to its name in the executable string pool.
-    for dep in &mut pruned.dependencies {
+    let mut dependencies = module.dependencies.clone();
+    for dep in &mut dependencies {
         dep.name = str_compactor.map_strict(dep.name)?;
     }
-    pruned.strings = str_compactor.finish();
+
+    // Assemble the destination once. The old module remains available for
+    // validation and fallback, but no copy of the original bytecode, inactive
+    // descriptors, source map or compiler-only proofs is needed. Keep this
+    // list exhaustive so new sections require an explicit relocation policy.
+    let mut pruned = VbcModule {
+        name: module.name.clone(),
+        header: module.header.clone(),
+        strings: str_compactor.finish(),
+        functions: crate::module::FunctionTable::from(new_functions),
+        types: crate::module::TypeTable::from(Vec::from(new_types)),
+        bytecode: new_bytecode,
+        constants: new_constants,
+        source_map,
+        dependencies,
+        ffi_libraries,
+        ffi_symbols,
+        ffi_layouts,
+        source_dir: module.source_dir.clone(),
+        shape_metadata: module.shape_metadata.clone(),
+        device_hints: module.device_hints.clone(),
+        distribution: module.distribution.clone(),
+        autodiff_graph: module.autodiff_graph.clone(),
+        mlir_hints: module.mlir_hints.clone(),
+        global_ctors,
+        global_dtors,
+        context_names,
+        field_id_to_name: module.field_id_to_name.clone(),
+        type_field_layouts,
+        user_function_start: module.user_function_start,
+        cfg_keys,
+        mount_aliases,
+        external_function_names,
+        framework_provenance: module.framework_provenance.clone(),
+        // Rejected at admission if non-empty.
+        specializations: Default::default(),
+        function_variants: Default::default(),
+        // Discarded by strip_compile_only_metadata.
+        theorems: Default::default(),
+        discharge_receipts: Default::default(),
+        // Rebuild bindings, dispatch caches and evidence in destination IDs.
+        declaration_type_bindings: Default::default(),
+        resolved_band_map: Default::default(),
+        resolved_protocol_dispatch: Default::default(),
+        clone_method_sid: None,
+        type_identities: Default::default(),
+        typed_facts: crate::typed_facts::TypedExecutionFacts::new(),
+    };
 
     // Prune `declaration_type_bindings` to owners referenced by surviving types
     // or surviving functions with `source_signature`.
@@ -847,6 +899,17 @@ pub fn prune_for_interpreter_cache_with_stats(
     Some((pruned, stats))
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/cache_prune_queries.rs"]
+mod cache_prune_queries;
+
+/// Open call obligation. Selectors borrow the input module, never a relocated table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MethodQuery<'a> {
+    Named { protocol: Maybe<ProtocolId>, bare: &'a str, argc: u8 },
+    Virtual(u32),
+}
+
 /// Closed-world, live-type-scoped interpreter reachability walk (T6605).
 ///
 /// Unlike whole-library [`crate::reachability::analyze_with_roots`], a cached
@@ -872,10 +935,11 @@ struct ClosedWorldWalk<'a> {
     reachable_ids: Set<u32>,
     func_queue: VecDeque<u32>,
     keep_types: Set<TypeId>,
-    type_queue: VecDeque<TypeId>,
-    live_virtual_slots: Set<u32>,
-    live_bare_methods: Set<(String, u8)>,
-    live_protocol_methods: Set<(ProtocolId, String, u8)>,
+    // Append-only frontiers. The processed prefix has seen every method query.
+    type_order: List<TypeId>,
+    scanned_types: usize,
+    method_queries: Set<MethodQuery<'a>>,
+    query_order: List<MethodQuery<'a>>,
     deferred_static_ctors: Map<u16, Vec<u32>>,
     live_static_slots: Set<u16>,
     all_static_slots_live: bool,
@@ -1021,10 +1085,10 @@ impl<'a> ClosedWorldWalk<'a> {
             reachable_ids: Set::new(),
             func_queue: VecDeque::new(),
             keep_types: Set::new(),
-            type_queue: VecDeque::new(),
-            live_virtual_slots: Set::new(),
-            live_bare_methods: Set::new(),
-            live_protocol_methods: Set::new(),
+            type_order: List::new(),
+            scanned_types: 0,
+            method_queries: Set::new(),
+            query_order: List::new(),
             deferred_static_ctors: Map::new(),
             live_static_slots: Set::new(),
             all_static_slots_live: false,
@@ -1091,7 +1155,7 @@ impl<'a> ClosedWorldWalk<'a> {
 
     fn mark_type_live(&mut self, tid: TypeId) {
         if self.keep_types.insert(tid) {
-            self.type_queue.push_back(tid);
+            self.type_order.push(tid);
         }
     }
 
@@ -1306,7 +1370,7 @@ impl<'a> ClosedWorldWalk<'a> {
     }
 
     fn drain_types(&mut self) {
-        while let Some(tid) = self.type_queue.pop_front() {
+        while let Some(&tid) = self.type_order.get(self.scanned_types) {
             // Transitively keep referenced TypeDescriptors.
             if let Some(&pos) = self.type_by_id.get(&tid) {
                 let td = &self.module.types[pos];
@@ -1314,27 +1378,6 @@ impl<'a> ClosedWorldWalk<'a> {
                 collect_type_desc_type_ids(td, &mut discovered);
                 for next in discovered {
                     self.mark_type_live(next);
-                }
-
-                // Re-check recorded CallV slots against this newly live type.
-                let vslots: Vec<u32> = self.live_virtual_slots.iter().copied().collect();
-                for slot in vslots {
-                    let (proto, method) = crate::instruction::virtual_dispatch_indices(slot);
-                    if let Some(&raw) = td
-                        .protocols
-                        .get(proto)
-                        .and_then(|t| t.methods.get(method))
-                        && let Some(resolved) = self.resolve_fn(raw)
-                    {
-                        self.enqueue_func(resolved);
-                    }
-                }
-
-                // Re-check recorded dyn:Proto.method calls against this newly live type.
-                let pmethods: Vec<(ProtocolId, String, u8)> =
-                    self.live_protocol_methods.iter().cloned().collect();
-                for (pid, bare, ac) in pmethods {
-                    self.enqueue_protocol_method_for_type(tid, pid, &bare, ac);
                 }
             }
 
@@ -1346,11 +1389,13 @@ impl<'a> ClosedWorldWalk<'a> {
                 }
             }
 
-            // Re-check recorded bare-name CallM requests against this newly live type.
-            let bmethods: Vec<(String, u8)> = self.live_bare_methods.iter().cloned().collect();
-            for (bare, ac) in bmethods {
-                self.enqueue_type_bare_candidates(tid, &bare, ac);
+            // Join a new receiver with all distinct requests seen so far. Enqueuing
+            // a function never visits its body recursively or adds a new request.
+            for i in 0..self.query_order.len() {
+                let query = self.query_order[i];
+                self.apply_method_query(tid, query);
             }
+            self.scanned_types += 1;
         }
     }
 
@@ -1433,30 +1478,50 @@ impl<'a> ClosedWorldWalk<'a> {
         self.enqueue_type_bare_candidates(tid, bare, ac);
     }
 
-    fn record_bare_method(&mut self, bare: &str, ac: u8) {
-        if !self.live_bare_methods.insert((bare.to_owned(), ac)) {
-            return;
-        }
-        self.enqueue_always_live_bare_candidates(bare, ac);
-        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
-        for tid in live {
-            self.enqueue_type_bare_candidates(tid, bare, ac);
+    fn apply_method_query(&mut self, tid: TypeId, query: MethodQuery<'a>) {
+        match query {
+            MethodQuery::Named { protocol: Some(pid), bare, argc } => {
+                self.enqueue_protocol_method_for_type(tid, pid, bare, argc);
+            }
+            MethodQuery::Named { protocol: None, bare, argc } => {
+                self.enqueue_type_bare_candidates(tid, bare, argc);
+            }
+            MethodQuery::Virtual(slot) => {
+                let (proto, method) = crate::instruction::virtual_dispatch_indices(slot);
+                if let Some(&pos) = self.type_by_id.get(&tid)
+                    && let Some(&raw) = self.module.types[pos].protocols.get(proto)
+                        .and_then(|implementation| implementation.methods.get(method))
+                    && let Some(resolved) = self.resolve_fn(raw)
+                {
+                    self.enqueue_func(resolved);
+                }
+            }
         }
     }
 
-    fn record_protocol_method(&mut self, pid: ProtocolId, bare: &str, ac: u8) {
-        self.mark_type_live(TypeId(pid.0));
-        if !self
-            .live_protocol_methods
-            .insert((pid, bare.to_owned(), ac))
-        {
+    fn record_method_query(&mut self, query: MethodQuery<'a>) {
+        if !self.method_queries.insert(query) {
             return;
         }
-        self.enqueue_always_live_bare_candidates(bare, ac);
-        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
-        for tid in live {
-            self.enqueue_protocol_method_for_type(tid, pid, bare, ac);
+        self.query_order.push(query);
+        if let MethodQuery::Named { bare, argc, .. } = query {
+            self.enqueue_always_live_bare_candidates(bare, argc);
         }
+        // Pending receivers will see this query in drain_types. Visiting only
+        // the completed prefix here joins each (receiver, query) exactly once.
+        for i in 0..self.scanned_types {
+            let tid = self.type_order[i];
+            self.apply_method_query(tid, query);
+        }
+    }
+
+    fn record_bare_method(&mut self, bare: &'a str, argc: u8) {
+        self.record_method_query(MethodQuery::Named { protocol: None, bare, argc });
+    }
+
+    fn record_protocol_method(&mut self, pid: ProtocolId, bare: &'a str, argc: u8) {
+        self.mark_type_live(TypeId(pid.0));
+        self.record_method_query(MethodQuery::Named { protocol: Some(pid), bare, argc });
     }
 
     fn retain_formatter_write_str(&mut self) {
@@ -1634,22 +1699,7 @@ impl<'a> ClosedWorldWalk<'a> {
                     }
                 }
                 Instruction::CallV { vtable_slot, .. } => {
-                    if self.live_virtual_slots.insert(*vtable_slot) {
-                        let (proto, method) =
-                            crate::instruction::virtual_dispatch_indices(*vtable_slot);
-                        let live: Vec<TypeId> = self.keep_types.iter().copied().collect();
-                        for tid in live {
-                            if let Some(&tpos) = self.type_by_id.get(&tid)
-                                && let Some(&raw) = self.module.types[tpos]
-                                    .protocols
-                                    .get(proto)
-                                    .and_then(|t| t.methods.get(method))
-                                && let Some(resolved) = self.resolve_fn(raw)
-                            {
-                                self.enqueue_func(resolved);
-                            }
-                        }
-                    }
+                    self.record_method_query(MethodQuery::Virtual(*vtable_slot));
                 }
                 Instruction::BinaryG { protocol_id, .. } if *protocol_id > 0 => {
                     if let Some(id) = self.resolve_fn(*protocol_id) {
@@ -1714,7 +1764,8 @@ impl<'a> ClosedWorldWalk<'a> {
         method: StringId,
         argc: u8,
     ) {
-        let Some(name) = self.module.strings.get(method) else {
+        let module: &'a VbcModule = self.module;
+        let Some(name) = module.strings.get(method) else {
             return;
         };
         let bare = name.rsplit(['.', ':']).next().unwrap_or(name);
