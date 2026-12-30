@@ -24,6 +24,7 @@ const ARG: Reg = Reg(4);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Use {
     Drop,
+    PriorReceiver(Reg),
     Read,
     NumericSelf(Maybe<Mutability>),
     Alias,
@@ -158,7 +159,27 @@ fn fixture(fields: usize, usage: Use) -> [Interpreter; 2] {
     let mut caller = FunctionDescriptor::new(module.intern_string("consume"));
     caller.return_type = INT;
     caller.register_count = 6;
-    let mut ops = List::from(vec![
+    let mut ops = List::new();
+    if let Use::PriorReceiver(slot) = usage {
+        caller.register_count = 74;
+        // A borrowed and a by-value call precede the producer. The latter
+        // makes OUTPUT a potential implicit receiver, never a real loan.
+        for (receiver, name) in [(slot, "Int.prior_loan"), (OUTPUT, "Int.prior_value")] {
+            ops.extend([
+                I::LoadI {
+                    dst: receiver,
+                    value: 1,
+                },
+                I::CallM {
+                    dst: TEMP,
+                    receiver,
+                    method_id: module.intern_string(name).0,
+                    args: RegRange::default(),
+                },
+            ]);
+        }
+    }
+    ops.extend([
         I::Call {
             dst: OUTPUT,
             func_id: 1,
@@ -172,7 +193,7 @@ fn fixture(fields: usize, usage: Use) -> [Interpreter; 2] {
     let last = (fields - 1) as u32;
     let index = if fields == 1 { 16 } else { 48 };
     match usage {
-        Use::Drop => ops.push(I::LoadI {
+        Use::Drop | Use::PriorReceiver(_) => ops.push(I::LoadI {
             dst: TEMP,
             value: 0,
         }),
@@ -282,6 +303,36 @@ fn fixture(fields: usize, usage: Use) -> [Interpreter; 2] {
         }
         append(&mut module, f, &body);
     }
+    if let Use::PriorReceiver(_) = usage {
+        for (name, ty) in [
+            (
+                "Int.prior_loan",
+                TypeRef::reference(INT, Mutability::Immutable, CbgrTier::Tier0),
+            ),
+            ("Int.prior_value", INT),
+        ] {
+            let mut method = FunctionDescriptor::new(module.intern_string(name));
+            method.register_count = 2;
+            method.has_source_body = true;
+            method.return_type = INT;
+            method.params.push(ParamDescriptor {
+                name: module.intern_string("self"),
+                type_ref: ty,
+                ..Default::default()
+            });
+            append(
+                &mut module,
+                method,
+                &[
+                    I::LoadI {
+                        dst: Reg(1),
+                        value: 0,
+                    },
+                    I::Ret { value: Reg(1) },
+                ],
+            );
+        }
+    }
     if let Use::NumericSelf(borrow) = usage {
         let mut method = FunctionDescriptor::new(module.intern_string("Int.record_index"));
         method.register_count = 2;
@@ -316,7 +367,7 @@ fn fixture(fields: usize, usage: Use) -> [Interpreter; 2] {
 fn check(usage: Use, retained: bool) {
     for fields in [1usize, 2] {
         for mut vm in fixture(fields, usage) {
-            let expected = if usage == Use::Drop {
+            let expected = if matches!(usage, Use::Drop | Use::PriorReceiver(_)) {
                 0
             } else {
                 72 + fields as i64
@@ -365,6 +416,13 @@ fn check(usage: Use, retained: bool) {
             );
         }
     }
+}
+
+#[test]
+fn returned_fields_require_the_actual_history_of_the_callers_output_slot() {
+    // These slots share the compact frame bit across distinct root words.
+    check(Use::PriorReceiver(Reg(73)), false);
+    check(Use::PriorReceiver(OUTPUT), true);
 }
 
 #[test]
