@@ -24,6 +24,46 @@ fn pushing_into_a_growing_deque_transfers_only_the_element_loans() {
 }
 
 #[test]
+fn nested_deque_writes_check_the_selected_body_and_preserve_loans() {
+    // A nested scheduling branch selects a real method whose conditional
+    // growth path calls another receiver. Keep the ordinary libtest stack.
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let source = r#"module nested_queue;
+        mount core.collections.deque.Deque;
+        fn collect(mut queue: Deque<&Int>, item: &Int, active: Bool) -> Deque<&Int> {
+            let short = 73;
+            loop {
+                while active {
+                    if active {
+                        while active {
+                            match active {
+                                true => { queue.push_back(item); },
+                                false => break,
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
+                break;
+            }
+            queue
+        }"#;
+    let check = |text: &str| {
+        let module = Parser::new(text).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "nested_queue", &module, &registry)
+    };
+    check(source).expect("a queue can return the incoming loan");
+    let escaped = source.replace("push_back(item)", "push_back(&short)");
+    let errors = check(&escaped).expect_err("a stored local cannot leave its scope");
+    assert!(
+        errors.iter().any(|e| e.code() == Some("E312") && e.message().contains("short")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
 fn cloning_a_borrowed_deque_element_retains_its_owner() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);

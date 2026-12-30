@@ -10533,7 +10533,8 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Inner implementation of check_stmt
+    // A statement may re-enter this dispatcher through a nested block.
+    // Keep each arm's inference results and diagnostics off its siblings' frames.
     fn check_stmt_inner(
         &mut self,
         stmt: &Stmt,
@@ -10541,319 +10542,217 @@ impl TypeChecker {
     ) -> Result<bool> {
         match &stmt.kind {
             StmtKind::Let { pattern, ty, value } => {
-                // A REFUTABLE PATTERN IN A PLAIN `let` MUST ALWAYS MATCH.
-                //
-                // E429 exists and says exactly this — "a refutable pattern in
-                // a position that must always match" — and had ONE emit site:
-                // function parameters, added 2026-09-03 after a refutable
-                // parameter pattern returned a raw variant handle from a
-                // function declared to return Int. The `let` position is the
-                // sibling case the same reasoning covers, and it was open:
-                //
-                //     let n = 5;
-                //     let 7 = n;          // verum check: clean
-                //
-                // The language has `let … else` for the refutable case
-                // (`let_else_stmt` in the grammar), and that is a DIFFERENT
-                // AST node, so this check cannot reach it.
-                //
-                // Radius measured 2026-09-12 before landing: core/ has zero
-                // such patterns, and every occurrence in the spec corpus is
-                // in a parse-fail or parse-only spec that never reaches the
-                // type checker. `VERUM_NO_LET_PATTERN_CHECK=1` switches it
-                // off, so the radius stays an A/B inside one binary.
-                //
-                // `refutable_pattern_kind` deliberately does NOT classify a
-                // variant pattern: refutability there needs the RESOLVED
-                // type, which the predicate does not have. So `let
-                // Maybe.Some(x) = v;` is still accepted and still binds an
-                // unchecked payload — that half needs type information and
-                // is not closed here.
-                if std::env::var_os("VERUM_NO_LET_PATTERN_CHECK").is_none()
-                    && let Some(what) = crate::infer::modules::refutable_pattern_kind(pattern)
-                {
-                    self.push_diagnostic_for(TypeError::OtherWithCodeSpanned {
-                        code: verum_common::Text::from("E429"),
-                        msg: verum_common::Text::from(format!(
-                            "{what} cannot bind in a plain `let` — a `let` matches ONE \
-                             value, so its pattern must always match\n  \
-                             help: use `let … else {{ … }}` for the refutable case, \
-                             or `match` on the value"
-                        )),
-                        span: stmt.span,
-                    });
-                }
-                #[cfg(debug_assertions)]
-                {
-                    // #[cfg(debug_assertions)]
-                    // eprintln!("[DEBUG] check_stmt_inner: StmtKind::Let at {:?}", stmt.span);
-                    if let Some(ty_ast) = ty {
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG] type annotation present: {:?}", ty_ast);
-                    }
-                    if let Some(val) = value {
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG] value expr kind: {:?}", std::mem::discriminant(&val.kind));
-                    }
-                }
-                if let Some(val) = value {
-                    #[cfg(debug_assertions)]
-                    {
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG] Let: has value, about to check");
-                        use std::io::Write;
-                        let _ = std::io::stderr().flush();
-                    }
-                    // ========================================================================
-                    // CRITICAL FIX: Use bidirectional type checking for let statements
-                    // ========================================================================
-                    // When a type annotation is present, use check_expr to propagate the
-                    // expected type into the expression. This enables proper type inference
-                    // for generic constructors like List.new() and Map.new().
-                    //
-
-                    // Example: `let data: List<verum_common::Text> = List.new();`
-                    // With check_expr, List.new() knows to instantiate as List<verum_common::Text>.
-                    //
-
-                    // Bidirectional type checking: synthesize types bottom-up from expressions, check top-down from annotations
-                    // ========================================================================
-                    #[cfg(debug_assertions)]
-                    {
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG] Let: checking if ty_ast present, ty.is_some()={}", ty.is_some());
-                        use std::io::Write;
-                        let _ = std::io::stderr().flush();
-                    }
-                    let (actual_ty, qualified_constructor) = if let Some(ty_ast) = ty {
-                        self.check_typed_let_initializer(ty_ast, val, failed_initializer)?
-                    } else {
-                        // No type annotation - synthesize the type
-                        #[cfg(debug_assertions)]
-                        {
-                            // #[cfg(debug_assertions)]
-                            // eprintln!("[DEBUG] Let: no ty, calling synth_expr");
-                            use std::io::Write;
-                            let _ = std::io::stderr().flush();
-                        }
-                        let value_result = self.synth_expr(val)?;
-                        (value_result.ty.into_storage_type(), value_result.qualified_constructor)
-                    };
-
-                    self.finish_let_binding(
+                self.check_plain_let_pattern(pattern, stmt.span);
+                match value {
+                    Some(value) => self.check_initialized_statement(
                         pattern,
-                        val,
+                        ty.as_ref(),
+                        value,
                         stmt.span,
-                        ty.is_some(),
-                        actual_ty,
-                        qualified_constructor,
-                    )?;
-                } else {
-                    // Let binding without value - need type annotation
-                    // =====================================================================
-                    // DEFINITE ASSIGNMENT: Track uninitialized compound types
-                    // Spec: L0-critical/memory-safety/uninitialized
-                    // =====================================================================
-                    if let Some(ty_ast) = ty {
-                        let ty = self.declared_type(ty_ast)?;
-                        self.bind_pattern(pattern, &ty)?;
-
-                        // Register uninitialized variable with appropriate tracking
-                        if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                            let var_name = name.name.as_str();
-                            self.register_uninitialized_var(var_name, &ty);
-                        }
-                    } else {
-                        return Err(TypeError::Other(
-                            "Let binding without value must have type annotation".to_text(),
-                        ));
-                    }
+                        failed_initializer,
+                    ),
+                    None => self.check_uninitialized_statement(pattern, ty.as_ref()),
                 }
-
-                Ok(false)
             }
-
             StmtKind::Expr { expr, has_semi } => {
-                let result = if *has_semi {
-                    // The temporary result is dropped at the semicolon. A store
-                    // into an enclosing binding has already transferred its
-                    // loans to that binding's region during expression checking.
-                    self.borrow_tracker.enter_scope();
-                    let result = self.synth_expr(expr);
-                    self.borrow_tracker.exit_scope();
-                    let result = result?;
-                    self.check_discarded_linear_result(&result.ty, expr.span)?;
-                    result
-                } else {
-                    self.synth_expr(expr)?
-                };
-
-                // G2 — no-effect expression statement.
-                // Spec: diagnostic-totality §3 (G2), the "class-killer".
-                //
-                // A `;`-terminated statement whose expression is a *pure*
-                // value read — a path, a field / optional-chain / tuple-index
-                // projection, or a literal — computes a value and immediately
-                // discards it.  That is the exact signature of the T0553
-                // corruption (a call that lost its parentheses:
-                // `self.fullscan_step.add1_i64;` was `…add(1_i64);`) and of
-                // any mechanical edit that turns a call or an assignment into
-                // a discarded expression.  Emit `W_NOEFFECT`.
-                //
-                // Severity policy: a warning by default so it never breaks an
-                // existing build; the compiler's warnings-as-errors path
-                // (`--strict` / `deny_warnings`, and the stdlib gate G3)
-                // promotes it to a hard error.  Fatality is therefore decided
-                // by the invocation, not hardcoded here.
-                //
-                // Reachability: only a genuinely-discarded statement gets here.
-                // A block's tail expression lives in `block.expr`, never in
-                // `block.stmts`, so tail expressions are structurally
-                // unaffected; an explicit `let _ = expr;` is a `StmtKind::Let`
-                // and stays silent.  The `has_semi` guard additionally excludes
-                // the attribute-carrying trailing expression the parser keeps
-                // as a statement (a tail in disguise, `has_semi == false`).
-                //
-                // The predicate is deliberately restricted to reads that run
-                // NO user code and cannot trap: paths, record/tuple field
-                // projections and literals.  It excludes every call, method
-                // call, assignment, index (bounds trap), operator (may dispatch
-                // to a protocol method / may panic on div-by-zero), await/try,
-                // block, control-flow, closure and value-constructor form — so
-                // an effectful statement such as `list.push(x);` is never
-                // flagged.  (The syntactic property inferrer is unsuitable
-                // here: with an unpopulated function-property context it
-                // classifies an unresolved call as `Pure`, which would falsely
-                // flag effectful calls; purity is decided structurally.)
-                fn is_pure_value_read(expr: &verum_ast::expr::Expr) -> bool {
-                    use verum_ast::expr::ExprKind;
-                    match &expr.kind {
-                        ExprKind::Literal(_) | ExprKind::Path(_) => true,
-                        ExprKind::Field { expr: base, .. }
-                        | ExprKind::OptionalChain { expr: base, .. }
-                        | ExprKind::TupleIndex { expr: base, .. } => {
-                            is_pure_value_read(base)
-                        }
-                        ExprKind::Paren(inner) => is_pure_value_read(inner),
-                        _ => false,
-                    }
-                }
-
-                if *has_semi && is_pure_value_read(expr) {
-                    let diag = DiagnosticBuilder::warning()
-                        .code("W_NOEFFECT")
-                        .message("statement has no effect: its value is computed and then discarded")
-                        .span_label(
-                            span_to_line_col(expr.span),
-                            "this expression has no side effect, so evaluating it as a statement does nothing",
-                        )
-                        .help(
-                            "if a call is missing its parentheses (e.g. `x.method` should be `x.method()`) \
-                             or an assignment its `=`, add them; to discard a value on purpose, write `let _ = …;`",
-                        )
-                        // The statement's own span; without it the warning
-                        // renders positionless and the reader must hunt for it.
-                        .span(crate::source_files::span_to_line_col(stmt.span))
-                        .build();
-                    self.diagnostics.push(diag);
-                }
-
-                // Check if the expression diverges (has type Never)
-                Ok(matches!(result.ty, Type::Never))
+                self.check_expression_statement(expr, *has_semi, stmt.span)
             }
-
-            // Let-else: let pattern = value else { diverging_block }
-            // The pattern bindings are available after the let-else
             StmtKind::LetElse {
                 pattern,
                 ty,
                 value,
                 else_block,
-            } => {
-                // CRITICAL FIX: Use bidirectional type checking for let-else statements
-                // Same as for regular let statements - use check_expr when annotation present
-                let actual_ty = if let Some(ty_ast) = ty {
-                    let expected = self.ast_to_type(ty_ast)?;
-                    // Use check_expr to propagate expected type into the expression
-                    let value_result = self.check_expr(value, &expected)?;
-                    let value_ty = value_result.ty;
-                    self.check_binding_compatibility(&value_ty, &expected, value.span)?;
-                    expected
-                } else {
-                    // No type annotation - synthesize the type
-                    let value_result = self.synth_expr(value)?;
-                    value_result.ty
-                };
-
-                // Bind pattern variables with the value's type
-                // These bindings are visible after the let-else statement
-                self.bind_pattern(pattern, &actual_ty)?;
-
-                // Type check the else block (should diverge - return Never type)
-                self.check_block(else_block, &Type::never())?;
-
-                Ok(false)
-            }
-
-            // Defer statement - type checks the deferred expression
-            StmtKind::Defer(expr) => {
-                self.with_origin_merge_scope(|checker| checker.synth_expr(expr))?;
-                Ok(false)
-            }
-
-            // Errdefer statement - type checks the deferred expression (error-path only)
-            // Spec: grammar/verum.ebnf v2.8 - Section 2.13 defer_stmt
-            StmtKind::Errdefer(expr) => {
-                self.with_origin_merge_scope(|checker| checker.synth_expr(expr))?;
-                Ok(false)
-            }
-
-            // Provide statement - type checks the context value
-            // Also validates for duplicate provide statements in same scope (E808)
+            } => self.check_let_else_statement(pattern, ty.as_ref(), value, else_block),
+            StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => self.check_deferred_statement(expr),
             StmtKind::Provide { context, value, .. } => {
-                let provider = self.synth_expr(value)?;
-                self.bind_provided_context(context, &provider.ty, stmt.span)?;
-                Ok(false)
+                self.check_provider_statement(context, value, None, stmt.span)
             }
-
-            // Item declarations (including nested functions)
-            // These must be type-checked and added to the current scope
-            StmtKind::Item(item) => {
-                // For local implement blocks, we need to register method signatures
-                // BEFORE type-checking the block. This is normally done in a separate
-                // pass for top-level items, but local items need inline registration.
-                // #[cfg(debug_assertions)]
-                // eprintln!("[DEBUG] check_stmt_inner: StmtKind::Item, kind={:?}", std::mem::discriminant(&item.kind));
-                if let verum_ast::ItemKind::Impl(impl_decl) = &item.kind {
-                    self.register_impl_block(impl_decl)?;
-                }
-                self.check_local_item(item)?;
-                // #[cfg(debug_assertions)]
-                // eprintln!("[DEBUG] check_stmt_inner: StmtKind::Item completed");
-                Ok(false)
-            }
-
-            // Block-scoped provide: provide Context = value in { block }
-            // The context is pushed before the block and popped after it exits.
-            // This implements stack-based context scope management.
             StmtKind::ProvideScope {
                 context,
                 value,
                 block,
-                alias: _,
-            } => {
-                // The initializer belongs to the enclosing scope. Only the
-                // body sees the provider and its context-name binding.
-                let provider = self.synth_expr(value)?;
-                self.with_lexical_scope(|checker| {
-                    checker.bind_provided_context(context, &provider.ty, stmt.span)?;
-                    let result = checker.synth_expr(block)?;
-                    Ok(matches!(result.ty, Type::Never))
-                })
-            }
-
-            // Empty statement
+                ..
+            } => self.check_provider_statement(context, value, Some(block), stmt.span),
+            StmtKind::Item(item) => self.check_item_statement(item),
             StmtKind::Empty => Ok(false),
+        }
+    }
+
+    // E429 applies only to plain bindings. Variants need the resolved type.
+    #[inline(never)]
+    fn check_plain_let_pattern(&mut self, pattern: &Pattern, span: Span) {
+        if std::env::var_os("VERUM_NO_LET_PATTERN_CHECK").is_none()
+            && let Some(what) = crate::infer::modules::refutable_pattern_kind(pattern)
+        {
+            self.push_diagnostic_for(TypeError::OtherWithCodeSpanned {
+                code: verum_common::Text::from("E429"),
+                msg: verum_common::Text::from(format!(
+                    "{what} cannot bind in a plain `let` — a `let` matches ONE \
+                     value, so its pattern must always match\n  \
+                     help: use `let … else {{ … }}` for the refutable case, \
+                     or `match` on the value"
+                )),
+                span,
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn check_initialized_statement(
+        &mut self,
+        pattern: &Pattern,
+        ty: Maybe<&verum_ast::Type>,
+        value: &Expr,
+        span: Span,
+        failed_initializer: &mut Maybe<Heap<Type>>,
+    ) -> Result<bool> {
+        // Only an explicit annotation can direct constructor inference. Keep its
+        // error recovery slot in the caller's block, including on nested failure.
+        let (actual_ty, constructor) = if let Some(annotation) = ty {
+            self.check_typed_let_initializer(annotation, value, failed_initializer)?
+        } else {
+            let result = self.synth_expr(value)?;
+            (result.ty.into_storage_type(), result.qualified_constructor)
+        };
+        self.finish_let_binding(pattern, value, span, ty.is_some(), actual_ty, constructor)?;
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn check_uninitialized_statement(
+        &mut self,
+        pattern: &Pattern,
+        ty: Maybe<&verum_ast::Type>,
+    ) -> Result<bool> {
+        let Some(annotation) = ty else {
+            return Err(TypeError::Other(
+                "Let binding without value must have type annotation".to_text(),
+            ));
+        };
+        let ty = self.declared_type(annotation)?;
+        self.bind_pattern(pattern, &ty)?;
+        if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
+            self.register_uninitialized_var(name.name.as_str(), &ty);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn check_expression_statement(
+        &mut self,
+        expr: &Expr,
+        has_semi: bool,
+        span: Span,
+    ) -> Result<bool> {
+        // A semicolon ends only the temporary's loan region. Stores have
+        // already transferred their loans to the destination. Unwind the region
+        // even when synthesis failed, before any diagnostic or early return.
+        if has_semi {
+            self.borrow_tracker.enter_scope();
+        }
+        let result = self.synth_expr(expr);
+        if has_semi {
+            self.borrow_tracker.exit_scope();
+        }
+        let result = result?;
+        if has_semi {
+            self.check_discarded_linear_result(&result.ty, expr.span)?;
+            self.warn_discarded_read(expr, span);
+        }
+        Ok(matches!(result.ty, Type::Never))
+    }
+
+    // W_NOEFFECT is structural. A call, operator, or possibly trapping index
+    // is not a pure value read, even when its result has no consumer.
+    #[inline(never)]
+    fn warn_discarded_read(&mut self, expr: &Expr, span: Span) {
+        let mut base = expr;
+        loop {
+            match &base.kind {
+                ExprKind::Literal(_) | ExprKind::Path(_) => break,
+                ExprKind::Field { expr, .. }
+                | ExprKind::OptionalChain { expr, .. }
+                | ExprKind::TupleIndex { expr, .. }
+                | ExprKind::Paren(expr) => base = expr,
+                _ => return,
+            }
+        }
+        let diag = DiagnosticBuilder::warning()
+            .code("W_NOEFFECT")
+            .message("statement has no effect: its value is computed and then discarded")
+            .span_label(
+                span_to_line_col(expr.span),
+                "this expression has no side effect, so evaluating it as a statement does nothing",
+            )
+            .help(
+                "if a call is missing its parentheses (e.g. `x.method` should be `x.method()`) \
+                 or an assignment its `=`, add them; to discard a value on purpose, write `let _ = …;`",
+            )
+            // The statement's own span; without it the warning
+            // renders positionless and the reader must hunt for it.
+            .span(crate::source_files::span_to_line_col(span))
+            .build();
+        self.diagnostics.push(diag);
+    }
+
+    #[inline(never)]
+    fn check_let_else_statement(
+        &mut self,
+        pattern: &Pattern,
+        ty: Maybe<&verum_ast::Type>,
+        value: &Expr,
+        else_block: &Block,
+    ) -> Result<bool> {
+        // Let-else binds the actual expression type without the storage
+        // adaptation of a plain let. The else block must diverge.
+        let actual = if let Some(annotation) = ty {
+            let expected = self.ast_to_type(annotation)?;
+            let result = self.check_expr(value, &expected)?;
+            self.check_binding_compatibility(&result.ty, &expected, value.span)?;
+            expected
+        } else {
+            self.synth_expr(value)?.ty
+        };
+        self.bind_pattern(pattern, &actual)?;
+        self.check_block(else_block, &Type::never())?;
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn check_deferred_statement(&mut self, expr: &Expr) -> Result<bool> {
+        self.with_origin_merge_scope(|checker| checker.synth_expr(expr))?;
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn check_item_statement(&mut self, item: &Item) -> Result<bool> {
+        // Local implementation signatures have no preceding top-level pass.
+        if let verum_ast::ItemKind::Impl(implementation) = &item.kind {
+            self.register_impl_block(implementation)?;
+        }
+        self.check_local_item(item)?;
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn check_provider_statement(
+        &mut self,
+        context: &Text,
+        value: &Expr,
+        block: Maybe<&Expr>,
+        span: Span,
+    ) -> Result<bool> {
+        // The initializer belongs to the enclosing scope in both forms.
+        let provider = self.synth_expr(value)?;
+        if let Some(block) = block {
+            self.with_lexical_scope(|checker| {
+                checker.bind_provided_context(context, &provider.ty, span)?;
+                let result = checker.synth_expr(block)?;
+                Ok(matches!(result.ty, Type::Never))
+            })
+        } else {
+            self.bind_provided_context(context, &provider.ty, span)?;
+            Ok(false)
         }
     }
 
@@ -14014,3 +13913,7 @@ mod builtin_protection_pin_tests {
 #[cfg(test)]
 #[path = "../../tests/unit/alias_argument_identity.rs"]
 mod alias_argument_identity_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/statement_frames.rs"]
+mod statement_frames;

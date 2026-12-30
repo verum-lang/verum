@@ -72,6 +72,28 @@ use verum_common::{Heap, List, Map, Maybe, Set, Shared, Text, ToText};
 #[allow(unused_imports)]
 use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, resolver::NameKind};
 
+/// Keep the signature data needed for generalization across a body check.
+/// Preparing and publishing the signature in separate frames matters when
+/// a selected receiver requires checking another method body.
+struct FunctionCompletion {
+    param_types: List<Type>,
+    context_requirement: Maybe<crate::di::requirement::ContextRequirement>,
+    func_type_param_vars: List<TypeVar>,
+    func_implicit_type_vars: Set<TypeVar>,
+    func_param_protocol_bounds: Map<TypeVar, List<crate::protocol::ProtocolBound>>,
+    func_param_type_bounds: Map<TypeVar, List<Type>>,
+    structural_conditions: List<crate::protocol::WhereClause>,
+    type_equalities: List<crate::context::TypeEquality>,
+    source_explicit_slots: Maybe<List<Maybe<crate::context::GenericBinder>>>,
+    source_value_parameters: List<Type>,
+    source_returned_value: Maybe<Shared<crate::context::ReturnedValue>>,
+    source_forwarded_overwrites: List<crate::context::ReferentOverwrite>,
+    source_callable_declaration: Maybe<(Text, Shared<FunctionDecl>)>,
+    ambiguity_mark: usize,
+    proto_static_mark: usize,
+    overload_mark: usize,
+}
+
 /// A namespace walk may run under the registry read lock. Give it only
 /// immutable inputs and the caller's view of the registry, so it cannot
 /// re-enter the type checker and acquire the same lock recursively.
@@ -122,6 +144,24 @@ impl NamespaceVisibility<'_> {
         }
         Ok(())
     }
+}
+
+/// A single source call across static lookup, receiver dispatch and loan checking.
+#[derive(Clone, Copy)]
+struct MethodSite<'a> {
+    receiver: &'a Expr,
+    method: &'a Ident,
+    type_args: &'a List<verum_ast::ty::GenericArg>,
+    args: &'a [Expr],
+    span: Span,
+    skip_static_lookup: bool,
+}
+
+/// Static methods, constructors and divergent expressions can finish before
+/// there is a runtime receiver. The other branch borrows the caller's type.
+enum MethodStart<'a> {
+    Resolved(InferResult),
+    Receiver(&'a Type),
 }
 
 impl TypeChecker {
@@ -10003,8 +10043,18 @@ impl TypeChecker {
 
     fn check_function_inner(&mut self, func: &verum_ast::FunctionDecl, scoped_inputs: &[usize]) -> Result<Type> {
         let _global_guard = GlobalDepthGuard::enter()?;
+        let (explicit, inferred, completion) = self.prepare_function_body(func, scoped_inputs)?;
+        let result = self.check_function_output(func, explicit, inferred)?;
+        self.finish_function_body(func, result, completion)
+    }
 
-
+    // The function scope and the depth guard span all three phases.
+    #[inline(never)]
+    fn prepare_function_body(
+        &mut self,
+        func: &FunctionDecl,
+        scoped_inputs: &[usize],
+    ) -> Result<(Maybe<Type>, Maybe<Type>, FunctionCompletion)> {
         // ============================================================
         // Stage Checker Integration for N-level Staged Metaprogramming
         // Stage coherence: runtime code cannot depend on meta-only values, meta code cannot observe runtime state — Stage Coherence Rule
@@ -10792,6 +10842,22 @@ impl TypeChecker {
             }
         }
 
+        let completion = FunctionCompletion {
+            param_types, context_requirement, func_type_param_vars, func_implicit_type_vars,
+            func_param_protocol_bounds, func_param_type_bounds, structural_conditions, type_equalities,
+            source_explicit_slots, source_value_parameters, source_returned_value,
+            source_forwarded_overwrites, source_callable_declaration,
+            ambiguity_mark, proto_static_mark, overload_mark,
+        };
+        Ok((explicit_return_type, return_type_var, completion))
+    }
+
+    fn check_function_output(
+        &mut self,
+        func: &FunctionDecl,
+        explicit_return_type: Maybe<Type>,
+        return_type_var: Maybe<Type>,
+    ) -> Result<Type> {
         // Infer or check body type
         // When we have an explicit return type, use CHECK mode (bidirectional)
         // to propagate the expected type down into the body for better inference.
@@ -10896,6 +10962,23 @@ impl TypeChecker {
             // No body - use explicit return type or default to Unit
             explicit_return_type.unwrap_or_else(Type::unit)
         };
+        Ok(return_type)
+    }
+
+    #[inline(never)]
+    fn finish_function_body(
+        &mut self,
+        func: &FunctionDecl,
+        return_type: Type,
+        completion: FunctionCompletion,
+    ) -> Result<Type> {
+        let FunctionCompletion {
+            param_types, context_requirement, func_type_param_vars, func_implicit_type_vars,
+            func_param_protocol_bounds, func_param_type_bounds, structural_conditions, type_equalities,
+            source_explicit_slots, source_value_parameters, source_returned_value,
+            source_forwarded_overwrites, source_callable_declaration,
+            ambiguity_mark, proto_static_mark, overload_mark,
+        } = completion;
 
         // ============================================================
         // Register function context info for call graph building
@@ -16680,10 +16763,8 @@ impl TypeChecker {
         self.with_call_place_types(receiver, args, |tc| {
             let mut receiver_type = precomputed_recv_ty;
             let mut borrowed_deref_target = None;
-            let mut result = tc.resolve_method_call(
-                receiver, method, type_args, args, span, &mut receiver_type,
-                &mut borrowed_deref_target, skip_static_lookup,
-            )?;
+            let site = MethodSite { receiver, method, type_args, args, span, skip_static_lookup };
+            let mut result = tc.resolve_method_call(site, &mut receiver_type, &mut borrowed_deref_target)?;
             // The call executes after its arguments. They may have opened a
             // dependent witness on this place even if none was live on entry.
             // An erased receiver or a fallback signature supplies no read-only authority.
@@ -16699,90 +16780,14 @@ impl TypeChecker {
                 Some(Type::Function { params, .. }) if params.len() == args.len() => Some(params.as_slice()),
                 _ => None,
             };
-            if kind.is_some()
-                && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
-                && (kind == Some(crate::core_metadata::ReceiverKind::SelfMut) && super::owned_parameter_results::needs_mutable_input_check(&selected)
-                    || super::owned_parameter_results::possible_method_await(&selected))
-                && let Some(target) = &call_target
-            {
-                tc.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
-            }
-            if let Some(kind @ (crate::core_metadata::ReceiverKind::SelfMut | crate::core_metadata::ReceiverKind::SelfValue)) = kind
-                && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
-                && let Some(actual) = receiver_type.as_ref()
-            {
-                let subject = Self::auto_deref_for_method_call(actual);
-                let block = tc.protocol_checker.read().receiver_application_owner(&owner, selected.span)?;
-                if let Some(block) = block {
-                    if kind == crate::core_metadata::ReceiverKind::SelfMut {
-                        tc.prove_selected_member_applications(&subject, &owner, &block, Some(&selected.name.name), span)?;
-                    } else if !result.verified_consumed_payload
-                        && !tc.protocol_dispatch_type_is_known(&subject)
-                        && tc.source_type_registration.applied_consumption.is_some()
-                        && let Some(signature) = &call_target
-                    {
-                        let protocol = tc.protocol_checker.read().source_impl(&owner, &block)?
-                            .map(|implementation| implementation.protocol.clone());
-                        if let Some(protocol) = protocol {
-                            result.verified_consumed_payload = tc.defer_applied_consumption(
-                                &subject, &protocol, &selected.name.name, signature, span,
-                            )?;
-                        }
-                    }
-                }
-            }
+            tc.check_method_applications(
+                span, kind, receiver_type.as_ref(), call_target.as_ref(), &mut result,
+            )?;
             let precise_origins = tc.returned_call_value_origins(span, args, Some(receiver), true);
             let preserves_input_payloads = tc.type_registry.constructed_value(span).is_some()
                 || precise_origins.is_some();
             tc.check_call_loans(args, parameters, borrow)?;
-            match kind {
-                Some(kind) if !kind.meta().allows_mutation => {}
-                Some(crate::core_metadata::ReceiverKind::SelfValue) => {
-                    if let Some((target, _)) = borrowed_deref_target.as_ref() {
-                        // The selected Deref lends its target; owning the wrapper
-                        // does not transfer ownership of the borrowed target.
-                        tc.check_resource_copy(target, receiver.span)?;
-                    } else if let Some(source) = receiver_type.as_ref() {
-                        let value = Self::auto_deref_for_method_call(source);
-                        tc.check_owned_place_read(receiver, &value, Some(source))?;
-                    } else {
-                        tc.check_write_access(receiver, None, method.span)?;
-                    }
-                }
-                Some(crate::core_metadata::ReceiverKind::SelfMut) => {
-                    let direct_receiver = receiver_type.as_ref().filter(|_| borrowed_deref_target.is_none());
-                    tc.check_exclusive_method_loans(receiver, span, method.span, direct_receiver)?;
-                    if let Some((_, hops)) = borrowed_deref_target {
-                        // A mutable borrow requires DerefMut at every selected
-                        // step, including carriers elided on shared reads.
-                        tc.record_deref_adjustment(receiver.span, hops);
-                        tc.check_write_access(receiver, receiver_type.as_ref(), method.span)?;
-                        if let Some(projection) = tc.deref_adjustments.get_mut(&receiver.span) {
-                            projection.mutable = true;
-                        }
-                    } else {
-                        tc.check_write_access(receiver, receiver_type.as_ref(), method.span)?;
-                    }
-                }
-                _ => tc.check_write_access(receiver, receiver_type.as_ref(), method.span)?,
-            }
-            if let Some(ty) = receiver_type.as_ref() {
-                if let Some((root, projection)) = Self::named_field_place(receiver) {
-                    // An argument may have moved this field since the receiver was evaluated.
-                    tc.affine_tracker.check_field_available(&root, &projection, false, span)?;
-                    if kind.is_none_or(|kind| kind.meta().is_by_value) {
-                        tc.track_affine_field_access(&root, &projection, ty, span)?;
-                    }
-                } else if let ExprKind::Path(path) = &receiver.kind
-                    && let [verum_ast::ty::PathSegment::Name(name)] = path.segments.as_slice()
-                    && tc.affine_tracker.is_affine_binding(&name.name)
-                    && kind.map_or_else(|| tc.method_takes_self_by_value(ty, method),
-                                        |kind| kind.meta().is_by_value)
-                {
-                    tc.affine_tracker.use_value(&name.name, span)?;
-                }
-            }
-            tc.type_registry.record_receiver_kind(span, kind);
+            tc.check_method_receiver_access(site, kind, receiver_type.as_ref(), borrowed_deref_target.as_ref())?;
             let borrowed_inputs = !args.is_empty() && parameters.is_some_and(|params| {
                 params.len() == args.len() && params.iter().all(|operand|
                     matches!(operand, Type::Reference { .. } | Type::CheckedReference { .. }))
@@ -16982,6 +16987,110 @@ impl TypeChecker {
         })
     }
 
+    fn check_method_applications(
+        &mut self,
+        span: Span,
+        kind: Maybe<crate::core_metadata::ReceiverKind>,
+        receiver_type: Maybe<&Type>,
+        call_target: Maybe<&Type>,
+        result: &mut InferResult,
+    ) -> Result<()> {
+        if kind.is_some()
+            && let Some((owner, selected)) = self.type_registry.callable_declaration(span).cloned()
+            && (kind == Some(crate::core_metadata::ReceiverKind::SelfMut) && super::owned_parameter_results::needs_mutable_input_check(&selected)
+                || super::owned_parameter_results::possible_method_await(&selected))
+            && let Some(target) = call_target
+        {
+            self.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
+        }
+        if let Some(kind @ (crate::core_metadata::ReceiverKind::SelfMut | crate::core_metadata::ReceiverKind::SelfValue)) = kind
+            && let Some((owner, selected)) = self.type_registry.callable_declaration(span).cloned()
+            && let Some(actual) = receiver_type
+        {
+            let subject = Self::auto_deref_for_method_call(actual);
+            let block = self.protocol_checker.read().receiver_application_owner(&owner, selected.span)?;
+            if let Some(block) = block {
+                if kind == crate::core_metadata::ReceiverKind::SelfMut {
+                    self.prove_selected_member_applications(&subject, &owner, &block, Some(&selected.name.name), span)?;
+                } else if !result.verified_consumed_payload
+                    && !self.protocol_dispatch_type_is_known(&subject)
+                    && self.source_type_registration.applied_consumption.is_some()
+                    && let Some(signature) = call_target
+                {
+                    let protocol = self.protocol_checker.read().source_impl(&owner, &block)?
+                        .map(|implementation| implementation.protocol.clone());
+                    if let Some(protocol) = protocol {
+                        result.verified_consumed_payload = self.defer_applied_consumption(
+                            &subject, &protocol, &selected.name.name, signature, span,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep temporary place and dereference data out of the selected
+    /// implementation's write-footprint check, which can enter a body.
+    fn check_method_receiver_access(
+        &mut self,
+        site: MethodSite<'_>,
+        kind: Maybe<crate::core_metadata::ReceiverKind>,
+        receiver_type: Maybe<&Type>,
+        borrowed_deref_target: Maybe<&(Type, usize)>,
+    ) -> Result<()> {
+        let MethodSite { receiver, method, span, .. } = site;
+        match kind {
+            Some(kind) if !kind.meta().allows_mutation => {}
+            Some(crate::core_metadata::ReceiverKind::SelfValue) => {
+                if let Some((target, _)) = borrowed_deref_target {
+                    // The selected Deref lends its target; owning the wrapper
+                    // does not transfer ownership of the borrowed target.
+                    self.check_resource_copy(target, receiver.span)?;
+                } else if let Some(source) = receiver_type {
+                    let value = Self::auto_deref_for_method_call(source);
+                    self.check_owned_place_read(receiver, &value, Some(source))?;
+                } else {
+                    self.check_write_access(receiver, None, method.span)?;
+                }
+            }
+            Some(crate::core_metadata::ReceiverKind::SelfMut) => {
+                let direct_receiver = receiver_type.filter(|_| borrowed_deref_target.is_none());
+                self.check_exclusive_method_loans(receiver, span, method.span, direct_receiver)?;
+                if let Some((_, hops)) = borrowed_deref_target {
+                    // A mutable borrow requires DerefMut at every selected
+                    // step, including carriers elided on shared reads.
+                    self.record_deref_adjustment(receiver.span, *hops);
+                    self.check_write_access(receiver, receiver_type, method.span)?;
+                    if let Some(projection) = self.deref_adjustments.get_mut(&receiver.span) {
+                        projection.mutable = true;
+                    }
+                } else {
+                    self.check_write_access(receiver, receiver_type, method.span)?;
+                }
+            }
+            _ => self.check_write_access(receiver, receiver_type, method.span)?,
+        }
+        if let Some(ty) = receiver_type {
+            if let Some((root, projection)) = Self::named_field_place(receiver) {
+                // An argument may have moved this field since the receiver was evaluated.
+                self.affine_tracker.check_field_available(&root, &projection, false, span)?;
+                if kind.is_none_or(|kind| kind.meta().is_by_value) {
+                    self.track_affine_field_access(&root, &projection, ty, span)?;
+                }
+            } else if let ExprKind::Path(path) = &receiver.kind
+                && let [verum_ast::ty::PathSegment::Name(name)] = path.segments.as_slice()
+                && self.affine_tracker.is_affine_binding(&name.name)
+                && kind.map_or_else(|| self.method_takes_self_by_value(ty, method),
+                                    |kind| kind.meta().is_by_value)
+            {
+                self.affine_tracker.use_value(&name.name, span)?;
+            }
+        }
+        self.type_registry.record_receiver_kind(span, kind);
+        Ok(())
+    }
+
     fn incoming_protocol_parameter(&mut self, mut object: &Expr) -> Option<Span> {
         while let ExprKind::Paren(inner) = &object.kind { object = inner; }
         let ExprKind::Path(path) = &object.kind else { return None; };
@@ -17064,17 +17173,14 @@ impl TypeChecker {
         Ok(Some(InferResult::method(result, kind).with_bound_member(member)))
     }
 
-    fn resolve_method_call(
+    /// End the static lookup frame before importing receiver implementations.
+    /// Importing an implementation can itself prove associated type bounds.
+    fn prepare_method_receiver<'a>(
         &mut self,
-        receiver: &Expr,
-        method: &Ident,
-        type_args: &List<verum_ast::ty::GenericArg>,
-        args: &[Expr],
-        span: Span,
-        precomputed_recv_ty: &mut Option<Type>,
-        borrowed_deref_target: &mut Option<(Type, usize)>,
-        skip_static_lookup: bool,
-    ) -> Result<InferResult> {
+        site: MethodSite<'_>,
+        precomputed_recv_ty: &'a mut Maybe<Type>,
+    ) -> Result<MethodStart<'a>> {
+        let MethodSite { receiver, method, type_args, args, span, skip_static_lookup } = site;
         self.clear_pending_arity();
         self.infer_method_call_inner_impl_traced_entry(receiver, method);
         if crate::ctor_trace_enabled() {
@@ -17084,18 +17190,9 @@ impl TypeChecker {
                 precomputed_recv_ty.as_ref().map(|t| format!("{:?}", t)),
             );
         }
-        // DEBUG: Track receiver expression kind for min/max method calls
-        #[cfg(debug_assertions)]
-        if method.name.as_str() == "min" || method.name.as_str() == "max" {
-            // eprintln!("[DEBUG method_call_start] method='{}', receiver.kind={:?}, receiver.span={:?}",
-            // method.name.as_str(),
-            // std::mem::discriminant(&receiver.kind),
-            // receiver.span);
-        }
-
         if !skip_static_lookup
             && let Some(result) = self.try_context_method_call(receiver, method, type_args, args, span)? {
-            return Ok(result);
+            return Ok(MethodStart::Resolved(result));
         }
 
         if let Some(r) = self.try_resolve_pre_receiver_method(
@@ -17120,7 +17217,7 @@ impl TypeChecker {
                     span,
                 });
             }
-            return Ok(r);
+            return Ok(MethodStart::Resolved(r));
         }
 
 
@@ -17177,7 +17274,7 @@ impl TypeChecker {
                     Type::Function { params, return_type, .. } =>
                         self.check_constructor_call(args, &params, &return_type, span),
                     unit => self.check_constructor_call(args, &[], &unit, span),
-                };
+                }.map(MethodStart::Resolved);
             }
             let variant_text = verum_common::Text::from(method.name.as_str());
             let is_variant_of_recv = self
@@ -17242,12 +17339,12 @@ impl TypeChecker {
                                     recv_type_name, method.name, params, return_type,
                                 );
                             }
-                            return self.check_constructor_call(args, &params, &return_type, span);
+                            return self.check_constructor_call(args, &params, &return_type, span).map(MethodStart::Resolved);
                         }
                     } else if args.is_empty() {
                         // Unit variant invoked with explicit empty args
                         // (`T.None()`) — return the constructed value.
-                        return self.check_constructor_call(args, &[], &return_type, span);
+                        return self.check_constructor_call(args, &[], &return_type, span).map(MethodStart::Resolved);
                     }
                 }
             }
@@ -17347,7 +17444,7 @@ impl TypeChecker {
         // Never propagation: any method call on Never produces Never.
         // This suppresses cascading errors from unresolved super/module paths.
         if matches!(recv_ty_raw, Type::Never) {
-            return Ok(InferResult::new(Type::Never));
+            return Ok(MethodStart::Resolved(InferResult::new(Type::Never)));
         }
 
         // Keep a refinement until the candidate's receiver permission is known.
@@ -17358,8 +17455,20 @@ impl TypeChecker {
 
         self.check_structural_method_import(recv_ty_raw, &method.name, method.span)?;
 
-        let method_name_str = method.name.as_str();
+        Ok(MethodStart::Receiver(recv_ty_raw))
+    }
 
+    fn resolve_method_call(
+        &mut self,
+        site: MethodSite<'_>,
+        precomputed_recv_ty: &mut Maybe<Type>,
+        borrowed_deref_target: &mut Maybe<(Type, usize)>,
+    ) -> Result<InferResult> {
+        let recv_ty_raw = match self.prepare_method_receiver(site, precomputed_recv_ty)? {
+            MethodStart::Resolved(result) => return Ok(result),
+            MethodStart::Receiver(ty) => ty,
+        };
+        let MethodSite { method, span, .. } = site;
         // AUTO-DEREFERENCE: For method calls on references/Heap, use the underlying type
         // This enables ref.len() to call .len() on the underlying value
         // CBGR implementation: epoch-based generation tracking, acquire-release memory ordering, lock-free ABA-protected maps, ThinRef 16 bytes, FatRef 24 bytes — #auto-dereference
@@ -17377,6 +17486,19 @@ impl TypeChecker {
         }
         self.load_source_receiver_methods(&recv_ty)?;
         self.check_source_method_visibility(&recv_ty, method.name.as_str(), span)?;
+
+        self.dispatch_receiver_method(site, recv_ty_raw, recv_ty, borrowed_deref_target)
+    }
+
+    fn dispatch_receiver_method(
+        &mut self,
+        site: MethodSite<'_>,
+        recv_ty_raw: &Type,
+        recv_ty: Type,
+        borrowed_deref_target: &mut Maybe<(Type, usize)>,
+    ) -> Result<InferResult> {
+        let MethodSite { receiver, method, type_args, args, span, skip_static_lookup } = site;
+        let method_name_str = method.name.as_str();
 
         // ============================================================
         // DYN PROTOCOL METHOD RESOLUTION
