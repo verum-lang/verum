@@ -19,24 +19,14 @@ import tomllib
 
 import check_linux_pair as pair
 from check_replay import FINITE, GST_ELABORATOR, NATIVE, PI, require, same, sha
+from linux_pair_policy import (CHECKER, CHECKER_INPUT_SHA256, LINUX, LOCK_SHA256, REVISION,
+                               TOOLCHAIN, TOOLCHAIN_SHA256, TOOL_COMMITS, build_commands, check_versions)
 
 
-REVISION = "0333c7d8bf7847030f13027bf9653339e95ec214"
-LOCK_SHA256 = "9e969675b39849937f7208ef806189b8a47704c019763ed065c0a59f95c1536e"
-TOOLCHAIN = "nightly-2026-08-20"
-TOOLCHAIN_SHA256 = "959d5034bf97a4655d7442838b5ed74dfb50a3b80f7181c39c5772ff4a0dcbcf"
-# The reviewed BLAKE3 checker identity and a SHA-256 pin on exactly the
-# same framed inputs. This allows an offline preflight using Python alone.
-CHECKER = "f9e53c77fa9bc89d610120c938ac9bd58f68b54e0fe00f7bdb98130157d63a86"
-CHECKER_INPUT_SHA256 = "048ff4a410a6d0965f9ee216f03a40f2d9f38ceddf3009f488f77ec119c79b32"
 NATIVE_INPUTS = ("admission.rs", "binders.rs", "limits.rs", "process.rs", "main.rs",
                  "derivation.rs", "proof_checker.rs", "proof_checker/head.rs",
                  "proof_checker/universe_offset.rs", "proof_checker_nbe.rs")
 MANIFEST = "gst-verum-toolchain.json"
-BUILDS = (
-    ("-p", "verum_proof", "--features", "process", "--bin", pair.NATIVE),
-    ("-p", "verum_source_proof", "--bin", pair.SOURCE),
-)
 
 
 def run(root, env, *command):
@@ -92,13 +82,8 @@ def check_profiles(root):
 
 
 def tool_versions(root, env):
-    versions = {}
-    for tool, commit in (("rustc", "f7d782a3b"), ("cargo", "514c56dd7")):
-        version = run(root, env, "rustup", "run", TOOLCHAIN, tool, "-Vv")
-        require(f"host: {pair.TARGET}" in version.splitlines()
-                and re.search(rf"^commit-hash: {commit}[0-9a-f]{{31}}$", version, re.M),
-                f"unexpected {tool} version or host")
-        versions[tool] = version
+    versions = {tool: run(root, env, "rustup", "run", TOOLCHAIN, tool, "-Vv") for tool in TOOL_COMMITS}
+    check_versions(versions, cross=False)
     return versions
 
 
@@ -118,12 +103,9 @@ def prepare(checkout, output):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".verum-pair-") as tmp:
         target = Path(tmp) / "target"
         env.update(CARGO_TARGET_DIR=str(target), TMPDIR=tmp)
-        commands = []
-        for selection in BUILDS:
-            command = ["rustup", "run", TOOLCHAIN, "cargo", "build", "--frozen",
-                       "--release", "-j", "1", *selection]
+        commands = build_commands()
+        for command in commands:
             run(root, env, *command)
-            commands.append(command)
             check_checkout(root, env)
         check_profiles(root)
 
@@ -144,7 +126,7 @@ def prepare(checkout, output):
         abi = {name: pair.inspect(binaries / name, host) for name in digests}
         data = (json.dumps(pin, indent=2, sort_keys=True) + "\n").encode()
         (package / MANIFEST).write_bytes(data)
-        receipt = dict(schema="verum-linux-pair-preparation/1", qualification="pending",
+        receipt = dict(schema=LINUX, qualification="pending",
                        workers_executed=False, revision=REVISION, cargo_lock_sha256=LOCK_SHA256,
                        toolchain=TOOLCHAIN, toolchain_sha256=TOOLCHAIN_SHA256, versions=versions,
                        target=pair.TARGET, host_glibc=host, commands=commands, abi=abi,

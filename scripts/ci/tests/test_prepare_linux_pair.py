@@ -11,7 +11,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "gst")]
 import prepare_linux_pair as prepare
-from test_gst_linux_pair import READELF, fake_header
+from test_gst_linux_pair import READELF, fake_header, fake_versions
 
 
 class Preparation(unittest.TestCase):
@@ -70,8 +70,7 @@ class Preparation(unittest.TestCase):
                 return self.dirty
         self.assertEqual(cmd[:3], ("rustup", "run", "nightly-2026-08-20"))
         if cmd[-1] == "-Vv":
-            short = {"rustc": "f7d782a3b", "cargo": "514c56dd7"}[cmd[3]]
-            return f"host: {self.tool_host}\ncommit-hash: {short}{'0' * 31}"
+            return fake_versions(self.tool_host)[cmd[3]]
         self.assertEqual(cmd[3:5], ("cargo", "build"))
         self.builds.append((cmd, env.copy()))
         if cmd[-1] == self.fail_build:

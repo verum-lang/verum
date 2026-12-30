@@ -362,6 +362,7 @@ nor execute the workers.
 ```sh
 python3 -B scripts/ci/tests/test_prepare_linux_pair.py
 python3 -B scripts/ci/tests/test_gst_linux_pair.py
+python3 -B scripts/ci/tests/test_gst_linux_evidence.py
 python3 -B scripts/ci/tests/test_check_gst_replay.py
 ```
 
@@ -377,10 +378,11 @@ or GST credentials. The debug workers in `audit-gates.yml` and the CLI in
 The artifact `gst-linux-pair-x86_64` retains `gst-linux-pair-x86_64.tar` for
 seven days. The tar preserves the executable modes. Its root contains
 `bin/verum-source-replay`, `bin/verum-proof`, `gst-verum-toolchain.json`
-and `preparation.json`. The job prints the SHA-256 of the tar and of the
-manifest. These are measurements from the producer. The reviewer can check
-the archive digest separately for transfer integrity. Both receiving
-commands below require the independently approved **manifest** SHA-256.
+and `preparation.json`. The job prints the SHA-256 digests of the tar,
+manifest and preparation record. The archive digest covers transport.
+The Linux gate requires independently approved digests of both JSON
+files and the worker source revision. The Noesis client consumes the
+approved manifest digest.
 After review, extract the tar into a fresh directory and set `CANDIDATE`
 to its absolute path. Skip the local build instructions when using this
 artifact.
@@ -444,10 +446,17 @@ match the two executable digests. Each digest uses lowercase hexadecimal.
 An independent reviewer must confirm the sources, toolchain, ABI, worker
 digests and exact manifest bytes, including the final newline.
 
-On the receiving host obtain `PIN_SHA256` and `ELABORATOR` from that review.
-Never populate the approved digest from the incoming manifest or
-`preparation.json`. Both files travel with the candidate. Keep the GST
-installation and its canonical manifest unchanged.
+On the receiving host obtain `PIN_SHA256`, `PREPARATION_SHA256`,
+`SOURCE_REVISION` and `ELABORATOR` from that review. Check the source
+revision, toolchain, commands and ABI in the preparation record against
+the build inputs. The manifest alone only identifies the two executables
+and the checker profile. Never derive the approved values from the incoming
+JSON files. Keep the GST installation and its canonical manifest unchanged.
+
+The direct gate also accepts a reviewed cross-build record with schema
+`verum-linux-cross-preparation/1` and status `cross_pending`. Static
+ELF inspection on the build host leaves execution on Ubuntu outstanding.
+The same Linux checks and consumer replay apply to both build routes.
 
 ### Checking the fixed GST worker policy
 
@@ -464,17 +473,21 @@ PIN="$CANDIDATE/gst-verum-toolchain.json"
 git -C "$GST" --no-replace-objects cat-file -e 'f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481^{commit}'
 python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
   --pin-sha256 "${PIN_SHA256:?independently approved digest required}" \
+  --preparation "$CANDIDATE/preparation.json" \
+  --preparation-sha256 "${PREPARATION_SHA256:?approved preparation digest required}" \
+  --source-revision "${SOURCE_REVISION:?approved worker revision required}" \
   --elaborator "${ELABORATOR:?approved source identity required}" \
   --require-gst-policy "$GST" > linux-gst-direct.json
 ```
 
-The gate checks the exact manifest digest before parsing JSON and again
+The gate checks both approved JSON digests before parsing and again
 before retaining the pair. Both executables must pass SHA-256, ELF, loader,
 dependency and versioned-import checks before either runs. Missing ABI
 evidence or a glibc requirement above 2.39 stops the check.
 
 Require exit zero, schema `verum-linux-pair-smoke/1`, the approved
-`manifest_sha256`, `scope=gst-direct-controls` and `gst_revision` equal to
+`manifest_sha256`, `preparation_sha256` and `source_revision`, the expected
+`preparation_schema`, `scope=gst-direct-controls` and `gst_revision` equal to
 `f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481`.
 The command reads the policy, `Bridges.vr` and four expected reports from
 those Git objects. It compares the complete `balance_excess` original and
@@ -482,6 +495,15 @@ mutation under `--worker`, and the finite `x` and `false` cases under
 `--check-requires`. The native process rechecks the two positive judgments,
 the requires witness and the counterexample. The direct protocol has no
 module check, so this report carries `modules=null`.
+
+For independent review, extract the two `source[].supervised_native.primary`
+entries from the actual Linux output. Each entry contains the exact
+`judgment` sent to the native process. Compare its `statement` to the
+independently expected closed type and inspect `certificate.term`. Verify
+`judgment_sha256`, `statement_sha256` and `term_sha256` over each respective
+value using `check_replay.encode` in wire order. Keep the `requires` and
+`counterexample` roles separate. The raw source worker output digest
+`receipt_sha256` covers the entire response, including its serialization.
 
 ### GST consumer acceptance
 

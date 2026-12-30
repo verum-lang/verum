@@ -3,9 +3,10 @@
 
 python3 -B scripts/gst/check_linux_pair.py BIN_DIR --pin APPROVED.json \
     --pin-sha256 PIN_HEX --elaborator ELABORATOR_HEX [--stage NEW_DIR] \
-    [--require-gst-policy GST_GIT]
+    [--require-gst-policy GST_GIT --preparation PREPARATION.json \
+     --preparation-sha256 PREPARATION_HEX --source-revision VERUM_COMMIT]
 
-Supply the exact manifest digest and the elaborator from independent review.
+Obtain both digests, the source revision and elaborator from independent review.
 Requires Python 3.11+, readelf and an executable temporary filesystem on
 Ubuntu 24.04 x86_64. This checks the pair and the selected probes only.
 """
@@ -23,19 +24,18 @@ import sys
 import tempfile
 
 import check_replay as gate
+import linux_pair_policy as policy
 from check_external import TYPE, app, binder, binding, pi, term
 from check_replay import encode, require, same, sha
+from linux_pair_policy import NATIVE, SOURCE, TARGET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
 from check_aot_dependencies import InspectionError, parse_elf, run_inspector
 from check_release_assets import binary_identity
 
-TARGET = "x86_64-unknown-linux-gnu"
 UBUNTU_GLIBC = (2, 39)
 MAX_WORKER_BYTES = 32 << 20
 MAX_PIN_BYTES = 64 << 10
-SOURCE = "verum-source-replay"
-NATIVE = "verum-proof"
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 LIBRARIES = {"libc.so.6", "libgcc_s.so.1", "libm.so.6", "libpthread.so.0",
              "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}
@@ -54,13 +54,14 @@ def host_version():
     return value.split()[1]
 
 
-def load_pin(path, expected):
-    require(re.fullmatch("[0-9a-f]{64}", expected), "invalid manifest SHA-256")
-    require(path.is_file(), "expected a regular manifest file")
+def load_pin(path, expected, label="manifest"):
+    require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected),
+            f"invalid {label} SHA-256")
+    require(path.is_file(), f"expected a regular {label} file")
     with path.open("rb") as stream:
         raw = stream.read(MAX_PIN_BYTES + 1)
-    require(len(raw) <= MAX_PIN_BYTES, "manifest exceeds 64 KiB")
-    require(sha(raw) == expected, "manifest SHA-256 mismatch")
+    require(len(raw) <= MAX_PIN_BYTES, f"{label} exceeds 64 KiB")
+    require(sha(raw) == expected, f"{label} SHA-256 mismatch")
     return gate.decode(raw)
 
 
@@ -267,6 +268,14 @@ def gst_controls(root, manifest, pin, elaborator):
     return controls
 
 
+def replay_evidence(native, checker, judgment):
+    """Retain the precise source-produced input to the independent checker."""
+    report = gate.replay(native, checker, judgment)
+    same(report["judgment_sha256"], sha(encode(judgment)), "native judgment")
+    same(report["statement_sha256"], sha(encode(judgment["statement"])), "native statement")
+    return dict(report, judgment=judgment, term_sha256=sha(encode(judgment["certificate"]["term"])))
+
+
 def check_legacy(source, checker, controls):
     traces = []
     for query, expected, positive in controls:
@@ -274,19 +283,32 @@ def check_legacy(source, checker, controls):
         status, report, digest = gate.invoke([source, mode], query, 4 * gate.ADMISSION["max_bytes"])
         require(status == 0, f"source worker exited {status}")
         jobs = gate.check_direct(query, report, expected, positive, checker)
-        traces.append(dict(mode=mode, status=report["status"], request_sha256=sha(encode(query)),
+        traces.append(dict(mode=mode, status=report["status"], source=report["source"],
+                           profile=report["profile"], request_sha256=sha(encode(query)),
                            receipt_sha256=digest, supervised_native={
-                               role: gate.replay(source.with_name(NATIVE), checker, proof)
+                               role: replay_evidence(source.with_name(NATIVE), checker, proof)
                                for role, proof in jobs.items()
                            }))
     return traces
 
 
-def qualify(directory, manifest, pin_sha256, elaborator, stage=None, gst=None):
+def qualify(directory, manifest, pin_sha256, elaborator, stage=None, gst=None, *,
+            preparation=None, preparation_sha256=None, source_revision=None):
+    provenance = (preparation, preparation_sha256, source_revision)
+    legacy = gst is not None
+    require(all((value is not None) == legacy for value in provenance),
+            "--require-gst-policy, --preparation, --preparation-sha256 and --source-revision "
+            "must be supplied together")
     pin = load_pin(manifest, pin_sha256)
+    record = load_pin(preparation, preparation_sha256, "preparation") if legacy else None
     host = host_version()
     check_inputs(directory, pin, elaborator)
-    controls = gst_controls(gst, manifest, pin, elaborator) if gst else None
+    binding = {}
+    if legacy:
+        policy.check_preparation(record, source_revision, pin, pin_sha256, elaborator)
+        binding = dict(preparation_schema=record["schema"], preparation_sha256=preparation_sha256,
+                       source_revision=source_revision)
+    controls = gst_controls(gst, manifest, pin, elaborator) if legacy else None
     if stage:
         require(not os.path.lexists(stage), "stage destination already exists")
     with tempfile.TemporaryDirectory(dir=stage.parent if stage else None) as tmp:
@@ -298,6 +320,17 @@ def qualify(directory, manifest, pin_sha256, elaborator, stage=None, gst=None):
             (pair / name).chmod(0o500)
         check_inputs(pair, pin, elaborator)
         abi = {name: inspect(pair / name, host) for name in (SOURCE, NATIVE)}
+
+        def confirm_inputs():
+            check_inputs(pair, pin, elaborator)
+            check_inputs(directory, pin, elaborator)
+            load_pin(manifest, pin_sha256)
+            if legacy:
+                load_pin(preparation, preparation_sha256, "preparation")
+
+        if legacy:
+            same(record["abi"], abi, "preparation ELF metadata")
+            confirm_inputs()
         checker = pin["checker"]
         if controls is not None:
             sources = check_legacy(pair / SOURCE, checker, controls)
@@ -310,17 +343,15 @@ def qualify(directory, manifest, pin_sha256, elaborator, stage=None, gst=None):
                   gate.replay(pair / NATIVE, checker, dict(positive, statement=TYPE),
                               "rejected", "statement_mismatch"),
                   gate.replay(pair / NATIVE, checker, positive, "resource_exhausted", "wall_limit", wall=0)]
-        modules = None if gst else check_modules(pair / SOURCE, checker, elaborator, scratch)
-        check_inputs(pair, pin, elaborator)
-        check_inputs(directory, pin, elaborator)
-        load_pin(manifest, pin_sha256)
+        modules = None if legacy else check_modules(pair / SOURCE, checker, elaborator, scratch)
+        confirm_inputs()
         if stage:
             pair.rename(stage)
     return dict(schema="verum-linux-pair-smoke/1", target=TARGET, host_glibc=host, abi=abi,
                 host_os="ubuntu-24.04", manifest_sha256=pin_sha256,
-                scope="gst-direct-controls" if gst else "supervised-and-modules",
-                gst_revision=gate.MODULE_GST if gst else None,
-                pin=pin, elaborator=elaborator, source=sources, native=native, modules=modules)
+                scope="gst-direct-controls" if legacy else "supervised-and-modules",
+                gst_revision=gate.MODULE_GST if legacy else None,
+                pin=pin, elaborator=elaborator, source=sources, native=native, modules=modules, **binding)
 
 
 if __name__ == "__main__":
@@ -331,11 +362,15 @@ if __name__ == "__main__":
     parser.add_argument("--elaborator", required=True)
     parser.add_argument("--require-gst-policy", type=Path, metavar="GST_GIT",
                         help="check the pinned GST direct protocol and four fixtures instead of newer modules")
+    parser.add_argument("--preparation", type=Path, help="preparation.json required for GST")
+    parser.add_argument("--preparation-sha256", help="independently approved SHA-256 of raw preparation.json")
+    parser.add_argument("--source-revision", help="independently approved full Verum worker commit for GST")
     parser.add_argument("--stage", type=Path, help="retain the two checked executables in a new directory")
     args = parser.parse_args()
     try:
         result = qualify(args.directory, args.pin, args.pin_sha256, args.elaborator,
-                         args.stage, args.require_gst_policy)
+                         args.stage, args.require_gst_policy, preparation=args.preparation,
+                         preparation_sha256=args.preparation_sha256, source_revision=args.source_revision)
         print(json.dumps(result, allow_nan=False))
     except (InspectionError, OSError, ValueError, TypeError, KeyError, RecursionError,
             subprocess.SubprocessError) as error:
