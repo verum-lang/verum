@@ -363,6 +363,7 @@ nor execute the workers.
 python3 -B scripts/ci/tests/test_prepare_linux_pair.py
 python3 -B scripts/ci/tests/test_gst_linux_pair.py
 python3 -B scripts/ci/tests/test_gst_linux_evidence.py
+python3 -B scripts/ci/tests/test_gst_linux_attestation.py
 python3 -B scripts/ci/tests/test_check_gst_replay.py
 ```
 
@@ -504,6 +505,26 @@ independently expected closed type and inspect `certificate.term`. Verify
 value using `check_replay.encode` in wire order. Keep the `requires` and
 `counterexample` roles separate. The raw source worker output digest
 `receipt_sha256` covers the entire response, including its serialization.
+
+The reviewer can run this comparison offline on another host. Obtain
+`REPORT_SHA256` from the approved Linux run through an independent channel.
+Use the same pinned inputs as the runner and a checkout containing the
+specified GST objects.
+
+```sh
+python3 -B scripts/gst/check_linux_evidence.py linux-gst-direct.json \
+  --report-sha256 "${REPORT_SHA256:?approved report digest required}" \
+  --gst "$GST" --pin "$PIN" --pin-sha256 "$PIN_SHA256" \
+  --preparation "$CANDIDATE/preparation.json" \
+  --preparation-sha256 "$PREPARATION_SHA256" \
+  --source-revision "$SOURCE_REVISION" --elaborator "$ELABORATOR"
+```
+
+Require exit zero and `scope=offline-gst-direct-comparison`. The comparison
+reconstructs the expected closed types, checks the exact pinned terms and
+compares each role and consumer-visible result, including negative controls.
+It cannot establish that processes ran or that the host enforced the reported
+limits. Keep the Linux run and GST consumer acceptance as separate evidence.
 
 ### GST consumer acceptance
 

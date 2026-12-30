@@ -31,6 +31,7 @@ jobs:
           python3 -B scripts/ci/tests/test_gst_linux_pair.py
           python3 -B scripts/ci/tests/test_prepare_linux_pair.py
           python3 -B scripts/ci/tests/test_gst_linux_evidence.py
+          python3 -B scripts/ci/tests/test_gst_linux_attestation.py
       - name: Install the pinned toolchain and fill Cargo cache
         working-directory: workers
         run: |
