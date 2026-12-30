@@ -3504,6 +3504,11 @@ pub(crate) fn value_copy(
             }
             copy_container_spine(state, src_ptr, TypeId::DEQUE, TypeId::UNIT, 4, 0, cap, cap)
         }
+        // A standalone reallocated array may use UNIT for both slot and
+        // byte storage. Preserve only its layout, never pin or borrow state.
+        TypeId::UNIT => copy_object_data(
+            state, src_ptr, type_id, data_size, header.flags & heap::ObjectFlags::HAS_REFS,
+        ),
         // Records, variants, tuples: a fresh object carrying the same
         // slots.
         _ => copy_object_data(state, src_ptr, type_id, data_size, heap::ObjectFlags::empty()),

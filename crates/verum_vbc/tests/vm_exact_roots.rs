@@ -578,6 +578,15 @@ fn raw_unit_payload_is_not_a_value_array() {
 
 #[test]
 fn reallocation_preserves_the_distinction_between_words_and_raw_bits() {
+    check_reallocated_unit(false);
+}
+
+#[test]
+fn clone_preserves_reallocated_unit_slots_but_does_not_trace_raw_bits() {
+    check_reallocated_unit(true);
+}
+
+fn check_reallocated_unit(clone: bool) {
     use verum_vbc::{
         FunctionDescriptor, Instruction, bytecode::encode_instruction, instruction::MemSubOpcode,
         interpreter::Interpreter, module::ParamDescriptor,
@@ -598,10 +607,22 @@ fn reallocation_preserves_the_distinction_between_words_and_raw_bits() {
             sub_op: MemSubOpcode::Realloc as u8,
             operands: vec![3, 0, 1, 2, 1],
         },
-        Instruction::Ret { value: Reg(3) },
     ] {
         encode_instruction(&op, &mut module.bytecode);
     }
+    let value = if clone {
+        encode_instruction(
+            &Instruction::Clone {
+                dst: Reg(0),
+                src: Reg(3),
+            },
+            &mut module.bytecode,
+        );
+        Reg(0)
+    } else {
+        Reg(3)
+    };
+    encode_instruction(&Instruction::Ret { value }, &mut module.bytecode);
     let id = module.add_function(FunctionDescriptor {
         name,
         params: [ParamDescriptor::default()].into_iter().collect(),
@@ -631,5 +652,10 @@ fn reallocation_preserves_the_distinction_between_words_and_raw_bits() {
         let marked = vm.state.shadow_mark();
         assert!(!marked.is_reachable(src.as_ptr().addr()));
         assert_eq!(marked.is_reachable(child), slots);
+        // The original and the intermediate allocation cannot keep the
+        // record alive. Only the returned storage remains rooted.
+        let sweep = vm.state.collect_unreachable_at_safepoint();
+        assert_eq!(sweep.live_after, 1 + usize::from(slots));
+        assert_eq!(vm.state.shadow_mark().is_reachable(child), slots);
     }
 }
