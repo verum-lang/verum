@@ -93,6 +93,7 @@ fn fixture(dst: Reg) -> (InterpreterState, Value, Value) {
         receiver: Reg(7),
         close,
         leaders: Default::default(),
+        exits: Default::default(),
     };
     let graph = graph::Flow::link(&m.bytecode, start, SLOTS, scope).unwrap();
     let mut s = InterpreterState::new(Arc::new(m));

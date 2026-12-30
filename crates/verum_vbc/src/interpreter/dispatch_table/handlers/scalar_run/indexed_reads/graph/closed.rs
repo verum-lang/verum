@@ -106,6 +106,7 @@ impl Projection {
                     site,
                     next: Some(_),
                 } if flow.calls == Calls::PrivateMethods => site.scalar_destination(scalar)?,
+                Exit::LeaveUnless { .. } if flow.calls == Calls::PrivateMethods => continue,
                 Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
                 _ => continue,
             };
@@ -253,6 +254,16 @@ impl Flow {
                     Exit::Branch { test, arms } => {
                         choice = usize::from(lanes[usize::from(test)].is_truthy());
                         arms[choice]
+                    }
+                    Exit::LeaveUnless { test, take, next, .. } => {
+                        // A side exit discards *every* turn. No method has
+                        // published, no receipt has moved, and the ordinary
+                        // New path still owns both the cleanup and the EH stack.
+                        let result = lanes[usize::from(test)];
+                        if !result.is_bool() || result.is_truthy() != take {
+                            return None;
+                        }
+                        next
                     }
                     Exit::Back => break,
                     _ => return None,

@@ -137,6 +137,7 @@ fn fixture(other: OtherArm) -> (Interpreter, super::super::super::ProjectionEdge
         header: 0,
         close: pcs[close],
         leaders: List::from_iter([pcs[5], pcs[9], pcs[11]]),
+        exits: Default::default(),
     };
     let edge = s
         .transient

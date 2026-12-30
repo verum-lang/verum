@@ -158,7 +158,14 @@ impl<'a> Body<'a> {
     /// Restrict the scalar continuation to the actual binding which
     /// returned here. Targets in this body are already instruction indices,
     /// including exceptional edges. Keep one entry and a single backedge.
-    fn cycle(&self, resume: usize, start: usize, result: Reg, producer: FunctionId) -> Maybe<super::Cycle> {
+    fn cycle(
+        &self,
+        resume: usize,
+        start: usize,
+        result: Reg,
+        producer: FunctionId,
+        method_pair: bool,
+    ) -> Maybe<super::Cycle> {
         let header = self.index(resume)?.checked_sub(1)?;
         let call = self.steps.get(header)?;
         let receiver = call.receiver?;
@@ -175,19 +182,51 @@ impl<'a> Body<'a> {
             return None;
         }
         let mut leaders = List::new();
+        let mut exits = List::new();
+        let mut continuation = start;
         let mut branch = false;
         for (i, step) in self.steps.iter().enumerate() {
             if !(start..close).contains(&i) {
-                if step.target.is_some_and(|to| header < to && to <= close) {
+                if step.target.is_some_and(|to| {
+                    header < to && to <= close || method_pair && to == header && i != close
+                }) {
                     return None;
                 }
                 continue;
             }
+            if step.handler {
+                return None;
+            }
+            if i < continuation {
+                continue;
+            }
             if let Some(to) = step.target {
-                if step.handler || to <= i || to > close || leaders.len() >= 3 {
+                if to <= i || to > close || leaders.len() >= 3 {
                     return None;
                 }
                 leaders.push(self.steps[to].pc);
+                if method_pair {
+                    // One continuing path and a single latch. The complete
+                    // last-use walk already visited both arms. Only omit a
+                    // straight-line return from this speculative path. No
+                    // call, branch or new handler may precede that return.
+                    if !step.fallthrough || exits.len() == 2 {
+                        return None;
+                    }
+                    let terminal = self.steps.as_slice().get(i + 1..to)?.iter().find(|s| {
+                        !s.fallthrough || s.target.is_some() || s.args.is_some()
+                    })?;
+                    if self.wire.get(terminal.pc) != Some(&(Opcode::Ret as u8)) {
+                        return None;
+                    }
+                    continuation = to;
+                    exits.push(super::GuardedExit {
+                        branch: step.pc,
+                        fallthrough: self.steps[i + 1].pc,
+                        continuation: self.steps[to].pc,
+                    });
+                    continue;
+                }
                 if step.fallthrough {
                     if branch || leaders.len() >= 3 {
                         return None;
@@ -201,7 +240,7 @@ impl<'a> Body<'a> {
         }
         leaders.sort_unstable();
         leaders.dedup();
-        Some(super::Cycle { header: call.pc, receiver, close: self.steps[close].pc, leaders })
+        Some(super::Cycle { header: call.pc, receiver, close: self.steps[close].pc, leaders, exits })
     }
 
     // Require a real witnessed consumer on the projection arm, including
@@ -975,7 +1014,7 @@ pub(super) fn last_use(
     Some(Consumption {
         end: pc.try_into().ok()?,
         cycle: if projection.is_some() && (foldable && numeric.is_none() || observed) {
-            body.cycle(return_pc, start, reg, producer.id)
+            body.cycle(return_pc, start, reg, producer.id, observed && methods.skip_edge.is_none())
         } else {
             None
         },

@@ -727,6 +727,7 @@ mod scope {
             Direct,
             Pair,
             DeferredPair,
+            Guarded { rejoin: bool, jump_if: bool },
             Bypass,
         }
 
@@ -736,11 +737,108 @@ mod scope {
                     Self::Direct => (15., WITH_CALL),
                     // Four times (first + current), plus current.
                     Self::Pair | Self::DeferredPair => (24., STEPS + 4 * 2 * 3),
+                    Self::Guarded { .. } => (24., STEPS + 4 * 2 * (3 + 4)),
                     // Each non-skipped x adds (2 * (x + x)) + x.
                     // The turn at index one skips seven caller opcodes.
                     Self::Bypass => (40., STEPS + 3 * 3 - 7),
                 }
             }
+        }
+
+        const EXTRA: Reg = Reg(15);
+        const OUTER_PREFIX: u64 = 6;
+
+        // Build a second, real owner and handler around the inner New. Each
+        // method can return early through both regular cleanup sequences.
+        fn guarded(m: &mut crate::VbcModule, ops: &mut List<I>, rejoin: bool, jump_if: bool) {
+            let release = |src| I::DropTyped {
+                src,
+                type_ref: OWNER,
+            };
+            let mut guard = |value, limit| {
+                [
+                    I::LoadK {
+                        dst: Reg(14),
+                        const_id: m.add_constant(Constant::Float(limit)).0,
+                    },
+                    I::CmpF {
+                        op: if jump_if { CompareOp::Le } else { CompareOp::Gt },
+                        dst: Reg(7),
+                        a: value,
+                        b: Reg(14),
+                    },
+                    I::DropTyped {
+                        src: Reg(14),
+                        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+                    },
+                    if jump_if {
+                        I::JmpIf { cond: Reg(7), offset: 6 }
+                    } else {
+                        I::JmpNot { cond: Reg(7), offset: 6 }
+                    },
+                    release(Reg(0)),
+                    release(EXTRA),
+                    I::TryEnd,
+                    I::TryEnd,
+                    I::Ret { value },
+                ]
+            };
+            let mut first = guard(Reg(11), 11.);
+            if rejoin {
+                // A forward jump back onto the continuing path cannot be
+                // mistaken for a terminal return, even with a Ret nearby.
+                first[4] = I::Jmp { offset: 5 };
+            }
+            let second = guard(Reg(6), 20.5);
+            let added = (first.len() + second.len()) as i32;
+            ops[9] = I::TryBegin {
+                handler_offset: 29 - 9 + added,
+            };
+            ops[13] = I::JmpIf {
+                cond: Reg(2),
+                offset: 26 - 13 + added,
+            };
+            ops[25] = I::Jmp {
+                offset: 10 - 25 - added,
+            };
+            drop(ops.splice(22..22, second));
+            drop(ops.splice(21..21, first));
+            let ret = ops.pop().unwrap();
+            ops.extend([
+                release(EXTRA),
+                I::TryEnd,
+                ret,
+                release(EXTRA),
+                I::RethrowException,
+            ]);
+            let handler_offset = ops.len() as i32 - 2 + 1;
+            drop(ops.splice(
+                0..0,
+                [
+                    I::New {
+                        dst: EXTRA,
+                        type_id: CELL.0,
+                        field_count: 3,
+                    },
+                    I::SetF {
+                        obj: EXTRA,
+                        field_idx: 0,
+                        value: Reg(12),
+                    },
+                    I::SetF {
+                        obj: EXTRA,
+                        field_idx: 1,
+                        value: Reg(12),
+                    },
+                    I::LoadFalse { dst: Reg(14) },
+                    I::SetF {
+                        obj: EXTRA,
+                        field_idx: 2,
+                        value: Reg(14),
+                    },
+                    I::TryBegin { handler_offset },
+                ],
+            ));
         }
 
         fn machine(body: Body, counted: bool, bad_cleanup: bool) -> Interpreter {
@@ -760,7 +858,7 @@ mod scope {
                 };
                 match body {
                     Body::Direct => {}
-                    Body::Pair | Body::DeferredPair => {
+                    Body::Pair | Body::DeferredPair | Body::Guarded { .. } => {
                         ops[20] = method(11, 10);
                         ops[21] = method(6, 11);
                         ops[22] = add(6, 6, 9);
@@ -795,11 +893,19 @@ mod scope {
                         type_ref: TypeRef::Concrete(TypeId(TypeId::FIRST_USER)),
                     };
                 }
-                if matches!(body, Body::DeferredPair) {
+                if let Body::Guarded { rejoin, jump_if } = body {
+                    guarded(m, ops, rejoin, jump_if);
+                }
+                if matches!(body, Body::DeferredPair | Body::Guarded { .. }) {
                     // The outer projection precedes the transfer and its nested
                     // loop. Neither the two observations nor either cleanup may
                     // discharge the enclosing result before the caller returns.
-                    let absent = ops.len() as i32 - 1 + 4 - 2;
+                    let absent = ops
+                        .iter()
+                        .rposition(|op| matches!(op, I::Ret { .. }))
+                        .unwrap() as i32
+                        + 4
+                        - 2;
                     drop(ops.splice(
                         0..0,
                         [
@@ -879,7 +985,7 @@ mod scope {
                 &mut m.bytecode,
             ) as u32;
             assert_eq!(m.add_function(entry), ENTRY);
-            if matches!(body, Body::DeferredPair) {
+            if matches!(body, Body::DeferredPair | Body::Guarded { .. }) {
                 let mut f = FunctionDescriptor::new(m.intern_string("present"));
                 f.id = PRESENT;
                 f.has_source_body = true;
@@ -926,15 +1032,15 @@ mod scope {
                 .unwrap()
         }
 
-        fn inputs(s: &mut InterpreterState) -> Value {
-            let values = [1., 2., 3., 4.].map(Value::from_f64);
+        fn inputs(s: &mut InterpreterState, last: f64) -> Value {
+            let values = [1., 2., 3., last].map(Value::from_f64);
             let data = words(s, TypeId::UNIT, &values);
             let four = Value::from_i64(4);
             words(s, TypeId::LIST, &[four, four, data])
         }
 
         fn invoke(vm: &mut Interpreter) -> InterpreterResult<Value> {
-            let items = inputs(&mut vm.state);
+            let items = inputs(&mut vm.state, 4.);
             vm.execute_function_with_args(ENTRY, &[items])
         }
 
@@ -994,22 +1100,99 @@ mod scope {
 
         #[test]
         fn deferred_projection_survives_short_fuel_and_exact_owner_commit() {
+            check_commit(Body::DeferredPair, 4., false);
+        }
+
+        #[test]
+        fn guarded_methods_keep_cleanup_in_the_vm_on_either_late_return() {
+            check_guarded_returns(false);
+        }
+
+        #[test]
+        fn guarded_methods_jump_if_continues_on_equality_and_preserves_both_exits() {
+            check_guarded_returns(true);
+        }
+
+        fn check_guarded_returns(jump_if: bool) {
+            let body = Body::Guarded { rejoin: false, jump_if };
+            let mut scalar = machine(body, true, false);
+            let mut fast = machine(body, false, false);
+            for _ in 0..6 {
+                assert_eq!(invoke(&mut fast).unwrap().try_as_f64(), Some(24.));
+            }
+            // Both exits happen only on turn four. Reusing the same image
+            // between them must not cache a comparison or lose a handler.
+            // All operands are finite. At 4.5 the first comparison is
+            // exactly 11, at 4.125 the second is exactly 20.5.
+            for (last, expected, closes) in [
+                (4., 24., true),
+                (5., 12., false),
+                (4.5, 22., false),
+                (4.125, 24.625, true),
+                (4.25, 21., false),
+                (4., 24., true),
+            ] {
+                let execute = |vm: &mut Interpreter| {
+                    let items = inputs(&mut vm.state, last);
+                    let start = vm.state.global_instruction_count;
+                    let result = vm.execute_function_with_args(ENTRY, &[items]).unwrap();
+                    assert_eq!(result.try_as_f64(), Some(expected));
+                    assert_eq!(vm.state.call_stack.depth(), 0);
+                    assert!(vm.state.exception_handlers.is_empty());
+                    vm.state.global_instruction_count - start
+                };
+                let before = closed_counts(&fast.state);
+                assert_eq!(execute(&mut fast), execute(&mut scalar));
+                let after = closed_counts(&fast.state);
+                let delta = std::array::from_fn(|i| after[i] - before[i]);
+                assert_eq!(
+                    delta,
+                    if closes {
+                        [1, 4, body.expected().1]
+                    } else {
+                        [0; 3]
+                    }
+                );
+            }
+            check_commit(body, 4., false);
+            check_commit(body, 5., true);
+            check_commit(body, 4.25, true);
+        }
+
+        #[test]
+        fn guarded_methods_reject_rejoining_side_paths_and_wrong_unwind_owner() {
+            for rejoin in [false, true] {
+                let body = Body::Guarded { rejoin, jump_if: false };
+                let mut vm = machine(body, false, !rejoin);
+                for _ in 0..6 {
+                    assert_eq!(invoke(&mut vm).unwrap().try_as_f64(), Some(24.));
+                    assert_eq!(closed_counts(&vm.state), [0; 3]);
+                }
+            }
+        }
+
+        fn check_commit(body: Body, last: f64, side_exit: bool) {
             use crate::interpreter::dispatch_table::handlers::scalar_leaf::execute_owner;
 
-            let body = Body::DeferredPair;
             let (value, steps) = body.expected();
             let mut vm = machine(body, false, false);
             for _ in 0..6 {
                 assert_eq!(invoke(&mut vm).unwrap().try_as_f64(), Some(value));
             }
             let s = &mut vm.state;
-            let items = inputs(s);
+            let items = inputs(s, last);
             assert!(!s.transient.enter(0, &s.module));
             s.call_stack.push_frame(ENTRY, 2, 0, Reg(0)).unwrap();
             s.registers.push_frame(2);
             s.set_reg(Reg(0), items);
             // The real producer and tag guard create the only receipt.
-            let stop = s.global_instruction_count + BEFORE + 1 + 4 + 3;
+            let guarded = matches!(body, Body::Guarded { .. });
+            let stop = s.global_instruction_count
+                + BEFORE
+                + 1
+                + 4
+                + 3
+                + if guarded { OUTER_PREFIX } else { 0 };
             s.config.max_instructions = stop;
             while s.global_instruction_count < stop {
                 step(s);
@@ -1044,25 +1227,36 @@ mod scope {
             };
             let initial = registers(s);
             let outer = s.get_reg(OUTER);
+            let handler = s.exception_handlers.peek().map(|h| h.handler_pc);
+            assert_eq!(handler.is_some(), guarded);
             let check_live = |s: &InterpreterState| {
                 let deferred = &s.transient.local_lists.deferred;
                 assert_eq!(deferred.depth, 2);
                 assert!(deferred.permits_closed_owner(s, 0));
                 assert!(!deferred.permits_closed_owner(s, 1 << OUTER.0));
                 assert_eq!(registers(s)[13], initial[13]);
+                assert_eq!(s.exception_handlers.peek().map(|h| h.handler_pc), handler);
+                if guarded {
+                    let extra = s.get_reg(EXTRA);
+                    assert!(extra.is_regular_ptr() && s.heap.contains(extra.as_ptr()));
+                    assert_eq!(registers(s)[15], initial[15]);
+                }
                 assert!(outer.is_regular_ptr() && s.heap.contains(outer.as_ptr()));
             };
             check_live(s);
             let before = closed_counts(s);
             let frees = s.heap.stats().total_frees;
             let end = stop + steps;
-            s.config.max_instructions = end - 1;
+            s.config.max_instructions = if side_exit { 0 } else { end - 1 };
             assert!(!attempt(s));
             assert_eq!((s.global_instruction_count, s.pc()), (stop + 1, paid_pc));
             assert_eq!(registers(s), initial);
             assert_eq!(closed_counts(s), before);
             assert_eq!(s.heap.stats().total_frees, frees);
             check_live(s);
+            if side_exit {
+                return;
+            }
 
             s.config.max_instructions = end;
             assert!(attempt(s));
@@ -1073,6 +1267,13 @@ mod scope {
             check_live(s);
             s.config.max_instructions = 0;
             step(s); // LoadUnit
+            if guarded {
+                let extra = s.get_reg(EXTRA);
+                step(s); // DropTyped
+                assert!(!s.heap.contains(extra.as_ptr()));
+                step(s); // TryEnd
+                assert!(s.exception_handlers.is_empty());
+            }
             step(s); // Ret to entry releases the enclosing receipt.
             assert_eq!(s.call_stack.depth(), 1);
             assert_eq!(s.transient.local_lists.deferred.depth, 0);

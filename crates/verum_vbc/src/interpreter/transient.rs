@@ -130,6 +130,16 @@ pub(super) struct Cycle {
     pub receiver: Reg,
     pub close: usize,
     pub leaders: List<usize>,
+    pub exits: List<GuardedExit>,
+}
+
+/// The fallthrough returns from the caller. Only the taken edge can
+/// continue the private iteration. Both PCs are instruction boundaries
+/// from the original full-body walk, including its handler roots.
+pub(super) struct GuardedExit {
+    pub branch: usize,
+    pub fallthrough: usize,
+    pub continuation: usize,
 }
 
 /// A separate prospective graph. A failed method proof cannot install

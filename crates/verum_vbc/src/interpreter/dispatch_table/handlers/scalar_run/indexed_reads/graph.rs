@@ -155,6 +155,18 @@ impl Flow {
                         return None;
                     }
                 }
+                Exit::LeaveUnless { other, next, .. } if skip.is_none() && resumes[1] != 0 => {
+                    // A side exit is permitted only after a confirmed call.
+                    // The taken edge must reach the next linked block.
+                    if !matches!(self.blocks.get(index.checked_sub(1)?)?.exit,
+                        Exit::Method { next: Some(n), .. } if usize::from(n) == index)
+                        || usize::from(next) != index + 1
+                        || other <= block.pc
+                        || other >= self.blocks.get(index + 1)?.pc
+                    {
+                        return None;
+                    }
+                }
                 Exit::Next(_) if skip.is_some() => {}
                 Exit::Back => {}
                 _ => return None,
@@ -170,13 +182,15 @@ impl Flow {
         slots: u16,
         scope: transient::Cycle,
     ) -> Maybe<Self> {
-        // A single conditional, its two arms and a common suffix at most.
+        // A single diamond, or a chain of guarded method continuations.
         // Body has already checked every real target and exceptional edge.
         let mut leaders = scope.leaders;
+        let exits = scope.exits;
         if start <= scope.header
             || start > scope.close
             || slots > Reg::MAX + 1
             || leaders.len() > 3
+            || exits.len() > 2
             || leaders.iter().any(|&pc| pc <= start || pc > scope.close)
         {
             return None;
@@ -193,7 +207,20 @@ impl Flow {
                 if pc >= scope.close {
                     break;
                 }
+                let here = pc;
                 let op = decode(code, &mut pc)?.0;
+                if let Some(edge) = exits.iter().find(|e| e.branch == here) {
+                    // The side arm stays in the VM, including its cleanup
+                    // instructions. Verify the branch operand again below.
+                    if !matches!(op, Opcode::JmpIf | Opcode::JmpNot)
+                        || edge.fallthrough != pc
+                        || edge.continuation <= pc
+                        || edge.continuation > scope.close
+                    {
+                        return None;
+                    }
+                    pc = edge.continuation;
+                }
                 if matches!(op, Opcode::Call | Opcode::CallM) {
                     calls += 1;
                     methods += usize::from(op == Opcode::CallM);
@@ -213,6 +240,7 @@ impl Flow {
         let mut reads = false;
         let mut writes = false;
         let mut branches = 0;
+        let mut guards = exits.iter().peekable();
         for (i, &entry) in leaders.iter().enumerate() {
             let successor = |target| {
                 let index = leaders.iter().position(|&at| at == target)?;
@@ -283,17 +311,34 @@ impl Flow {
                     }
                     I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => {
                         let test = plan.current(cond)?;
+                        let target = pc.checked_add_signed(offset as isize)?;
+                        if let Some(edge) = guards.next_if(|e| e.branch == here) {
+                            if methods != 2
+                                || branches != 0
+                                || edge.fallthrough != pc
+                                || edge.continuation != target
+                                || limit != Some(target)
+                                || !matches!(plan.values[usize::from(test)], ValueDef::FloatTest(..))
+                            {
+                                return None;
+                            }
+                            plan.steps += 1;
+                            break Exit::LeaveUnless {
+                                test,
+                                take: op == Opcode::JmpIf,
+                                other: pc.try_into().ok()?,
+                                next: successor(target)?,
+                            };
+                        }
                         if !matches!(plan.values[usize::from(test)], ValueDef::Equal(..))
                             || limit != Some(pc)
                             || branches != 0
+                            || !exits.is_empty()
                         {
                             return None;
                         }
                         branches += 1;
-                        let mut arms = [
-                            successor(pc)?,
-                            successor(pc.checked_add_signed(offset as isize)?)?,
-                        ];
+                        let mut arms = [successor(pc)?, successor(target)?];
                         if op == Opcode::JmpNot {
                             arms.swap(0, 1);
                         }
@@ -322,7 +367,7 @@ impl Flow {
                 exit,
             });
         }
-        if (!reads && !writes) || (methods != 0 && writes) {
+        if guards.next().is_some() || (!reads && !writes) || (methods != 0 && writes) {
             return None;
         }
         // Edges are strictly forward except Back. Count original instructions,
@@ -347,6 +392,7 @@ impl Flow {
                         taken += 1;
                         next
                     }
+                    Exit::LeaveUnless { next, .. } if methods == 2 => next,
                     Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
                     Exit::Back => break,
                 });
