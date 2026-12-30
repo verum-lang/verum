@@ -1,0 +1,53 @@
+// =============================================================================
+// core-tests/database/postgres/migrations/journal_codec/unit_test.vr
+// =============================================================================
+
+mount core.database.common.migrations.journal.{JournalEntry};
+mount core.database.common.migrations.migration.{MigrationStatus};
+mount core.database.postgres.wire.typed.{TypedValue};
+mount core.database.postgres.migrations.journal_codec.{
+    decode_pg_entry, entry_parameters, quote_tracking_table, transactional_sql,
+};
+
+@test
+fn test_postgres_migration_journal_codec_and_quoting() {
+    // Table identifier quoting (unqualified, schema-qualified, embedded quote, rejection).
+    assert_eq(quote_tracking_table(&"migrations", 63).unwrap(), "\"migrations\"");
+    assert_eq(quote_tracking_table(&"public.migrations", 63).unwrap(), "\"public\".\"migrations\"");
+    assert_eq(quote_tracking_table(&"a\"b", 63).unwrap(), "\"a\"\"b\"");
+    assert(quote_tracking_table(&"a.b.c", 63).is_err());
+    assert(quote_tracking_table(&"", 63).is_err());
+    assert(quote_tracking_table(&"toolong", 4).is_err());
+
+    // Transactional PL/pgSQL wrapper double-escapes single quotes and backslashes.
+    let wrapped = transactional_sql(&"INSERT INTO t VALUES ('a\\b')").unwrap();
+    assert(wrapped.starts_with("DO LANGUAGE plpgsql E'"));
+
+    // entry_parameters produces 6 typed SQL parameters for a JournalEntry.
+    let entry = JournalEntry {
+        version: 7,
+        name: "create_users",
+        status: MigrationStatus.MsApplied(1_750_000_000_i64),
+        checksum: 999111_i64,
+    };
+    let params = entry_parameters(&entry);
+    assert_eq(params.len(), 6);
+
+    // decode_pg_entry reconstructs JournalEntry from 6 typed columns.
+    let row: List<TypedValue> = [
+        TypedValue.TvInt8(7),
+        TypedValue.TvText("create_users"),
+        TypedValue.TvText("applied"),
+        TypedValue.TvInt8(1_750_000_000),
+        TypedValue.TvNull,
+        TypedValue.TvInt8(999111),
+    ];
+    let decoded = decode_pg_entry(&row).unwrap();
+    assert_eq(decoded.version, 7);
+    assert_eq(decoded.name, "create_users");
+    assert_eq(decoded.checksum, 999111_i64);
+    assert(decoded.status is MigrationStatus.MsApplied(1_750_000_000_i64));
+
+    // Wrong column count must fail cleanly.
+    assert(decode_pg_entry(&[TypedValue.TvInt8(1)]).is_err());
+}

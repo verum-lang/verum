@@ -1,0 +1,30 @@
+// =============================================================================
+// core-tests/database/mysql/transaction/unit_test.vr — MyTxOpts SQL statements
+// =============================================================================
+
+mount core.database.mysql.transaction.{
+    MyTxKind, MyAccessMode, my_tx_opts_default,
+};
+
+@test
+fn test_mysql_transaction_opts_begin_statements() {
+    let def = my_tx_opts_default();
+    let (iso0, start0) = def.begin_statements();
+    assert_eq(iso0, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    assert_eq(start0, "START TRANSACTION READ WRITE");
+
+    let ro = my_tx_opts_default()
+        .with_isolation(MyTxKind.MyTkSerializable)
+        .with_mode(MyAccessMode.MyAmReadOnly);
+    let (iso1, start1) = ro.begin_statements();
+    assert_eq(iso1, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    assert_eq(start1, "START TRANSACTION READ ONLY");
+
+    let rc = my_tx_opts_default().with_isolation(MyTxKind.MyTkReadCommitted);
+    let (iso2, _) = rc.begin_statements();
+    assert_eq(iso2, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+
+    let ru = my_tx_opts_default().with_isolation(MyTxKind.MyTkReadUncommitted);
+    let (iso3, _) = ru.begin_statements();
+    assert_eq(iso3, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
+}

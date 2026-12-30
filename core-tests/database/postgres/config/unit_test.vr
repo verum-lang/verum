@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/database/postgres/config/unit_test.vr — PgTlsMode & PgConfig
+// =============================================================================
+
+mount core.database.postgres.config.{PgTlsMode, PgConfig};
+
+@test
+fn test_postgres_tls_mode_and_config_builder() {
+    assert_eq(PgTlsMode.PtmDisable.name(), "disable");
+    assert(!PgTlsMode.PtmDisable.is_encrypted());
+    assert(!PgTlsMode.PtmDisable.requires_ca_check());
+    assert(!PgTlsMode.PtmDisable.requires_hostname_match());
+    assert(PgTlsMode.PtmDisable.permits_plaintext_fallback());
+
+    assert_eq(PgTlsMode.PtmAllow.name(), "allow");
+    assert(PgTlsMode.PtmAllow.is_encrypted());
+    assert(PgTlsMode.PtmAllow.permits_plaintext_fallback());
+
+    assert_eq(PgTlsMode.PtmRequire.name(), "require");
+    assert(PgTlsMode.PtmRequire.is_encrypted());
+    assert(!PgTlsMode.PtmRequire.requires_ca_check());
+    assert(!PgTlsMode.PtmRequire.permits_plaintext_fallback());
+
+    assert_eq(PgTlsMode.PtmVerifyCa.name(), "verify-ca");
+    assert(PgTlsMode.PtmVerifyCa.requires_ca_check());
+    assert(!PgTlsMode.PtmVerifyCa.requires_hostname_match());
+
+    assert_eq(PgTlsMode.PtmVerifyFull.name(), "verify-full");
+    assert(PgTlsMode.PtmVerifyFull.requires_ca_check());
+    assert(PgTlsMode.PtmVerifyFull.requires_hostname_match());
+    assert(!PgTlsMode.PtmVerifyFull.permits_plaintext_fallback());
+
+    let _dev = PgConfig.local_dev();
+    let _prod = PgConfig.new("db.internal", 5432, "app", "pw", "prod")
+        .with_application_name("billing-svc")
+        .with_tls(PgTlsMode.PtmVerifyFull)
+        .with_connect_timeout_ms(5_000);
+    assert(true);
+}

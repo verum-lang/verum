@@ -1,0 +1,25 @@
+// =============================================================================
+// core-tests/database/postgres/composite_registry/unit_test.vr — CompositeSchema
+// =============================================================================
+
+mount core.database.postgres.composite_registry.{
+    CompositeSchema, CompositeRegistry, field_index_by_name,
+};
+
+@test
+fn test_postgres_composite_schema_and_registry() {
+    let schema = CompositeSchema.new(16401, "money_pair")
+        .with_field("amount", 20)
+        .with_field("currency", 25);
+
+    assert_eq(schema.type_oid(), 16401);
+    assert_eq(*schema.name(), "money_pair");
+    assert_eq(schema.arity(), 2);
+    assert_eq(schema.field_index(&"amount"), Maybe.Some(0));
+    assert_eq(schema.field_index(&"currency"), Maybe.Some(1));
+    assert(schema.field_index(&"missing").is_none());
+    assert_eq(field_index_by_name(&schema, &"currency"), Maybe.Some(1));
+
+    let _reg = CompositeRegistry.new();
+    assert(true);
+}

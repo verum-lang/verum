@@ -1,0 +1,61 @@
+// =============================================================================
+// core-tests/database/mysql/gtid/unit_test.vr — MySQL GTID set algebra & codecs
+// =============================================================================
+
+mount core.id.uuid.{Uuid};
+mount core.database.mysql.gtid.{
+    GnoInterval, GnoIntervalSet, GtidSet,
+    format_gtid_set, parse_gtid_set, encode_wire,
+};
+
+@test
+fn test_mysql_gtid_set_algebra_text_and_wire() {
+    let iv = GnoInterval.new(1, 5);
+    assert(iv.contains(1));
+    assert(iv.contains(5));
+    assert(!iv.contains(6));
+    assert_eq(iv.count(), 5);
+    assert_eq(GnoInterval.singleton(9).count(), 1);
+
+    let mut iset = GnoIntervalSet.new();
+    assert(iset.is_empty());
+    iset.add(GnoInterval.new(1, 3));
+    iset.add(GnoInterval.new(4, 6)); // adjacent -> merges into 1-6
+    iset.add(GnoInterval.singleton(10));
+    assert_eq(iset.arity(), 2);
+    assert_eq(iset.count(), 7);
+    assert(iset.contains(5));
+    assert(!iset.contains(8));
+
+    let sid = Uuid.parse(&"3e11fa47-71ca-11e1-9e33-c80aa9429562").unwrap();
+    let mut a = GtidSet.new();
+    a.add_interval(sid, GnoInterval.new(1, 5));
+    a.add_gtid(sid, 10);
+
+    let mut b = GtidSet.new();
+    b.add_interval(sid, GnoInterval.new(4, 9));
+
+    let u = a.union(&b);
+    assert_eq(u.count(), 10);
+    assert(u.contains(&sid, 7));
+
+    let inter = a.intersect(&b);
+    assert_eq(inter.count(), 2);
+    assert(inter.contains(&sid, 4));
+    assert(inter.contains(&sid, 5));
+    assert(!inter.contains(&sid, 6));
+
+    let diff = a.subtract(&b);
+    assert_eq(diff.count(), 4); // 1,2,3 and 10
+    assert(diff.contains(&sid, 1));
+    assert(diff.contains(&sid, 10));
+    assert(!diff.contains(&sid, 4));
+
+    let formatted = format_gtid_set(&a);
+    assert_eq(formatted, "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5:10");
+    let reparsed = parse_gtid_set(&formatted).unwrap();
+    assert_eq(reparsed.count(), 6);
+
+    let wire = encode_wire(&a);
+    assert(wire.len() > 24);
+}

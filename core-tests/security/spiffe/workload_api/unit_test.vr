@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/security/spiffe/workload_api/unit_test.vr — SPIRE Workload API types
+// =============================================================================
+
+mount core.security.spiffe.workload_api.{
+    DEFAULT_SOCKET, SOCKET_ENV, WorkloadApiError,
+};
+
+@test
+fn test_spiffe_workload_api_constants_and_errors() {
+    assert_eq(*DEFAULT_SOCKET, "/tmp/spire-agent/public/api.sock");
+    assert_eq(*SOCKET_ENV, "SPIFFE_ENDPOINT_SOCKET");
+
+    let e1 = WorkloadApiError.NoEndpointConfigured;
+    let e2 = WorkloadApiError.RpcError { code: 7, message: "permission denied" };
+    let e3 = WorkloadApiError.NoIdentityAvailable;
+    let e4 = WorkloadApiError.Cancelled;
+    let e5 = WorkloadApiError.Closed;
+
+    assert(e1 == WorkloadApiError.NoEndpointConfigured);
+    assert(e2 == WorkloadApiError.RpcError { code: 7, message: "permission denied" });
+    assert(e2 != WorkloadApiError.RpcError { code: 14, message: "unavailable" });
+    assert(e3 != e4);
+    assert(e5 == WorkloadApiError.Closed);
+    assert(f"{e2}".contains("permission denied"));
+    assert(!f"{e1}".is_empty());
+}

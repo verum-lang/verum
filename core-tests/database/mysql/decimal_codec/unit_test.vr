@@ -1,0 +1,24 @@
+// =============================================================================
+// core-tests/database/mysql/decimal_codec/unit_test.vr — MySQL DECIMAL widths
+// =============================================================================
+
+mount core.database.mysql.decimal_codec.{mysql_decimal_byte_length};
+
+@test
+fn test_mysql_decimal_byte_length_bounds() {
+    // DECIMAL(10, 2): intg=8 (4B) + frac=2 (1B) = 5 bytes.
+    assert_eq(mysql_decimal_byte_length(10, 2), 5);
+    // DECIMAL(18, 9): intg=9 (4B) + frac=9 (4B) = 8 bytes.
+    assert_eq(mysql_decimal_byte_length(18, 9), 8);
+    // DECIMAL(1, 0): intg=1 (1B) + frac=0 (0B) = 1 byte.
+    assert_eq(mysql_decimal_byte_length(1, 0), 1);
+    // DECIMAL(5, 2): intg=3 (2B) + frac=2 (1B) = 3 bytes.
+    assert_eq(mysql_decimal_byte_length(5, 2), 3);
+
+    // Invalid precision/scale declarations yield 0.
+    assert_eq(mysql_decimal_byte_length(0, 0), 0);
+    assert_eq(mysql_decimal_byte_length(66, 2), 0);
+    assert_eq(mysql_decimal_byte_length(10, 11), 0);
+    assert_eq(mysql_decimal_byte_length(10, -1), 0);
+    assert_eq(mysql_decimal_byte_length(40, 31), 0);
+}

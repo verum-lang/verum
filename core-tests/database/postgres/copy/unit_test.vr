@@ -1,0 +1,24 @@
+// =============================================================================
+// core-tests/database/postgres/copy/unit_test.vr — CopyInBuilder & CopyOutBuilder
+// =============================================================================
+
+mount core.database.postgres.copy.{copy_in, copy_out};
+
+@test
+fn test_postgres_copy_sql_builders() {
+    let in_all = copy_in(&"events").render_sql();
+    assert_eq(in_all, "COPY events FROM STDIN");
+
+    let in_cols = copy_in(&"events")
+        .with_columns(["id", "kind", "payload"])
+        .render_sql();
+    assert_eq(in_cols, "COPY events (id, kind, payload) FROM STDIN");
+
+    let out_all = copy_out(&"metrics").render_sql();
+    assert_eq(out_all, "COPY metrics TO STDOUT");
+
+    let out_cols = copy_out(&"metrics")
+        .with_columns(["ts", "val"])
+        .render_sql();
+    assert_eq(out_cols, "COPY metrics (ts, val) TO STDOUT");
+}

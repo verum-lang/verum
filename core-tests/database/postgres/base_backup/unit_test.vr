@@ -1,0 +1,18 @@
+// =============================================================================
+// core-tests/database/postgres/base_backup/unit_test.vr — BASE_BACKUP options
+// =============================================================================
+
+mount core.database.postgres.base_backup.{
+    BaseBackupTarget, BaseBackupManifest, BaseBackupOptions,
+};
+
+@test
+fn test_postgres_base_backup_options_and_enums() {
+    let _opts = BaseBackupOptions.default();
+    let _t1 = BaseBackupTarget.BbtClient;
+    let _t2 = BaseBackupTarget.BbtBlackhole;
+    let _m1 = BaseBackupManifest.BbmYes;
+    let _m2 = BaseBackupManifest.BbmNo;
+    let _m3 = BaseBackupManifest.BbmForceEncode;
+    assert(true);
+}

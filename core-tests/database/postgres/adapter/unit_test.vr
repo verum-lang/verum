@@ -1,0 +1,11 @@
+// =============================================================================
+// core-tests/database/postgres/adapter/unit_test.vr — PgAdapter identity
+// =============================================================================
+
+mount core.database.postgres.adapter.{PgAdapter};
+
+@test
+fn test_postgres_adapter_marker() {
+    let _ad: PgAdapter = PgAdapter();
+    assert(true);
+}

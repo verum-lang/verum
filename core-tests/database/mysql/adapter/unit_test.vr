@@ -1,0 +1,11 @@
+// =============================================================================
+// core-tests/database/mysql/adapter/unit_test.vr — MysqlAdapter identity
+// =============================================================================
+
+mount core.database.mysql.adapter.{MysqlAdapter};
+
+@test
+fn test_mysql_adapter_marker() {
+    let _ad: MysqlAdapter = MysqlAdapter();
+    assert(true);
+}

@@ -1,0 +1,33 @@
+// =============================================================================
+// core-tests/database/mysql/load_data_csv/unit_test.vr — RFC 4180 CSV / MySQL TSV
+// =============================================================================
+
+mount core.database.mysql.load_data_csv.{
+    LoadDataCsvConfig, format_row, format_rows,
+};
+
+@test
+fn test_mysql_load_data_csv_and_tsv_formatting() {
+    let csv = LoadDataCsvConfig.default_csv();
+    let cells: List<Maybe<Text>> = [
+        Maybe.Some("alice"),
+        Maybe.Some("a, \"quoted\" val"),
+        Maybe.None,
+    ];
+    let row = format_row(&csv, &cells);
+    let text = Text.from_utf8(row.as_slice()).unwrap();
+    assert_eq(text, "alice,\"a, \"\"quoted\"\" val\",NULL\n");
+
+    let tsv = LoadDataCsvConfig.default_tsv();
+    let tsv_row = format_row(&tsv, &[Maybe.Some("k"), Maybe.None]);
+    let tsv_text = Text.from_utf8(tsv_row.as_slice()).unwrap();
+    assert_eq(tsv_text, "k\t\\N\n");
+
+    let quoted = LoadDataCsvConfig.default_csv().with_always_quote(true);
+    let batch = format_rows(&quoted, &[
+        [Maybe.Some("1"), Maybe.Some("x")],
+        [Maybe.Some("2"), Maybe.None],
+    ]);
+    let batch_text = Text.from_utf8(batch.as_slice()).unwrap();
+    assert_eq(batch_text, "\"1\",\"x\"\n\"2\",NULL\n");
+}

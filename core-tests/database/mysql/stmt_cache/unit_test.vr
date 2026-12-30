@@ -1,0 +1,22 @@
+// =============================================================================
+// core-tests/database/mysql/stmt_cache/unit_test.vr — MysqlStmtCache basics
+// =============================================================================
+
+mount core.database.mysql.stmt_cache.{
+    DEFAULT_MYSQL_STMT_CACHE_CAP, MysqlStmtCache,
+};
+
+@test
+fn test_mysql_stmt_cache_defaults_and_empty_lookup() {
+    assert_eq(DEFAULT_MYSQL_STMT_CACHE_CAP, 128);
+
+    let mut def_cache = MysqlStmtCache.new();
+    assert_eq(def_cache.cap(), 128);
+    assert_eq(def_cache.len(), 0);
+    assert(def_cache.lookup(&"SELECT 1").is_none());
+
+    // Zero or negative cap clamps safely to 1.
+    let min_cache = MysqlStmtCache.with_cap(0);
+    assert_eq(min_cache.cap(), 1);
+    assert_eq(min_cache.len(), 0);
+}

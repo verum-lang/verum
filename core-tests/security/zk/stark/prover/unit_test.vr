@@ -1,0 +1,13 @@
+// =============================================================================
+// core-tests/security/zk/stark/prover/unit_test.vr — STARK StarkProof carrier
+// =============================================================================
+
+mount core.security.zk.stark.prover.{StarkProof};
+
+@test
+fn test_stark_proof_wire_bytes_carrier() {
+    let proof = StarkProof { bytes: [0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8] };
+    assert_eq(proof.bytes.len(), 4);
+    assert_eq(proof.bytes[0], 0x01_u8);
+    assert_eq(proof.bytes[3], 0x04_u8);
+}

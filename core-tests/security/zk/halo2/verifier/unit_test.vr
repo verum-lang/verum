@@ -1,0 +1,25 @@
+// =============================================================================
+// core-tests/security/zk/halo2/verifier/unit_test.vr — Halo2 VerifierError
+// =============================================================================
+
+mount core.security.zk.halo2.verifier.{VerifierError};
+
+@test
+fn test_halo2_verifier_error_variants_and_display() {
+    let e1 = VerifierError.PublicInputArity { expected: 2, got: 1 };
+    let e2 = VerifierError.MalformedProof("truncated");
+    let e3 = VerifierError.MalformedPublicInput(0);
+    let e4 = VerifierError.VerificationFailed;
+    let e5 = VerifierError.SrsMismatch;
+    let e6 = VerifierError.BackendError("internal");
+
+    assert(e1 is VerifierError.PublicInputArity { expected: 2, got: 1 });
+    assert(e2 is VerifierError.MalformedProof(_));
+    assert(e3 is VerifierError.MalformedPublicInput(0));
+    assert(e4 is VerifierError.VerificationFailed);
+    assert(e5 is VerifierError.SrsMismatch);
+    assert(e6 is VerifierError.BackendError(_));
+    assert(!f"{e1}".is_empty());
+    assert(!f"{e4}".is_empty());
+    assert(!f"{e5}".is_empty());
+}

@@ -1,0 +1,42 @@
+// =============================================================================
+// core-tests/net/http3/frame/unit_test.vr — RFC 9114 H3FrameType & varint codec
+// =============================================================================
+
+mount core.net.http3.frame.{
+    H3FrameType,
+    H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY,
+    H3_SETTINGS_MAX_FIELD_SECTION_SIZE,
+    H3_SETTINGS_QPACK_BLOCKED_STREAMS,
+    write_varint, read_varint,
+};
+
+@test
+fn test_http3_frame_types_settings_and_varint() {
+    assert_eq(H3FrameType.Data.to_u64(), 0x0_u64);
+    assert_eq(H3FrameType.Headers.to_u64(), 0x1_u64);
+    assert_eq(H3FrameType.CancelPush.to_u64(), 0x3_u64);
+    assert_eq(H3FrameType.Settings.to_u64(), 0x4_u64);
+    assert_eq(H3FrameType.PushPromise.to_u64(), 0x5_u64);
+    assert_eq(H3FrameType.GoAway.to_u64(), 0x7_u64);
+    assert_eq(H3FrameType.MaxPushId.to_u64(), 0xD_u64);
+    assert_eq(H3FrameType.Reserved(0x21_u64).to_u64(), 0x21_u64);
+
+    assert(H3FrameType.from_u64(0x0_u64) is H3FrameType.Data);
+    assert(H3FrameType.from_u64(0x4_u64) is H3FrameType.Settings);
+    assert(H3FrameType.from_u64(0xD_u64) is H3FrameType.MaxPushId);
+    assert(H3FrameType.from_u64(0x21_u64) is H3FrameType.Reserved(0x21_u64));
+
+    assert_eq(H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0x1_u64);
+    assert_eq(H3_SETTINGS_MAX_FIELD_SECTION_SIZE, 0x6_u64);
+    assert_eq(H3_SETTINGS_QPACK_BLOCKED_STREAMS, 0x7_u64);
+
+    let mut wire: List<Byte> = [];
+    write_varint(&mut wire, 37_u64);
+    write_varint(&mut wire, 15_293_u64);
+    let (v1, p1) = read_varint(wire.as_slice(), 0).unwrap();
+    let (v2, p2) = read_varint(wire.as_slice(), p1).unwrap();
+    assert_eq(v1, 37_u64);
+    assert_eq(v2, 15_293_u64);
+    assert_eq(p2, wire.len());
+    assert(read_varint(&[], 0).is_err());
+}
