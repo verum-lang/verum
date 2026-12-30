@@ -21,6 +21,7 @@ use verum_vbc::{
     },
     bytecode::encode_instruction,
     module::ParamDescriptor,
+    typed_facts::TypedExecutionFacts,
 };
 
 fn build_test_module(name: &str, ret_const: i8) -> VbcModule {
@@ -426,6 +427,9 @@ fn compact_module_reports_exact_byte_ownership_across_0_2_and_many_imports_and_r
             });
         }
 
+        proj.typed_facts = TypedExecutionFacts::derive_for_module(&proj);
+        assert_eq!(proj.typed_facts.len(), imported_count + 1);
+        assert!(proj.typed_facts.get(FunctionId(0)).unwrap().pure_no_alloc);
         let before_total = proj.bytecode.len();
         let (table, report) =
             ArchiveBodyLinkTable::compact_module(&mut proj, &archive_bytes, &archive).unwrap();
@@ -437,6 +441,12 @@ fn compact_module_reports_exact_byte_ownership_across_0_2_and_many_imports_and_r
         assert_eq!(report.local_bytes, m_len);
         assert_eq!(report.after_bytes, m_len);
         assert_eq!(proj.bytecode.len(), m_len);
+        proj.typed_facts.verify_against(&proj).unwrap();
+        assert_eq!(proj.typed_facts, TypedExecutionFacts::derive_for_module(&proj));
+        assert_eq!(proj.typed_facts.len(), 1);
+        let caller = proj.typed_facts.get(FunctionId(0)).unwrap();
+        assert_eq!(caller.pure_no_alloc, imported_count == 0);
+        assert_eq!(caller.may_throw, imported_count != 0);
 
         // Wire round-trip (offline cache reload) + live execution parity
         let wire = table.to_bytes();
@@ -728,10 +738,13 @@ fn relocated_archive_body_links_compact_round_trip_execute_and_reject_tampering(
 
     // 3. Direct-only compaction links 0 functions (both bodies were relocated),
     //    while `compact_module_relocated` links BOTH bodies and strips 100% of stdlib bytecode!
+    proj.typed_facts = TypedExecutionFacts::derive_for_module(&proj);
+    assert_eq!(proj.typed_facts.len(), 3);
     let mut direct_copy = proj.clone();
     let (_, direct_report) =
         ArchiveBodyLinkTable::compact_module(&mut direct_copy, &archive_bytes, &archive).unwrap();
     assert_eq!(direct_report.linked_functions, 0);
+    assert_eq!(direct_copy.typed_facts, proj.typed_facts);
 
     let (table, report) =
         ArchiveBodyLinkTable::compact_module_relocated(&mut proj, &archive_bytes, &archive)
@@ -742,7 +755,23 @@ fn relocated_archive_body_links_compact_round_trip_execute_and_reject_tampering(
     assert_eq!(report.after_bytes, m_len);
     assert_eq!(proj.bytecode.len(), m_len);
     assert_eq!(table.relocation_plans.len(), 1);
+    proj.typed_facts.verify_against(&proj).unwrap();
+    assert_eq!(proj.typed_facts.len(), 1);
+    let caller = proj.typed_facts.get(FunctionId(0)).unwrap();
+    assert!(!caller.pure_no_alloc && caller.may_throw);
+    assert_eq!(proj.typed_facts, TypedExecutionFacts::derive_for_module(&proj));
 
+    // A second pass sees only the remaining local bodies. It must not
+    // infer stronger guarantees for calls through the external table.
+    let first_facts = proj.typed_facts.clone();
+    let (_, repeated) =
+        ArchiveBodyLinkTable::compact_module_relocated(&mut proj, &archive_bytes, &archive)
+            .unwrap();
+    assert_eq!(repeated.linked_functions, 0);
+    assert_eq!(proj.typed_facts, first_facts);
+    proj.typed_facts.verify_against(&proj).unwrap();
+
+    // The first pass owns the original external bindings.
     // 4. VBLN v2 wire round-trip + offline resolve + live VM execution parity!
     let wire = table.to_bytes();
     let decoded = ArchiveBodyLinkTable::from_bytes(&wire).unwrap();
@@ -788,4 +817,63 @@ fn relocated_archive_body_links_compact_round_trip_execute_and_reject_tampering(
 
     // e) Invalid pool tag on wire -> MalformedTable
     assert!(RelocationPool::from_byte(5).is_none());
+}
+
+#[test]
+fn compact_rejects_stale_vbtf_before_touching_a_linked_body() {
+    let (bytes, archive) = make_archive_bytes(42, 99);
+    for relocated in [false, true] {
+        let mut project = build_test_module("core.alpha", 42);
+        let facts = TypedExecutionFacts::derive_for_module(&project);
+        let mut bad = facts.get(FunctionId(0)).unwrap().clone();
+        bad.bytecode_digest[0] ^= 1;
+        project.typed_facts.insert(bad).unwrap();
+        let before = project.bytecode.clone();
+        let result = if relocated {
+            ArchiveBodyLinkTable::compact_module_relocated(&mut project, &bytes, &archive)
+        } else {
+            ArchiveBodyLinkTable::compact_module(&mut project, &bytes, &archive)
+        };
+        assert!(matches!(result, Err(BodyLinkError::MalformedTable(_))));
+        assert_eq!(project.bytecode, before);
+        assert_eq!(project.functions[0].bytecode_length as usize, before.len());
+        assert!(project.typed_facts.verify_against(&project).is_err());
+    }
+}
+
+#[test]
+fn compact_preserves_only_previously_supplied_local_vbtf_guarantees() {
+    use verum_vbc::VbcFlags;
+
+    let (bytes, archive) = make_archive_bytes(42, 99);
+    let mut source = build_test_module("core.alpha", 42);
+    let other = build_test_module("local", 41);
+    let mut local = other.functions[0].clone();
+    local.id = FunctionId(1);
+    local.name = source.intern_string("local.answer");
+    local.bytecode_offset = source.bytecode.len() as u32;
+    source.bytecode.extend_from_slice(&other.bytecode);
+    source.add_function(local);
+    let initial = TypedExecutionFacts::derive_for_module(&source);
+    assert_eq!(initial.len(), 2);
+    for include_local in [false, true] {
+        let mut project = source.clone();
+        project.header.flags.insert(VbcFlags::HAS_TYPED_FACTS);
+        let mut prior = initial.get(FunctionId(1)).unwrap().clone();
+        prior.pure_no_alloc = false;
+        prior.may_throw = true;
+        if include_local {
+            project.typed_facts.insert(prior.clone()).unwrap();
+        } else {
+            project.typed_facts.insert(initial.get(FunctionId(0)).unwrap().clone()).unwrap();
+        }
+        let (_, report) =
+            ArchiveBodyLinkTable::compact_module(&mut project, &bytes, &archive).unwrap();
+        assert_eq!(report.linked_functions, 1);
+        assert_eq!(project.functions[1].bytecode_offset, 0);
+        assert!(project.typed_facts.get(FunctionId(0)).is_none());
+        assert_eq!(project.typed_facts.get(FunctionId(1)), include_local.then_some(&prior));
+        assert_eq!(project.header.flags.contains(VbcFlags::HAS_TYPED_FACTS), include_local);
+        project.typed_facts.verify_against(&project).unwrap();
+    }
 }

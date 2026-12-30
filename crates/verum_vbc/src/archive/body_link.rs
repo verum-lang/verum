@@ -1099,6 +1099,12 @@ impl ArchiveBodyLinkTable {
         enable_relocations: bool,
     ) -> Result<(Self, BodyLinkCompactionReport), BodyLinkError> {
         let identity = ArchiveIdentity::from_archive_bytes(archive_bytes)?;
+        // Check the old bindings before moving the bytecode or changing a
+        // descriptor. A missing local body must not hide stale evidence.
+        module
+            .typed_facts
+            .verify_against(module)
+            .map_err(|e| BodyLinkError::MalformedTable(e.to_string().into()))?;
 
         #[derive(Clone)]
         struct Candidate {
@@ -1298,6 +1304,40 @@ impl ArchiveBodyLinkTable {
 
         let after_bytes = new_bytecode.len();
         module.bytecode = new_bytecode;
+
+        if !entries.is_empty() && !module.typed_facts.is_empty() {
+            // VBLN verifies linked bodies separately. Their callers may still
+            // have identical bytes but different transitive guarantees.
+            // Reuse the ordinary analysis and intersect with the input so a
+            // sparse or conservative table cannot gain new authority.
+            use crate::typed_facts::TypedExecutionFacts;
+            let local = TypedExecutionFacts::derive_for_module(module);
+            let mut kept = TypedExecutionFacts::new();
+            for function in &module.functions {
+                let id = function.id;
+                let (Some(old), Some(now)) = (module.typed_facts.get(id), local.get(id)) else {
+                    continue;
+                };
+                if old.bytecode_digest != now.bytecode_digest
+                    || old.param_reps != now.param_reps
+                    || old.param_ownership != now.param_ownership
+                    || old.return_rep != now.return_rep
+                    || old.return_ownership != now.return_ownership
+                {
+                    continue;
+                }
+                let mut fact = old.clone();
+                fact.pure_no_alloc &= now.pure_no_alloc;
+                fact.may_throw |= now.may_throw;
+                kept.insert(fact)
+                    .map_err(|e| BodyLinkError::MalformedTable(e.to_string().into()))?;
+            }
+            module.typed_facts = kept;
+            module.header.flags.set(
+                crate::format::VbcFlags::HAS_TYPED_FACTS,
+                !module.typed_facts.is_empty(),
+            );
+        }
 
         let table = Self {
             identity,
