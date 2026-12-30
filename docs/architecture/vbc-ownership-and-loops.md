@@ -22,7 +22,36 @@ with 102 additional objects, 27,200 additional requested bytes, 34 native
 returns and zero deoptimizations. An earlier trace found the same retained
 counts with both policies. It attributed 432 bytes per entry to growth of
 the negative-seeded array and 1,168 bytes to two final descriptor and
-backing pairs. Recheck both terms when changing the producer.
+backing pairs.
+
+The producer now tracks the most recent scalar definition through copies
+and unary floating-point instructions (`4f2c5f7f9`). A cached value can
+override a constant-pool entry. An intervening integer write can replace
+a float. Either case invalidates this proof. The interpreter still executes
+the unary operation and checks ownership before retiring replaced storage.
+The positive, shadowed, truncated and exposed-storage cases are in
+`crates/verum_vbc/tests/array_owner_observations.rs`.
+
+An arm64 debug comparison ran 11 alternating pairs of the same experiment.
+Each build returned the expected bits (`4614236885403818574`) on all
+2,618 entries. The table shows increases since image instantiation under
+both policies. Bytes are the VM heap's allocation counter. Process RSS
+also includes the interpreter, code and allocator caches.
+
+| Measurement | Before | With float provenance |
+| --- | ---: | ---: |
+| Retained objects per entry | 6 | 4 |
+| Retained bytes per entry | 1,600 | 1,168 |
+| Retained objects after 17 entries | 102 | 68 |
+| Retained bytes after 17 entries | 27,200 | 19,856 |
+
+To reproduce the retention check, compile the fixture once and serialize
+the interpreter cache. Instantiate a fresh VM for each policy with timeout,
+instruction limit and counting disabled. Record `heap.object_count()` and
+`heap.allocated()` before the first invocation and after entries 1, 2, 5,
+9 and 17. Check the result bits on every invocation. The native-enabled
+run on arm64 must record 34 native returns and zero deoptimizations at
+entry 17. The final VBC build at `5878d5ac9` reproduced the new counts.
 
 The identical retention on these two paths directs the next experiment
 to construction and ownership transfer in the caller. Optimizing the two
