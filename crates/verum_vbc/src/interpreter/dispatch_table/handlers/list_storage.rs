@@ -5,7 +5,7 @@ use super::super::super::{
     state::InterpreterState,
 };
 use super::super::DispatchResult;
-use super::{bytecode_io::read_reg, cbgr_helpers::resolve_receiver};
+use super::{arith_helpers::exact_int, bytecode_io::read_reg, cbgr_helpers::resolve_receiver};
 use crate::value::{Capabilities, Value};
 use super::cbgr_helpers::ReceiverPlace;
 
@@ -16,28 +16,6 @@ mod gete_extent;
 fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     InterpreterError::Panic {
         message: message.into().into_string(),
-    }
-}
-
-/// A wider register must not alias a small index, length or capacity by
-/// truncation. Keep representable values, including signed negative indices.
-#[inline]
-fn exact_int(value: Value) -> Option<i64> {
-    if value.is_inline_int() {
-        return Some(super::arith_helpers::inline_int_i64(value));
-    }
-    non_inline_int(value)
-}
-
-fn non_inline_int(value: Value) -> Option<i64> {
-    if !value.is_boxed_i128() {
-        return value.try_as_i64();
-    }
-    let bits = value.try_as_u128_bits()?;
-    if value.boxed_i128_is_signed() {
-        i64::try_from(bits as i128).ok()
-    } else {
-        i64::try_from(bits).ok()
     }
 }
 

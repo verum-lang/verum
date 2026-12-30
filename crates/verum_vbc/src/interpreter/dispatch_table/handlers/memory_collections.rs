@@ -1609,6 +1609,35 @@ pub(super) fn check_raw_fat_view(
     check_raw_index_view(state, view.ptr(), view.len(), stride, op)
 }
 
+/// Narrow a scalar index only after verifying the entire signed or unsigned
+/// register. Map keys and Range values are dispatched separately.
+#[inline]
+fn integer_index(value: Value) -> InterpreterResult<i64> {
+    super::arith_helpers::exact_int(value).ok_or_else(|| InterpreterError::InvalidOperand {
+        message: "sequence index is not a representable Int".into(),
+    })
+}
+
+#[inline]
+fn sequence_index(value: Value, length: usize) -> InterpreterResult<usize> {
+    let index = integer_index(value)?;
+    usize::try_from(index)
+        .ok()
+        .filter(|&n| n < length)
+        .ok_or(InterpreterError::IndexOutOfBounds { index, length })
+}
+
+#[inline]
+fn slice_index(value: Value, length: u64) -> InterpreterResult<usize> {
+    let index = integer_index(value)?;
+    usize::try_from(index)
+        .ok()
+        .filter(|&n| (n as u64) < length)
+        .ok_or_else(|| InterpreterError::Panic {
+            message: format!("Slice index out of bounds: index {index} but length is {length}"),
+        })
+}
+
 /// GetE (0x64) - Get element: dst = arr[idx]
 pub(in super::super) fn handle_get_index(
     state: &mut InterpreterState,
@@ -1624,10 +1653,9 @@ pub(super) fn get_index(
     idx: Reg,
 ) -> InterpreterResult<DispatchResult> {
     let arr_val = index_receiver(state, state.get_reg(arr))?;
-    if state.heap.projection_len(arr_val)?.is_some() {
-        let value = state
-            .heap
-            .read_projected_index(arr_val, state.get_reg(idx).as_i64() as usize)?;
+    if let Some(length) = state.heap.projection_len(arr_val)? {
+        let index = sequence_index(state.get_reg(idx), length)?;
+        let value = state.heap.read_projected_index(arr_val, index)?;
         state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
@@ -1636,20 +1664,7 @@ pub(super) fn get_index(
     if arr_val.is_fat_ref() {
         // (element read shared with IterNext via fat_ref_read_element)
         let fat_ref = arr_val.as_fat_ref();
-        let raw_idx_val = state.get_reg(idx);
-        let idx_val = raw_idx_val.as_i64() as usize;
-        let len = fat_ref.len() as usize;
-
-        // Bounds check
-        if idx_val >= len {
-            return Err(InterpreterError::Panic {
-                message: format!(
-                    "Slice index out of bounds: index {} but length is {}",
-                    idx_val, len
-                ),
-            });
-        }
-
+        let idx_val = slice_index(state.get_reg(idx), fat_ref.len())?;
         check_raw_fat_view(state, &fat_ref, "GetE")?;
 
         // Element read via the ONE FatRef element authority (shared
@@ -1672,19 +1687,11 @@ pub(super) fn get_index(
     if let Some((base, len)) = heap::value_as_byte_slice(&arr_val) {
         let idx_raw = state.get_reg(idx);
         if idx_raw.is_int() {
-            let idx_val = idx_raw.as_i64();
-            if idx_val < 0 || (idx_val as u64) >= len {
-                return Err(InterpreterError::Panic {
-                    message: format!(
-                        "Slice index out of bounds: index {} but length is {}",
-                        idx_val, len
-                    ),
-                });
-            }
+            let idx_val = slice_index(idx_raw, len)?;
             check_raw_index_view(state, base, len, 1, "GetE")?;
             // SAFETY: bounds-checked above; the view addresses `len`
             // bytes at `base` (never-null producer contract).
-            let byte = unsafe { *base.add(idx_val as usize) };
+            let byte = unsafe { *base.add(idx_val) };
             state.set_reg(dst, Value::from_i64(byte as i64));
             return Ok(DispatchResult::Continue);
         }
@@ -1731,7 +1738,7 @@ pub(super) fn get_index(
     if !arr_val.is_regular_ptr() {
         // Transparent newtype access: .0 on a scalar value returns the value itself.
         let idx_val = state.get_reg(idx);
-        if idx_val.is_int() && idx_val.as_i64() == 0 {
+        if super::arith_helpers::exact_int(idx_val) == Some(0) {
             state.set_reg(dst, arr_val);
             return Ok(DispatchResult::Continue);
         }
@@ -1943,9 +1950,6 @@ pub(super) fn get_index(
         } else if header.type_id.is_list_like() {
             super::list_storage::get_index(state, dst, arr_val, idx_val)?;
         } else {
-            // Non-range: index must be an integer
-            let index = idx_val.as_i64();
-
             if let Some((stride, _is_float)) =
                 heap::typed_array_element_spec(header.type_id)
             {
@@ -1956,16 +1960,11 @@ pub(super) fn get_index(
                 // decode can no longer drift between indexed reads and
                 // iteration.
                 let element_count = header_size / stride;
-                if index < 0 || index as usize >= element_count {
-                    return Err(InterpreterError::IndexOutOfBounds {
-                        index,
-                        length: element_count,
-                    });
-                }
+                let index = sequence_index(idx_val, element_count)?;
                 let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) };
                 // SAFETY: bounds-checked against header_size/stride above.
                 let element = unsafe {
-                    heap::typed_array_element(header.type_id, data_ptr, index as usize)
+                    heap::typed_array_element(header.type_id, data_ptr, index)
                 }
                 .expect("spec matched above");
                 state.set_reg(dst, element);
@@ -1973,14 +1972,9 @@ pub(super) fn get_index(
                 // Array/Tuple - elements are stored directly in the object data
                 let element_count = header_size / std::mem::size_of::<Value>();
 
-                if index < 0 || index as usize >= element_count {
-                    return Err(InterpreterError::IndexOutOfBounds {
-                        index,
-                        length: element_count,
-                    });
-                }
+                let index = sequence_index(idx_val, element_count)?;
 
-                let elem_offset = index as usize * std::mem::size_of::<Value>();
+                let elem_offset = index * std::mem::size_of::<Value>();
                 let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE + elem_offset) };
                 let value = unsafe { *(data_ptr as *const Value) };
                 state.set_reg(dst, value);
@@ -2007,10 +2001,10 @@ pub(super) fn set_index(
     super::super::super::autodiff_record::reject_hessian_store(state, val);
 
     let place = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(arr))?;
-    if state.heap.projection_len(place.value)?.is_some() {
+    if let Some(length) = state.heap.projection_len(place.value)? {
         state.heap.write_projected_index(
             place.value,
-            state.get_reg(idx).as_i64() as usize,
+            sequence_index(state.get_reg(idx), length)?,
             state.get_reg(val),
             place.capabilities,
         )?;
@@ -2022,19 +2016,13 @@ pub(super) fn set_index(
     let arr_val = place.value;
     if arr_val.is_fat_ref() {
         let fat = arr_val.as_fat_ref();
-        let idx_val = state.get_reg(idx).as_i64();
-        let len = fat.len() as i64;
-        if idx_val < 0 || idx_val >= len {
-            return Err(InterpreterError::Panic {
-                message: format!("Slice index out of bounds: index {} but length is {}", idx_val, len),
-            });
-        }
+        let idx_val = slice_index(state.get_reg(idx), fat.len())?;
         if fat.ptr().is_null() {
             return Err(InterpreterError::NullPointer);
         }
         place.require_write()?;
         check_raw_fat_view(state, &fat, "SetE")?;
-        fat_ref_write_element(&fat, idx_val as usize, state.get_reg(val));
+        fat_ref_write_element(&fat, idx_val, state.get_reg(val));
         state.heap.advance_epoch();
         return Ok(DispatchResult::Continue);
     }
@@ -2058,35 +2046,23 @@ pub(super) fn set_index(
     } else if header.type_id.is_list_like() {
         super::list_storage::set_index(state, &place, state.get_reg(idx), value)?;
     } else {
-        // Non-map: index must be an integer
-        let index = state.get_reg(idx).as_i64();
-
+        let idx_val = state.get_reg(idx);
         if let Some((stride, _is_float)) = heap::typed_array_element_spec(header.type_id) {
             // TYPED-ARRAY-ITER-1 unification, write dual — see the
             // read-side comment in `handle_get_index`.
             let element_count = header_size / stride;
-            if index < 0 || index as usize >= element_count {
-                return Err(InterpreterError::IndexOutOfBounds {
-                    index,
-                    length: element_count,
-                });
-            }
+            let index = sequence_index(idx_val, element_count)?;
             let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) };
             // SAFETY: bounds-checked against header_size/stride above.
             unsafe {
-                heap::typed_array_store_element(header.type_id, data_ptr, index as usize, value)
+                heap::typed_array_store_element(header.type_id, data_ptr, index, value)
             }
             .expect("spec matched above");
         } else {
             // Array/Tuple - elements are stored directly
             let element_count = header_size / std::mem::size_of::<Value>();
-            if index < 0 || index as usize >= element_count {
-                return Err(InterpreterError::IndexOutOfBounds {
-                    index,
-                    length: element_count,
-                });
-            }
-            let elem_offset = index as usize * std::mem::size_of::<Value>();
+            let index = sequence_index(idx_val, element_count)?;
+            let elem_offset = index * std::mem::size_of::<Value>();
             let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE + elem_offset) };
             unsafe { *(data_ptr as *mut Value) = value };
         }

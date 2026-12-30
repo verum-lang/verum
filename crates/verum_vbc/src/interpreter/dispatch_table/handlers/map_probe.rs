@@ -10,29 +10,13 @@
 use super::super::DispatchResult;
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
-use super::{arith_helpers, bytecode_io::*, cbgr, ffi_extended};
+use super::{arith_helpers::{self, exact_int}, bytecode_io::*, cbgr, ffi_extended};
 use crate::value::Value;
 use std::mem::align_of;
 
 fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     InterpreterError::InvalidOperand {
         message: message.into().into_string(),
-    }
-}
-
-#[inline]
-fn exact_int(value: Value) -> Option<i64> {
-    if value.is_inline_int() {
-        return Some(arith_helpers::inline_int_i64(value));
-    }
-    if !value.is_boxed_i128() {
-        return value.try_as_i64();
-    }
-    let bits = value.try_as_u128_bits()?;
-    if value.boxed_i128_is_signed() {
-        i64::try_from(bits as i128).ok()
-    } else {
-        i64::try_from(bits).ok()
     }
 }
 

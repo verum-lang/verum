@@ -378,6 +378,28 @@ pub(super) fn inline_int_i64(v: crate::value::Value) -> i64 {
     ((v.to_bits() as i64) << 16) >> 16
 }
 
+/// A wider register must not alias a small index, length or capacity by
+/// truncation. Keep representable values, including signed negative indices.
+#[inline]
+pub(super) fn exact_int(value: crate::value::Value) -> verum_common::Maybe<i64> {
+    if value.is_inline_int() {
+        return Some(inline_int_i64(value));
+    }
+    non_inline_int(value)
+}
+
+fn non_inline_int(value: crate::value::Value) -> verum_common::Maybe<i64> {
+    if !value.is_boxed_i128() {
+        return value.try_as_i64();
+    }
+    let bits = value.try_as_u128_bits()?;
+    if value.boxed_i128_is_signed() {
+        i64::try_from(bits as i128).ok()
+    } else {
+        i64::try_from(bits).ok()
+    }
+}
+
 /// Fast-path `f64` extraction for normal IEEE floats without invoking
 /// `Value::as_f64`'s unguarded `VERUM_TRACE_ASF64` environment lookup.
 /// Falls back to `Value::as_f64()` for boxed NaNs and non-float operands,
