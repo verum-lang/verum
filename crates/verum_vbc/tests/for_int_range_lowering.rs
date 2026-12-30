@@ -148,8 +148,9 @@ fn extreme_i64_boundaries(max_val: Int, min_val: Int) -> Int {
                         | Instruction::IterNext { .. }
                         | Instruction::CallM { .. }
                         | Instruction::TryBegin { .. }
+                        | Instruction::JmpCmp { .. }
                 ),
-                "{fname} must lower Int for-range directly without Range allocation or IterNext, found {op:?}"
+                "{fname} must lower Int for-range directly via CmpI+JmpNot without Range/IterNext/JmpCmp, found {op:?}"
             );
         }
         // Every single one must also verify cleanly into the baseline scalar JIT!
@@ -353,4 +354,68 @@ fn variable_bound_range_uses_range_record() -> Int {
     let mut vm = Interpreter::new(Arc::clone(&arc_mod));
     assert_eq!(vm.execute_function(wild_id).unwrap().as_i64(), 4);
     assert_eq!(vm.execute_function(var_id).unwrap().as_i64(), 10);
+}
+
+#[test]
+fn for_int_range_preserves_deterministic_list_and_record_retirement() {
+    // Regression guard: emitting `JmpCmp` caused `iteration_step::flow::Step::decode`
+    // (`Vocabulary::Ordinary`) to reject functions containing Int `for`-range loops,
+    // disabling `ListPlan`/`ReturnPlan`/`RecordPlan` deterministic retirement and
+    // leaking every loop-local `[Float; 49]` backing array across iterations (exact
+    // UHM-M1 shape: `for t in 0..n { let mut buf = [0.0; 49]; ... consume(&buf); }`).
+    // Using canonical `CmpI` + `JmpNot` must keep live heap objects strictly O(1).
+    let src = r#"
+fn consume_buf(b: &[Float; 49]) -> Float {
+    let mut s = 0.0;
+    for i in 0..49 {
+        s = s + b[i];
+    }
+    s
+}
+
+fn repeated_array_for(n: Int) -> Float {
+    let mut total = 0.0;
+    for t in 0..n {
+        let mut buf = [0.0; 49];
+        for i in 0..49 {
+            buf[i] = 0.25;
+        }
+        total = total + consume_buf(&buf);
+    }
+    total
+}
+"#;
+    let mut module = compile_source(src, "int_range_retire");
+    let fid_for = find_fn(&module, "int_range_retire", "repeated_array_for");
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let run = |iters: i64| -> (f64, usize) {
+        let mut cfg = InterpreterConfig::default();
+        cfg.max_instructions = 0;
+        cfg.timeout_ms = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let out = vm
+            .execute_function_with_args(fid_for, &[verum_vbc::Value::from_i64(iters)])
+            .expect("exec")
+            .as_f64();
+        (out, vm.state.heap.object_count())
+    };
+
+    let (val_10, live_10) = run(10);
+    let (val_200, live_200) = run(200);
+    assert_eq!(val_10, 10.0 * 49.0 * 0.25);
+    assert_eq!(val_200, 200.0 * 49.0 * 0.25);
+    assert_eq!(
+        live_200, live_10,
+        "for-range loop must retire loop-local [Float; 49] storage deterministically across 10 vs 200 iterations (got {live_10} vs {live_200})"
+    );
+    assert!(
+        live_200 <= 4,
+        "expected O(1) retired live objects after 200 iterations, got {live_200}"
+    );
 }

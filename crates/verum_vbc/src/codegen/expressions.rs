@@ -20941,33 +20941,47 @@ impl VbcCodegen {
         self.ctx.free_temp(end_raw);
 
         let elem_reg = self.ctx.alloc_temp();
+        let cond_reg = self.ctx.alloc_temp();
         let loop_ctx = self.ctx.enter_loop(label.map(|s| s.to_string()), None);
 
+        // Emit canonical `CmpI` + `JmpNot` (matching `while` and array-repeat loops)
+        // rather than `JmpCmp` so `iteration_step::flow::Step::decode` (deterministic
+        // `ListPlan`/`ReturnPlan`/`RecordPlan` retirement), `scalar_run::loop_region`,
+        // and the baseline JIT (`CmpI`+`JmpNot` fusion) all admit these loops.
         if inclusive {
             // Overflow-free inclusive `start..=end` across `i64::MIN..=i64::MAX`:
-            // 1. Exit immediately when `start > end`.
+            // 1. Exit immediately when `!(start <= end)`.
             // 2. Skip the latch increment on the first iteration.
             // 3. `continue_label` precedes the body (required by `compile_continue`'s
-            //    backward jump): check `cursor >= limit` BEFORE incrementing so
+            //    backward jump): check `cursor < limit` BEFORE incrementing so
             //    `i64::MAX..=i64::MAX` never overflows.
             let first_iter_label = self.ctx.new_label("for_int_range_inc_body");
+            self.ctx.emit(Instruction::CmpI {
+                op: CompareOp::Le,
+                dst: cond_reg,
+                a: cursor,
+                b: limit,
+            });
             self.ctx
-                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
-                    op: CompareOp::Gt,
-                    a: cursor,
-                    b: limit,
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpNot {
+                    cond: cond_reg,
                     offset,
                 });
             self.ctx
                 .emit_forward_jump(&first_iter_label, |offset| Instruction::Jmp { offset });
             self.ctx.define_label(&loop_ctx.continue_label);
+            self.ctx.emit(Instruction::CmpI {
+                op: CompareOp::Lt,
+                dst: cond_reg,
+                a: cursor,
+                b: limit,
+            });
             self.ctx
-                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
-                    op: CompareOp::Ge,
-                    a: cursor,
-                    b: limit,
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpNot {
+                    cond: cond_reg,
                     offset,
                 });
+            self.ctx.free_temp(cond_reg);
             self.ctx.emit(Instruction::UnaryI {
                 op: UnaryIntOp::Inc,
                 dst: cursor,
@@ -20982,13 +20996,18 @@ impl VbcCodegen {
             // Exclusive `start..end`: when `cursor < limit <= i64::MAX`,
             // `cursor + 1 <= i64::MAX` cannot overflow.
             self.ctx.define_label(&loop_ctx.continue_label);
+            self.ctx.emit(Instruction::CmpI {
+                op: CompareOp::Lt,
+                dst: cond_reg,
+                a: cursor,
+                b: limit,
+            });
             self.ctx
-                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
-                    op: CompareOp::Ge,
-                    a: cursor,
-                    b: limit,
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpNot {
+                    cond: cond_reg,
                     offset,
                 });
+            self.ctx.free_temp(cond_reg);
             self.ctx.emit(Instruction::Mov {
                 dst: elem_reg,
                 src: cursor,
