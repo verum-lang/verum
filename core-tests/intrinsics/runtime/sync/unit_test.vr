@@ -17,6 +17,7 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.intrinsics.atomic.ORDERING_SEQ_CST;
 mount core.intrinsics.runtime.sync.{
     futex_wait, futex_wake, futex_wake_one, futex_wake_all,
     spinlock_try_lock, spinlock_lock, spinlock_unlock, spinlock_is_locked,
@@ -102,8 +103,8 @@ fn test_futex_wake_with_no_waiters_wakes_zero() {
 fn test_hints_and_fences_are_callable() {
     spin_hint();
     spin_loop_hint();
-    memory_fence(5);
-    compiler_fence(5);
+    memory_fence(ORDERING_SEQ_CST as Int);
+    compiler_fence(ORDERING_SEQ_CST as Int);
     assert(true);
 }
 

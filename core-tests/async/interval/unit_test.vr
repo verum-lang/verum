@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/async/interval/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.async.interval`: `Interval`, `AsyncInterval`,
+// negative-period clamping, `period()`, `reset()`, and `interval`/`interval_ms`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.Duration;
+mount core.async.interval.{Interval, AsyncInterval, interval, interval_ms};
+
+@test
+fn test_blocking_interval_clamping_period_and_immediate_tick() {
+    let mut neg = Interval.new(Duration.from_nanos(-500));
+    assert_eq(neg.period().as_nanos(), 0);
+    let ticks = neg.tick();
+    assert(ticks >= 1);
+
+    let mut imm = Interval.immediate(Duration.from_nanos(1_000));
+    assert_eq(imm.period().as_nanos(), 1_000);
+    let t1 = imm.tick();
+    assert(t1 >= 1);
+    imm.reset();
+    assert_eq(imm.period().as_nanos(), 1_000);
+}
+
+@test
+fn test_async_interval_constructors_and_clamping() {
+    let a = interval(Duration.millis(25));
+    assert_eq(a.period().as_millis(), 25);
+
+    let b = interval_ms(40);
+    assert_eq(b.period().as_millis(), 40);
+
+    let mut c = AsyncInterval.new(Duration.from_nanos(-10));
+    assert_eq(c.period().as_nanos(), 0);
+    c.reset();
+    assert_eq(c.period().as_nanos(), 0);
+}

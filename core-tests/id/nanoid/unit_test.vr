@@ -1,0 +1,50 @@
+// =============================================================================
+// core-tests/id/nanoid/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.id.nanoid`: default/custom-length generation,
+// alphabet restriction, and empty/nonpositive boundary conditions.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.id.nanoid.{
+    NANOID_DEFAULT_LENGTH, DEFAULT_LEN,
+    generate, generate_len, generate_with_length, generate_with_alphabet,
+};
+
+@test
+fn test_nanoid_default_and_custom_lengths() {
+    assert_eq(NANOID_DEFAULT_LENGTH, 21);
+    assert_eq(DEFAULT_LEN, 21);
+
+    let id1 = generate();
+    let id2 = generate();
+    assert_eq(id1.len(), 21);
+    assert_eq(id2.len(), 21);
+    assert(id1 != id2);
+
+    let short = generate_len(10);
+    assert_eq(short.len(), 10);
+
+    let verbose = generate_with_length(12);
+    assert_eq(verbose.len(), 12);
+}
+
+@test
+fn test_nanoid_custom_alphabet_and_empty_bounds() {
+    let hex_alpha: [Byte; 4] = [0x30_u8, 0x31_u8, 0x61_u8, 0x62_u8]; // "01ab"
+    let token = generate_with_alphabet(&hex_alpha[..], 16);
+    assert_eq(token.len(), 16);
+    let bs = token.as_bytes();
+    let mut i = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        assert(c == 0x30_u8 || c == 0x31_u8 || c == 0x61_u8 || c == 0x62_u8);
+        i = i + 1;
+    }
+
+    assert_eq(generate_len(0).len(), 0);
+    assert_eq(generate_len(-5).len(), 0);
+
+    let empty_alpha: List<Byte> = [];
+    assert_eq(generate_with_alphabet(empty_alpha.as_slice(), 8).len(), 0);
+}

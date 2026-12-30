@@ -1,0 +1,56 @@
+// =============================================================================
+// core-tests/sys/error/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.sys.error`: 15-variant portable `OSErrorKind`
+// taxonomy construction and exhaustive pattern classification.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.sys.error.OSErrorKind;
+
+fn kind_tag(k: OSErrorKind) -> Int {
+    match k {
+        OSErrorKind.WouldBlock => 0,
+        OSErrorKind.Interrupted => 1,
+        OSErrorKind.NotFound => 2,
+        OSErrorKind.AlreadyExists => 3,
+        OSErrorKind.InvalidInput => 4,
+        OSErrorKind.PermissionDenied => 5,
+        OSErrorKind.ConnectionRefused => 6,
+        OSErrorKind.ConnectionReset => 7,
+        OSErrorKind.BrokenPipe => 8,
+        OSErrorKind.TimedOut => 9,
+        OSErrorKind.NotSupported => 10,
+        OSErrorKind.Cancelled => 11,
+        OSErrorKind.NotConnected => 12,
+        OSErrorKind.EndOfFile => 13,
+        OSErrorKind.Unknown => 14,
+    }
+}
+
+@test
+fn test_os_error_kind_all_fifteen_variants_distinct() {
+    let kinds: List<OSErrorKind> = [
+        OSErrorKind.WouldBlock,
+        OSErrorKind.Interrupted,
+        OSErrorKind.NotFound,
+        OSErrorKind.AlreadyExists,
+        OSErrorKind.InvalidInput,
+        OSErrorKind.PermissionDenied,
+        OSErrorKind.ConnectionRefused,
+        OSErrorKind.ConnectionReset,
+        OSErrorKind.BrokenPipe,
+        OSErrorKind.TimedOut,
+        OSErrorKind.NotSupported,
+        OSErrorKind.Cancelled,
+        OSErrorKind.NotConnected,
+        OSErrorKind.EndOfFile,
+        OSErrorKind.Unknown,
+    ];
+    assert_eq(kinds.len(), 15);
+    let mut i = 0;
+    while i < 15 {
+        assert_eq(kind_tag(kinds[i]), i);
+        i = i + 1;
+    }
+}

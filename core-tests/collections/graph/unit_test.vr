@@ -1,0 +1,36 @@
+// =============================================================================
+// core-tests/collections/graph/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.collections.graph`: `Edge<V, L>`, `UEdge<V>`,
+// field preservation, and `Clone` independence.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.graph.{Edge, UEdge};
+
+@test
+fn test_edge_construction_and_clone() {
+    let e: Edge<Int, Text> = Edge {
+        src: 1,
+        tgt: 2,
+        label: "weight:5".to_text(),
+    };
+    assert_eq(e.src, 1);
+    assert_eq(e.tgt, 2);
+    assert_eq(e.label, "weight:5");
+
+    let cloned = e.clone();
+    assert_eq(cloned.src, 1);
+    assert_eq(cloned.tgt, 2);
+    assert_eq(cloned.label, "weight:5");
+}
+
+@test
+fn test_uedge_unlabelled_alias() {
+    let u: UEdge<Int> = Edge { src: 10, tgt: 20, label: () };
+    let u2 = u.clone();
+    assert_eq(u.src, 10);
+    assert_eq(u.tgt, 20);
+    assert_eq(u2.src, 10);
+    assert_eq(u2.tgt, 20);
+}

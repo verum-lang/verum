@@ -1,0 +1,60 @@
+// =============================================================================
+// core-tests/id/snowflake/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.id.snowflake`: worker validation, monotonic ID
+// generation, bitfield decomposition (`parse`), and clock-before-epoch rejection.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.id.snowflake.{
+    MAX_WORKER, MAX_SEQUENCE, DEFAULT_EPOCH_MS,
+    Snowflake, SnowflakeError, SnowflakeParts,
+    using_default_epoch, with_epoch, parse,
+};
+
+@test
+fn test_snowflake_generate_monotonic_and_parse_roundtrip() {
+    assert_eq(MAX_WORKER, 1023_u64);
+    assert_eq(MAX_SEQUENCE, 4095_u64);
+
+    let mut gen = using_default_epoch(77_u64).unwrap();
+    assert_eq(gen.worker_id(), 77_u64);
+    assert_eq(gen.epoch_ms(), DEFAULT_EPOCH_MS);
+
+    let id1 = gen.next_id().unwrap();
+    let id2 = gen.next_id().unwrap();
+    let id3 = gen.next_id().unwrap();
+    assert(id1 < id2);
+    assert(id2 < id3);
+
+    let p1 = parse(id1, DEFAULT_EPOCH_MS);
+    let p2 = parse(id2, DEFAULT_EPOCH_MS);
+    assert_eq(p1.worker_id(), 77_u64);
+    assert_eq(p2.worker_id(), 77_u64);
+    assert(p1.timestamp_ms() >= DEFAULT_EPOCH_MS);
+    assert(p2.timestamp_ms() >= p1.timestamp_ms());
+    assert_eq(p1, parse(id1, DEFAULT_EPOCH_MS));
+    assert(p1 != p2);
+}
+
+@test
+fn test_snowflake_error_paths_and_protocols() {
+    let bad_worker = Snowflake.new(DEFAULT_EPOCH_MS, 1024_u64);
+    assert(bad_worker.is_err());
+    match bad_worker {
+        Result.Err(e) => assert_eq(e, SnowflakeError.WorkerIdOutOfRange(1024_u64)),
+        Result.Ok(_) => panic("expected WorkerIdOutOfRange"),
+    }
+
+    // Future epoch far beyond current wall clock triggers ClockBeforeEpoch.
+    let mut future = with_epoch(9_999_999_999_999_u64, 1_u64).unwrap();
+    let res = future.next_id();
+    assert(res.is_err());
+    match res {
+        Result.Err(SnowflakeError.ClockBeforeEpoch(delta)) => assert(delta > 0_u64),
+        _ => panic("expected ClockBeforeEpoch"),
+    }
+
+    assert(SnowflakeError.WorkerIdOutOfRange(1_u64) != SnowflakeError.ClockRegressed(1_u64));
+    assert(SnowflakeError.ClockRegressed(5_u64) != SnowflakeError.ClockBeforeEpoch(5_u64));
+}

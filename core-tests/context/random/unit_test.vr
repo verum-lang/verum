@@ -1,0 +1,68 @@
+// =============================================================================
+// core-tests/context/random/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.context.random`: `Random` context declaration
+// and deterministic `provide Random` handler injection.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.context.random.Random;
+
+type FixedRandom is {
+    seed: Int,
+};
+
+implement FixedRandom {
+    fn int(&self, max: Int) -> Int {
+        self.seed % max
+    }
+
+    fn int_range(&self, min: Int, _max: Int) -> Int {
+        min + 3
+    }
+
+    fn float(&self) -> Float {
+        0.25
+    }
+
+    fn bytes(&self, count: Int) -> List<Byte> {
+        let mut out: List<Byte> = [];
+        let mut i = 0;
+        while i < count {
+            out.push(i as Byte);
+            i = i + 1;
+        }
+        out
+    }
+
+    fn bool(&self) -> Bool {
+        true
+    }
+}
+
+fn sample_pair() -> (Int, Bool) using [Random] {
+    let n = Random.int(100);
+    let b = Random.bool();
+    (n, b)
+}
+
+fn sample_range_and_bytes() -> (Int, Float, Int) using [Random] {
+    let r = Random.int_range(10, 20);
+    let f = Random.float();
+    let bs = Random.bytes(4);
+    (r, f, bs.len())
+}
+
+@test
+fn test_random_context_provide_dispatch() {
+    provide Random = FixedRandom { seed: 42 };
+
+    let (n, b) = sample_pair();
+    assert_eq(n, 42);
+    assert(b);
+
+    let (r, f, blen) = sample_range_and_bytes();
+    assert_eq(r, 13);
+    assert_eq(f, 0.25);
+    assert_eq(blen, 4);
+}
