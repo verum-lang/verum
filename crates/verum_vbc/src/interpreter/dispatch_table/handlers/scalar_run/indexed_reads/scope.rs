@@ -41,6 +41,7 @@ impl Plan {
 
 pub(super) struct Shadow {
     written: u64,
+    pub(super) accessed: u64,
     slots: [Value; SLOTS],
     drops: [u16; SLOTS],
     steps: u64,
@@ -54,6 +55,9 @@ impl Shadow {
     fn empty(steps: u64) -> Self {
         Self {
             written: 0,
+            // No deferred owner may cross a linear continuation without
+            // a complete proof of its inputs and intermediate destinations.
+            accessed: u64::MAX,
             slots: [Value::unit(); SLOTS],
             drops: [0; SLOTS],
             steps,
@@ -351,6 +355,10 @@ impl ClosedBody<'_> {
         self.image.written
     }
 
+    pub(in crate::interpreter) fn accessed(&self) -> u64 {
+        self.image.accessed
+    }
+
     // Consume once. No borrowed address, callee or register reference may
     // survive the preflight, only values and an exact retirement schedule.
     pub(in crate::interpreter) fn seal(
@@ -440,7 +448,10 @@ impl super::ProjectionEdge {
         let (image, descriptors) = match (self.graph, self.reads, self.linked) {
             (Some(slot), None, false) => {
                 Shadow::admitted(state, receiver, incoming, items)?;
-                let flow = cache.graphs.get(usize::from(slot))?;
+                let flow = match slot {
+                    super::ProjectionGraph::Ordinary(i) => cache.graphs.get(usize::from(i))?,
+                    super::ProjectionGraph::Methods(i) => cache.method_graphs.get(usize::from(i))?,
+                };
                 let mut image = Shadow::empty(0);
                 let (steps, descriptors) = flow.preview_closed(
                     state, header, receiver, self.next, incoming, items, &mut image,

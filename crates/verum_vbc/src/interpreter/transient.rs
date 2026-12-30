@@ -132,6 +132,14 @@ pub(super) struct Cycle {
     pub leaders: List<usize>,
 }
 
+/// A separate prospective graph. A failed method proof cannot install
+/// either a regular projection or a partial linear read.
+pub(super) struct MethodCycle {
+    pub scope: Cycle,
+    pub resumes: [u16; 2],
+    pub skip_edge: Maybe<(u16, u16)>,
+}
+
 struct Plan {
     #[cfg(feature = "heap_census")]
     no_window: Refusal,
@@ -590,7 +598,9 @@ fn link_return<'a, const PAYLOAD: bool>(
 ) -> Maybe<(u8, &'a Plan)> {
     let key = return_key::<PAYLOAD>(state, call, after_make, dst, owner, tag)?;
     let slot = state.transient.plan_slot(&state.module, key)?;
-    checked_return::<PAYLOAD>(state, call, width, slot)
+    let (plan, slots) = checked_frame::<PAYLOAD>(state, call, slot)?;
+    checked_return::<PAYLOAD>(plan, width, slots)?;
+    Some((slot, plan))
 }
 
 #[inline]
@@ -644,51 +654,64 @@ pub(super) fn warm_return<const PAYLOAD: bool>(
     let slot = cache
         .predicted(key.hint(), &key)
         .or_else(|| cache.facts.get_index_of(&key)?.try_into().ok())?;
-    let (_, plan) = checked_return::<PAYLOAD>(state, call, call.registers, slot)?;
-    let w = plan.window.as_ref()?;
+    let (plan, slots) = checked_frame::<PAYLOAD>(state, call, slot)?;
+    let result = if PAYLOAD && plan.methods.last().is_some() {
+        plan.observer?.closed_return(state, plan, call.registers, slots)?
+    } else {
+        let w = checked_return::<PAYLOAD>(plan, call.registers, slots)?;
+        WarmReturn {
+            copies: w.copies,
+            count: w.count,
+            payload: plan.payload,
+            projection: w.projection,
+            retirement: w.retirement,
+            condition: w.condition,
+            distance: plan.distance,
+            end: plan.after_use,
+            edge: w.edge,
+        }
+    };
     // The projected TryBegin is not on the real handler stack yet.
     // It must not activate an excluded edge of this particular use proof.
     if !plan.direct_operands.permitted(state, key.caller, u32::MAX)
         || plan.absent_handler.map(u32::from) == Some(landing)
-        || w.edge.is_some() != PAYLOAD
-        || w.copies
-            .get(..usize::from(w.count))?
+        || result.edge.is_some() != PAYLOAD
+        || result.copies
+            .get(..usize::from(result.count))?
             .iter()
             .any(|r| r.0 >= call.registers)
-        || w.retirement.is_some_and(|r| r.0 >= call.registers)
-        || w.condition.0 >= w.caller_slots
-        || w.projection.is_some_and(|r| r.0 >= w.caller_slots)
+        || result.retirement.is_some_and(|r| r.0 >= call.registers)
+        || result.condition.0 >= slots
+        || result.projection.is_some_and(|r| r.0 >= slots)
     {
         return None;
     }
-    Some(WarmReturn {
-        copies: w.copies,
-        count: w.count,
-        payload: plan.payload,
-        projection: w.projection,
-        retirement: w.retirement,
-        condition: w.condition,
-        distance: plan.distance,
-        end: plan.after_use,
-        edge: w.edge,
-    })
+    Some(result)
 }
 
 #[inline]
-fn checked_return<'a, const PAYLOAD: bool>(
+fn checked_return<const PAYLOAD: bool>(
+    plan: &Plan,
+    width: u16,
+    slots: u16,
+) -> Maybe<&Window> {
+    let w = plan.window.as_ref()?;
+    (w.producer_slots == width
+        && w.caller_slots == slots
+        && w.projection.is_some() == PAYLOAD
+        && w.numeric.is_none())
+        .then_some(w)
+}
+
+#[inline]
+fn checked_frame<'a, const PAYLOAD: bool>(
     state: &'a InterpreterState,
     call: &super::bound_cache::prefix::Plan,
-    width: u16,
     slot: u8,
-) -> Maybe<(u8, &'a Plan)> {
+) -> Maybe<(&'a Plan, u16)> {
     let parent = state.call_stack.current()?;
     let (_, plan) = state.transient.selected(slot)?;
-    let w = plan.window.as_ref()?;
-    if w.producer_slots != width
-        || w.caller_slots != parent.reg_count
-        || w.projection.is_some() != PAYLOAD
-        || plan.payload.is_some() != PAYLOAD
-        || w.numeric.is_some()
+    if plan.payload.is_some() != PAYLOAD
         || !parent.parameter_convention_checked
         || parent.operand_end != u32::MAX
         || call.dst.0 >= parent.reg_count
@@ -703,7 +726,7 @@ fn checked_return<'a, const PAYLOAD: bool>(
     {
         return None;
     }
-    Some((slot, plan))
+    Some((plan, parent.reg_count))
 }
 
 impl RepeatedReturn {
@@ -1197,7 +1220,7 @@ fn prove(
             {
                 #[cfg(feature = "heap_census")]
                 reached_consumer();
-                let usage = consumer::last_use(
+                let mut usage = consumer::last_use(
                     module,
                     caller,
                     producer,
@@ -1206,6 +1229,10 @@ fn prove(
                     site.tag,
                     site.arity as usize,
                 )?;
+                // A method cycle belongs to the complete owner preflight
+                // only. In particular it cannot become an ordinary Window
+                // edge, even if the observer linker subsequently declines.
+                let observed = if usage.foldable { None } else { usage.cycle.take() };
                 return Some(Plan {
                     #[cfg(feature = "heap_census")]
                     no_window: if window.is_none() {
@@ -1223,7 +1250,9 @@ fn prove(
                     } else {
                         Refusal::ConsumerMultipleProjections
                     },
-                    observer: observers::Edge::link(reads, module, site, &usage, window.as_ref()),
+                    observer: observers::Edge::link(
+                        reads, module, site, &usage, window.as_ref(), observed,
+                    ),
                     payload,
                     after_use: usage.end,
                     distance: distance + usage.reads,

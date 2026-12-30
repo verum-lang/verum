@@ -687,6 +687,15 @@ pub(in crate::interpreter) struct Cache {
     // Append-only, at most one per admitted return proof. ProjectionEdge
     // owns its index, and Sites::admit resets both tables together.
     graphs: List<graph::Flow>,
+    // Optional second graph of a physical observer. Keep all 256 slots of
+    // the ordinary table available even if every observer has a closed route.
+    method_graphs: List<graph::Flow>,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectionGraph {
+    Ordinary(u8),
+    Methods(u8),
 }
 
 /// A caller's first use of the private result. The edge carries neither the
@@ -697,24 +706,18 @@ pub(in crate::interpreter) struct ProjectionEdge {
     dst: Reg,
     next: u32,
     reads: Maybe<u8>,
-    graph: Maybe<u8>,
+    graph: Maybe<ProjectionGraph>,
     invariant: u64,
     linked: bool,
 }
 
 impl Cache {
-    /// Link once, while proving the actual consumer. An entry into the same
-    /// code from any other predecessor still reads ordinary register values.
-    #[cold]
-    pub(in crate::interpreter) fn link_projection(
-        &mut self,
+    fn projection_move(
         module: &VbcModule,
         caller: FunctionId,
         end: u32,
         output: Reg,
-        [result, condition]: [Reg; 2],
-        cycle: Maybe<transient::Cycle>,
-    ) -> Maybe<ProjectionEdge> {
+    ) -> Maybe<(&[u8], usize, u16, Reg)> {
         let f = module.get_function(caller)?;
         let start = f.bytecode_offset as usize;
         let code = module
@@ -730,9 +733,56 @@ impl Cache {
         if src != output || dst.0 >= f.register_count || src.0 >= f.register_count {
             return None;
         }
+        Some((code, pc, f.register_count, dst))
+    }
+
+    /// The live observer already owns its slot. Validate its optional
+    /// whole-cycle graph privately, with no linear prefix or fallback.
+    #[cold]
+    pub(in crate::interpreter) fn link_method_projection(
+        &mut self,
+        module: &VbcModule,
+        caller: FunctionId,
+        end: u32,
+        [result, condition, output]: [Reg; 3],
+        cycle: transient::MethodCycle,
+    ) -> Maybe<ProjectionEdge> {
+        let index = u8::try_from(self.method_graphs.len()).ok()?;
+        let (code, pc, slots, dst) = Self::projection_move(module, caller, end, output)?;
+        let next = pc.try_into().ok()?;
+        let incoming = [result, condition, output, dst];
+        if incoming.contains(&cycle.scope.receiver) {
+            return None;
+        }
+        let mut flow = graph::Flow::link(code, pc, slots, cycle.scope)?;
+        flow.bind_projection(caller, incoming, slots, Some((cycle.resumes, cycle.skip_edge)))?;
+        self.method_graphs.push(flow);
+        Some(ProjectionEdge {
+            dst,
+            next,
+            graph: Some(ProjectionGraph::Methods(index)),
+            reads: None,
+            linked: false,
+            invariant: 0,
+        })
+    }
+
+    /// Link once, while proving the actual consumer. An entry into the same
+    /// code from any other predecessor still reads ordinary register values.
+    #[cold]
+    pub(in crate::interpreter) fn link_projection(
+        &mut self,
+        module: &VbcModule,
+        caller: FunctionId,
+        end: u32,
+        output: Reg,
+        [result, condition]: [Reg; 2],
+        cycle: Maybe<transient::Cycle>,
+    ) -> Maybe<ProjectionEdge> {
+        let (code, pc, slots, dst) = Self::projection_move(module, caller, end, output)?;
         let reads = match code.get(pc).and_then(|&b| Opcode::from_byte(b)) {
             Some(Opcode::LoadI | Opcode::GetF) => self
-                .find(caller, code, pc, f.register_count)
+                .find(caller, code, pc, slots)
                 .and_then(|slot| u8::try_from(slot).ok()),
             _ => None,
         };
@@ -748,10 +798,10 @@ impl Cache {
                 return None;
             }
             let i = u8::try_from(self.graphs.len()).ok()?;
-            let mut flow = graph::Flow::link(code, pc, f.register_count, scope)?;
-            flow.bind_projection(caller, incoming, f.register_count);
+            let mut flow = graph::Flow::link(code, pc, slots, scope)?;
+            flow.bind_projection(caller, incoming, slots, None)?;
             self.graphs.push(flow);
-            Some(i)
+            Some(ProjectionGraph::Ordinary(i))
         });
         let reads = reads.filter(|_| graph.is_none());
         let linked = reads
@@ -809,8 +859,10 @@ impl ProjectionEdge {
         header: u32,
         receiver: Reg,
     ) -> Maybe<Maybe<[u16; 2]>> {
-        let Some(index) = self.graph else {
-            return Some(None);
+        let index = match self.graph {
+            Some(ProjectionGraph::Ordinary(index)) => index,
+            Some(ProjectionGraph::Methods(_)) => return None,
+            None => return Some(None),
         };
         let flow = state
             .transient
@@ -831,6 +883,9 @@ impl ProjectionEdge {
         value: Value,
         reads: Maybe<(&mut RepeatedReads, &mut TurnValues)>,
     ) {
+        if matches!(self.graph, Some(ProjectionGraph::Methods(_))) {
+            return;
+        }
         let count = state.global_instruction_count;
         let Some(after) = count.checked_add(1) else {
             return;
@@ -851,7 +906,7 @@ impl ProjectionEdge {
         if state.config.typed_copy_limits.max_work == 0 {
             return;
         }
-        if let Some(index) = self.graph {
+        if let Some(ProjectionGraph::Ordinary(index)) = self.graph {
             let sources = reads.map(|(sources, bank)| {
                 bank.flush(state);
                 sources

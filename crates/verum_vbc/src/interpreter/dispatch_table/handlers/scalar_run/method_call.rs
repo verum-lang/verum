@@ -30,7 +30,7 @@ impl Site {
         else {
             return None;
         };
-        if pc >= resume
+        if pc.checked_add(1)? >= resume
             || args.count != 0
             || dst.0 >= slots
             || receiver.0 >= slots
@@ -53,6 +53,39 @@ impl Site {
         self.pc
     }
 
+    /// Both the read and write must avoid the private owner and result.
+    pub(super) fn scalar_destination(self, allowed: impl Fn(Reg) -> bool) -> Maybe<Reg> {
+        (allowed(self.receiver) && allowed(self.dst)).then_some(self.dst)
+    }
+
+    /// The producer is virtual. The current, verified frame owns the CallM,
+    /// while its real PC still points into the constructor. The graph supplies
+    /// the independently linked successor, never a fabricated return frame.
+    pub(super) fn bind(
+        self,
+        state: &InterpreterState,
+        caller: FunctionId,
+        successor: u32,
+    ) -> Maybe<scalar_leaf::PrivateCall<'_>> {
+        let frame = state.call_stack.current()?;
+        let declaration = state.module.get_function(caller)?;
+        let depth = state.call_stack.depth();
+        let locals = &state.transient.local_lists;
+        if frame.function != caller
+            || frame.reg_count != declaration.register_count
+            || self.receiver.0 >= frame.reg_count
+            || self.dst.0 >= frame.reg_count
+            || self.resume != successor
+            || successor >= declaration.bytecode_length
+            || locals.check_direct_frame(depth)
+            || locals.check_text_call(depth)
+        {
+            return None;
+        }
+        let target = self.preview_target(state, Key::numeric_opcode(state, self.pc)?)?;
+        scalar_leaf::PrivateCall::bind_method(state, target, self.receiver, self.dst)
+    }
+
     pub(super) fn run(self, state: &mut InterpreterState) -> Maybe<()> {
         let frame = state.call_stack.current()?;
         if frame.pc != self.pc
@@ -62,7 +95,10 @@ impl Site {
             return None;
         }
         let receiver = state.get_reg(self.receiver);
-        let plan = self.selected(state, Key::numeric_opcode(state)?, receiver)?;
+        if !receiver.is_float() {
+            return None;
+        }
+        let plan = self.selected(state, Key::numeric_opcode(state, self.pc)?)?;
         let (target, declaration) =
             state
                 .bound_cache
@@ -93,10 +129,10 @@ impl Site {
         Some(())
     }
 
-    fn selected(self, state: &InterpreterState, key: Key, receiver: Value) -> Maybe<Plan> {
+    fn selected(self, state: &InterpreterState, key: Key) -> Maybe<Plan> {
         let plan = state.bound_cache.prefix(&state.module, key)?;
-        if plan.entry != Entry::Float
-            || !receiver.is_float()
+        if plan.entry != Entry::Float(self.selector)
+            || self.args.count != 0
             || plan.receiver != self.receiver
             || plan.dst != self.dst
             || plan.args != self.args
@@ -106,6 +142,14 @@ impl Site {
             return None;
         }
         Some(plan)
+    }
+
+    fn preview_target(self, state: &InterpreterState, key: Key) -> Maybe<FunctionId> {
+        let plan = self.selected(state, key)?;
+        let (target, declaration) = state
+            .bound_cache
+            .preview_instance(&state.module, self.selector)?;
+        (target == plan.target && declaration.register_count == plan.registers).then_some(target)
     }
 
     pub(super) fn preview(
@@ -118,13 +162,10 @@ impl Site {
             return None;
         }
         let receiver = read(self.receiver);
-        let plan = self.selected(state, Key::parent_numeric(state, self.pc)?, receiver)?;
-        let (target, declaration) = state
-            .bound_cache
-            .preview_instance(&state.module, self.selector)?;
-        if target != plan.target || declaration.register_count != plan.registers {
+        if !receiver.is_float() {
             return None;
         }
+        let target = self.preview_target(state, Key::parent_numeric(state, self.pc)?)?;
         let (value, steps, increments) = scalar_leaf::preview_method(state, target, receiver)?;
         Some((self.dst, value, self.resume, steps, increments, target))
     }

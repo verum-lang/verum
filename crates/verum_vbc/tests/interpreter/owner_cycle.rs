@@ -142,7 +142,12 @@ mod scope {
 
     const DOUBLE: FunctionId = FunctionId(3);
 
-    fn fixture_body(branch: bool, slots: u16, call: bool) -> (Interpreter, u32) {
+    fn program(
+        branch: bool,
+        slots: u16,
+        call: bool,
+        customize: impl FnOnce(&mut crate::VbcModule, &mut List<I>),
+    ) -> (crate::VbcModule, u32) {
         let old = super::super::super::super::super::tests::cycle::terminal::image(false);
         let mut m = (*old.state.module).clone();
         let mov = |dst, src| I::Mov {
@@ -287,6 +292,8 @@ mod scope {
                 args: RegRange::new(Reg(10), 1),
             };
         }
+        let mut ops = List::from_iter(ops);
+        customize(&mut m, &mut ops);
         let start = m.functions[1].bytecode_offset as usize;
         m.bytecode.truncate(start);
         let n = encode_instructions_with_fixup(&ops, &mut m.bytecode);
@@ -300,7 +307,7 @@ mod scope {
         m.functions[1].bytecode_length = n as u32;
         m.functions[1].return_type = TypeRef::Concrete(TypeId::FLOAT);
         let mut next = start;
-        for _ in 0..31 {
+        for _ in 0..ops.len() - 2 {
             decode_instruction(&m.bytecode, &mut next).unwrap();
         }
         let resume = (next - start) as u32;
@@ -347,6 +354,11 @@ mod scope {
             m.add_function(f);
         }
         m.header.function_table_count = m.functions.len() as u32;
+        (m, resume)
+    }
+
+    fn fixture_body(branch: bool, slots: u16, call: bool) -> (Interpreter, u32) {
+        let (m, resume) = program(branch, slots, call, |_, _| {});
         let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
             .unwrap()
             .instantiate(InterpreterConfig::default())
@@ -691,6 +703,387 @@ mod scope {
                 .map(|(_, count)| *count)
                 .sum()
         })
+    }
+
+    // A real caller creates the required depth. Warm the method bindings,
+    // size classes and proofs only by dispatching the same public entry.
+    #[cfg(feature = "heap_census")]
+    mod method_entry {
+        use super::*;
+        use crate::{
+            instruction::CompareOp,
+            interpreter::{InterpreterError, InterpreterResult},
+            module::Constant,
+        };
+
+        const ENTRY: FunctionId = FunctionId(4);
+        const PRESENT: FunctionId = FunctionId(5);
+        const OUTER: Reg = Reg(13);
+        const BEFORE: u64 = 1 + 3; // wrapper Call and three caller initializers
+        const AFTER: u64 = 2 + 1; // caller LoadUnit and Ret, then wrapper Ret
+
+        #[derive(Clone, Copy, Debug)]
+        enum Body {
+            Direct,
+            Pair,
+            DeferredPair,
+            Bypass,
+        }
+
+        impl Body {
+            fn expected(self) -> (f64, u64) {
+                match self {
+                    Self::Direct => (15., WITH_CALL),
+                    // Four times (first + current), plus current.
+                    Self::Pair | Self::DeferredPair => (24., STEPS + 4 * 2 * 3),
+                    // Each non-skipped x adds (2 * (x + x)) + x.
+                    // The turn at index one skips seven caller opcodes.
+                    Self::Bypass => (40., STEPS + 3 * 3 - 7),
+                }
+            }
+        }
+
+        fn machine(body: Body, counted: bool, bad_cleanup: bool) -> Interpreter {
+            let (mut m, _) = program(false, 16, true, |m, ops| {
+                let method_id = m.intern_string("Float.scale").0;
+                let method = |dst, receiver| I::CallM {
+                    dst: Reg(dst),
+                    receiver: Reg(receiver),
+                    method_id,
+                    args: RegRange::default(),
+                };
+                let add = |dst, a, b| I::BinaryF {
+                    op: BinaryFloatOp::Add,
+                    dst: Reg(dst),
+                    a: Reg(a),
+                    b: Reg(b),
+                };
+                match body {
+                    Body::Direct => {}
+                    Body::Pair | Body::DeferredPair => {
+                        ops[20] = method(11, 10);
+                        ops[21] = method(6, 11);
+                        ops[22] = add(6, 6, 9);
+                    }
+                    Body::Bypass => {
+                        ops[16] = I::CmpI {
+                            op: CompareOp::Eq,
+                            dst: Reg(7),
+                            a: Reg(4),
+                            b: Reg(12),
+                        };
+                        ops[17] = I::JmpIf {
+                            cond: Reg(7),
+                            offset: 25 - 17,
+                        };
+                        ops[18] = I::GetE {
+                            dst: Reg(8),
+                            arr: Reg(5),
+                            idx: Reg(4),
+                        };
+                        ops[19] = add(10, 8, 8);
+                        ops[20] = method(9, 10);
+                        ops[21] = add(6, 6, 9);
+                        ops[22] = add(6, 6, 8);
+                    }
+                }
+                if bad_cleanup {
+                    // Same successful result. The active landing pad now
+                    // observes the sum instead of retiring its producer.
+                    ops[29] = I::DropTyped {
+                        src: Reg(1),
+                        type_ref: TypeRef::Concrete(TypeId(TypeId::FIRST_USER)),
+                    };
+                }
+                if matches!(body, Body::DeferredPair) {
+                    // The outer projection precedes the transfer and its nested
+                    // loop. Neither the two observations nor either cleanup may
+                    // discharge the enclosing result before the caller returns.
+                    let absent = ops.len() as i32 - 1 + 4 - 2;
+                    drop(ops.splice(
+                        0..0,
+                        [
+                            I::Call {
+                                dst: OUTER,
+                                func_id: PRESENT.0,
+                                args: RegRange::new(Reg(12), 1),
+                            },
+                            I::IsVar {
+                                dst: Reg(14),
+                                value: OUTER,
+                                tag: 0,
+                            },
+                            I::JmpIf {
+                                cond: Reg(14),
+                                offset: absent,
+                            },
+                            I::GetVariantData {
+                                dst: Reg(15),
+                                variant: OUTER,
+                                field: 0,
+                            },
+                        ],
+                    ));
+                }
+                drop(ops.splice(
+                    0..0,
+                    [
+                        I::Mov {
+                            dst: Reg(5),
+                            src: Reg(0),
+                        },
+                        I::LoadK {
+                            dst: Reg(6),
+                            const_id: m.add_constant(Constant::Float(0.)).0,
+                        },
+                        I::LoadI {
+                            dst: Reg(12),
+                            value: 1,
+                        },
+                    ],
+                ));
+            });
+            if !matches!(body, Body::Direct) {
+                let selector = m.intern_string("Float.scale");
+                let receiver = m.intern_string("self");
+                let f = &mut m.functions[DOUBLE.0 as usize];
+                f.name = selector;
+                f.params[0].name = receiver;
+            }
+            let items = ParamDescriptor {
+                name: m.intern_string("items"),
+                type_ref: TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: [TypeRef::Concrete(TypeId::FLOAT)].into(),
+                },
+                ..Default::default()
+            };
+            m.functions[CALLER.0 as usize].params.push(items.clone());
+            let mut entry = FunctionDescriptor::new(m.intern_string("entry"));
+            entry.id = ENTRY;
+            entry.register_count = 2;
+            entry.has_source_body = true;
+            entry.owned_value_parameters = true;
+            entry.params.push(items);
+            entry.return_type = TypeRef::Concrete(TypeId::FLOAT);
+            entry.bytecode_offset = m.bytecode.len() as u32;
+            entry.bytecode_length = encode_instructions_with_fixup(
+                &[
+                    I::Call {
+                        dst: Reg(1),
+                        func_id: CALLER.0,
+                        args: RegRange::new(Reg(0), 1),
+                    },
+                    I::Ret { value: Reg(1) },
+                ],
+                &mut m.bytecode,
+            ) as u32;
+            assert_eq!(m.add_function(entry), ENTRY);
+            if matches!(body, Body::DeferredPair) {
+                let mut f = FunctionDescriptor::new(m.intern_string("present"));
+                f.id = PRESENT;
+                f.has_source_body = true;
+                f.owned_value_parameters = true;
+                f.register_count = 3;
+                f.return_type = TypeRef::Concrete(TypeId(TypeId::FIRST_USER));
+                f.params.push(ParamDescriptor {
+                    name: m.intern_string("value"),
+                    type_ref: TypeRef::Concrete(TypeId::INT),
+                    ..Default::default()
+                });
+                f.bytecode_offset = m.bytecode.len() as u32;
+                f.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::MakeVariantTyped {
+                            dst: Reg(1),
+                            type_id: TypeId::FIRST_USER,
+                            tag: 1,
+                            field_count: 1,
+                        },
+                        I::SetVariantData {
+                            variant: Reg(1),
+                            field: 0,
+                            value: Reg(0),
+                        },
+                        I::Mov {
+                            dst: Reg(2),
+                            src: Reg(1),
+                        },
+                        I::Ret { value: Reg(2) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
+                assert_eq!(m.add_function(f), PRESENT);
+            }
+            m.finalize_header();
+            InterpreterImage::decode(&serialize_module(&m).unwrap())
+                .unwrap()
+                .instantiate(InterpreterConfig {
+                    timeout_ms: 0,
+                    count_instructions: counted,
+                    ..Default::default()
+                })
+                .unwrap()
+        }
+
+        fn inputs(s: &mut InterpreterState) -> Value {
+            let values = [1., 2., 3., 4.].map(Value::from_f64);
+            let data = words(s, TypeId::UNIT, &values);
+            let four = Value::from_i64(4);
+            words(s, TypeId::LIST, &[four, four, data])
+        }
+
+        fn invoke(vm: &mut Interpreter) -> InterpreterResult<Value> {
+            let items = inputs(&mut vm.state);
+            vm.execute_function_with_args(ENTRY, &[items])
+        }
+
+        fn run(body: Body, counted: bool, bad_cleanup: bool) -> (Interpreter, [u64; 3]) {
+            let (value, steps) = body.expected();
+            let mut vm = machine(body, counted, bad_cleanup);
+            let mut delta = [0; 3];
+            for _ in 0..6 {
+                let before = vm.state.global_instruction_count;
+                let start = closed_counts(&vm.state);
+                assert_eq!(
+                    invoke(&mut vm).unwrap().try_as_f64(),
+                    Some(value),
+                    "{body:?}"
+                );
+                assert_eq!(vm.state.call_stack.depth(), 0);
+                assert_eq!(
+                    vm.state.global_instruction_count - before,
+                    BEFORE + steps + AFTER,
+                    "{body:?}",
+                );
+                let end = closed_counts(&vm.state);
+                delta = std::array::from_fn(|i| end[i] - start[i]);
+                if counted || bad_cleanup {
+                    assert_eq!(delta, [0; 3], "{body:?}");
+                }
+            }
+            (vm, delta)
+        }
+
+        #[test]
+        fn direct_call_reaches_the_original_closed_route_from_the_public_entry() {
+            assert_eq!(run(Body::Direct, false, false).1, [1, 4, WITH_CALL]);
+        }
+
+        #[test]
+        fn both_shapes_match_counted_execution_and_refuse_live_handlers_and_short_fuel() {
+            for body in [Body::Pair, Body::Bypass] {
+                let _ = run(body, true, false);
+                let _ = run(body, false, true);
+                let (mut vm, _) = run(body, false, false);
+                let before = closed_counts(&vm.state);
+                let limit = vm.state.global_instruction_count + BEFORE + body.expected().1 - 1;
+                vm.state.config.max_instructions = limit;
+                assert!(matches!(invoke(&mut vm),
+                    Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+                ));
+                assert_eq!(closed_counts(&vm.state), before, "{body:?}");
+            }
+        }
+
+        #[test]
+        fn two_method_obligations_close_in_one_owner_commit() {
+            let body = Body::Pair;
+            assert_eq!(run(body, false, false).1, [1, 4, body.expected().1]);
+        }
+
+        #[test]
+        fn deferred_projection_survives_short_fuel_and_exact_owner_commit() {
+            use crate::interpreter::dispatch_table::handlers::scalar_leaf::execute_owner;
+
+            let body = Body::DeferredPair;
+            let (value, steps) = body.expected();
+            let mut vm = machine(body, false, false);
+            for _ in 0..6 {
+                assert_eq!(invoke(&mut vm).unwrap().try_as_f64(), Some(value));
+            }
+            let s = &mut vm.state;
+            let items = inputs(s);
+            assert!(!s.transient.enter(0, &s.module));
+            s.call_stack.push_frame(ENTRY, 2, 0, Reg(0)).unwrap();
+            s.registers.push_frame(2);
+            s.set_reg(Reg(0), items);
+            // The real producer and tag guard create the only receipt.
+            let stop = s.global_instruction_count + BEFORE + 1 + 4 + 3;
+            s.config.max_instructions = stop;
+            while s.global_instruction_count < stop {
+                step(s);
+            }
+            assert_eq!(s.global_instruction_count, stop);
+            assert_eq!(s.call_stack.current().unwrap().function, CALLER);
+            let start = s.module.get_function(CALLER).unwrap().bytecode_offset as usize;
+            let mut pc = start + s.pc() as usize;
+            let I::New {
+                dst,
+                type_id,
+                field_count,
+            } = decode_instruction(&s.module.bytecode, &mut pc).unwrap()
+            else {
+                panic!("expected New")
+            };
+            // Match handle_new after decoding and paying for New. Inspect
+            // the refusal before ordinary allocation can overwrite dst.
+            let paid_pc = (pc - start) as u32;
+            s.set_pc(paid_pc);
+            s.global_instruction_count += 1;
+            let attempt = |s: &mut InterpreterState| {
+                execute_owner(s, dst, TypeId(type_id), field_count as usize)
+            };
+            let registers = |s: &InterpreterState| {
+                std::array::from_fn::<_, 16, _>(|i| {
+                    (
+                        s.get_reg(Reg(i as u16)).bits(),
+                        s.registers.get_generation_epoch(s.reg_base() + i as u32),
+                    )
+                })
+            };
+            let initial = registers(s);
+            let outer = s.get_reg(OUTER);
+            let check_live = |s: &InterpreterState| {
+                let deferred = &s.transient.local_lists.deferred;
+                assert_eq!(deferred.depth, 2);
+                assert!(deferred.permits_closed_owner(s, 0));
+                assert!(!deferred.permits_closed_owner(s, 1 << OUTER.0));
+                assert_eq!(registers(s)[13], initial[13]);
+                assert!(outer.is_regular_ptr() && s.heap.contains(outer.as_ptr()));
+            };
+            check_live(s);
+            let before = closed_counts(s);
+            let frees = s.heap.stats().total_frees;
+            let end = stop + steps;
+            s.config.max_instructions = end - 1;
+            assert!(!attempt(s));
+            assert_eq!((s.global_instruction_count, s.pc()), (stop + 1, paid_pc));
+            assert_eq!(registers(s), initial);
+            assert_eq!(closed_counts(s), before);
+            assert_eq!(s.heap.stats().total_frees, frees);
+            check_live(s);
+
+            s.config.max_instructions = end;
+            assert!(attempt(s));
+            let after = closed_counts(s);
+            assert_eq!(std::array::from_fn(|i| after[i] - before[i]), [1, 4, steps]);
+            assert_eq!(s.global_instruction_count, end);
+            assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(value));
+            check_live(s);
+            s.config.max_instructions = 0;
+            step(s); // LoadUnit
+            step(s); // Ret to entry releases the enclosing receipt.
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.transient.local_lists.deferred.depth, 0);
+            assert!(!s.heap.contains(outer.as_ptr()));
+        }
+
+        #[test]
+        fn bypass_uses_the_current_payload_on_every_turn_of_one_owner_commit() {
+            let body = Body::Bypass;
+            assert_eq!(run(body, false, false).1, [1, 4, body.expected().1]);
+        }
     }
 
     #[test]

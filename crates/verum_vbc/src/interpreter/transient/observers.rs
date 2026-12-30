@@ -22,6 +22,8 @@ struct Source {
     copies: [super::Reg; 4],
     count: u8,
     retirement: Maybe<super::Reg>,
+    producer_slots: u16,
+    closed: Maybe<super::ProjectionEdge>,
 }
 
 impl Edge {
@@ -31,12 +33,13 @@ impl Edge {
         site: Site,
         usage: &consumer::Consumption,
         producer: Maybe<&super::Window>,
+        cycle: Maybe<super::Cycle>,
     ) -> Maybe<Self> {
         let methods = usage.methods;
         if methods.deferred || methods.witnessed || usage.reads != 3 {
             return None;
         }
-        usage.projection?;
+        let projection = usage.projection?;
         // Never execute the bypass arm under the fallthrough's obligations.
         // Conversely, the first of two observers must not discharge both.
         let pc = match (methods.resumes, methods.skip_edge) {
@@ -62,12 +65,65 @@ impl Edge {
             width,
             slot,
             condition: usage.condition,
-            projection: usage.projection?,
+            projection,
             private_producer: producer.map(|w| Source {
                 copies: w.copies,
                 count: w.count,
                 retirement: w.retirement,
+                producer_slots: w.producer_slots,
+                closed: cycle.and_then(|scope| {
+                    reads.link_method_projection(
+                        module,
+                        site.caller,
+                        usage.end,
+                        [site.result, usage.condition, projection],
+                        super::MethodCycle {
+                            scope,
+                            resumes: methods.resumes,
+                            skip_edge: methods.skip_edge,
+                        },
+                    )
+                }),
             }),
+        })
+    }
+
+    // Only New can use this graph. Its caller has verified the exact
+    // producer site and current frame. Keep the return proof tied to the
+    // original bounded producer copies, even when Window filtered them out.
+    pub(super) fn closed_return(
+        self,
+        state: &InterpreterState,
+        plan: &super::Plan,
+        producer_slots: u16,
+        caller_slots: u16,
+    ) -> Maybe<super::WarmReturn> {
+        let source = self.private_producer?;
+        if self.width != caller_slots
+            || source.producer_slots != producer_slots
+            || plan.methods.witnessed
+            || plan.methods.deferred
+            || plan.methods.borrowed_pair
+            || state.transient.pending.is_some()
+            || state.transient.observes_branch()
+            || !state.heap.keeps_epoch_for_variant()
+        {
+            return None;
+        }
+        let (_, guard) = self.obligations(plan)?;
+        if guard.is_some_and(|prefix| !prefix.permitted(state)) {
+            return None;
+        }
+        Some(super::WarmReturn {
+            copies: source.copies,
+            count: source.count,
+            retirement: source.retirement,
+            condition: self.condition,
+            projection: Some(self.projection),
+            edge: Some(source.closed?),
+            payload: plan.payload,
+            distance: plan.distance,
+            end: plan.after_use,
         })
     }
 }
@@ -166,6 +222,30 @@ impl ObserverAdmission<'_> {
     }
 }
 
+impl Edge {
+    fn obligations(
+        self,
+        plan: &super::Plan,
+    ) -> Maybe<(&[u16], Maybe<&consumer::numeric::Prefix>)> {
+        match (plan.methods.resumes, plan.methods.skip_edge) {
+            ([first, last], None) if first != 0 && last > first && self.pc == plan.after_use => {
+                Some((&plan.methods.resumes[..], None))
+            }
+            ([first, 0], Some((from, to)))
+                if u32::from(from) == self.pc
+                    && plan.after_use < self.pc
+                    && from < first
+                    && first <= to
+                    && !env_flags::is_set(Flag::TraceEqRuntime) =>
+            {
+                let prefix = plan.window.as_ref()?.numeric.as_ref()?;
+                Some((&plan.methods.resumes[..1], Some(prefix)))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn admit<'a>(
     state: &'a InterpreterState,
     candidate: &super::Candidate,
@@ -175,22 +255,7 @@ fn admit<'a>(
     let caller = state.call_stack.parent()?;
     let producer = state.call_stack.current()?;
     let depth = state.call_stack.depth();
-    let (resumes, guard) = match (plan.methods.resumes, plan.methods.skip_edge) {
-        ([first, last], None) if first != 0 && last > first && edge.pc == plan.after_use => {
-            (&plan.methods.resumes[..], None)
-        }
-        ([first, 0], Some((from, to)))
-            if u32::from(from) == edge.pc
-                && plan.after_use < edge.pc
-                && from < first
-                && first <= to
-                && !env_flags::is_set(Flag::TraceEqRuntime) =>
-        {
-            let prefix = plan.window.as_ref()?.numeric.as_ref()?;
-            (&plan.methods.resumes[..1], Some(prefix))
-        }
-        _ => return None,
-    };
+    let (resumes, guard) = edge.obligations(plan)?;
     if edge.private_producer.is_none()
         || site.arity != 1
         || plan.methods.witnessed

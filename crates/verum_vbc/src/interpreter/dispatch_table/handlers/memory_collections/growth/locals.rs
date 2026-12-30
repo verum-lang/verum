@@ -354,16 +354,22 @@ impl Locals {
             || self.records.departing(depth)
     }
 
-    /// Only disjoint local arrays can suspend their ordinary owner accounting.
-    /// Recheck the complete future write mask before any eventual commit.
-    pub(in crate::interpreter) fn permits_owner_prefix(&self, depth: usize, writes: u64) -> bool {
+    /// Recheck the actual frame and every live receipt immediately before
+    /// committing New. Local arrays retain their original write exclusion.
+    pub(in crate::interpreter) fn permits_owner_prefix(
+        &self,
+        state: &InterpreterState,
+        writes: u64,
+        accesses: u64,
+    ) -> bool {
+        let depth = state.call_stack.depth();
         let disjoint = |r: Reg| r.0 >= 64 || writes & (1 << r.0) == 0;
         depth > 0
             && !self.check_direct_frame(depth)
             && !self.check_text_call(depth)
             && !self.departing(depth + 1)
             && !self.departing(depth + 2)
-            && self.deferred.depth != depth
+            && self.deferred.permits_closed_owner(state, writes | accesses)
             && !self.returned.departing(depth)
             && !self.detach.departing(depth)
             && self.append.depth != depth
@@ -390,6 +396,28 @@ impl Locals {
             && !self.owns_storage(depth)
             && !self.returned.departing(depth)
             && self.deferred.permits_numeric_graph(state, dst)
+    }
+
+    // Only a read-only private scalar preview can park a deferred receipt
+    // without an inner physical watch. The full graph excludes every
+    // enclosing slot before binding and again immediately before commit.
+    pub(in crate::interpreter) fn permits_owner_method_preview(
+        &self,
+        state: &InterpreterState,
+        receiver: Reg,
+        dst: Reg,
+    ) -> bool {
+        let depth = state.call_stack.depth();
+        if self.deferred.depth != depth {
+            return self.permits_numeric_graph(state, Some(dst));
+        }
+        depth > 1
+            && !state.transient.pending_projection()
+            && !state.transient.observes_branch()
+            && !self.owns_storage(depth)
+            && receiver.0 < 64
+            && dst.0 < 64
+            && self.permits_owner_prefix(state, 1 << dst.0, 1 << receiver.0)
     }
 
     // Direct calls observed by a parent require a physical frame, even for

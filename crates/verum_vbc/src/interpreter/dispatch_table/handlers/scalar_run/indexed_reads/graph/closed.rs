@@ -2,9 +2,9 @@
 //! The link contains no addresses, values or claims about a future branch.
 //! Execution can discard the whole image until the producer commits.
 use super::super::{FunctionId, Heap, Owner, scope::Shadow};
-use super::{Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
+use super::{Calls, Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
 
-// Entry, two arms, a join and up to two direct call continuations.
+// Entry, two arms, a join and up to two call continuations.
 const BLOCKS: usize = 6;
 
 pub(super) struct Projection {
@@ -13,6 +13,7 @@ pub(super) struct Projection {
     slots: u16,
     inputs: [u64; BLOCKS],
     descriptors: u64,
+    accessed: u64,
 }
 
 impl Projection {
@@ -26,7 +27,17 @@ impl Projection {
             return None;
         }
         let [result, condition, projection, index] = incoming;
-        let scalar = |r: Reg| r.0 < slots && r != result && r != flow.receiver;
+        // The same predicate validates every SSA input, owner root,
+        // surviving register and call operand in every block. A retired
+        // register is also an output, even after a later overwrite.
+        let accessed = std::cell::Cell::new(1u64 << flow.receiver.0);
+        let scalar = |r: Reg| {
+            if r.0 >= slots || r == result || r == flow.receiver {
+                return false;
+            }
+            accessed.set(accessed.get() | (1 << r.0));
+            true
+        };
         if result.0 >= slots
             || result == flow.receiver
             || ![condition, projection, index].into_iter().all(scalar)
@@ -89,10 +100,16 @@ impl Projection {
                 }
                 retired |= 1u64 << drop.reg.0;
             }
-            if let Exit::Call { site, .. } = block.exit {
-                let dst = site.scalar_destination(scalar)?;
-                writes |= 1u64 << dst.0;
-            }
+            let dst = match block.exit {
+                Exit::Call { site, .. } => site.scalar_destination(scalar)?,
+                Exit::Method {
+                    site,
+                    next: Some(_),
+                } if flow.calls == Calls::PrivateMethods => site.scalar_destination(scalar)?,
+                Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
+                _ => continue,
+            };
+            writes |= 1u64 << dst.0;
         }
         (roots & writes == 0 && retired & descriptors == 0).then_some(Self {
             descriptors,
@@ -100,6 +117,7 @@ impl Projection {
             incoming,
             slots,
             inputs,
+            accessed: accessed.get() | (1 << result.0),
         })
     }
 }
@@ -110,8 +128,13 @@ impl Flow {
         caller: FunctionId,
         incoming: [Reg; 4],
         slots: u16,
-    ) {
+        methods: Maybe<([u16; 2], Maybe<(u16, u16)>)>,
+    ) -> Maybe<()> {
         self.closed = Projection::link(self, caller, incoming, slots).map(Heap::new);
+        match methods {
+            Some((resumes, skip)) => self.checked_methods(resumes, skip),
+            None => (self.calls != Calls::PrivateMethods).then_some(()),
+        }
     }
 
     pub(in super::super) fn preview_closed(
@@ -135,6 +158,15 @@ impl Flow {
         {
             return None;
         }
+        if !state
+            .transient
+            .local_lists
+            .deferred
+            .permits_closed_owner(state, proof.accessed)
+        {
+            return None;
+        }
+        image.accessed = proof.accessed;
         let [_, cond, projection, index] = incoming;
         let mut roots = [const { None }; BLOCKS];
         let mut calls = [const { None }; BLOCKS];
@@ -190,14 +222,25 @@ impl Flow {
                     image.write(reg, lanes[usize::from(id)]);
                     fresh |= 1u64 << reg.0;
                 }
-                // Flow::link accounts for the initial Mov and the Call site.
+                // Flow::link accounts for the initial Mov and each taken opcode.
                 // Add only the dynamic cost of the actual callee path.
                 let next = match block.exit {
                     Exit::Next(n) => n,
-                    Exit::Call { site, next } => {
+                    Exit::Call { next, .. }
+                    | Exit::Method {
+                        next: Some(next), ..
+                    } => {
                         let call = match &mut calls[at] {
                             Some(call) => call,
-                            slot => slot.insert(site.bind(state)?),
+                            slot => slot.insert(match block.exit {
+                                Exit::Call { site, .. } => site.bind(state)?,
+                                Exit::Method { site, .. } => site.bind(
+                                    state,
+                                    proof.caller,
+                                    self.blocks.get(usize::from(next))?.pc,
+                                )?,
+                                _ => return None,
+                            }),
                         };
                         let (dst, result, extra, delta) =
                             call.evaluate(|reg| image.input(state, reg))?;

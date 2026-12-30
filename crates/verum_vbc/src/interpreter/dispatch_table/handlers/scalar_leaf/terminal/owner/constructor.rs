@@ -287,7 +287,7 @@ pub(super) fn preview(
         || !state
             .transient
             .local_lists
-            .permits_owner_prefix(depth, writes)
+            .permits_owner_prefix(state, writes, 0)
         || (state.config.max_instructions != 0 && end > state.config.max_instructions)
         || !may_publish(state, state.global_instruction_count, end)
     {

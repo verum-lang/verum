@@ -720,6 +720,74 @@ impl Deferred {
 }
 
 impl Deferred {
+    // A plain, still-live enclosing projection is valid both in its own
+    // frame and while an ordinary child is materializing the next result.
+    fn live_projection(
+        state: &InterpreterState,
+        frame: &crate::interpreter::stack::CallFrame,
+        (t, version): Receipt,
+    ) -> bool {
+        t.methods.deferred
+            && !t.methods.witnessed
+            && !t.methods.borrowed_pair
+            && t.methods.after_try.is_none()
+            && Self::checked_at(state, t, frame) == Some(version)
+            && super::live_receipt(state, t, state.registers.get(frame.reg_base, t.result)).is_some()
+    }
+
+    // Only a private, all-or-nothing New preview can park the caller's
+    // receipts. It never begins or resolves a method on their behalf.
+    // The caller supplies every input, output and retirement, including
+    // unvisited blocks. Neither a slot nor an alias may enter that set.
+    pub(in crate::interpreter) fn permits_closed_owner(
+        &self,
+        state: &InterpreterState,
+        touched: u64,
+    ) -> bool {
+        let depth = state.call_stack.depth();
+        if self.depth != depth {
+            return self.depth < depth;
+        }
+        let Some(frame) = state.call_stack.current() else {
+            return false;
+        };
+        if self.awaiting_method
+            || self.glue.is_some()
+            || !state.config.cbgr_enabled
+            || !state.registers.direct_access()
+            || frame.reg_count > 64
+            || self.entries.last().is_none_or(|e| e.depth != depth)
+        {
+            return false;
+        }
+        for entry in self.entries.iter().rev().take_while(|e| e.depth == depth) {
+            let t = entry.pending.0;
+            if t.arity != 1
+                || t.methods.skip_edge.is_some()
+                || t.absent_handler.is_some()
+                || t.result.0 >= frame.reg_count
+                || touched & (1 << t.result.0) != 0
+                || !Self::live_projection(state, frame, entry.pending)
+            {
+                return false;
+            }
+            let slot = frame.reg_base + u32::from(t.result.0);
+            let mut inputs = touched;
+            while inputs != 0 {
+                let r = inputs.trailing_zeros() as u16;
+                inputs &= inputs - 1;
+                if r >= frame.reg_count {
+                    return false;
+                }
+                let v = state.get_reg(Reg(r));
+                if v.to_bits() == t.bits || v.is_cbgr_regref() && v.cbgr_regref_abs() == slot {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     // The unissued inner result has no address. Validate every live
     // enclosing owner against the parent and the full pending write set.
     pub(in crate::interpreter) fn permits_preview(
@@ -740,16 +808,10 @@ impl Deferred {
         let mut seen = false;
         for entry in self.entries.iter().rev().take_while(|e| e.depth == depth) {
             seen = true;
-            let (t, version) = entry.pending;
-            if !t.methods.deferred
-                || t.methods.witnessed
-                || t.methods.borrowed_pair
-                || t.methods.after_try.is_some()
-                || t.result.0 >= 32
-                || touched & (1 << t.result.0) != 0
-                || Self::checked_at(state, t, parent) != Some(version)
-                || super::live_receipt(state, t, state.registers.get(parent.reg_base, t.result))
-                    .is_none()
+            let result = entry.pending.0.result;
+            if result.0 >= 32
+                || touched & (1 << result.0) != 0
+                || !Self::live_projection(state, parent, entry.pending)
             {
                 return false;
             }

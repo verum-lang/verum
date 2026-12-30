@@ -534,6 +534,9 @@ enum Entry {
     Frame,
     Handler,
     Graph,
+    // Exclusive to PrivateCall::prepare. It cannot publish a partial
+    // result, advance a physical PC or release any caller receipt.
+    OwnerMethod(Reg),
 }
 
 impl Plan {
@@ -658,14 +661,14 @@ fn admitted(
     state: &InterpreterState,
     plan: &Plan,
     id: FunctionId,
-    receiver: Maybe<Value>,
+    has_receiver: bool,
     args: RegRange,
     dst: Reg,
     entry: Entry,
 ) -> Maybe<u32> {
     let caller = state.call_stack.current()?;
     let transfer = plan.transfer;
-    let direct = receiver.is_none() && matches!(entry, Entry::Handler);
+    let direct = !has_receiver && matches!(entry, Entry::Handler);
     if transfer.is_some()
         && (!direct
             || state.transient.observes_branch()
@@ -683,7 +686,6 @@ fn admitted(
     {
         return None;
     }
-    let has_receiver = u16::from(receiver.is_some());
     let base = caller.reg_base.checked_add(u32::from(caller.reg_count))?;
     if !eligible(state, id)
         || !transient::verified_entry(state, caller.function)
@@ -691,7 +693,7 @@ fn admitted(
         || caller.operand_end != u32::MAX
         || base as usize != state.registers.top()
         || dst.0 >= caller.reg_count
-        || u16::from(args.count) + has_receiver != u16::from(plan.inputs)
+        || u16::from(args.count) + u16::from(has_receiver) != u16::from(plan.inputs)
         || (args.count != 0
             && u32::from(args.start.0) + u32::from(args.count) > u32::from(caller.reg_count))
         || state.pending_deref_receiver.is_some()
@@ -702,8 +704,10 @@ fn admitted(
         || !state
             .conventions
             .checked_value_edge(&state.module, caller.function, id)
+        || matches!(entry, Entry::OwnerMethod(receiver)
+            if !has_receiver || !state.transient.local_lists.permits_owner_method_preview(state, receiver, dst))
         || (matches!(entry, Entry::Graph)
-            && if receiver.is_some() {
+            && if has_receiver {
                 !state
                     .transient
                     .local_lists
@@ -722,13 +726,19 @@ fn admitted(
     Some(base)
 }
 
+#[derive(Clone, Copy)]
+enum PrivateInputs {
+    Direct(RegRange),
+    Float(Reg),
+}
+
 /// An observed scalar call valid only while the entire VM is immutably
 /// borrowed. Never retain it in the executable image or across a commit.
 pub(in crate::interpreter::dispatch_table::handlers) struct PrivateCall<'a> {
     state: &'a InterpreterState,
     plan: &'a Plan,
     target: FunctionId,
-    args: RegRange,
+    inputs: PrivateInputs,
     dst: Reg,
 }
 
@@ -739,23 +749,66 @@ impl<'a> PrivateCall<'a> {
         args: RegRange,
         dst: Reg,
     ) -> Maybe<Self> {
+        Self::prepare(state, target, PrivateInputs::Direct(args), dst)
+    }
+
+    pub(in crate::interpreter::dispatch_table::handlers) fn bind_method(
+        state: &'a InterpreterState,
+        target: FunctionId,
+        receiver: Reg,
+        dst: Reg,
+    ) -> Maybe<Self> {
+        Self::prepare(state, target, PrivateInputs::Float(receiver), dst)
+    }
+
+    fn prepare(
+        state: &'a InterpreterState,
+        target: FunctionId,
+        inputs: PrivateInputs,
+        dst: Reg,
+    ) -> Maybe<Self> {
         let cache = &state.transient.leaves.terminal;
         let index = cache.index.get(target.0 as usize)?.checked_sub(1)?;
         let plan = cache.plans.get(usize::from(index))?;
         if state.transient.observes_branch() {
             return None;
         }
-        admitted(state, plan, target, None, args, dst, Entry::Graph)?;
-        Some(Self { state, plan, target, args, dst })
+        let (has_receiver, args, entry) = match inputs {
+            PrivateInputs::Direct(args) => (false, args, Entry::Graph),
+            PrivateInputs::Float(reg) => {
+                if reg.0 >= state.call_stack.current()?.reg_count
+                    || plan.transfer.is_some()
+                    || plan.selection.is_some()
+                    || plan.width != state.module.get_function(target)?.register_count
+                {
+                    return None;
+                }
+                (true, RegRange::default(), Entry::OwnerMethod(reg))
+            }
+        };
+        admitted(state, plan, target, has_receiver, args, dst, entry)?;
+        Some(Self { state, plan, target, inputs, dst })
     }
 
     pub(in crate::interpreter::dispatch_table::handlers) fn evaluate(
         &self,
         read: impl Fn(Reg) -> Value,
     ) -> Maybe<(Reg, Value, u64, &[u16])> {
-        let input = |i| read(Reg(self.args.start.0 + i));
+        // Only the selected edge is stable across iterations. The shadow
+        // register can change its carrier, even on a receiver/dst alias.
+        let (start, receiver) = match self.inputs {
+            PrivateInputs::Direct(args) => (args.start, None),
+            PrivateInputs::Float(reg) => {
+                let value = read(reg);
+                if !value.is_float() {
+                    return None;
+                }
+                (reg, Some(value))
+            }
+        };
+        let input = |i| receiver.unwrap_or_else(|| read(Reg(start.0 + i)));
         let (value, end) = self.plan.complete(self.state, self.target, Entry::Graph, input)?;
-        // The loop path already includes the Call instruction.
+        // The loop path already includes the Call or CallM instruction.
         let extra = end.checked_sub(self.state.global_instruction_count)?.checked_sub(1)?;
         Some((self.dst, value, extra, &self.plan.increments))
     }
@@ -777,7 +830,7 @@ fn call(
     let Some(plan) = cache.plans.get(usize::from(slot.wrapping_sub(1))) else {
         return false;
     };
-    let Some(base) = admitted(state, plan, id, receiver, args, dst, entry) else {
+    let Some(base) = admitted(state, plan, id, receiver.is_some(), args, dst, entry) else {
         return false;
     };
     let transfer = plan.transfer;

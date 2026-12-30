@@ -309,7 +309,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         if !state
             .transient
             .local_lists
-            .permits_owner_prefix(depth, writes | body.written())
+            .permits_owner_prefix(state, writes | body.written(), body.accessed())
             || !body.accepts_slots()
             || state
                 .registers

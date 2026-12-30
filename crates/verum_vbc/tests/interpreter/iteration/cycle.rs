@@ -16,6 +16,8 @@ use verum_common::List;
 mod direct_calls;
 #[path = "graph.rs"]
 mod graph;
+#[path = "method_projection.rs"]
+mod method_projection;
 #[path = "stores.rs"]
 mod stores;
 #[path = "terminal.rs"]

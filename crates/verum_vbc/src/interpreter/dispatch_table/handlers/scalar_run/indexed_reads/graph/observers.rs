@@ -141,7 +141,7 @@ impl Cache {
             receiver: owner,
             blocks,
             costs: [0; 2],
-            calls: true,
+            calls: super::Calls::Ordinary,
             writes: false,
             observer: Some(caller),
             observer_backedge,

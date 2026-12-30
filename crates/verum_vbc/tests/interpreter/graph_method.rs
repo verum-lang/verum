@@ -183,3 +183,144 @@ fn refusal_preserves_opcode_frame_and_receiver_for_replay() {
     assert!(Site::link(0, pc, op, 2, Reg(0)).is_none());
     assert_eq!(s.module.bytecode[0], Opcode::CallM as u8);
 }
+
+#[test]
+fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
+    let mut vm = machine(true);
+    let (s, site) = enter(&mut vm, Value::from_f64(77.0));
+    // The preflight PC differs from the projected opcode. Neither the live
+    // register nor a value from an earlier turn may be used as the receiver.
+    s.set_pc(site.resume);
+    s.config.max_instructions = 20;
+    let before = snapshot(s);
+    assert!(s.call_stack.parent().is_none());
+    let call = site.bind(s, CALLER, site.resume).expect("virtual producer");
+    for value in [-2.125, 0.0, -0.0, f64::INFINITY] {
+        let mut wire = machine(true);
+        let (other, _) = enter(&mut wire, Value::from_f64(value));
+        execute_wire(other);
+        let (dst, answer, extra, delta) = call
+            .evaluate(|reg| {
+                assert_eq!(reg, site.receiver);
+                Value::from_f64(value)
+            })
+            .unwrap();
+        assert_eq!(dst, site.receiver);
+        assert_eq!(answer.bits(), other.get_reg(dst).bits());
+        assert_eq!(site.resume, other.pc());
+        assert_eq!(
+            s.global_instruction_count + 1 + extra,
+            other.global_instruction_count
+        );
+        assert_eq!(delta, &[2, 2]);
+    }
+    let nan = Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a));
+    assert!(nan.is_nan_float());
+    for value in [nan, Value::from_i64(3), Value::unit()] {
+        assert!(call.evaluate(|_| value).is_none());
+    }
+    s.config.max_instructions = 19;
+    assert!(
+        site.bind(s, CALLER, site.resume)
+            .unwrap()
+            .evaluate(|_| Value::from_f64(3.0))
+            .is_none()
+    );
+    assert_eq!(before, snapshot(s));
+}
+
+#[test]
+fn private_method_rejects_mismatched_selection_return_and_frame() {
+    let mut cold = machine(false);
+    let (s, site) = enter(&mut cold, Value::from_f64(1.0));
+    assert!(site.bind(s, CALLER, site.resume).is_none());
+    let mut warm = machine(true);
+    let (s, site) = enter(&mut warm, Value::from_f64(1.0));
+    let before = snapshot(s);
+    let valid = |s: &InterpreterState| site.bind(s, CALLER, site.resume).is_some();
+    assert!(valid(s));
+    assert!(site.bind(s, FunctionId(1), site.resume).is_none());
+    assert!(site.bind(s, CALLER, site.resume + 1).is_none());
+    assert_eq!(site.scalar_destination(|r| r != OWNER), Some(site.dst));
+    let other = s.module.functions[0].name;
+    for candidate in [
+        Site {
+            receiver: OWNER,
+            ..site
+        },
+        Site { dst: OWNER, ..site },
+        Site {
+            receiver: Reg(2),
+            ..site
+        },
+        Site {
+            dst: Reg(2),
+            ..site
+        },
+    ] {
+        assert!(
+            candidate
+                .scalar_destination(|r| r.0 < 2 && r != OWNER)
+                .is_none()
+        );
+        assert!(candidate.bind(s, CALLER, site.resume).is_none());
+    }
+    for candidate in [
+        Site {
+            pc: u32::MAX,
+            ..site
+        },
+        Site {
+            resume: site.resume - 1,
+            ..site
+        },
+        Site {
+            args: RegRange::new(Reg(0), 1),
+            ..site
+        },
+        Site {
+            selector: other,
+            ..site
+        },
+    ] {
+        assert!(candidate.bind(s, CALLER, candidate.resume).is_none());
+    }
+    let key = Key::numeric_opcode(s, site.pc).unwrap();
+    let plan = s.bound_cache.prefix(&s.module, key).unwrap();
+    for changed in [
+        Plan {
+            target: CALLER,
+            ..plan.clone()
+        },
+        Plan {
+            registers: 1,
+            ..plan.clone()
+        },
+        Plan {
+            entry: Entry::Float(other),
+            ..plan.clone()
+        },
+        Plan {
+            resume: site.resume - 1,
+            ..plan.clone()
+        },
+    ] {
+        s.bound_cache.record_prefix(&s.module, key, changed);
+        assert!(!valid(s));
+    }
+    s.bound_cache.record_prefix(&s.module, key, plan);
+    s.call_stack.current_mut().unwrap().operand_end = site.resume;
+    assert!(!valid(s));
+    s.call_stack.current_mut().unwrap().operand_end = u32::MAX;
+    s.call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = false;
+    assert!(!valid(s));
+    validate_frame_parameter_convention(s).unwrap();
+    s.registers.push_frame(2);
+    assert!(!valid(s));
+    s.registers.pop_frame(2);
+    assert!(valid(s));
+    assert_eq!(before, snapshot(s));
+}

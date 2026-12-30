@@ -51,12 +51,21 @@ struct Block {
     exit: Exit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    None,
+    Ordinary,
+    // A CallM on the virtual producer path cannot run a partial prefix.
+    // A physical observer has its own watch and ordinary dispatch path.
+    PrivateMethods,
+}
+
 pub(super) struct Flow {
     header: u32,
     receiver: Reg,
     blocks: List<Block>,
     costs: [u16; 2],
-    calls: bool,
+    calls: Calls,
     writes: bool,
     observer: Maybe<super::FunctionId>,
     // Only the private producer can stage the blocks past the last
@@ -115,6 +124,45 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
 }
 
 impl Flow {
+    /// Authenticate the graph against the independent last-use walk.
+    /// Only the owner preflight can consume this edge. A linear read
+    /// prefix, a physical observer and an ordinary call are insufficient.
+    fn checked_methods(
+        &self,
+        resumes: [u16; 2],
+        skip: Maybe<(u16, u16)>,
+    ) -> Maybe<()> {
+        if self.calls != Calls::PrivateMethods || self.closed.is_none() {
+            return None;
+        }
+        let mut expected = resumes.into_iter().filter(|&pc| pc != 0);
+        let mut branch = skip;
+        for (index, block) in self.blocks.iter().enumerate() {
+            match block.exit {
+                Exit::Method { next: Some(next), .. } => {
+                    // link only splits a method at its exact post-operand PC.
+                    if self.blocks.get(usize::from(next))?.pc != u32::from(expected.next()?) {
+                        return None;
+                    }
+                }
+                Exit::Branch { arms: [a, b], .. } if index == 0 => {
+                    // Both leaders are forward. The lower one is the PC
+                    // after the conditional, even for inverted polarity.
+                    let (from, to) = branch.take()?;
+                    if self.blocks.get(usize::from(a.min(b)))?.pc != u32::from(from)
+                        || self.blocks.get(usize::from(a.max(b)))?.pc != u32::from(to)
+                    {
+                        return None;
+                    }
+                }
+                Exit::Next(_) if skip.is_some() => {}
+                Exit::Back => {}
+                _ => return None,
+            }
+        }
+        (branch.is_none() && expected.next().is_none()).then_some(())
+    }
+
     #[cold]
     pub(super) fn link(
         code: &[u8],
@@ -134,27 +182,28 @@ impl Flow {
             return None;
         }
         leaders.insert(0, start);
-        // A direct call is a separate, independently charged transition.
+        // A call is a separate, independently charged transition.
         // Split before resolving branch indices, including a jump over calls.
+        let region = code.get(start..scope.close)?;
         let mut calls = 0;
-        if code
-            .get(start..scope.close)?
-            .contains(&(Opcode::Call as u8))
-        {
+        let mut methods = 0;
+        if region.contains(&(Opcode::Call as u8)) || region.contains(&(Opcode::CallM as u8)) {
             let mut pc = start;
             for _ in 0..(6 * (STEPS + 1)) {
                 if pc >= scope.close {
                     break;
                 }
-                if decode(code, &mut pc)?.0 == Opcode::Call {
+                let op = decode(code, &mut pc)?.0;
+                if matches!(op, Opcode::Call | Opcode::CallM) {
                     calls += 1;
+                    methods += usize::from(op == Opcode::CallM);
                     if calls > 2 || pc > scope.close {
                         return None;
                     }
                     leaders.push(pc);
                 }
             }
-            if pc != scope.close {
+            if pc != scope.close || (methods != 0 && methods != calls) {
                 return None;
             }
             leaders.sort_unstable();
@@ -215,6 +264,16 @@ impl Flow {
                             next: successor(pc)?,
                         };
                     }
+                    I::CallM { .. } => {
+                        if limit != Some(pc) {
+                            return None;
+                        }
+                        let site = method_call::Site::link(here, pc, inst, slots, scope.receiver)?;
+                        break Exit::Method {
+                            site,
+                            next: Some(successor(pc)?),
+                        };
+                    }
                     I::Jmp { offset } => {
                         if limit != Some(pc) {
                             return None;
@@ -263,7 +322,7 @@ impl Flow {
                 exit,
             });
         }
-        if !reads && !writes {
+        if (!reads && !writes) || (methods != 0 && writes) {
             return None;
         }
         // Edges are strictly forward except Back. Count original instructions,
@@ -272,6 +331,7 @@ impl Flow {
         let mut reached = 0u8;
         for (choice, cost) in costs.iter_mut().enumerate() {
             let mut at = 0;
+            let mut taken = 0;
             loop {
                 reached |= 1 << at;
                 let block = blocks.get(at)?;
@@ -279,13 +339,22 @@ impl Flow {
                 at = usize::from(match block.exit {
                     Exit::Next(n) => n,
                     Exit::Branch { arms, .. } => arms[choice],
-                    Exit::Call { next, .. } => {
+                    Exit::Call { next, .. }
+                    | Exit::Method {
+                        next: Some(next), ..
+                    } => {
                         *cost += 1;
+                        taken += 1;
                         next
                     }
                     Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
                     Exit::Back => break,
                 });
+            }
+            // One checked arm can skip one method. Never speculate a
+            // subset of a chain of method obligations.
+            if methods > 1 && taken != methods {
+                return None;
             }
         }
         if reached != (1u8 << blocks.len()) - 1 {
@@ -296,7 +365,11 @@ impl Flow {
             receiver: scope.receiver,
             blocks,
             costs,
-            calls: calls != 0,
+            calls: match (calls, methods) {
+                (0, _) => Calls::None,
+                (_, 0) => Calls::Ordinary,
+                _ => Calls::PrivateMethods,
+            },
             writes,
             observer: None,
             observer_backedge: None,
@@ -305,7 +378,8 @@ impl Flow {
     }
 
     pub(super) fn paths(&self, header: u32, receiver: Reg) -> Maybe<[u16; 2]> {
-        (!self.calls && self.header == header && self.receiver == receiver).then_some(self.costs)
+        (self.calls == Calls::None && self.header == header && self.receiver == receiver)
+            .then_some(self.costs)
     }
 }
 
@@ -318,7 +392,9 @@ pub(super) fn run(
 ) {
     let index = usize::from(index);
     let flow = &state.transient.indexed_reads.graphs[index];
-    if state.transient.observes_branch() != flow.observer.is_some() || reads.is_some() && flow.calls
+    if flow.calls == Calls::PrivateMethods
+        || state.transient.observes_branch() != flow.observer.is_some()
+        || reads.is_some() && flow.calls != Calls::None
     {
         return;
     }

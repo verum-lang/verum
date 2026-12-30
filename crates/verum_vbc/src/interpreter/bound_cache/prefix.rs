@@ -2,7 +2,7 @@
 //! from an ordinary CallM whose receiver must still pass its live guard.
 use super::application::Nominal;
 use crate::interpreter::stack::ConcreteArguments;
-use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, TypeRef, VbcModule};
+use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, StringId, TypeRef, VbcModule};
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::{InterpreterState, dispatch_table::conventions::Receiver};
 
@@ -55,24 +55,23 @@ impl Site {
             .then_some(site)
     }
 
-    /// A graph has not consumed the CallM opcode. Match the ordinary
-    /// dispatcher's operand PC without exposing a speculative frame PC.
+    /// A projected CallM belongs to the caller even when the producer has
+    /// no physical frame. Never substitute the live (preflight) PC.
     #[inline]
-    pub(in crate::interpreter) fn numeric_opcode(state: &InterpreterState) -> Maybe<Self> {
+    pub(in crate::interpreter) fn numeric_opcode(state: &InterpreterState, pc: u32) -> Maybe<Self> {
         let mut site = Self::numeric(state)?;
-        site.pc = site.pc.checked_add(1)?;
+        site.pc = pc.checked_add(1)?;
         Some(site)
     }
 
     #[inline]
     pub(in crate::interpreter) fn parent_numeric(state: &InterpreterState, pc: u32) -> Maybe<Self> {
-        let mut site = Self::numeric(state)?;
+        let mut site = Self::numeric_opcode(state, pc)?;
         let parent = state.call_stack.parent()?;
         if parent.operand_end != u32::MAX {
             return None;
         }
         site.caller = parent.function;
-        site.pc = pc.checked_add(1)?;
         Some(site)
     }
 
@@ -113,7 +112,7 @@ impl Site {
 pub(in crate::interpreter) enum Entry {
     Bound { shape: Receiver, unary: bool },
     Integer,
-    Float,
+    Float(StringId),
 }
 
 /// No receiver value, address, slot generation or frame-specific permission.

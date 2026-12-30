@@ -958,9 +958,23 @@ pub(super) fn last_use(
         && last == start
         && methods.last().is_none()
         && methods.skip_edge.is_none();
+    // A closed observer needs the same single-entry/single-backedge proof,
+    // in addition to (never instead of) the complete last-use walk. A
+    // candidate cycle gives no authority to fold the ordinary return.
+    let observed = ordinary.is_some()
+        && last == start
+        && !methods.witnessed
+        && !methods.deferred
+        && match (methods.resumes, methods.skip_edge) {
+            ([first, second], None) => first != 0 && second > first,
+            ([first, 0], Some((from, to))) => {
+                from < first && first <= to && numeric.as_ref().is_some_and(numeric::Prefix::closed_bypass)
+            }
+            _ => false,
+        };
     Some(Consumption {
         end: pc.try_into().ok()?,
-        cycle: if foldable && projection.is_some() && numeric.is_none() {
+        cycle: if projection.is_some() && (foldable && numeric.is_none() || observed) {
             body.cycle(return_pc, start, reg, producer.id)
         } else {
             None

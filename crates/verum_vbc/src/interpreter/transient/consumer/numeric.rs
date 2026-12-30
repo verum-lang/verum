@@ -195,6 +195,30 @@ impl Prefix {
         None
     }
 
+    // The closed graph starts immediately after the projection rename.
+    // With no other moves, every non-projected input of this prefix is an
+    // operand of the first comparison. Plan::integer requires an inline
+    // integer for each such lane from the current Shadow on every turn.
+    pub(super) fn closed_bypass(&self) -> bool {
+        matches!(&self.obligation, Obligation::Bypass {
+            copies, op: CompareOp::Eq | CompareOp::Ne, ..
+        } if matches!(copies.as_slice(), [(_, Source::Projected)]))
+            && self.literals.is_empty()
+    }
+
+    pub(in crate::interpreter::transient) fn permitted(&self, state: &InterpreterState) -> bool {
+        state.pending_call_witness.is_none()
+            && state.pending_deref_receiver.is_none()
+            && state.method_profile.is_none()
+            && !env_flags::is_set(Flag::TraceCallmEq)
+            && !env_flags::is_set(Flag::TraceTcp)
+            && !env_flags::is_set(Flag::TracePushStr)
+            && !self
+                .literals
+                .iter()
+                .any(|id| matches!(state.literal_cache.get(id.0 as usize), Some(Some(_))))
+    }
+
     pub(in crate::interpreter::transient) fn confirm(&mut self, pc: u32, resume: u32) {
         if let Obligation::Method {
             pc: at,
@@ -281,16 +305,7 @@ impl Prefix {
                 ..
             }
         ) || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-            || state.pending_call_witness.is_some()
-            || state.pending_deref_receiver.is_some()
-            || state.method_profile.is_some()
-            || env_flags::is_set(Flag::TraceCallmEq)
-            || env_flags::is_set(Flag::TraceTcp)
-            || env_flags::is_set(Flag::TracePushStr)
-            || self
-                .literals
-                .iter()
-                .any(|id| matches!(state.literal_cache.get(id.0 as usize), Some(Some(_))))
+            || !self.permitted(state)
             || !self
                 .inputs
                 .iter()

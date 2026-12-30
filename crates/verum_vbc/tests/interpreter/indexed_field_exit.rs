@@ -244,3 +244,17 @@ fn a_new_version_after_drop_cannot_hide_invalid_prior_values() {
         assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
     }
 }
+
+#[test]
+fn closed_owner_access_covers_the_untaken_arm_and_read_only_root() {
+    let (vm, edge, _, _) = fixture(OtherArm::Keep);
+    let body = edge
+        .closed_body(&vm.state, 0, OWNER, INPUTS, &[Value::from_i64(0)], 0)
+        .unwrap();
+    // With Keep, zero reads R5 and skips the only assignment to R10.
+    assert_eq!(body.written() & ((1 << 5) | (1 << 10)), 0);
+    for r in [Reg(5), Reg(10), OWNER, INPUTS[0], INPUTS[1], INPUTS[2]] {
+        assert_ne!(body.accessed() & (1 << r.0), 0, "{r:?}");
+    }
+    assert_eq!(body.accessed() & (1 << 25), 0);
+}

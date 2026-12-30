@@ -813,7 +813,7 @@ fn prepared_numeric_call(
     let receiver = state.get_reg(plan.receiver);
     let float_self = match plan.entry {
         Entry::Integer if receiver.is_inline_int() => false,
-        Entry::Float if receiver.is_float() => true,
+        Entry::Float(_) if receiver.is_float() => true,
         _ => return None,
     };
     let target = DeclaredNumericMethod {
@@ -1547,7 +1547,7 @@ fn execute_method_call(
         )?;
         if let Some(key) = record {
             state.bound_cache.record_prefix(&state.module, key, Plan {
-                entry: if target.float_self { Entry::Float } else { Entry::Integer },
+                entry: if target.float_self { Entry::Float(StringId(method_id)) } else { Entry::Integer },
                 registers: target.register_count,
                 target: target.function, resume, receiver: receiver_reg, args, dst, witnesses: None,
             });

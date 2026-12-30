@@ -1757,3 +1757,81 @@ fn guarded_observer_polls_over_the_whole_staged_condition_only() {
     assert_eq!(s.heap.stats().elided_allocs, elided + 1);
     assert_eq!(s.global_instruction_count, end);
 }
+
+#[test]
+fn closed_owner_rechecks_the_enclosing_receipt_without_consuming_it() {
+    let mut vm = fixture(None, true);
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
+    s.registers.push_frame(WIDTH);
+    enter_inner_projection(s);
+    assert!(matches!(step(s), DispatchResult::Continue));
+    assert_eq!(s.transient.watched_result(), None);
+    assert_eq!(s.transient.local_lists.deferred.depth, 1);
+    let outer = s.get_reg(OUTER);
+    let bits = outer.to_bits();
+    let version = s.registers.get_generation_epoch(u32::from(OUTER.0));
+    let valid = |s: &InterpreterState, uses| {
+        s.transient
+            .local_lists
+            .deferred
+            .permits_closed_owner(s, uses)
+    };
+    let lane = Reg(8);
+    let free = 1u64 << lane.0;
+    let saved = s.get_reg(lane);
+    assert!(valid(s, free));
+    assert!(!valid(s, free | (1 << OUTER.0)));
+    assert!(!s.transient.local_lists.permits_numeric_graph(s, Some(lane)));
+
+    for alias in [
+        outer,
+        Value::cbgr_regref(u32::from(OUTER.0), version.0, false),
+    ] {
+        s.set_reg(lane, alias);
+        assert!(!valid(s, free));
+        s.set_reg(lane, saved);
+    }
+    s.set_reg(OUTER, Value::unit());
+    assert!(!valid(s, free));
+    s.set_reg(OUTER, outer);
+    assert!(valid(s, free));
+    s.registers.bump_generation(u32::from(OUTER.0));
+    assert!(!valid(s, free));
+    assert_eq!(s.get_reg(OUTER).to_bits(), bits);
+    assert!(s.heap.contains(outer.as_ptr()));
+    assert_eq!(s.transient.local_lists.deferred.depth, 1);
+}
+
+#[test]
+fn closed_owner_method_is_private_and_rejects_either_overlapping_operand() {
+    let mut vm = fixture(None, true);
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    for _ in 0..2 {
+        s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
+        s.registers.push_frame(WIDTH);
+    }
+    enter_inner_projection(s);
+    assert!(matches!(step(s), DispatchResult::Continue));
+    assert_eq!(s.transient.watched_result(), None);
+    assert_eq!(s.transient.local_lists.deferred.depth, 2);
+    let valid = |s: &InterpreterState, receiver, dst| {
+        s.transient
+            .local_lists
+            .permits_owner_method_preview(s, receiver, dst)
+    };
+    assert!(valid(s, Reg(6), Reg(8)));
+    assert!(!valid(s, OUTER, Reg(8)));
+    assert!(!valid(s, Reg(6), OUTER));
+    assert!(
+        !s.transient
+            .local_lists
+            .permits_numeric_graph(s, Some(Reg(8)))
+    );
+    let slot = s.reg_base() + u32::from(OUTER.0);
+    s.registers.bump_generation(slot);
+    assert!(!valid(s, Reg(6), Reg(8)));
+    assert_eq!(s.transient.local_lists.deferred.depth, 2);
+}
