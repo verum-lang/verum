@@ -188,6 +188,36 @@ implement<K, V> Map<K, V> {
         compile("example.fake", wrong_owner).is_err(),
         "map_storage_clear_control on non-canonical Map must fail codegen"
     );
+
+    let safe_replace = r#"
+module core.collections.map;
+type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
+public type Map<K, V> is { entries: *mut Slot<K, V>, len: Int, cap: Int };
+implement<K, V> Map<K, V> {
+    fn bad_replace(&mut self, idx: Int, v: V) -> V {
+        @intrinsic("map_storage_replace_value", self, idx, v)
+    }
+}
+"#;
+    assert!(
+        compile("core.collections.map", safe_replace).is_err(),
+        "map_storage_replace_value outside unsafe must fail codegen"
+    );
+
+    let wrong_replace = r#"
+module example.fake;
+type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
+public type Map<K, V> is { entries: *mut Slot<K, V>, len: Int, cap: Int };
+implement<K, V> Map<K, V> {
+    fn bad_replace(&mut self, idx: Int, v: V) -> V {
+        unsafe { @intrinsic("map_storage_replace_value", self, idx, v) }
+    }
+}
+"#;
+    assert!(
+        compile("example.fake", wrong_replace).is_err(),
+        "map_storage_replace_value on non-canonical Map must fail codegen"
+    );
 }
 
 #[test]
@@ -224,10 +254,7 @@ implement<K, V> Map<K, V> {
     }
 
     fn replace_value_at(@noescape &mut self, index: Int, value: V) -> V {
-        unsafe {
-            let slot = self.entries.offset(index) as *mut Slot<K, V>;
-            @intrinsic("replace", &mut (*slot).value, value)
-        }
+        unsafe { @intrinsic("map_storage_replace_value", self, index, value) }
     }
 }
 

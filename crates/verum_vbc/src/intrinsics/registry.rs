@@ -1512,6 +1512,8 @@ pub enum InlineSequenceId {
     MapStorageClearControl,
     /// Checked hash-table probe returning next candidate probe distance or -1 (T6610).
     MapStorageProbeHash,
+    /// Replace only the value field of an occupied Map bucket in place and return the prior value (T6610).
+    MapStorageReplaceValue,
     /// Move element ranges within one owner, preserving overlapping regions.
     ListStorageMove,
     /// Contiguous capacity- and width-checked transfer between two Lists (T6610).
@@ -2142,6 +2144,7 @@ impl Intrinsic {
                 InlineSequenceId::Replace
                 | InlineSequenceId::HeapSlotInit | InlineSequenceId::SharedSlotInit,
             ) => Some(1),
+            CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReplaceValue) => Some(2),
             _ if self.is_raw_pointer_store() => Some(1),
             _ if self.owned_slot_write_carrier().is_some() => Some(2),
             _ => None,
@@ -2332,7 +2335,8 @@ impl Intrinsic {
                 | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
                 | InlineSequenceId::DequeStorageWrite | InlineSequenceId::MapStorageInit
                 | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl
-                | InlineSequenceId::MapStorageProbeHash,
+                | InlineSequenceId::MapStorageProbeHash
+                | InlineSequenceId::MapStorageReplaceValue,
             )
             // Clone setup copies the source encoding and allocates an empty buffer.
             | CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageEmptyLike)
@@ -4026,6 +4030,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeHash),
         mlir_op: None,
         doc: "Checked linear-probe hash scan over canonical Map storage returning next candidate probe distance or -1",
+    },
+    Intrinsic {
+        name: "map_storage_replace_value",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReplaceValue),
+        mlir_op: None,
+        doc: "Replace only the value field of an occupied canonical Map bucket in place and return the prior value",
     },
     Intrinsic {
         name: "list_storage_move",

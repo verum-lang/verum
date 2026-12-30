@@ -12826,6 +12826,12 @@ impl TypeChecker {
             ) {
                 return self.check_map_probe_hash(operation.intrinsic, args, expr);
             }
+            if matches!(
+                operation.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReplaceValue)
+            ) {
+                return self.check_map_replace_value(operation.intrinsic, args, expr);
+            }
             if operation.intrinsic.is_raw_pointer_store() {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);
             }

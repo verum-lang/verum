@@ -4448,6 +4448,87 @@ impl TypeChecker {
         })
     }
 
+    pub(super) fn check_map_replace_value(
+        &mut self,
+        operation: &'static verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[Expr],
+        expression: &Expr,
+    ) -> crate::Result<Type> {
+        let span = expression.span;
+        let [_, owner, index, replacement] = args else {
+            return Err(crate::TypeError::wrong_arg_count(
+                operation.name.into(),
+                3,
+                args.len().saturating_sub(1),
+                span,
+            ));
+        };
+        self.require_slot_access(operation.name, span)?;
+        let operands = &args[1..];
+        self.with_call_place_types(expression, operands, |checker| {
+            let owner_type = checker.synth_expr(owner)?.ty;
+            let slot_type = checker
+                .owned_slot_element(
+                    &owner_type,
+                    verum_common::well_known_types::WellKnownType::Map,
+                    true,
+                    owner.span,
+                )
+                .ok_or_else(|| crate::TypeError::OtherWithCodeSpanned {
+                    code: "E0444".into(),
+                    msg: format!(
+                        "{} requires an exclusive reference to its declared Map storage",
+                        operation.name
+                    )
+                    .into(),
+                    span: owner.span,
+                })?;
+            let Some((_, [_, stored_value])) = checker.conversion_nominal_head(&slot_type) else {
+                return Err(crate::TypeError::OtherWithCodeSpanned {
+                    code: "E0444".into(),
+                    msg: format!(
+                        "{} requires a canonical Map<K, V> slot layout",
+                        operation.name
+                    )
+                    .into(),
+                    span: owner.span,
+                });
+            };
+            let value_ty = stored_value.clone();
+            checker.check_expr(index, &Type::Int)?;
+            checker.check_expr(replacement, &value_ty)?;
+            let value_ty = checker.unifier.try_apply(&value_ty, span)?;
+            let owner_type = checker.unifier.try_apply(&owner_type, owner.span)?;
+            let parameters = [owner_type, Type::Int, value_ty.clone()];
+            checker.check_call_loans(operands, Some(&parameters), None)?;
+            checker.consume_affine_call_args(operands, &parameters)?;
+            if let Some(origins) = checker.slot_value_origins(owner, &value_ty, true) {
+                checker.record_owned_value_origins(span, Some(origins), true);
+            } else {
+                checker.observe_call_result_origins(
+                    span,
+                    &value_ty,
+                    operands,
+                    Some(&parameters),
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+            if !checker.retain_slot_payload(owner, replacement, &value_ty, span)? {
+                checker.retain_possible_call_writes(
+                    span,
+                    operands,
+                    Some(&parameters),
+                    None,
+                    None,
+                    &Default::default(),
+                )?;
+            }
+            Ok(value_ty)
+        })
+    }
+
     pub(super) fn check_map_control_clear(
         &mut self,
         operation: &'static verum_vbc::intrinsics::registry::Intrinsic,

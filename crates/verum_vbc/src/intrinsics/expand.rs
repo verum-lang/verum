@@ -607,7 +607,7 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
-        InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::MapStorageProbeHash | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
+        InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::MapStorageProbeHash | InlineSequenceId::MapStorageReplaceValue | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
             | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop => return false,
         InlineSequenceId::DequeStorageTake
         | InlineSequenceId::DequeStorageWrite
