@@ -27,7 +27,9 @@ pub(super) struct Site {
 #[derive(Clone)]
 pub(super) enum Action {
     Retire { reference: bool },
+    Text,
     Destroy(Shared<Prepared>),
+    CopyText { dst: Reg },
     Copy { dst: Reg, plan: Shared<CopyPlan> },
 }
 

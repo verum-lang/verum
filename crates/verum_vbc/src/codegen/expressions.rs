@@ -4399,12 +4399,38 @@ impl VbcCodegen {
 
             // Comparison - use type-appropriate instruction
             BinOp::Eq => {
+                let operand_is_text = |decl: &Option<crate::types::TypeRef>,
+                                       kind: &Option<verum_ast::ty::TypeKind>,
+                                       name: &Option<String>| {
+                    decl.as_ref()
+                        .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                        .is_some_and(|ty| {
+                            matches!(
+                                crate::receiver_methods::pointee(&ty),
+                                crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)
+                            )
+                        })
+                        || matches!(kind, Some(verum_ast::ty::TypeKind::Text))
+                        || Self::type_name_is_text(name.as_deref())
+                };
                 if is_float {
                     self.ctx.emit(Instruction::CmpF {
                         op: CompareOp::Eq,
                         dst: dest,
                         a: left_reg,
                         b: right_reg,
+                    });
+                } else if is_text
+                    && operand_is_text(&left_declaration, &left_type, &left_type_name)
+                    && operand_is_text(&right_declaration, &right_type, &right_type_name)
+                {
+                    let mut operands = Vec::<u8>::with_capacity(6);
+                    Self::write_reg(&mut operands, dest.0);
+                    Self::write_reg(&mut operands, left_reg.0);
+                    Self::write_reg(&mut operands, right_reg.0);
+                    self.ctx.emit(Instruction::TextExtended {
+                        sub_op: crate::instruction::TextSubOpcode::Eq as u8,
+                        operands,
                     });
                 } else if is_text {
                     // Use generic equality for string comparison
@@ -4438,6 +4464,20 @@ impl VbcCodegen {
                 }
             }
             BinOp::Ne => {
+                let operand_is_text = |decl: &Option<crate::types::TypeRef>,
+                                       kind: &Option<verum_ast::ty::TypeKind>,
+                                       name: &Option<String>| {
+                    decl.as_ref()
+                        .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                        .is_some_and(|ty| {
+                            matches!(
+                                crate::receiver_methods::pointee(&ty),
+                                crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)
+                            )
+                        })
+                        || matches!(kind, Some(verum_ast::ty::TypeKind::Text))
+                        || Self::type_name_is_text(name.as_deref())
+                };
                 if is_float {
                     self.ctx.emit(Instruction::CmpF {
                         op: CompareOp::Ne,
@@ -4445,6 +4485,24 @@ impl VbcCodegen {
                         a: left_reg,
                         b: right_reg,
                     });
+                } else if is_text
+                    && operand_is_text(&left_declaration, &left_type, &left_type_name)
+                    && operand_is_text(&right_declaration, &right_type, &right_type_name)
+                {
+                    let tmp = self.ctx.alloc_temp();
+                    let mut operands = Vec::<u8>::with_capacity(6);
+                    Self::write_reg(&mut operands, tmp.0);
+                    Self::write_reg(&mut operands, left_reg.0);
+                    Self::write_reg(&mut operands, right_reg.0);
+                    self.ctx.emit(Instruction::TextExtended {
+                        sub_op: crate::instruction::TextSubOpcode::Eq as u8,
+                        operands,
+                    });
+                    self.ctx.emit(Instruction::Not {
+                        dst: dest,
+                        src: tmp,
+                    });
+                    self.ctx.free_temp(tmp);
                 } else if is_text {
                     // Use generic equality for string comparison, then negate
                     let tmp = self.ctx.alloc_temp();

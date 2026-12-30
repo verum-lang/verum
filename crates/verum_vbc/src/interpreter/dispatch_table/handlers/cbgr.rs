@@ -1439,6 +1439,10 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
                 retire_typed_slot(state, src);
                 return Ok(DispatchResult::Continue);
             }
+            Action::Text => {
+                state.set_pc(next);
+                return drop_typed_text(state, src);
+            }
             Action::Destroy(prepared) => {
                 state.set_pc(next);
                 return apply_typed_drop(state, src, &prepared);
@@ -1463,6 +1467,12 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
+    if matches!(ty, crate::types::TypeRef::Concrete(TypeId::TEXT)) {
+        if let Some(site) = site {
+            site.link(state, src, Action::Text);
+        }
+        return drop_typed_text(state, src);
+    }
     use super::flat_drop::{Plans, Prepared};
     // The shared handle survives reentrant drops even if a callback evicts
     // this declaration. Every visit still validates and consumes its own value.
@@ -1475,8 +1485,20 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         return apply_typed_drop(state, src, &prepared);
     }
     let resolved = state.resolve_generic_witness(&ty)?;
-    if !closed && let Some(prepared) = cached(&resolved) {
-        return apply_typed_drop(state, src, &prepared);
+    if !closed {
+        if crate::drop_plan::has_trivial_cleanup(&resolved)
+            && (state.config.typed_copy_limits.max_work != 0
+                || matches!(resolved, crate::types::TypeRef::Reference { .. }))
+        {
+            retire_typed_slot(state, src);
+            return Ok(DispatchResult::Continue);
+        }
+        if matches!(resolved, crate::types::TypeRef::Concrete(TypeId::TEXT)) {
+            return drop_typed_text(state, src);
+        }
+        if let Some(prepared) = cached(&resolved) {
+            return apply_typed_drop(state, src, &prepared);
+        }
     }
     let ty = resolved;
     let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
@@ -1488,6 +1510,12 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
             ),
         }
     })?;
+    if matches!(plan, crate::drop_plan::DropPlan::Text) {
+        if let Some(site) = site.filter(|_| closed) {
+            site.link(state, src, Action::Text);
+        }
+        return drop_typed_text(state, src);
+    }
     let flat = super::flat_drop::flat_work(&state.module, &ty, &plan);
     let prepared = Prepared { ty, plan, flat };
     if prepared.reusable() {
@@ -1497,14 +1525,49 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         }
         return apply_typed_drop(state, src, &shared);
     }
-    if let Some(site) = site.filter(|_| closed)
-        && matches!(prepared.plan, crate::drop_plan::DropPlan::Text)
-    {
-        let shared = verum_common::Shared::new(prepared);
-        site.link(state, src, Action::Destroy(shared.clone()));
-        return apply_typed_drop(state, src, &shared);
-    }
     apply_typed_drop(state, src, &prepared)
+}
+
+/// Checked leaf destruction for `DropPlan::Text` without building general
+/// graph-traversal workspaces. Enforces the exact work budget, producer
+/// storage receipt, slot retirement, exception preservation, and local-borrow
+/// cleanup invariants of `apply_typed_drop`.
+#[inline]
+fn drop_typed_text(
+    state: &mut InterpreterState,
+    src: Reg,
+) -> InterpreterResult<DispatchResult> {
+    if state.config.typed_copy_limits.max_work == 0 {
+        return Err(InterpreterError::InvalidOperand {
+            message: "typed destruction exceeds its runtime work budget".into(),
+        });
+    }
+    let value = state.get_reg(src);
+    if value.is_unit() {
+        retire_typed_slot(state, src);
+        return Ok(DispatchResult::Continue);
+    }
+    if value.is_small_string() {
+        retire_typed_slot(state, src);
+        if state.current_exception.is_some() {
+            let original = state.current_exception.take();
+            super::exceptions::discard_unread_panic(state)?;
+            state.current_exception = original;
+        }
+        super::memory_collections::Locals::after_cleanup(state);
+        return Ok(DispatchResult::Continue);
+    }
+    let storage = super::text_storage::TextStorage::checked(state, value)?;
+    storage.validate_release(state)?;
+    retire_typed_slot(state, src);
+    storage.destroy_validated(state)?;
+    if state.current_exception.is_some() {
+        let original = state.current_exception.take();
+        super::exceptions::discard_unread_panic(state)?;
+        state.current_exception = original;
+    }
+    super::memory_collections::Locals::after_cleanup(state);
+    Ok(DispatchResult::Continue)
 }
 
 fn apply_typed_drop(

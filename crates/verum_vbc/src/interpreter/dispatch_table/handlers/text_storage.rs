@@ -829,12 +829,23 @@ impl TextStorage {
 
     pub fn destroy(self, state: &mut InterpreterState) -> InterpreterResult<()> {
         self.validate_release(state)?;
-        if self.object.header().flags.contains(heap::ObjectFlags::MODULE_LITERAL) {
+        self.destroy_validated(state)
+    }
+
+    /// Release a Text whose `validate_release` check just succeeded with no
+    /// intervening guest code. Preserves `MODULE_LITERAL` immutability and
+    /// owned CBGR buffer deallocation.
+    pub fn destroy_validated(self, state: &mut InterpreterState) -> InterpreterResult<()> {
+        let flags = self.object.header().flags;
+        if flags.contains(heap::ObjectFlags::MODULE_LITERAL) {
             return Ok(());
         }
-        self.release_contents(state)?;
-        // SAFETY: validation retained the exact owned record and retired its
-        // backing. Heap::free also revokes projections and allocation membership.
+        if flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER) && !self.data.is_null() {
+            super::ffi_extended::cbgr_user_deallocate(state, self.data as i64);
+        }
+        // SAFETY: `validate_release` retained the exact owned record and retired
+        // any separate owned buffer. `Heap::free` revokes projections and
+        // allocation membership immediately.
         unsafe { state.heap.free(self.object); }
         Ok(())
     }

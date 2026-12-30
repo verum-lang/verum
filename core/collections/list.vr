@@ -488,9 +488,15 @@ implement<T> List<T> {
     // Truncate to len elements.
     public fn truncate(&mut self, new_len: Int) {
         let end = if new_len < 0 { 0 } else { new_len };
+        if !@intrinsic("needs_drop", T) {
+            if self.len > end {
+                self.len = end;
+            }
+            return;
+        }
         while self.len > end {
             let last = self.len - 1;
-            let removed: T = unsafe { list_storage_read(self, last) };
+            let removed: T = unsafe { @intrinsic("list_storage_read", self, last) };
             self.len = last;
         }
     }
@@ -2882,8 +2888,16 @@ implement<T: Clone> List<Maybe<T>> {
 
 implement<T> Drop for List<T> {
     fn drop(&mut self) {
-        self.clear();
-        self.free_buffer();
+        if @intrinsic("needs_drop", T) {
+            while self.len > 0 {
+                let last = self.len - 1;
+                let removed: T = unsafe { @intrinsic("list_storage_read", self, last) };
+                self.len = last;
+            }
+        } else {
+            self.len = 0;
+        }
+        unsafe { @intrinsic("list_storage_resize", self, 0); }
     }
 }
 

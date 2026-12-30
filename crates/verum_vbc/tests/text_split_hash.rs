@@ -480,3 +480,115 @@ fn user_type_not_intercepted() -> Int {
     let ures = vm.execute_function(ufid).expect("user type method parity");
     assert_eq!(ures.as_i64(), 108);
 }
+
+#[test]
+fn direct_text_equality_operators_emit_text_extended_and_respect_drop_budget() {
+    let source = r###"
+type CustomKey is { id: Int };
+
+implement CustomKey {
+    fn eq(&self, other: &CustomKey) -> Bool {
+        self.id == other.id
+    }
+}
+
+fn direct_text_eq_ne(a: Text, b: Text, c: &Text) -> Int {
+    let mut score = 0;
+    if a == "crates" { score = score + 1; }
+    if b != "" { score = score + 2; }
+    if a != b { score = score + 4; }
+    if a == *c { score = score + 8; }
+    if "a\0b" == "a\0b" && "a\0b" != "a\0c" && "a\0b" != "a" { score = score + 16; }
+    let long1 = "crates/verum_vbc/src/lib.rs";
+    let long2 = "crates/verum_vbc/src/lib.rs";
+    let long3 = "crates/verum_vbc/src/mod.rs";
+    if long1 == long2 && long1 != long3 && long1 != a { score = score + 32; }
+    score
+}
+
+fn drop_heap_and_small_text() -> Int {
+    let s = "abc";
+    let h = "  prefix/middle/suffix  ".trim();
+    if s == "abc" && h == "prefix/middle/suffix" { 1 } else { 0 }
+}
+
+fn user_eq_not_intercepted() -> Int {
+    let k1 = CustomKey { id: 7 };
+    let k2 = CustomKey { id: 7 };
+    let k3 = CustomKey { id: 8 };
+    let mut s = 0;
+    if k1 == k2 { s = s + 10; }
+    if k1 != k3 { s = s + 20; }
+    s
+}
+"###;
+    let module = Arc::new(compile_and_roundtrip(source));
+    let fid = find_fn(&module, "direct_text_eq_ne");
+    let f = module.get_function(fid).unwrap();
+    let bc = &module.bytecode[f.bytecode_offset as usize
+        ..f.bytecode_offset as usize + f.bytecode_length as usize];
+    let ops = decode_instructions(bc).expect("decode direct_text_eq_ne");
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Eq as u8
+        )),
+        "expected direct TextExtended::Eq for Text == / != in {ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op, Instruction::CmpG { .. })),
+        "direct Text == / != must not fall back to generic CmpG in {ops:?}"
+    );
+
+    let mut vm = Interpreter::try_new_validated(module.clone()).expect("validated vm");
+    let a = vm.alloc_string("crates").unwrap();
+    let b = vm.alloc_string("docs").unwrap();
+    let c = vm.alloc_string("crates").unwrap();
+    assert_eq!(
+        vm.execute_function_with_args(fid, &[a, b, c]).unwrap().as_i64(),
+        1 + 2 + 4 + 8 + 16 + 32
+    );
+
+    // Repeated calls without resetting VM must retire every heap Text via the
+    // checked `drop_typed_text` path with zero leaked objects.
+    let dfid = find_fn(&module, "drop_heap_and_small_text");
+    assert_eq!(vm.execute_function(dfid).unwrap().as_i64(), 1);
+    let before = vm.state.heap.object_count();
+    for _ in 0..32 {
+        assert_eq!(vm.execute_function(dfid).unwrap().as_i64(), 1);
+    }
+    assert_eq!(
+        vm.state.heap.object_count(),
+        before,
+        "checked DropTyped(Text) fast path must retire heap Text deterministically"
+    );
+
+    // Negative control 1: zero typed_copy_limits.max_work must still refuse
+    // DropTyped(Text) without retiring or leaking.
+    let mut cfg = verum_vbc::interpreter::InterpreterConfig::default();
+    cfg.typed_copy_limits.max_work = 0;
+    let mut zero_vm = Interpreter::try_new_with_config(module.clone(), cfg).unwrap();
+    let err = zero_vm
+        .execute_function(dfid)
+        .expect_err("max_work=0 must reject DropTyped(Text)");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("work budget") || msg.contains("budget") || msg.contains("limit"),
+        "expected budget error on max_work=0, got: {msg}"
+    );
+
+    // Negative control 2: custom record Eq/Ne must not emit TextExtended::Eq.
+    let ufid = find_fn(&module, "user_eq_not_intercepted");
+    let uf = module.get_function(ufid).unwrap();
+    let ubc = &module.bytecode[uf.bytecode_offset as usize
+        ..uf.bytecode_offset as usize + uf.bytecode_length as usize];
+    let uops = decode_instructions(ubc).expect("decode user_eq_not_intercepted");
+    assert!(
+        !uops.iter().any(|op| matches!(
+            op,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Eq as u8
+        )),
+        "user CustomKey == / != must not lower to TextExtended::Eq"
+    );
+    assert_eq!(vm.execute_function(ufid).unwrap().as_i64(), 30);
+}

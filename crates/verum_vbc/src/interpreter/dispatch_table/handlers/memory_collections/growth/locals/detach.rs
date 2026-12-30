@@ -135,6 +135,12 @@ fn check_cleanup(
             I::CmpI { dst, a, b, .. } | I::BinaryI { dst, a, b, .. } => {
                 other(dst) && other(a) && other(b)
             }
+            I::Not { dst, src } => other(dst) && other(src),
+            I::TypeInspect {
+                dst,
+                query: crate::instruction::TypeInspection::NeedsDrop,
+                ..
+            } => other(dst),
             I::GetF {
                 obj,
                 field_idx: 0,
@@ -179,7 +185,7 @@ fn check_cleanup(
                 pending.push(target);
                 true
             }
-            I::MemExtended { sub_op, operands } if role == Body::Storage => {
+            I::MemExtended { sub_op, operands } => {
                 matches!(
                     MemSubOpcode::from_byte(sub_op),
                     Some(MemSubOpcode::ListStorageRead | MemSubOpcode::ListStorageResize)

@@ -1261,13 +1261,30 @@ pub(super) fn copy_captures(
 pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     use super::typed_sites::{Action, Site};
     let site = Site::current(state);
-    if let Some((next, src, Action::Copy { dst, plan })) = site.and_then(|s| s.lookup(state)) {
-        state.set_pc(next);
-        let source = state.get_reg(src);
-        let limits = state.config.typed_copy_limits;
-        let result = execute(state, source, &plan, limits)?;
-        publish_copy(state, dst, src, result);
-        return Ok(DispatchResult::Continue);
+    if let Some((next, src, action)) = site.and_then(|s| s.lookup(state)) {
+        match action {
+            Action::CopyText { dst } => {
+                state.set_pc(next);
+                let source = state.get_reg(src);
+                let limits = state.config.typed_copy_limits;
+                let result = if source.is_small_string() && limits.max_work != 0 {
+                    source
+                } else {
+                    copy_text(state, source, limits)?
+                };
+                publish_copy(state, dst, src, result);
+                return Ok(DispatchResult::Continue);
+            }
+            Action::Copy { dst, plan } => {
+                state.set_pc(next);
+                let source = state.get_reg(src);
+                let limits = state.config.typed_copy_limits;
+                let result = execute(state, source, &plan, limits)?;
+                publish_copy(state, dst, src, result);
+                return Ok(DispatchResult::Continue);
+            }
+            _ => {}
+        }
     }
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
@@ -1328,17 +1345,28 @@ fn copy_declared_at(
     site: Option<(super::typed_sites::Site, Reg, Reg)>,
 ) -> InterpreterResult<Value> {
     let limits = state.config.typed_copy_limits;
+    if matches!(copy_plan::direct_node(declared), Some(CopyNode::Text)) {
+        if let Some((site, dst, src)) = site {
+            site.link(state, src, super::typed_sites::Action::CopyText { dst });
+        }
+        if source.is_small_string() {
+            Budget::new(limits).step()?;
+            return Ok(source);
+        }
+        return copy_text(state, source, limits);
+    }
     if direct_identity(declared, source) {
         // Charge the root exactly as preflight_sources does, without allocating
         // a one-node plan, traversal stack, schedule and output buffers.
         Budget::new(limits).step()?;
         return Ok(source);
     }
-    if site.is_none() && matches!(copy_plan::direct_node(declared), Some(CopyNode::Text)) {
-        return copy_text(state, source, limits);
-    }
     let plan = copy_plan::build(&state.module, declared).map_err(invalid)?;
     if let Some((site, dst, src)) = site && super::typed_sites::compact(&plan) {
+        if let [CopyNode::Text] = plan.nodes.as_slice() {
+            site.link(state, src, super::typed_sites::Action::CopyText { dst });
+            return copy_text(state, source, limits);
+        }
         let plan = verum_common::Shared::new(plan);
         site.link(state, src, super::typed_sites::Action::Copy { dst, plan: plan.clone() });
         return execute(state, source, &plan, limits);
