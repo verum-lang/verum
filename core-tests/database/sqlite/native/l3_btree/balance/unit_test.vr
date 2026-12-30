@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/l3_btree/balance/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l3_btree.balance — BalanceContext
+// usable byte capacity and has_room_for threshold checks across leaf/interior.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, btree, balance
+
+mount core.database.sqlite.native.l3_btree.page_layout.PageKind;
+mount core.database.sqlite.native.l3_btree.balance.{
+    balance_context_new, usable_bytes_per_page, has_room_for,
+};
+
+@test
+fn test_sqlite_l3_btree_balance_usable_bytes_and_room() {
+    let ctx = balance_context_new(4096, 0);
+    let leaf_usable = usable_bytes_per_page(&ctx, PageKind.TableLeaf);
+    let int_usable = usable_bytes_per_page(&ctx, PageKind.TableInterior);
+    assert_eq(leaf_usable, 4096 - 8);
+    assert_eq(int_usable, 4096 - 12);
+
+    assert(has_room_for(&ctx, PageKind.TableLeaf, 1000, 500));
+    assert(!has_room_for(&ctx, PageKind.TableLeaf, 4000, 200));
+
+    let reserved_ctx = balance_context_new(4096, 16);
+    assert_eq(usable_bytes_per_page(&reserved_ctx, PageKind.TableLeaf), 4096 - 16 - 8);
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/lexer/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.lexer — case-insensitive
+// SQL keyword lookup and full SQL tokenization via lex().
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, sql, lexer
+
+mount core.database.sqlite.native.l5_sql.lexer.{SqlKeyword, lookup_keyword, lex};
+
+@test
+fn test_sqlite_l5_sql_lexer_keywords_and_tokenization() {
+    assert(lookup_keyword("SELECT").is_some());
+    assert(lookup_keyword("select").is_some());
+    assert(lookup_keyword("WHERE").is_some());
+    assert(lookup_keyword("CREATE").is_some());
+    assert(lookup_keyword("not_a_sql_keyword_xyz").is_none());
+
+    let tokens = lex("SELECT id, name FROM users WHERE age >= 21 ORDER BY id;").unwrap();
+    assert(tokens.len() >= 12);
+
+    // Unterminated string literal must fail lexing cleanly.
+    assert(lex("SELECT 'unterminated").is_err());
+}

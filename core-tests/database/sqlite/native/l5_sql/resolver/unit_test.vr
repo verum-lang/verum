@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/l5_sql/resolver/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l5_sql.resolver — ResolveError
+// constructors for unknown tables and unknown columns.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, sql, resolver
+
+mount core.database.sqlite.native.l5_sql.resolver.{
+    ResolveError, resolve_error_unknown_table, resolve_error_unknown_column,
+};
+
+@test
+fn test_sqlite_l5_sql_resolver_error_constructors() {
+    let e_tbl = resolve_error_unknown_table("orders");
+    let e_col = resolve_error_unknown_column("missing_col");
+    assert(e_tbl is ResolveError.UnknownTable);
+    assert(e_col is ResolveError.UnknownColumn);
+    assert(!(e_tbl is ResolveError.UnknownColumn));
+}

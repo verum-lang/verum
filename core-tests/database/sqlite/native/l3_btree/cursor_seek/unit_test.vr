@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/l3_btree/cursor_seek/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l3_btree.cursor_seek — PageStore
+// install/fetch and SeekOutcome labels across all five outcomes.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, btree, cursor_seek
+
+mount core.database.sqlite.native.l3_btree.cursor_seek.{
+    page_store_new, SeekOutcome, outcome_name,
+};
+
+@test
+fn test_sqlite_l3_btree_page_store_and_seek_outcomes() {
+    let mut store = page_store_new();
+    assert(store.fetch(1).is_none());
+
+    let page: List<Byte> = [0x0d_u8, 0x00_u8, 0x00_u8, 0x00_u8];
+    store.install(1, page);
+    let got = store.fetch(1).unwrap();
+    assert_eq(got.len(), 4);
+    assert_eq(got[0], 0x0d_u8);
+    assert(store.fetch(2).is_none());
+
+    assert_eq(outcome_name(&SeekOutcome.SoExactMatch), "ExactMatch");
+    assert_eq(outcome_name(&SeekOutcome.SoFoundLarger), "FoundLarger");
+    assert_eq(outcome_name(&SeekOutcome.SoFoundSmaller), "FoundSmaller");
+    assert_eq(outcome_name(&SeekOutcome.SoEmpty), "Empty");
+    assert_eq(outcome_name(&SeekOutcome.SoPastEnd), "PastEnd");
+}

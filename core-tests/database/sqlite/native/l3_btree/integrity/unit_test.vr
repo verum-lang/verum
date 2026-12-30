@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/l3_btree/integrity/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l3_btree.integrity — empty
+// BtreeIntegrityReport construction and integrity_is_ok predicate.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, btree, integrity
+
+mount core.database.sqlite.native.l3_btree.integrity.{
+    integrity_report_new, integrity_is_ok,
+};
+
+@test
+fn test_sqlite_l3_btree_integrity_report_initial_clean() {
+    let rep = integrity_report_new();
+    assert(integrity_is_ok(&rep));
+}

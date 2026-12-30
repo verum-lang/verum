@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/l3_btree/page_layout/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l3_btree.page_layout — B-tree
+// page kind tags, header sizing, cell capacity, and local payload budget math.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, btree, page_layout
+
+mount core.database.sqlite.native.l3_btree.page_layout.{
+    PAGE_TYPE_INDEX_INTERIOR, PAGE_TYPE_TABLE_INTERIOR,
+    PAGE_TYPE_INDEX_LEAF, PAGE_TYPE_TABLE_LEAF,
+    PAGE_HEADER_SIZE_LEAF, PAGE_HEADER_SIZE_INTERIOR,
+    PageKind, page_kind_from_byte, page_kind_to_byte,
+    page_kind_is_interior, page_kind_is_table, page_kind_header_size,
+    max_cells_per_page, compute_local_payload_budget,
+};
+
+@test
+fn test_sqlite_l3_btree_page_layout_kinds_and_budgets() {
+    assert_eq(PAGE_HEADER_SIZE_LEAF, 8);
+    assert_eq(PAGE_HEADER_SIZE_INTERIOR, 12);
+
+    assert(page_kind_from_byte(PAGE_TYPE_TABLE_LEAF).unwrap() is PageKind.TableLeaf);
+    assert(page_kind_from_byte(PAGE_TYPE_TABLE_INTERIOR).unwrap() is PageKind.TableInterior);
+    assert(page_kind_from_byte(PAGE_TYPE_INDEX_LEAF).unwrap() is PageKind.IndexLeaf);
+    assert(page_kind_from_byte(PAGE_TYPE_INDEX_INTERIOR).unwrap() is PageKind.IndexInterior);
+    assert(page_kind_from_byte(0xFF_u8).is_err());
+
+    assert_eq(page_kind_to_byte(PageKind.TableLeaf), PAGE_TYPE_TABLE_LEAF);
+    assert_eq(page_kind_to_byte(PageKind.IndexInterior), PAGE_TYPE_INDEX_INTERIOR);
+
+    assert(!page_kind_is_interior(PageKind.TableLeaf));
+    assert(page_kind_is_interior(PageKind.TableInterior));
+    assert(page_kind_is_table(PageKind.TableLeaf));
+    assert(!page_kind_is_table(PageKind.IndexLeaf));
+    assert_eq(page_kind_header_size(PageKind.TableLeaf), 8);
+    assert_eq(page_kind_header_size(PageKind.TableInterior), 12);
+
+    assert(max_cells_per_page(4096, PageKind.TableLeaf) > 100);
+    let _budget = compute_local_payload_budget(4096, 0);
+}
