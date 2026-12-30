@@ -531,6 +531,30 @@ fn replacing_links_on_identical_module_and_replacing_project_invalidates_all_cac
     });
     let proj1_arc = Arc::new(proj1);
 
+    // A different allocation with the same stub shape is a different
+    // project image. Neither reset ordering may import A's verified body.
+    let next = Arc::new((*proj1_arc).clone());
+    for swap_before_reset in [true, false] {
+        let mut probe = Interpreter::new(Arc::clone(&proj1_arc));
+        probe.state.attach_linked_bodies(Arc::clone(&links_a));
+        assert_eq!(probe.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(111));
+        probe.reset();
+        assert!(probe.state.linked_bodies().is_some());
+        assert_eq!(probe.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(111));
+        if swap_before_reset {
+            probe.state.module = Arc::clone(&next);
+            probe.reset();
+        } else {
+            probe.reset();
+            probe.state.module = Arc::clone(&next);
+        }
+        let unlinked = probe.execute_function(FunctionId(0)).unwrap();
+        assert!(unlinked.is_unit(), "stale body after swap_before_reset={swap_before_reset}");
+        assert!(probe.state.linked_bodies().is_none());
+        probe.state.attach_linked_bodies(Arc::clone(&links_b));
+        assert_eq!(probe.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(222));
+    }
+
     let mut vm = Interpreter::new(Arc::clone(&proj1_arc));
     vm.state.attach_linked_bodies(links_a);
     assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(111));

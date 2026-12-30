@@ -298,3 +298,74 @@ fn structured_branches_are_relative_to_their_instruction_even_at_the_sentinel() 
     m.functions[0].instructions = Some(op);
     assert!(InterpreterImage::from_linked(Arc::new(m)).is_err());
 }
+
+#[test]
+fn replacing_an_image_revokes_only_its_retired_static_scalar_tickets() {
+    use crate::interpreter::{CbgrViolationKind, InterpreterError};
+    use crate::types::{TypeId, TypeRef};
+    use crate::value::Value;
+
+    let mut module = VbcModule::new("scalar".into());
+    add_body(
+        &mut module,
+        &[
+            I::LoadI {
+                dst: Reg(0),
+                value: 17,
+            },
+            I::ProgramStaticSet {
+                slot: 0,
+                value: Reg(0),
+            },
+        ],
+    );
+    let ctor_name = module.intern_string("__tls_init_NUMBER");
+    module.functions[0].name = ctor_name;
+    module.functions[0].return_type = TypeRef::Concrete(TypeId::I64);
+    module.global_ctors.push((FunctionId(0), 0));
+    let image = Arc::new(module);
+    for reset in [false, true] {
+        let unrelated = std::cell::Cell::new(Value::from_i64(41));
+        let mut vm = Interpreter::new(Arc::clone(&image));
+        let live = vm
+            .state
+            .heap
+            .borrow_static_value(&unrelated, crate::value::Capabilities::READ_ONLY)
+            .unwrap();
+        vm.state.write_program_slot(0, Value::from_i64(17)).unwrap();
+        let old = vm.state.borrow_static_slot(0, false, false).unwrap();
+        let address = vm.state.static_scalars.address(0).unwrap() as usize;
+        assert!(vm.state.heap.has_projections(address));
+        vm.state.module = Arc::new((*image).clone());
+        if reset {
+            vm.reset();
+        } else {
+            vm.state.bind_image();
+        }
+        // Inspect the ticket only. Never read the old physical address.
+        assert!(matches!(
+            vm.state.heap.projection_capabilities(old),
+            Err(InterpreterError::CbgrViolation {
+                kind: CbgrViolationKind::UseAfterFree,
+                ..
+            })
+        ));
+        assert!(!vm.state.heap.has_projections(address));
+        // Only a full reset should invalidate unrelated host storage.
+        assert_eq!(
+            matches!(vm.state.heap.projection_capabilities(live), Ok(Some(_))),
+            !reset
+        );
+        vm.state.write_program_slot(0, Value::from_i64(29)).unwrap();
+        let new = vm.state.borrow_static_slot(0, false, false).unwrap();
+        assert!(vm.state.heap.projection_capabilities(new).unwrap().is_some());
+        assert_ne!(old.projection_id(), new.projection_id());
+        assert!(matches!(
+            vm.state.heap.projection_capabilities(old),
+            Err(InterpreterError::CbgrViolation {
+                kind: CbgrViolationKind::UseAfterFree,
+                ..
+            })
+        ));
+    }
+}

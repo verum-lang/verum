@@ -56,6 +56,12 @@ impl StaticScalars {
         result
     }
 
+    pub(super) fn revoke_projections(&self, heap: &mut super::heap::Heap) {
+        for &address in self.addresses.keys() {
+            heap.revoke_projections(address);
+        }
+    }
+
     pub fn get(&self, slot: usize, thread_local: bool) -> Option<&ScalarStatic> {
         self.slots
             .get(&u16::try_from(slot).ok()?)

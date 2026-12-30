@@ -3335,26 +3335,47 @@ impl InterpreterState {
 
     #[cold]
     fn replace_image(&mut self) {
+        self.invalidate_image();
+        self.reset_execution_bindings();
+        // A direct host rebind retains the heap. Retire only the raw grants
+        // whose declaring scalar cells are about to be replaced.
+        self.static_scalars.revoke_projections(&mut self.heap);
+        self.install_image_statics();
+    }
+
+    #[cold]
+    fn invalidate_image(&mut self) {
         self.module.prepare_type_lookups();
         self.rebuild_names();
         self.linked_bodies = None;
         self.linked_bodies_epoch = self.linked_bodies_epoch.wrapping_add(1);
         self.baseline_jit = None;
-        self.clear_resolution();
         self.transient = Default::default();
-        self.typed_call = None;
-        self.drop_plans = None;
-        self.conventions = Default::default();
         self.equality_targets = EqualityTargets::default();
-        self.bc_cache.invalidate();
+        self.ctx_dense_slot_map = None;
         #[cfg(feature = "heap_census")]
         self.heap.census_image_replaced();
+    }
+
+    /// Shared by image replacement and same-image reset. Retain no values
+    /// or callable handles from the preceding execution in these caches.
+    fn reset_execution_bindings(&mut self) {
+        self.bc_cache.invalidate();
+        self.conventions = Default::default();
+        self.drop_plans = None;
+        self.typed_call = None;
+        self.clear_resolution();
         self.clear_literal_cache();
-        self.ctx_dense_slot_map = None;
+        self.host_callable_lifetime = Arc::new(());
+    }
+
+    // All old scalar grants must be revoked before releasing the cells.
+    fn install_image_statics(&mut self) {
         self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);
         self.initialized_statics.clear();
-        self.host_callable_lifetime = Arc::new(());
-        self.cache_image = Arc::downgrade(&self.module);
+        if self.cache_image.as_ptr() != Arc::as_ptr(&self.module) {
+            self.cache_image = Arc::downgrade(&self.module);
+        }
     }
 
     fn clear_resolution(&mut self) {
@@ -3992,25 +4013,21 @@ impl InterpreterState {
     /// permission policy, generation and descriptor issuers persist. Raw
     /// address registration alone does not transfer allocator ownership.
     pub fn reset(&mut self) {
-        self.bc_cache.invalidate();
         self.dispatch_return.clear();
-        self.conventions = Default::default();
-        self.drop_plans = None;
-        self.typed_call = None;
+        // A host may assign module before reset. Invalidate the old link
+        // set before publishing the new identity with its static storage.
         if self.cache_image.as_ptr() != Arc::as_ptr(&self.module) {
-            self.module.prepare_type_lookups();
-            self.rebuild_names();
-            self.cache_image = Arc::downgrade(&self.module);
+            self.invalidate_image();
+        } else {
+            self.transient.leave(false);
         }
-        self.clear_resolution();
-        self.transient.leave(false);
+        self.reset_execution_bindings();
         // An interrupted prefix or Deref retry belongs to the old frame.
         self.pending_call_witness = None;
         self.pending_deref_receiver = None;
         self.last_generic_eq = None;
         self.cbgr_diagnostics = None;
         self.method_profile = None;
-        self.host_callable_lifetime = Arc::new(());
         self.host_call_ctx = None;
         self.host_globals.clear();
         self.shared_writes.clear();
@@ -4038,7 +4055,6 @@ impl InterpreterState {
         for cell in &mut self.escape_cells {
             *cell.get_mut() = Value::nil();
         }
-        self.clear_literal_cache();
         self.word_results.clear();
         unsafe { self.heap.clear() };
         self.context_stack.clear();
@@ -4073,7 +4089,6 @@ impl InterpreterState {
         self.nurseries.clear();
         self.tls_slots.clear();
         self.program_slots.clear();
-        self.initialized_statics.clear();
         // Drop process-wide static-mut cells alongside TLS — they share
         // the same slot-id namespace and per-interpreter lifetime
         // (Task #26 [E2]).  Freeing them on reset keeps test isolation
@@ -4081,7 +4096,8 @@ impl InterpreterState {
         // whatever the previous test left behind.
         self.static_mut_cells.clear();
         self.static_mut_wide_cells.clear();
-        self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);
+        // Both escaped cells and heap projection tickets have been cleared.
+        self.install_image_statics();
         self.linux_signal_watches = Default::default();
         self.blocking_pools.clear();
         self.cbgr_bypass_depth = 0;
@@ -4240,18 +4256,14 @@ impl InterpreterState {
     }
 
     /// Returns the stable byte address of the process-wide cell backing
-    /// `static mut` slot `slot`.  Task #26 [E2] enabler.  Lazily allocates
-    /// a `Box<UnsafeCell<u64>>` on first call, zero-initialised.  The Box
-    /// keeps the cell's address stable across `HashMap` rehashes for the
-    /// lifetime of the `InterpreterState`, so callers can hand the address
-    /// out to atomic load / store dispatch which dereferences it.
+    /// `static mut` slot `slot`. Declared scalar slots use their native
+    /// storage. Other slots acquire a zeroed, boxed word on first use.
+    /// Both addresses are stable across table growth.
     ///
     /// # Safety
-    /// The returned address is valid for the lifetime of `self`.  Callers
-    /// — the `StaticMutAddr` dispatch handler — must not mutate
-    /// `self.static_mut_cells` between obtaining the address and using
-    /// it; the dispatch helper does both in a single call so this is
-    /// trivially satisfied.
+    /// Only access the cell at its declared layout while the same image and
+    /// execution remain live. A reset, image change or destruction of the
+    /// state can release the cell. Raw addresses carry no projection ticket.
     #[inline]
     pub fn static_mut_cell_addr(&mut self, slot: u16) -> *mut u8 {
         if let Some(address) = self.static_scalars.address(slot) { return address; }
