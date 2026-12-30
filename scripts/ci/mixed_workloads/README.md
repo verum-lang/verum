@@ -137,6 +137,29 @@ capacity increases even when the VM object count stays flat.
 Heap growth alone cannot identify an owner or prove a leak.
 Keep the capture and the workload inputs for follow-up analysis.
 
+### Check text search and nested range iteration
+
+Use a release CLI and a `measure_project_image` build from the same
+revision, with heap census disabled. Pass a new directory for the cache
+and evidence. The directory's parent must already exist.
+
+```sh
+python3 -B scripts/ci/check_byte_ranges.py "$verum" "$measure" "$work/ranges"
+```
+
+The [fixture](ranges.vr) visits every half-open slice of a 20-byte text
+containing embedded NULs. An independent byte oracle checks prefix, suffix,
+first match and last match for all 231 slices. The driver checks output once
+through the interpreter CLI and then over eight entries in a single VM using
+the image from that invocation. Use `--entries N` for 2 to 256 entries.
+
+Exit 0 means that live heap bytes, object count, thread table entries and
+table capacity stayed at or below their first return values. Exit 1 means
+correct output with at least one exceeded budget. Both write `report.json`
+with per-entry counts and SHA-256 identities. Exit 2 indicates invalid input,
+execution failure, incorrect output or inconsistent evidence. This standalone
+diagnostic exposes the remaining growth tracked in T6761.
+
 ### Vary the input without replacing the VM
 
 For a synchronous entry that reads relative paths, place each fixture in a

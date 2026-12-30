@@ -1,0 +1,15 @@
+mount core.text.Text;
+
+fn main() {
+    let sample = "  ab\0cdefab\0cdefab\0cde  ".trim();
+    let limit = sample.len() + 1;
+    for lo in 0..limit {
+        for hi in lo..limit {
+            let part = sample.slice(lo, hi);
+            print(sample.starts_with(&part));
+            print(sample.ends_with(&part));
+            print(sample.find(&part).unwrap_or(-1));
+            print(sample.rfind(&part).unwrap_or(-1));
+        }
+    }
+}
