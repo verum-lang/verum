@@ -1760,3 +1760,65 @@ fn guarded_projection_issues_twice_per_nested_entry_and_retires_only_proved_loan
         "a verified guarded call left an unreachable byte descriptor"
     );
 }
+
+#[test]
+fn guarded_resume_cannot_reclaim_an_exposed_optional_copy() {
+    use verum_vbc::interpreter::{InterpreterError, dispatch_loop_table};
+
+    let sample = "Aж\0heap-backed";
+    let mut vm = guarded_machine(true, &guarded_projection());
+    let source = arg(&mut vm, sample);
+    assert!(source.is_regular_ptr());
+    let args = [source, Value::from_i64(sample.len() as i64)];
+    let start = vm.state.global_instruction_count;
+    let frees = vm.state.heap.stats().total_frees;
+    let result = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+    assert_eq!(result.try_as_bool(), Some(true));
+    assert_eq!(vm.state.heap.stats().total_frees, frees + 1);
+    let steps = vm.state.global_instruction_count - start;
+    assert!(steps > 1);
+
+    // At index == len the right arm wrote r7 and the join is about to return.
+    let before = vm.state.heap.stats().clone();
+    let limit = vm.state.global_instruction_count + steps - 1;
+    vm.state.config.max_instructions = limit;
+    assert!(matches!(
+        vm.execute_function_with_args(FunctionId(0), &args),
+        Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+    ));
+    let exposed = vm.state.get_reg(Reg(7));
+    assert!(exposed.is_regular_ptr());
+    assert_eq!(exposed.to_bits(), vm.state.get_reg(Reg(2)).to_bits());
+    assert_ne!(exposed.to_bits(), source.to_bits());
+    assert!(vm.state.heap.contains(exposed.as_ptr()));
+    assert!(vm.state.heap.contains(source.as_ptr()));
+    assert_eq!(vm.state.read_text(exposed).as_deref(), Some(sample));
+
+    // Unit is legal at this join via the left arm. Restoring that bit pattern
+    // cannot undo exposure to the host, even with the same slot generation.
+    vm.state.registers.set(0, Reg(7), Value::unit());
+    vm.state.config.max_instructions = 0;
+    assert_eq!(
+        dispatch_loop_table(&mut vm.state).unwrap().try_as_bool(),
+        Some(true)
+    );
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+    assert!(vm.state.heap.contains(exposed.as_ptr()));
+
+    // Fresh entries skip the copy, project a continuation byte, then take the
+    // right arm again. Only the new descriptor is private on each visit.
+    for index in [0, 2, sample.len()] {
+        let before = vm.state.heap.stats().clone();
+        let result = vm
+            .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(index as i64)])
+            .unwrap();
+        assert_eq!(result.try_as_bool(), Some(sample.is_char_boundary(index)));
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 1);
+        assert_eq!(after.total_frees - before.total_frees, 1);
+        assert!(vm.state.heap.contains(exposed.as_ptr()));
+        assert!(vm.state.heap.contains(source.as_ptr()));
+        assert_eq!(vm.state.read_text(exposed).as_deref(), Some(sample));
+        assert_eq!(vm.state.read_text(source).as_deref(), Some(sample));
+    }
+}
