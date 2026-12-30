@@ -14,7 +14,7 @@ use verum_proof::{
 };
 
 mod closed;
-pub use closed::{ClosedGoal, ClosedReceipt, replay_closed};
+pub use closed::{ClosedGoal, ClosedReceipt, StatementGoal, replay_closed, replay_statement};
 
 #[doc(hidden)]
 pub const WORKER: &str = "--source-report-worker";
@@ -229,7 +229,12 @@ impl Receipt {
         Ok(())
     }
 
-    fn launch(&mut self, bytes: &[u8], executable: &std::path::Path) -> Result<(), Diagnostic> {
+    fn launch(
+        &mut self,
+        bytes: &[u8],
+        executable: &std::path::Path,
+        required: Maybe<SourceProfile>,
+    ) -> Result<(), Diagnostic> {
         if self.request_sha256.is_none() {
             return Err(diagnostic(
                 "decode",
@@ -255,6 +260,15 @@ impl Receipt {
                 "profile",
                 "unsupported_profile",
                 "Unknown source profile.",
+            ));
+            return Ok(());
+        }
+        if required.is_some_and(|profile| profile.as_str() != request.profile) {
+            self.outcome = ReplayOutcome::Unsupported;
+            self.diagnostic = Some(diagnostic(
+                "profile",
+                "unsupported_statement_profile",
+                "Statement replay requires a closed Pi/Id declaration.",
             ));
             return Ok(());
         }
@@ -308,7 +322,7 @@ pub fn run(bytes: &[u8], check_requires: bool) -> io::Result<()> {
                 "Cannot locate the configured source worker.",
             )
         })
-        .and_then(|executable| receipt.launch(bytes, &executable));
+        .and_then(|executable| receipt.launch(bytes, &executable, None));
     if let Err(error) = result {
         receipt.outcome = interrupted(&error);
         receipt.diagnostic = Some(error);
