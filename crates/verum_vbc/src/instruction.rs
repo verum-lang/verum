@@ -14692,6 +14692,44 @@ impl Instruction {
                 }
                 return Some((dst, TextSubOpcode::as_bytes_result()));
             }
+            Self::TextExtended { sub_op, operands }
+                if matches!(
+                    TextSubOpcode::from_byte(*sub_op),
+                    Some(
+                        TextSubOpcode::HasPrefix
+                            | TextSubOpcode::HasSuffix
+                            | TextSubOpcode::Trim
+                            | TextSubOpcode::Split
+                            | TextSubOpcode::Eq
+                            | TextSubOpcode::Cmp
+                    )
+                ) =>
+            {
+                let [dst, _, _] =
+                    crate::encoding::decode_text_ternary(operands, "Text op").ok()?;
+                return match TextSubOpcode::from_byte(*sub_op)? {
+                    TextSubOpcode::HasPrefix
+                    | TextSubOpcode::HasSuffix
+                    | TextSubOpcode::Eq => Some((dst, TypeRef::Concrete(crate::types::TypeId::BOOL))),
+                    TextSubOpcode::Trim => Some((dst, TypeRef::Concrete(crate::types::TypeId::TEXT))),
+                    TextSubOpcode::Cmp => Some((dst, TypeRef::Concrete(crate::types::TypeId::INT))),
+                    TextSubOpcode::Split => Some((
+                        dst,
+                        TypeRef::Instantiated {
+                            base: crate::types::TypeId::LIST,
+                            args: vec![TypeRef::Concrete(crate::types::TypeId::TEXT)],
+                        },
+                    )),
+                    _ => None,
+                };
+            }
+            Self::TextExtended { sub_op, operands }
+                if TextSubOpcode::from_byte(*sub_op) == Some(TextSubOpcode::FxHash) =>
+            {
+                let [dst, _] =
+                    crate::encoding::decode_text_binary(operands, "Text FxHash").ok()?;
+                return Some((dst, TypeRef::Concrete(crate::types::TypeId::INT)));
+            }
             Self::Extended { sub_op, operands } => {
                 let (inputs, ty) = ExtendedSubOpcode::from_byte(*sub_op)?.script_value_signature()?;
                 let mut cursor = 0;

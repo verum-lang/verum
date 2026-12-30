@@ -16608,6 +16608,133 @@ impl VbcCodegen {
             return Ok(Some(result));
         }
 
+        // Direct checked TextExtended lowering for canonical `Text` affix, trim,
+        // and split methods (T6610). Strictly gated on declaration-proven
+        // `TypeId::TEXT` (or Tier0/Tier1 reference to `TEXT`) so user types,
+        // generic receivers, Deref wrappers, and raw pointers keep full CallM
+        // dispatch. Every operation matches `core/text/text.vr` 1:1 on both
+        // Tier-0 (`CheckedTextBytes::resolve`) and Tier-1 LLVM (`reference_value_view`).
+        if type_args.is_empty()
+            && !unit_instance
+            && !self.ctx.is_raw_pointer(receiver_reg)
+            && matches!(
+                method.name.as_str(),
+                "trim" | "trim_start" | "trim_end" | "starts_with" | "ends_with" | "split"
+            )
+            && receiver_result_declaration.as_ref().is_some_and(|decl| {
+                self.expand_declared_alias(decl.clone()).is_some_and(|ty| {
+                    let carrier = match &ty {
+                        crate::types::TypeRef::Reference {
+                            inner,
+                            tier: CbgrTier::Tier0 | CbgrTier::Tier1,
+                            ..
+                        } => inner.as_ref(),
+                        other => other,
+                    };
+                    matches!(
+                        carrier,
+                        crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)
+                    )
+                })
+            })
+        {
+            let trim_mode = if args.is_empty() {
+                match method.name.as_str() {
+                    "trim" => Some(0i8),
+                    "trim_start" => Some(1i8),
+                    "trim_end" => Some(2i8),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(mode) = trim_mode {
+                let mode_reg = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::LoadSmallI {
+                    dst: mode_reg,
+                    value: mode,
+                });
+                let result = self.ctx.alloc_temp();
+                let mut operands = Vec::with_capacity(6);
+                Self::write_reg(&mut operands, result.0);
+                Self::write_reg(&mut operands, receiver_reg.0);
+                Self::write_reg(&mut operands, mode_reg.0);
+                self.ctx.emit(Instruction::TextExtended {
+                    sub_op: crate::instruction::TextSubOpcode::Trim as u8,
+                    operands,
+                });
+                self.ctx.free_temp(mode_reg);
+                if let Some((base_reg, _, _, _)) = field_writeback_target {
+                    self.ctx.free_temp(base_reg);
+                }
+                self.retire_observed_operand(
+                    receiver,
+                    receiver_reg,
+                    receiver_result_declaration.as_ref(),
+                );
+                return Ok(Some(result));
+            }
+            let text_binary_sub_op = if args.len() == 1 {
+                match method.name.as_str() {
+                    "starts_with" => Some(crate::instruction::TextSubOpcode::HasPrefix),
+                    "ends_with" => Some(crate::instruction::TextSubOpcode::HasSuffix),
+                    "split" => Some(crate::instruction::TextSubOpcode::Split),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(sub_op) = text_binary_sub_op
+                && let Some(arg_decl) = self.declared_expression_result(&args[0], None, 0, 0)
+                && self.expand_declared_alias(arg_decl.clone()).is_some_and(|ty| {
+                    let carrier = match &ty {
+                        crate::types::TypeRef::Reference {
+                            inner,
+                            tier: CbgrTier::Tier0 | CbgrTier::Tier1,
+                            ..
+                        } => inner.as_ref(),
+                        other => other,
+                    };
+                    matches!(
+                        carrier,
+                        crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)
+                    )
+                })
+            {
+                let arg_start = self.ctx.instructions.len();
+                let arg_reg = self
+                    .compile_expr(&args[0])?
+                    .or_internal("Text method argument has no value")?;
+                let actual_arg_decl = self
+                    .declared_expression_result(
+                        &args[0],
+                        Some(arg_reg),
+                        arg_start,
+                        self.ctx.instructions.len(),
+                    )
+                    .or(Some(arg_decl));
+                let result = self.ctx.alloc_temp();
+                let mut operands = Vec::with_capacity(6);
+                Self::write_reg(&mut operands, result.0);
+                Self::write_reg(&mut operands, receiver_reg.0);
+                Self::write_reg(&mut operands, arg_reg.0);
+                self.ctx.emit(Instruction::TextExtended {
+                    sub_op: sub_op as u8,
+                    operands,
+                });
+                if let Some((base_reg, _, _, _)) = field_writeback_target {
+                    self.ctx.free_temp(base_reg);
+                }
+                self.retire_observed_operand(&args[0], arg_reg, actual_arg_decl.as_ref());
+                self.retire_observed_operand(
+                    receiver,
+                    receiver_reg,
+                    receiver_result_declaration.as_ref(),
+                );
+                return Ok(Some(result));
+            }
+        }
+
         // Use the same declared carrier for both size queries. A structural
         // slice already carries its length, independently of a method name.
         let size_declaration = if args.is_empty() && matches!(method.as_str(), "len" | "is_empty") {

@@ -1789,9 +1789,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     fn insert_internal(@noescape &mut self, key: K, value: V, hash: Int) -> Maybe<V> {
         if let Maybe.Some(index) = self.find_index(&key, hash) {
-            let Slot { key: stored_key, value: prior, hash: stored_hash, psl } = self.take_slot_at(index, EMPTY);
-            self.write_vacant(index, Slot { key: stored_key, value, hash: stored_hash, psl });
-            return Maybe.Some(prior);
+            return Maybe.Some(unsafe {
+                let slot = self.entries.offset(index) as *mut Slot<K, V>;
+                @intrinsic("replace", &mut (*slot).value, value)
+            });
         }
         self.ensure_capacity();
         self.insert_vacant(key, value, hash);

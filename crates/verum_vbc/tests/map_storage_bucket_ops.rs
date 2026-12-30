@@ -189,3 +189,116 @@ implement<K, V> Map<K, V> {
         "map_storage_clear_control on non-canonical Map must fail codegen"
     );
 }
+
+#[test]
+fn map_slot_in_place_value_replace_preserves_key_hash_psl_and_ownership() {
+    let source = r#"
+module core.collections.map;
+
+const EMPTY: Int = 0;
+
+type Slot<K, V> is {
+    key: K,
+    value: V,
+    hash: Int,
+    psl: Int,
+};
+
+public type Map<K, V> is {
+    entries: *mut Slot<K, V>,
+    len: Int,
+    cap: Int,
+};
+
+implement<K, V> Map<K, V> {
+    fn init_bucket(&mut self, idx: Int, slot: Slot<K, V>) {
+        unsafe { @intrinsic("map_storage_init", self, idx, slot); }
+    }
+
+    fn take_bucket(&mut self, idx: Int, next_hash: Int) -> Slot<K, V> {
+        unsafe { @intrinsic("map_storage_take", self, idx, next_hash) }
+    }
+
+    fn clear_bucket(&mut self, idx: Int, next_hash: Int) {
+        unsafe { @intrinsic("map_storage_clear_control", self, idx, next_hash); }
+    }
+
+    fn replace_value_at(@noescape &mut self, index: Int, value: V) -> V {
+        unsafe {
+            let slot = self.entries.offset(index) as *mut Slot<K, V>;
+            @intrinsic("replace", &mut (*slot).value, value)
+        }
+    }
+}
+
+public fn exercise_in_place_int_replace() -> Int {
+    let raw = unsafe { @intrinsic("cbgr_allocate", 64, 8) };
+    let mut m: Map<Int, Int> = Map {
+        entries: raw as *mut Slot<Int, Int>,
+        len: 1,
+        cap: 2,
+    };
+    m.clear_bucket(0, EMPTY);
+    m.clear_bucket(1, EMPTY);
+    m.init_bucket(1, Slot { key: 23, value: 11, hash: 777, psl: 2 });
+    let old1 = m.replace_value_at(1, 44);
+    let old2 = m.replace_value_at(1, 99);
+    let Slot { key, value, hash, psl } = m.take_bucket(1, EMPTY);
+    unsafe { @intrinsic("cbgr_deallocate", raw); }
+    // old1=11, old2=44, key=23, value=99, hash=777, psl=2
+    old1 * 100000000 + old2 * 1000000 + key * 10000 + value * 100 + psl * 10 + (hash % 10)
+}
+
+public fn exercise_in_place_text_replace() -> Int {
+    let raw = unsafe { @intrinsic("cbgr_allocate", 64, 8) };
+    let mut m: Map<Text, Text> = Map {
+        entries: raw as *mut Slot<Text, Text>,
+        len: 1,
+        cap: 2,
+    };
+    m.clear_bucket(0, EMPTY);
+    m.clear_bucket(1, EMPTY);
+    let k = "long_heap_key_0123456789";
+    let v0 = "initial_heap_value_0123456789";
+    let v1 = "replaced_heap_value_9876543210";
+    m.init_bucket(0, Slot { key: k, value: v0, hash: 12345, psl: 1 });
+    let prior = m.replace_value_at(0, v1);
+    let prior_len = prior.len();
+    let Slot { key, value, hash, psl } = m.take_bucket(0, EMPTY);
+    let key_len = key.len();
+    let val_len = value.len();
+    unsafe { @intrinsic("cbgr_deallocate", raw); }
+    prior_len * 10000 + key_len * 100 + val_len + psl + (hash % 10)
+}
+"#;
+    let module = Arc::new(
+        verum_vbc::deserialize::deserialize_module_validated(
+            &verum_vbc::serialize::serialize_module(
+                &compile("core.collections.map", source).expect("compile in-place replace"),
+            )
+            .unwrap(),
+        )
+        .expect("validated wire module"),
+    );
+    let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+    let int_id = find_fn(&module, "exercise_in_place_int_replace");
+    let int_res = vm.execute_function(int_id).unwrap();
+    assert_eq!(
+        int_res.try_as_i64(),
+        Some(11 * 100_000_000 + 44 * 1_000_000 + 23 * 10_000 + 99 * 100 + 2 * 10 + 7)
+    );
+
+    let text_id = find_fn(&module, "exercise_in_place_text_replace");
+    let first = vm.execute_function(text_id).unwrap().try_as_i64();
+    assert_eq!(first, Some(29 * 10_000 + 24 * 100 + 30 + 1 + 5));
+    let before = vm.state.heap.object_count();
+    for _ in 0..16 {
+        let r = vm.execute_function(text_id).unwrap().try_as_i64();
+        assert_eq!(r, first);
+    }
+    assert_eq!(
+        vm.state.heap.object_count(),
+        before,
+        "repeated in-place Text value replacements must neither leak nor double-free"
+    );
+}

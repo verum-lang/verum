@@ -344,3 +344,139 @@ fn check_eq_and_cmp() -> Int {
     let msg = format!("{err:?}");
     assert!(msg.contains("2.165"), "expected version 2.165 rejection, got: {msg}");
 }
+
+#[test]
+fn direct_text_method_lowering_emits_text_extended_and_preserves_user_types() {
+    let source = r###"
+type BoxedText is { raw: Int };
+
+implement BoxedText {
+    fn starts_with(&self, needle: Int) -> Bool {
+        self.raw == needle
+    }
+
+    fn trim(&self) -> Int {
+        self.raw + 100
+    }
+}
+
+fn direct_text_ops(line: &Text, sep: &Text) -> Int {
+    let trimmed = line.trim();
+    let ls = line.trim_start();
+    let rs = line.trim_end();
+    let mut score = 0;
+    if trimmed.starts_with("## ") {
+        score = score + 1;
+    }
+    if trimmed.ends_with("end") {
+        score = score + 2;
+    }
+    if line.trim().starts_with("## ") {
+        score = score + 4;
+    }
+    if ls.ends_with("  ") {
+        score = score + 8;
+    }
+    if rs.starts_with("  ") {
+        score = score + 16;
+    }
+    let parts = trimmed.split(sep);
+    if parts.len() == 3 {
+        score = score + 32;
+    }
+    score
+}
+
+fn direct_text_temp_retirement(line: &Text) -> Int {
+    let trimmed = line.trim();
+    let ls = line.trim_start();
+    let rs = line.trim_end();
+    let mut score = 0;
+    if trimmed.starts_with("## ") && trimmed.ends_with("end") {
+        score = score + 1;
+    }
+    if line.trim().starts_with("## ") && ls.ends_with("  ") && rs.starts_with("  ") {
+        score = score + 2;
+    }
+    score
+}
+
+fn user_type_not_intercepted() -> Int {
+    let b = BoxedText { raw: 7 };
+    let mut s = b.trim();
+    if b.starts_with(7) {
+        s = s + 1;
+    }
+    s
+}
+"###;
+    let module = Arc::new(compile_and_roundtrip(source));
+    let fid = find_fn(&module, "direct_text_ops");
+    let f = module.get_function(fid).unwrap();
+    let bc = &module.bytecode[f.bytecode_offset as usize
+        ..f.bytecode_offset as usize + f.bytecode_length as usize];
+    let ops = decode_instructions(bc).expect("decode direct_text_ops");
+    for op in &ops {
+        assert!(
+            !matches!(op, Instruction::CallM { .. }),
+            "direct_text_ops must lower Text affix/trim/split directly without CallM, found {op:?}"
+        );
+    }
+    for required in [
+        TextSubOpcode::Trim,
+        TextSubOpcode::HasPrefix,
+        TextSubOpcode::HasSuffix,
+        TextSubOpcode::Split,
+    ] {
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Instruction::TextExtended { sub_op, .. } if *sub_op == required as u8
+            )),
+            "expected TextSubOpcode::{required:?} in direct_text_ops"
+        );
+    }
+    // Verify `intrinsic_result_type()` preserves declared `List<Text>` drop plans
+    // for `trimmed.split(sep)` so full-stdlib builds retire the split list cleanly.
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Instruction::DropTyped {
+                type_ref: verum_vbc::types::TypeRef::Instantiated {
+                    base: verum_vbc::types::TypeId::LIST,
+                    args,
+                },
+                ..
+            } if args.as_slice() == [verum_vbc::types::TypeRef::Concrete(verum_vbc::types::TypeId::TEXT)]
+        )),
+        "expected DropTyped(List<Text>) for direct Text.split result in {ops:?}"
+    );
+
+    let mut vm = Interpreter::try_new_validated(module.clone()).expect("validated vm");
+    let line = vm.alloc_string("  ## alpha/beta/end  ").unwrap();
+    let sep = vm.alloc_string("/").unwrap();
+    let res = vm
+        .execute_function_with_args(fid, &[line, sep])
+        .expect("execute direct_text_ops");
+    assert_eq!(res.as_i64(), 1 + 2 + 4 + 8 + 16 + 32);
+
+    // Repeat 32 times without resetting the VM and verify all owned & temporary
+    // heap `Text` values (`trimmed`, `ls`, `rs`, `line.trim()`) retire with zero growth.
+    let tfid = find_fn(&module, "direct_text_temp_retirement");
+    assert_eq!(vm.execute_function_with_args(tfid, &[line]).unwrap().as_i64(), 3);
+    let before = vm.state.heap.object_count();
+    for _ in 0..32 {
+        let r = vm.execute_function_with_args(tfid, &[line]).unwrap();
+        assert_eq!(r.as_i64(), 3);
+    }
+    let after = vm.state.heap.object_count();
+    assert_eq!(
+        after, before,
+        "direct TextExtended lowering must retire temporary Text objects deterministically"
+    );
+
+    // Negative control: user-defined record with same method names keeps Call/CallM.
+    let ufid = find_fn(&module, "user_type_not_intercepted");
+    let ures = vm.execute_function(ufid).expect("user type method parity");
+    assert_eq!(ures.as_i64(), 108);
+}

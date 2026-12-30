@@ -1025,6 +1025,11 @@ fn map_decomposition_retires_the_old_slot_with_both_witnesses() {
     let images = resource_images(r#"
 fn probe() -> Int {
     let mut items: Map<Int, Int> = Map.new();
+    let mut k = 10;
+    while k < 30 {
+        items.insert(k, k);
+        k = k + 1;
+    }
     items.insert(1, 7);
     let prior = match items.insert(1, 9) { Maybe.Some(value) => value, Maybe.None => 0 };
     let current = match items.get(1) { Maybe.Some(value) => value, Maybe.None => 0 };
@@ -1041,7 +1046,7 @@ fn probe() -> Int {
         let TypeRef::Instantiated { base, .. } = &producer.return_type else {
             panic!("{route}: erased Map slot result: {:?}", producer.return_type);
         };
-        for name in ["insert_internal", "advance_bucket", "swap_in_table"] {
+        for name in ["advance_bucket", "swap_in_table"] {
             let f = method(name);
             let TypeRef::Reference { inner, .. } = &f.params[0].type_ref else {
                 panic!("{route} {name}: missing receiver");
@@ -1066,6 +1071,21 @@ fn probe() -> Int {
                 }
             }
             assert_eq!(detached, [0, 1].into_iter().collect(), "{route} {name}: {ops:?}");
+        }
+        // T6610: `insert_internal` replaces the value slot in-place via
+        // `MemSubOpcode::Replace` without decomposing or allocating a `Slot`.
+        {
+            let f = method("insert_internal");
+            let start = f.bytecode_offset as usize;
+            let ops = decode_instructions(&m.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+            assert!(
+                ops.iter().any(|op| matches!(
+                    op,
+                    Instruction::MemExtended { sub_op, .. }
+                        if *sub_op == verum_vbc::instruction::MemSubOpcode::Replace as u8
+                )),
+                "{route} insert_internal: expected in-place MemExtended(Replace): {ops:?}"
+            );
         }
         #[cfg(feature = "heap_census")]
         let (slot, take) = (*base, producer.id);
