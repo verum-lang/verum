@@ -1,4 +1,6 @@
 //! T6831. Signed assignments for deletion questions are not observed runs.
+#[path = "difference/groups.rs"]
+mod groups;
 #[path = "difference/lease_core.rs"]
 mod lease_core;
 #[path = "difference/minimum.rs"]
