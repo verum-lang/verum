@@ -714,3 +714,6 @@ fn structural_digest_covers_every_cell_and_distinguishes_query_and_manifest() {
         verum_proof::admission::checker_identity().as_str()
     );
 }
+
+#[path = "intent/ground.rs"]
+mod ground;

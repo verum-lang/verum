@@ -5,6 +5,7 @@ pub mod admission;
 mod binders;
 pub mod clause_intent;
 mod derivation;
+pub mod ground;
 pub mod lean_export;
 pub mod limits;
 #[cfg(feature = "process")]
