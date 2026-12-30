@@ -1,0 +1,356 @@
+//! Regression and negative-control suite for direct zero-allocation lowering
+//! of syntactic `for pattern in start..end` / `start..=end` over canonical `Int`.
+
+#![cfg(feature = "codegen")]
+
+use std::sync::Arc;
+use verum_ast::FileId;
+use verum_fast_parser::FastParser;
+use verum_vbc::bytecode::decode_instruction;
+use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+use verum_vbc::instruction::Instruction;
+use verum_vbc::interpreter::{Interpreter, InterpreterConfig, InterpreterImage};
+use verum_vbc::jit::verify::verify_scalar_region;
+use verum_vbc::jit::JitPolicy;
+use verum_vbc::serialize::serialize_interpreter_cache;
+use verum_vbc::typed_facts::TypedExecutionFacts;
+
+fn compile_source(src: &str, name: &str) -> verum_vbc::module::VbcModule {
+    let ast = FastParser::new()
+        .parse_module_str(src, FileId::new(1))
+        .expect("parse Verum source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new(name).with_validation());
+    let mut module = cg.compile_module(&ast).expect("compile VBC module");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    module
+}
+
+fn find_fn(module: &verum_vbc::module::VbcModule, mod_name: &str, fn_name: &str) -> verum_vbc::module::FunctionId {
+    module
+        .find_function_by_name(&format!("{mod_name}.{fn_name}"))
+        .or_else(|| module.find_function_by_name(fn_name))
+        .unwrap_or_else(|| panic!("missing function {fn_name}"))
+}
+
+fn decode_fn_body(module: &verum_vbc::module::VbcModule, fid: verum_vbc::module::FunctionId) -> Vec<Instruction> {
+    let desc = module.get_function(fid).expect("function descriptor");
+    let start = desc.bytecode_offset as usize;
+    let end = start + desc.bytecode_length as usize;
+    let body = &module.bytecode[start..end];
+    let mut offset = 0;
+    let mut out = Vec::new();
+    while offset < body.len() {
+        out.push(decode_instruction(body, &mut offset).expect("decode instruction"));
+    }
+    out
+}
+
+#[test]
+fn int_for_ranges_lower_without_range_alloc_and_match_all_boundary_semantics() {
+    let src = r#"
+fn sum_exclusive(a: Int, b: Int) -> Int {
+    let mut total = 0;
+    for i in a..b {
+        total = total + i;
+    }
+    total
+}
+
+fn sum_inclusive(a: Int, b: Int) -> Int {
+    let mut total = 0;
+    for i in a..=b {
+        total = total + i;
+    }
+    total
+}
+
+fn continue_and_break_exclusive(n: Int) -> Int {
+    let mut acc = 0;
+    for i in 0..n {
+        if i % 2 == 0 { continue; }
+        if i > 9 { break; }
+        acc = acc + i;
+    }
+    acc
+}
+
+fn continue_and_break_inclusive(n: Int) -> Int {
+    let mut acc = 0;
+    for i in 0..=n {
+        if i == 2 { continue; }
+        if i == 6 { break; }
+        acc = acc + i;
+    }
+    acc
+}
+
+fn mutate_endpoints_and_binder() -> Int {
+    let mut start = 1;
+    let mut end = 5;
+    let mut acc = 0;
+    for mut i in start..=end {
+        start = 999;
+        end = -999;
+        i = i * 10;
+        acc = acc + i;
+    }
+    acc + start + end
+}
+
+fn nested_triangle(n: Int) -> Int {
+    let mut acc = 0;
+    for i in 1..n {
+        for j in 0..i {
+            acc = acc + i * 10 + j;
+        }
+    }
+    acc
+}
+
+fn extreme_i64_boundaries(max_val: Int, min_val: Int) -> Int {
+    let mut count = 0;
+    for i in (max_val - 2)..max_val {
+        if i >= max_val - 2 { count = count + 1; }
+    }
+    for i in (max_val - 2)..=max_val {
+        if i >= max_val - 2 { count = count + 10; }
+    }
+    for i in max_val..=max_val {
+        if i == max_val { count = count + 100; }
+    }
+    for i in min_val..=(min_val + 2) {
+        if i <= min_val + 2 { count = count + 1000; }
+    }
+    count
+}
+"#;
+    let module = compile_source(src, "int_range_test");
+
+    // 1. Structural proof: ZERO `New`, `IterNew`, `IterNext`, `CallM`, `TryBegin`
+    // in every direct integer range loop.
+    for fname in [
+        "sum_exclusive",
+        "sum_inclusive",
+        "continue_and_break_exclusive",
+        "continue_and_break_inclusive",
+        "mutate_endpoints_and_binder",
+        "nested_triangle",
+        "extreme_i64_boundaries",
+    ] {
+        let fid = find_fn(&module, "int_range_test", fname);
+        let ops = decode_fn_body(&module, fid);
+        for op in &ops {
+            assert!(
+                !matches!(
+                    op,
+                    Instruction::New { .. }
+                        | Instruction::IterNew { .. }
+                        | Instruction::IterNext { .. }
+                        | Instruction::CallM { .. }
+                        | Instruction::TryBegin { .. }
+                ),
+                "{fname} must lower Int for-range directly without Range allocation or IterNext, found {op:?}"
+            );
+        }
+        // Every single one must also verify cleanly into the baseline scalar JIT!
+        verify_scalar_region(&module, fid, &module.typed_facts)
+            .unwrap_or_else(|e| panic!("{fname} must verify for baseline scalar JIT: {e}"));
+    }
+
+    let arc_mod = Arc::new(module);
+    let run_fn = |fname: &str, args: &[i64]| -> i64 {
+        let fid = find_fn(&arc_mod, "int_range_test", fname);
+        let mut vm = Interpreter::new(Arc::clone(&arc_mod));
+        let vals: Vec<_> = args
+            .iter()
+            .map(|&v| verum_vbc::Value::from_i64(v))
+            .collect();
+        vm.execute_function_with_args(fid, &vals).unwrap().as_i64()
+    };
+
+    // Exclusive ranges: normal, empty (a == b), reversed (a > b), negative
+    assert_eq!(run_fn("sum_exclusive", &[0, 7]), 21);
+    assert_eq!(run_fn("sum_exclusive", &[5, 5]), 0);
+    assert_eq!(run_fn("sum_exclusive", &[7, 2]), 0);
+    assert_eq!(run_fn("sum_exclusive", &[-3, 4]), 0);
+
+    // Inclusive ranges: normal, singleton (a == b), reversed (a > b), negative
+    assert_eq!(run_fn("sum_inclusive", &[0, 7]), 28);
+    assert_eq!(run_fn("sum_inclusive", &[5, 5]), 5);
+    assert_eq!(run_fn("sum_inclusive", &[7, 2]), 0);
+    assert_eq!(run_fn("sum_inclusive", &[-3, 3]), 0);
+
+    // continue + break inside both exclusive and inclusive loops
+    // 1 + 3 + 5 + 7 + 9 = 25
+    assert_eq!(run_fn("continue_and_break_exclusive", &[20]), 25);
+    // 0 + 1 + 3 + 4 + 5 = 13 (skips 2, stops at 6)
+    assert_eq!(run_fn("continue_and_break_inclusive", &[10]), 13);
+    // When n == 2, `continue` on final element 2 must terminate cleanly: 0 + 1 = 1
+    assert_eq!(run_fn("continue_and_break_inclusive", &[2]), 1);
+
+    // Mutating start, end, and loop binder must not affect iteration count or corrupt bounds:
+    // (1+2+3+4+5)*10 = 150; start + end = 999 + (-999) = 0 -> 150.
+    assert_eq!(run_fn("mutate_endpoints_and_binder", &[]), 150);
+
+    // Nested triangle `for i in 1..7 { for j in 0..i { ... } }`
+    let expected_tri: i64 = (1..7).flat_map(|i| (0..i).map(move |j| i * 10 + j)).sum();
+    assert_eq!(run_fn("nested_triangle", &[7]), expected_tri);
+
+    // Overflow-free i64::MAX and i64::MIN boundary loops:
+    // 2 * 1 + 3 * 10 + 1 * 100 + 3 * 1000 = 3132
+    assert_eq!(
+        run_fn("extreme_i64_boundaries", &[i64::MAX, i64::MIN]),
+        3132
+    );
+}
+
+#[test]
+fn for_int_range_in_density7_record_verifies_and_executes_natively_in_jit() {
+    let src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn density7_purity_for(d: &Density7) -> Float {
+    let mut p = 0.0;
+    for x in 0..49 {
+        p = p + d.re[x] * d.re[x] + d.im[x] * d.im[x];
+    }
+    p
+}
+
+fn density7_integration_for(d: &Density7) -> Float {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..7 {
+        for j in 0..7 {
+            let idx = i * 7 + j;
+            let m2 = d.re[idx] * d.re[idx] + d.im[idx] * d.im[idx];
+            if i == j { den = den + m2; } else { num = num + m2; }
+        }
+    }
+    num / (den + 1e-12)
+}
+
+fn run_density7_for() -> Float {
+    let mut d = Density7 {
+        re: [0.125; 49],
+        im: [-0.0625; 49],
+    };
+    for i in 0..7 {
+        d.re[i * 7 + i] = 0.25;
+        d.im[i * 7 + i] = 0.0;
+    }
+    density7_purity_for(&d) + density7_integration_for(&d)
+}
+"#;
+    let mut module = compile_source(src, "d7_for_jit");
+    let purity_id = find_fn(&module, "d7_for_jit", "density7_purity_for");
+    let integ_id = find_fn(&module, "d7_for_jit", "density7_integration_for");
+    let run_id = find_fn(&module, "d7_for_jit", "run_density7_for");
+
+    verify_scalar_region(&module, purity_id, &module.typed_facts)
+        .expect("for-range density7_purity_for must verify into baseline JIT");
+    verify_scalar_region(&module, integ_id, &module.typed_facts)
+        .expect("nested for-range density7_integration_for must verify into baseline JIT");
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let run = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let out = vm.execute_function(run_id).unwrap().as_f64().to_bits();
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (out, exits)
+    };
+
+    let (jit_bits, exits) = run(JitPolicy::AllowNative);
+    let (t0_bits, _) = run(JitPolicy::Disabled);
+    assert_eq!(jit_bits, t0_bits);
+    #[cfg(all(target_arch = "aarch64", unix))]
+    assert_eq!(
+        exits,
+        verum_vbc::jit::LiveFrameExits {
+            returned: 2,
+            deoptimized: 0,
+        },
+        "both for-loop Density7 methods must complete natively without deopt"
+    );
+}
+
+#[test]
+fn int_range_negative_controls_and_labeled_loops() {
+    let src = r#"
+fn wildcard_and_side_effect_order() -> Int {
+    let mut hits = 0;
+    for _ in 0..4 {
+        hits = hits + 1;
+    }
+    hits
+}
+
+fn non_int_u8_range_uses_range_record() -> Int {
+    let mut acc = 0;
+    for x in 0_u8..4_u8 {
+        acc = acc + (x as Int);
+    }
+    acc
+}
+
+fn variable_bound_range_uses_range_record() -> Int {
+    let r = 0..5;
+    let mut acc = 0;
+    for x in r {
+        acc = acc + x;
+    }
+    acc
+}
+"#;
+    let module = compile_source(src, "int_range_neg");
+
+    // Wildcard `for _ in 0..4` still lowers directly without Range allocation.
+    let wild_id = find_fn(&module, "int_range_neg", "wildcard_and_side_effect_order");
+    let wild_ops = decode_fn_body(&module, wild_id);
+    assert!(
+        wild_ops
+            .iter()
+            .all(|op| !matches!(op, Instruction::New { .. } | Instruction::IterNew { .. })),
+        "wildcard Int range must lower directly"
+    );
+
+    // Negative control 1: `0_u8..4_u8` is UInt8, NOT canonical Int, so it MUST NOT
+    // use the signed IntRange lowering (must still construct Range).
+    let u8_id = find_fn(&module, "int_range_neg", "non_int_u8_range_uses_range_record");
+    let u8_ops = decode_fn_body(&module, u8_id);
+    assert!(
+        u8_ops.iter().any(|op| matches!(op, Instruction::New { .. })),
+        "UInt8 range must stay on Range lowering, not IntRange"
+    );
+
+    // Negative control 2: `let r = 0..5; for x in r` is a variable, not syntactic
+    // `ExprKind::Range`, so it MUST keep using the Range value.
+    let var_id = find_fn(&module, "int_range_neg", "variable_bound_range_uses_range_record");
+    let var_ops = decode_fn_body(&module, var_id);
+    assert!(
+        var_ops.iter().any(|op| matches!(op, Instruction::New { .. })),
+        "variable-bound range must stay on Range lowering"
+    );
+
+    let arc_mod = Arc::new(module);
+    let mut vm = Interpreter::new(Arc::clone(&arc_mod));
+    assert_eq!(vm.execute_function(wild_id).unwrap().as_i64(), 4);
+    assert_eq!(vm.execute_function(var_id).unwrap().as_i64(), 10);
+}

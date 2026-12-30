@@ -113,6 +113,7 @@ enum IterationCursor {
         item_unwind: Option<super::value_uses::LocalUnwind>,
     },
     Native { iterable: Reg, cursor: Reg, limit: Option<Reg> },
+    IntRange { cursor: Reg, limit: Reg },
     Protocol {
         step: Reg,
         private_step: bool,
@@ -20906,6 +20907,114 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
+    fn begin_int_range_iteration(
+        &mut self,
+        label: Option<&str>,
+        pattern: &verum_ast::Pattern,
+        start_expr: &Expr,
+        end_expr: &Expr,
+        inclusive: bool,
+    ) -> CodegenResult<ActiveIteration> {
+        use crate::types::{TypeId, TypeRef};
+
+        // Evaluate endpoints once in left-to-right order and copy into private
+        // temporary registers so incrementing `cursor` or mutating local
+        // endpoint variables inside the body never corrupts either side.
+        let start_raw = self
+            .compile_expr(start_expr)?
+            .or_internal("range start has no value")?;
+        let cursor = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::Mov {
+            dst: cursor,
+            src: start_raw,
+        });
+        self.ctx.free_temp(start_raw);
+
+        let end_raw = self
+            .compile_expr(end_expr)?
+            .or_internal("range end has no value")?;
+        let limit = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::Mov {
+            dst: limit,
+            src: end_raw,
+        });
+        self.ctx.free_temp(end_raw);
+
+        let elem_reg = self.ctx.alloc_temp();
+        let loop_ctx = self.ctx.enter_loop(label.map(|s| s.to_string()), None);
+
+        if inclusive {
+            // Overflow-free inclusive `start..=end` across `i64::MIN..=i64::MAX`:
+            // 1. Exit immediately when `start > end`.
+            // 2. Skip the latch increment on the first iteration.
+            // 3. `continue_label` precedes the body (required by `compile_continue`'s
+            //    backward jump): check `cursor >= limit` BEFORE incrementing so
+            //    `i64::MAX..=i64::MAX` never overflows.
+            let first_iter_label = self.ctx.new_label("for_int_range_inc_body");
+            self.ctx
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
+                    op: CompareOp::Gt,
+                    a: cursor,
+                    b: limit,
+                    offset,
+                });
+            self.ctx
+                .emit_forward_jump(&first_iter_label, |offset| Instruction::Jmp { offset });
+            self.ctx.define_label(&loop_ctx.continue_label);
+            self.ctx
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
+                    op: CompareOp::Ge,
+                    a: cursor,
+                    b: limit,
+                    offset,
+                });
+            self.ctx.emit(Instruction::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: cursor,
+                src: cursor,
+            });
+            self.ctx.define_label(&first_iter_label);
+            self.ctx.emit(Instruction::Mov {
+                dst: elem_reg,
+                src: cursor,
+            });
+        } else {
+            // Exclusive `start..end`: when `cursor < limit <= i64::MAX`,
+            // `cursor + 1 <= i64::MAX` cannot overflow.
+            self.ctx.define_label(&loop_ctx.continue_label);
+            self.ctx
+                .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
+                    op: CompareOp::Ge,
+                    a: cursor,
+                    b: limit,
+                    offset,
+                });
+            self.ctx.emit(Instruction::Mov {
+                dst: elem_reg,
+                src: cursor,
+            });
+            self.ctx.emit(Instruction::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: cursor,
+                src: cursor,
+            });
+        }
+
+        self.ctx.enter_scope();
+        let int_ty = TypeRef::Concrete(TypeId::INT);
+        self.bind_typed_pattern(pattern, elem_reg, &int_ty, None)?;
+        if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
+            let int_var = self.type_name_to_var_type("Int");
+            self.ctx.register_variable_type(name.name.as_str(), int_var);
+        }
+
+        Ok(ActiveIteration {
+            control: loop_ctx,
+            element: elem_reg,
+            cursor: IterationCursor::IntRange { cursor, limit },
+        })
+    }
+
     fn begin_iteration(
         &mut self, label: Option<&str>, pattern: &verum_ast::Pattern, iter: &Expr,
     ) -> CodegenResult<ActiveIteration> {
@@ -20914,6 +21023,24 @@ impl VbcCodegen {
         // An owned iterable controls the transfer of each element through its
         // declared cursor. Reading its slots directly would leave two owners.
         let iterable = self.source_expression_declaration(iter, None, 0);
+
+        // Syntactic `start..end` / `start..=end` ranges always construct the
+        // canonical `core.base.iterator.Range` record (`TypeId::RANGE`, non-shadowable).
+        // When both endpoints statically resolve to signed 64-bit `Int`, lower
+        // directly to an overflow-free scalar counter loop with zero `Range` or
+        // `Maybe::Some` allocation and zero dynamic `Range.next` dispatch.
+        if let ExprKind::Range {
+            start: Some(start_expr),
+            end: Some(end_expr),
+            inclusive,
+        } = &iter.kind
+            && let Some(TypeRef::Instantiated { base, args }) = &iterable
+            && *base == crate::types::TypeId::RANGE
+            && args.len() == 1
+            && args[0] == TypeRef::Concrete(crate::types::TypeId::INT)
+        {
+            return self.begin_int_range_iteration(label, pattern, start_expr, end_expr, *inclusive);
+        }
         let converted = match &iterable {
             Some(ty) => self.proven_iteration_conversion(ty)?,
             None => None,
@@ -21235,6 +21362,10 @@ impl VbcCodegen {
                 self.ctx.free_temp(iterable);
                 self.ctx.free_temp(cursor);
                 if let Some(limit) = limit { self.ctx.free_temp(limit); }
+            }
+            IterationCursor::IntRange { cursor, limit } => {
+                self.ctx.free_temp(cursor);
+                self.ctx.free_temp(limit);
             }
             IterationCursor::Protocol { step, private_step, cursor_unwind, .. } => {
                 if cursor_unwind.is_some() {
