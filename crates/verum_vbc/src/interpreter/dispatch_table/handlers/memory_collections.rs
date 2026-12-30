@@ -43,7 +43,7 @@ pub(in super::super) fn handle_new(
 
     // Allocate enough space for all fields
     let size = field_count.max(1) * std::mem::size_of::<Value>();
-    let obj = state.heap.alloc(type_id, size)?;
+    let obj = state.heap.alloc_record_fields(type_id, size)?;
     state.record_allocation();
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
@@ -1921,7 +1921,7 @@ pub(super) fn get_index(
                 // Allocate the new BYTE_LIST header.
                 let new_obj = state
                     .heap
-                    .alloc(TypeId::BYTE_LIST, 3 * std::mem::size_of::<Value>())?;
+                    .alloc_array(TypeId::BYTE_LIST, 3)?;
                 state.record_allocation();
                 let new_data_ptr = unsafe {
                     (new_obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value
@@ -2405,7 +2405,7 @@ pub(in super::super) fn handle_new_generic(
         })?;
 
     let size = field_count.max(1) * std::mem::size_of::<Value>();
-    let obj = state.heap.alloc(type_id, size)?;
+    let obj = state.heap.alloc_record_fields(type_id, size)?;
     state.record_allocation();
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
@@ -3407,9 +3407,12 @@ pub(crate) fn value_copy(
             }
             copy_container_spine(state, src_ptr, TypeId::DEQUE, TypeId::UNIT, 4, 0, cap, cap)
         }
-        // A standalone reallocated array may use UNIT for both slot and
-        // byte storage. Preserve only its layout, never pin or borrow state.
-        TypeId::UNIT => copy_object_data(
+        // An untyped Clone has no element witness. The producer's layout
+        // flag distinguishes a packed descriptor from raw bytes of any size.
+        TypeId::BYTE_LIST if header.flags.contains(heap::ObjectFlags::HAS_REFS) => {
+            super::copy_typed::copy_byte_list(state, value)
+        }
+        TypeId::UNIT | TypeId::BYTE_LIST => copy_object_data(
             state, src_ptr, type_id, data_size, header.flags & heap::ObjectFlags::HAS_REFS,
         ),
         // Records, variants, tuples: a fresh object carrying the same

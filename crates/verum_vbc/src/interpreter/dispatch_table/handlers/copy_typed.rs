@@ -885,8 +885,15 @@ impl Transaction {
         owner: TypeId,
         bytes: usize,
     ) -> InterpreterResult<Output> {
+        self.managed_with(state, |heap| heap.alloc(owner, bytes))
+    }
+    fn managed_with(
+        &mut self,
+        state: &mut InterpreterState,
+        allocate: impl FnOnce(&mut heap::Heap) -> InterpreterResult<heap::Object>,
+    ) -> InterpreterResult<Output> {
         self.room()?;
-        let object = state.heap.alloc(owner, bytes).map_err(allocation_error)?;
+        let object = allocate(&mut state.heap).map_err(allocation_error)?;
         state.record_allocation();
         let output = Output {
             value: Value::from_ptr(object.as_ptr().cast::<u8>()),
@@ -905,8 +912,12 @@ impl Transaction {
         // SAFETY: preflight proved the live source extent, and the newly
         // journaled allocation has exactly the same extent. No callback ran.
         unsafe {
-            (*output.value.as_ptr::<heap::ObjectHeader>()).flags |=
-                copy.flags & heap::ObjectFlags::VARIANT;
+            let layout = if copy.owner == TypeId::BYTE_LIST {
+                heap::ObjectFlags::VARIANT | heap::ObjectFlags::HAS_REFS
+            } else {
+                heap::ObjectFlags::VARIANT
+            };
+            (*output.value.as_ptr::<heap::ObjectHeader>()).flags |= copy.flags & layout;
             std::ptr::copy_nonoverlapping(
                 copy.source.add(heap::OBJECT_HEADER_SIZE),
                 output.fields.cast(),
@@ -1005,7 +1016,9 @@ impl Transaction {
                 Ok(output)
             }
             Operation::List(shape) => {
-                let mut output = self.managed(state, shape.encoding, 3 * 8)?;
+                // Wrapper and backing can have the same tag and size.
+                // Only the three-slot wrapper has a reference to trace.
+                let mut output = self.managed_with(state, |heap| heap.alloc_array(shape.encoding, 3))?;
                 let backing = if shape.capacity == 0 {
                     Value::from_i64(0)
                 } else {
@@ -1142,6 +1155,20 @@ fn execute(
     }
     let schedule = preflight(state, source, plan, limits)?;
     execute_schedule(state, schedule).map(|values| values[0])
+}
+
+// A packed byte List has no owned child values. Reuse the checked List
+// operation, including journal rollback if the second allocation fails.
+pub(super) fn copy_byte_list(state: &mut InterpreterState, source: Value) -> InterpreterResult<Value> {
+    let mut budget = Budget::new(state.config.typed_copy_limits);
+    budget.step()?;
+    let shape = list_storage::CopyElements::from_owner(state, source).map_err(preparation_error)?;
+    budget.allocation(
+        shape.allocation_bytes().ok_or_else(|| invalid("packed List allocation extent overflow"))?,
+    )?;
+    transact(state, shape.allocation_count(), |transaction, state| {
+        transaction.prepare(state, &Operation::List(shape)).map(|output| output.value)
+    })
 }
 
 // A single Text root has no edges, retains or owner-cycle check. Keep the

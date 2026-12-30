@@ -430,7 +430,7 @@ fn materialize_storage_init(
                 values.push(materialize_storage_init(state, field, zeroed, depth + 1)?);
             }
             let size = fields.len().max(1) * std::mem::size_of::<Value>();
-            let obj = state.heap.alloc(*type_id, size)?;
+            let obj = state.heap.alloc_record_fields(*type_id, size)?;
             state.record_allocation();
             let base = obj.as_ptr() as *mut u8;
             let data_ptr = unsafe { base.add(OBJECT_HEADER_SIZE) as *mut Value };

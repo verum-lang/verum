@@ -961,7 +961,7 @@ pub(super) fn bridge_flat_load(
             ),
         });
     }
-    let obj = state.heap.alloc(type_id, size)?;
+    let obj = state.heap.alloc_record_fields(type_id, size)?;
     // SAFETY: `alloc` returned an object whose data section is `size`
     // bytes; the room check above proves `size` readable bytes at `addr`.
     unsafe {

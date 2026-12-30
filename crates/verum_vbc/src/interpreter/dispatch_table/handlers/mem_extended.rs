@@ -1000,7 +1000,7 @@ fn mem_extended_body(
 
             let list = state
                 .heap
-                .alloc(TypeId::BYTE_LIST, 3 * std::mem::size_of::<Value>())?;
+                .alloc_array(TypeId::BYTE_LIST, 3)?;
             state.record_allocation();
             let data_ptr = unsafe {
                 (list.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value

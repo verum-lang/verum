@@ -80,6 +80,7 @@ pub fn compile_consumer(source: &str) -> VbcModule {
                 "len",
                 "as_slice",
                 "push",
+                "append_within_capacity",
                 "grow",
                 "next_cap",
                 "resize_buffer",

@@ -666,23 +666,32 @@ impl<'a> ShadowTracer<'a> {
                 continue;
             }
 
-            // 6. BYTE_LIST distinguishes the 24-byte List header `(len, cap, backing_ptr)`
-            //    from its packed-byte backing storage (`size != 24` or non-header slots).
+            // 6. A packed byte buffer may contain a bit-for-bit copy of a
+            // valid descriptor. Only the producer of Value slots can authorize
+            // tracing its third field. Length and capacity never confer layout.
             if tid == TypeId::BYTE_LIST {
-                if size == 3 * std::mem::size_of::<Value>() {
-                    // SAFETY: exact 3-slot payload fits within `size`.
-                    let slots = unsafe {
-                        std::slice::from_raw_parts(base.add(OBJECT_HEADER_SIZE) as *const Value, 3)
-                    };
-                    if slots[0].is_int()
-                        && slots[1].is_int()
-                        && (slots[2].is_regular_ptr() || slots[2].is_nil())
-                    {
-                        self.trace_value(slots[2]);
-                        continue;
-                    }
+                if !header.flags.contains(ObjectFlags::HAS_REFS)
+                    || size != 3 * std::mem::size_of::<Value>()
+                {
+                    self.packed_objects_skipped += 1;
+                    continue;
                 }
-                self.packed_objects_skipped += 1;
+                // SAFETY: a live three-slot descriptor, including slot 2.
+                let word = unsafe { base.add(OBJECT_HEADER_SIZE).cast::<Value>().add(2).read() };
+                let data = if word.is_regular_ptr() {
+                    Some(word.as_ptr::<u8>())
+                } else {
+                    word.try_as_u128_bits()
+                        .and_then(|addr| usize::try_from(addr).ok())
+                        .map(|addr| addr as *mut u8)
+                };
+                // Like Storage::from_owner, accept either a header or its
+                // exact data address. An address is only a lookup key.
+                if let Some(ptr) = data
+                    && let Some(owner) = self.state.heap.backing_view(ptr).owner
+                {
+                    self.mark_header_addr(owner.addr());
+                }
                 continue;
             }
 

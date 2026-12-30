@@ -660,6 +660,461 @@ fn check_reallocated_unit(clone: bool) {
     }
 }
 
+fn byte_list_vm(program: &[verum_vbc::Instruction]) -> verum_vbc::interpreter::Interpreter {
+    use verum_vbc::{
+        FunctionDescriptor, bytecode::encode_instruction, interpreter::Interpreter,
+        module::ParamDescriptor,
+    };
+
+    let mut module = VbcModule::new("packed_byte_roots".into());
+    let name = module.intern_string("packed");
+    for op in program {
+        encode_instruction(op, &mut module.bytecode);
+    }
+    module.add_function(FunctionDescriptor {
+        name,
+        params: [ParamDescriptor::default()].into_iter().collect(),
+        register_count: 6,
+        bytecode_length: module.bytecode.len() as u32,
+        ..Default::default()
+    });
+    Interpreter::new(Arc::new(module))
+}
+
+#[test]
+fn byte_list_identical_bits_follow_producer_even_after_clone_and_slot_reuse() {
+    use verum_vbc::{Instruction as I, interpreter::ObjectFlags};
+
+    let mut vm = byte_list_vm(&[
+        I::Clone {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::Ret { value: Reg(1) },
+    ]);
+    let backing = vm.state.heap.alloc(TypeId::BYTE_LIST, 8).unwrap();
+    let target = backing.as_ptr().addr();
+    for address in [
+        Value::from_ptr(backing.as_ptr()),
+        Value::from_i64(backing.data_ptr().addr() as i64),
+    ] {
+        let words = [Value::from_i64(8), Value::from_i64(8), address];
+        let mut previous = None;
+        for descriptor in [false, true, false] {
+            let source = if descriptor {
+                vm.state.heap.alloc_array(TypeId::BYTE_LIST, 3).unwrap()
+            } else {
+                vm.state.heap.alloc(TypeId::BYTE_LIST, 24).unwrap()
+            };
+            if let Some((ptr, generation)) = previous {
+                assert_eq!(ptr, source.as_ptr().addr());
+                assert_ne!(generation, source.header().generation);
+            }
+            // SAFETY: both fresh allocations contain exactly 24 writable bytes.
+            unsafe {
+                source
+                    .data_ptr()
+                    .cast::<Value>()
+                    .copy_from_nonoverlapping(words.as_ptr(), 3)
+            };
+            let value = Value::from_ptr(source.as_ptr());
+            let copy = vm
+                .execute_function_with_args(FunctionId(0), &[value])
+                .unwrap();
+            assert_ne!(copy.to_bits(), value.to_bits());
+            assert_eq!(
+                source.header().flags.contains(ObjectFlags::HAS_REFS),
+                descriptor
+            );
+            for root in [value, copy] {
+                vm.state.user_tls_slots.insert(0, root);
+                let mark = vm.state.shadow_mark();
+                assert!(mark.is_reachable(root.as_ptr::<u8>().addr()));
+                // A descriptor copy has its own backing, while raw bytes
+                // that look like the same descriptor must have no child.
+                assert_eq!(
+                    mark.is_reachable(target),
+                    descriptor && root.to_bits() == value.to_bits()
+                );
+                assert_eq!(mark.reachable_objects.len(), 1 + usize::from(descriptor));
+                vm.state.user_tls_slots.remove(&0);
+            }
+            previous = Some((source.as_ptr().addr(), source.header().generation));
+            // SAFETY: no VM roots reference the source. The clone has its own
+            // allocation and the backing stays live until the fixture ends.
+            unsafe { vm.state.heap.free(source) };
+        }
+    }
+}
+
+#[test]
+fn byte_list_wire_clone_owns_the_initialized_prefix_and_spare_capacity() {
+    use verum_vbc::{
+        FunctionDescriptor, Instruction as I, TypeRef,
+        bytecode::encode_instruction,
+        deserialize::deserialize_module,
+        instruction::MemSubOpcode as M,
+        interpreter::{Interpreter, OBJECT_HEADER_SIZE},
+        module::ParamDescriptor,
+        serialize::serialize_module,
+    };
+
+    // A zero-length list still owns its reserved bytes. The 24-byte backing
+    // collides with the descriptor size. A 25th push forces replacement.
+    for len in [0usize, 1, 24, 25] {
+        for typed in [false, true] {
+            let mut module = VbcModule::new("packed_copy".into());
+            let mut add = |name: &str, ops: &[I]| {
+                let mut f = FunctionDescriptor::new(module.strings.intern(name));
+                f.id = FunctionId(module.functions.len() as u32);
+                f.params.push(ParamDescriptor::default());
+                f.register_count = 5;
+                f.bytecode_offset = module.bytecode.len() as u32;
+                for op in ops {
+                    encode_instruction(op, &mut module.bytecode);
+                }
+                f.bytecode_length = module.bytecode.len() as u32 - f.bytecode_offset;
+                module.add_function(f);
+            };
+            let mut ops = verum_common::List::new();
+            ops.push(I::MemExtended {
+                sub_op: M::NewByteList as u8,
+                operands: vec![1, 0],
+            });
+            ops.push(I::LoadI {
+                dst: Reg(2),
+                value: 73,
+            });
+            for _ in 0..len {
+                ops.push(I::ListPush {
+                    list: Reg(1),
+                    val: Reg(2),
+                });
+            }
+            ops.push(I::Ret { value: Reg(1) });
+            add("produce", &ops);
+
+            ops.clear();
+            ops.push(if typed {
+                I::CloneTyped {
+                    dst: Reg(1),
+                    src: Reg(0),
+                    type_ref: TypeRef::Array {
+                        element: Box::new(TypeRef::Concrete(TypeId::BYTE)),
+                        length: len as u64,
+                    },
+                }
+            } else {
+                I::Clone {
+                    dst: Reg(1),
+                    src: Reg(0),
+                }
+            });
+            ops.push(I::LoadI {
+                dst: Reg(2),
+                value: 73,
+            });
+            ops.push(I::LoadI {
+                dst: Reg(3),
+                value: 99,
+            });
+            ops.push(I::LoadI {
+                dst: Reg(4),
+                value: 0,
+            });
+            if len == 0 {
+                ops.push(I::ListPush {
+                    list: Reg(0),
+                    val: Reg(2),
+                });
+                ops.push(I::ListPush {
+                    list: Reg(1),
+                    val: Reg(3),
+                });
+            } else {
+                ops.push(I::SetE {
+                    arr: Reg(1),
+                    idx: Reg(4),
+                    value: Reg(3),
+                });
+            }
+            ops.push(I::Ret { value: Reg(1) });
+            add("copy_then_write", &ops);
+
+            let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+            let mut vm = Interpreter::try_new_validated(wire.into()).unwrap();
+            let original = vm
+                .execute_function_with_args(FunctionId(0), &[Value::from_i64(24)])
+                .unwrap();
+            vm.state.user_tls_slots.insert(0, original);
+            let copied = vm
+                .execute_function_with_args(FunctionId(1), &[original])
+                .unwrap();
+            vm.state.user_tls_slots.insert(1, copied);
+            assert_ne!(original.to_bits(), copied.to_bits());
+            let capacity = if len > 24 { 48 } else { 24 };
+            let check = |state: &InterpreterState, value: Value, expected| {
+                let data = value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+                let owner = state.heap.get_object(data).unwrap();
+                assert_eq!(owner.type_id(), TypeId::BYTE_LIST);
+                assert_eq!(owner.size(), 24);
+                // SAFETY: the live 24-byte descriptor contains three initialized slots.
+                let [n, cap, backing] = unsafe { data.cast::<[Value; 3]>().read() };
+                assert_eq!(n.try_as_i64(), Some(len.max(1) as i64));
+                assert_eq!(cap.try_as_i64(), Some(capacity));
+                let ptr = backing.as_ptr::<u8>();
+                let buf = state
+                    .heap
+                    .get_object(ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                    .unwrap();
+                assert_eq!(buf.size(), capacity as u32);
+                let bytes = &buf.data_slice()[..len.max(1)];
+                assert_eq!(bytes[0], expected, "len={len} typed={typed}");
+                assert!(bytes[1..].iter().all(|&b| b == 73));
+                ptr.addr()
+            };
+            let first = check(&vm.state, original, 73);
+            let second = check(&vm.state, copied, 99);
+            assert_ne!(first, second);
+            vm.state.user_tls_slots.remove(&0);
+            assert_eq!(vm.state.collect_unreachable_at_safepoint().live_after, 2);
+            assert_eq!(check(&vm.state, copied, 99), second);
+            vm.state.user_tls_slots.remove(&1);
+            assert_eq!(vm.state.collect_unreachable_at_safepoint().live_after, 0);
+        }
+    }
+}
+
+#[test]
+fn byte_list_clone_refuses_invalid_or_unreadable_storage_before_publication() {
+    use verum_vbc::{Instruction as I, interpreter::InterpreterError};
+
+    for clone in [
+        I::Clone { dst: Reg(1), src: Reg(0) },
+        I::CloneTyped {
+            dst: Reg(1),
+            src: Reg(0),
+            type_ref: verum_vbc::TypeRef::Array {
+                element: Box::new(verum_vbc::TypeRef::Concrete(TypeId::BYTE)),
+                length: 2,
+            },
+        },
+    ] {
+        // The only change between the budget cases is one byte of authorized space.
+        for case in [
+            "length",
+            "extent",
+            "short header",
+            "wide header",
+            "self",
+            "descriptor backing",
+            "owner denied",
+            "data denied",
+            "budget",
+            "exact",
+        ] {
+            let mut vm = byte_list_vm(&[clone.clone(), I::Ret { value: Reg(1) }]);
+            let fields = match case {
+                "short header" => 2,
+                "wide header" => 4,
+                _ => 3,
+            };
+            let mut source = vm
+                .state
+                .heap
+                .alloc_array(TypeId::BYTE_LIST, fields)
+                .unwrap();
+            let mut bytes = if case == "descriptor backing" {
+                vm.state.heap.alloc_array(TypeId::BYTE_LIST, 3).unwrap()
+            } else {
+                vm.state.heap.alloc(TypeId::BYTE_LIST, 2).unwrap()
+            };
+            let original = Value::from_ptr(source.as_ptr());
+            let len = if case == "length" { 3 } else { 2 };
+            let cap = if case == "extent" { 3 } else { 2 };
+            let backing = if case == "self" {
+                original
+            } else {
+                Value::from_ptr(bytes.as_ptr())
+            };
+            let words = [Value::from_i64(len), Value::from_i64(cap), backing];
+            // SAFETY: both objects are freshly allocated. Initialize at most the
+            // available slots even for the deliberately truncated descriptor.
+            unsafe {
+                source
+                    .data_ptr()
+                    .cast::<Value>()
+                    .copy_from_nonoverlapping(words.as_ptr(), fields.min(3));
+                if case == "owner denied" {
+                    source.header_mut().capabilities &= !Capabilities::READ;
+                }
+                if case == "data denied" {
+                    bytes.header_mut().capabilities &= !Capabilities::READ;
+                }
+            }
+            if case == "budget" || case == "exact" {
+                vm.state.config.typed_copy_limits.max_allocation_bytes =
+                    if case == "exact" { 26 } else { 25 };
+            }
+            let before = vm.state.heap.object_count();
+            let result = vm.execute_function_with_args(FunctionId(0), &[original]);
+            if case == "exact" {
+                assert_ne!(result.unwrap().to_bits(), original.to_bits());
+                assert_eq!(vm.state.heap.object_count(), before + 2);
+            } else {
+                assert!(
+                    matches!(result, Err(InterpreterError::InvalidOperand { .. })),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(vm.state.heap.object_count(), before, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_list_producers_trace_only_the_committed_backing() {
+    use verum_vbc::{
+        Instruction as I, TypeRef,
+        instruction::MemSubOpcode as M,
+        interpreter::{OBJECT_HEADER_SIZE, ObjectFlags},
+    };
+
+    let mut ops = verum_common::List::new();
+    ops.push(I::LoadI {
+        dst: Reg(1),
+        value: 24,
+    });
+    ops.push(I::MemExtended {
+        sub_op: M::NewByteList as u8,
+        operands: vec![2, 1],
+    });
+    ops.push(I::LoadI {
+        dst: Reg(3),
+        value: 90,
+    });
+    for _ in 0..24 {
+        ops.push(I::ListPush {
+            list: Reg(2),
+            val: Reg(3),
+        });
+    }
+    ops.push(I::LoadI {
+        dst: Reg(4),
+        value: 31,
+    });
+    let count = ops.len();
+    for (op, result, len, cap) in [
+        (None, 2, 24, 24),
+        (
+            Some(I::Clone {
+                dst: Reg(5),
+                src: Reg(2),
+            }),
+            5,
+            24,
+            24,
+        ),
+        (
+            Some(I::CloneTyped {
+                dst: Reg(5),
+                src: Reg(2),
+                type_ref: TypeRef::Array {
+                    element: Box::new(TypeRef::Concrete(TypeId::BYTE)),
+                    length: 24,
+                },
+            }),
+            5,
+            24,
+            24,
+        ),
+        (
+            Some(I::MemExtended {
+                sub_op: M::ListStorageEmptyLike as u8,
+                operands: vec![5, 2],
+            }),
+            5,
+            0,
+            24,
+        ),
+        (
+            Some(I::MemExtended {
+                sub_op: M::ListStorageResize as u8,
+                operands: vec![5, 2, 4],
+            }),
+            2,
+            24,
+            31,
+        ),
+        (
+            Some(I::ListPush {
+                list: Reg(2),
+                val: Reg(3),
+            }),
+            2,
+            25,
+            48,
+        ),
+        (
+            Some(I::GetE {
+                dst: Reg(5),
+                arr: Reg(2),
+                idx: Reg(0),
+            }),
+            5,
+            24,
+            24,
+        ),
+    ] {
+        ops.truncate(count);
+        ops.extend(op);
+        ops.push(I::Ret { value: Reg(result) });
+        let mut vm = byte_list_vm(&ops);
+        let range = vm.state.heap.alloc_array(TypeId::RANGE, 3).unwrap();
+        let words = [
+            Value::from_i64(0),
+            Value::from_i64(24),
+            Value::from_bool(false),
+        ];
+        // SAFETY: the newly allocated range contains exactly three slots.
+        unsafe {
+            range
+                .data_ptr()
+                .cast::<Value>()
+                .copy_from_nonoverlapping(words.as_ptr(), 3)
+        };
+        let arg = Value::from_ptr(range.as_ptr());
+        let root = vm
+            .execute_function_with_args(FunctionId(0), &[arg])
+            .unwrap();
+        vm.state.user_tls_slots.insert(0, root);
+        let mark = vm.state.shadow_mark();
+        assert_eq!(mark.reachable_objects.len(), 2);
+        assert!(mark.is_reachable(root.as_ptr::<u8>().addr()));
+        let data = root.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+        let owner = vm.state.heap.get_object(data).unwrap();
+        assert_eq!(owner.type_id(), TypeId::BYTE_LIST);
+        assert!(owner.header().flags.contains(ObjectFlags::HAS_REFS));
+        assert_eq!(owner.size(), 24);
+        // SAFETY: live descriptor of three complete slots established above.
+        let [length, capacity, backing] = unsafe { data.cast::<[Value; 3]>().read() };
+        assert_eq!(length.try_as_i64(), Some(len));
+        assert_eq!(capacity.try_as_i64(), Some(cap));
+        assert!(mark.is_reachable(backing.as_ptr::<u8>().addr()));
+        let bytes = vm
+            .state
+            .heap
+            .get_object(backing.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
+            .unwrap();
+        assert_eq!(bytes.type_id(), TypeId::BYTE_LIST);
+        assert!(!bytes.header().flags.contains(ObjectFlags::HAS_REFS));
+        assert_eq!(bytes.size() as i64, cap);
+        assert!(bytes.data_slice()[..len as usize].iter().all(|&b| b == 90));
+        vm.state.user_tls_slots.remove(&0);
+        assert!(vm.state.shadow_mark().reachable_objects.is_empty());
+    }
+}
+
 #[test]
 fn byte_view_roots_follow_live_payload_ranges_without_scanning_their_bytes() {
     // Eight bytes qualify for exact pages. Nine use standalone storage.

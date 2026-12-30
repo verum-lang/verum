@@ -89,7 +89,7 @@ pub(super) fn alloc_declared_record(
 ) -> InterpreterResult<Value> {
     use heap::OBJECT_HEADER_SIZE;
     let payload_size = fields.len() * std::mem::size_of::<Value>();
-    let obj = state.heap.alloc(type_id, payload_size)?;
+    let obj = state.heap.alloc_record_fields(type_id, payload_size)?;
     state.record_allocation();
     // SAFETY: the fresh allocation owns precisely fields.len() aligned Value slots.
     let data_ptr = unsafe { (obj.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value };
@@ -222,7 +222,7 @@ pub(super) fn alloc_byte_list_packed(
     }
     let list = state
         .heap
-        .alloc(TypeId::BYTE_LIST, 3 * std::mem::size_of::<Value>())?;
+        .alloc_array(TypeId::BYTE_LIST, 3)?;
     state.record_allocation();
     let data_ptr = unsafe { (list.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value };
     unsafe {

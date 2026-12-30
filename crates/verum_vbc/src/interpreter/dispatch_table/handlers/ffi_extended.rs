@@ -96,7 +96,7 @@ fn unpack_native_fields(
         return Err(InterpreterError::FfiRuntimeError("recursive native return layout".into()));
     }
     let ty = layout.verum_type.unwrap_or(TypeId::UNIT);
-    let obj = state.heap.alloc(ty, layout.fields.len() * std::mem::size_of::<Value>())?;
+    let obj = state.heap.alloc_record_fields(ty, layout.fields.len() * std::mem::size_of::<Value>())?;
     state.record_allocation();
     for (slot, field) in layout.fields.iter().enumerate() {
         let start = field.offset as usize;

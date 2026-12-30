@@ -131,7 +131,7 @@ fn alloc_byte_list(interp: &mut Interpreter, cap: usize, init: &[u8]) -> Value {
     let owner = interp
         .state
         .heap
-        .alloc(TypeId::BYTE_LIST, 3 * std::mem::size_of::<Value>())
+        .alloc_array(TypeId::BYTE_LIST, 3)
         .unwrap();
     let backing = if cap == 0 {
         Value::from_ptr(std::ptr::null_mut::<()>())

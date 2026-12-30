@@ -260,6 +260,45 @@ fn array_elements_have_independent_nested_value_storage() {
 }
 
 #[test]
+fn byte_list_cell_set_owns_its_bytes_after_an_independent_write() {
+    use verum_vbc::instruction::MemSubOpcode;
+
+    // Same intrinsic as core.base.cell.Cell.set. Exercise the actual place
+    // directly: an outer typed call could already have copied the argument.
+    let source = declared_list::compile_consumer(r#"
+        module consumer;
+        mount core.collections.list.List;
+        type Holder is { item: List<Byte> };
+        fn probe() -> Int {
+            let mut original: List<Byte> = @byte_list_with_capacity(24);
+            original.push(73 as Byte);
+            let mut saved = Holder { item: [] };
+            @vbc(CELL_SET, saved, original);
+            original[0] = 99 as Byte;
+            (saved.item[0] as Int) * 100 + (original[0] as Int)
+        }
+    "#);
+    for module in declared_list::source_and_wire(source) {
+        let entry = module.find_function_by_name("consumer.probe").unwrap();
+        let function = module.get_function(entry).unwrap();
+        let start = function.bytecode_offset as usize;
+        let end = start + function.bytecode_length as usize;
+        let ops = decode_instructions(&module.bytecode[start..end]).unwrap();
+        assert!(ops.iter().any(|op| matches!(
+            op, Instruction::MemExtended { sub_op, .. } if *sub_op == MemSubOpcode::NewByteList as u8
+        )));
+        assert!(ops.windows(2).any(|pair| matches!(
+            pair,
+            [Instruction::Clone { dst, .. }, Instruction::SetF { value, field_idx: 0, .. }]
+                if value == dst
+        )), "probe must reach the untyped copy consumed by CELL_SET");
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        let actual = vm.execute_function(entry).unwrap();
+        assert_eq!(actual.try_as_i64(), Some(7399));
+    }
+}
+
+#[test]
 fn packed_array_copies_preserve_their_encoding_and_own_their_bytes() {
     assert_eq!(execute(include_str!("fixtures/packed_array_copy.vr")), 73);
 }
@@ -436,11 +475,12 @@ fn borrowed_array_copies_check_the_live_owner_format_and_exact_extent() {
         let error = vm.execute_function_with_args(floats, &[wrong_format]).unwrap_err();
         assert!(error.to_string().contains("encoding or extent differs"), "{error}");
 
-        let empty_bytes = vm.state.heap.alloc_with_init(TypeId::BYTE_LIST, 3 * 8, |fields| {
-            for field in fields.chunks_exact_mut(8) {
-                field.copy_from_slice(&Value::from_i64(0).bits().to_ne_bytes());
-            }
-        }).unwrap();
+        let empty_bytes = vm.state.heap.alloc_array(TypeId::BYTE_LIST, 3).unwrap();
+        // SAFETY: the fresh descriptor has exactly three writable Value slots.
+        unsafe {
+            empty_bytes.data_ptr().cast::<Value>()
+                .copy_from_nonoverlapping([Value::from_i64(0); 3].as_ptr(), 3);
+        }
         let error = vm.execute_function_with_args(empty_words, &[Value::from_ptr(empty_bytes.as_ptr())]).unwrap_err();
         assert!(error.to_string().contains("packed byte storage differs"), "{error}");
 

@@ -1532,7 +1532,8 @@ impl Heap {
         Ok(object)
     }
 
-    /// Allocates an array of values.
+    /// Allocates an array of values. For a packed byte list, create the
+    /// descriptor with alloc_array(BYTE_LIST, 3), its raw bytes with alloc.
     #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_array(
         &mut self,
@@ -1556,13 +1557,24 @@ impl Heap {
             },
         )?;
         let mut object = self.alloc_with_init(element_type, size, init)?;
-        if element_type == TypeId::UNIT {
-            // A grown generic backing and raw byte storage can both
-            // carry UNIT. Only the producer knows these are Value slots.
+        if matches!(element_type, TypeId::UNIT | TypeId::BYTE_LIST) {
+            // Both tags also occur on untyped bytes. Only a producer of
+            // Value slots can issue this receipt, never the bytes themselves.
             // SAFETY: sole owner of a fresh, initialized slot array.
             unsafe { object.header_mut() }.flags.insert(ObjectFlags::HAS_REFS);
         }
         Ok(object)
+    }
+
+    /// A field producer, unlike a byte buffer, may create the packed List
+    /// descriptor under an indirect type id. Leave other layouts unchanged.
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(crate) fn alloc_record_fields(&mut self, ty: TypeId, bytes: usize) -> InterpreterResult<Object> {
+        if ty == TypeId::BYTE_LIST && bytes == 3 * std::mem::size_of::<Value>() {
+            self.alloc_array(ty, 3)
+        } else {
+            self.alloc(ty, bytes)
+        }
     }
 
     /// Allocates a BYTE_SLICE byte-view object (ARCH-P5) over an

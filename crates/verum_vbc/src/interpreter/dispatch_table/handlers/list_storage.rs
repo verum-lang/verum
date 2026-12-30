@@ -63,6 +63,7 @@ pub(crate) fn resolve_live_list_view(
 enum Extent {
     Physical,
     LiveRead,
+    Copy,
     LiveWrite,
     ManagedRead,
     ManagedWrite,
@@ -78,7 +79,7 @@ impl Extent {
     fn required(self) -> u16 {
         match self {
             Self::Physical => 0,
-            Self::LiveRead | Self::ManagedRead => Capabilities::READ,
+            Self::LiveRead | Self::ManagedRead | Self::Copy => Capabilities::READ,
             Self::LiveWrite | Self::ManagedWrite => Capabilities::READ | Capabilities::WRITE,
         }
     }
@@ -122,6 +123,13 @@ impl Storage {
             return Err(invalid("expected a live List descriptor"));
         }
         extent.check_access(header.capabilities)?;
+        let packed_copy = matches!(extent, Extent::Copy) && header.type_id == crate::TypeId::BYTE_LIST;
+        if packed_copy
+            && (!header.flags.contains(heap::ObjectFlags::HAS_REFS)
+                || header.size as usize != 3 * std::mem::size_of::<Value>())
+        {
+            return Err(invalid("expected a packed byte List descriptor"));
+        }
         let width =
             header.type_id.list_storage_stride().ok_or_else(|| {
                 invalid(format!("unknown List storage type: {:?}", header.type_id))
@@ -149,6 +157,8 @@ impl Storage {
             backing_value.try_as_u128_bits()
                 .and_then(|bits| usize::try_from(bits).ok())
                 .ok_or_else(|| invalid("List storage backing address exceeds pointer width"))? as *mut u8
+        } else if packed_copy {
+            return Err(invalid("invalid packed byte List backing address"));
         } else {
             std::ptr::null_mut()
         };
@@ -176,6 +186,17 @@ impl Storage {
                         return Err(invalid("expected a live separate List backing"));
                     }
                     extent.check_access(buffer.capabilities)?;
+                    if packed_copy
+                        && (!matches!(buffer.type_id,
+                            crate::TypeId::BYTE_LIST | crate::TypeId::U8 | crate::TypeId::UNIT)
+                            || buffer.flags.intersects(
+                                heap::ObjectFlags::HAS_REFS | heap::ObjectFlags::VARIANT
+                                | heap::ObjectFlags::HASH_BUCKETS | heap::ObjectFlags::NATIVE_ITERATOR
+                                | heap::ObjectFlags::TENSOR_PAYLOAD,
+                            ))
+                    {
+                        return Err(invalid("expected raw packed byte List storage"));
+                    }
                 }
                 Some(bytes)
             }
@@ -1156,7 +1177,7 @@ pub(super) fn empty_like(state: &mut InterpreterState) -> InterpreterResult<Disp
     let src = read_reg(state)?;
     let storage = Storage::resolve(state, state.get_reg(src))?;
     let capacity = storage.len;
-    let owner = state.heap.alloc(storage.encoding, 3 * std::mem::size_of::<Value>())?;
+    let owner = state.heap.alloc_array(storage.encoding, 3)?;
     state.record_allocation();
     let backing = if capacity == 0 {
         Value::from_ptr(std::ptr::null_mut::<()>())
@@ -1301,16 +1322,25 @@ impl CopyElements {
     }
 
     pub(super) fn resolve(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
-        let storage = Storage::resolve(state, value)?;
-        let owner = value.as_ptr::<heap::ObjectHeader>();
-        // SAFETY: Storage::resolve established the live three-field owner.
-        let fields = unsafe { (owner.cast::<u8>()).add(heap::OBJECT_HEADER_SIZE).cast::<Value>() };
-        let len = unsafe { fields.read_unaligned() }.try_as_i64()
-            .and_then(|n| usize::try_from(n).ok()).filter(|&n| n <= storage.capacity)
-            .ok_or_else(|| invalid("List copy length exceeds capacity"))?;
-        Ok(Self { data: storage.data, len, width: storage.width,
-            capacity: storage.capacity, encoding: unsafe { (*owner).type_id } })
+        Self::from_owner(state, resolve_receiver(state, value)?)
     }
+
+    pub(super) fn from_owner(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
+        Storage::from_owner(state, value, Extent::Copy).map(Self::from_storage)
+    }
+
+    // Storage has already checked the length and capacity of the resolved
+    // owner. Do not re-read those fields through the original receiver.
+    fn from_storage(storage: Storage) -> Self {
+        Self {
+            data: storage.data,
+            len: storage.len,
+            width: storage.width,
+            capacity: storage.capacity,
+            encoding: storage.encoding,
+        }
+    }
+
     pub(super) fn allocation_bytes(&self) -> Option<usize> {
         self.capacity.checked_mul(self.width)?.checked_add(3 * 8)
     }
