@@ -151,7 +151,10 @@ fn sqlite_pager_keeps_live_cache_and_journal_state_with_the_owner() {
     let (registry, phase) = release_stdlib_graph(&session);
     for owner in [
         "core.database.sqlite.native.l0_vfs.locking",
-        "core.database.sqlite.native.l0_vfs.posix_vfs",
+        match session.cfg_evaluator().config().target_os.as_str() {
+            "windows" => "core.database.sqlite.native.l0_vfs.win32_vfs",
+            _ => "core.database.sqlite.native.l0_vfs.posix_vfs",
+        },
         "core.database.sqlite.native.l1_pager.pager",
         "core.database.sqlite.native.l1_pager.page_cache",
         "core.database.sqlite.native.l1_pager.actor",
@@ -182,6 +185,37 @@ fn sqlite_pager_keeps_live_cache_and_journal_state_with_the_owner() {
             .parse_module()
             .expect("pager fixture grammar");
         let owner = format!("core.database.sqlite.native.l1_pager.tests.{module_name}");
+        // Use the provider graph's source-selection policy for clients too.
+        // Checking the raw parser tree tries to import both platform drivers.
+        let select = |target: &TargetConfig| {
+            let mut selected = prepare_source_roster(
+                &[(owner.as_str(), file, &module)],
+                target,
+                session.language_features().meta.derive,
+            ).expect("pager fixture selection");
+            assert_eq!(selected.len(), 1);
+            selected.pop().unwrap().2
+        };
+        if module_name == "posix_page" {
+            for (triple, expected) in [
+                ("aarch64-apple-darwin", "PosixVfs"),
+                ("x86_64-unknown-linux-gnu", "PosixVfs"),
+                ("x86_64-pc-windows-msvc", "Win32Vfs"),
+            ] {
+                let client = select(&TargetConfig::for_target(triple));
+                let drivers: List<_> = client.items.iter()
+                    .filter_map(|item| match &item.kind {
+                        ItemKind::Mount(mount) => Some(&mount.tree),
+                        _ => None,
+                    })
+                    .flat_map(verum_ast::mount_paths::mount_paths)
+                    .filter(|leaf| leaf.alias.is_some_and(|alias| alias.as_str() == "SystemVfs"))
+                    .map(|leaf| Text::from(leaf.path.last_segment_name()))
+                    .collect();
+                assert_eq!(drivers.as_slice(), &[Text::from(expected)], "{triple}");
+            }
+        }
+        let module = select(session.cfg_evaluator().config());
         check_source_module(&mut phase.configured_checker(), &owner, &module, &registry)
             .unwrap_or_else(|errors| panic!("{owner}: {errors:#?}"));
     }
