@@ -192,13 +192,11 @@ impl TierAnalysisResult {
     /// Returns None if no mapping exists for the span.
     #[must_use]
     pub fn get_tier_by_span(&self, span: Span) -> Option<ReferenceTier> {
-        // Search ref_to_span for matching span and look up tier
-        for (ref_id, ref_span) in &self.ref_to_span {
-            if *ref_span == span {
-                return Some(self.get_tier(*ref_id));
-            }
-        }
-        None
+        // Equal coordinates can describe distinct producers after expansion.
+        // Never let map iteration order choose one of them.
+        let mut matches = self.ref_to_span.iter().filter(|(_, range)| **range == span);
+        let (&id, _) = matches.next()?;
+        matches.next().is_none().then(|| self.get_tier(id))
     }
 
     /// Get span for a RefId, if tracked.

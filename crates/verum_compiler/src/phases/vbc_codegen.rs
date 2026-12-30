@@ -114,11 +114,7 @@ impl VbcCodegenPhase {
     fn compile_module(&mut self, module: &Module) -> Result<VbcModuleData, List<Diagnostic>> {
         // Step 1: Build CFG for tier analysis
         let tier_start = Instant::now();
-        let tier_context = analyze_module_tiers(
-            CfgConstructor::from_module(module),
-            &self.tier_config,
-            false,
-        );
+        let tier_context = analyze_source_tiers(module, &self.tier_config, false);
         self.metrics.tier_analysis_time += tier_start.elapsed();
 
         // Step 2: Run VBC codegen with tier context
@@ -171,6 +167,16 @@ impl VbcCodegenPhase {
             tier_stats,
         })
     }
+}
+
+/// Bind producer/consumer identities only after every CFG has contributed.
+pub(crate) fn analyze_source_tiers(
+    module: &Module,
+    config: &TierAnalysisConfig,
+    parallel: bool,
+) -> TierContext {
+    let (graphs, reads) = CfgConstructor::for_codegen(module);
+    analyze_module_tiers(graphs, config, parallel).with_direct_reads(reads)
 }
 
 /// Consume each CFG once. The decision merge is order-independent, so
@@ -226,6 +232,10 @@ pub(crate) fn analyze_module_tiers(
 #[cfg(test)]
 #[path = "../../tests/unit/owned_tier_merge.rs"]
 mod owned_tier_merge;
+
+#[cfg(test)]
+#[path = "../../tests/unit/source_tier_identity.rs"]
+mod source_tier_identity;
 
 impl Default for VbcCodegenPhase {
     fn default() -> Self {

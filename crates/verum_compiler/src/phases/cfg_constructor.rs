@@ -46,12 +46,10 @@
 //!
 //! # Span-based RefId Mapping
 //!
-//! The constructor maintains span→RefId mappings that are passed to TierAnalysisResult.
-//! This allows VBC codegen to look up tier decisions using expression spans, which
-//! matches how ExprId is computed during code generation.
-//!
-//! CFG construction: ExprId and RefId unified into single node identifiers
-//! for consistent dataflow analysis across expression and reference tracking.
+//! Each definition gets a fresh RefId. Only an immediate consumer of that
+//! definition can reuse the ID without a separate binding/dataflow proof.
+//! The legacy byte ranges index diagnostics. Codegen additionally needs the
+//! file-qualified producer and consumer, both unambiguous in the module.
 
 use verum_ast::{
     Module,
@@ -101,6 +99,9 @@ pub struct FunctionCfg {
 /// The constructor walks the AST and builds CFGs with DefSite/UseeSite tracking
 /// that can be passed to `TierAnalyzer` for escape analysis and tier determination.
 pub struct CfgConstructor {
+    /// TierAnalysisResult keys omit the file. A repeated key is diagnostic only.
+    unique_ranges: Map<(u32, u32), bool>,
+    direct_reads: Map<verum_ast::Span, verum_ast::Span>,
     /// Internal CFG builder.
     builder: CfgBuilder,
     /// Next function ID.
@@ -134,6 +135,8 @@ impl CfgConstructor {
     /// Create a new CFG constructor.
     pub fn new() -> Self {
         Self {
+            unique_ranges: Map::new(),
+            direct_reads: Map::new(),
             builder: CfgBuilder::new(),
             next_function_id: 0,
             blocks: Map::new(),
@@ -147,6 +150,12 @@ impl CfgConstructor {
 
     /// Construct CFGs for all functions in a module.
     pub fn from_module(module: &Module) -> ModuleCfg {
+        Self::for_codegen(module).0
+    }
+
+    pub(super) fn for_codegen(
+        module: &Module,
+    ) -> (ModuleCfg, Map<verum_ast::Span, verum_ast::Span>) {
         let mut constructor = Self::new();
         let mut functions = Map::new();
 
@@ -160,11 +169,16 @@ impl CfgConstructor {
             }
         }
 
-        ModuleCfg {
+        let cfg = ModuleCfg {
             functions,
             span_to_ref: constructor.builder.span_map().clone(),
             ref_to_span: constructor.builder.ref_span_map().clone(),
-        }
+        };
+        let unique = |span: &verum_ast::Span| {
+            constructor.unique_ranges.get(&(span.start, span.end)) == Some(&true)
+        };
+        constructor.direct_reads.retain(|read, borrow| unique(read) && unique(borrow));
+        (cfg, constructor.direct_reads)
     }
 
     /// Build CFG for a single function.
@@ -286,10 +300,25 @@ impl CfgConstructor {
         }
     }
 
+    fn observe_range(&mut self, expr: &Expr) {
+        self.unique_ranges
+            .entry((expr.span.start, expr.span.end))
+            .and_modify(|unique| *unique = false)
+            .or_insert(true);
+    }
+
+    fn define_reference(&mut self, expr: &Expr, place: &Expr) -> RefId {
+        self.observe_range(expr);
+        let span = (expr.span.start, expr.span.end);
+        let id = self.builder.new_ref_id_with_span(span);
+        let local = self.is_stack_allocated(place);
+        self.current_defs.push(DefSite::with_span(self.current_block, id, local, span));
+        self.stats.def_count += 1;
+        id
+    }
+
     /// Process an expression, tracking reference definitions and uses.
     fn process_expr(&mut self, expr: &Expr) {
-        let span = (expr.span.start, expr.span.end);
-
         match &expr.kind {
             // Reference creation (DefSite)
             ExprKind::Unary { op, expr: inner } => {
@@ -302,21 +331,23 @@ impl CfgConstructor {
                     | UnOp::RefUnsafeMut
                     | UnOp::Own
                     | UnOp::OwnMut => {
-                        // This is a reference definition
-                        let ref_id = self.builder.new_ref_id_with_span(span);
-                        let is_stack_allocated = self.is_stack_allocated(inner);
-                        let def_site = DefSite::with_span(
-                            self.current_block,
-                            ref_id,
-                            is_stack_allocated,
-                            span,
-                        );
-                        self.current_defs.push(def_site);
-                        self.stats.def_count += 1;
+                        self.define_reference(expr, inner);
                     }
                     UnOp::Deref => {
-                        // This is a reference use (dereference)
-                        let ref_id = self.builder.new_ref_id_with_span(span);
+                        self.observe_range(expr);
+                        let span = (expr.span.start, expr.span.end);
+                        // The operand itself is the producer. Do not infer
+                        // aliases from names, nearby byte offsets or registers.
+                        let ref_id = if let ExprKind::Unary { op: UnOp::Ref, expr: place } = &inner.kind
+                            && matches!(place.kind, ExprKind::Path(_))
+                        {
+                            let id = self.define_reference(inner, place);
+                            self.direct_reads.insert(expr.span, inner.span);
+                            id
+                        } else {
+                            self.process_expr(inner);
+                            self.builder.new_ref_id_with_span(span)
+                        };
                         let use_site = UseeSite::with_span(
                             self.current_block,
                             ref_id,
@@ -325,6 +356,7 @@ impl CfgConstructor {
                         );
                         self.current_uses.push(use_site);
                         self.stats.use_count += 1;
+                        return;
                     }
                     _ => {}
                 }

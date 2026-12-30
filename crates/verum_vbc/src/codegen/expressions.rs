@@ -23,7 +23,6 @@
 //! Protocol-related dispatch uses `WellKnownProtocol` and `method_to_protocol`
 //! from the same central registry.
 
-use super::context::ExprId;
 use super::error::CodegenOptionExt;
 use super::{CodegenError, CodegenErrorKind, CodegenResult, FunctionInfo, ResultDemand, VbcCodegen};
 use crate::instruction::{
@@ -5196,13 +5195,11 @@ impl VbcCodegen {
                 if self.ctx.is_raw_pointer(final_ref_reg) || declared_native_scalar {
                     self.emit_raw_referent_store(final_ref_reg, value_reg, destination_declaration.as_ref());
                 } else {
-                    // For Tier 0, validate before write
-                    let tier = self.get_deref_tier_for_expr(ref_expr);
-                    if tier == CbgrTier::Tier0 {
-                        self.ctx.emit(Instruction::ChkRef {
-                            ref_reg: final_ref_reg,
-                        });
-                    }
+                    // The selected write target can itself be a method result.
+                    // A read of its input proves nothing about that target.
+                    self.ctx.emit(Instruction::ChkRef {
+                        ref_reg: final_ref_reg,
+                    });
 
                     self.replace_referent(final_ref_reg, value_reg, destination_declaration.as_ref())?;
                 }
@@ -5666,7 +5663,6 @@ impl VbcCodegen {
 
                 // Read current value through reference
                 let current_val = self.ctx.alloc_temp();
-                let tier = self.get_deref_tier_for_expr(ref_expr);
                 let destination = self.projection_operand_declaration(target);
                 let native_pointer = inner_ref_reg.is_none()
                     && (self.ctx.is_raw_pointer(final_ref_reg)
@@ -5679,7 +5675,7 @@ impl VbcCodegen {
                 if let Some(load) = narrow_load {
                     self.ctx.emit(load);
                 } else {
-                    self.emit_deref_instruction(current_val, final_ref_reg, tier);
+                    self.emit_deref_instruction(current_val, final_ref_reg, CbgrTier::Tier0);
                 }
 
                 // Compile the right-hand side
@@ -5698,10 +5694,8 @@ impl VbcCodegen {
                 if native_pointer {
                     self.emit_raw_referent_store(final_ref_reg, result, destination.as_ref());
                 } else {
-                    // For Tier 0, validate before write
-                    if tier == CbgrTier::Tier0 {
-                        self.ctx.emit(Instruction::ChkRef { ref_reg: final_ref_reg });
-                    }
+                    // Evaluating the right-hand side may invalidate the target.
+                    self.ctx.emit(Instruction::ChkRef { ref_reg: final_ref_reg });
                     self.ctx.emit(Instruction::DerefMut {
                         ref_reg: final_ref_reg,
                         value: result,
@@ -7000,7 +6994,8 @@ impl VbcCodegen {
 
             // The tier is determined by:
             // 1. The AST operator (RefChecked → Tier1, RefUnsafe → Tier2)
-            // 2. Escape analysis results in tier_context (overrides AST)
+            // 2. A proven immediate use may omit its separate check. Keep
+            //    the producer's grant and reborrow semantics unchanged.
             //
 
             // Tier 0: Ref + ChkRef (runtime validated)
@@ -7017,10 +7012,8 @@ impl VbcCodegen {
                     self.ctx.free_temp(dest);
                     return Ok(Some(inner_reg));
                 }
-                // Default Tier 0 - but check tier_context for promotion
-                let tier = self.get_ref_tier_for_expr(inner);
                 let stable_src = self.stabilize_ref_source(inner, inner_reg);
-                self.emit_ref_instruction(dest, stable_src, tier, false);
+                self.emit_ref_instruction(dest, stable_src, CbgrTier::Tier0, false);
             }
             UnOp::RefChecked => {
                 // Explicitly Tier 1 from source
@@ -7038,16 +7031,13 @@ impl VbcCodegen {
                     self.ctx.free_temp(dest);
                     return Ok(Some(inner_reg));
                 }
-                // Mutable reference - check tier_context for promotion
-                let tier = self.get_ref_tier_for_expr(inner);
                 let stable_src = self.stabilize_ref_source(inner, inner_reg);
-                if tier == CbgrTier::Tier0
-                    && (self.borrows_local_binding(inner, stable_src)
-                        || self.borrows_local_pointer_binding(inner, stable_src))
+                if self.borrows_local_binding(inner, stable_src)
+                    || self.borrows_local_pointer_binding(inner, stable_src)
                 {
                     self.emit_local_mut_borrow(dest, stable_src);
                 } else {
-                    self.emit_ref_instruction(dest, stable_src, tier, true);
+                    self.emit_ref_instruction(dest, stable_src, CbgrTier::Tier0, true);
                 }
             }
             UnOp::RefCheckedMut => {
@@ -7148,7 +7138,12 @@ impl VbcCodegen {
                 });
 
                 if let Some(crate::types::TypeRef::Reference { inner: pointee, tier, .. }) = &reference {
-                    self.emit_declared_reference_load(dest, inner_reg, pointee, *tier);
+                    let tier = if *tier == CbgrTier::Tier0 {
+                        self.direct_read_tier(span, inner, operand_start, inner_reg)
+                    } else {
+                        *tier
+                    };
+                    self.emit_declared_reference_load(dest, inner_reg, pointee, tier);
                 } else if let Some(load) = hinted_scalar.and_then(|(id, native_pointer)|
                     Self::declared_scalar_load(dest, inner_reg, id, native_pointer))
                 {
@@ -7306,7 +7301,7 @@ impl VbcCodegen {
                     }
                 } else {
                     // Generic Value-sized deref - tier affects whether we emit ChkRef.
-                    let tier = self.get_deref_tier_for_expr(inner);
+                    let tier = self.direct_read_tier(span, inner, operand_start, inner_reg);
                     self.emit_deref_instruction(dest, inner_reg, tier);
                 }
                 // Loading an address from an OS pointer table produces another
@@ -35681,44 +35676,32 @@ impl VbcCodegen {
     // - Tier 1: Compile-time proven safe (0ns overhead)
     // - Tier 2: Unsafe, manual proof required (0ns overhead)
 
-    /// Gets the tier for a reference expression from tier_context.
-    ///
-    /// Uses the expression's span as the key to look up tier decisions
-    /// from escape analysis. Also considers unsafe blocks for automatic
-    /// tier promotion.
-    ///
-    /// # Tier Promotion Rules (Phase 5.4)
-    /// - Inside `unsafe` blocks: Can use Tier 2 references
-    /// - Escape analysis proves safety: Promotes to Tier 1
-    /// - Default: Tier 0 (always safe)
-    fn get_ref_tier_for_expr(&self, expr: &Expr) -> CbgrTier {
-        // Create ExprId from span for tier lookup
-        let expr_id = ExprId(((expr.span.start as u64) << 32) | (expr.span.end as u64));
-
-        // Get base tier from escape analysis
-        let base_tier = self.ctx.tier_context.get_tier(expr_id);
-
-        // Phase 5.4: Unsafe block tier promotion
-        // If we're in an unsafe block and tier is Tier0, allow promotion to Tier2
-        // (but only if explicitly requested via &unsafe syntax - this is automatic
-        // Tier2 for FFI and low-level code)
-        if self.ctx.tier_context.in_unsafe && base_tier == CbgrTier::Tier0 {
-            // In unsafe blocks, Tier0 references can optionally skip validation
-            // but we keep Tier0 for safety unless explicitly &unsafe
-            // The actual promotion to Tier2 happens via &unsafe T syntax
-            base_tier
-        } else {
-            base_tier
+    /// Only elide ChkRef for the exact, freshly emitted immutable register
+    /// borrow that the CFG linked to this read. A projection, reborrow, call,
+    /// reused temporary or untracked expression must keep its own check.
+    fn direct_read_tier(
+        &self,
+        read: Option<verum_ast::Span>,
+        producer: &Expr,
+        operand_start: usize,
+        reference: Reg,
+    ) -> CbgrTier {
+        if let Some(read) = read
+            && self.ctx.tier_context.proves_direct_read(read, producer.span)
+            && let ExprKind::Unary { op: UnOp::Ref, expr: place } = &producer.kind
+            && matches!(place.kind, ExprKind::Path(_))
+            && place.span.file_id == read.file_id
+            && producer.span.start < place.span.start
+            && place.span.start < place.span.end
+            && place.span.end <= producer.span.end
+            && let Some([Instruction::Ref { dst, src }]) = self.ctx.instructions.get(operand_start..)
+            && *dst == reference
+            && *src != reference
+            && self.borrows_local_binding(place, *src)
+        {
+            return CbgrTier::Tier1;
         }
-    }
-
-    /// Gets the tier for a dereference expression.
-    ///
-    /// For derefs, we look up the reference being dereferenced.
-    fn get_deref_tier_for_expr(&self, expr: &Expr) -> CbgrTier {
-        // The expression here is the reference being dereferenced
-        let expr_id = ExprId(((expr.span.start as u64) << 32) | (expr.span.end as u64));
-        self.ctx.tier_context.get_tier(expr_id)
+        CbgrTier::Tier0
     }
 
     /// Promote a register-resident value to a non-recyclable slot before

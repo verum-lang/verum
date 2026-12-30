@@ -499,8 +499,8 @@ impl<'s> CompilationPipeline<'s> {
 
         // Keep the interpreter's minimal policy and serial opt-out.
         let tier_start = std::time::Instant::now();
-        let tier_context = crate::phases::vbc_codegen::analyze_module_tiers(
-            crate::phases::cfg_constructor::CfgConstructor::from_module(module),
+        let tier_context = crate::phases::vbc_codegen::analyze_source_tiers(
+            module,
             &verum_cbgr::tier_analysis::TierAnalysisConfig::minimal(),
             std::env::var("VERUM_NO_PARALLEL_TIER").is_err(),
         );

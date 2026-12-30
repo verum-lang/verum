@@ -1382,6 +1382,9 @@ impl TierDecision {
 #[derive(Debug, Clone, Default)]
 pub struct TierContext {
     decisions: Map<ExprId, TierDecision>,
+    /// File-qualified dereference -> its immediately consumed immutable borrow.
+    /// Packed offsets alone never authorize eliding a runtime check.
+    direct_reads: Map<verum_ast::Span, verum_ast::Span>,
 
     /// Default tier when no decision is available.
     /// Tier0 is conservative (always safe).
@@ -1446,6 +1449,29 @@ impl TierContext {
         self.get_tier(expr_id)
     }
 
+    /// Attach the unique direct uses from the same CFGs as the decisions.
+    /// A synthetic file, empty range or missing decision supplies no proof.
+    pub fn with_direct_reads(
+        mut self,
+        mut reads: Map<verum_ast::Span, verum_ast::Span>,
+    ) -> Self {
+        reads.retain(|read, borrow| {
+            !read.file_id.is_dummy()
+                && read.file_id == borrow.file_id
+                && read.start < borrow.start
+                && borrow.start < borrow.end
+                && borrow.end <= read.end
+                && self.decisions.get(&ExprId((u64::from(borrow.start) << 32) | u64::from(borrow.end)))
+                    .is_some_and(|d| d.tier == CbgrTier::Tier1)
+        });
+        self.direct_reads = reads;
+        self
+    }
+
+    pub(super) fn proves_direct_read(&self, read: verum_ast::Span, borrow: verum_ast::Span) -> bool {
+        self.enabled && self.direct_reads.get(&read) == Some(&borrow)
+    }
+
     /// Set tier decision for an expression.
     pub fn set_tier(&mut self, expr_id: ExprId, tier: CbgrTier) {
         self.set_tier_with_reason(expr_id, tier, None);
@@ -1461,6 +1487,7 @@ impl TierContext {
         tier: CbgrTier,
         reason: Option<Tier0Reason>,
     ) {
+        self.direct_reads.clear();
         self.decisions
             .insert(expr_id, TierDecision::new(tier, reason));
     }
@@ -1531,6 +1558,7 @@ impl TierContext {
 
     /// Merge observations across functions, retaining checks on disagreement.
     pub fn merge_from(&mut self, other: &TierContext) {
+        self.direct_reads.clear();
         for (&id, &decision) in &other.decisions {
             self.observe(id, decision);
         }
@@ -1651,6 +1679,7 @@ impl TierContext {
     pub fn merge_analysis_result(&mut self, result: &verum_cbgr::tier_analysis::TierAnalysisResult) {
         use verum_cbgr::tier_types::CbgrTier as AnalysisTier;
 
+        self.direct_reads.clear();
         self.decisions.reserve(result.decisions.len());
         for (&ref_id, tier) in &result.decisions {
             let (id, level) = if let Some((start, end)) = result.get_span(ref_id) {

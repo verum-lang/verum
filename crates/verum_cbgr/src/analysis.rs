@@ -445,6 +445,8 @@ pub struct CfgBuilder {
     /// Key: (start, end) byte offsets from source.
     /// Value: RefId allocated for that span.
     span_to_ref: Map<Span, RefId>,
+    /// A repeated source range cannot name a producer by itself.
+    ambiguous_spans: Set<Span>,
     /// RefId to span reverse mapping.
     ref_to_span: Map<RefId, Span>,
 }
@@ -457,6 +459,7 @@ impl CfgBuilder {
             next_block_id: 0,
             next_ref_id: 0,
             span_to_ref: Map::new(),
+            ambiguous_spans: Set::new(),
             ref_to_span: Map::new(),
         }
     }
@@ -477,22 +480,19 @@ impl CfgBuilder {
 
     /// Allocate a new reference ID with span tracking.
     ///
-    /// This is the preferred method for VBC codegen integration.
-    /// The span is used to look up tier decisions during code generation.
+    /// A use of a known producer must carry that producer's ID explicitly.
+    /// Equal ranges also occur in expanded code and cannot establish that link.
     pub fn new_ref_id_with_span(&mut self, span: Span) -> RefId {
-        // Check if we already have a RefId for this span
-        if let Some(&existing) = self.span_to_ref.get(&span) {
-            return existing;
+        let id = self.new_ref_id();
+        if !self.ambiguous_spans.contains(&span) && self.span_to_ref.insert(span, id).is_some() {
+            self.span_to_ref.remove(&span);
+            self.ambiguous_spans.insert(span);
         }
-
-        let id = RefId(self.next_ref_id);
-        self.next_ref_id += 1;
-        self.span_to_ref.insert(span, id);
         self.ref_to_span.insert(id, span);
         id
     }
 
-    /// Get RefId for a span, if previously allocated.
+    /// Get the unique RefId for a span, if known.
     #[must_use]
     pub fn get_ref_for_span(&self, span: Span) -> Option<RefId> {
         self.span_to_ref.get(&span).copied()
@@ -523,6 +523,7 @@ impl CfgBuilder {
         self.next_block_id = 0;
         self.next_ref_id = 0;
         self.span_to_ref.clear();
+        self.ambiguous_spans.clear();
         self.ref_to_span.clear();
     }
 
