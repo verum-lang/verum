@@ -1,0 +1,63 @@
+// =============================================================================
+// core-tests/security/x509/time/unit_test.vr — RFC 5280 §4.1.2.5 validity times
+// =============================================================================
+
+mount core.encoding.der.{DerReader};
+mount core.security.x509.time.{
+    CertValidity, time_cmp, time_eq, time_lt, time_le, time_gt, time_ge,
+    time_to_unix, is_in_past, is_in_future, is_valid_at,
+};
+
+@test
+fn test_x509_time_ordering_and_validity_bounds() {
+    // GeneralizedTime "20250101000000Z" (tag 0x18, len 15).
+    let t1_der: [Byte; 17] = [
+        0x18_u8, 0x0F_u8,
+        0x32_u8, 0x30_u8, 0x32_u8, 0x35_u8, // 2025
+        0x30_u8, 0x31_u8, 0x30_u8, 0x31_u8, // 0101
+        0x30_u8, 0x30_u8, 0x30_u8, 0x30_u8, // 0000
+        0x30_u8, 0x30_u8, 0x5A_u8,          // 00Z
+    ];
+    // GeneralizedTime "20260101000000Z".
+    let t2_der: [Byte; 17] = [
+        0x18_u8, 0x0F_u8,
+        0x32_u8, 0x30_u8, 0x32_u8, 0x36_u8, // 2026
+        0x30_u8, 0x31_u8, 0x30_u8, 0x31_u8, // 0101
+        0x30_u8, 0x30_u8, 0x30_u8, 0x30_u8, // 0000
+        0x30_u8, 0x30_u8, 0x5A_u8,          // 00Z
+    ];
+
+    let mut r1 = DerReader.new(&t1_der[..]);
+    let t1 = r1.read_generalized_time().unwrap();
+    let mut r2 = DerReader.new(&t2_der[..]);
+    let t2 = r2.read_generalized_time().unwrap();
+
+    assert_eq(time_cmp(&t1, &t1), 0);
+    assert_eq(time_cmp(&t1, &t2), -1);
+    assert_eq(time_cmp(&t2, &t1), 1);
+    assert(time_eq(&t1, &t1));
+    assert(time_lt(&t1, &t2));
+    assert(time_le(&t1, &t1));
+    assert(time_le(&t1, &t2));
+    assert(time_gt(&t2, &t1));
+    assert(time_ge(&t2, &t2));
+
+    let u1 = time_to_unix(&t1);
+    let u2 = time_to_unix(&t2);
+    assert_eq(u2 - u1, 365_i64 * 86400_i64);
+
+    assert(is_in_past(&t1, u1 + 1_i64));
+    assert(!is_in_past(&t1, u1));
+    assert(is_in_future(&t2, u2 - 1_i64));
+    assert(!is_in_future(&t2, u2));
+
+    let validity = CertValidity.new(t1, t2);
+    let (nb, na) = validity.unix_bounds();
+    assert_eq(nb, u1);
+    assert_eq(na, u2);
+    assert(!is_valid_at(&validity, nb - 1_i64));
+    assert(is_valid_at(&validity, nb));
+    assert(is_valid_at(&validity, nb + 1000_i64));
+    assert(is_valid_at(&validity, na));
+    assert(!is_valid_at(&validity, na + 1_i64));
+}

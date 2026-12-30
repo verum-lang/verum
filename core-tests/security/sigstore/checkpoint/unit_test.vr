@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/security/sigstore/checkpoint/unit_test.vr — Rekor shard checkpoint
+// =============================================================================
+
+mount core.security.sigstore.checkpoint.{TrustedCheckpoint};
+
+@test
+fn test_sigstore_trusted_checkpoint_validation_and_matching() {
+    let log_id_upper = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+    let log_id_lower = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+    let root_upper = "11223344556677889900AABBCCDDEEFF11223344556677889900AABBCCDDEEFF";
+    let root_lower = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+    let cp = TrustedCheckpoint.new(log_id_upper, 1000, 250, root_upper).unwrap();
+
+    // Valid shard binding: signed_index = first_log_index + proof_index = 1000 + 42 = 1042.
+    assert(cp.matches_log_position(&log_id_lower, 1042, 42, 250, &root_lower));
+    assert(cp.matches_log_position(&log_id_upper, 1000, 0, 250, &root_upper));
+    assert(cp.matches_log_position(&log_id_lower, 1249, 249, 250, &root_lower));
+
+    // Mismatched position, tree size, proof index bounds, or root hash must be rejected.
+    assert(!cp.matches_log_position(&log_id_lower, 1043, 42, 250, &root_lower));
+    assert(!cp.matches_log_position(&log_id_lower, 1042, 42, 251, &root_lower));
+    assert(!cp.matches_log_position(&log_id_lower, 1250, 250, 250, &root_lower));
+    assert(!cp.matches_log_position(&log_id_lower, 999, -1, 250, &root_lower));
+    assert(!cp.matches_log_position(&root_lower, 1042, 42, 250, &root_lower));
+
+    // Constructor rejects invalid bounds, wrong lengths, and non-hex strings.
+    assert(TrustedCheckpoint.new(log_id_lower, -1, 10, root_lower).is_none());
+    assert(TrustedCheckpoint.new(log_id_lower, 0, 0, root_lower).is_none());
+    assert(TrustedCheckpoint.new("abcd", 0, 10, root_lower).is_none());
+    let non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    assert(TrustedCheckpoint.new(non_hex, 0, 10, root_lower).is_none());
+}

@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/security/sigstore/attestation/unit_test.vr — Rekor DSSE / in-toto binding
+// =============================================================================
+
+mount core.encoding.base64.{encode as b64_encode};
+mount core.encoding.json.{parse as parse_json};
+mount core.encoding.pem.{encode_block};
+mount core.security.sigstore.attestation.{matches_logged_dsse};
+
+@test
+fn test_sigstore_matches_logged_dsse_and_intoto() {
+    let cert_der: [Byte; 4] = [0x30_u8, 0x02_u8, 0x05_u8, 0x00_u8];
+    let cert_pem = encode_block(&"CERTIFICATE", &cert_der[..]);
+    let verifier_b64 = b64_encode(cert_pem.as_bytes());
+    let env_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let payload_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let payload_type = "application/vnd.in-toto+json";
+    let sig_b64 = "c2lnbmF0dXJlLWJ5dGVz";
+    let intoto_sig_b64 = b64_encode(sig_b64.as_bytes());
+
+    // Canonical Rekor dsse v0.0.1 entry.
+    let dsse_json = f"{{\"kind\":\"dsse\",\"apiVersion\":\"0.0.1\",\"spec\":{{\"envelopeHash\":{{\"algorithm\":\"sha256\",\"value\":\"{env_hash}\"}},\"payloadHash\":{{\"algorithm\":\"sha256\",\"value\":\"{payload_hash}\"}},\"signatures\":[{{\"signature\":\"{sig_b64}\",\"verifier\":\"{verifier_b64}\"}}]}}}}";
+    let dsse_val = parse_json(&dsse_json).unwrap();
+    assert(matches_logged_dsse(&dsse_val, &payload_type, &payload_hash, &sig_b64, &cert_der[..]));
+    assert(!matches_logged_dsse(&dsse_val, &payload_type, &payload_hash, &"wrong-sig", &cert_der[..]));
+    let wrong_der: [Byte; 4] = [0x30_u8, 0x02_u8, 0x05_u8, 0x01_u8];
+    assert(!matches_logged_dsse(&dsse_val, &payload_type, &payload_hash, &sig_b64, &wrong_der[..]));
+
+    // Canonical Rekor intoto v0.0.2 entry.
+    let intoto_json = f"{{\"kind\":\"intoto\",\"apiVersion\":\"0.0.2\",\"spec\":{{\"content\":{{\"hash\":{{\"algorithm\":\"sha256\",\"value\":\"{env_hash}\"}},\"payloadHash\":{{\"algorithm\":\"sha256\",\"value\":\"{payload_hash}\"}},\"envelope\":{{\"payloadType\":\"{payload_type}\",\"signatures\":[{{\"sig\":\"{intoto_sig_b64}\",\"publicKey\":\"{verifier_b64}\"}}]}}}}}}}}";
+    let intoto_val = parse_json(&intoto_json).unwrap();
+    assert(matches_logged_dsse(&intoto_val, &payload_type, &payload_hash, &sig_b64, &cert_der[..]));
+    assert(!matches_logged_dsse(&intoto_val, &"other/type", &payload_hash, &sig_b64, &cert_der[..]));
+}

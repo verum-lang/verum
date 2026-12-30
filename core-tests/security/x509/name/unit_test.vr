@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/security/x509/name/unit_test.vr — RFC 5280 §4.1.2.4 DistinguishedName
+// =============================================================================
+
+mount core.encoding.der.{DerReader};
+mount core.security.x509.name.{DistinguishedName, parse_name};
+
+@test
+fn test_x509_distinguished_name_parse_and_accessors() {
+    // SEQUENCE {
+    //   SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String "verum.dev" } },
+    //   SET { SEQUENCE { OID 2.5.4.10 (O), PrintableString "Verum" } }
+    // }
+    let der: [Byte; 38] = [
+        0x30_u8, 0x24_u8,
+        0x31_u8, 0x12_u8, 0x30_u8, 0x10_u8,
+        0x06_u8, 0x03_u8, 0x55_u8, 0x04_u8, 0x03_u8,
+        0x0C_u8, 0x09_u8,
+        0x76_u8, 0x65_u8, 0x72_u8, 0x75_u8, 0x6D_u8, 0x2E_u8, 0x64_u8, 0x65_u8, 0x76_u8,
+        0x31_u8, 0x0E_u8, 0x30_u8, 0x0C_u8,
+        0x06_u8, 0x03_u8, 0x55_u8, 0x04_u8, 0x0A_u8,
+        0x13_u8, 0x05_u8,
+        0x56_u8, 0x65_u8, 0x72_u8, 0x75_u8, 0x6D_u8,
+    ];
+
+    let mut r1 = DerReader.new(&der[..]);
+    let dn1 = parse_name(&mut r1).unwrap();
+    let mut r2 = DerReader.new(&der[..]);
+    let dn2 = parse_name(&mut r2).unwrap();
+
+    assert_eq(dn1.common_name(), Maybe.Some("verum.dev"));
+    assert_eq(dn1.organization(), Maybe.Some("Verum"));
+    assert(dn1.raw_eq(&dn2));
+
+    // Empty Name SEQUENCE is structurally valid with no CN/O attributes.
+    let empty_der: [Byte; 2] = [0x30_u8, 0x00_u8];
+    let mut re = DerReader.new(&empty_der[..]);
+    let dn_empty = parse_name(&mut re).unwrap();
+    assert(dn_empty.common_name().is_none());
+    assert(dn_empty.organization().is_none());
+    assert(!dn1.raw_eq(&dn_empty));
+
+    // Empty RDN SET must be rejected.
+    let bad_rdn: [Byte; 4] = [0x30_u8, 0x02_u8, 0x31_u8, 0x00_u8];
+    let mut rb = DerReader.new(&bad_rdn[..]);
+    assert(parse_name(&mut rb).is_err());
+}

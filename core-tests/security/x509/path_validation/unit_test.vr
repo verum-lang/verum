@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/security/x509/path_validation/unit_test.vr — RFC 5280 §6.1 validation
+// =============================================================================
+
+mount core.security.x509.certificate.{X509Certificate};
+mount core.security.x509.path_validation.{
+    PolicySet, PathError, input_default, validate_path,
+};
+
+@test
+fn test_x509_path_validation_empty_chain_and_errors() {
+    let empty_chain: List<X509Certificate> = [];
+    let input = input_default(empty_chain, 1_750_000_000);
+    match validate_path(&input) {
+        Result.Err(PathError.EmptyChain) => {},
+        _ => panic("expected PathError.EmptyChain"),
+    }
+
+    let _any = PolicySet.AnyPolicy;
+    let e_sig = PathError.SignatureFailed { index: 1 };
+    let e_exp = PathError.Expired { index: 0 };
+    let e_ca = PathError.NotCa { index: 1 };
+    let e_pol = PathError.RequiredPolicyNotMet;
+
+    assert(f"{e_sig}".contains("signature failed"));
+    assert(f"{e_exp}".contains("expired"));
+    assert(f"{e_ca}".contains("cA=TRUE"));
+    assert(!f"{e_pol}".is_empty());
+}

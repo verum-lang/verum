@@ -1,0 +1,53 @@
+// =============================================================================
+// core-tests/security/tuf/repository/unit_test.vr — TUF repository bounds & URLs
+// =============================================================================
+
+mount core.security.tuf.types.{RoleName};
+mount core.security.tuf.repository.{
+    MAX_ROOT_BYTES, MAX_TIMESTAMP_BYTES, MAX_SNAPSHOT_BYTES, MAX_TARGETS_BYTES,
+    MAX_TARGET_FILE_BYTES, max_bytes_for_role,
+    compose_metadata_url, compose_target_url, RepoError,
+};
+
+@test
+fn test_tuf_repository_caps_and_url_composition() {
+    assert_eq(max_bytes_for_role(&RoleName.Root), MAX_ROOT_BYTES);
+    assert_eq(max_bytes_for_role(&RoleName.Timestamp), MAX_TIMESTAMP_BYTES);
+    assert_eq(max_bytes_for_role(&RoleName.Snapshot), MAX_SNAPSHOT_BYTES);
+    assert_eq(max_bytes_for_role(&RoleName.Targets), MAX_TARGETS_BYTES);
+    assert_eq(max_bytes_for_role(&RoleName.Delegated("crates")), MAX_TARGETS_BYTES);
+    assert(MAX_TARGET_FILE_BYTES > MAX_TARGETS_BYTES);
+
+    // Consistent snapshot metadata URL rules (TUF §6.2).
+    let base = "https://repo.example/meta";
+    assert_eq(
+        compose_metadata_url(&base, &RoleName.Root, Maybe.Some(2), true),
+        "https://repo.example/meta/2.root.json",
+    );
+    assert_eq(
+        compose_metadata_url(&base, &RoleName.Timestamp, Maybe.Some(9), true),
+        "https://repo.example/meta/timestamp.json",
+    );
+    assert_eq(
+        compose_metadata_url(&base, &RoleName.Snapshot, Maybe.Some(5), true),
+        "https://repo.example/meta/5.snapshot.json",
+    );
+    assert_eq(
+        compose_metadata_url(&base, &RoleName.Snapshot, Maybe.Some(5), false),
+        "https://repo.example/meta/snapshot.json",
+    );
+
+    // Consistent snapshot target URL prefixes basename inside directory.
+    let hash_prefix = "deadbeef";
+    assert_eq(
+        compose_target_url(&"https://repo.example/targets/", &"pkg/verum-1.0.tar.gz", Maybe.Some(&hash_prefix), true),
+        "https://repo.example/targets/pkg/deadbeef.verum-1.0.tar.gz",
+    );
+    assert_eq(
+        compose_target_url(&"https://repo.example/targets", &"pkg/verum-1.0.tar.gz", Maybe.Some(&hash_prefix), false),
+        "https://repo.example/targets/pkg/verum-1.0.tar.gz",
+    );
+
+    let err = RepoError.TargetNotFound("missing.tar.gz");
+    assert(f"{err}".contains("missing.tar.gz"));
+}

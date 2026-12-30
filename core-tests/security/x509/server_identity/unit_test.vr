@@ -1,0 +1,31 @@
+// =============================================================================
+// core-tests/security/x509/server_identity/unit_test.vr — RFC 6125 errors
+// =============================================================================
+
+mount core.security.x509.server_identity.{ServerIdentityError};
+
+@test
+fn test_x509_server_identity_error_variants_and_formatting() {
+    let e_no_san = ServerIdentityError.NoSubjectAltName;
+    let e_dns_a = ServerIdentityError.DnsNameMismatch("api.example.com");
+    let e_dns_b = ServerIdentityError.DnsNameMismatch("other.example.com");
+    let ip_bytes: List<Byte> = [127_u8, 0_u8, 0_u8, 1_u8];
+    let ip_bytes2: List<Byte> = [127_u8, 0_u8, 0_u8, 1_u8];
+    let e_ip = ServerIdentityError.IpAddressMismatch(ip_bytes);
+    let e_ip_san = ServerIdentityError.IpLiteralRequiresIpSan;
+    let e_empty = ServerIdentityError.EmptyReference;
+
+    assert(e_no_san == ServerIdentityError.NoSubjectAltName);
+    assert(e_dns_a == ServerIdentityError.DnsNameMismatch("api.example.com"));
+    assert(e_dns_a != e_dns_b);
+    assert(e_ip == ServerIdentityError.IpAddressMismatch(ip_bytes2));
+    assert(e_ip_san == ServerIdentityError.IpLiteralRequiresIpSan);
+    assert(e_empty == ServerIdentityError.EmptyReference);
+    assert(e_no_san != e_empty);
+
+    assert(f"{e_dns_a}".contains("api.example.com"));
+    assert(!f"{e_no_san}".is_empty());
+    assert(!f"{e_ip}".is_empty());
+    assert(!f"{e_ip_san}".is_empty());
+    assert(!f"{e_empty}".is_empty());
+}

@@ -1,0 +1,51 @@
+// =============================================================================
+// core-tests/security/x509/ocsp/unit_test.vr — RFC 6960 OCSP codepoints & errors
+// =============================================================================
+
+mount core.security.x509.ocsp.{
+    OcspResponseStatus, OcspCrlReason, OcspError,
+    parse_ocsp_response, decode_crl_reason,
+};
+
+@test
+fn test_x509_ocsp_status_and_reason_codecs() {
+    let statuses: [OcspResponseStatus; 6] = [
+        OcspResponseStatus.Successful,
+        OcspResponseStatus.MalformedRequest,
+        OcspResponseStatus.InternalError,
+        OcspResponseStatus.TryLater,
+        OcspResponseStatus.SigRequired,
+        OcspResponseStatus.Unauthorized,
+    ];
+    let codes: [UInt8; 6] = [0_u8, 1_u8, 2_u8, 3_u8, 5_u8, 6_u8];
+    let mut i = 0;
+    while i < 6 {
+        assert_eq(statuses[i].to_u8(), codes[i]);
+        assert_eq(OcspResponseStatus.from_u8(codes[i]).to_u8(), codes[i]);
+        i = i + 1;
+    }
+
+    // Reserved code 4 maps to UnknownStatus(4).
+    assert(OcspResponseStatus.from_u8(4_u8) is OcspResponseStatus.UnknownStatus(4_u8));
+    assert_eq(OcspResponseStatus.from_u8(4_u8).to_u8(), 4_u8);
+
+    // CRL revocation reason decoding (RFC 5280 §5.3.1).
+    assert(decode_crl_reason(0_u32) is OcspCrlReason.Unspecified);
+    assert(decode_crl_reason(1_u32) is OcspCrlReason.KeyCompromise);
+    assert(decode_crl_reason(4_u32) is OcspCrlReason.Superseded);
+    assert(decode_crl_reason(8_u32) is OcspCrlReason.RemoveFromCrl);
+    assert(decode_crl_reason(10_u32) is OcspCrlReason.AaCompromise);
+    assert(decode_crl_reason(7_u32) is OcspCrlReason.UnknownReason(7_u32));
+
+    // Parser scaffold returns BadStructure cleanly.
+    let empty: [Byte; 0] = [];
+    match parse_ocsp_response(&empty[..]) {
+        Result.Err(OcspError.BadStructure(_)) => {},
+        _ => panic("expected BadStructure from OCSP parser scaffold"),
+    }
+
+    assert(OcspError.SignatureNotVerified == OcspError.SignatureNotVerified);
+    assert(OcspError.BadStatus(2_u8) == OcspError.BadStatus(2_u8));
+    assert(OcspError.BadStatus(2_u8) != OcspError.ResponseExpired);
+    assert(!f"{OcspError.ResponderNotTrusted}".is_empty());
+}

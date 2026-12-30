@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/security/x509/ext/key_usage/unit_test.vr — RFC 5280 §4.2.1.3 KeyUsage
+// =============================================================================
+
+mount core.security.x509.ext.key_usage.{KeyUsage, parse};
+
+@test
+fn test_x509_key_usage_parse_and_predicates() {
+    let empty = KeyUsage.empty();
+    assert(!empty.is_any());
+
+    // BIT STRING: 5 unused bits, 0xA0 = digitalSignature (bit 0) | keyEncipherment (bit 2).
+    let ee_der: [Byte; 4] = [0x03_u8, 0x02_u8, 0x05_u8, 0xA0_u8];
+    let ee = parse(&ee_der[..]).unwrap();
+    assert(ee.is_any());
+
+    // BIT STRING: 1 unused bit, 0x06 = keyCertSign (bit 5) | cRLSign (bit 6).
+    let ca_der: [Byte; 4] = [0x03_u8, 0x02_u8, 0x01_u8, 0x06_u8];
+    let ca = parse(&ca_der[..]).unwrap();
+    assert(ca.is_any());
+
+    // BIT STRING: 2 bytes, 7 unused bits, 0x08 0x80 = keyAgreement | decipherOnly.
+    let two_byte_der: [Byte; 5] = [0x03_u8, 0x03_u8, 0x07_u8, 0x08_u8, 0x80_u8];
+    let two_byte = parse(&two_byte_der[..]).unwrap();
+    assert(two_byte.is_any());
+
+    // Empty BIT STRING (0 unused bits, 0 payload bytes) yields empty KeyUsage.
+    let empty_bs: [Byte; 3] = [0x03_u8, 0x01_u8, 0x00_u8];
+    let parsed_empty = parse(&empty_bs[..]).unwrap();
+    assert(!parsed_empty.is_any());
+
+    // Wrong DER tag (OCTET STRING instead of BIT STRING) must fail.
+    let wrong_tag: [Byte; 3] = [0x04_u8, 0x01_u8, 0x80_u8];
+    assert(parse(&wrong_tag[..]).is_err());
+}

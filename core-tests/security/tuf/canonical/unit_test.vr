@@ -1,0 +1,52 @@
+// =============================================================================
+// core-tests/security/tuf/canonical/unit_test.vr — TUF JCS canonicalization & keyid
+// =============================================================================
+
+mount core.encoding.json.{JsonMap, json_object, json_string, json_number};
+mount core.security.tuf.types.{TufKey, TufKeyType, TufKeyScheme};
+mount core.security.tuf.canonical.{
+    canonical_signing_payload, compute_keyid,
+    keytype_to_text, keytype_from_text, scheme_to_text, scheme_from_text,
+};
+
+@test
+fn test_tuf_canonical_jcs_and_keyid() {
+    // JCS must produce identical bytes regardless of map insertion order.
+    let mut m1 = JsonMap.new();
+    m1.insert("z", json_number(1.0));
+    m1.insert("a", json_string("hello"));
+    let mut m2 = JsonMap.new();
+    m2.insert("a", json_string("hello"));
+    m2.insert("z", json_number(1.0));
+
+    let b1 = canonical_signing_payload(&json_object(m1)).unwrap();
+    let b2 = canonical_signing_payload(&json_object(m2)).unwrap();
+    assert_eq(b1.len(), b2.len());
+    let mut i = 0;
+    while i < b1.len() {
+        assert_eq(b1[i], b2[i]);
+        i = i + 1;
+    }
+
+    // TUF §4.2.2 keyid is a deterministic 64-character lowercase SHA-256 hex digest.
+    let mut kv = JsonMap.new();
+    kv.insert("public", json_string("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"));
+    let key = TufKey.new(TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme, json_object(kv));
+    let id1 = compute_keyid(&key).unwrap();
+    let id2 = compute_keyid(&key).unwrap();
+    assert_eq(id1.0.len(), 64);
+    assert_eq(id1.0, id2.0);
+
+    // Wire-format codec round-trips for keytype and scheme, including legacy aliases.
+    assert_eq(keytype_to_text(&TufKeyType.Ed25519Key), "ed25519");
+    assert(keytype_from_text(&"ed25519") is TufKeyType.Ed25519Key);
+    assert(keytype_from_text(&"ecdsa") is TufKeyType.EcdsaP256Key);
+    assert(keytype_from_text(&"rsa") is TufKeyType.RsaKey);
+    assert(keytype_from_text(&"custom") is TufKeyType.Other(_));
+
+    assert_eq(scheme_to_text(&TufKeyScheme.Ed25519Scheme), "ed25519");
+    assert(scheme_from_text(&"ed25519") is TufKeyScheme.Ed25519Scheme);
+    assert(scheme_from_text(&"ecdsa-sha2-nistp256") is TufKeyScheme.EcdsaSha2NistP256);
+    assert(scheme_from_text(&"rsassa-pss-sha256") is TufKeyScheme.RsassaPssSha256);
+    assert(scheme_from_text(&"experimental") is TufKeyScheme.Other(_));
+}

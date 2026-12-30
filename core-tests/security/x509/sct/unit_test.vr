@@ -1,0 +1,60 @@
+// =============================================================================
+// core-tests/security/x509/sct/unit_test.vr — RFC 6962 Signed Certificate Timestamps
+// =============================================================================
+
+mount core.security.x509.sct.{
+    SctError, parse_sct, parse_sct_list, parse_embedded_sct_list_from_ext,
+};
+
+@test
+fn test_x509_sct_parse_and_embedded_extension() {
+    // Build a minimal v1 SCT: 1B version(0) + 32B log_id + 8B timestamp + 2B ext_len(0) + 4B sig = 47 bytes.
+    let mut sct_bytes: List<Byte> = [];
+    sct_bytes.push(0x00_u8); // V1
+    let mut i = 0;
+    while i < 32 {
+        sct_bytes.push((i as Byte) + 1_u8);
+        i = i + 1;
+    }
+    // Timestamp (8 bytes BE)
+    sct_bytes.push(0x00_u8); sct_bytes.push(0x00_u8); sct_bytes.push(0x01_u8); sct_bytes.push(0x90_u8);
+    sct_bytes.push(0x00_u8); sct_bytes.push(0x00_u8); sct_bytes.push(0x00_u8); sct_bytes.push(0x01_u8);
+    // Extensions length = 0
+    sct_bytes.push(0x00_u8); sct_bytes.push(0x00_u8);
+    // DigitallySigned stub (4 bytes)
+    sct_bytes.push(0x04_u8); sct_bytes.push(0x03_u8); sct_bytes.push(0x00_u8); sct_bytes.push(0x00_u8);
+
+    assert(parse_sct(sct_bytes.as_slice()).is_ok());
+
+    // Wrap into TLS SCT list: [total_len: 2B] [sct_len: 2B] [sct_bytes: 47B] = 51 bytes.
+    let mut list_wire: List<Byte> = [];
+    list_wire.push(0x00_u8); list_wire.push(49_u8);
+    list_wire.push(0x00_u8); list_wire.push(47_u8);
+    list_wire.extend_from_slice(sct_bytes.as_slice());
+
+    let parsed_list = parse_sct_list(list_wire.as_slice()).unwrap();
+    assert_eq(parsed_list.len(), 1);
+
+    // Wrap in DER OCTET STRING (0x04, 51, ...) for X.509 embedded SCT extension.
+    let mut ext_val: List<Byte> = [0x04_u8, 51_u8];
+    ext_val.extend_from_slice(list_wire.as_slice());
+    let embedded = parse_embedded_sct_list_from_ext(ext_val.as_slice()).unwrap();
+    assert_eq(embedded.len(), 1);
+
+    // Negative cases: truncated SCT, non-OCTET-STRING tag, and long-form length bit.
+    let short_buf: [Byte; 10] = [0_u8; 10];
+    assert_eq(parse_sct(&short_buf[..]).is_err(), true);
+    let bad_tag: [Byte; 3] = [0x30_u8, 0x01_u8, 0x00_u8];
+    match parse_embedded_sct_list_from_ext(&bad_tag[..]) {
+        Result.Err(SctError.BadExtensionStructure) => {},
+        _ => panic("expected BadExtensionStructure for wrong tag"),
+    }
+    let long_len: [Byte; 3] = [0x04_u8, 0x81_u8, 0x00_u8];
+    match parse_embedded_sct_list_from_ext(&long_len[..]) {
+        Result.Err(SctError.BadExtensionStructure) => {},
+        _ => panic("expected BadExtensionStructure for long-form DER length"),
+    }
+    assert(SctError.Truncated == SctError.Truncated);
+    assert(SctError.UnknownVersion(2_u8) != SctError.UnknownVersion(3_u8));
+    assert(!f"{SctError.BadSignatureLength}".is_empty());
+}

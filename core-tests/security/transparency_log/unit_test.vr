@@ -1,0 +1,76 @@
+// =============================================================================
+// core-tests/security/transparency_log/unit_test.vr — RFC 6962 / 9162 TransparencyLog
+// =============================================================================
+
+mount core.security.ecc.ed25519.{public_key};
+mount core.security.transparency_log.{
+    TILE_SIZE, LogLeaf, TileCoord, LogError,
+    new as new_log, append, verify_sth,
+    inclusion_proof, verify_inclusion,
+    consistency_proof, verify_consistency,
+    tiles_for_inclusion, tile_at,
+};
+
+@test
+fn test_transparency_log_append_inclusion_consistency_and_tiles() {
+    assert_eq(TILE_SIZE, 256);
+
+    let seed: [Byte; 32] = [0x37_u8; 32];
+    let pubkey = public_key(&seed);
+    let mut log = new_log(seed, pubkey);
+
+    let leaf0 = LogLeaf { bytes: List.from_slice(b"cog-a@1.0.0") };
+    let leaf1 = LogLeaf { bytes: List.from_slice(b"cog-b@1.0.0") };
+    let leaf2 = LogLeaf { bytes: List.from_slice(b"cog-c@2.0.0") };
+    let leaf3 = LogLeaf { bytes: List.from_slice(b"cog-d@3.0.0") };
+
+    let sth1 = append(&mut log, leaf0, 1_700_000_001_000).unwrap();
+    assert_eq(sth1.tree_size, 1);
+    assert(verify_sth(&sth1).is_ok());
+
+    let sth2 = append(&mut log, leaf1, 1_700_000_002_000).unwrap();
+    assert_eq(sth2.tree_size, 2);
+    assert(verify_sth(&sth2).is_ok());
+
+    let _sth3 = append(&mut log, leaf2, 1_700_000_003_000).unwrap();
+    let sth4 = append(&mut log, leaf3, 1_700_000_004_000).unwrap();
+    assert_eq(sth4.tree_size, 4);
+    assert(verify_sth(&sth4).is_ok());
+
+    // Tampered STH timestamp must fail Ed25519 signature verification.
+    let mut bad_sth = sth4;
+    bad_sth.timestamp_ms = bad_sth.timestamp_ms + 1;
+    assert(verify_sth(&bad_sth).is_err());
+
+    // Re-sign clean STH4 for inclusion & consistency checks.
+    let sth4_clean = append(&mut log, LogLeaf { bytes: List.from_slice(b"cog-e@4.0.0") }, 1_700_000_005_000).unwrap();
+    assert_eq(sth4_clean.tree_size, 5);
+    assert(verify_sth(&sth4_clean).is_ok());
+
+    // Inclusion proof for leaf index 2 verifies against STH5 and rejects wrong leaf.
+    let proof2 = inclusion_proof(&log, 2).unwrap();
+    let check_leaf2 = LogLeaf { bytes: List.from_slice(b"cog-c@2.0.0") };
+    let wrong_leaf = LogLeaf { bytes: List.from_slice(b"cog-c@9.9.9") };
+    assert(verify_inclusion(&check_leaf2, 2, &proof2, &sth4_clean));
+    assert(!verify_inclusion(&wrong_leaf, 2, &proof2, &sth4_clean));
+
+    // Out-of-range inclusion index returns InvalidIndex.
+    match inclusion_proof(&log, 99) {
+        Result.Err(LogError.InvalidIndex(99)) => {},
+        _ => panic("expected InvalidIndex(99)"),
+    }
+
+    // Consistency proof from tree size 2 -> 5 verifies append-only prefix property.
+    let cproof = consistency_proof(&log, 2, 5).unwrap();
+    assert(verify_consistency(&sth2, &sth4_clean, &cproof));
+
+    // Tile coordinates and tile_at lookup for level 0, index 0 (5 leaves).
+    let coords = tiles_for_inclusion(2, 5);
+    assert(coords.len() > 0);
+    let tile0 = tile_at(&log, TileCoord { level: 0, index: 0 }).unwrap();
+    assert_eq(tile0.hashes.len(), 5);
+    match tile_at(&log, TileCoord { level: 0, index: 3 }) {
+        Result.Err(LogError.InvalidTile(_)) => {},
+        _ => panic("expected InvalidTile for out-of-range tile"),
+    }
+}

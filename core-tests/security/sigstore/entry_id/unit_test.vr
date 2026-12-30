@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/security/sigstore/entry_id/unit_test.vr — Rekor v1 entry identifiers
+// =============================================================================
+
+mount core.encoding.base64.{encode as b64_encode};
+mount core.encoding.hex.{encode as hex_encode};
+mount core.encoding.json.{JsonValue, JsonMap, json_object, json_string};
+mount core.security.merkle.{leaf_hash};
+mount core.security.sigstore.entry_id.{
+    RekorEntryId, RekorEntryBodyError, RekorEnvelopeError, take_response_entry,
+};
+
+@test
+fn test_sigstore_rekor_entry_id_and_envelope() {
+    let raw_body = b"{\"kind\":\"hashedrekord\",\"apiVersion\":\"0.0.1\"}";
+    let leaf = leaf_hash(&raw_body[..]);
+    let leaf_hex = hex_encode(&leaf[..]);
+    let tree_prefix = "0011223344556677";
+    let prefixed_hex = f"{tree_prefix}{leaf_hex}";
+
+    let id64 = RekorEntryId.parse(&leaf_hex).unwrap();
+    let id80 = RekorEntryId.parse(&prefixed_hex).unwrap();
+    assert(RekorEntryId.parse(&"abcd").is_none());
+    assert(RekorEntryId.parse(&"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none());
+
+    // Unprefixed request matches both 64-hex and 80-hex responses; prefixed requires matching prefix.
+    assert(id64.matches_response(&id64));
+    assert(id64.matches_response(&id80));
+    assert(id80.matches_response(&id80));
+    assert(!id80.matches_response(&id64));
+
+    // decode_body verifies RFC 6962 leaf hash against the entry ID.
+    let encoded_body = b64_encode(&raw_body[..]);
+    let decoded = id80.decode_body(&encoded_body).unwrap();
+    assert_eq(decoded.len(), raw_body.len());
+
+    let tampered_b64 = b64_encode(b"{\"tampered\":true}");
+    match id80.decode_body(&tampered_b64) {
+        Result.Err(RekorEntryBodyError.LeafMismatch) => {},
+        _ => panic("expected LeafMismatch for altered body"),
+    }
+    match id80.decode_body(&"!!!not-base64!!!") {
+        Result.Err(RekorEntryBodyError.InvalidBase64(_)) => {},
+        _ => panic("expected InvalidBase64 for malformed base64"),
+    }
+
+    // take_response_entry error handling on malformed envelopes.
+    match take_response_entry(json_string("not-an-object"), Maybe.None) {
+        Result.Err(RekorEnvelopeError.NotAnObject) => {},
+        _ => panic("expected NotAnObject"),
+    }
+    match take_response_entry(json_object(JsonMap.new()), Maybe.None) {
+        Result.Err(RekorEnvelopeError.WrongEntryCount) => {},
+        _ => panic("expected WrongEntryCount"),
+    }
+    assert(!f"{RekorEnvelopeError.InvalidId}".is_empty());
+    assert(!f"{RekorEnvelopeError.MismatchedId}".is_empty());
+}

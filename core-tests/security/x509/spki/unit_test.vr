@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/security/x509/spki/unit_test.vr — RFC 5280 §4.1.2.7 SubjectPublicKeyInfo
+// =============================================================================
+
+mount core.encoding.der.{DerReader};
+mount core.security.x509.oid.{Oid};
+mount core.security.x509.spki.{encode_spki_key, parse_spki};
+
+@test
+fn test_x509_spki_encode_and_parse_roundtrip() {
+    // Ed25519 OID 1.3.101.112 with 32-byte raw public key.
+    let ed25519_oid = Oid.from(&[1_u32, 3_u32, 101_u32, 112_u32]);
+    let key32: [Byte; 32] = [0x42_u8; 32];
+    let der = encode_spki_key(&ed25519_oid, Maybe.None, &key32[..]).unwrap();
+    let mut r = DerReader.new(der.as_slice());
+    assert(parse_spki(&mut r).is_ok());
+
+    // Wrong Ed25519 key length (16 bytes) must fail SPKI parsing.
+    let short_key: [Byte; 16] = [0x11_u8; 16];
+    let bad_der = encode_spki_key(&ed25519_oid, Maybe.None, &short_key[..]).unwrap();
+    let mut rb = DerReader.new(bad_der.as_slice());
+    assert(parse_spki(&mut rb).is_err());
+
+    // EC P-256 (id-ecPublicKey 1.2.840.10045.2.1 + prime256v1 1.2.840.10045.3.1.7)
+    // with 65-byte uncompressed point (0x04 || X || Y).
+    let ec_oid = Oid.from(&[1_u32, 2_u32, 840_u32, 10045_u32, 2_u32, 1_u32]);
+    let p256_oid = Oid.from(&[1_u32, 2_u32, 840_u32, 10045_u32, 3_u32, 1_u32, 7_u32]);
+    let mut point: [Byte; 65] = [0x01_u8; 65];
+    point[0] = 0x04_u8;
+    let ec_der = encode_spki_key(&ec_oid, Maybe.Some(&p256_oid), &point[..]).unwrap();
+    let mut rec = DerReader.new(ec_der.as_slice());
+    assert(parse_spki(&mut rec).is_ok());
+
+    // Compressed EC point (leading byte 0x02) must be rejected.
+    point[0] = 0x02_u8;
+    let bad_ec_der = encode_spki_key(&ec_oid, Maybe.Some(&p256_oid), &point[..]).unwrap();
+    let mut rbad = DerReader.new(bad_ec_der.as_slice());
+    assert(parse_spki(&mut rbad).is_err());
+}

@@ -1,0 +1,54 @@
+// =============================================================================
+// core-tests/security/tuf/role_verify/unit_test.vr — TUF Ed25519 threshold verify
+// =============================================================================
+
+mount core.encoding.hex.{encode as hex_encode};
+mount core.encoding.json.{JsonMap, json_object, json_string};
+mount core.security.ecc.ed25519.{public_key, sign};
+mount core.security.tuf.types.{
+    TufKey, TufKeyType, TufKeyScheme, KeyId, Signature, RoleDef,
+};
+mount core.security.tuf.canonical.{compute_keyid};
+mount core.security.tuf.role_verify.{
+    RoleVerifyError, verify_one_signature, verify_role_signatures,
+};
+
+@test
+fn test_tuf_role_verify_ed25519_threshold() {
+    let seed: [Byte; 32] = [0x5A_u8; 32];
+    let pk = public_key(&seed);
+    let pk_hex = hex_encode(&pk[..]);
+
+    let mut kv = JsonMap.new();
+    kv.insert("public", json_string(pk_hex));
+    let key = TufKey.new(TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme, json_object(kv));
+    let keyid = compute_keyid(&key).unwrap();
+
+    let payload = List.from_slice(b"{\"_type\":\"timestamp\",\"version\":1}");
+    let raw_sig = sign(&seed, payload.as_slice());
+    let sig_hex = hex_encode(&raw_sig[..]);
+    let sig = Signature.new(keyid.clone(), sig_hex);
+
+    assert(verify_one_signature(&payload, &sig, &key).is_ok());
+
+    // Tampered payload fails signature verification.
+    let tampered = List.from_slice(b"{\"_type\":\"timestamp\",\"version\":2}");
+    assert(verify_one_signature(&tampered, &sig, &key).is_err());
+
+    // Threshold 1 passes with 1 valid trusted signature; duplicate signature still counts as 1.
+    let mut keys: Map<KeyId, TufKey> = Map.new();
+    keys.insert(keyid.clone(), key);
+    let role1 = RoleDef.new([keyid.clone()], 1).unwrap();
+    let sigs: List<Signature> = [sig.clone(), sig.clone()];
+    assert(verify_role_signatures(&payload, &sigs, &role1, &keys).is_ok());
+
+    // Threshold 2 fails with InsufficientSignatures { valid: 1, threshold: 2 } even with duplicate sigs.
+    let role2 = RoleDef.new([keyid.clone()], 2).unwrap();
+    match verify_role_signatures(&payload, &sigs, &role2, &keys) {
+        Result.Err(RoleVerifyError.InsufficientSignatures { valid, threshold }) => {
+            assert_eq(valid, 1);
+            assert_eq(threshold, 2);
+        },
+        _ => panic("expected InsufficientSignatures { valid: 1, threshold: 2 }"),
+    }
+}

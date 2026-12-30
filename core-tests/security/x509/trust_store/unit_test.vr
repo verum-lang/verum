@@ -1,0 +1,37 @@
+// =============================================================================
+// core-tests/security/x509/trust_store/unit_test.vr — TrustStore & TrustError
+// =============================================================================
+
+mount core.security.x509.trust_store.{TrustStore, TrustError};
+
+@test
+fn test_x509_trust_store_empty_and_validation() {
+    let empty = TrustStore.empty();
+    assert_eq(empty.len(), 0);
+
+    let no_ders: List<List<Byte>> = [];
+    let from_empty = TrustStore.from_der(no_ders.as_slice()).unwrap();
+    assert_eq(from_empty.len(), 0);
+
+    let bad_cert: List<Byte> = [0x30_u8, 0x01_u8, 0xFF_u8];
+    let bad_list: List<List<Byte>> = [bad_cert];
+    match TrustStore.from_der(bad_list.as_slice()) {
+        Result.Err(TrustError.InvalidCertificate(idx)) => assert_eq(idx, 0),
+        _ => panic("expected TrustError.InvalidCertificate(0)"),
+    }
+
+    // Lenient loader skips malformed entries rather than failing.
+    let lenient = TrustStore.from_der_lenient(bad_list.as_slice());
+    assert_eq(lenient.len(), 0);
+
+    // Empty PEM bundle yields an empty TrustStore.
+    let empty_pem = TrustStore.from_pem_bundle(&"").unwrap();
+    assert_eq(empty_pem.len(), 0);
+
+    // TrustError equality and formatting.
+    assert(TrustError.NoSystemStore == TrustError.NoSystemStore);
+    assert(TrustError.InvalidCertificate(1) == TrustError.InvalidCertificate(1));
+    assert(TrustError.InvalidCertificate(1) != TrustError.InvalidCertificate(2));
+    assert(TrustError.NoSystemStore != TrustError.IoFailure("io"));
+    assert(!f"{TrustError.NoSystemStore}".is_empty());
+}

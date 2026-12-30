@@ -1,0 +1,25 @@
+// =============================================================================
+// core-tests/security/x509/path_building/unit_test.vr — RFC 5280 §6.1 bounds/errors
+// =============================================================================
+
+mount core.security.x509.path_building.{
+    MAX_PATH_LENGTH, MAX_CANDIDATES_PER_LEVEL, MAX_TOTAL_PATHS, PathBuildError,
+};
+
+@test
+fn test_x509_path_building_constants_and_errors() {
+    assert_eq(MAX_PATH_LENGTH, 16);
+    assert_eq(MAX_CANDIDATES_PER_LEVEL, 8);
+    assert_eq(MAX_TOTAL_PATHS, 64);
+
+    let e1 = PathBuildError.NoPathsFound;
+    let e2 = PathBuildError.EeNotProvided;
+    let e4 = PathBuildError.CycleDetected;
+
+    assert(!f"{e1}".is_empty());
+    assert(!f"{e2}".is_empty());
+    assert(!f"{e4}".is_empty());
+    assert(e1 is PathBuildError.NoPathsFound);
+    assert(e2 is PathBuildError.EeNotProvided);
+    assert(e4 is PathBuildError.CycleDetected);
+}

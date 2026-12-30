@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/security/webauthn/authenticator_data/unit_test.vr — WebAuthn §6.1 AuthData
+// =============================================================================
+
+mount core.security.webauthn.authenticator_data.{
+    parse_authenticator_data, encode_authenticator_data, hash_rp_id,
+};
+mount core.security.webauthn.types.{WebAuthnError};
+
+@test
+fn test_webauthn_authenticator_data_roundtrip_and_errors() {
+    let rp_hash = hash_rp_id(&"example.com");
+    let rp_hash_again = hash_rp_id(&"example.com");
+    let other_hash = hash_rp_id(&"other.example");
+    assert_eq(rp_hash[0], rp_hash_again[0]);
+    assert(rp_hash[0] != other_hash[0] || rp_hash[1] != other_hash[1]);
+
+    // Minimal 37-byte AuthenticatorData: 32B rpIdHash | 1B flags(UP|UV = 0x05) | 4B signCount(42).
+    let mut raw: List<Byte> = [];
+    raw.extend_from_slice(&rp_hash[..]);
+    raw.push(0x05_u8);
+    raw.push(0x00_u8); raw.push(0x00_u8); raw.push(0x00_u8); raw.push(42_u8);
+
+    let parsed = parse_authenticator_data(raw.as_slice()).unwrap();
+    let reencoded = encode_authenticator_data(&parsed);
+    assert_eq(reencoded.len(), 37);
+    let mut i = 0;
+    while i < 37 {
+        assert_eq(reencoded[i], raw[i]);
+        i = i + 1;
+    }
+
+    // Truncated buffer (<37 bytes) must fail with TruncatedAuthData.
+    let short_buf: [Byte; 16] = [0_u8; 16];
+    match parse_authenticator_data(&short_buf[..]) {
+        Result.Err(WebAuthnError.TruncatedAuthData) => {},
+        _ => panic("expected TruncatedAuthData"),
+    }
+
+    // Trailing bytes without ED flag set must fail with InvalidCbor.
+    let mut trailing = raw.clone();
+    trailing.push(0xFF_u8);
+    match parse_authenticator_data(trailing.as_slice()) {
+        Result.Err(WebAuthnError.InvalidCbor(_)) => {},
+        _ => panic("expected InvalidCbor for unexpected trailing bytes"),
+    }
+}
