@@ -940,6 +940,15 @@ fn cache_keeps_the_full_image_for_unrelocated_execution_metadata() {
         let bytes = serialize_module(&input).unwrap();
         assert!(prune_for_interpreter_cache_with_stats(&input, 4).is_none(), "{section}");
         assert_eq!(serialize_module(&input).unwrap(), bytes, "{section}");
+
+        let expected = serialize_interpreter_cache(&mut input.clone()).unwrap();
+        let actual = verum_vbc::serialize::serialize_pruned_interpreter_cache(&mut input).unwrap();
+        assert_eq!(actual, expected, "{section}");
+        let image = InterpreterImage::decode_cache(&actual).unwrap();
+        assert_eq!(image.module().functions.len(), original.functions.len());
+        if section == "autodiff" {
+            assert_eq!(image.module().autodiff_graph.differentiable_functions, [FunctionId(1)]);
+        }
     }
 }
 
