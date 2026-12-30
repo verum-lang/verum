@@ -370,7 +370,7 @@ fn run_escape_analysis_on_file(
             let cfg = pipeline.build_function_cfg_public(func);
 
             // Run tier analysis
-            let analyzer = TierAnalyzer::with_config(cfg, config.clone());
+            let analyzer = TierAnalyzer::with_config(&cfg, config.clone());
             let result = analyzer.analyze();
 
             if result.stats.total_refs > 0 {

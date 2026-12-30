@@ -40,7 +40,7 @@
 //! ```rust,ignore
 //! use verum_cbgr::lifetime_analysis::LifetimeAnalyzer;
 //!
-//! let analyzer = LifetimeAnalyzer::new(cfg);
+//! let analyzer = LifetimeAnalyzer::new(&cfg);
 //! let result = analyzer.analyze();
 //!
 //! for violation in &result.violations {
@@ -512,9 +512,9 @@ pub struct LifetimeStats {
 // ============================================================================
 
 /// Analyzer for lifetime and borrow checking.
-pub struct LifetimeAnalyzer {
+pub struct LifetimeAnalyzer<'cfg> {
     /// Control flow graph.
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
     /// Configuration.
     config: LifetimeAnalysisConfig,
     /// Current lifetimes.
@@ -555,10 +555,10 @@ impl Default for LifetimeAnalysisConfig {
     }
 }
 
-impl LifetimeAnalyzer {
+impl<'cfg> LifetimeAnalyzer<'cfg> {
     /// Create new lifetime analyzer.
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         let mut lifetimes = Map::new();
         lifetimes.insert(LifetimeId::STATIC, Lifetime::static_lifetime());
 
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn test_lifetime_analyzer_creation() {
         let cfg = create_test_cfg();
-        let analyzer = LifetimeAnalyzer::new(cfg);
+        let analyzer = LifetimeAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         assert!(!result.has_violations());
@@ -1164,7 +1164,7 @@ mod tests {
         // populate `ref_lifetimes` regardless. With the gate the
         // map stays empty.
         let cfg = create_test_cfg();
-        let analyzer = LifetimeAnalyzer::new(cfg).with_config(LifetimeAnalysisConfig {
+        let analyzer = LifetimeAnalyzer::new(&cfg).with_config(LifetimeAnalysisConfig {
             infer_lifetimes: false,
             ..Default::default()
         });
@@ -1183,7 +1183,7 @@ mod tests {
         // `violations` stays empty regardless of what the
         // constraints would have shown.
         let cfg = create_test_cfg();
-        let analyzer = LifetimeAnalyzer::new(cfg).with_config(LifetimeAnalysisConfig {
+        let analyzer = LifetimeAnalyzer::new(&cfg).with_config(LifetimeAnalysisConfig {
             check_outlives: false,
             ..Default::default()
         });
@@ -1205,7 +1205,7 @@ mod tests {
         // without re-reading the analyzer's config.
         for verbose in [true, false] {
             let cfg = create_test_cfg();
-            let analyzer = LifetimeAnalyzer::new(cfg).with_config(LifetimeAnalysisConfig {
+            let analyzer = LifetimeAnalyzer::new(&cfg).with_config(LifetimeAnalysisConfig {
                 detailed_diagnostics: verbose,
                 ..Default::default()
             });

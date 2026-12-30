@@ -25,7 +25,7 @@
 //! use verum_cbgr::tier_analysis::{TierAnalyzer, TierAnalysisResult};
 //! use verum_cbgr::tier_types::{ReferenceTier, Tier0Reason};
 //!
-//! let analyzer = TierAnalyzer::new(cfg);
+//! let analyzer = TierAnalyzer::new(&cfg);
 //! let result = analyzer.analyze();
 //!
 //! for (ref_id, tier) in &result.decisions {
@@ -324,19 +324,19 @@ impl TierAnalysisConfig {
 /// 2. Dominance analysis (allocation dominates uses?)
 /// 3. Additional safety checks (async, exceptions)
 #[derive(Debug)]
-pub struct TierAnalyzer {
+pub struct TierAnalyzer<'cfg> {
     /// Control flow graph.
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
     /// Configuration.
     config: TierAnalysisConfig,
     /// Effect information (for async analysis).
     effect_info: Option<EffectInfo>,
 }
 
-impl TierAnalyzer {
+impl<'cfg> TierAnalyzer<'cfg> {
     /// Create a new tier analyzer.
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         Self {
             cfg,
             config: TierAnalysisConfig::default(),
@@ -346,7 +346,7 @@ impl TierAnalyzer {
 
     /// Create with custom configuration.
     #[must_use]
-    pub fn with_config(cfg: ControlFlowGraph, config: TierAnalysisConfig) -> Self {
+    pub fn with_config(cfg: &'cfg ControlFlowGraph, config: TierAnalysisConfig) -> Self {
         Self {
             cfg,
             config,
@@ -398,100 +398,130 @@ impl TierAnalyzer {
         }
 
         let start = Instant::now();
+        self.analyze_with_clock(|| start.elapsed())
+    }
+
+    fn analyze_with_clock(
+        &self,
+        mut elapsed: impl FnMut() -> std::time::Duration,
+    ) -> TierAnalysisResult {
         let timeout = std::time::Duration::from_millis(self.config.timeout_ms);
-        let mut decisions = Map::new();
-        let mut stats = TierStatistics::new();
         let mut ref_to_span = Map::new();
 
-        // Phase 1: Collect all references and build span map
+        // Phase 1: Always collect every key and span, even if the budget expires.
         let all_refs = self.collect_references_with_spans(&mut ref_to_span);
-
         if all_refs.is_empty() {
             return TierAnalysisResult::empty();
         }
 
-        // Helper: check if wall-clock timeout exceeded
-        let timed_out = |start: Instant, timeout: std::time::Duration| -> bool {
-            self.config.timeout_ms > 0 && start.elapsed() > timeout
+        // An expired safety pass is never equivalent to a disabled pass.
+        // Drop any partial reports and promotions before rebuilding the whole result.
+        let mut duration = std::time::Duration::ZERO;
+        let check_budget = || {
+            if !timeout.is_zero() {
+                duration = elapsed();
+            }
+            (duration <= timeout).then_some(())
         };
+        let report = self.try_analyze_refs(&all_refs, check_budget);
+        let need_duration = timeout.is_zero() || report.is_none();
+        let mut result = report.unwrap_or_else(|| Self::fallback_all_tier0(all_refs));
+        if need_duration {
+            duration = elapsed();
+        }
+        result.ref_to_span = ref_to_span;
+        result.stats.functions_analyzed = 1;
+        result.stats.analysis_duration_us = duration.as_micros() as u64;
+        result
+    }
 
+    fn try_analyze_refs(
+        &self,
+        all_refs: &Set<RefId>,
+        mut check_budget: impl FnMut() -> Option<()>,
+    ) -> Option<TierAnalysisResult> {
         // Phase 2: Run escape analysis (with propagated max_iterations)
+        check_budget()?;
         let mut escape_config = EscapeAnalysisConfig::default();
         escape_config.max_iterations = self.config.max_iterations;
-        let mut escape_analyzer = EnhancedEscapeAnalyzer::new(self.cfg.clone());
+        let mut escape_analyzer = EnhancedEscapeAnalyzer::new(self.cfg);
         escape_analyzer.set_config(escape_config);
         escape_analyzer.analyze();
 
-        if timed_out(start, timeout) {
-            return self.fallback_all_tier0(all_refs, ref_to_span, start);
-        }
-
         // Phase 3: Run dominance analysis
-        let dominance_info = DominanceInfo::compute(&self.cfg);
-
-        if timed_out(start, timeout) {
-            return self.fallback_all_tier0(all_refs, ref_to_span, start);
-        }
+        check_budget()?;
+        let dominance_info = DominanceInfo::compute(self.cfg);
 
         // Phase 4: Compute async boundary info if needed
-        let async_info = if self.config.analyze_async_boundaries && !timed_out(start, timeout) {
+        let async_info = if self.config.analyze_async_boundaries {
+            check_budget()?;
             self.effect_info
                 .as_ref()
-                .map(|ei| crate::promotion_decision::AsyncBoundaryInfo::compute(&self.cfg, ei))
+                .map(|ei| crate::promotion_decision::AsyncBoundaryInfo::compute(self.cfg, ei))
         } else {
             None
         };
 
         // Phase 5: Compute exception path info if needed
-        let exception_info = if self.config.analyze_exception_paths && !timed_out(start, timeout) {
+        let exception_info = if self.config.analyze_exception_paths {
+            check_budget()?;
             Some(crate::promotion_decision::ExceptionPathInfo::compute(
-                &self.cfg,
+                self.cfg,
             ))
         } else {
             None
         };
 
         // Phase 6: Run ownership analysis (double-free, use-after-free detection)
-        let ownership_result =
-            if self.config.enable_ownership_analysis && !timed_out(start, timeout) {
-                let ownership_analyzer = OwnershipAnalyzer::new(self.cfg.clone());
-                Some(ownership_analyzer.analyze())
-            } else {
-                None
-            };
+        let ownership_result = if self.config.enable_ownership_analysis {
+            check_budget()?;
+            let ownership_analyzer = OwnershipAnalyzer::new(self.cfg);
+            Some(ownership_analyzer.analyze())
+        } else {
+            None
+        };
 
         // Phase 7: Run concurrency analysis (data race detection)
-        let concurrency_result =
-            if self.config.enable_concurrency_analysis && !timed_out(start, timeout) {
-                let concurrency_analyzer = ConcurrencyAnalyzer::new(self.cfg.clone());
-                Some(concurrency_analyzer.analyze())
-            } else {
-                None
-            };
+        let concurrency_result = if self.config.enable_concurrency_analysis {
+            check_budget()?;
+            let concurrency_analyzer = ConcurrencyAnalyzer::new(self.cfg);
+            Some(concurrency_analyzer.analyze())
+        } else {
+            None
+        };
 
         // Phase 8: Run lifetime analysis (borrow checking, with propagated max_iterations)
-        let lifetime_result = if self.config.enable_lifetime_analysis && !timed_out(start, timeout)
-        {
+        let lifetime_result = if self.config.enable_lifetime_analysis {
+            check_budget()?;
             let mut lt_config = crate::lifetime_analysis::LifetimeAnalysisConfig::default();
             lt_config.max_iterations = self.config.max_iterations;
-            let lifetime_analyzer = LifetimeAnalyzer::new(self.cfg.clone()).with_config(lt_config);
+            let lifetime_analyzer = LifetimeAnalyzer::new(self.cfg).with_config(lt_config);
             Some(lifetime_analyzer.analyze())
         } else {
             None
         };
 
         // Phase 9: Run NLL analysis (non-lexical lifetimes, with propagated max_iterations)
-        let nll_result = if self.config.enable_nll_analysis && !timed_out(start, timeout) {
+        let nll_result = if self.config.enable_nll_analysis {
+            check_budget()?;
             let mut nll_config = crate::nll_analysis::NllConfig::default();
             nll_config.max_iterations = self.config.max_iterations;
-            let nll_analyzer = NllAnalyzer::new(self.cfg.clone()).with_config(nll_config);
+            let nll_analyzer = NllAnalyzer::new(self.cfg).with_config(nll_config);
             Some(nll_analyzer.analyze())
         } else {
             None
         };
 
-        // Phase 10: Make tier decisions for each reference
-        for ref_id in all_refs {
+        // Phase 10: Bound clock reads to one per batch, then check the
+        // tail before publishing even a single promotion.
+        const DECISION_BATCH: usize = 64;
+        check_budget()?;
+        let mut decisions = Map::with_capacity(all_refs.len());
+        let mut stats = TierStatistics::new();
+        for (index, &ref_id) in all_refs.iter().enumerate() {
+            if index != 0 && index % DECISION_BATCH == 0 {
+                check_budget()?;
+            }
             let tier = self.decide_tier_enhanced(
                 ref_id,
                 &escape_analyzer,
@@ -509,46 +539,28 @@ impl TierAnalyzer {
             decisions.insert(ref_id, tier);
         }
 
-        stats.functions_analyzed = 1;
-        stats.analysis_duration_us = start.elapsed().as_micros() as u64;
-
-        TierAnalysisResult {
+        check_budget()?;
+        Some(TierAnalysisResult {
             decisions,
             stats,
-            ref_to_span,
+            ref_to_span: Map::new(),
             ownership: ownership_result,
             concurrency: concurrency_result,
             lifetime: lifetime_result,
             nll: nll_result,
-        }
+        })
     }
 
-    /// Fallback: assign all references to Tier 0 when analysis times out.
-    /// This is the safe default — Tier 0 has full CBGR runtime checks (~15ns).
-    fn fallback_all_tier0(
-        &self,
-        all_refs: Set<RefId>,
-        ref_to_span: Map<RefId, Span>,
-        start: std::time::Instant,
-    ) -> TierAnalysisResult {
-        let mut decisions = Map::new();
-        let mut stats = TierStatistics::new();
+    /// A timeout invalidates all decisions, including those in completed batches.
+    fn fallback_all_tier0(all_refs: Set<RefId>) -> TierAnalysisResult {
+        let mut result = TierAnalysisResult::empty();
+        result.decisions.reserve(all_refs.len());
         for ref_id in all_refs {
             let tier = ReferenceTier::tier0(Tier0Reason::AnalysisTimeout);
-            stats.record(&tier);
-            decisions.insert(ref_id, tier);
+            result.stats.record(&tier);
+            result.decisions.insert(ref_id, tier);
         }
-        stats.functions_analyzed = 1;
-        stats.analysis_duration_us = start.elapsed().as_micros() as u64;
-        TierAnalysisResult {
-            decisions,
-            stats,
-            ref_to_span,
-            ownership: None,
-            concurrency: None,
-            lifetime: None,
-            nll: None,
-        }
+        result
     }
 
     /// Collect all reference IDs from the CFG.
@@ -600,7 +612,7 @@ impl TierAnalyzer {
     fn decide_tier_enhanced(
         &self,
         ref_id: RefId,
-        escape_analyzer: &EnhancedEscapeAnalyzer,
+        escape_analyzer: &EnhancedEscapeAnalyzer<'_>,
         dominance_info: &DominanceInfo,
         async_info: Option<&crate::promotion_decision::AsyncBoundaryInfo>,
         exception_info: Option<&crate::promotion_decision::ExceptionPathInfo>,
@@ -791,7 +803,7 @@ impl TierAnalyzer {
 /// }
 /// ```
 pub fn analyze_tiers(cfg: &ControlFlowGraph) -> TierAnalysisResult {
-    TierAnalyzer::new(cfg.clone()).analyze()
+    TierAnalyzer::new(cfg).analyze()
 }
 
 /// Analyze with custom configuration.
@@ -799,12 +811,16 @@ pub fn analyze_tiers_with_config(
     cfg: &ControlFlowGraph,
     config: TierAnalysisConfig,
 ) -> TierAnalysisResult {
-    TierAnalyzer::with_config(cfg.clone(), config).analyze()
+    TierAnalyzer::with_config(cfg, config).analyze()
 }
 
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+#[path = "../tests/unit/borrowed_tier_graph.rs"]
+mod borrowed_tier_graph;
 
 #[cfg(test)]
 mod tests {

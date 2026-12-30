@@ -91,7 +91,7 @@ fn the_analysis_actually_sees_the_reference() {
     // is the shape of a working analysis AND of an analysis that never
     // received the reference at all, and those must not read alike.
     let r = RefId(1);
-    let result = LifetimeAnalyzer::new(two_block_cfg_defining_in_the_successor(r)).analyze();
+    let result = LifetimeAnalyzer::new(&two_block_cfg_defining_in_the_successor(r)).analyze();
 
     assert!(
         result.ref_lifetimes.contains_key(&r),
@@ -107,7 +107,7 @@ fn the_analysis_actually_sees_the_reference() {
 #[test]
 fn a_reference_defined_in_the_successor_is_not_dangling() {
     let r = RefId(1);
-    let result = LifetimeAnalyzer::new(two_block_cfg_defining_in_the_successor(r)).analyze();
+    let result = LifetimeAnalyzer::new(&two_block_cfg_defining_in_the_successor(r)).analyze();
 
     let dangling = result
         .violations

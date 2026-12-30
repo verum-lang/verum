@@ -40,7 +40,7 @@
 //! ```rust,ignore
 //! use verum_cbgr::promotion_decision::PromotionDecisionEngine;
 //!
-//! let mut engine = PromotionDecisionEngine::new(cfg);
+//! let mut engine = PromotionDecisionEngine::new(&cfg);
 //! engine.analyze_function(&function_ir);
 //!
 //! for ref_id in function.references() {
@@ -250,12 +250,12 @@ impl ExceptionPathInfo {
 /// The engine is single-threaded per function analysis. For parallel
 /// compilation, create one engine per function.
 #[derive(Debug)]
-pub struct PromotionDecisionEngine {
+pub struct PromotionDecisionEngine<'cfg> {
     /// Control flow graph
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
 
     /// Escape analyzer (Phase 2)
-    escape_analyzer: EnhancedEscapeAnalyzer,
+    escape_analyzer: EnhancedEscapeAnalyzer<'cfg>,
 
     /// Dominance information (Phase 3)
     dominance_info: DominanceInfo,
@@ -279,7 +279,7 @@ pub struct PromotionDecisionEngine {
     exception_paths: ExceptionPathInfo,
 }
 
-impl PromotionDecisionEngine {
+impl<'cfg> PromotionDecisionEngine<'cfg> {
     /// Create a new promotion decision engine for a function
     ///
     /// # Parameters
@@ -290,45 +290,22 @@ impl PromotionDecisionEngine {
     ///
     /// A new engine ready to analyze references
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
-        // Initialize Phase 2: Escape Analyzer
-        let escape_analyzer = EnhancedEscapeAnalyzer::new(cfg.clone());
-
-        // Initialize Phase 3: Dominance Analysis
-        let dominance_info = DominanceInfo::compute(&cfg);
-
-        // Initialize async boundary analysis (using default effect info)
-        let effect_info = EffectInfo::default();
-        let async_boundaries = AsyncBoundaryInfo::compute(&cfg, &effect_info);
-
-        // Initialize exception path analysis
-        let exception_paths = ExceptionPathInfo::compute(&cfg);
-
-        Self {
-            cfg,
-            escape_analyzer,
-            dominance_info,
-            reference_info: Map::new(),
-            decisions: Map::new(),
-            stats: PromotionDecisionStats::default(),
-            config: PromotionConfig::default(),
-            async_boundaries,
-            exception_paths,
-        }
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
+        Self::with_config(cfg, PromotionConfig::default())
     }
 
     /// Create engine with custom configuration
     #[must_use]
-    pub fn with_config(cfg: ControlFlowGraph, config: PromotionConfig) -> Self {
-        let escape_analyzer = EnhancedEscapeAnalyzer::new(cfg.clone());
-        let dominance_info = DominanceInfo::compute(&cfg);
+    pub fn with_config(cfg: &'cfg ControlFlowGraph, config: PromotionConfig) -> Self {
+        let escape_analyzer = EnhancedEscapeAnalyzer::new(cfg);
+        let dominance_info = DominanceInfo::compute(cfg);
 
         // Initialize async boundary analysis (using default effect info)
         let effect_info = EffectInfo::default();
-        let async_boundaries = AsyncBoundaryInfo::compute(&cfg, &effect_info);
+        let async_boundaries = AsyncBoundaryInfo::compute(cfg, &effect_info);
 
         // Initialize exception path analysis
-        let exception_paths = ExceptionPathInfo::compute(&cfg);
+        let exception_paths = ExceptionPathInfo::compute(cfg);
 
         Self {
             cfg,
@@ -703,7 +680,7 @@ impl PromotionDecisionEngine {
 
     /// Get escape analyzer (for debugging/analysis)
     #[must_use]
-    pub fn escape_analyzer(&self) -> &EnhancedEscapeAnalyzer {
+    pub fn escape_analyzer(&self) -> &EnhancedEscapeAnalyzer<'cfg> {
         &self.escape_analyzer
     }
 
@@ -980,12 +957,12 @@ impl CodegenDirective {
 
 /// Builder for `PromotionDecisionEngine`
 #[derive(Debug)]
-pub struct EngineBuilder {
-    cfg: Option<ControlFlowGraph>,
+pub struct EngineBuilder<'cfg> {
+    cfg: Option<&'cfg ControlFlowGraph>,
     config: PromotionConfig,
 }
 
-impl EngineBuilder {
+impl<'cfg> EngineBuilder<'cfg> {
     /// Create new builder
     #[must_use]
     pub fn new() -> Self {
@@ -997,7 +974,7 @@ impl EngineBuilder {
 
     /// Set the control flow graph
     #[must_use]
-    pub fn with_cfg(mut self, cfg: ControlFlowGraph) -> Self {
+    pub fn with_cfg(mut self, cfg: &'cfg ControlFlowGraph) -> Self {
         self.cfg = Some(cfg);
         self
     }
@@ -1029,13 +1006,13 @@ impl EngineBuilder {
     ///
     /// Panics if CFG is not set
     #[must_use]
-    pub fn build(self) -> PromotionDecisionEngine {
+    pub fn build(self) -> PromotionDecisionEngine<'cfg> {
         let cfg = self.cfg.expect("CFG must be set before building");
         PromotionDecisionEngine::with_config(cfg, self.config)
     }
 }
 
-impl Default for EngineBuilder {
+impl Default for EngineBuilder<'_> {
     fn default() -> Self {
         Self::new()
     }
@@ -1113,7 +1090,7 @@ mod tests {
     #[test]
     fn test_engine_creation() {
         let cfg = create_test_cfg();
-        let engine = PromotionDecisionEngine::new(cfg);
+        let engine = PromotionDecisionEngine::new(&cfg);
 
         // Initially no decisions made
         assert!(engine.decisions.is_empty());
@@ -1122,7 +1099,7 @@ mod tests {
     #[test]
     fn test_engine_analysis() {
         let cfg = create_test_cfg();
-        let mut engine = PromotionDecisionEngine::new(cfg);
+        let mut engine = PromotionDecisionEngine::new(&cfg);
 
         engine.analyze();
 
@@ -1202,7 +1179,7 @@ mod tests {
         cfg.add_block(middle_block);
         cfg.add_block(exit_block);
 
-        let mut engine = PromotionDecisionEngine::new(cfg);
+        let mut engine = PromotionDecisionEngine::new(&cfg);
         engine.analyze();
 
         // Local stack-allocated reference with dominated uses (not in exit) should be promoted
@@ -1218,7 +1195,7 @@ mod tests {
     #[test]
     fn test_config_disabled() {
         let cfg = create_test_cfg();
-        let mut engine = PromotionDecisionEngine::with_config(cfg, PromotionConfig::disabled());
+        let mut engine = PromotionDecisionEngine::with_config(&cfg, PromotionConfig::disabled());
 
         engine.analyze();
 
@@ -1297,15 +1274,16 @@ mod tests {
         // Before this wire-up the field was inert: both configs
         // produced identical output for any reference because the
         // gate never fired.
+        let cfg = create_heap_test_cfg();
         let mut engine_default = PromotionDecisionEngine::with_config(
-            create_heap_test_cfg(),
+            &cfg,
             PromotionConfig::default(),
         );
         engine_default.analyze();
         let conservative = engine_default.get_decision(RefId(1));
 
         let mut engine_aggressive = PromotionDecisionEngine::with_config(
-            create_heap_test_cfg(),
+            &cfg,
             PromotionConfig::aggressive(),
         );
         engine_aggressive.analyze();
@@ -1334,7 +1312,7 @@ mod tests {
     #[test]
     fn test_statistics() {
         let cfg = create_test_cfg();
-        let mut engine = PromotionDecisionEngine::new(cfg);
+        let mut engine = PromotionDecisionEngine::new(&cfg);
 
         engine.analyze();
 
@@ -1355,7 +1333,7 @@ mod tests {
     fn test_builder_pattern() {
         let cfg = create_test_cfg();
 
-        let engine = EngineBuilder::new().with_cfg(cfg).conservative().build();
+        let engine = EngineBuilder::new().with_cfg(&cfg).conservative().build();
 
         assert!(engine.config.extra_conservative);
     }
@@ -1363,7 +1341,7 @@ mod tests {
     #[test]
     fn test_report_generation() {
         let cfg = create_test_cfg();
-        let mut engine = PromotionDecisionEngine::new(cfg);
+        let mut engine = PromotionDecisionEngine::new(&cfg);
 
         engine.analyze();
 

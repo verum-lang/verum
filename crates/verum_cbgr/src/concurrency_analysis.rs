@@ -39,7 +39,7 @@
 //! ```rust,ignore
 //! use verum_cbgr::concurrency_analysis::ConcurrencyAnalyzer;
 //!
-//! let analyzer = ConcurrencyAnalyzer::new(cfg);
+//! let analyzer = ConcurrencyAnalyzer::new(&cfg);
 //! let result = analyzer.analyze();
 //!
 //! for race in &result.data_race_warnings {
@@ -588,9 +588,9 @@ pub struct ConcurrencyStats {
 // ============================================================================
 
 /// Analyzer for concurrency issues.
-pub struct ConcurrencyAnalyzer {
+pub struct ConcurrencyAnalyzer<'cfg> {
     /// Control flow graph.
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
     /// Memory accesses.
     accesses: List<MemoryAccess>,
     /// Sync operations.
@@ -636,10 +636,10 @@ impl Default for ConcurrencyAnalysisConfig {
     }
 }
 
-impl ConcurrencyAnalyzer {
+impl<'cfg> ConcurrencyAnalyzer<'cfg> {
     /// Create new concurrency analyzer.
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         let mut threads = Set::new();
         threads.insert(ThreadId::MAIN);
 
@@ -1059,7 +1059,7 @@ mod tests {
     #[test]
     fn test_concurrency_analyzer_creation() {
         let cfg = create_test_cfg();
-        let analyzer = ConcurrencyAnalyzer::new(cfg);
+        let analyzer = ConcurrencyAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         assert!(!result.has_issues());
@@ -1186,7 +1186,7 @@ mod tests {
             .push(crate::analysis::DefSite::new(exit, RefId(12), true));
         cfg.add_block(exit_block);
 
-        let mut analyzer = ConcurrencyAnalyzer::new(cfg);
+        let mut analyzer = ConcurrencyAnalyzer::new(&cfg);
         analyzer.config.max_accesses = 2;
         let result = analyzer.analyze();
         assert_eq!(

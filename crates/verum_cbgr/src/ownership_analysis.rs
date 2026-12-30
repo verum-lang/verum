@@ -35,7 +35,7 @@
 //! ```rust,ignore
 //! use verum_cbgr::ownership_analysis::OwnershipAnalyzer;
 //!
-//! let analyzer = OwnershipAnalyzer::new(cfg);
+//! let analyzer = OwnershipAnalyzer::new(&cfg);
 //! let result = analyzer.analyze();
 //!
 //! for warning in &result.double_free_warnings {
@@ -599,9 +599,9 @@ pub struct OwnershipStats {
 // ============================================================================
 
 /// Analyzer for ownership tracking and memory safety detection.
-pub struct OwnershipAnalyzer {
+pub struct OwnershipAnalyzer<'cfg> {
     /// Control flow graph being analyzed.
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
     /// Current allocations state.
     allocations: Map<AllocId, AllocationInfo>,
     /// Allocation counter for ID generation.
@@ -643,10 +643,10 @@ impl Default for OwnershipAnalysisConfig {
     }
 }
 
-impl OwnershipAnalyzer {
+impl<'cfg> OwnershipAnalyzer<'cfg> {
     /// Create new ownership analyzer.
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         Self {
             cfg,
             allocations: Map::new(),
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn test_ownership_analyzer_creation() {
         let cfg = create_test_cfg();
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Analysis completed successfully - result is valid
@@ -1084,7 +1084,7 @@ mod tests {
                 .push(DefSite::new(BlockId(i), RefId(i as u64 + 100), false));
             cfg.add_block(b);
         }
-        let analyzer = OwnershipAnalyzer::new(cfg).with_config(OwnershipAnalysisConfig {
+        let analyzer = OwnershipAnalyzer::new(&cfg).with_config(OwnershipAnalysisConfig {
             track_stack: false,
             track_temporaries: false,
             detect_leaks: false,

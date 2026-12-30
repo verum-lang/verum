@@ -37,9 +37,9 @@ use verum_common::{Map, Maybe, Text};
 /// This component consults escape analysis results during code generation
 /// to eliminate unnecessary CBGR checks.
 #[derive(Debug)]
-pub struct EscapeAwareCodegen {
+pub struct EscapeAwareCodegen<'cfg> {
     /// Escape analyzer with analysis results
-    analyzer: Maybe<EnhancedEscapeAnalyzer>,
+    analyzer: Maybe<EnhancedEscapeAnalyzer<'cfg>>,
 
     /// Optimization decisions cache
     optimization_cache: Map<RefId, OptimizationDecision>,
@@ -126,7 +126,7 @@ impl CodegenOptimizationStats {
     }
 }
 
-impl EscapeAwareCodegen {
+impl<'cfg> EscapeAwareCodegen<'cfg> {
     /// Create new escape-aware codegen
     #[must_use]
     pub fn new() -> Self {
@@ -139,7 +139,7 @@ impl EscapeAwareCodegen {
 
     /// Create with escape analyzer
     #[must_use]
-    pub fn with_analyzer(analyzer: EnhancedEscapeAnalyzer) -> Self {
+    pub fn with_analyzer(analyzer: EnhancedEscapeAnalyzer<'cfg>) -> Self {
         Self {
             analyzer: Maybe::Some(analyzer),
             optimization_cache: Map::new(),
@@ -148,7 +148,7 @@ impl EscapeAwareCodegen {
     }
 
     /// Set escape analyzer
-    pub fn set_analyzer(&mut self, analyzer: EnhancedEscapeAnalyzer) {
+    pub fn set_analyzer(&mut self, analyzer: EnhancedEscapeAnalyzer<'cfg>) {
         self.analyzer = Maybe::Some(analyzer);
         self.optimization_cache.clear();
     }
@@ -284,7 +284,7 @@ impl EscapeAwareCodegen {
     }
 }
 
-impl Default for EscapeAwareCodegen {
+impl Default for EscapeAwareCodegen<'_> {
     fn default() -> Self {
         Self::new()
     }
@@ -310,7 +310,7 @@ pub mod llvm_helpers {
     ///  // Escapes: Full CBGR check (~15ns)
     ///  return emit_cbgr_deref(ref_id)
     /// ```
-    pub fn should_emit_cbgr_check(codegen: &mut EscapeAwareCodegen, reference: RefId) -> bool {
+    pub fn should_emit_cbgr_check(codegen: &mut EscapeAwareCodegen<'_>, reference: RefId) -> bool {
         !codegen.can_skip_cbgr_check(reference)
     }
 
@@ -318,7 +318,7 @@ pub mod llvm_helpers {
     ///
     /// This can be used to add optimization metadata to LLVM IR for
     /// better debugging and profiling.
-    pub fn get_llvm_annotation(codegen: &mut EscapeAwareCodegen, reference: RefId) -> Text {
+    pub fn get_llvm_annotation(codegen: &mut EscapeAwareCodegen<'_>, reference: RefId) -> Text {
         let decision = codegen.get_optimization_decision(reference);
 
         match decision {
@@ -342,7 +342,7 @@ mod tests {
     use crate::escape_analysis::EnhancedEscapeAnalyzer;
     use verum_common::{List, Set};
 
-    fn create_test_analyzer_with_no_escape_ref(ref_id: RefId) -> EnhancedEscapeAnalyzer {
+    fn graph_with_no_escape_ref(ref_id: RefId) -> ControlFlowGraph {
         let entry = BlockId(0);
         let exit = BlockId(1);
 
@@ -387,16 +387,20 @@ mod tests {
         cfg.add_block(entry_block);
         cfg.add_block(exit_block);
 
+        cfg
+    }
+
+    fn analyzed(cfg: &ControlFlowGraph) -> EnhancedEscapeAnalyzer<'_> {
         let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
         analyzer.analyze();
-
         analyzer
     }
 
     #[test]
     fn test_skip_cbgr_check_for_no_escape() {
         let ref_id = RefId(1);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 
@@ -427,7 +431,8 @@ mod tests {
     #[test]
     fn test_optimization_stats() {
         let ref_id = RefId(3);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 
@@ -446,7 +451,8 @@ mod tests {
     #[test]
     fn test_ide_hints() {
         let ref_id = RefId(4);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 
@@ -458,7 +464,8 @@ mod tests {
     #[test]
     fn test_optimization_report() {
         let ref_id = RefId(5);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 
@@ -473,7 +480,8 @@ mod tests {
     #[test]
     fn test_llvm_helpers() {
         let ref_id = RefId(6);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 
@@ -488,7 +496,8 @@ mod tests {
     #[test]
     fn test_decision_caching() {
         let ref_id = RefId(7);
-        let analyzer = create_test_analyzer_with_no_escape_ref(ref_id);
+        let cfg = graph_with_no_escape_ref(ref_id);
+        let analyzer = analyzed(&cfg);
 
         let mut codegen = EscapeAwareCodegen::with_analyzer(analyzer);
 

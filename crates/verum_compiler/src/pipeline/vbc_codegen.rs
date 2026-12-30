@@ -28,7 +28,7 @@ use tracing::debug;
 
 use verum_ast::Module;
 use verum_common::{List, Map, Maybe, Text};
-use verum_vbc::codegen::{CodegenConfig, TierContext, VbcCodegen};
+use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
 use verum_vbc::module::VbcModule;
 
 use super::{CompilationPipeline, compile_orchestration::CheckedSiblings};
@@ -493,61 +493,13 @@ impl<'s> CompilationPipeline<'s> {
             seed_reexport_type_aliases_from_index(&mut codegen, metadata);
         }
 
-        // Run CBGR tier analysis: escape analysis → tier determination
-        // → RefChecked/RefUnsafe emission. Promotes non-escaping refs
-        // from Tier 0 (~15ns) to Tier 1 (0ns).
-        //
-
-        // #118 — correctness fix + parallelisation.
-        //
-
-        // Pre-fix the merge loop iterated `0..func_tc.decision_count()`
-        // and constructed `ExprId(i)` for `i in 0..N`, but
-        // `from_analysis_result` populates decisions with span-encoded
-        // `ExprId(start<<32|end)` keys. The `get_tier(ExprId(i))`
-        // lookup always missed and the merge silently inserted only
-        // `default_tier` (Tier0). CBGR tier promotion was therefore
-        // NEVER applied to user code — every reference got Tier 0
-        // CBGR overhead at runtime, defeating the language's headline
-        // memory-safety/perf trade-off. Now we use the canonical
-        // `iter_decisions()` API so real ExprId-keyed promotions reach
-        // codegen. Per-function analyses also fan out via rayon —
-        // each `TierAnalyzer` is independent, results merge into the
-        // module-level `TierContext` under a single Mutex held only
-        // for the per-function append (microsecond-scale).
+        // Keep the interpreter's minimal policy and serial opt-out.
         let tier_start = std::time::Instant::now();
-        let tier_context = {
-            use crate::phases::cfg_constructor::CfgConstructor;
-            use verum_cbgr::tier_analysis::TierAnalyzer;
-            let module_cfg = CfgConstructor::from_module(module);
-            let parallel_tier = std::env::var("VERUM_NO_PARALLEL_TIER").is_err();
-
-            let aggregate = std::sync::Mutex::new(TierContext::new());
-            let analyse_one = |func_cfg: &crate::phases::cfg_constructor::FunctionCfg| {
-                let analyzer = TierAnalyzer::with_config(
-                    func_cfg.cfg.clone(),
-                    verum_cbgr::tier_analysis::TierAnalysisConfig::minimal(),
-                );
-                let analysis_result = analyzer.analyze();
-                let func_tc = TierContext::from_analysis_result(&analysis_result);
-                let mut g = aggregate.lock().unwrap();
-                g.merge_from(&func_tc);
-            };
-
-            if parallel_tier && module_cfg.functions.len() > 1 {
-                use rayon::prelude::*;
-                let cfgs: Vec<_> = module_cfg.functions.values().collect();
-                cfgs.par_iter().for_each(|func_cfg| analyse_one(func_cfg));
-            } else {
-                for (_func_id, func_cfg) in module_cfg.functions.iter() {
-                    analyse_one(func_cfg);
-                }
-            }
-
-            let mut tc = aggregate.into_inner().unwrap();
-            tc.enabled = true;
-            tc
-        };
+        let tier_context = crate::phases::vbc_codegen::analyze_module_tiers(
+            crate::phases::cfg_constructor::CfgConstructor::from_module(module),
+            &verum_cbgr::tier_analysis::TierAnalysisConfig::minimal(),
+            std::env::var("VERUM_NO_PARALLEL_TIER").is_err(),
+        );
         codegen.set_tier_context(tier_context);
         debug!(
             "tier analysis in compile_ast_to_vbc took {:.2}s",

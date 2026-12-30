@@ -1334,6 +1334,44 @@ pub struct CodegenStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExprId(pub u64);
 
+/// A promotion is valid only when every observation of the key agrees.
+/// Keeping the reason here prevents it from surviving a replaced decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TierDecision {
+    tier: CbgrTier,
+    reason: Maybe<Tier0Reason>,
+}
+
+impl TierDecision {
+    fn new(tier: CbgrTier, reason: Maybe<Tier0Reason>) -> Self {
+        Self {
+            tier,
+            reason: if tier == CbgrTier::Tier0 {
+                reason
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Commutative, associative and idempotent for both reference and function merges.
+    fn merge(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        // A clash between promotions supplies no analysis reason. This lets
+        // a real refusal survive even when the two promotions merged first.
+        let reason = match (self.reason, other.reason) {
+            (Some(_), Some(_)) => Some(Tier0Reason::Conservative),
+            (a, b) => a.or(b),
+        };
+        Self {
+            tier: CbgrTier::Tier0,
+            reason,
+        }
+    }
+}
+
 /// CBGR tier context for code generation.
 ///
 /// Holds tier decisions from escape analysis that determine how
@@ -1343,13 +1381,7 @@ pub struct ExprId(pub u64);
 /// enabling better diagnostics and error messages.
 #[derive(Debug, Clone, Default)]
 pub struct TierContext {
-    /// Tier decisions from escape analysis.
-    /// Maps expression IDs to their determined tiers.
-    decisions: Map<ExprId, CbgrTier>,
-
-    /// Tier0 reasons for expressions that couldn't be promoted.
-    /// Only populated for expressions at Tier 0.
-    tier0_reasons: Map<ExprId, Tier0Reason>,
+    decisions: Map<ExprId, TierDecision>,
 
     /// Default tier when no decision is available.
     /// Tier0 is conservative (always safe).
@@ -1367,24 +1399,12 @@ pub struct TierContext {
 impl TierContext {
     /// Create a new tier context with defaults.
     pub fn new() -> Self {
-        Self {
-            decisions: Map::new(),
-            tier0_reasons: Map::new(),
-            default_tier: CbgrTier::Tier0,
-            enabled: false,
-            in_unsafe: false,
-        }
+        Self::default()
     }
 
     /// Create an enabled tier context with decisions.
     pub fn with_decisions(decisions: Map<ExprId, CbgrTier>) -> Self {
-        Self {
-            decisions,
-            tier0_reasons: Map::new(),
-            default_tier: CbgrTier::Tier0,
-            enabled: true,
-            in_unsafe: false,
-        }
+        Self::with_decisions_and_reasons(decisions, Map::new())
     }
 
     /// Create an enabled tier context with decisions and reasons.
@@ -1393,11 +1413,15 @@ impl TierContext {
         tier0_reasons: Map<ExprId, Tier0Reason>,
     ) -> Self {
         Self {
-            decisions,
-            tier0_reasons,
-            default_tier: CbgrTier::Tier0,
+            decisions: decisions
+                .into_iter()
+                .map(|(id, tier)| {
+                    let reason = tier0_reasons.get(&id).copied();
+                    (id, TierDecision::new(tier, reason))
+                })
+                .collect(),
             enabled: true,
-            in_unsafe: false,
+            ..Self::new()
         }
     }
 
@@ -1411,8 +1435,7 @@ impl TierContext {
         }
         self.decisions
             .get(&expr_id)
-            .copied()
-            .unwrap_or(self.default_tier)
+            .map_or(self.default_tier, |decision| decision.tier)
     }
 
     /// Get tier for an expression with span information.
@@ -1425,7 +1448,7 @@ impl TierContext {
 
     /// Set tier decision for an expression.
     pub fn set_tier(&mut self, expr_id: ExprId, tier: CbgrTier) {
-        self.decisions.insert(expr_id, tier);
+        self.set_tier_with_reason(expr_id, tier, None);
     }
 
     /// Set tier decision with reason for an expression.
@@ -1438,12 +1461,8 @@ impl TierContext {
         tier: CbgrTier,
         reason: Option<Tier0Reason>,
     ) {
-        self.decisions.insert(expr_id, tier);
-        if tier == CbgrTier::Tier0
-            && let Some(r) = reason
-        {
-            self.tier0_reasons.insert(expr_id, r);
-        }
+        self.decisions
+            .insert(expr_id, TierDecision::new(tier, reason));
     }
 
     /// Get the Tier0Reason for an expression, if available.
@@ -1451,7 +1470,7 @@ impl TierContext {
     /// Returns `Some(reason)` if the expression is at Tier 0 and a reason
     /// was recorded, `None` otherwise.
     pub fn get_tier0_reason(&self, expr_id: ExprId) -> Option<Tier0Reason> {
-        self.tier0_reasons.get(&expr_id).copied()
+        self.decisions.get(&expr_id)?.reason
     }
 
     /// Get a diagnostic message explaining why an expression is at Tier 0.
@@ -1488,42 +1507,32 @@ impl TierContext {
 
     /// Iterate over all `(ExprId, CbgrTier)` decisions.
     ///
-    /// Used by per-function tier-analysis aggregators in the
-    /// compiler pipeline that need to merge multiple per-function
-    /// `TierContext`s into a module-level one. Pre-#118 the
-    /// pipeline iterated `0..decision_count()` and constructed
-    /// `ExprId(i)` for `i in 0..N` — but `from_analysis_result`
-    /// populates decisions with span-encoded `ExprId(start<<32|end)`
-    /// values, so the `0..N` lookup always missed and the merge
-    /// silently inserted only `default_tier` (Tier0). CBGR tier
-    /// promotion (~15ns → 0ns) was never applied to user code.
-    /// Exposing the canonical iterator makes the correct merge a
-    /// one-liner: `for (id, t) in src.iter_decisions() { dst.set_tier(id, t); }`.
+    /// Keys are packed spans or fallback identifiers, not dense indices.
+    /// Use `merge_from` to combine observations and preserve diagnostics.
     pub fn iter_decisions(&self) -> impl Iterator<Item = (ExprId, CbgrTier)> + '_ {
-        self.decisions.iter().map(|(k, v)| (*k, *v))
+        self.decisions
+            .iter()
+            .map(|(id, decision)| (*id, decision.tier))
     }
 
-    /// Iterate over all `(ExprId, Tier0Reason)` entries — the
-    /// companion of `iter_decisions` for the per-function aggregator
-    /// when it wants to preserve diagnostic provenance for refs that
-    /// stayed at Tier 0 (e.g., escape-via-return).
+    /// Iterate over the reasons attached to runtime checks.
     pub fn iter_tier0_reasons(&self) -> impl Iterator<Item = (ExprId, Tier0Reason)> + '_ {
-        self.tier0_reasons.iter().map(|(k, v)| (*k, *v))
+        self.decisions
+            .iter()
+            .filter_map(|(id, decision)| decision.reason.map(|reason| (*id, reason)))
     }
 
-    /// Merge another tier context's decisions into this one.
-    ///
-    /// Conflict policy: later wins (last-write semantics inside the
-    /// `Map::insert`). In practice the per-function aggregator
-    /// produces disjoint key sets — every function's expressions
-    /// have distinct (start,end) spans within a module — so this
-    /// behaves like a disjoint union for the canonical caller.
+    fn observe(&mut self, id: ExprId, decision: TierDecision) {
+        self.decisions
+            .entry(id)
+            .and_modify(|current| *current = current.merge(decision))
+            .or_insert(decision);
+    }
+
+    /// Merge observations across functions, retaining checks on disagreement.
     pub fn merge_from(&mut self, other: &TierContext) {
-        for (id, t) in other.iter_decisions() {
-            self.decisions.insert(id, t);
-        }
-        for (id, r) in other.iter_tier0_reasons() {
-            self.tier0_reasons.insert(id, r);
+        for (&id, &decision) in &other.decisions {
+            self.observe(id, decision);
         }
     }
 
@@ -1614,9 +1623,7 @@ impl TierContext {
 
     /// Create from TierAnalysisResult (bridge to verum_cbgr).
     ///
-    /// Converts RefId-keyed tier decisions from escape analysis
-    /// to ExprId-keyed decisions for codegen. The RefId is used
-    /// directly as the ExprId since they're both u64 identifiers.
+    /// Convert analysis references to the packed spans used by codegen.
     ///
     /// # Example
     ///
@@ -1629,75 +1636,41 @@ impl TierContext {
     /// codegen.set_tier_context(tier_context);
     /// ```
     ///
-    /// # ExprId/RefId Unification
-    ///
-    /// This method handles the ExprId/RefId mismatch between the CBGR tier analyzer
-    /// (which uses RefId) and VBC codegen (which uses span-based ExprId):
-    /// - If span information is available in TierAnalysisResult, we use span-based ExprId
-    ///  (encoded as `(start << 32) | end`) to match VBC codegen's span-based lookup.
-    /// - If no span info is available, we fall back to using RefId directly as ExprId.
-    ///
-    /// The span-based approach is preferred because VBC codegen creates ExprId from
-    /// expression spans, and this ensures tier decisions are correctly looked up.
+    /// Without a span, retain the raw RefId key for diagnostics. A raw key
+    /// can alias any packed source range (e.g. 7 and 0..7), so it cannot
+    /// justify a promotion even if no other reference has that key.
     pub fn from_analysis_result(result: &verum_cbgr::tier_analysis::TierAnalysisResult) -> Self {
+        let mut context = Self::new();
+        context.enabled = true;
+        context.merge_analysis_result(result);
+        context
+    }
+
+    /// Fold a function's decisions directly into the module. An observed
+    /// key can only keep or lose its promotion, independent of function order.
+    pub fn merge_analysis_result(&mut self, result: &verum_cbgr::tier_analysis::TierAnalysisResult) {
         use verum_cbgr::tier_types::CbgrTier as AnalysisTier;
 
-        let mut decisions = Map::new();
-
-        // ARCH-P2: result.decisions is a HashMap; two RefIds collapsing
-        // to one span-derived ExprId made the surviving tier last-wins in
-        // hash order. Sorted RefId walk → deterministic collision winner
-        // (highest RefId, stable across bakes).
-        let mut ordered: Vec<_> = result.decisions.iter().collect();
-        ordered.sort_by_key(|(rid, _)| rid.0);
-
-        for (ref_id, tier) in ordered {
-            // Convert from verum_cbgr::tier_types::CbgrTier to verum_vbc::types::CbgrTier
-            let vbc_tier = match tier.to_vbc_tier() {
-                AnalysisTier::Tier0 => CbgrTier::Tier0,
-                AnalysisTier::Tier1 => CbgrTier::Tier1,
-                AnalysisTier::Tier2 => CbgrTier::Tier2,
-            };
-
-            // Prefer span-based ExprId when available (matches VBC codegen's lookup)
-            // Span-based ExprId preferred: matches VBC codegen's span-based lookup scheme
-            let expr_id = if let Some((start, end)) = result.get_span(*ref_id) {
-                // Create span-based ExprId: (start << 32) | end
-                // This matches how VBC codegen creates ExprId in expressions.rs
-                ExprId(((start as u64) << 32) | (end as u64))
-            } else {
-                // Fallback: use RefId directly when no span available
-                ExprId(ref_id.0)
-            };
-
-            decisions.insert(expr_id, vbc_tier);
-        }
-
-        // Extract Tier0 reasons from the analysis result (same sorted
-        // walk as `decisions` above — one collision discipline).
-        let mut tier0_reasons = Map::new();
-        let mut ordered_reasons: Vec<_> = result.decisions.iter().collect();
-        ordered_reasons.sort_by_key(|(rid, _)| rid.0);
-        for (ref_id, tier) in ordered_reasons {
-            if let Some(reason) = tier.reason() {
-                let expr_id = if let Some((start, end)) = result.get_span(*ref_id) {
-                    ExprId(((start as u64) << 32) | (end as u64))
-                } else {
-                    ExprId(ref_id.0)
+        self.decisions.reserve(result.decisions.len());
+        for (&ref_id, tier) in &result.decisions {
+            let (id, level) = if let Some((start, end)) = result.get_span(ref_id) {
+                let level = match tier.to_vbc_tier() {
+                    AnalysisTier::Tier0 => CbgrTier::Tier0,
+                    AnalysisTier::Tier1 => CbgrTier::Tier1,
+                    AnalysisTier::Tier2 => CbgrTier::Tier2,
                 };
-                tier0_reasons.insert(expr_id, *reason);
-            }
-        }
-
-        Self {
-            decisions,
-            tier0_reasons,
-            default_tier: CbgrTier::Tier0,
-            enabled: true,
-            in_unsafe: false, // Set by codegen when entering unsafe blocks
+                (ExprId((u64::from(start) << 32) | u64::from(end)), level)
+            } else {
+                (ExprId(ref_id.0), CbgrTier::Tier0)
+            };
+            self.observe(id, TierDecision::new(level, tier.reason().copied()));
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/codegen/tier_collision.rs"]
+mod tier_collision;
 
 impl Default for CodegenContext {
     fn default() -> Self {

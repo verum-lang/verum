@@ -409,9 +409,9 @@ pub struct SourceLocation {
 /// └─────────────────────────────────────┘
 /// ```
 #[derive(Debug)]
-pub struct EnhancedEscapeAnalyzer {
+pub struct EnhancedEscapeAnalyzer<'cfg> {
     /// Control flow graph
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
 
     /// SSA representation (if available)
     ssa: Maybe<SsaFunction>,
@@ -537,10 +537,10 @@ impl fmt::Display for EscapeAnalysisStats {
     }
 }
 
-impl EnhancedEscapeAnalyzer {
+impl<'cfg> EnhancedEscapeAnalyzer<'cfg> {
     /// Create new enhanced escape analyzer
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         Self {
             cfg,
             ssa: Maybe::None,
@@ -554,7 +554,7 @@ impl EnhancedEscapeAnalyzer {
 
     /// Create analyzer with SSA for precise analysis
     #[must_use]
-    pub fn with_ssa(cfg: ControlFlowGraph, ssa: SsaFunction) -> Self {
+    pub fn with_ssa(cfg: &'cfg ControlFlowGraph, ssa: SsaFunction) -> Self {
         Self {
             cfg,
             ssa: Maybe::Some(ssa),
@@ -568,7 +568,7 @@ impl EnhancedEscapeAnalyzer {
 
     /// Create analyzer with call graph for interprocedural analysis
     #[must_use]
-    pub fn with_call_graph(cfg: ControlFlowGraph, call_graph: CallGraph) -> Self {
+    pub fn with_call_graph(cfg: &'cfg ControlFlowGraph, call_graph: CallGraph) -> Self {
         Self {
             cfg,
             ssa: Maybe::None,
@@ -723,24 +723,17 @@ impl EnhancedEscapeAnalyzer {
             }
             visited.insert(block_id);
 
-            // Get block and clone necessary data to avoid borrow conflicts
-            let (definitions, uses, successors) = match self.cfg.blocks.get(&block_id) {
-                Maybe::Some(b) => (b.definitions.clone(), b.uses.clone(), b.successors.clone()),
-                Maybe::None => continue,
+            // The immutable graph outlives the pass, including mutations of its state.
+            let Some(block) = self.cfg.blocks.get(&block_id) else {
+                continue;
             };
-
-            // Process definitions in this block
-            for def in &definitions {
+            for def in &block.definitions {
                 self.process_definition(def, block_id);
             }
-
-            // Process uses in this block
-            for use_site in &uses {
+            for use_site in &block.uses {
                 self.process_use(use_site, block_id);
             }
-
-            // Add successors to worklist
-            for &succ_id in &successors {
+            for &succ_id in &block.successors {
                 if !visited.contains(&succ_id) {
                     worklist.push(succ_id);
                 }

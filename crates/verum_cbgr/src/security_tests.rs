@@ -138,7 +138,7 @@ mod tests {
     fn test_uaf_basic_scenario() {
         // Scenario: allocate, free, use
         let cfg = create_linear_cfg(3);
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Should detect use-after-free in a proper scenario
@@ -194,7 +194,7 @@ mod tests {
             });
         }
 
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Analysis should track both refs
@@ -205,7 +205,7 @@ mod tests {
     fn test_uaf_in_loop() {
         // Allocate outside loop, free inside loop conditionally
         let cfg = create_loop_cfg();
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Loop structures are handled - analysis completes without panic
@@ -216,7 +216,7 @@ mod tests {
     fn test_uaf_through_return() {
         // Return reference to stack-allocated data
         let cfg = create_linear_cfg(2);
-        let analyzer = LifetimeAnalyzer::new(cfg);
+        let analyzer = LifetimeAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Should detect dangling reference on return
@@ -232,7 +232,7 @@ mod tests {
     fn test_double_free_basic() {
         // allocate, free, free
         let cfg = create_linear_cfg(3);
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Double-free detection is enabled
@@ -243,7 +243,7 @@ mod tests {
     fn test_double_free_through_branches() {
         // Free in both branches then again after merge
         let cfg = create_branching_cfg();
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Branch structures handled - analysis completes without panic
@@ -254,7 +254,7 @@ mod tests {
     fn test_double_free_conditional() {
         // Free only in one branch, free unconditionally after
         let cfg = create_branching_cfg();
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Conditional paths tracked
@@ -269,7 +269,7 @@ mod tests {
     fn test_data_race_basic_write_write() {
         // Two threads writing to same location
         let cfg = create_linear_cfg(2);
-        let analyzer = ConcurrencyAnalyzer::new(cfg);
+        let analyzer = ConcurrencyAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Single-threaded CFG shouldn't have races
@@ -435,7 +435,7 @@ mod tests {
     fn test_nll_borrow_ends_at_last_use() {
         // NLL: borrow should end at last use, not scope end
         let cfg = create_linear_cfg(4);
-        let analyzer = NllAnalyzer::new(cfg);
+        let analyzer = NllAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // NLL analysis completes without errors on empty CFG
@@ -637,7 +637,7 @@ mod tests {
     fn test_stress_large_cfg() {
         // Large CFG with many blocks
         let cfg = create_linear_cfg(1000);
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Analysis completes on large CFG without panic
@@ -660,7 +660,7 @@ mod tests {
             }
         }
 
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         assert!(result.allocations.len() >= 1000);
@@ -699,7 +699,7 @@ mod tests {
             cfg.add_block(block);
         }
 
-        let analyzer = NllAnalyzer::new(cfg);
+        let analyzer = NllAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Should handle deep nesting
@@ -715,7 +715,7 @@ mod tests {
         // Iterator invalidation: modifying collection while iterating
         // This is a classic bug pattern that should be detected
         let cfg = create_linear_cfg(3);
-        let analyzer = OwnershipAnalyzer::new(cfg);
+        let analyzer = OwnershipAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Structure is valid - analysis completes
@@ -726,7 +726,7 @@ mod tests {
     fn test_regression_closure_capture() {
         // Closures capturing references incorrectly
         let cfg = create_linear_cfg(2);
-        let analyzer = LifetimeAnalyzer::new(cfg);
+        let analyzer = LifetimeAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // Lifetime analysis handles closures
@@ -737,7 +737,7 @@ mod tests {
     fn test_regression_self_referential() {
         // Self-referential structures
         let cfg = create_linear_cfg(2);
-        let analyzer = NllAnalyzer::new(cfg);
+        let analyzer = NllAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         // NLL should not crash on self-referential patterns

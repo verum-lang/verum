@@ -141,7 +141,7 @@ impl CbgrOptimizationPass {
             max_iterations: 1000,
             timeout_ms: 5000,
         };
-        let analyzer = TierAnalyzer::with_config(cfg, tier_config);
+        let analyzer = TierAnalyzer::with_config(&cfg, tier_config);
 
         // Run tier analysis
         let result = analyzer.analyze();

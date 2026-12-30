@@ -687,9 +687,9 @@ pub struct NllStats {
 // ============================================================================
 
 /// NLL borrow checker analyzer.
-pub struct NllAnalyzer {
+pub struct NllAnalyzer<'cfg> {
     /// Control flow graph.
-    cfg: ControlFlowGraph,
+    cfg: &'cfg ControlFlowGraph,
     /// Configuration.
     config: NllConfig,
     /// Regions.
@@ -728,10 +728,10 @@ impl Default for NllConfig {
     }
 }
 
-impl NllAnalyzer {
+impl<'cfg> NllAnalyzer<'cfg> {
     /// Create new NLL analyzer.
     #[must_use]
-    pub fn new(cfg: ControlFlowGraph) -> Self {
+    pub fn new(cfg: &'cfg ControlFlowGraph) -> Self {
         let mut regions = Map::new();
         regions.insert(
             NllRegionId::STATIC,
@@ -1302,7 +1302,7 @@ mod tests {
     #[test]
     fn test_nll_analyzer_creation() {
         let cfg = create_test_cfg();
-        let analyzer = NllAnalyzer::new(cfg);
+        let analyzer = NllAnalyzer::new(&cfg);
         let result = analyzer.analyze();
 
         assert!(!result.has_violations());
@@ -1318,7 +1318,7 @@ mod tests {
             for &polonius in &[true, false] {
                 for &verbose in &[true, false] {
                     let cfg = create_test_cfg();
-                    let analyzer = NllAnalyzer::new(cfg).with_config(NllConfig {
+                    let analyzer = NllAnalyzer::new(&cfg).with_config(NllConfig {
                         two_phase_borrows: two_phase,
                         polonius_mode: polonius,
                         max_iterations: 100,

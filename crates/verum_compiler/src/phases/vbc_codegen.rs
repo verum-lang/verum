@@ -36,11 +36,12 @@
 
 use std::time::{Duration, Instant};
 
+use super::cfg_constructor::{CfgConstructor, ModuleCfg};
 use super::{
     CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput, VbcModuleData, VbcTierStats,
 };
 use verum_ast::Module;
-use verum_cbgr::tier_analysis::TierAnalysisConfig;
+use verum_cbgr::tier_analysis::{TierAnalysisConfig, TierAnalyzer};
 use verum_common::{List, Text};
 use verum_diagnostics::Diagnostic;
 use verum_vbc::codegen::{CodegenConfig, TierContext, VbcCodegen};
@@ -113,7 +114,11 @@ impl VbcCodegenPhase {
     fn compile_module(&mut self, module: &Module) -> Result<VbcModuleData, List<Diagnostic>> {
         // Step 1: Build CFG for tier analysis
         let tier_start = Instant::now();
-        let tier_context = self.run_tier_analysis(module)?;
+        let tier_context = analyze_module_tiers(
+            CfgConstructor::from_module(module),
+            &self.tier_config,
+            false,
+        );
         self.metrics.tier_analysis_time += tier_start.elapsed();
 
         // Step 2: Run VBC codegen with tier context
@@ -166,72 +171,61 @@ impl VbcCodegenPhase {
             tier_stats,
         })
     }
-
-    /// Runs tier analysis on a module and returns TierContext.
-    ///
-    /// This method:
-    /// 1. Builds CFGs from all functions in the module using CfgConstructor
-    /// 2. Runs TierAnalyzer on each CFG to determine reference tiers
-    /// 3. Aggregates results into a TierContext for VBC codegen
-    ///
-    /// The tier decisions enable VBC codegen to emit tier-appropriate instructions:
-    /// - Tier 0: ChkRef + Deref (runtime CBGR validation, ~15ns)
-    /// - Tier 1: Deref directly (compiler-proven safe, 0ns)
-    /// - Tier 2: DerefUnsafe (manual safety, 0ns)
-    fn run_tier_analysis(&self, module: &Module) -> Result<TierContext, List<Diagnostic>> {
-        use super::cfg_constructor::CfgConstructor;
-        use verum_cbgr::tier_analysis::TierAnalyzer;
-
-        // Step 1: Build CFGs for all functions in the module
-        let module_cfg = CfgConstructor::from_module(module);
-
-        // Step 2: Run tier analysis on each function's CFG.
-        //
-
-        // ModuleCfg.functions is verum_common::Map (HashMap-backed), so
-        // raw iteration order leaks Rust's per-process random hasher
-        // seed into TierContext merge order — which in turn leaks into
-        // VBC bytecode emission. Sort by FunctionId so the bytecode
-        // is byte-identical across runs.
-        // See #143 / project_loom_quality_pivot_2026-04-25.md.
-        let mut tier_context = TierContext::new();
-
-        let mut sorted_funcs: Vec<_> = module_cfg.functions.iter().collect();
-        sorted_funcs.sort_by_key(|(id, _)| id.0);
-
-        for (_func_id, func_cfg) in sorted_funcs {
-            // Create analyzer for this function's CFG
-            let analyzer =
-                TierAnalyzer::with_config(func_cfg.cfg.clone(), self.tier_config.clone());
-
-            // Run 9-phase analysis (escape, dominance, ownership, concurrency,
-            // lifetime, NLL, tier determination, cross-function, final)
-            let analysis_result = analyzer.analyze();
-
-            // Merge results into tier context using span-based ExprId mapping
-            // TierContext::from_analysis_result handles RefId→ExprId conversion
-            // via the span mappings preserved in analysis_result.
-            let func_tier_context = TierContext::from_analysis_result(&analysis_result);
-
-            // Merge function-level decisions into module-level context.
-            //
-
-            // #118 — `func_tier_context.decisions` is keyed by
-            // span-encoded ExprIds `(start<<32)|end`, NOT 0..N.
-            // The pre-#118 `0..decision_count()` loop constructed
-            // `ExprId(i)` and looked up Tier1 decisions that were
-            // never stored at those keys, silently dropping every
-            // promotion. The canonical merge uses `merge_from`,
-            // exposing the actual span-encoded keys directly.
-            tier_context.merge_from(&func_tier_context);
-        }
-
-        // Enable tier context with collected decisions
-        tier_context.enabled = true;
-
-        Ok(tier_context)
-    }
 }
+
+/// Consume each CFG once. The decision merge is order-independent, so
+/// neither hash iteration nor worker completion can resolve a collision.
+/// Session retains its separate source-level report.
+pub(crate) fn analyze_module_tiers(
+    module: ModuleCfg,
+    config: &TierAnalysisConfig,
+    parallel: bool,
+) -> TierContext {
+    use rayon::prelude::*;
+
+    let functions = module.functions;
+    // Only the per-function spans are used for code generation.
+    drop((module.span_to_ref, module.ref_to_span));
+    let width = if parallel && functions.len() > 1 {
+        rayon::current_num_threads().min(functions.len())
+    } else {
+        1
+    };
+    let mut graphs = functions.into_values().map(|f| f.cfg);
+    let analyze = |cfg| TierAnalyzer::with_config(&cfg, config.clone()).analyze();
+    let mut context = TierContext::new();
+    context.enabled = true;
+    if width == 1 {
+        for graph in graphs {
+            context.merge_analysis_result(&analyze(graph));
+        }
+    } else {
+        // Reuse the buffers and bound the number of outstanding reports by
+        // the pool width. No clone of a graph or per-function tier map.
+        let mut inputs = List::with_capacity(width);
+        let mut results = Default::default();
+        loop {
+            inputs.extend(graphs.by_ref().take(width).map(Some));
+            if inputs.is_empty() {
+                break;
+            }
+            inputs
+                .as_mut_slice()
+                .par_iter_mut()
+                .map(|slot| analyze(slot.take().expect("one graph per worker slot")))
+                .collect_into_vec(&mut results);
+            inputs.clear();
+            for result in results.drain(..) {
+                context.merge_analysis_result(&result);
+            }
+        }
+    }
+    context
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/owned_tier_merge.rs"]
+mod owned_tier_merge;
 
 impl Default for VbcCodegenPhase {
     fn default() -> Self {

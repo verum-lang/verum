@@ -286,7 +286,7 @@ impl SourceCfg {
     fn analyze(func: &FunctionDecl) -> (FunctionId, TierAnalysisResult) {
         let id = FunctionId(Self::hash_function_name(&func.name.name));
         let cfg = SourceCfg.build_function_cfg(func);
-        (id, TierAnalyzer::new(cfg).analyze())
+        (id, TierAnalyzer::new(&cfg).analyze())
     }
 
     /// Build a control flow graph from a function declaration

@@ -130,7 +130,7 @@ fn test_simple_stack_ref_no_escape() {
     add_ref_use(&mut cfg, BlockId(0), ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify NoEscape
@@ -172,7 +172,7 @@ fn test_local_variable_no_escape() {
     add_ref_use(&mut cfg, BlockId(0), ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify
@@ -199,7 +199,7 @@ fn test_return_escape() {
     add_ref_use(&mut cfg, BlockId(1), ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify escape
@@ -247,7 +247,7 @@ fn test_heap_allocation_escape() {
     add_ref_use(&mut cfg, BlockId(0), ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify escape
@@ -381,7 +381,7 @@ fn test_branching_control_flow() {
     add_ref_use(&mut cfg, branch2, ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify state
@@ -413,7 +413,7 @@ fn test_escape_analysis_stats() {
     add_ref_use(&mut cfg, BlockId(1), escape_ref, false); // Exit block
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify stats
@@ -442,7 +442,7 @@ fn test_escape_point_tracking() {
     add_ref_use(&mut cfg, BlockId(1), ref_id, false);
 
     // Run analysis
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Verify escape points
@@ -479,7 +479,7 @@ fn test_custom_config() {
         confidence_threshold: 0.90,
     };
 
-    let analyzer = EnhancedEscapeAnalyzer::new(cfg).with_config(config);
+    let analyzer = EnhancedEscapeAnalyzer::new(&cfg).with_config(config);
 
     // Verify config is applied
     assert_eq!(analyzer.config().max_iterations, 50);
@@ -500,7 +500,7 @@ fn test_report_generation() {
     add_stack_ref(&mut cfg, BlockId(0), ref_id);
     add_ref_use(&mut cfg, BlockId(1), ref_id, false);
 
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Generate report
@@ -537,7 +537,7 @@ fn test_escape_result_conversion() {
     add_stack_ref(&mut cfg, BlockId(0), escape_ref);
     add_ref_use(&mut cfg, BlockId(1), escape_ref, false);
 
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     analyzer.analyze();
 
     // Convert to EscapeResult
@@ -558,7 +558,7 @@ fn test_empty_cfg() {
 
     let cfg = create_simple_cfg();
 
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Should handle gracefully
@@ -576,7 +576,7 @@ fn test_reference_with_no_uses() {
     // Define but don't use
     add_stack_ref(&mut cfg, BlockId(0), ref_id);
 
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Should still analyze
@@ -601,7 +601,7 @@ fn test_multiple_uses_same_block() {
     add_ref_use(&mut cfg, BlockId(0), ref_id, false);
     add_ref_use(&mut cfg, BlockId(0), ref_id, true); // mutable
 
-    let mut analyzer = EnhancedEscapeAnalyzer::new(cfg);
+    let mut analyzer = EnhancedEscapeAnalyzer::new(&cfg);
     let result = analyzer.analyze();
 
     // Should still be NoEscape (all in same block)
