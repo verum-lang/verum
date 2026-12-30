@@ -89,7 +89,7 @@ impl VbcCodegen {
                 return Err(invalid());
             }
             if self.default_method_origins.get(&id).and_then(|origin| origin.application.protocol) != Some(member.owner) {
-                let declaration = source.declaration().map_err(|_| invalid())?;
+                let declaration = source.declaration_ref().map_err(|_| invalid())?;
                 if descriptor
                     .origin_module
                     .and_then(|id| self.ctx.strings.get(id.0 as usize))
@@ -149,7 +149,7 @@ impl VbcCodegen {
             let mut selected = None;
             for row in owner.protocols.iter().filter(|row| row.protocol.0 == protocol_id.0) {
                 let Some(source) = &row.source_implementation else { continue };
-                let source = source.declaration().map_err(|error| CodegenError::internal(error.to_string()))?;
+                let source = source.declaration_ref().map_err(|error| CodegenError::internal(error.to_string()))?;
                 for item in &source.items {
                     let verum_ast::decl::ImplItemKind::Function(function) = &item.kind else { continue };
                     if function.name.as_str() != member { continue; }

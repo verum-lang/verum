@@ -222,6 +222,19 @@ pub fn encode_implementation_scope(
     let crate::ItemKind::Impl(declaration) = kind else {
         return Err(Error::NotAnImplementation);
     };
+    encode_implementation_scope_parts(declaration, attributes, owner, limits, sink)
+}
+
+/// Encode the same selection key from a borrowed declaration and the attributes
+/// of its enclosing item. A retained declaration without an enclosing item
+/// uses an empty attribute slice. The full definition still requires the item.
+pub fn encode_implementation_scope_parts(
+    declaration: &crate::decl::ImplDecl,
+    attributes: &[crate::Attribute],
+    owner: &str,
+    limits: Limits,
+    sink: &mut impl FnMut(&[u8]),
+) -> std::result::Result<(), Error> {
     let crate::decl::ImplDecl {
         is_unsafe,
         generics,

@@ -332,7 +332,7 @@ impl VbcCodegen {
                 .filter(|ty| ty.kind == crate::types::TypeKind::Protocol) else { continue };
             let Some(key) = super::bootstrap_types::identity(module, declaration) else { continue };
             let Some(&protocol) = self.type_name_to_id.get(&key) else { continue };
-            let implementation = carrier.declaration().map_err(|message|
+            let implementation = carrier.declaration_ref().map_err(|message|
                 CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
             let mut relocated = application.clone();
             relocated.arguments = application.arguments.iter().map(&remap_type).collect();
@@ -344,7 +344,7 @@ impl VbcCodegen {
                     || function.source_receiver.is_none()
                     || function.source_definition.and_then(|d| d.implementation_scope) != Some(application.scope)
                     || !Self::implementation_declares_slot(
-                        module, source, row, member, &implementation, function,
+                        module, source, row, member, implementation, function,
                     )
                 {
                     continue;
@@ -420,7 +420,7 @@ impl VbcCodegen {
                 let Some(function) = module.get_function(crate::module::FunctionId(source_id))
                     .filter(|f| f.id.0 == source_id) else { continue; };
                 let Some(origin) = row.source_implementation.as_ref() else { continue; };
-                let implementation = origin.declaration().map_err(|message| CodegenError::new(
+                let implementation = origin.declaration_ref().map_err(|message| CodegenError::new(
                     CodegenErrorKind::InvalidSourceSignature(message.into_string()),
                 ))?;
                 let Some(name) = module.strings.get(function.name) else { continue; };
@@ -428,7 +428,7 @@ impl VbcCodegen {
                 if self.ctx.functions.contains_key(&key)
                     || self.lookup_archive_function_name(&key).map(|id| id.0) != Some(target_id)
                     || !Self::implementation_declares_slot(
-                        module, source, row, member, &implementation, function,
+                        module, source, row, member, implementation, function,
                     )
                 {
                     continue;

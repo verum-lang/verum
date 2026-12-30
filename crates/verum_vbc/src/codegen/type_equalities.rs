@@ -354,12 +354,12 @@ impl VbcCodegen {
         if sources.is_empty() { return unrefined(); }
         if sources.len() != 1 { return None; }
         let source = sources.iter().next()?;
-        let implementation = source.declaration().ok()?;
-        if Self::is_blanket_impl_declaration(&implementation) {
+        let implementation = source.declaration_ref().ok()?;
+        if Self::is_blanket_impl_declaration(implementation) {
             let mut selected = None;
             for row in parent.protocols.iter().filter(|row| row.methods.contains(&function.id.0)) {
                 let application = self.imported_blanket_default_application(
-                    parent, owner, descriptor, row, &implementation,
+                    parent, owner, descriptor, row, implementation,
                 )?;
                 if selected.as_ref().is_some_and(|previous| previous != &application) {
                     return None;

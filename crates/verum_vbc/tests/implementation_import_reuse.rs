@@ -123,7 +123,7 @@ fn a_previous_wire_image_cannot_authorize_replaced_owner_evidence() {
 }
 
 #[test]
-fn distinct_same_owner_headers_keep_their_own_members_above_the_cache_limit() {
+fn distinct_same_owner_headers_keep_their_own_members() {
     let (cg, source) = producer(12, true);
     let mut image = wire(&source);
     let owner = image
@@ -136,4 +136,28 @@ fn distinct_same_owner_headers_keep_their_own_members_above_the_cache_limit() {
     assert_eq!(archive(&image).unwrap().functions.len(), 12);
     replace_header(&mut image, "foreign", false);
     rejects_missing_member(&cg, &image);
+}
+
+#[test]
+fn a_shared_image_edit_cannot_change_or_authorize_the_original() {
+    let (cg, source) = producer(12, true);
+    let original = wire(&source);
+    let snapshot = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let mut edited = original.clone();
+    let syntax = |module: &VbcModule| {
+        module.types.iter()
+            .flat_map(|owner| &owner.source_inherent_implementations)
+            .last().unwrap().declaration_arc().unwrap()
+    };
+    let original_tree = syntax(&original);
+    assert!(std::sync::Arc::ptr_eq(&original_tree, &syntax(&edited)));
+    bootstrap(&cg, &edited).unwrap();
+    assert_eq!(archive(&edited).unwrap().functions.len(), 12);
+
+    replace_header(&mut edited, "foreign", false);
+    rejects_missing_member(&cg, &edited);
+    bootstrap(&cg, &original).unwrap();
+    assert_eq!(archive(&original).unwrap().functions.len(), 12);
+    assert!(std::sync::Arc::ptr_eq(&original_tree, &syntax(&original)));
+    assert_eq!(verum_vbc::serialize::serialize_module(&original).unwrap(), snapshot);
 }

@@ -196,7 +196,7 @@ impl VbcModule {
             if implementation.origin_module() != declaring {
                 continue;
             }
-            let declaration = implementation.declaration()?;
+            let declaration = implementation.declaration_ref()?;
             if declaration.items.iter().any(|item| matches!(&item.kind,
                 verum_ast::decl::ImplItemKind::Function(function) if function.name.name == name.name.name
                     && function.span.start == name.span.start && function.span.end == name.span.end)) {

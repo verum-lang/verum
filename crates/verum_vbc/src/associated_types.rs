@@ -5,7 +5,6 @@
 //! method name or replacing the projection with its receiver.
 use crate::{VbcError, VbcResult, module::VbcModule, mono::TypeSubstitution,
     types::{ProtocolApplication, ProtocolId, StringId, TypeDescriptor, TypeId, TypeRef}};
-use std::borrow::Cow;
 use verum_ast::{decl::ImplDecl, source_implementation::AssociatedImplementationSource};
 use verum_common::{List, Text};
 
@@ -14,11 +13,6 @@ use verum_common::{List, Text};
 pub(crate) trait DeclarationLookup {
     fn descriptor(&self, id: TypeId) -> Option<&TypeDescriptor>;
     fn spelling(&self, id: StringId) -> Option<&str>;
-    fn implementation<'a>(&'a self, _owner: TypeId, _row: usize, source: &'a AssociatedImplementationSource)
-        -> Result<Cow<'a, ImplDecl>, Text>
-    {
-        source.declaration_ref().map(Cow::Borrowed)
-    }
     /// A target in the implementation's own source scope. An ambiguous mount stays absent.
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId>;
 }
@@ -26,11 +20,6 @@ pub(crate) trait DeclarationLookup {
 impl DeclarationLookup for VbcModule {
     fn descriptor(&self, id: TypeId) -> Option<&TypeDescriptor> { self.get_type(id) }
     fn spelling(&self, id: StringId) -> Option<&str> { self.get_string(id) }
-    fn implementation<'a>(&'a self, owner: TypeId, row: usize, _source: &'a AssociatedImplementationSource)
-        -> Result<Cow<'a, ImplDecl>, Text>
-    {
-        self.implementation_declaration(owner, row).map(Cow::Borrowed)
-    }
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId> {
         let declared = |qualified: &str| self.qualified_declaration_id(qualified);
         let local = crate::module::qualify_module_name(owner, path);
@@ -392,8 +381,10 @@ fn projection_in(
     if !arguments.is_empty() { return Ok(None); }
     let Some((owner, arguments)) = nominal_subject(declarations, base)? else { return Ok(None); };
     let application = qualifier.map_or(&[][..], |q| q.args.as_slice());
-    let mut selected: Option<(usize, &crate::types::ProtocolImpl, Option<TypeRef>)> = None;
-    for (index, row) in owner.protocols.iter().enumerate() {
+    // Resolve the receiver once. Only the selected row owns the corresponding
+    // checked syntax. Application evidence and substitutions stay query-local.
+    let mut selected: Option<(&crate::types::ProtocolImpl, Option<TypeRef>)> = None;
+    for row in &owner.protocols {
         if qualifier.is_some_and(|application| application.protocol != row.protocol) { continue; }
         let Some(protocol) = declarations.descriptor(TypeId(row.protocol.0)) else { return Ok(None); };
         let Some(mut members) = declared_members(protocol) else { return Ok(None); };
@@ -414,9 +405,9 @@ fn projection_in(
             { return Ok(None); }
         }
         let closed = if let Some(source) = &row.source_implementation && source.uniform_requirements().is_none() {
-            let implementation = declarations.implementation(owner.id, index, source)
+            let implementation = source.declaration_ref()
                 .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
-            match closed_member(declarations, source.origin_module(), &implementation, row, base, application, assoc, depth + 1, remaining)? {
+            match closed_member(declarations, source.origin_module(), implementation, row, base, application, assoc, depth + 1, remaining)? {
                 Some(ClosedMember::DifferentHead) => continue,
                 Some(ClosedMember::Inherited) => {
                     if !application.is_empty()
@@ -431,15 +422,15 @@ fn projection_in(
                 None => return Ok(None),
             }
         } else { None };
-        if let Some((_, previous, equation)) = &selected {
+        if let Some((previous, equation)) = &selected {
             if row.protocol != previous.protocol || row.source_implementation != previous.source_implementation
                 || row.associated_types != previous.associated_types || equation != &closed
             { return Ok(None); }
         } else {
-            selected = Some((index, row, closed));
+            selected = Some((row, closed));
         }
     }
-    let Some((index, row, closed)) = selected else { return Ok(None); };
+    let Some((row, closed)) = selected else { return Ok(None); };
     if closed.is_some() { return Ok(closed); }
     let Some(source) = &row.source_implementation else { return Ok(None); };
     let mut equations = row.associated_types.iter().filter(|(name, _)| declarations.spelling(*name) == Some(assoc));
@@ -448,9 +439,9 @@ fn projection_in(
         let Some(default) = declared_default(declarations, protocol, base, assoc, depth + 1, remaining)?
             else { return Ok(None); };
         let Some(required) = source.uniform_requirements() else { return Ok(None); };
-        let implementation = declarations.implementation(owner.id, index, source)
+        let implementation = source.declaration_ref()
             .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
-        if !inherits_uniform_member(declarations, &implementation, source.origin_module(), row.protocol, owner.id, assoc)
+        if !inherits_uniform_member(declarations, implementation, source.origin_module(), row.protocol, owner.id, assoc)
             || bound_evidence(declarations, source, required, arguments, depth + 1, remaining)?.is_none()
         {
             return Ok(None);

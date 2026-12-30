@@ -1486,7 +1486,6 @@ impl VbcCodegen {
         let mut callable_exports = free_callable_exports;
         let mut scoped_free_declarations: Vec<(String, String, FunctionId)> = Vec::new();
         let mut spawned = Map::new();
-        let mut declarations = super::callable_owner_rosters::ImportedImplementations::default();
         for (mi, fi) in function_sites {
             let module = nom_catalog.module(mi);
             let function = &module.functions[fi];
@@ -1539,7 +1538,7 @@ impl VbcCodegen {
                 let remapped_semantic_return = descriptor.semantic_return.clone();
                 self.retain_declared_callable(descriptor, None)?;
                 let roster = self.imported_callable_generic_roster(
-                    module, function, remap, spawned.entry(mi).or_default(), &mut declarations,
+                    module, function, remap, spawned.entry(mi).or_default(),
                 );
                 self.source_callable_rosters.insert(id, roster);
                 // Forward registrations may have no source signature yet, or

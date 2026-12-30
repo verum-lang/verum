@@ -19,6 +19,15 @@ pub(super) struct ImplementationHeader {
     declaration: Arc<ImplDecl>,
 }
 
+impl ImplementationHeader {
+    // An owned header can outlive a descriptor borrow. Keep a handle to the
+    // checked syntax of precisely this carrier, never a second ImplDecl.
+    fn checked(source: AssociatedImplementationSource, span: Span) -> CodegenResult<Self> {
+        let declaration = source.declaration_arc().map_err(|reason| invalid(reason, span))?;
+        Ok(Self { source, declaration })
+    }
+}
+
 /// Preparation shared only while one implementation's default methods are
 /// selected. That pass queues bodies without changing declaration authority.
 /// Caller premises, proof graphs and imported evidence remain query-local.
@@ -160,13 +169,7 @@ impl VbcCodegen {
             .iter()
             .any(|header| header.source == source)
         {
-            let declaration = source
-                .declaration()
-                .map_err(|message| invalid(message, declaration.span))?;
-            self.implementation_headers.push(ImplementationHeader {
-                source,
-                declaration: Arc::new(declaration),
-            });
+            self.implementation_headers.push(ImplementationHeader::checked(source, declaration.span)?);
         }
         Ok(())
     }
@@ -804,9 +807,8 @@ impl VbcCodegen {
         &mut self, source: &AssociatedImplementationSource, subject: &TypeRef, protocol: TypeId,
         arguments: &[TypeRef],
     ) -> CodegenResult<Maybe<ProvenImplementation>> {
-        let declaration = source.declaration().map_err(|reason| invalid(reason, Span::default()))?;
-        let span = declaration.span;
-        let header = ImplementationHeader { source: source.clone(), declaration: Arc::new(declaration) };
+        let header = ImplementationHeader::checked(source.clone(), Span::default())?;
+        let span = header.declaration.span;
         let goal = Goal { subject: subject.clone(), protocol, arguments: arguments.iter().cloned().collect(), associated: List::new() };
         goal.validate_size(span)?;
         let assumptions = self.current_implementation_premises();
@@ -976,9 +978,8 @@ impl VbcCodegen {
                 if !headers.iter().chain(&imported_headers)
                     .any(|prepared| prepared.header.source == source)
                 {
-                    let declaration =
-                        source.declaration_arc().map_err(|error| invalid(error, span))?;
-                    imported_headers.push(PreparedHeader::new(ImplementationHeader { source, declaration }));
+                    let header = ImplementationHeader::checked(source, span)?;
+                    imported_headers.push(PreparedHeader::new(header));
                 }
             }
             for prepared in headers.iter_mut().chain(&mut imported_headers) {
@@ -1215,3 +1216,7 @@ fn invalid(message: impl Into<Text>, span: Span) -> CodegenError {
         span,
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/codegen/implementation_syntax.rs"]
+mod syntax_tests;

@@ -369,7 +369,7 @@ impl VbcCodegen {
         };
 
         let id = actual.base_type_id()?;
-        let implementation = source.declaration().ok()?;
+        let implementation = source.declaration_ref().ok()?;
         if implementation.specialize_attr.is_some()
             || implementation
                 .meta_where_clause
@@ -760,7 +760,7 @@ impl VbcCodegen {
         for (owner, row) in implementations {
             let source = row.source_implementation.as_ref()?;
             let repeated_source = !seen.insert(source);
-            let implementation = source.declaration().ok()?;
+            let implementation = source.declaration_ref().ok()?;
             let ImplKind::Protocol { protocol: path, protocol_args, for_type } = &implementation.kind else {
                 return None;
             };
@@ -814,7 +814,7 @@ impl VbcCodegen {
                     match_declared_types(pattern, expected, &mut bindings)
                         && bindings.apply(pattern).ok().as_ref() == Some(expected))
             { continue; }
-            conditional |= verum_ast::source_implementation::has_applicability_predicates(&implementation);
+            conditional |= verum_ast::source_implementation::has_applicability_predicates(implementation);
             if implementation.specialize_attr.is_some() || (!conditional && ids.iter().any(|id| bindings.get(*id).is_none()))
             { return None; }
             if selected.is_some() && !repeated_source { return None; }
@@ -1023,7 +1023,7 @@ impl VbcCodegen {
                 let mut disjoint = true;
                 for source in sources {
                     let Some(source) = source else { disjoint = false; break };
-                    let declaration = source.declaration().map_err(|error| super::CodegenError::with_span(
+                    let declaration = source.declaration_ref().map_err(|error| super::CodegenError::with_span(
                         super::CodegenErrorKind::InvalidSourceSignature(error.to_string()), bound.span,
                     ))?;
                     let ImplKind::Protocol { for_type, .. } = &declaration.kind else {

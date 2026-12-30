@@ -301,6 +301,42 @@ fn implementation_selection_is_not_complete_definition_authority() {
         }
         bytes
     };
+    let by_parts = |item: &Item, owner: &str, limits: Limits| {
+        let ItemKind::Impl(declaration) = &item.kind else {
+            panic!("implementation");
+        };
+        let mut bytes = List::new();
+        source_definition::encode_implementation_scope_parts(
+            declaration,
+            &item.attributes,
+            owner,
+            limits,
+            &mut |part| bytes.extend_from_slice(part),
+        )
+        .map(|()| bytes)
+    };
+    let scope = encode(&item, true);
+    assert_eq!(by_parts(&item, "owner", Limits::default()).unwrap(), scope);
+    assert_ne!(
+        by_parts(&item, "foreign", Limits::default()).unwrap(),
+        scope
+    );
+    let mut attributed = item.clone();
+    attributed
+        .attributes
+        .push(verum_ast::Attribute::simple("custom".into(), Span::dummy()));
+    let with_attribute = by_parts(&attributed, "owner", Limits::default()).unwrap();
+    assert_ne!(with_attribute, scope);
+    assert_eq!(with_attribute, encode(&attributed, true));
+    let limits = Limits {
+        bytes: 0,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        by_parts(&item, "owner", limits),
+        Err(Error::ByteLimit { .. })
+    ));
+
     let mut changed = item.clone();
     let ItemKind::Impl(implementation) = &mut changed.kind else {
         panic!("impl");

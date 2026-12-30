@@ -360,8 +360,6 @@ pub struct TypeTable {
     index: std::sync::OnceLock<TypePositions>,
 }
 
-type ImplementationSyntax = Result<verum_common::Shared<verum_ast::decl::ImplDecl>, Text>;
-
 pub(crate) type BoundMethodResult = Result<Option<(FunctionId, Vec<TypeRef>)>, String>;
 pub(crate) type ProtocolOwnerResult = Result<Option<(ProtocolId, bool)>, String>;
 type ProtocolOwnerLookup<'a> = dyn FnMut(TypeId, Option<&str>, &str, bool) -> ProtocolOwnerResult + 'a;
@@ -379,7 +377,6 @@ struct TypeLookupIndex {
     by_name: Map<StringId, List<usize>>,
     // A linked scalar carrier can contain rows from both word declarations.
     word_rows: Map<TypeId, List<(usize, usize)>>,
-    implementation_sources: Map<(TypeId, usize), std::sync::OnceLock<ImplementationSyntax>>,
     structural: HashMap<TypeKind, Vec<TypeId>>,
 }
 
@@ -411,11 +408,6 @@ impl TypeLookupIndex {
             }
         }
         if first_id {
-            for (row, implementation) in descriptor.protocols.iter().enumerate() {
-                if implementation.source_implementation.is_some() {
-                    self.implementation_sources.insert((descriptor.id, row), Default::default());
-                }
-            }
             if let Some(kind) = descriptor.structural_method_kind() {
                 self.structural.entry(kind).or_default().push(descriptor.id);
             }
@@ -1343,24 +1335,6 @@ impl VbcModule {
             }
         }
         selected.map(Some)
-    }
-
-    /// Cache only the immutable source syntax. Mounts and actual type arguments
-    /// are resolved for each application. Editing a descriptor invalidates this
-    /// index, including its already decoded sources.
-    pub(crate) fn implementation_declaration(
-        &self, receiver: TypeId, row: usize,
-    ) -> Result<&verum_ast::decl::ImplDecl, Text> {
-        let index = self.types.lookup_index();
-        let slot = index.implementation_sources.get(&(receiver, row))
-            .ok_or_else(|| Text::from("implementation has no source entry"))?;
-        let parsed = slot.get_or_init(|| {
-            let source = self.get_type(receiver).and_then(|ty| ty.protocols.get(row))
-                .and_then(|implementation| implementation.source_implementation.as_ref())
-                .ok_or_else(|| Text::from("implementation has no source declaration"))?;
-            source.declaration().map(verum_common::Shared::new)
-        });
-        parsed.as_ref().map(|declaration| &**declaration).map_err(Clone::clone)
     }
 
     /// Gets the name of a type by its TypeId.
