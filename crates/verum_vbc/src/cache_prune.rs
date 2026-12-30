@@ -186,6 +186,10 @@ pub fn prune_for_interpreter_cache_with_stats(
         return None;
     }
 
+    // Verify the original bindings before dropping any facts or stamping
+    // new digests. A relocated body cannot authenticate the original one.
+    module.typed_facts.verify_against(module).ok()?;
+
     // Build transitive TypeId closure over all kept functions, kept bytecode,
     // builtin type descriptors (< FIRST_USER), FFI layouts, and retained
     // declaration_type_bindings targets for pure source signatures.
@@ -453,13 +457,12 @@ pub fn prune_for_interpreter_cache_with_stats(
             if let Some(orig_fact) = module.typed_facts.get(FunctionId(old_fid)) {
                 let mut f = orig_fact.clone();
                 f.function_id = FunctionId(new_fid);
-                if let Ok(digest) = crate::typed_facts::TypedExecutionFacts::function_bytecode_digest(
+                f.bytecode_digest = crate::typed_facts::TypedExecutionFacts::function_bytecode_digest(
                     &pruned,
                     f.function_id,
-                ) {
-                    f.bytecode_digest = digest;
-                    let _ = remapped_facts.insert(f);
-                }
+                )
+                .ok()?;
+                remapped_facts.insert(f).ok()?;
             }
         }
         pruned.typed_facts = remapped_facts;
@@ -478,12 +481,8 @@ pub fn prune_for_interpreter_cache_with_stats(
         return None;
     }
     let mut contexts = ContextIds::default();
-    if crate::validate::validate_for_interpreter(&pruned, &mut contexts).is_err() {
-        return None;
-    }
-    if !pruned.typed_facts.is_empty() && pruned.typed_facts.verify_against(&pruned).is_err() {
-        return None;
-    }
+    // This includes the VBTF check on the final, relocated bodies.
+    crate::validate::validate_for_interpreter(&pruned, &mut contexts).ok()?;
 
     let stats = CachePruneStats {
         functions_before: module.functions.len(),

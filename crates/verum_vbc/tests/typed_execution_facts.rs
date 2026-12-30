@@ -139,13 +139,8 @@ fn typed_execution_facts_round_trip_and_fail_closed_on_drift() {
     ));
 }
 
-#[test]
-fn module_derives_serializes_roundtrips_and_prunes_typed_facts_fail_closed() {
-    use verum_vbc::cache_prune::prune_for_interpreter_cache_with_stats;
-    use verum_vbc::deserialize::deserialize_module;
-    use verum_vbc::instruction::{BinaryIntOp, RegRange};
-    use verum_vbc::interpreter::InterpreterImage;
-    use verum_vbc::serialize::{serialize_interpreter_cache, serialize_module};
+fn module_with_helper(op: verum_vbc::instruction::BinaryIntOp) -> VbcModule {
+    use verum_vbc::instruction::RegRange;
     use verum_vbc::types::TypeRef;
 
     let mut module = VbcModule::new("vbtf_roundtrip".to_string());
@@ -170,7 +165,7 @@ fn module_derives_serializes_roundtrips_and_prunes_typed_facts_fail_closed() {
     encode_instruction(&Instruction::LoadI { dst: Reg(1), value: 1 }, &mut module.bytecode);
     encode_instruction(
         &Instruction::BinaryI {
-            op: BinaryIntOp::Add,
+            op,
             dst: Reg(2),
             a: Reg(0),
             b: Reg(1),
@@ -212,8 +207,20 @@ fn module_derives_serializes_roundtrips_and_prunes_typed_facts_fail_closed() {
     m_desc.bytecode_length = m_len;
     module.add_function(m_desc);
 
-    // Derive facts on the linked module.
     module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    module
+}
+
+#[test]
+fn module_derives_serializes_roundtrips_and_prunes_typed_facts_fail_closed() {
+    use verum_vbc::cache_prune::prune_for_interpreter_cache_with_stats;
+    use verum_vbc::deserialize::deserialize_module;
+    use verum_vbc::instruction::BinaryIntOp;
+    use verum_vbc::interpreter::InterpreterImage;
+    use verum_vbc::serialize::{serialize_interpreter_cache, serialize_module};
+
+    let module = module_with_helper(BinaryIntOp::Add);
+    let h_start = module.get_function(FunctionId(8)).unwrap().bytecode_offset;
     assert_eq!(module.typed_facts.len(), 10);
     let helper_fact = module.typed_facts.get(FunctionId(8)).unwrap();
     assert!(helper_fact.pure_no_alloc);
@@ -258,4 +265,65 @@ fn module_derives_serializes_roundtrips_and_prunes_typed_facts_fail_closed() {
     tampered.typed_facts = bad_facts;
     let bad_vex1 = serialize_interpreter_cache(&mut tampered).expect("serialize tampered");
     assert!(InterpreterImage::decode_cache(&bad_vex1).is_err());
+}
+
+#[test]
+fn prune_rejects_stale_bindings_in_retained_and_discarded_functions() {
+    use verum_vbc::cache_prune::prune_for_interpreter_cache_with_stats;
+    use verum_vbc::instruction::BinaryIntOp;
+
+    let source = module_with_helper(BinaryIntOp::Add);
+    for stale in [FunctionId(8), FunctionId(0)] {
+        let mut module = source.clone();
+        let mut table = TypedExecutionFacts::new();
+        for desc in &module.functions {
+            let mut fact = source.typed_facts.get(desc.id).unwrap().clone();
+            if desc.id == stale {
+                fact.bytecode_digest[0] ^= 1;
+            }
+            table.insert(fact).unwrap();
+        }
+        module.typed_facts = table;
+        assert!(matches!(
+            module.typed_facts.verify_against(&module),
+            Err(TypedFactsError::BytecodeDigestMismatch(id)) if id == stale
+        ));
+        assert!(prune_for_interpreter_cache_with_stats(&module, 4).is_none());
+    }
+}
+
+#[test]
+fn prune_rejects_changed_helper_until_rederived_and_preserves_caller_facts() {
+    use verum_vbc::cache_prune::prune_for_interpreter_cache_with_stats;
+    use verum_vbc::instruction::BinaryIntOp;
+    use verum_vbc::interpreter::InterpreterImage;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+
+    let mut changed = module_with_helper(BinaryIntOp::Div);
+    let fresh = changed.typed_facts.clone();
+    changed.typed_facts = module_with_helper(BinaryIntOp::Add).typed_facts;
+    // The caller still has the same code and callee ID. Its transitive
+    // may_throw fact depends on the changed callee, not its own digest.
+    let caller = FunctionId(9);
+    let before = changed.typed_facts.get(caller).unwrap();
+    let after = fresh.get(caller).unwrap();
+    assert_eq!(before.bytecode_digest, after.bytecode_digest);
+    assert!(!before.may_throw && after.may_throw);
+    assert!(matches!(
+        changed.typed_facts.verify_against(&changed),
+        Err(TypedFactsError::BytecodeDigestMismatch(FunctionId(8)))
+    ));
+    assert!(prune_for_interpreter_cache_with_stats(&changed, 4).is_none());
+
+    changed.typed_facts = fresh;
+    let (mut pruned, stats) = prune_for_interpreter_cache_with_stats(&changed, 4).unwrap();
+    assert_eq!(stats.functions_after, 2);
+    let bytes = serialize_interpreter_cache(&mut pruned).unwrap();
+    let image = InterpreterImage::decode_cache(&bytes).unwrap();
+    let facts = &image.module().typed_facts;
+    assert_eq!(facts.len(), 2);
+    for id in [FunctionId(0), FunctionId(1)] {
+        assert!(facts.get(id).unwrap().may_throw);
+    }
+    assert_eq!(facts, &TypedExecutionFacts::derive_for_module(image.module()));
 }
