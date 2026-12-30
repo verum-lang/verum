@@ -365,10 +365,10 @@ fn probe_reverse() -> Int {
 #[test]
 fn a_structural_range_and_a_range_factory_use_the_declared_conversion() {
     let source = r#"module range_client;
-mount core.base.iterator.range;
+mount core.base.iterator.{Range, range};
 fn probe_interval() -> Int {
     let mut digits = 0;
-    for value in 1..4 { digits = digits * 10 + value; }
+    for value in (Range { current: 1, end: 4, inclusive: false }) { digits = digits * 10 + value; }
     for value in range(4, 6) { digits = digits * 10 + value; }
     if digits == 12345 { 1 } else { 0 }
 }

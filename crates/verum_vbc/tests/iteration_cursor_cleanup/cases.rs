@@ -8,16 +8,18 @@ use verum_vbc::{
     serialize::serialize_module,
 };
 
+// Exercise the declared cursor and its cleanup independently of scalar
+// lowering for literal Int ranges. Keep both record and factory producers.
 const PROGRAM: &str = r#"module cursor_cleanup;
 mount core.base.iterator.{Range, range};
 fn empty_loop() -> Int {
     let mut seen = 0;
-    for i in 1..1 { seen += 1; }
+    for i in (Range { current: 1, end: 1, inclusive: false }) { seen += 1; }
     seen
 }
 fn all_items() -> Int {
     let mut total = 0;
-    for i in 1..=4 {
+    for i in (Range { current: 1, end: 4, inclusive: true }) {
         if i == 3 { continue; }
         total += i;
     }
@@ -25,15 +27,17 @@ fn all_items() -> Int {
 }
 fn first_break() -> Int {
     let mut digit = 0;
-    for i in 5..9 { digit = i; break; }
+    for i in (Range { current: 5, end: 9, inclusive: false }) { digit = i; break; }
     digit
 }
 fn nested_return() -> Int {
-    for i in 3..6 { for j in 7..9 { return 37; } }
+    for i in (Range { current: 3, end: 6, inclusive: false }) {
+        for j in (Range { current: 7, end: 9, inclusive: false }) { return 37; }
+    }
     0
 }
 fn recovered_throw() -> Int {
-    try { for i in 1..3 { throw 41; } 0 } recover |code| { code }
+    try { for i in (Range { current: 1, end: 3, inclusive: false }) { throw 41; } 0 } recover |code| { code }
 }
 fn named_place() -> Int {
     let original: Range<Int> = 1..4;
@@ -103,7 +107,12 @@ fn conversion_signature_and_item_type_do_not_prove_isolation() {
             })
             .unwrap();
         let module = super::cursor_module_with(
-            "module cursor_cleanup; fn probe() -> Int { for i in 1..1 { return i; } 0 }",
+            r#"module cursor_cleanup;
+            mount core.base.iterator.Range;
+            fn probe() -> Int {
+                for i in (Range { current: 1, end: 1, inclusive: false }) { return i; }
+                0
+            }"#,
             RANGE_CURSORS,
             |unit| {
                 let mut replaced = 0;
@@ -230,8 +239,8 @@ implement Rival for Range<Int> {
 }
 fn visit() -> Int {
     let mut total = 0;
-    for i in 1..4 {
-        for j in 5..7 { total += j; break; }
+    for i in (Range { current: 1, end: 4, inclusive: false }) {
+        for j in (Range { current: 5, end: 7, inclusive: false }) { total += j; break; }
         if i == 2 { continue; }
         total += i;
     }
@@ -373,6 +382,73 @@ fn normal_cursor_cleanup_charges_the_record_walk_and_free() {
             );
         } else {
             assert_eq!(result.unwrap().try_as_i64(), Some(0));
+        }
+    }
+}
+
+#[test]
+fn direct_integer_loops_skip_cursor_storage_even_with_conversions_in_scope() {
+    let source = r#"module cursor_cleanup;
+mount core.base.iterator.{Range, range};
+fn empty_loop() -> Int {
+    let mut seen = 0;
+    for i in 1..1 { seen += 1; }
+    seen
+}
+fn all_items() -> Int {
+    let mut total = 0;
+    for i in 1..=4 {
+        if i == 3 { continue; }
+        total += i;
+    }
+    total
+}
+fn first_break() -> Int {
+    let mut digit = 0;
+    for i in 5..9 { digit = i; break; }
+    digit
+}
+fn nested_return() -> Int {
+    for i in 3..6 { for j in 7..9 { return 37; } }
+    0
+}
+fn recovered_throw() -> Int {
+    try { for i in 1..3 { throw 41; } 0 } recover |code| { code }
+}
+"#;
+    let original = cursor_module(source, RANGE_CURSORS).unwrap();
+    let decoded = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    for module in [original, decoded] {
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        for (name, expected) in [
+            ("cursor_cleanup.empty_loop", 0),
+            ("cursor_cleanup.all_items", 7),
+            ("cursor_cleanup.first_break", 5),
+            ("cursor_cleanup.nested_return", 37),
+            ("cursor_cleanup.recovered_throw", 41),
+        ] {
+            let entry = vm.state.module.find_function_by_name(name).unwrap();
+            let f = vm.state.module.get_function(entry).unwrap();
+            let start = f.bytecode_offset as usize;
+            let code = &vm.state.module.bytecode[start..][..f.bytecode_length as usize];
+            for op in decode_instructions(code).unwrap() {
+                assert!(
+                    !matches!(
+                        op,
+                        Instruction::New { .. }
+                            | Instruction::IterNew { .. }
+                            | Instruction::IterNext { .. }
+                            | Instruction::Call { .. }
+                            | Instruction::CallM { .. }
+                    ),
+                    "{name}: {op:?}"
+                );
+            }
+            let before = vm.state.heap.stats().total_allocs;
+            for _ in 0..32 {
+                assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected), "{name}");
+            }
+            assert_eq!(vm.state.heap.stats().total_allocs, before, "{name}");
         }
     }
 }
