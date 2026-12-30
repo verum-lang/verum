@@ -134,6 +134,7 @@ impl Cache {
             calls: true,
             writes: false,
             observer: Some(caller),
+            closed: None,
         });
         Some(index)
     }

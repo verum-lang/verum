@@ -13,6 +13,9 @@ use crate::{
 };
 use verum_common::List;
 
+#[path = "indexed_field_exit.rs"]
+mod field_exit;
+
 // The original target is 31 bytes before this block. Rebase the target to
 // zero without changing any instruction or branch delta in the measured body.
 // SHA256 237fc69b950d74bc6773635a80cb4c24a44cca01ea2dbd79a54b3b39fb20949b
@@ -48,6 +51,10 @@ fn vm(same: bool) -> Interpreter {
 }
 
 fn framed(same: bool, width: u16) -> Interpreter {
+    framed_with(same, width, |_| {})
+}
+
+fn framed_with(same: bool, width: u16, edit: impl FnOnce(&mut [u8])) -> Interpreter {
     let mut m = VbcModule::new("scope".into());
     let mut f = FunctionDescriptor::new(m.intern_string("read"));
     f.id = FunctionId(0);
@@ -87,6 +94,7 @@ fn framed(same: bool, width: u16) -> Interpreter {
         }
         assert_eq!(moved, 1);
     }
+    edit(&mut m.bytecode[START..]);
     m.bytecode.extend_from_slice(&[Opcode::Ret as u8, 27]);
     f.bytecode_length = m.bytecode.len() as u32;
     m.add_function(f);
@@ -510,4 +518,345 @@ fn wide_frames_keep_the_normal_edge_after_a_refused_closed_preview() {
             }
         }
     }
+}
+
+// A mixed plan already contains its floating arithmetic and backedge.
+// Original rename through Jmp: SHA256
+// 82bc603134d514a68358674d9be9caaa0d0febfb27ebb62e36ca616cbf65216d.
+const MIXED: &[u8] = &[
+    0, 7, 6, 98, 4, 0, 0, 100, 8, 4, 7, 98, 4, 0, 0, 100, 9, 4, 7, 34, 4, 8, 9, 32, 9, 2, 4, 98, 4,
+    0, 1, 100, 8, 4, 7, 98, 4, 0, 1, 100, 10, 4, 7, 34, 4, 8, 10, 32, 10, 9, 4, 0, 2, 10, 80, 167,
+    1,
+];
+const MIXED_PC: u32 = 27;
+const MIXED_WIDTH: u16 = 12;
+const PROJECTED: [Reg; 3] = [Reg(3), Reg(4), Reg(6)];
+
+fn projected(keep_pointer: bool) -> (Interpreter, super::super::ProjectionEdge) {
+    let mut m = VbcModule::new("projected".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("read"));
+    f.id = FunctionId(0);
+    f.register_count = MIXED_WIDTH;
+    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    m.bytecode.resize(MIXED_PC as usize, Opcode::Nop as u8);
+    m.bytecode.extend_from_slice(MIXED);
+    if keep_pointer {
+        // The last GetF and GetE now use R11. R4 still holds the same
+        // arithmetic result but R11 would expose a non-scalar at exit.
+        for offset in [36, 41] {
+            let slot = &mut m.bytecode[MIXED_PC as usize + offset];
+            assert_eq!(*slot, 4);
+            *slot = 11;
+        }
+    }
+    m.bytecode.extend_from_slice(&[Opcode::Ret as u8, 2]);
+    f.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut machine = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let s = &mut machine.state;
+    s.config.count_instructions = false;
+    assert!(!s.transient.enter(0, &s.module));
+    for _ in 0..2 {
+        s.call_stack
+            .push_frame(FunctionId(0), MIXED_WIDTH, 0, Reg(0))
+            .unwrap();
+        s.registers.push_frame(MIXED_WIDTH);
+        validate_frame_parameter_convention(s).unwrap();
+    }
+    let n = Value::from_i64(49);
+    let lists = [1.0, -2.0].map(|k| {
+        let data = std::array::from_fn::<_, 49, _>(|i| Value::from_f64(k * (i as f64 + 0.5)));
+        let backing = words(s, TypeId::UNIT, &data);
+        words(s, TypeId::LIST, &[n, n, backing])
+    });
+    let pair = words(s, TypeId::TUPLE, &lists);
+    s.registers.set(0, Reg(0), pair);
+    s.set_reg(
+        Reg(0),
+        Value::cbgr_regref(0, s.registers.get_generation(0), false),
+    );
+    s.set_reg(Reg(2), Value::from_f64(1.25));
+    let edge = s
+        .transient
+        .indexed_reads
+        .link_projection(
+            &s.module,
+            FunctionId(0),
+            MIXED_PC,
+            PROJECTED[2],
+            [PROJECTED[0], PROJECTED[1]],
+            None,
+        )
+        .unwrap();
+    assert!(edge.linked);
+    (machine, edge)
+}
+
+#[test]
+fn mixed_field_reads_preserve_each_scalar_on_the_real_backedge() {
+    for borrow in [true, false] {
+        let (mut vm, edge) = projected(false);
+        let s = &mut vm.state;
+        if !borrow {
+            s.set_reg(Reg(0), s.registers.get(0, Reg(0)));
+        }
+        let values = std::array::from_fn::<_, 49, _>(|i| Value::from_i64(i as i64));
+        let image = edge
+            .closed_body(s, 0, Reg(5), PROJECTED, &values, 0)
+            .unwrap();
+        assert!(image.accepts_slots());
+        assert_eq!(image.steps(), 49 * 15);
+        assert_eq!(image.image.drops, [0; 64]);
+        let mut final_bits =
+            std::array::from_fn::<_, 12, _>(|i| s.get_reg(Reg(i as u16)).to_bits());
+        for (r, v, _) in image.image.slot_updates() {
+            final_bits[r.0 as usize] = v.to_bits();
+        }
+        for payload in values {
+            s.set_reg(Reg(4), Value::from_bool(false));
+            s.set_reg(Reg(6), payload);
+            s.set_pc(MIXED_PC);
+            for _ in 0..15 {
+                let pc = s.pc();
+                let op = s.module.bytecode[pc as usize];
+                s.set_pc(pc + 1);
+                s.global_instruction_count += 1;
+                assert!(matches!(
+                    DISPATCH_TABLE[op as usize](s).unwrap(),
+                    DispatchResult::Continue
+                ));
+            }
+            assert_eq!(s.pc(), 0);
+        }
+        for (i, bits) in final_bits.into_iter().enumerate() {
+            assert_eq!(s.get_reg(Reg(i as u16)).to_bits(), bits, "r{i}");
+        }
+    }
+}
+
+#[test]
+fn mixed_field_reads_reject_stale_escaping_and_rebound_projections() {
+    let (mut vm, edge) = projected(false);
+    let s = &mut vm.state;
+    let preview = |s: &InterpreterState, last| {
+        edge.closed_body(
+            s,
+            0,
+            Reg(5),
+            PROJECTED,
+            &[Value::from_i64(0), Value::from_i64(last)],
+            0,
+        )
+        .is_some()
+    };
+    assert!(preview(s, 48));
+    assert!(!preview(s, 49));
+    let original = s.get_reg(Reg(0));
+    let pair = s.registers.get(0, Reg(0));
+    s.set_reg(Reg(10), pair);
+    for (slot, mutable) in [(0, true), (s.reg_base() + 10, false)] {
+        let r = Value::cbgr_regref(slot, s.registers.get_generation(slot), mutable);
+        s.set_reg(Reg(0), r);
+        assert!(!preview(s, 48));
+        assert_eq!(s.get_reg(Reg(10)).to_bits(), pair.to_bits());
+    }
+    s.set_reg(Reg(0), original);
+    assert!(preview(s, 48));
+    s.registers.bump_generation(0);
+    assert!(!preview(s, 48));
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
+    let (mut vm, edge) = projected(true);
+    let s = &mut vm.state;
+    assert!(
+        edge.closed_body(s, 0, Reg(5), PROJECTED, &[Value::from_i64(0)], 0)
+            .is_none()
+    );
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
+}
+
+#[test]
+fn loop_carried_results_are_parallel_and_publish_every_final_destination() {
+    let mut vm = vm(false);
+    let s = &mut vm.state;
+    let edge = linked(s);
+    // Revisit a previous element after two different accumulations. The
+    // two reductions must both use the pre-turn versions of their inputs.
+    let items = [6, 1, 3, 2, 3, 0].map(Value::from_i64);
+    let plan = s.transient.indexed_reads.sites[usize::from(edge.reads.unwrap())]
+        .as_ref()
+        .unwrap()
+        .2
+        .as_ref()
+        .unwrap();
+    let back = plan.backedge.as_deref().unwrap();
+    let mut carried = List::from_iter(back.feedback().map(|(r, _)| r.0));
+    carried.sort_unstable();
+    assert_eq!(carried.as_slice(), &[27, 28]);
+    assert_ne!(back.invariant, 0);
+    let mut copy = copy_frame(s);
+    let before = digest(s);
+    let mut bad = items;
+    bad[5] = Value::from_i64(7);
+    let incoming = [INCOMING[0], INCOMING[1], INCOMING[2]];
+    assert!(edge.closed_body(s, 0, OWNER, incoming, &bad, 0).is_none());
+    assert_eq!(before, digest(s));
+    let body = edge.closed_body(s, 0, OWNER, incoming, &items, 0).unwrap();
+    assert_eq!(body.steps(), 240);
+    replay(&body, &mut copy).unwrap();
+    for item in items {
+        wire(s, item, true);
+    }
+    for r in 0..WIDTH {
+        assert_eq!(copy.get(0, Reg(r)).bits(), s.get_reg(Reg(r)).bits(), "R{r}");
+        assert_eq!(
+            copy.get_generation_epoch(u32::from(r)),
+            s.registers.get_generation_epoch(u32::from(r))
+        );
+    }
+}
+
+// Substitute one operand on a decoded instruction boundary. All variants
+// are serialized and linked independently before the first real turn.
+fn change(code: &mut [u8], instruction: &[u8], operand: usize, replacement: u8) {
+    let mut pc = 0;
+    let mut replaced = 0;
+    while pc < code.len() {
+        let start = pc;
+        crate::bytecode::decode_instruction(code, &mut pc).unwrap();
+        if &code[start..pc] == instruction {
+            code[start + operand] = replacement;
+            replaced += 1;
+        }
+    }
+    assert_eq!(replaced, 1);
+}
+
+#[test]
+fn renewal_and_in_block_rebinding_do_not_capture_external_versions() {
+    for overwrite_index in [true, false] {
+        let mut vm = framed_with(false, WIDTH, |code| {
+            if overwrite_index {
+                // The last destination is the next projection's induction
+                // slot. On a backedge the next Mov kills it before any use.
+                change(code, &[Opcode::Mov as u8, 28, 46], 1, 33);
+            } else {
+                // The second reduction must consume the first one's new
+                // value. Only R27 survives as an incoming reduction lane.
+                change(code, &[Opcode::AddF as u8, 45, 28, 47], 2, 27);
+            }
+        });
+        let s = &mut vm.state;
+        let edge = linked(s);
+        assert!(edge.linked);
+        let plan = s.transient.indexed_reads.sites[usize::from(edge.reads.unwrap())]
+            .as_ref()
+            .unwrap()
+            .2
+            .as_ref()
+            .unwrap();
+        let back = plan.backedge.as_deref().unwrap();
+        assert!(back.feedback().map(|(r, _)| r).eq([Reg(27)]));
+        // Re-evaluate the index and every load even after a repeated value.
+        for (i, node) in plan.values.iter().enumerate() {
+            if matches!(node, ValueDef::IntegerInput(Reg(33)) | ValueDef::Read(..)) {
+                assert_eq!(back.invariant & (1u64 << i), 0);
+            }
+        }
+        let incoming = [INCOMING[0], INCOMING[1], INCOMING[2]];
+        let items = [0, 0, 5, 2, 6].map(Value::from_i64);
+        let mut copy = copy_frame(s);
+        let image = edge.closed_body(s, 0, OWNER, incoming, &items, 0).unwrap();
+        assert_eq!(image.steps(), 200);
+        replay(&image, &mut copy).unwrap();
+        for item in items {
+            wire(s, item, true);
+        }
+        assert_eq!(s.global_instruction_count, 200);
+        assert_eq!(s.get_reg(Reg(33)).is_float(), overwrite_index);
+        for r in 0..WIDTH {
+            assert_eq!(copy.get(0, Reg(r)).bits(), s.get_reg(Reg(r)).bits(), "R{r}");
+            assert_eq!(
+                copy.get_generation_epoch(u32::from(r)),
+                s.registers.get_generation_epoch(u32::from(r))
+            );
+        }
+    }
+}
+
+#[test]
+fn retirement_makes_prior_integer_input_unavailable_on_next_turn() {
+    let mut vm = framed_with(false, WIDTH, |code| {
+        // R35 is first read as an integer, then defined by a scalar copy,
+        // then retired in the continuation. A second MulI must see Unit.
+        change(code, &[Opcode::MulI as u8, 34, 24, 30], 2, 35);
+    });
+    let s = &mut vm.state;
+    s.set_reg(Reg(35), Value::from_i64(2));
+    let edge = linked(s);
+    assert!(edge.linked);
+    let items = [0, 1].map(Value::from_i64);
+    let incoming = [INCOMING[0], INCOMING[1], INCOMING[2]];
+    let before = digest(s);
+    assert!(
+        edge.closed_body(s, 0, OWNER, incoming, &items[..1], 0)
+            .is_some()
+    );
+    assert!(edge.closed_body(s, 0, OWNER, incoming, &items, 0).is_none());
+    assert_eq!(digest(s), before);
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
+    wire(s, items[0], true);
+    assert!(s.get_reg(Reg(35)).is_unit());
+    assert_eq!(s.registers.get_generation(35), before[35].1.0 + 1);
+}
+
+#[test]
+fn delayed_float_output_cannot_be_assumed_to_be_an_integer_input() {
+    let mut vm = framed_with(false, WIDTH, |code| {
+        change(code, &[Opcode::Mov as u8, 28, 46], 1, 24);
+    });
+    let s = &mut vm.state;
+    let edge = linked(s);
+    assert!(edge.reads.is_some() && !edge.linked);
+    let before = digest(s);
+    let items = [0, 1].map(Value::from_i64);
+    assert!(
+        edge.closed_body(
+            s,
+            0,
+            OWNER,
+            [INCOMING[0], INCOMING[1], INCOMING[2]],
+            &items,
+            0
+        )
+        .is_none()
+    );
+    assert_eq!(digest(s), before);
+    wire(s, items[0], true);
+    assert!(s.get_reg(Reg(24)).is_float());
+}
+
+#[test]
+fn an_unlinked_suffix_cannot_supply_feedback_even_if_the_exit_matches() {
+    let mut vm = vm(false);
+    let s = &mut vm.state;
+    let edge = linked(s);
+    let mut plan = s.transient.indexed_reads.sites[usize::from(edge.reads.unwrap())]
+        .as_mut()
+        .unwrap()
+        .2
+        .take()
+        .unwrap();
+    let items = [0, 4].map(Value::from_i64);
+    let before = digest(s);
+    assert!(Shadow::preview(s, &plan, 0, OWNER, INCOMING, &items).is_some());
+    // Match the runtime's unlink on a dynamic operand miss. Force a
+    // matching resume PC to exercise the independent edge certificate.
+    assert!(plan.continuation.take().is_some());
+    assert!(Shadow::preview(s, &plan, plan.resume, OWNER, INCOMING, &items).is_none());
+    assert_eq!(digest(s), before);
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
 }

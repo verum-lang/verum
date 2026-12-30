@@ -136,7 +136,7 @@ mod scope {
     const SLOTS: u16 = 54;
     const STEPS: u64 = 12 + 4 * 34 + 20;
 
-    fn fixture() -> (Interpreter, u32) {
+    fn fixture_with(branch: bool, slots: u16) -> (Interpreter, u32) {
         let old = super::super::super::super::super::tests::cycle::terminal::image(false);
         let mut m = (*old.state.module).clone();
         let mov = |dst, src| I::Mov {
@@ -158,7 +158,7 @@ mod scope {
             src: Reg(0),
             type_ref: OWNER,
         };
-        let ops = [
+        let mut ops = [
             I::New {
                 dst: Reg(1),
                 type_id: CELL.0,
@@ -242,6 +242,38 @@ mod scope {
             I::LoadUnit { dst: Reg(1) },
             I::Ret { value: Reg(6) },
         ];
+        if branch {
+            // Keep the actual producer, unwinding edges and terminal return.
+            // Arms have distinct costs, live inputs and accumulator slots.
+            ops[16] = I::GetF {
+                dst: Reg(13),
+                obj: Reg(5),
+                field_idx: 0,
+            };
+            ops[17] = I::GetE {
+                dst: Reg(8),
+                arr: Reg(13),
+                idx: Reg(4),
+            };
+            ops[18] = I::CmpI {
+                op: crate::instruction::CompareOp::Eq,
+                dst: Reg(7),
+                a: Reg(4),
+                b: Reg(12),
+            };
+            ops[19] = I::JmpNot {
+                cond: Reg(7),
+                offset: 22 - 19,
+            };
+            ops[20] = add(6, 6, 8);
+            ops[21] = I::Jmp { offset: 23 - 21 };
+            ops[22] = add(11, 11, 8);
+            ops[23] = mov(9, 8);
+            ops[24] = I::DropTyped {
+                src: Reg(8),
+                type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            };
+        }
         let start = m.functions[1].bytecode_offset as usize;
         m.bytecode.truncate(start);
         let n = encode_instructions_with_fixup(&ops, &mut m.bytecode);
@@ -251,7 +283,7 @@ mod scope {
             f.has_source_body = true;
             f.owned_value_parameters = true;
         }
-        m.functions[1].register_count = SLOTS;
+        m.functions[1].register_count = slots;
         m.functions[1].bytecode_length = n as u32;
         m.functions[1].return_type = TypeRef::Concrete(TypeId::FLOAT);
         let mut next = start;
@@ -288,8 +320,8 @@ mod scope {
         s.safepoint_next_threshold = 0;
         assert!(!s.transient.enter(0, &s.module));
         for _ in 0..2 {
-            s.call_stack.push_frame(CALLER, SLOTS, 0, Reg(0)).unwrap();
-            s.registers.push_frame(SLOTS);
+            s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap();
+            s.registers.push_frame(slots);
             validate_frame_parameter_convention(s).unwrap();
         }
         // Establish independent owner, payload and empty size classes.
@@ -307,7 +339,16 @@ mod scope {
             ],
         );
         let list = words(s, TypeId::LIST, &[four, four, data]);
-        s.set_reg(Reg(5), list);
+        if branch {
+            let holder = words(s, TypeId::TUPLE, &[list]);
+            s.registers.set(0, Reg(5), holder);
+            s.set_reg(
+                Reg(5),
+                Value::cbgr_regref(5, s.registers.get_generation(5), false),
+            );
+        } else {
+            s.set_reg(Reg(5), list);
+        }
         (vm, resume)
     }
 
@@ -356,7 +397,11 @@ mod scope {
     }
 
     fn warm() -> (Interpreter, u32) {
-        let (mut vm, resume) = fixture();
+        warm_with(SLOTS)
+    }
+
+    fn warm_with(slots: u16) -> (Interpreter, u32) {
+        let (mut vm, resume) = fixture_with(false, slots);
         let s = &mut vm.state;
         for _ in 0..4 {
             prepare(s);
@@ -372,6 +417,114 @@ mod scope {
         }
         prepare(s);
         (vm, resume)
+    }
+
+    // Nine body instructions on the short path and ten on equality,
+    // replacing the original eleven from the rename through the latch.
+    const SHORT: u64 = STEPS - 4 * 2;
+
+    fn branched() -> (Interpreter, u32) {
+        let (mut vm, resume) = fixture_with(true, SLOTS);
+        let s = &mut vm.state;
+        for _ in 0..4 {
+            prepare(s);
+            s.set_reg(Reg(11), Value::from_f64(0.));
+            s.set_reg(Reg(12), Value::from_i64(1));
+            for _ in 0..STEPS {
+                step(s);
+                if s.call_stack.depth() == 2 && s.pc() == resume {
+                    break;
+                }
+            }
+            assert_eq!((s.call_stack.depth(), s.pc()), (2, resume));
+            assert_eq!(s.global_instruction_count, 160 + SHORT + 1);
+            assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(2.).bits());
+            assert_eq!(s.get_reg(Reg(11)).bits(), Value::from_f64(8.).bits());
+        }
+        prepare(s);
+        s.set_reg(Reg(11), Value::from_f64(0.));
+        (vm, resume)
+    }
+
+    #[test]
+    fn closed_graph_commits_only_taken_arms_and_exact_retirements() {
+        for axis in [0, 3, 4] {
+            let (mut vm, resume) = branched();
+            let s = &mut vm.state;
+            s.set_reg(Reg(12), Value::from_i64(axis));
+            let list = s.get_reg(Reg(13));
+            assert!(list.is_regular_ptr());
+            s.set_reg(Reg(13), Value::unit());
+            let expected = if axis < 4 { (axis + 1) as f64 } else { 0. };
+            let due = 160 + SHORT + u64::from(axis < 4);
+            s.config.max_instructions = due;
+            let base = s.reg_base();
+            let clocks = List::from_iter(
+                (0..SLOTS).map(|i| s.registers.get_generation_epoch(base + u32::from(i))),
+            );
+            let heap = s.heap.stats().clone();
+            step(s);
+            assert_eq!((s.pc(), s.global_instruction_count), (resume, due));
+            assert_eq!(s.heap.stats().elided_allocs - heap.elided_allocs, 6);
+            assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(expected).bits());
+            assert_eq!(
+                s.get_reg(Reg(11)).bits(),
+                Value::from_f64(10. - expected).bits()
+            );
+            assert_eq!(s.get_reg(Reg(7)).bits(), Value::from_bool(axis == 3).bits());
+            assert_eq!(s.get_reg(Reg(9)).bits(), Value::from_f64(4.).bits());
+            assert!(s.get_reg(Reg(8)).is_unit());
+            assert_eq!(s.get_reg(Reg(13)).bits(), list.bits());
+            for (i, (generation, epoch)) in clocks.into_iter().enumerate() {
+                let delta = match i {
+                    0 => 1,
+                    8 => 4,
+                    _ => 0,
+                };
+                assert_eq!(
+                    s.registers.get_generation_epoch(base + i as u32),
+                    (generation + delta, epoch)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closed_graph_keeps_physical_new_on_late_failure_or_changed_loan() {
+        for mode in 0..5 {
+            let (mut vm, _) = branched();
+            let s = &mut vm.state;
+            s.set_reg(Reg(12), Value::from_i64(3));
+            match mode {
+                0 => s.config.max_instructions = 160 + SHORT,
+                1 => s.registers.bump_generation(5),
+                2 => s.set_reg(
+                    Reg(5),
+                    Value::cbgr_regref(5, s.registers.get_generation(5), true),
+                ),
+                3 => s.set_reg(Reg(6), Value::unit()),
+                _ => {
+                    let n = Value::from_i64(3);
+                    let data = words(s, TypeId::UNIT, &[Value::from_f64(1.); 3]);
+                    let list = words(s, TypeId::LIST, &[n, n, data]);
+                    let holder = words(s, TypeId::TUPLE, &[list]);
+                    s.registers.set(0, Reg(5), holder);
+                }
+            }
+            s.set_reg(Reg(13), Value::unit());
+            let before = s.registers.get_generation_epoch(s.reg_base() + 8);
+            if mode == 3 {
+                step(s);
+                assert_eq!(s.global_instruction_count, 161);
+                assert!(s.get_reg(Reg(1)).is_regular_ptr());
+                assert!(s.get_reg(Reg(6)).is_unit());
+            } else {
+                check_physical_new(s);
+            }
+            assert_eq!(s.registers.get_generation_epoch(s.reg_base() + 8), before);
+            assert_eq!(s.get_reg(Reg(11)).bits(), Value::from_f64(0.).bits());
+            assert!(s.get_reg(Reg(13)).is_unit());
+        }
     }
 
     #[cfg(feature = "heap_census")]
@@ -523,6 +676,112 @@ mod scope {
         assert_eq!(s.heap.stats().total_allocs, heap.total_allocs + 1);
         assert_eq!(s.heap.stats().elided_allocs, heap.elided_allocs);
         assert!(s.exception_handlers.peek().is_none());
+    }
+
+    // Keep the warmed code and allocator but make a genuine new call.
+    // The fresh frame has never issued a receiver reference.
+    fn fresh(slots: u16) -> (Interpreter, u32) {
+        let (mut vm, resume) = warm_with(slots);
+        let s = &mut vm.state;
+        let list = s.get_reg(Reg(5));
+        let frame = s.call_stack.pop_frame().unwrap();
+        s.registers.pop_frame(frame.reg_base);
+        assert_eq!(
+            s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap(),
+            frame.reg_base
+        );
+        assert_eq!(s.registers.push_frame(slots), frame.reg_base);
+        validate_frame_parameter_convention(s).unwrap();
+        s.set_reg(Reg(5), list);
+        prepare(s);
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        (vm, resume)
+    }
+
+    #[test]
+    fn a_new_frame_grants_the_receiver_exactly_as_ordinary_dispatch_does() {
+        let (mut fast, resume) = fresh(12);
+        let (mut slow, end) = fresh(12);
+        assert_eq!(end, resume);
+        let (s, ordinary) = (&mut fast.state, &mut slow.state);
+        let before = s.heap.stats().elided_allocs;
+        step(s);
+        assert_eq!(s.heap.stats().elided_allocs - before, 6);
+        assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + STEPS));
+        // Force one ordinary New, then let the original method issue
+        // the grant. Both paths must have identical retirement histories.
+        ordinary.config.max_instructions = 160 + STEPS - 1;
+        check_physical_new(ordinary);
+        assert!(!ordinary.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        ordinary.config.max_instructions = 0;
+        for _ in 0..STEPS {
+            if ordinary.call_stack.depth() == 2 && ordinary.pc() == resume {
+                break;
+            }
+            step(ordinary);
+        }
+        assert_eq!(
+            (ordinary.pc(), ordinary.global_instruction_count),
+            (resume, 160 + STEPS)
+        );
+        assert!(s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        for i in 0..12 {
+            let reg = Reg(i);
+            assert_eq!(
+                s.call_stack.current_receiver_may_be_borrowed(reg),
+                ordinary.call_stack.current_receiver_may_be_borrowed(reg)
+            );
+            assert_eq!(
+                s.registers
+                    .get_generation_epoch(s.reg_base() + u32::from(i)),
+                ordinary
+                    .registers
+                    .get_generation_epoch(ordinary.reg_base() + u32::from(i))
+            );
+            if i != 5 {
+                assert_eq!(
+                    s.get_reg(reg).bits(),
+                    ordinary.get_reg(reg).bits(),
+                    "slot {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_owner_cannot_mark_a_fresh_or_colliding_receiver() {
+        let (mut vm, _) = fresh(SLOTS);
+        let s = &mut vm.state;
+        // R0 would also mark R24 in the 54-register frame.
+        check_physical_new(s);
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(24)));
+        let (mut vm, _) = fresh(12);
+        let s = &mut vm.state;
+        let grant = s.call_stack.stage_nested_receiver(Reg(0)).unwrap();
+        drop(grant);
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        assert!(s.call_stack.stage_nested_receiver(Reg(12)).is_none());
+        s.call_stack.pop_frame().unwrap();
+        assert!(s.call_stack.stage_nested_receiver(Reg(0)).is_none());
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+    }
+
+    #[test]
+    fn the_last_rejected_vacancy_does_not_grant_the_receiver() {
+        let (mut vm, _) = fresh(12);
+        let s = &mut vm.state;
+        // The last empty return survives in the inactive window. Reusing
+        // its vacancy must fail after staging the grant, before publishing.
+        let top = s.registers.top() as u32;
+        let last = s.registers.get(top, Reg(9));
+        assert!(last.is_regular_ptr());
+        assert!(!s.heap.contains(last.as_ptr()));
+        let addr = last.as_ptr::<u8>() as usize;
+        s.cbgr_mutable_ptrs.insert(addr);
+        check_physical_new(s);
+        assert!(!s.call_stack.current_receiver_may_be_borrowed(Reg(0)));
+        assert!(s.cbgr_mutable_ptrs.remove(&addr));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! The register file is the join. Only the taken block checks its operands,
 //! and its entire exit (including the branch) is published or left unpaid.
 use super::super::{cbgr, direct_call, may_publish, method_call};
+mod closed;
 mod observers;
 use super::{
     DirectStores, ExtendedSubOpcode, I, Id, InterpreterState, Maybe, Opcode, Plan, Reg,
@@ -33,10 +34,20 @@ enum Exit {
     Back,
 }
 
+// Record the reaching value before the defining Unit kills its version.
+// A missing lane is an input from the predecessor, never an ambient
+// permission to destroy whatever was in the caller on entry.
+#[derive(Clone, Copy)]
+pub(super) struct Retirement {
+    pub(super) reg: Reg,
+    pub(super) source: Maybe<Id>,
+    pub(super) float: bool,
+}
+
 struct Block {
     pc: u32,
     plan: Plan,
-    drops: List<Reg>,
+    drops: List<Retirement>,
     exit: Exit,
 }
 
@@ -48,6 +59,7 @@ pub(super) struct Flow {
     calls: bool,
     writes: bool,
     observer: Maybe<super::FunctionId>,
+    closed: Maybe<super::Heap<closed::Projection>>,
 }
 
 // Admit only simple operand encodings before entering the full decoder.
@@ -284,6 +296,7 @@ impl Flow {
             calls: calls != 0,
             writes,
             observer: None,
+            closed: None,
         })
     }
 
@@ -351,7 +364,7 @@ pub(super) fn run(
         // A trivial retirement changes the generation even if a later
         // write replaces Unit. No references to this frame can be followed
         // by a block. Only the final versions are visible at its exit.
-        for &reg in &block.drops {
+        for &Retirement { reg, .. } in &block.drops {
             cbgr::retire_register(&mut state.registers, base, reg);
         }
         for &(dst, id) in &block.plan.outputs {

@@ -14,7 +14,11 @@ fn observer_registers_and_retirements_belong_to_the_current_block() {
         for reg in [Reg(4), Reg(width), Reg(WIDTH as u16), Reg(u16::MAX)] {
             state.transient.indexed_reads.graphs[slot].blocks[0]
                 .drops
-                .push(reg);
+                .push(super::super::super::Retirement {
+                    reg,
+                    source: None,
+                    float: false,
+                });
             assert!(!accepted(state));
             state.transient.indexed_reads.graphs[slot].blocks[0]
                 .drops

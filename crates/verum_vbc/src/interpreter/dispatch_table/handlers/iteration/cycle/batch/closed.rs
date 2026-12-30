@@ -149,7 +149,6 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
             || !call.can_repeat()
             || call.receiver.0 >= frame.reg_count
             || call.receiver == call.dst
-            || !frame.receiver_may_be_borrowed(call.receiver)
             || !state.call_stack.can_push()
             || !super::super::super::eligible(state, call.target)
             || state.transient.pending_projection()
@@ -349,12 +348,17 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         }
         // This is the sole commit point. A vacancy failure is still a
         // normal New, with its decoded operands and paid PC intact.
+        // A previous call may have populated the plans in a different
+        // frame. Stage this frame's grant even on its first use. No
+        // receiver history changes on a failed allocation.
+        let grant = state.call_stack.stage_nested_receiver(call.receiver)?;
         let (_, bits) = state.heap.closed_owner(fields.len(), turns, |addr| {
             !state.cbgr_mutable_ptrs.contains(&addr)
                 && !state.cbgr_allocations.contains(
                     &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
                 )
         })?;
+        grant();
         let registers = &mut state.registers;
         // Transfer, productive calls and the empty call all reuse the same
         // dead window. Charge all lifetimes independently, even when the

@@ -267,6 +267,28 @@ impl CallStack {
         Ok(popped)
     }
 
+    /// Stage the real receiver grant for an uninterrupted nested call. The
+    /// root has separate exact history and a Locals callback, so it must
+    /// use ordinary dispatch. On a fresh bucket reject aliases with other
+    /// registers whose preflight observed the old history. Holding this
+    /// borrow locks the frame until commit. Dropping it records nothing.
+    #[inline]
+    pub(super) fn stage_nested_receiver(&mut self, register: Reg) -> Option<impl FnOnce() + '_> {
+        if self.frames.len() <= 1 {
+            return None;
+        }
+        let frame = self.frames.last_mut()?;
+        let width = 8 * frame.borrowed_receivers.len();
+        let slot = usize::from(register.0);
+        if register.0 >= frame.reg_count
+            || (!frame.receiver_may_be_borrowed(register)
+                && (slot >= width || slot + width < usize::from(frame.reg_count)))
+        {
+            return None;
+        }
+        Some(move || frame.borrow_receiver(register))
+    }
+
     /// Mark every grant, including a second grant in the same inline bucket.
     /// Neither a subsequent write nor the end of a loop revokes an alias.
     #[inline]

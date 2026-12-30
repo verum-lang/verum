@@ -145,7 +145,7 @@ impl Cache {
                 image.set(r, lanes[usize::from(id)]);
                 replaced |= 1 << r.0;
             }
-            for &r in &block.drops {
+            for &super::super::Retirement { reg: r, .. } in &block.drops {
                 if r.0 >= parent.reg_count || replaced & (1 << r.0) == 0 {
                     return None;
                 }

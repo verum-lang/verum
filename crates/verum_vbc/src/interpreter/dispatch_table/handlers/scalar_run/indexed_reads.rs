@@ -231,7 +231,7 @@ impl Plan {
         inst: I,
         slots: u16,
         carrier: &mut Maybe<(Reg, u8)>,
-        drops: Maybe<&mut List<Reg>>,
+        drops: Maybe<&mut List<graph::Retirement>>,
     ) -> Maybe<()> {
         let (dst, id) = match inst {
             I::GetF {
@@ -328,7 +328,11 @@ impl Plan {
                 if matches!(type_ref, TypeRef::Concrete(TypeId::INT | TypeId::FLOAT))
                     && crate::drop_plan::has_trivial_cleanup(&type_ref) =>
             {
-                drops?.push(src);
+                drops?.push(graph::Retirement {
+                    reg: src,
+                    source: self.current(src),
+                    float: matches!(type_ref, TypeRef::Concrete(TypeId::FLOAT)),
+                });
                 (src, self.intern(ValueDef::Unit)?)
             }
             _ => return None,
@@ -744,8 +748,9 @@ impl Cache {
                 return None;
             }
             let i = u8::try_from(self.graphs.len()).ok()?;
-            self.graphs
-                .push(graph::Flow::link(code, pc, f.register_count, scope)?);
+            let mut flow = graph::Flow::link(code, pc, f.register_count, scope)?;
+            flow.bind_projection(caller, incoming, f.register_count);
+            self.graphs.push(flow);
             Some(i)
         });
         let reads = reads.filter(|_| graph.is_none());
@@ -765,7 +770,10 @@ impl Cache {
             reads,
             invariant: reads
                 .and_then(|i| self.sites[i as usize].as_ref()?.2.as_ref())
-                .map_or(0, |p| p.invariant_lanes([result, condition, output, dst])),
+                .map_or(0, |p| match p.backedge.as_deref() {
+                    Some(edge) if linked => edge.invariant,
+                    _ => p.invariant_lanes(incoming),
+                }),
         })
     }
 

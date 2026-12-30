@@ -353,7 +353,6 @@ pub(in crate::interpreter::dispatch_table::handlers) fn execute_owner(
         || !prefix.consumed_by(edge.receiver, edge.dst)
         || edge.resume >= prefix.landing
         || edge.resume <= prefix.header
-        || !frame.receiver_may_be_borrowed(edge.receiver)
         || !state
             .conventions
             .checked_mutable_edge(&state.module, caller, edge.target)

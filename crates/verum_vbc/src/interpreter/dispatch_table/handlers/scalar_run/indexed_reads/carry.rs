@@ -7,7 +7,10 @@ pub(super) struct Backedge {
     pub(super) incoming: [Reg; 4],
     delayed: List<(Reg, Id)>,
     immediate: List<(Reg, Id)>,
-    copies: List<(Id, Id)>,
+    // Physical register and its incoming/outgoing lane numbers. A banked
+    // turn needs both lanes. A closed lifetime needs just the carry slots.
+    copies: List<(Reg, Id, Id)>,
+    pub(super) invariant: u64,
     bound: u64,
     destinations: u128,
     continuation: bool,
@@ -21,6 +24,7 @@ impl Backedge {
             delayed: List::new(),
             immediate: List::new(),
             copies: List::new(),
+            invariant: plan.invariant_lanes(incoming),
             bound: 0,
             destinations: 0,
             continuation: plan.continuation.is_some(),
@@ -57,11 +61,23 @@ impl Backedge {
         Some(edge)
     }
 
+    // A dynamic operand miss can unlink the suffix after this edge
+    // was built. Its exit lane numbers belong to the old plan.
+    #[inline]
+    pub(super) fn covers(&self, plan: &Plan) -> bool {
+        self.continuation == plan.continuation.is_some()
+    }
+
     fn bind(&mut self, reg: Reg, id: usize) {
         if let Some(&(_, previous)) = self.delayed.iter().find(|&&(r, _)| r == reg) {
-            self.copies.push((id as Id, previous));
+            self.copies.push((reg, id as Id, previous));
             self.bound |= 1_u64 << id;
         }
+    }
+
+    #[inline]
+    pub(super) fn feedback(&self) -> impl Iterator<Item = (Reg, Id)> + '_ {
+        self.copies.iter().map(|&(reg, _, id)| (reg, id))
     }
 
     fn defines(&self, reg: Reg) -> bool {
@@ -172,7 +188,7 @@ impl TurnValues {
             .expect("linked private read plan");
         let link = plan.backedge.as_deref().filter(|edge| {
             linked
-                && plan.continuation.is_some() == edge.continuation
+                && edge.covers(plan)
                 && self.root.is_none_or(|r| !edge.defines(r))
         });
         let next = self.last ^ usize::from(self.pending.is_some());
@@ -194,7 +210,7 @@ impl TurnValues {
         if let Some(last) = previous {
             // Only a complete continuation can reach this point twice.
             let edge = link.expect("stable private backedge");
-            for &(id, src) in &edge.copies {
+            for &(_, id, src) in &edge.copies {
                 current[id as usize] = last[src as usize];
             }
             ready |= edge.bound;
