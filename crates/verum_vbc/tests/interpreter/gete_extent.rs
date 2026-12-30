@@ -9,6 +9,9 @@ use crate::{
 };
 use std::mem::size_of_val;
 
+#[path = "sete_extent.rs"]
+mod sete_extent;
+
 fn reader(borrowed: bool) -> Interpreter {
     let mut module = VbcModule::new("index_extent".into());
     let mut entry = FunctionDescriptor::new(module.intern_string("read"));

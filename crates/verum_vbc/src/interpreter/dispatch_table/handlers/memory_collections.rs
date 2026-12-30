@@ -2017,89 +2017,46 @@ pub(super) fn set_index(
         return Ok(DispatchResult::Continue);
     }
 
-    // Auto-dereference CBGR register-based references, same as GET_E.
-    let arr_val = state.get_reg(arr);
-    use super::super::handlers::cbgr_helpers::{
-        decode_cbgr_ref as decode_cbgr_ref2, is_cbgr_ref as is_cbgr_ref2,
-    };
-    // SET_E-FATREF-1: FatRef (slice) writes FIRST — the exact mirror of
-    // `handle_get_index`'s FatRef read branch, honoring the `reserved`
-    // elem-size tag (0 = NaN-boxed Value, 1/2/4/8 = raw little-int).
-    // Pre-fix SET_E had NO FatRef branch at all: a FatRef also passes
-    // `is_ptr()`, so `buf[i] = v` through a `&mut [Int]` slice fell into
-    // the header-probing object path, read the FatRef struct bytes as an
-    // ObjectHeader, and stored NaN-BOXED Values where the elem_size=8
-    // read path expects RAW i64 — `Char.encode_utf16`'s `buf[0] = code`
-    // wrote box bits that read back as 0x7FF9_…_0041 (audit text/text
-    // §Z4; read/write representation asymmetry is a kernel-soundness
-    // class, so the write side must consult the SAME tag the read side
-    // does).
-    {
-        let target = if is_cbgr_ref2(&arr_val) {
-            let (abs_index, _gen) = decode_cbgr_ref2(arr_val);
-            state.registers.get_absolute(abs_index)
-        } else {
-            arr_val
-        };
-        if target.is_fat_ref() {
-            let fat = target.as_fat_ref();
-            let idx_val = state.get_reg(idx).as_i64();
-            let len = fat.len() as i64;
-            if idx_val < 0 || idx_val >= len {
-                return Err(InterpreterError::Panic {
-                    message: format!(
-                        "Slice index out of bounds: index {} but length is {}",
-                        idx_val, len
-                    ),
-                });
-            }
-            let base_ptr = fat.ptr();
-            if base_ptr.is_null() {
-                return Err(InterpreterError::NullPointer);
-            }
-            place.require_write()?;
-            fat_ref_write_element(&fat, idx_val as usize, state.get_reg(val));
-            state.heap.advance_epoch();
-            return Ok(DispatchResult::Continue);
+    // Reuse the already resolved receiver and its intersected borrow rights.
+    // Peeling the original operand a second time loses chained register loans.
+    let arr_val = place.value;
+    if arr_val.is_fat_ref() {
+        let fat = arr_val.as_fat_ref();
+        let idx_val = state.get_reg(idx).as_i64();
+        let len = fat.len() as i64;
+        if idx_val < 0 || idx_val >= len {
+            return Err(InterpreterError::Panic {
+                message: format!("Slice index out of bounds: index {} but length is {}", idx_val, len),
+            });
         }
-    }
-    let arr_val = if is_cbgr_ref2(&arr_val) {
-        let (abs_index, _gen) = decode_cbgr_ref2(arr_val);
-        state.registers.get_absolute(abs_index)
-    } else if arr_val.is_thin_ref() {
-        let thin_ref = state.heap.thin_ref(arr_val)?;
-        if thin_ref.ptr.is_null() {
+        if fat.ptr().is_null() {
             return Err(InterpreterError::NullPointer);
         }
-        unsafe { *(thin_ref.ptr as *const Value) }
-    } else if arr_val.is_ptr()
-        && !arr_val.is_nil()
-        && state
-            .cbgr_mutable_ptrs
-            .contains(&(arr_val.as_ptr::<u8>() as usize))
-    {
-        // **Task #24 — interior-field-ref auto-deref for SetIdx**.
-        // Mirrors `handle_get_index`: `&record.field` lowers to
-        // `Value::from_ptr(field_ptr)` tracked in `cbgr_mutable_ptrs`.
-        // Writes through `&self.list_field[i] = v` need the same deref
-        // or they corrupt the parent record's header memory.
-        unsafe { *(arr_val.as_ptr::<Value>()) }
-    } else {
-        arr_val
-    };
-
+        place.require_write()?;
+        check_raw_fat_view(state, &fat, "SetE")?;
+        fat_ref_write_element(&fat, idx_val as usize, state.get_reg(val));
+        state.heap.advance_epoch();
+        return Ok(DispatchResult::Continue);
+    }
     let ptr = checked_collection_ptr(arr_val, "array/list/map pointer", "SetE")?;
 
     let value = state.get_reg(val);
 
-    // Check if this is a List (3 Values = len, cap, backing_ptr), byte array, or Value array
-    let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
+    if !state.heap.contains(ptr.cast::<heap::ObjectHeader>()) {
+        return Err(InterpreterError::InvalidOperand {
+            message: "SetE requires a live collection owner".into(),
+        });
+    }
+    // SAFETY: exact managed membership precedes reading the descriptor.
+    let header = unsafe { &*ptr.cast::<heap::ObjectHeader>() };
     let header_size = header.size as usize;
 
     // Check for Map first (index may not be an integer)
     if header.type_id == TypeId::MAP {
         let key = state.get_reg(idx);
         super::flat_map::insert(state, arr_val, key, value, true)?;
+    } else if header.type_id.is_list_like() {
+        super::list_storage::set_index(state, &place, state.get_reg(idx), value)?;
     } else {
         // Non-map: index must be an integer
         let index = state.get_reg(idx).as_i64();
@@ -2120,36 +2077,6 @@ pub(super) fn set_index(
                 heap::typed_array_store_element(header.type_id, data_ptr, index as usize, value)
             }
             .expect("spec matched above");
-        } else if header.type_id == TypeId::LIST {
-            // List layout: [len: Value, cap: Value, backing_ptr: Value]
-            let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-            let len = unsafe { (*data_ptr).as_i64() } as usize;
-            let backing = state
-                .heap
-                .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
-                .data;
-            if index < 0 || index as usize >= len {
-                return Err(InterpreterError::IndexOutOfBounds { index, length: len });
-            }
-            let elem_offset = index as usize * std::mem::size_of::<Value>();
-            let data_ptr = unsafe { backing.add(elem_offset) };
-            unsafe { *(data_ptr as *mut Value) = value };
-        } else if header.type_id == TypeId::BYTE_LIST {
-            // BYTE_LIST: write the value's low byte into the packed
-            // backing.  Mirrors the LIST branch but with 1-byte
-            // element stride.
-            let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-            let len = unsafe { (*data_ptr).as_i64() } as usize;
-            let backing = state
-                .heap
-                .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
-                .data;
-            if index < 0 || index as usize >= len {
-                return Err(InterpreterError::IndexOutOfBounds { index, length: len });
-            }
-            let elem_ptr =
-                unsafe { backing.add(index as usize) };
-            unsafe { *(elem_ptr as *mut u8) = (value.as_i64() & 0xFF) as u8 };
         } else {
             // Array/Tuple - elements are stored directly
             let element_count = header_size / std::mem::size_of::<Value>();

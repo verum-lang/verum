@@ -61,75 +61,53 @@ pub(crate) fn resolve_live_list_view(
         return None;
     }
     let place = super::cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
-    if !place.capabilities.has(Capabilities::READ) {
-        return None;
+    if writable {
+        place.require_write().ok()?;
     }
-    if writable && !place.capabilities.has(Capabilities::WRITE) {
-        return None;
-    }
-    if state.heap.projection_len(place.value).ok()?.is_some() {
-        return None;
-    }
-    if !place.value.is_regular_ptr() || place.value.is_nil() {
-        return None;
-    }
-    let owner = place.value.as_ptr::<heap::ObjectHeader>();
-    if owner.is_null() || !state.heap.contains(owner) {
-        return None;
-    }
-    // SAFETY: exact heap membership verified above.
-    let header = unsafe { &*owner };
-    if header.type_id != crate::TypeId::LIST
-        || !header.is_valid()
-        || header
-            .flags
-            .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
-        || (header.size as usize) < 3 * std::mem::size_of::<Value>()
-        || (header.capabilities & Capabilities::READ) == 0
-    {
-        return None;
-    }
-    if writable && (header.capabilities & Capabilities::WRITE) == 0 {
-        return None;
-    }
-    // SAFETY: header.size >= 3 * size_of::<Value>() verified above.
-    let fields = unsafe { (owner as *const u8).add(heap::OBJECT_HEADER_SIZE) as *const Value };
-    let len = exact_int(unsafe { fields.read_unaligned() })
-        .and_then(|n| usize::try_from(n).ok())?;
-    let cap = exact_int(unsafe { fields.add(1).read_unaligned() })
-        .and_then(|n| usize::try_from(n).ok())?;
-    if len > cap {
-        return None;
-    }
-    let backing_val = unsafe { fields.add(2).read_unaligned() };
-    if cap == 0 && (backing_val.is_nil() || (backing_val.is_regular_ptr() && backing_val.as_ptr::<u8>().is_null())) {
+    let extent = if writable { Extent::ManagedWrite } else { Extent::ManagedRead };
+    let storage = Storage::from_owner(state, place.value, extent).ok()?;
+    if storage.capacity == 0 && storage.data.is_null() {
         return Some((std::ptr::null_mut(), 0));
     }
-    if !backing_val.is_regular_ptr() || backing_val.is_nil() {
-        return None;
-    }
-    let backing_ptr = backing_val.as_ptr::<u8>();
-    if backing_ptr.is_null() {
-        return None;
-    }
-    let bv = state.heap.backing_view(backing_ptr);
-    let required = cap.checked_mul(std::mem::size_of::<Value>())?;
-    if bv.owner != Some(backing_ptr) || bv.payload_size.is_none_or(|sz| sz < required) {
-        return None;
-    }
-    if writable
-        && (state.heap.has_projections(backing_ptr as usize)
-            || state.source_heap_slots.contains_key(&(backing_ptr as usize)))
+    // JIT borrows only a complete managed backing, never a payload alias.
+    // LiveRead/LiveWrite additionally support registered bridge storage.
+    let backing = storage.backing.as_ptr::<u8>();
+    if backing.wrapping_add(heap::OBJECT_HEADER_SIZE) != storage.data
+        || (writable && (state.heap.has_projections(backing.addr())
+            || state.source_heap_slots.contains_key(&backing.addr())))
     {
         return None;
     }
-    Some((bv.data as *mut u64, len as u64))
+    Some((storage.data.cast(), storage.len as u64))
 }
 
+#[derive(Clone, Copy)]
 enum Extent {
     Physical,
     LiveRead,
+    LiveWrite,
     ManagedRead,
+    ManagedWrite,
+}
+
+impl Extent {
+    fn managed(self) -> bool {
+        matches!(self, Self::ManagedRead | Self::ManagedWrite)
+    }
+
+    /// Reference authority is checked by the caller. Both allocations can
+    /// further restrict access. Never treat READ alone as READ plus WRITE.
+    fn required(self) -> u16 {
+        match self {
+            Self::Physical => 0,
+            Self::LiveRead | Self::ManagedRead => Capabilities::READ,
+            Self::LiveWrite | Self::ManagedWrite => Capabilities::READ | Capabilities::WRITE,
+        }
+    }
+
+    fn check_access(self, actual: u16) -> InterpreterResult<()> {
+        super::byte_span::require(actual, self.required() & !actual)
+    }
 }
 
 struct Storage {
@@ -157,12 +135,15 @@ impl Storage {
         }
         // SAFETY: exact membership proves the live object header.
         let header = unsafe { &*owner };
-        if matches!(extent, Extent::ManagedRead)
-            && (header.type_id != crate::TypeId::LIST || !header.is_valid()
-                || header.flags.contains(heap::ObjectFlags::VARIANT))
-        {
+        if extent.managed() && header.type_id != crate::TypeId::LIST {
             return Err(invalid("expected a live direct List"));
         }
+        if !matches!(extent, Extent::Physical)
+            && (!header.is_valid() || header.flags.contains(heap::ObjectFlags::VARIANT))
+        {
+            return Err(invalid("expected a live List descriptor"));
+        }
+        extent.check_access(header.capabilities)?;
         let width =
             header.type_id.list_storage_stride().ok_or_else(|| {
                 invalid(format!("unknown List storage type: {:?}", header.type_id))
@@ -182,7 +163,9 @@ impl Storage {
         let backing_value = unsafe { fields.add(2).read_unaligned() };
         let data = if backing_value.is_regular_ptr() {
             backing_value.as_ptr::<u8>()
-        } else if matches!(extent, Extent::ManagedRead) {
+        } else if capacity == 0 && backing_value.is_nil() {
+            std::ptr::null_mut()
+        } else if extent.managed() {
             return Err(invalid("expected a managed List backing"));
         } else if backing_value.is_int() {
             backing_value.try_as_u128_bits()
@@ -202,19 +185,33 @@ impl Storage {
                 len,
             });
         }
-        let required = capacity.checked_mul(width);
-        let backing = state.heap.backing_view_for(data, required.unwrap_or(0));
-        let extent = match (backing.payload_size, extent) {
-            (Some(bytes), _) => Some(bytes),
-            (None, Extent::ManagedRead) => None,
-            (None, Extent::Physical) => super::cbgr::bridge_extent_room(state, data as usize),
-            // An invalidated bridge can remain allocated until its last guard
-            // drains. A new read needs a live generation at the allocation base.
-            (None, Extent::LiveRead) => super::cbgr::bridge_projection_extent(state, data as usize)?
-                .map(|(base, bytes)| bytes - (data as usize - base)),
-        }.ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
-        let required = required
+        let required = capacity.checked_mul(width)
             .ok_or_else(|| invalid("List storage capacity byte extent overflow"))?;
+        let backing = state.heap.backing_view_for(data, required);
+        let extent = match (backing.owner, backing.payload_size) {
+            (Some(base), Some(bytes)) => {
+                if !matches!(extent, Extent::Physical) {
+                    // SAFETY: backing_view_for supplies the exact base of a live
+                    // managed object. No mutation or reentry since that lookup.
+                    let buffer = unsafe { &*base.cast::<heap::ObjectHeader>() };
+                    if base == owner.cast() || !buffer.is_valid() {
+                        return Err(invalid("expected a live separate List backing"));
+                    }
+                    extent.check_access(buffer.capabilities)?;
+                }
+                Some(bytes)
+            }
+            _ if extent.managed() => None,
+            _ if matches!(extent, Extent::Physical) => {
+                super::cbgr::bridge_extent_room(state, data.addr())
+            }
+            _ => {
+                let (base, bytes) = super::cbgr::bridge_projection_extent(state, data.addr())?
+                    .ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
+                super::byte_span::check_bridge_access(state, base, extent.required())?;
+                bytes.checked_sub(data.addr() - base)
+            }
+        }.ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
         if required > extent {
             return Err(invalid(
                 "List storage capacity exceeds its allocation extent",
@@ -230,6 +227,29 @@ impl Storage {
             len,
         })
     }
+
+    fn live_index(&self, index: Value) -> InterpreterResult<i64> {
+        let index = exact_int(index).ok_or_else(|| invalid("List index is not a representable Int"))?;
+        if !usize::try_from(index).is_ok_and(|n| n < self.len) {
+            return Err(InterpreterError::IndexOutOfBounds { index, length: self.len });
+        }
+        Ok(index)
+    }
+
+    fn write(&self, index: i64, value: Value) -> InterpreterResult<()> {
+        let (address, _) = self.range(index, 1)?;
+        if self.width == 1 {
+            let byte = value.try_as_i64()
+                .ok_or_else(|| invalid("packed List storage requires a byte value"))?;
+            // SAFETY: range proved one byte in the selected backing.
+            unsafe { address.write(byte as u8) };
+        } else {
+            // SAFETY: range proved one full Value in the selected backing.
+            unsafe { address.cast::<Value>().write_unaligned(value) };
+        }
+        Ok(())
+    }
+
     fn range(&self, index: i64, count: i64) -> InterpreterResult<(*mut u8, usize)> {
         let index =
             usize::try_from(index).map_err(|_| invalid("List storage range has negative index"))?;
@@ -648,7 +668,7 @@ impl Storage {
         if !owner.is_regular_ptr() {
             return None;
         }
-        let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
+        let storage = Storage::from_owner(state, owner, Extent::ManagedWrite).ok()?;
         if storage.width != size_of::<Value>() {
             return None;
         }
@@ -865,16 +885,26 @@ pub(super) fn get_index(
     index: Value,
 ) -> InterpreterResult<()> {
     let storage = Storage::from_owner(state, owner, Extent::LiveRead)?;
-    let index = exact_int(index).ok_or_else(|| invalid("List index is not a representable Int"))?;
-    if !usize::try_from(index).is_ok_and(|n| n < storage.len) {
-        return Err(InterpreterError::IndexOutOfBounds { index, length: storage.len });
-    }
+    let index = storage.live_index(index)?;
     let (value, address) = storage.read_at(index)?;
     state.set_reg(dst, value);
     if state.hessian_input.is_some() && storage.encoding == crate::TypeId::LIST {
         bind_hessian_address(state, dst, address, value)?;
     }
     Ok(())
+}
+
+/// SetE can update only the initialized prefix. The physical storage
+/// intrinsic has a distinct capacity contract for initialization.
+pub(super) fn set_index(
+    state: &mut InterpreterState,
+    place: &ReceiverPlace,
+    index: Value,
+    value: Value,
+) -> InterpreterResult<()> {
+    place.require_write()?;
+    let storage = Storage::from_owner(state, place.value, Extent::LiveWrite)?;
+    storage.write(storage.live_index(index)?, value)
 }
 
 /// Re-resolve the live List each step so growth can replace its backing.
@@ -1053,18 +1083,7 @@ pub(super) fn access(
             let value = read_reg(state)?;
             super::super::super::autodiff_record::reject_hessian_store(state,value);
             let value = state.get_reg(value);
-            let (address, _) = storage.range(index, 1)?;
-            if storage.width == 1 {
-                let byte = value
-                    .try_as_i64()
-                    .ok_or_else(|| invalid("packed List storage requires a byte value"))?
-                    as u8;
-                // SAFETY: range proved one byte writable in the owned buffer.
-                unsafe { address.write(byte) };
-            } else {
-                // SAFETY: range proved a full Value slot writable.
-                unsafe { (address as *mut Value).write_unaligned(value) };
-            }
+            storage.write(index, value)?;
             state.set_reg(dst, Value::unit());
         }
         0x0A => {
