@@ -1650,7 +1650,7 @@ impl VbcCodegen {
                 });
             }
         }
-        apply_function_signatures_indexed(&mut self.ctx.functions, &signatures);
+        apply_function_signatures_indexed(&mut self.ctx.functions, signatures);
         for (owner, source_name, id) in scoped_free_declarations {
             if let Some(info) = self.ctx.lookup_function_by_id(id).cloned() {
                 self.ctx
@@ -2178,6 +2178,7 @@ impl VbcCodegen {
 
 // Read current alias ownership once; a persistent reverse index could retain
 // names that authoritative registration has since rebound to another ID.
+#[derive(Clone)]
 struct ImportedSignature {
     result: TypeRef,
     yielded: Option<TypeRef>,
@@ -2187,53 +2188,38 @@ struct ImportedSignature {
     parameter_names: verum_common::List<String>,
 }
 
-fn apply_signature_to_info(info: &mut FunctionInfo, signature: &ImportedSignature) {
-    info.return_type = Some(signature.result.clone());
-    info.yield_type = signature.yielded.clone();
+fn apply_signature_to_info(info: &mut FunctionInfo, signature: ImportedSignature) {
+    info.return_type = Some(signature.result);
+    info.yield_type = signature.yielded;
     // Stage-one placeholders do not establish receiver roles or named
     // arguments. Restore them from the same source-owned declaration
     // that supplies structural parameter and result types.
-    info.param_names = signature.parameter_names.as_slice().to_vec();
+    info.param_names = signature.parameter_names.into();
     info.param_count = info.param_names.len();
     // Preserve the source signature, including reference qualifiers,
     // while translating every nominal identity into the consumer pool.
     // Reconstructing it from ABI parameters would lose those qualifiers.
-    info.callable_signature = signature.callable.clone();
+    info.callable_signature = signature.callable;
     if info.intrinsic_name.is_none()
-        && let Some(name) = &signature.intrinsic_name
+        && let Some(name) = signature.intrinsic_name
     {
-        info.intrinsic_name = Some(name.clone());
+        info.intrinsic_name = Some(name);
     }
-    if let Some(name) = &signature.result_name {
-        info.return_type_name = Some(name.clone());
+    if let Some(name) = signature.result_name {
+        info.return_type_name = Some(name);
         info.return_type_inner = None;
     }
 }
 
 fn apply_function_signatures_indexed(
     registry: &mut super::FunctionRegistry,
-    signatures: &Map<FunctionId, ImportedSignature>,
+    signatures: Map<FunctionId, ImportedSignature>,
 ) {
     if signatures.is_empty() {
         return;
     }
-    for (&id, signature) in signatures {
-        registry.update_by_id(id, |info| apply_signature_to_info(info, signature));
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn apply_function_signatures<'a>(
-    functions: impl Iterator<Item = &'a mut FunctionInfo>,
-    signatures: &Map<FunctionId, ImportedSignature>,
-) {
-    if signatures.is_empty() {
-        return;
-    }
-    for info in functions {
-        if let Some(signature) = signatures.get(&info.id) {
-            apply_signature_to_info(info, signature);
-        }
+    for (id, signature) in signatures {
+        registry.update_by_id_with(id, signature, apply_signature_to_info);
     }
 }
 

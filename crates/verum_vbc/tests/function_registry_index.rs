@@ -175,7 +175,130 @@ fn assert_forms(registry: &FunctionRegistry, dotted: &str, colon: &str) {
     );
 }
 
+fn assert_max(registry: &FunctionRegistry) {
+    let expected = registry
+        .values()
+        .map(|value| value.id.0)
+        .filter(|&id| id < u32::MAX / 4)
+        .max();
+    assert_eq!(registry.max_non_sentinel_id(), expected);
+}
+
+fn assert_prepared_max(registry: &mut FunctionRegistry, expected: Option<u32>) {
+    assert_max(registry);
+    registry.prepare_shared_base();
+    assert!(registry.is_prepared_shared_base());
+    assert_eq!(registry.max_non_sentinel_id(), expected);
+    assert_max(registry);
+}
+
+#[test]
+fn registry_max_tracks_the_last_alias_and_sentinel_transitions() {
+    let cutoff = u32::MAX / 4;
+    let mut registry = FunctionRegistry::new();
+    registry.insert("first".into(), info(1, 0));
+    assert_prepared_max(&mut registry, Some(1));
+    registry.get_mut("first").unwrap().id = FunctionId(42);
+    assert_prepared_max(&mut registry, Some(42));
+
+    registry.insert("alias".into(), info(42, 0));
+    registry.insert("first".into(), info(0, 0));
+    assert_max(&registry);
+    registry.remove("alias");
+    assert_eq!(registry.max_non_sentinel_id(), Some(0));
+    registry.insert("first".into(), info(cutoff, 0));
+    registry.insert("sentinel".into(), info(u32::MAX, 0));
+    assert_prepared_max(&mut registry, None);
+
+    registry.entry("added".into()).or_insert(info(3, 0)).id = FunctionId(cutoff - 1);
+    assert_prepared_max(&mut registry, Some(cutoff - 1));
+    registry.update_by_id(FunctionId(cutoff - 1), |v| v.id = FunctionId(cutoff));
+    assert_max(&registry);
+    registry.update_by_id(FunctionId(cutoff), |v| v.id = FunctionId(99));
+    assert_prepared_max(&mut registry, Some(99));
+    registry.clear();
+    assert_prepared_max(&mut registry, None);
+}
+
+#[test]
+fn registry_max_uses_only_visible_aliases_before_and_after_flattening() {
+    let mut base: FunctionRegistry = [
+        ("high".into(), info(99, 0)),
+        ("alias".into(), info(99, 0)),
+        ("middle".into(), info(40, 0)),
+        ("low".into(), info(7, 0)),
+    ]
+    .into_iter()
+    .collect();
+    base.prepare_shared_base();
+    let shared = std::sync::Arc::new(base);
+    let mut local = FunctionRegistry::with_base(shared.clone());
+    assert_max(&local);
+    local.insert("new".into(), info(3, 0));
+    assert_max(&local);
+    local.remove("alias");
+    assert_max(&local);
+    local.get_mut("high").unwrap().id = FunctionId(5);
+    assert_eq!(local.max_non_sentinel_id(), Some(40));
+    local
+        .entry("middle".into())
+        .and_modify(|v| v.id = FunctionId(u32::MAX));
+    assert_max(&local);
+    local.entry("alias".into()).or_insert(info(120, 0));
+    assert_max(&local);
+    local.remove("alias");
+    assert_prepared_max(&mut local, Some(7));
+    assert_eq!(shared.max_non_sentinel_id(), Some(99));
+}
+
+#[test]
+fn registry_max_recovers_from_partial_point_and_bulk_mutations() {
+    let mut registry = FunctionRegistry::new();
+    registry.insert("f".into(), info(2, 0));
+    assert_prepared_max(&mut registry, Some(2));
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            registry.update_by_id(FunctionId(2), |v| {
+                v.id = FunctionId(51);
+                panic!("after updating id");
+            });
+        }))
+        .is_err()
+    );
+    assert_prepared_max(&mut registry, Some(51));
+
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            registry.entry("f".into()).and_modify(|v| {
+                v.id = FunctionId(1);
+                panic!("after updating entry");
+            });
+        }))
+        .is_err()
+    );
+    assert_prepared_max(&mut registry, Some(1));
+
+    registry.values_mut().next().unwrap().id = FunctionId(88);
+    assert_max(&registry);
+    registry.insert("temporary".into(), info(3, 0));
+    assert_prepared_max(&mut registry, Some(88));
+    registry.retain(|name, _| name == "temporary");
+    assert_prepared_max(&mut registry, Some(3));
+
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            registry.retain(|_, v| {
+                v.id = FunctionId(u32::MAX);
+                panic!("after updating retained entry");
+            });
+        }))
+        .is_err()
+    );
+    assert_prepared_max(&mut registry, None);
+}
+
 fn assert_index(registry: &FunctionRegistry) {
+    assert_max(registry);
     // Include absent and removed-key suffixes so phantom index entries cannot
     // hide merely because the corresponding map key has disappeared.
     for suffix in [

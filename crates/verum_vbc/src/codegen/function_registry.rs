@@ -13,8 +13,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, btree_set, hash_map};
 use std::hash::Hash;
 use std::iter::Peekable;
 use std::ops::{Bound, Index};
-use std::sync::Arc;
-use verum_common::{Map, Set};
+use std::sync::{Arc, OnceLock};
+use verum_common::{List, Map, Set};
 
 /// Maps visible names to function metadata for one compilation unit.
 /// Local edits can shadow or hide names in an immutable shared base.
@@ -46,9 +46,9 @@ pub struct FunctionRegistry {
     identity_names: Map<FunctionId, Set<String>>,
     dirty_identity_names: Map<String, Option<FunctionId>>,
     identity_index_ready: bool,
-    /// Cached upper bound on non-sentinel (`< u32::MAX / 4`) function IDs in
-    /// `self.entries` (refreshed accurately on `prepare_shared_base`).
-    max_non_sentinel_id: Option<u32>,
+    /// Exact for the visible snapshot when initialized. An initialized None
+    /// means the registry contains no non-sentinel IDs.
+    max_non_sentinel_id: OnceLock<Option<u32>>,
 }
 
 fn remove_identity_name(index: &mut Map<FunctionId, Set<String>>, id: FunctionId, name: &String) {
@@ -190,28 +190,35 @@ impl FunctionRegistry {
             self.flatten_base();
         }
         self.refresh_identity_index();
-        if self.max_non_sentinel_id.is_none() && !self.entries.is_empty() {
-            const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-            self.max_non_sentinel_id = self
-                .entries
-                .values()
-                .map(|f| f.id.0)
-                .filter(|&id| id < SENTINEL_THRESHOLD)
-                .max();
-        }
+        // Resolve once here, before parallel consumers share this snapshot.
+        let _ = self.max_non_sentinel_id();
     }
 
-    /// O(1) upper bound of non-sentinel (`< u32::MAX / 4`) function IDs when
-    /// prepared as a shared base, falling back to a scan otherwise.
+    /// O(1) after preparation or the first read of an unchanged snapshot.
     pub fn max_non_sentinel_id(&self) -> Option<u32> {
         const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-        if self.base.is_none() && self.max_non_sentinel_id.is_some() {
-            return self.max_non_sentinel_id;
-        }
-        self.values()
-            .map(|f| f.id.0)
-            .filter(|&id| id < SENTINEL_THRESHOLD)
-            .max()
+        *self.max_non_sentinel_id.get_or_init(|| {
+            if self.is_prepared_shared_base() {
+                return self
+                    .identity_names
+                    .keys()
+                    .map(|id| id.0)
+                    .filter(|&id| id < SENTINEL_THRESHOLD)
+                    .max();
+            }
+            if let Some(base) = &self.base
+                && self.entries.is_empty()
+                && self.removed.is_empty()
+            {
+                return base.max_non_sentinel_id();
+            }
+            // The ID index can still include stale aliases after handing out
+            // mutable references. Overlays can also hide inherited maxima.
+            self.values()
+                .map(|info| info.id.0)
+                .filter(|&id| id < SENTINEL_THRESHOLD)
+                .max()
+        })
     }
 
     /// True if this registry satisfies all invariants for `with_base`.
@@ -616,13 +623,7 @@ impl FunctionRegistry {
     /// Bind a name locally and return its previous visible metadata, if any.
     /// Reinserting a removed name makes the new binding visible again.
     pub fn insert(&mut self, name: String, info: FunctionInfo) -> Option<FunctionInfo> {
-        const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-        if info.id.0 < SENTINEL_THRESHOLD {
-            self.max_non_sentinel_id = Some(
-                self.max_non_sentinel_id
-                    .map_or(info.id.0, |cur| cur.max(info.id.0)),
-            );
-        }
+        self.max_non_sentinel_id.take();
         if self.identity_index_ready {
             let old = self
                 .dirty_identity_names
@@ -684,6 +685,7 @@ impl FunctionRegistry {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.max_non_sentinel_id.take();
         if let Some((key, info)) = self.entries.remove_entry(name) {
             self.ordered_names.remove::<str>(key.as_str());
             self.reversed_names.remove::<str>(&reversed(&key));
@@ -718,6 +720,7 @@ impl FunctionRegistry {
 
     /// Detach the shared base and clear all local bindings and indexes.
     pub fn clear(&mut self) {
+        self.max_non_sentinel_id.take();
         self.base = None;
         self.entries.clear();
         self.removed.clear();
@@ -729,12 +732,12 @@ impl FunctionRegistry {
         self.identity_names.clear();
         self.dirty_identity_names.clear();
         self.identity_index_ready = true;
-        self.max_non_sentinel_id = None;
     }
 
     /// Access a name for insertion or mutation. A visible inherited entry is
     /// copied into the overlay, while a previously removed name is vacant.
     pub fn entry(&mut self, name: String) -> FunctionRegistryEntry<'_> {
+        self.max_non_sentinel_id.take();
         if !self.entries.contains_key(&name) {
             self.cow_from_base(&name);
         }
@@ -751,7 +754,6 @@ impl FunctionRegistry {
             variant_parents: &mut self.variant_parents,
             removed: &mut self.removed,
             shadowed_count: &mut self.shadowed_count,
-            max_non_sentinel_id: &mut self.max_non_sentinel_id,
             in_base,
         }
     }
@@ -763,6 +765,7 @@ impl FunctionRegistry {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.max_non_sentinel_id.take();
         if !self.entries.contains_key(name)
             && let Some(base) = &self.base
             && !self.removed.contains(name)
@@ -784,6 +787,7 @@ impl FunctionRegistry {
         let Some(base) = self.base.take() else {
             return;
         };
+        self.max_non_sentinel_id.take();
         let extra = base
             .entries
             .len()
@@ -856,6 +860,7 @@ impl FunctionRegistry {
     }
 
     fn invalidate_identity_index(&mut self) {
+        self.max_non_sentinel_id.take();
         self.identity_index_ready = false;
         self.identity_names.clear();
         self.dirty_identity_names.clear();
@@ -889,8 +894,20 @@ impl FunctionRegistry {
     /// whole registry for every completed body. An update may itself change
     /// the ID; point and bulk mutation APIs preserve the same index contract.
     pub fn update_by_id(&mut self, id: FunctionId, mut update: impl FnMut(&mut FunctionInfo)) {
+        self.update_by_id_with(id, (), |info, ()| update(info));
+    }
+
+    /// Apply an owned fact once per live alias. Freeze the set of names
+    /// before the first mutation, since callbacks may rebind the identity.
+    /// The last alias takes the original payload even for a shared base.
+    pub(in crate::codegen) fn update_by_id_with<T: Clone>(
+        &mut self,
+        id: FunctionId,
+        payload: T,
+        mut update: impl FnMut(&mut FunctionInfo, T),
+    ) {
         self.refresh_identity_index();
-        let mut names: Vec<String> = self
+        let mut names: List<String> = self
             .identity_names
             .get(&id)
             .map(|set| set.iter().cloned().collect())
@@ -904,21 +921,30 @@ impl FunctionRegistry {
                 }
             }
         }
-        if names.is_empty() {
+        let Some(last) = names.pop() else {
             return;
-        }
-        for name in names {
+        };
+        // Invalidate before the first callback, including a partial update
+        // that unwinds before the identity index can be refreshed.
+        self.max_non_sentinel_id.take();
+        let mut apply = |name: String, value: T| {
             if !self.entries.contains_key(&name) {
                 self.cow_from_base(&name);
             }
-            self.note_identity_mutation(&name);
             let info = self
                 .entries
                 .get_mut(&name)
                 .expect("indexed alias has a live declaration");
             debug_assert_eq!(info.id, id);
-            update(info);
+            // Reuse the snapshot key. Record the old identity before calling
+            // user code, including when the update unwinds.
+            self.dirty_identity_names.insert(name, Some(id));
+            update(info, value);
+        };
+        for name in names {
+            apply(name, payload.clone());
         }
+        apply(last, payload);
         self.refresh_identity_index();
     }
 }
@@ -997,7 +1023,6 @@ pub struct FunctionRegistryEntry<'a> {
     variant_parents: &'a mut HashMap<String, HashSet<String>>,
     removed: &'a mut HashSet<String>,
     shadowed_count: &'a mut usize,
-    max_non_sentinel_id: &'a mut Option<u32>,
     in_base: bool,
 }
 
@@ -1027,13 +1052,6 @@ impl<'a> FunctionRegistryEntry<'a> {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 let info = default(entry.key());
-                const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-                if info.id.0 < SENTINEL_THRESHOLD {
-                    *self.max_non_sentinel_id = Some(
-                        self.max_non_sentinel_id
-                            .map_or(info.id.0, |cur| cur.max(info.id.0)),
-                    );
-                }
                 let key = entry.key().clone();
                 self.ordered_names.insert(key.clone());
                 self.reversed_names.insert(reversed(&key));
