@@ -1,4 +1,4 @@
-//! Closure of byte loans under scalar sums, scalar reads and private
+//! Closure of byte loans under scalar sums, integer returns and private
 //! integer tables. Only the normal frame exit may retire the descriptors.
 //! The body of every direct reader must independently prove its return
 //! fact. The VM must also witness the selected frames and actual appends.
@@ -13,6 +13,7 @@ use verum_common::well_known_types::WellKnownType;
 type Edge = (u16, FunctionId, RegRange, Reg);
 
 pub(super) struct Contract {
+    pub(super) output: Fact,
     owner: TypeId,
     constructors: List<(u32, u32)>,
     calls: List<Edge>,
@@ -23,12 +24,13 @@ pub(super) struct Contract {
 }
 
 impl Contract {
-    pub(super) fn new(f: &Function) -> Maybe<Self> {
+    pub(super) fn new(f: &Function, output: Fact) -> Maybe<Self> {
         let owner = match &f.return_type {
             TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => *id,
             _ => return None,
         };
         Some(Self {
+            output,
             owner,
             constructors: List::new(),
             calls: List::new(),
@@ -156,8 +158,11 @@ impl Contract {
         body: &Body<'_>,
         ops: &[(Transfer, u16)],
         rows: &[Maybe<Row>],
-    ) {
+    ) -> Maybe<()> {
         self.shared_slots = self.shared_table(body, ops, rows);
+        // The integer extension is strictly a shared-table contract. Reuse,
+        // a second publisher or a late loan must deny it in its entirety.
+        (self.output != Fact::Int || self.shared_slots.is_some()).then_some(())
     }
 
     // A slot borrowed as a table must never subsequently hold a view.
@@ -170,12 +175,37 @@ impl Contract {
         body: &Body<'_>,
         ops: &[(Transfer, u16)],
         frame: scans::Frame,
-    ) -> Maybe<()> {
+    ) -> Maybe<usize> {
         if f.is_generator
             || f.closure_capture_count.is_some()
             || !f.contexts.is_empty()
             || Step::invalid_witness(&body.steps).is_some()
         {
+            return None;
+        }
+        // An integer consumer can reject an input before issuing any
+        // descriptor. Prove a unique entry to the checked region, including
+        // cold branches and handlers. No callee inherits this exception.
+        let start = if self.output == Fact::Int && frame.depth == 0 {
+            ops.iter()
+                .position(|(op, _)| matches!(op, Transfer::Bytes))?
+        } else {
+            0
+        };
+        // An overloaded operator on an unproven operand may borrow its
+        // source. Permit it only on an early-return arm which cannot reach
+        // the acquisition. The prefix has only forward edges.
+        let mut issues = [false; super::MAX_STEPS];
+        issues[start] = true;
+        for i in (0..start).rev() {
+            let step = &body.steps[i];
+            if step.target.is_some_and(|to| to <= i || to > start) {
+                return None;
+            }
+            issues[i] =
+                (step.fallthrough && issues[i + 1]) || step.target.is_some_and(|to| issues[to]);
+        }
+        if !issues[0] {
             return None;
         }
         let mut addressed = 0u64;
@@ -190,6 +220,29 @@ impl Contract {
                 let bit = 1u64 << dst.0;
                 reused |= written & bit;
                 written |= bit;
+            }
+            if i < start {
+                // A method can expose the receiver's *slot*. Only parameters
+                // can be receivers here and are never written. No witness,
+                // address creation, handler or transfer into the middle.
+                match ops[i].0 {
+                    Transfer::Method
+                        if step.plain_method
+                            && usize::from(step.receiver?.0) < f.params.len()
+                            && step.args?.count == 0
+                            && usize::from(step.args?.start.0) < f.params.len() => {}
+                    Transfer::Comparison | Transfer::Arithmetic if !issues[i] => {}
+                    Transfer::Constant(_)
+                    | Transfer::Copy
+                    | Transfer::Jump
+                    | Transfer::Branch
+                    | Transfer::Return => {}
+                    _ => return None,
+                }
+                continue;
+            }
+            if step.target.is_some_and(|to| to < start) {
+                return None;
             }
             if let Some(src) = step.borrow {
                 addressed |= 1u64 << src.0;
@@ -246,7 +299,7 @@ impl Contract {
         {
             return None;
         }
-        Some(())
+        Some(start)
     }
 
     pub(super) fn transfer(
@@ -343,8 +396,12 @@ impl ViewPlan {
         (u32::from(publish) == pc && dst == output).then_some(contract.shared_slots?)
     }
 
-    pub fn returns_sum(&self) -> bool {
+    pub fn closes_readers(&self) -> bool {
         self.closed.is_some()
+    }
+
+    pub fn returns_integer(&self) -> bool {
+        self.closed.as_ref().is_some_and(|c| c.output == Fact::Int)
     }
 
     pub fn accepts_sum(&self, owner: TypeId, tag: u32, arity: u32) -> bool {

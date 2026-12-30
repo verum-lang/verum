@@ -8,9 +8,42 @@ use verum_vbc::{
 
 #[test]
 fn pausing_while_a_reader_holds_a_shared_table_revokes_both_grants() {
+    check(loans::Case::Shared);
+}
+
+#[test]
+fn integer_loan_cannot_survive_exposed_cbgr_reference() {
+    check(loans::Case::Integer);
+}
+
+#[test]
+fn suspending_before_the_first_view_denies_a_cached_integer_plan() {
+    let args = ["*", "+"].map(|s| Value::from_small_string(s).unwrap());
+    let mut vm = build(Mode::Private, true, Some(loans::Case::Guarded));
+    vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+    let before = vm.state.heap.stats().clone();
+    // is_empty and the taken JmpNot leave the frame just before AsBytes.
+    let budget = vm.state.global_instruction_count + 2;
+    vm.state.config.max_instructions = budget;
+    assert!(matches!(
+        vm.execute_function_with_args(FunctionId(0), &args),
+        Err(InterpreterError::InstructionLimitExceeded { count, limit })
+            if limit == budget && count == budget + 1
+    ));
+    assert_eq!(vm.state.heap.stats().total_allocs, before.total_allocs);
+    assert!(vm.state.get_reg(Reg(3)).is_bool());
+    vm.state.config.max_instructions = 0;
+    let value = dispatch_loop_table(&mut vm.state).unwrap();
+    assert_eq!(value.try_as_i64(), Some(85));
+    let stats = vm.state.heap.stats();
+    assert_eq!(stats.total_allocs - before.total_allocs, 4);
+    assert_eq!(stats.total_frees - before.total_frees, 1);
+}
+
+fn check(case: loans::Case) {
     let args = ["*", "+"].map(|s| Value::from_small_string(s).unwrap());
     for warm in [false, true] {
-        let mut vm = build(Mode::Private, true, Some(loans::Case::Shared));
+        let mut vm = build(Mode::Private, true, Some(case));
         if warm {
             vm.execute_function_with_args(FunctionId(0), &args).unwrap();
         }

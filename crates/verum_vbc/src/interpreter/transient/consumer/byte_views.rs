@@ -29,6 +29,9 @@ enum Fact {
     Bool,
     Unit,
     View(u16),
+    // The only writer is a copy. A loop may have run zero times.
+    // This is an exit obligation, never permission to read the slot.
+    OptionalView(u16),
     Dropped(u16),
     // LoadUnit killed this copy, without DropTyped's generation bump.
     // Keep the slot reserved until return. It cannot be read or reused.
@@ -46,8 +49,44 @@ impl Fact {
     fn owned(self) -> bool {
         matches!(
             self,
-            Self::View(_) | Self::Dropped(_) | Self::Cleared | Self::MaybeView
+            Self::View(_)
+                | Self::OptionalView(_)
+                | Self::Dropped(_)
+                | Self::Cleared
+                | Self::MaybeView
         )
+    }
+}
+
+// A repeated move may refresh an alias, but never reissue an allocation.
+// Exclude any slot with another definition, implicit receiver or address.
+fn copy_destinations(body: &Body<'_>, ops: &[(Transfer, u16)]) -> u64 {
+    let (mut seen, mut copies, mut excluded) = (0u64, 0u64, 0u64);
+    for (step, &(op, _)) in body.steps.iter().zip(ops) {
+        for reg in [step.borrow, step.receiver].into_iter().flatten() {
+            excluded |= 1 << reg.0;
+        }
+        if let Some(dst) = step.writes {
+            let bit = 1u64 << dst.0;
+            excluded |= seen & bit;
+            seen |= bit;
+            if matches!(op, Transfer::Copy) {
+                copies |= bit;
+            }
+        }
+    }
+    copies & !excluded
+}
+
+fn merge_copy(a: Fact, b: Fact) -> Maybe<Fact> {
+    use Fact::{OptionalView, Unknown, View};
+    match (a, b) {
+        (View(site) | OptionalView(site), Unknown)
+        | (Unknown, View(site) | OptionalView(site)) => Some(OptionalView(site)),
+        (View(a), OptionalView(b)) | (OptionalView(a), View(b)) if a == b => {
+            Some(OptionalView(a))
+        }
+        _ => None,
     }
 }
 
@@ -257,6 +296,14 @@ impl ViewPlan {
         }
     }
 
+    pub fn optional_at_return(&self, pc: u32, reg: Reg) -> Maybe<u16> {
+        let (_, row) = self.exits.iter().find(|(end, _)| u32::from(*end) == pc)?;
+        match row[reg.0 as usize] {
+            Fact::OptionalView(site) => Some(site),
+            _ => None,
+        }
+    }
+
     pub fn cleared_at_return(&self, pc: u32, reg: Reg) -> bool {
         self.length_only
             && self
@@ -320,25 +367,36 @@ impl ViewPlan {
         let ops = analysis.ops;
         let plan = self;
         let scanning = frame.depth != 0;
-        if !scanning
-            && !builder
-            && ops
+        if !scanning && !builder {
+            if ops
                 .iter()
                 .any(|(op, _)| matches!(op, Transfer::MakeSum(..)))
-        {
-            plan.closed = Some(closed::Contract::new(f)?);
+            {
+                plan.closed = Some(closed::Contract::new(f, Fact::ScalarSum)?);
+            } else if matches!(f.return_type, TypeRef::Concrete(TypeId::INT))
+                && ops
+                    .iter()
+                    .any(|(op, _)| matches!(op, Transfer::BorrowTable))
+            {
+                // A declared result only selects an obligation. Every reachable
+                // return through a live loan must independently establish it.
+                plan.closed = Some(closed::Contract::new(f, Fact::Int)?);
+            }
         }
         let closed = plan.closed.is_some();
-        if let Some(contract) = &mut plan.closed {
-            contract.prepare(module, f, &body, &ops, frame)?;
-        } else if ops.iter().any(|(op, _)| {
-            matches!(
-                op,
-                Transfer::FillSum | Transfer::BorrowTable | Transfer::DropAggregate(_)
-            )
-        }) {
-            return None;
-        }
+        let start = if let Some(contract) = &plan.closed {
+            contract.prepare(module, f, &body, &ops, frame)?
+        } else {
+            if ops.iter().any(|(op, _)| {
+                matches!(
+                    op,
+                    Transfer::FillSum | Transfer::BorrowTable | Transfer::DropAggregate(_)
+                )
+            }) {
+                return None;
+            }
+            0
+        };
         // Handlers cannot publish or return. Exclude every slot they
         // touch, including arguments and aliases created after TryBegin.
         let cleanup = borrowed::unwind_slots(&body.steps, &ops, closed)?;
@@ -373,6 +431,11 @@ impl ViewPlan {
         }
         // A join may forget a scalar fact. It must never forget an owner,
         // confuse two origins or combine dropped and live slots.
+        let copies = if !scanning && plan.returns_integer() {
+            copy_destinations(&body, &ops)
+        } else {
+            0
+        };
         let mut rows = List::new();
         rows.resize_with(ops.len(), || None);
         let mut args = [Fact::Unknown; WIDTH];
@@ -391,9 +454,10 @@ impl ViewPlan {
             args[..f.params.len()].fill(Fact::Int);
             args[text.0 as usize] = Fact::Input;
         }
-        rows[0] = Some(args);
+        // No non-parameter value computed before this cut is a fact.
+        rows[start] = Some(args);
         let mut work = List::new();
-        work.push(0);
+        work.push(start);
         let mut returned = false;
         while let Some(index) = work.pop() {
             *budget = budget.checked_sub(1)?;
@@ -542,7 +606,11 @@ impl ViewPlan {
                     }
                 }
                 Transfer::Copy
-                    if closed && matches!(read(0)?, Fact::Pending | Fact::AppendTo(_)) =>
+                    if closed
+                        && matches!(
+                            read(0)?,
+                            Fact::Pending | Fact::AppendTo(_) | Fact::OptionalView(_)
+                        ) =>
                 {
                     return None;
                 }
@@ -616,7 +684,7 @@ impl ViewPlan {
                     continue;
                 }
                 Transfer::Return | Transfer::ReturnUnit if scanning => return None,
-                Transfer::Return if closed && read(0)? == Fact::ScalarSum => continue,
+                Transfer::Return if closed && read(0)? == plan.closed.as_ref()?.output => continue,
                 Transfer::Return | Transfer::ReturnUnit if closed => return None,
                 Transfer::Return if (builder || plan.arguments.is_some()) && !read(0)?.owned() => {
                     continue;
@@ -646,8 +714,14 @@ impl ViewPlan {
                 let clears = plan.length_only
                     && matches!(op, Transfer::Constant(Fact::Unit))
                     && matches!(row[dst.0 as usize], Fact::View(_));
+                let refresh = copies & (1 << dst.0) != 0
+                    && matches!(op, Transfer::Copy)
+                    && matches!(
+                        (row[dst.0 as usize], output),
+                        (Fact::View(a) | Fact::OptionalView(a), Fact::View(b)) if a == b
+                    );
                 if !scanning
-                    && ((row[dst.0 as usize].owned() && !replaces_view && !clears)
+                    && ((row[dst.0 as usize].owned() && !replaces_view && !clears && !refresh)
                         || matches!(output, Fact::Dropped(_)))
                 {
                     return None;
@@ -669,13 +743,16 @@ impl ViewPlan {
             {
                 if let Some(old) = &mut rows[next] {
                     let mut changed = false;
-                    for (a, &b) in old.iter_mut().zip(&row) {
+                    for (slot, (a, &b)) in old.iter_mut().zip(&row).enumerate() {
                         if *a != b {
                             let merged = if a.owned() || b.owned() {
-                                if !scanning {
+                                if scanning {
+                                    Fact::MaybeView
+                                } else if copies & (1 << slot) != 0 {
+                                    merge_copy(*a, b)?
+                                } else {
                                     return None;
                                 }
-                                Fact::MaybeView
                             } else {
                                 Fact::Unknown
                             };
@@ -698,7 +775,7 @@ impl ViewPlan {
             return returned.then_some(());
         }
         if let Some(contract) = &mut plan.closed {
-            contract.record_table(&body, &ops, &rows);
+            contract.record_table(&body, &ops, &rows)?;
         }
         if lender && plan.loan.is_none() {
             return None;

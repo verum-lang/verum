@@ -15,6 +15,10 @@ use crate::{
 
 mod execute;
 
+#[cfg(test)]
+#[path = "../../../../../../../tests/interpreter/optional_view.rs"]
+mod optional_view;
+
 const MAX_PLANS: usize = 64;
 
 struct Issue {
@@ -231,6 +235,26 @@ impl Locals {
 }
 
 impl Window {
+    // A single static Mov may run zero or more times. An untouched
+    // destination stays Unit, including when this path skipped the issue.
+    // Every non-empty copy must still name that exact allocation. This
+    // alias cannot stand in for the primary receipt in the seen mask.
+    fn accepts_optional(
+        &self,
+        site: u16,
+        value: Value,
+        initial: (u32, u16),
+        current: (u32, u16),
+    ) -> bool {
+        initial == current
+            && (value.is_unit()
+                || value.is_regular_ptr()
+                    && self.issued.iter().any(|issue| {
+                        issue.pc == site
+                            && value.as_ptr::<u8>().addr() == issue.descriptor.address
+                    }))
+    }
+
     fn clear(&mut self) {
         self.active = None;
         self.generations.clear();
@@ -289,7 +313,7 @@ impl Views {
     fn contract(&self) -> Maybe<(usize, &ViewPlan)> {
         let (root, _, index) = self.current.active?;
         let plan = self.plans.get(index)?.1.as_ref()?;
-        plan.returns_sum().then_some((root, plan))
+        plan.closes_readers().then_some((root, plan))
     }
 
     #[inline]
@@ -490,7 +514,9 @@ impl Views {
             || frame.operand_end != u32::MAX
             || !checked_frame(state, *function)
             || plan.lends_method() && self.current.method_window == 0
-            || if plan.returns_sum() {
+            || if plan.returns_integer() {
+                !result.is_int()
+            } else if plan.closes_readers() {
                 !scalar_sum(state, plan, result)
             } else {
                 !(plan.builder
@@ -523,7 +549,18 @@ impl Views {
         let mut seen = 0u32;
         for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.current.generations) {
             let Some((site, dropped)) = plan.at_return(pc, reg) else {
-                if plan.cleared_at_return(pc, reg)
+                if let Some(site) = plan.optional_at_return(pc, reg) {
+                    if frame.receiver_may_be_borrowed(reg)
+                        || !self.current.accepts_optional(
+                            site,
+                            state.get_reg(reg),
+                            (generation, epoch),
+                            slot_generation(state, base, reg)?,
+                        )
+                    {
+                        return None;
+                    }
+                } else if plan.cleared_at_return(pc, reg)
                     && (frame.receiver_may_be_borrowed(reg)
                         || slot_generation(state, base, reg)? != (generation, epoch)
                         || !state.get_reg(reg).is_unit())
@@ -578,7 +615,9 @@ impl Views {
             }
         }
         for &reg in &plan.slots {
-            if matches!(plan.at_return(pc, reg), Some((_, false))) {
+            if matches!(plan.at_return(pc, reg), Some((_, false)))
+                || plan.optional_at_return(pc, reg).is_some()
+            {
                 state.set_reg(reg, Value::unit());
             }
         }
