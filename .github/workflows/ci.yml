@@ -328,6 +328,7 @@ jobs:
         run: |
           python3 -B scripts/ci/tests/test_check_gst_replay.py
           python3 -B scripts/ci/tests/test_gst_linux_pair.py
+          python3 -B scripts/ci/tests/test_prepare_linux_pair.py
           python3 -B scripts/ci/tests/test_gst_external.py
           python3 -B scripts/ci/tests/test_gst_module_exchange.py
           python3 -B scripts/ci/tests/test_gst_projection.py

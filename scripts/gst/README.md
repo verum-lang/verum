@@ -350,94 +350,131 @@ and up to 32 sequential native processes, each with its own deadline.
 
 ## Checking the Linux x86_64 GNU pair
 
-Use a clean Ubuntu 24.04 x86_64 runner with glibc 2.39, GNU `readelf` and
-an executable temporary filesystem. Set `BIN` to the directory containing
-`verum-source-replay` and `verum-proof` as regular executable files.
-Each file must fit the Noesis limit of 32 MiB. To build a current candidate
-from a reviewed checkout, set a private absolute `CARGO_TARGET_DIR` and run
-the following.
+The fixed GST policy uses the direct source protocol. Its preparation and
+acceptance run separately. The [supervised and module check](#checking-a-newer-supervised-pair)
+covers newer workers. Keep the compiler and standard library on their own
+release path.
+
+Run the following offline checks from the Verum checkout containing the
+scripts. They use synthetic data and process doubles. They neither build
+nor execute the workers.
 
 ```sh
-cargo build --locked --release -p verum_proof --features process --bin verum-proof
-cargo build --locked --release -p verum_source_proof --bin verum-source-replay
-BIN="$CARGO_TARGET_DIR/release"
-```
-
-Obtain `PIN_SHA256` and `ELABORATOR` from independent review **before**
-accepting the delivery. `PIN` names a separate Linux manifest, at most
-64 KiB. The gate compares its exact bytes with the approved `PIN_SHA256`
-before parsing JSON and again before retaining the pair. An added newline
-changes the digest. Computing the expected digest from the arriving file
-would let someone replace both workers and the manifest together.
-
-The manifest has exactly five fields, `schema` set to
-`gst-verum-toolchain/1`, `profile` set to `verum-native/1`, `checker` set to the
-native checker identity, and `source_sha256` and `native_sha256` set to the
-respective executable digests. `ELABORATOR` is the source elaborator identity.
-Use lowercase hexadecimal for all identities. Keep the reviewed
-revision, toolchain and lockfile digest with the approval.
-
-```sh
+python3 -B scripts/ci/tests/test_prepare_linux_pair.py
 python3 -B scripts/ci/tests/test_gst_linux_pair.py
-python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
-  --pin-sha256 "$PIN_SHA256" --elaborator "$ELABORATOR" \
-  --stage "$NEW_DIR" > linux-pair.json
+python3 -B scripts/ci/tests/test_check_gst_replay.py
 ```
 
-The first command checks synthetic controls only. The second checks ELF
-and host ABI, runs both workers, verifies the closed identity proof and an
-imported proof, and checks the reported limits, including Linux address
-space. It requires separate refusals for a changed term or statement,
-unsupported Int input, missing import, unavailable worker and zero deadline.
-Require exit zero, `verum-linux-pair-smoke/1`, the approved `manifest_sha256`
-and `scope=supervised-and-modules`. Both files must pass ELF, loader,
-dependency and versioned-import checks before either runs. Missing ABI
-evidence or a glibc requirement above 2.39 stops the check. Optional
-`--stage` retains the checked pair in a new directory under an existing
-writable parent.
+### Preparing the direct pair
+
+Run [Prepare GST Linux proof workers](../../.github/workflows/gst-linux-pair.yml)
+manually with `workflow_dispatch` on `ubuntu-24.04`. The workflow checks out
+the selected Verum revision containing both scripts under `tools/` and the
+fixed worker revision under `workers/`. Preparation requires no GST checkout
+or GST credentials. The debug workers in `audit-gates.yml` and the CLI in
+`build-verum.yml` have separate build inputs.
+
+The artifact `gst-linux-pair-x86_64` retains `gst-linux-pair-x86_64.tar` for
+seven days. The tar preserves the executable modes. Its root contains
+`bin/verum-source-replay`, `bin/verum-proof`, `gst-verum-toolchain.json`
+and `preparation.json`. The job prints the SHA-256 of the tar and of the
+manifest. These are measurements from the producer. The reviewer can check
+the archive digest separately for transfer integrity. Both receiving
+commands below require the independently approved **manifest** SHA-256.
+After review, extract the tar into a fresh directory and set `CANDIDATE`
+to its absolute path. Skip the local build instructions when using this
+artifact.
+
+| Input | Required value |
+| --- | --- |
+| Worker source revision | `0333c7d8bf7847030f13027bf9653339e95ec214` |
+| `Cargo.lock` SHA-256 | `9e969675b39849937f7208ef806189b8a47704c019763ed065c0a59f95c1536e` |
+| Host | Ubuntu 24.04 x86_64, glibc 2.39 |
+| Installed rustup toolchain | `nightly-2026-08-20`, rustc `f7d782a3b`, Cargo `514c56dd7` |
+| Checker | `f9e53c77fa9bc89d610120c938ac9bd58f68b54e0fe00f7bdb98130157d63a86` |
+| Elaborator | `e35d1a02ee6605a21315e90f787baa87bc4bd6d198978de9eb29dcb43d6ffe3d` |
+
+The source revision reproduces the reviewed checker inputs and elaborator
+digest. Several revisions can share those inputs. They do not identify the
+original build flags or establish compatibility of a new binary on Linux.
+
+For a local run, provide Git, Python 3.11+, GNU `readelf`, a host C toolchain
+and the installed Rust toolchain. From the checkout containing the scripts,
+set `LEGACY_CHECKOUT` to the absolute path of a second clean Verum checkout
+at the worker revision. Keep the full workspace, including its manifests.
+Untracked and ignored files also fail the cleanliness check. Set `CANDIDATE`
+to a **new** absolute directory outside the checkout with an existing writable
+parent. That parent also hosts the temporary private Cargo target and must
+allow execution.
+
+Prepare a private Cargo cache outside both checkouts. It must include the
+registry index and packages for the pinned lockfile and Linux host. On a
+runner allowed to fetch dependencies, the cache preparation step can use
+
+```sh
+(cd "$LEGACY_CHECKOUT" && cargo +nightly-2026-08-20 fetch --locked --target x86_64-unknown-linux-gnu)
+```
+
+This may fetch dependencies for other workspace members. Keep the same
+`CARGO_HOME` for the build. With a prefilled cache, skip the fetch. The
+workflow installs the pinned toolchain and fills the cache before invoking
+the script. The script disables Cargo network access and automatic toolchain
+installation. It runs two sequential `--frozen --release -j 1` builds.
+Missing cached dependencies stop preparation. For a completely disconnected
+build, isolate the runner's network after staging all inputs.
+
+```sh
+python3 -B scripts/gst/prepare_linux_pair.py "$LEGACY_CHECKOUT" --output "$CANDIDATE"
+```
+
+Inspect the resulting files before requesting approval.
+
+| Output under `CANDIDATE` | Scope |
+| --- | --- |
+| `bin/verum-source-replay`, `bin/verum-proof` | Two regular executable files, at most 32 MiB each |
+| `gst-verum-toolchain.json` | Candidate Linux manifest, at most 64 KiB |
+| `preparation.json` | `verum-linux-pair-preparation/1` with source, tool versions, commands, ABI, digests, `qualification=pending` and `workers_executed=false` |
+
+### Independent approval
+
+The generated manifest contains exactly five fields. Verify that `schema`
+is `gst-verum-toolchain/1`, `profile` is `verum-native/1`, `checker` matches
+the reviewed native checker identity, and `source_sha256` and `native_sha256`
+match the two executable digests. Each digest uses lowercase hexadecimal.
+An independent reviewer must confirm the sources, toolchain, ABI, worker
+digests and exact manifest bytes, including the final newline.
+
+On the receiving host obtain `PIN_SHA256` and `ELABORATOR` from that review.
+Never populate the approved digest from the incoming manifest or
+`preparation.json`. Both files travel with the candidate. Keep the GST
+installation and its canonical manifest unchanged.
 
 ### Checking the fixed GST worker policy
 
-One source candidate for rebuilding this direct protocol is Verum
-`0333c7d8bf7847030f13027bf9653339e95ec214`. Its checker inputs and
-elaborator source digest match the policy above. Several revisions can
-share those inputs. They cannot identify the original build flags or
-establish compatibility of a new binary on Linux.
-
-In an isolated clean checkout of that revision on Ubuntu 24.04 x86_64,
-prepare the pinned toolchain and the Cargo cache first. Set a private
-absolute `CARGO_TARGET_DIR`. With the network disabled, run
+Run the gate on a clean Ubuntu 24.04 x86_64 host with an executable temporary
+filesystem and the approved candidate. Set `GST` to a separate GST checkout
+with `canon/verum-toolchain.json` on disk and the reviewed revision below
+available as Git objects. A shallow checkout of a later revision may lack
+these objects. Make the required history available before offline replay.
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = 0333c7d8bf7847030f13027bf9653339e95ec214
-test -z "$(git status --porcelain)"
-echo '9e969675b39849937f7208ef806189b8a47704c019763ed065c0a59f95c1536e  Cargo.lock' | sha256sum -c -
-test -n "${CARGO_TARGET_DIR:?private target directory required}"
-cargo +nightly-2026-08-20 build --frozen --release -j 1 -p verum_proof --features process --bin verum-proof
-cargo +nightly-2026-08-20 build --frozen --release -j 1 -p verum_source_proof --bin verum-source-replay
-BIN="$CARGO_TARGET_DIR/release"
-sha256sum "$BIN/verum-source-replay" "$BIN/verum-proof"
-```
-
-Take the resulting digests through independent approval. Run the gate
-from the current Verum checkout. The candidate revision predates the
-gate and the source supervisor. It supports direct `--worker` and
-`--check-requires`. A full CLI and the standard library have a separate
-build and qualification process.
-
-To test a Linux rebuild against the established direct protocol, use
-`--require-gst-policy` with the GST Git checkout. This separate mode requires
-the reviewed checker and elaborator identities, which a newer checkout may
-have changed. Both binaries still require independent Linux digests.
-
-```sh
+BIN="$CANDIDATE/bin"
+PIN="$CANDIDATE/gst-verum-toolchain.json"
+git -C "$GST" --no-replace-objects cat-file -e 'f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481^{commit}'
 python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
-  --pin-sha256 "$PIN_SHA256" --elaborator "$ELABORATOR" \
+  --pin-sha256 "${PIN_SHA256:?independently approved digest required}" \
+  --elaborator "${ELABORATOR:?approved source identity required}" \
   --require-gst-policy "$GST" > linux-gst-direct.json
 ```
 
-Require `scope=gst-direct-controls` and `gst_revision` equal to
+The gate checks the exact manifest digest before parsing JSON and again
+before retaining the pair. Both executables must pass SHA-256, ELF, loader,
+dependency and versioned-import checks before either runs. Missing ABI
+evidence or a glibc requirement above 2.39 stops the check.
+
+Require exit zero, schema `verum-linux-pair-smoke/1`, the approved
+`manifest_sha256`, `scope=gst-direct-controls` and `gst_revision` equal to
 `f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481`.
 The command reads the policy, `Bridges.vr` and four expected reports from
 those Git objects. It compares the complete `balance_excess` original and
@@ -446,7 +483,55 @@ mutation under `--worker`, and the finite `x` and `false` cases under
 the requires witness and the counterexample. The direct protocol has no
 module check, so this report carries `modules=null`.
 
-Both modes cover these probes on this host only. GST still needs its own
-Noesis run under `bwrap`, full fixture and snapshot checks, and separate
-review of changed checker or elaborator identities. CLI, stdlib and other
-glibc baselines require separate qualification.
+### GST consumer acceptance
+
+The four probes cover this pair on this host. Complete GST acceptance uses
+the GST consumer and its own registered inputs. For GST revision
+`ed38edc492beb38aabfd35239de90108e249be3bc43e4ccfe845078a5f9f0275`,
+set `GST` to that checkout and `GST_NOESIS_BIN` to the absolute path of
+its independently checked Noesis executable. Linux isolation requires
+`/usr/bin/bwrap` without setuid and permission to create its namespaces.
+Use absolute paths for the candidate directory and manifest.
+
+```sh
+(cd "$GST" && python3 -B tools/check_consumer.py "$GST_NOESIS_BIN" \
+  --candidate-dir "$BIN" --candidate-manifest "$PIN" \
+  --candidate-manifest-sha256 "$PIN_SHA256")
+```
+
+Require exit zero and `scope=noesis-source-and-native-replay`. Compare the
+manifest, binary, checker, input and snapshot identities. This roster expects
+156 drafts and 78 stored replays. Recheck the roster when changing the GST
+revision. The client reports `sourceAlignment=not_checked`,
+`independentKernel=unknown`, `fullVerumCli=not_run` and `certification=unknown`.
+
+### Checking a newer supervised pair
+
+For a separate review of newer workers that implement `--supervised` and
+`--modules-replay`, use the selected source revision and a private absolute
+`CARGO_TARGET_DIR`. The worker revision used for the direct protocol
+predates these commands.
+
+```sh
+cargo build --locked --release -p verum_proof --features process --bin verum-proof
+cargo build --locked --release -p verum_source_proof --bin verum-source-replay
+BIN="$CARGO_TARGET_DIR/release"
+```
+
+After independent review of this separate build, use its own `PIN`,
+`PIN_SHA256` and `ELABORATOR`.
+
+```sh
+python3 -B scripts/gst/check_linux_pair.py "$BIN" --pin "$PIN" \
+  --pin-sha256 "$PIN_SHA256" --elaborator "$ELABORATOR" \
+  --stage "$NEW_DIR" > linux-pair.json
+```
+
+Require exit zero, `verum-linux-pair-smoke/1`, the approved manifest digest
+and `scope=supervised-and-modules`. This checks a closed identity proof, an
+imported proof and the reported process limits, including address space.
+It requires separate refusals for a changed term or statement, unsupported
+Int input, missing import, unavailable worker and zero deadline. Optional
+`--stage` retains the checked pair in a new directory under an existing
+writable parent. Changed checker and elaborator identities need separate
+GST review.
