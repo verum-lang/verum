@@ -5,6 +5,8 @@ use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, StringId, VbcModule};
 use crate::module::FunctionDescriptor;
 use verum_common::{List, Text};
 
+const _: () = assert!(SLOTS >= 2 && SLOTS.is_power_of_two());
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Instance {
     selector: StringId,
@@ -20,12 +22,22 @@ impl Instance {
     }
 
     #[inline]
-    fn lookup(slots: &[Maybe<Self>], selector: StringId, arity: u8) -> Maybe<Self> {
-        let hit = (*slots.get(Self::slot(selector, arity))?)?;
-        (hit.selector == selector && hit.arity == arity).then_some(hit)
+    fn lookup<const PAIRED: bool>(
+        slots: &[Maybe<Self>],
+        selector: StringId,
+        arity: u8,
+    ) -> Maybe<Self> {
+        let index = Self::slot(selector, arity);
+        let exact = |hit: &Self| hit.selector == selector && hit.arity == arity;
+        let primary = slots.get(index)?.filter(exact);
+        if PAIRED && primary.is_none() {
+            slots.get(index ^ 1)?.filter(exact)
+        } else {
+            primary
+        }
     }
 
-    fn record(
+    fn record<const PAIRED: bool>(
         slots: &mut List<Maybe<Self>>,
         selector: StringId,
         arity: u8,
@@ -34,11 +46,19 @@ impl Instance {
         if slots.is_empty() {
             slots.resize(SLOTS, None);
         }
-        slots[Self::slot(selector, arity)] = Some(Self {
+        let index = Self::slot(selector, arity);
+        let displaced = slots[index].replace(Self {
             selector,
             arity,
             target,
         });
+        // Two alternating declarations with the same hash must not force
+        // both names to be resolved again on every turn. Keep a displaced
+        // answer (including a confirmed miss) in the same adjacent pair.
+        // Witness resolution has a separate, direct-mapped table.
+        if PAIRED && displaced.is_some() {
+            slots[index ^ 1] = displaced;
+        }
     }
 }
 
@@ -53,13 +73,13 @@ impl BoundCache {
         arity: u8,
     ) -> Maybe<(FunctionId, &'m FunctionDescriptor)> {
         let target = if self.owner.as_ptr() == Arc::as_ptr(module)
-            && let Some(hit) = Instance::lookup(self.instances.as_slice(), selector, arity)
+            && let Some(hit) = Instance::lookup::<true>(self.instances.as_slice(), selector, arity)
         {
             hit.target
         } else {
             let target = find_instance(module, selector, arity);
             self.prepare(module);
-            Instance::record(&mut self.instances, selector, arity, target);
+            Instance::record::<true>(&mut self.instances, selector, arity, target);
             target
         }?;
         Some((target, module.get_function(target)?))
@@ -78,9 +98,11 @@ impl BoundCache {
         arity: u8,
     ) -> Result<Maybe<(FunctionId, &'m FunctionDescriptor)>, Text> {
         if self.owner.as_ptr() == Arc::as_ptr(module)
-            && let Some(hit) = Instance::lookup(self.witnessed.as_slice(), selector, arity)
+            && let Some(hit) = Instance::lookup::<false>(self.witnessed.as_slice(), selector, arity)
         {
-            return Ok(hit.target.and_then(|id| module.get_function(id).map(|f| (id, f))));
+            return Ok(hit
+                .target
+                .and_then(|id| module.get_function(id).map(|f| (id, f))));
         }
         #[cfg(test)]
         {
@@ -88,7 +110,12 @@ impl BoundCache {
         }
         let selected = module.witnessed_source_declaration(selector, arity)?;
         self.prepare(module);
-        Instance::record(&mut self.witnessed, selector, arity, selected.map(|(id, _)| id));
+        Instance::record::<false>(
+            &mut self.witnessed,
+            selector,
+            arity,
+            selected.map(|(id, _)| id),
+        );
         Ok(selected)
     }
 }
@@ -136,6 +163,10 @@ fn find_instance(module: &VbcModule, selector: StringId, argument_count: u8) -> 
 #[path = "../../../tests/interpreter/witnessed_source.rs"]
 mod witnessed_source;
 
+#[cfg(test)]
+#[path = "../../../tests/interpreter/instance_cache.rs"]
+mod instance_cache;
+
 impl BoundCache {
     pub(in crate::interpreter) fn preview_instance<'m>(
         &self,
@@ -145,7 +176,7 @@ impl BoundCache {
         if self.owner.as_ptr() != Arc::as_ptr(module) {
             return None;
         }
-        let target = Instance::lookup(self.instances.as_slice(), selector, 0)?.target?;
+        let target = Instance::lookup::<true>(self.instances.as_slice(), selector, 0)?.target?;
         Some((target, module.get_function(target)?))
     }
 }
