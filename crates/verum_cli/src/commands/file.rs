@@ -140,6 +140,7 @@ pub fn build(
         }
     }
 
+    crate::error::ensure_runtime_prepared()?;
     let mut session = Session::new(options);
     let opt_tag = super::build::optimization_label(session.options());
     #[cfg(feature = "embedded-aot")]
@@ -697,6 +698,7 @@ pub(crate) fn run_prepared(
                 _source_snapshots = resolved.sources;
             }
 
+            crate::error::ensure_runtime_prepared()?;
             let mut session = Session::new(options);
             register_script_source(&mut session, &script_ctx, &project)?;
             if let Some(policy) = aot_permission_policy {
@@ -1061,6 +1063,7 @@ fn run_script_interpreted(
     if !quiet_script_banner || ui::is_verbose() {
         ui::status("Running", &format!("{} (interpreter)", input.display()));
     }
+    crate::error::ensure_runtime_prepared()?;
     let result = {
         let mut pipeline = CompilationPipeline::new(&mut session);
         pipeline.run_interpreter(args)

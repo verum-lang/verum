@@ -3070,17 +3070,41 @@ fn main_inner() {
 
     // A separate Studio admits the same SDK before opening its server.
     // Informational commands must work even when repairing a missing pack.
+    // Commands that may hit a verified VBC/AOT cache or exec `verum-aot` run
+    // O(1) metadata preflight here (T6608) and defer full 40+ MiB BLAKE3
+    // sidecar admission until a cold compile actually needs stdlib bytes.
     mark("runtime_begin");
-    let needs_runtime = match &cli.command {
-        None | Some(Commands::Info { .. } | Commands::LocalVerbose(LocalVerboseCommands::Version { .. })) => false,
-        Some(Commands::Studio { .. }) => cfg!(feature = "embedded-studio"),
-        _ => true,
+    enum RuntimeAdmission {
+        Skip,
+        Preflight,
+        Full,
+    }
+    let runtime_admission = match &cli.command {
+        None
+        | Some(
+            Commands::Info { .. }
+            | Commands::LocalVerbose(LocalVerboseCommands::Version { .. }),
+        ) => RuntimeAdmission::Skip,
+        Some(Commands::Studio { .. }) => {
+            if cfg!(feature = "embedded-studio") {
+                RuntimeAdmission::Full
+            } else {
+                RuntimeAdmission::Skip
+            }
+        }
+        Some(Commands::Run { .. } | Commands::Build { .. }) => RuntimeAdmission::Preflight,
+        _ => RuntimeAdmission::Full,
     };
     if let Err(error) = verify_worker.dispatch(cli.command.as_ref()) {
         ui::error(&error.to_string());
         process::exit(error.exit_code());
     }
-    if needs_runtime && let Err(error) = verum_compiler::embedded_stdlib_vbc::prepare_runtime() {
+    let admission_res = match runtime_admission {
+        RuntimeAdmission::Skip => Ok(()),
+        RuntimeAdmission::Preflight => verum_compiler::embedded_stdlib_vbc::preflight_runtime(),
+        RuntimeAdmission::Full => verum_compiler::embedded_stdlib_vbc::prepare_runtime(),
+    };
+    if let Err(error) = admission_res {
         ui::error(&format!("Cannot load the Verum standard library: {error}"));
         process::exit(74);
     }

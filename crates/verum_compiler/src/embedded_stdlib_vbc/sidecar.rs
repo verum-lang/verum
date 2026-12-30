@@ -32,6 +32,41 @@ fn reject_link(meta: &Metadata) -> io::Result<()> {
 }
 
 impl Pack {
+    /// Lightweight metadata-only preflight for commands that may hit a verified
+    /// local VBC cache or delegate to a sibling worker (T6608). Rejects missing,
+    /// redirected (symlink/reparse), non-regular, or wrong-length packs in O(1)
+    /// syscalls with zero heap allocation and zero byte reads; full BLAKE3
+    /// verification runs via [`Self::open`] before any cold stdlib access.
+    pub(super) fn preflight(
+        executable: &Path,
+        archive: Expected,
+        metadata: Expected,
+    ) -> io::Result<()> {
+        if !executable.is_absolute() {
+            return Err(io::Error::other("expected an absolute executable path"));
+        }
+        let dir = executable
+            .parent()
+            .ok_or_else(|| io::Error::other("executable has no parent directory"))?
+            .join("stdlib");
+        let check = || {
+            let info = fs::symlink_metadata(&dir)?;
+            reject_link(&info)?;
+            if !info.is_dir() {
+                return Err(io::Error::other("expected a directory"));
+            }
+            for (name, expected) in [
+                ("runtime.vbca", archive),
+                ("runtime.core_metadata", metadata),
+            ] {
+                preflight_member(&dir.join(name), expected)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+            }
+            Ok(())
+        };
+        check().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
+    }
+
     pub(super) fn open(
         executable: &Path,
         archive: Expected,
@@ -72,6 +107,35 @@ impl Pack {
         };
         open().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
     }
+}
+
+fn preflight_member(path: &Path, expected: Expected) -> io::Result<()> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let info = file.metadata()?;
+    reject_link(&info)?;
+    if !info.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    if info.len() != expected.len as u64 || expected.len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected {} bytes, found {}", expected.len, info.len()),
+        ));
+    }
+    Ok(())
 }
 
 fn read_verified(path: &Path, expected: Expected) -> io::Result<List<u8>> {

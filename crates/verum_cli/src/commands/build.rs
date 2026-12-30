@@ -451,6 +451,7 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     let analysis_start = Instant::now();
     ui::status("Parsing", &format!("{}", manifest.cog.name.as_str()));
 
+    crate::error::ensure_runtime_prepared()?;
     let mut session = Session::new(options);
     let opt_tag = optimization_label(session.options());
     let _sources = crate::registry::installed::register(&mut session, &manifest_dir, &manifest)?;

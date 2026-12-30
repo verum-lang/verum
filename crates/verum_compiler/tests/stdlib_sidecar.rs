@@ -106,6 +106,34 @@ fn reject_redirected_pack_and_members_even_if_the_bytes_match() {
     assert!(open(&exe).is_err());
 }
 
+#[test]
+fn preflight_accepts_valid_pack_and_rejects_missing_resized_dir_and_symlinks() {
+    let root = fixture();
+    let exe = root.path().join("verum");
+    assert!(Pack::preflight(&exe, expected(VBC), expected(METADATA)).is_ok());
+    assert!(Pack::preflight(Path::new("verum"), expected(VBC), expected(METADATA)).is_err());
+
+    // Wrong length rejected without reading bytes.
+    let vbc_path = root.path().join("stdlib/runtime.vbca");
+    fs::write(&vbc_path, b"short").unwrap();
+    let err = Pack::preflight(&exe, expected(VBC), expected(METADATA)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("runtime.vbca"));
+
+    // Missing member rejected.
+    fs::remove_file(&vbc_path).unwrap();
+    let err = Pack::preflight(&exe, expected(VBC), expected(METADATA)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // Symlink member rejected even when pointing at valid bytes.
+    #[cfg(unix)]
+    {
+        let other = fixture();
+        std::os::unix::fs::symlink(other.path().join("stdlib/runtime.vbca"), &vbc_path).unwrap();
+        assert!(Pack::preflight(&exe, expected(VBC), expected(METADATA)).is_err());
+    }
+}
+
 #[cfg(feature = "stdlib-sidecar")]
 #[test]
 fn relocated_compiler_requires_both_exact_members_and_pins_them() {

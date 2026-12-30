@@ -217,6 +217,7 @@ fn run_vbc_interpreted(
         clock.finish(RunRoute::ProjectCachedVbc)?;
         exit
     } else {
+        crate::error::ensure_runtime_prepared()?;
         CompilationPipeline::new_interpreter(&mut session)
             .run_interpreter(args_list)
             .map_err(|error| CliError::interpreter_failure(&session, error))?;

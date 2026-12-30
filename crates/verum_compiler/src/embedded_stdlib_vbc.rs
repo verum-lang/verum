@@ -17,8 +17,35 @@ pub fn runtime_bake_identity() -> Option<&'static str> {
 }
 
 #[cfg(feature = "stdlib-sidecar")]
+fn expected_sidecar_pair() -> (sidecar::Expected, sidecar::Expected) {
+    let expected = |len: &str, hash: &str| sidecar::Expected {
+        len: len.parse().expect("build-time runtime length"),
+        digest: blake3::Hash::from_hex(hash).expect("build-time runtime digest"),
+    };
+    (
+        expected(env!("STDLIB_RUNTIME_VBC_LEN"), env!("STDLIB_RUNTIME_VBC_BLAKE3")),
+        expected(
+            env!("STDLIB_RUNTIME_METADATA_LEN"),
+            env!("STDLIB_RUNTIME_METADATA_BLAKE3"),
+        ),
+    )
+}
+
+#[cfg(feature = "stdlib-sidecar")]
+fn format_sidecar_error(e: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "cannot load Verum stdlib for {} (bake {}): {e}. Reinstall the matching runtime package beside the executable.",
+            env!("VERUM_BAKE_TARGET"),
+            env!("STDLIB_RUNTIME_RECEIPT_BLAKE3"),
+        ),
+    )
+}
+
+#[cfg(feature = "stdlib-sidecar")]
 fn installed() -> std::io::Result<&'static sidecar::Pack> {
-    use sidecar::{Expected, Pack};
+    use sidecar::Pack;
     use std::io;
     static PACK: OnceLock<io::Result<Pack>> = OnceLock::new();
     PACK.get_or_init(|| {
@@ -26,30 +53,36 @@ fn installed() -> std::io::Result<&'static sidecar::Pack> {
         if !exe.is_absolute() {
             return Err(io::Error::other("expected an absolute executable path"));
         }
-        let expected = |len: &str, hash: &str| Expected {
-            len: len.parse().expect("build-time runtime length"),
-            digest: blake3::Hash::from_hex(hash).expect("build-time runtime digest"),
-        };
-        Pack::open(
-            &exe.canonicalize()?,
-            expected(env!("STDLIB_RUNTIME_VBC_LEN"), env!("STDLIB_RUNTIME_VBC_BLAKE3")),
-            expected(env!("STDLIB_RUNTIME_METADATA_LEN"), env!("STDLIB_RUNTIME_METADATA_BLAKE3")),
-        )
+        let (archive, metadata) = expected_sidecar_pair();
+        Pack::open(&exe.canonicalize()?, archive, metadata)
     })
     .as_ref()
-    .map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "cannot load Verum stdlib for {} (bake {}): {e}. Reinstall the matching runtime package beside the executable.",
-                env!("VERUM_BAKE_TARGET"),
-                env!("STDLIB_RUNTIME_RECEIPT_BLAKE3"),
-            ),
-        )
-    })
+    .map_err(format_sidecar_error)
 }
 
-/// Admit the local runtime before any script execution, including cache hits.
+/// Fast metadata-only sidecar preflight (T6608): rejects missing, redirected,
+/// non-regular, or wrong-length sidecar packs without reading or allocating
+/// 40+ MiB before a verified cache hit or sibling-worker exec. Callers that
+/// proceed to compile must call [`prepare_runtime`] for full BLAKE3 admission.
+pub fn preflight_runtime() -> std::io::Result<()> {
+    #[cfg(feature = "stdlib-sidecar")]
+    {
+        use std::io;
+        let exe = std::env::current_exe().map_err(|e| format_sidecar_error(&e))?;
+        if !exe.is_absolute() {
+            return Err(format_sidecar_error(&io::Error::other(
+                "expected an absolute executable path",
+            )));
+        }
+        let canonical = exe.canonicalize().map_err(|e| format_sidecar_error(&e))?;
+        let (archive, metadata) = expected_sidecar_pair();
+        sidecar::Pack::preflight(&canonical, archive, metadata)
+            .map_err(|e| format_sidecar_error(&e))?;
+    }
+    Ok(())
+}
+
+/// Admit the local runtime with full BLAKE3 verification before cold stdlib use.
 /// Embedded releases and source bootstraps require no filesystem lookup.
 /// Queries such as version and help need not prepare the runtime.
 pub fn prepare_runtime() -> std::io::Result<()> {
@@ -83,11 +116,12 @@ fn runtime_bytes() -> &'static [u8] {
 /// until the loader selects a member.
 static RUNTIME_ARCHIVE: OnceLock<Option<VbcArchive>> = OnceLock::new();
 
-/// Both cache tiers use the build-time digest. A sidecar installation
-/// admits its bytes first, without repeating the hash when parsing.
+/// Both cache tiers use the build-time digest. Using `embedded_size_bytes()`
+/// avoids forcing 40+ MiB sidecar I/O during cache-key construction when
+/// `STDLIB_RUNTIME_VBC_BLAKE3` is already baked at compile time (T6608).
 pub(crate) fn embedded_archive_digest() -> Option<&'static blake3::Hash> {
     static DIGEST: OnceLock<blake3::Hash> = OnceLock::new();
-    (!runtime_bytes().is_empty()).then(|| {
+    (embedded_size_bytes() != 0).then(|| {
         DIGEST.get_or_init(|| {
             if let Some(hex) = option_env!("STDLIB_RUNTIME_VBC_BLAKE3")
                 && !hex.is_empty()

@@ -61,7 +61,15 @@ pub enum CliError {
     },
     GitError(String),
     DirtyWorkingDirectory(String),
+    StdlibLoad(String),
     Custom(String),
+}
+
+/// Admit the local runtime pack with full BLAKE3 verification before cold
+/// compilation, mapping failures cleanly to exit code 74 (T6608).
+pub fn ensure_runtime_prepared() -> Result<()> {
+    verum_compiler::embedded_stdlib_vbc::prepare_runtime()
+        .map_err(|e| CliError::StdlibLoad(format!("Cannot load the Verum standard library: {e}")))
 }
 
 impl std::fmt::Display for CliError {
@@ -153,6 +161,7 @@ impl std::fmt::Display for CliError {
             CliError::DirtyWorkingDirectory(msg) => {
                 write!(f, "working directory has uncommitted changes: {}", msg)
             }
+            CliError::StdlibLoad(msg) => write!(f, "{}", msg),
             CliError::Custom(msg) => write!(f, "{}", msg),
         }
     }
@@ -264,6 +273,9 @@ impl CliError {
 
             // Permission denied (standard Unix code)
             CliError::PermissionDenied(_) => 13,
+
+            // Standard library pack missing or failed cryptographic admission (EX_IOERR)
+            CliError::StdlibLoad(_) => 74,
 
             // Everything else
             _ => 1,
@@ -502,6 +514,9 @@ impl From<CliError> for verum_error::unified::VerumError {
             },
             CliError::DirtyWorkingDirectory(msg) => VerumError::Other {
                 message: format!("dirty working directory: {}", msg).into(),
+            },
+            CliError::StdlibLoad(msg) => VerumError::IoError {
+                message: msg.into(),
             },
             CliError::Custom(msg) => VerumError::Other {
                 message: msg.into(),
