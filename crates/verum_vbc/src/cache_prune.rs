@@ -16,7 +16,7 @@
 //!   extended with lexical-parent chains and reachable types' `drop_fn`/`clone_fn`.
 //! - Bails out conservatively (returns `None`, falling back to unpruned
 //!   serialization) when dynamic reflection/eval (`script_engine_eval`,
-//!   `MetaReflect`, `TypeInspect`, `TypeLayout`), non-consecutive function IDs,
+//!   `MetaReflect`), unverified lifecycle hooks, non-consecutive function IDs,
 //!   precompiled specialization/variant tables, or missing entry roots appear.
 //! - Keeps `TypeId` and `StringId` values unchanged (sparse `TypeId` lookup via
 //!   `TypeTable::positions()`), eliminating dead `TypeDescriptor` rows, dead
@@ -108,21 +108,15 @@ pub fn prune_for_interpreter_cache_with_stats(
         }
     }
 
-    // Collect every non-stdlib entry point root conservatively.
-    // Stdlib methods such as `core.runtime.env.EnvTaskId.main` are NOT
-    // program entry points and must not seed dead runtime subtrees.
-    let mut entry_roots: Vec<u32> = Vec::new();
-    for f in &module.functions {
-        let Some(name) = module.strings.get(f.name) else {
-            continue;
-        };
-        if name == "main"
-            || name == "__verum_script_main"
-            || (name.ends_with(".main") && !name.starts_with("core."))
-        {
-            entry_roots.push(f.id.0);
-        }
-    }
+    // Preserve ties and explicit selections even if implicit discovery would
+    // prefer a script. A qualified owner (including core.*) can select its
+    // own main. Receiver and argument checks exclude methods and ABI shims.
+    let entry_roots: List<u32> = module
+        .functions
+        .iter()
+        .filter(|f| module.entry_candidate(f, None).is_some())
+        .map(|f| f.id.0)
+        .collect();
     if entry_roots.is_empty() {
         return None;
     }
@@ -139,42 +133,50 @@ pub fn prune_for_interpreter_cache_with_stats(
         );
     }
 
-    // Bail out if dynamic reflection or in-process script evaluation is reachable:
-    // those features can inspect types/functions not statically referenced.
-    if has_dynamic_reflection_or_eval(module, &reach.reachable_ids) {
+    // Scan the original wire once for dynamic access and explicit type roots.
+    let mut keep_types = initial_type_roots(module);
+    let Some(mut fact_wire_bodies) =
+        collect_body_facts(module, &reach.reachable_ids, &mut keep_types, true)
+    else {
         if trace {
             eprintln!("[cache_prune] bail: dynamic reflection or eval reachable");
         }
         return None;
-    }
+    };
+    close_type_descriptors(module, &mut keep_types);
+    let closed_type_count = keep_types.len();
 
-    // Ensure every kept type's `drop_fn` and `clone_fn` (for reachable types)
-    // and lexical parent chains are also transitively closed through reachability.
-    let mut extra_closure_roots: Vec<u32> = entry_roots;
+    // Expand lifecycle roots once. The final type pass below requires every
+    // retained hook to have been covered by this execution graph.
+    let mut extra_closure_roots = entry_roots;
     let mut extra_added = false;
-    {
-        let mut seed_types = collect_initial_type_closure(module, &reach.reachable_ids);
-        close_type_descriptors(module, &mut seed_types);
-        for td in &module.types {
-            if !seed_types.contains(&td.id) {
-                continue;
-            }
-            for hook in [td.drop_fn, td.clone_fn].into_iter().flatten() {
-                if hook != u32::MAX
-                    && (hook as usize) < module.functions.len()
-                    && !reach.reachable_ids.contains(&hook)
-                {
-                    extra_closure_roots.push(hook);
-                    extra_added = true;
-                }
+    for td in &module.types {
+        if !keep_types.contains(&td.id) {
+            continue;
+        }
+        for hook in [td.drop_fn, td.clone_fn].into_iter().flatten() {
+            if hook != u32::MAX
+                && (hook as usize) < module.functions.len()
+                && !reach.reachable_ids.contains(&hook)
+            {
+                extra_closure_roots.push(hook);
+                extra_added = true;
             }
         }
     }
     if extra_added {
-        reach = crate::reachability::analyze_with_roots(module, &extra_closure_roots).ok()?;
-        if has_dynamic_reflection_or_eval(module, &reach.reachable_ids) {
+        let expanded = crate::reachability::analyze_with_roots(module, &extra_closure_roots).ok()?;
+        // Reuse the closed seeds only for a monotone extension of the same image.
+        if !reach.reachable_ids.is_subset(&expanded.reachable_ids) {
             return None;
         }
+        fact_wire_bodies += collect_body_facts(
+            module,
+            expanded.reachable_ids.difference(&reach.reachable_ids),
+            &mut keep_types,
+            true,
+        )?;
+        reach = expanded;
     }
 
     // Close kept functions over lexical parent chains (`callable_identity` requires
@@ -207,14 +209,28 @@ pub fn prune_for_interpreter_cache_with_stats(
     // new digests. A relocated body cannot authenticate the original one.
     module.typed_facts.verify_against(module).ok()?;
 
-    // Build transitive TypeId closure over all kept functions, kept bytecode,
-    // builtin type descriptors (< FIRST_USER), FFI layouts, and retained
-    // declaration_type_bindings targets for pure source signatures.
-    let mut keep_types = collect_initial_type_closure(module, &keep_funcs);
+    // Parent-only declarations supply type roots but are not execution roots.
+    fact_wire_bodies += collect_body_facts(
+        module,
+        keep_funcs.iter().filter(|id| !reach.reachable_ids.contains(*id)),
+        &mut keep_types,
+        false,
+    )?;
     // Retain types named in kept `source_signature`s via `NominalPureOutputs`
     // (pure alias/sum storage lookup during `callable_identity::validate_module`).
     collect_pure_signature_types(module, &keep_funcs, &mut keep_types);
-    close_type_descriptors(module, &mut keep_types);
+    if keep_types.len() != closed_type_count {
+        close_type_descriptors(module, &mut keep_types);
+    }
+    // Only count the reflection/type scan, excluding reachability, relocation
+    // and validation of the new image.
+    debug_assert_eq!(
+        fact_wire_bodies,
+        keep_funcs.iter().filter(|&&id| module.functions[id as usize].bytecode_length != 0).count(),
+    );
+    if trace {
+        eprintln!("[cache_prune] fact_wire_bodies={fact_wire_bodies}");
+    }
 
     // Deterministic ascending order for dense FunctionId reassignment `0..K`.
     let mut kept_fids: Vec<u32> = keep_funcs.iter().copied().collect();
@@ -323,8 +339,28 @@ pub fn prune_for_interpreter_cache_with_stats(
             continue;
         }
         let mut cloned = td.clone();
-        cloned.drop_fn = cloned.drop_fn.and_then(&mut remap_slot_opt);
-        cloned.clone_fn = cloned.clone_fn.and_then(&mut remap_slot_opt);
+        // A hook, lexical ancestor or pure signature can introduce a type
+        // with another hook. A parent-only slot is not proof of reachability.
+        // Keep the original image if the new edge was never checked.
+        for slot in [&mut cloned.drop_fn, &mut cloned.clone_fn] {
+            let Some(id) = *slot else { continue };
+            if id == u32::MAX {
+                *slot = None;
+                continue;
+            }
+            let target = if (id as usize) < module.functions.len() {
+                id
+            } else {
+                module.resolve_band_id(id)?.0
+            };
+            if !reach.reachable_ids.contains(&target) || !old_to_new.contains_key(&target) {
+                if trace {
+                    eprintln!("[cache_prune] bail: unscanned lifecycle hook {id} on {:?}", td.id);
+                }
+                return None;
+            }
+            *slot = Some(remap_slot_opt(id)?);
+        }
         for row in cloned
             .protocols
             .iter_mut()
@@ -523,50 +559,48 @@ pub fn prune_for_interpreter_cache_with_stats(
     Some((pruned, stats))
 }
 
-fn has_dynamic_reflection_or_eval(
+fn collect_body_facts<'a>(
     module: &VbcModule,
-    reachable: &std::collections::HashSet<u32>,
-) -> bool {
-    for &fid in reachable {
+    functions: impl IntoIterator<Item = &'a u32>,
+    keep_types: &mut Set<TypeId>,
+    reachable: bool,
+) -> Option<usize> {
+    let mut scanned = 0;
+    for &fid in functions {
         let Some(desc) = module.functions.get(fid as usize) else {
             continue;
         };
-        if let Some(name) = module.strings.get(desc.name)
+        if reachable
+            && let Some(name) = module.strings.get(desc.name)
             && name.contains("script_engine_eval")
         {
-            return true;
+            return None;
         }
+        collect_func_desc_type_ids(desc, keep_types);
         if desc.bytecode_length == 0 {
             continue;
         }
         let start = desc.bytecode_offset as usize;
-        let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
-            return true;
-        };
-        let Some(bytes) = module.bytecode.get(start..end) else {
-            return true;
-        };
+        let end = start.checked_add(desc.bytecode_length as usize)?;
+        let bytes = module.bytecode.get(start..end)?;
+        scanned += 1;
         let mut cur = 0usize;
         while cur < bytes.len() {
-            let Ok(instr) = decode_instruction(bytes, &mut cur) else {
-                return true;
-            };
+            let instr = decode_instruction(bytes, &mut cur).ok()?;
             // `TypeLayout` and `TypeInspect` carry explicit `TypeRef` operands
             // already retained by `collect_instr_type_ids`; only `MetaReflect`
             // and `script_engine_eval` can reflect dynamically over arbitrary
             // unreferenced declarations.
-            if matches!(instr, Instruction::MetaReflect { .. }) {
-                return true;
+            if reachable && matches!(instr, Instruction::MetaReflect { .. }) {
+                return None;
             }
+            collect_instr_type_ids(&instr, module, keep_types);
         }
     }
-    false
+    Some(scanned)
 }
 
-fn collect_initial_type_closure<'a>(
-    module: &VbcModule,
-    keep_funcs: impl IntoIterator<Item = &'a u32>,
-) -> Set<TypeId> {
+fn initial_type_roots(module: &VbcModule) -> Set<TypeId> {
     let mut keep_types: Set<TypeId> = Set::new();
 
     // Always retain builtin/reserved descriptors (< FIRST_USER) and structural
@@ -582,32 +616,6 @@ fn collect_initial_type_closure<'a>(
     for layout in &module.ffi_layouts {
         if let Some(tid) = layout.verum_type {
             keep_types.insert(tid);
-        }
-    }
-
-    // Retain types referenced by kept FunctionDescriptors and their bytecode.
-    for &fid in keep_funcs {
-        let Some(desc) = module.functions.get(fid as usize) else {
-            continue;
-        };
-        collect_func_desc_type_ids(desc, &mut keep_types);
-
-        if desc.bytecode_length == 0 {
-            continue;
-        }
-        let start = desc.bytecode_offset as usize;
-        let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
-            continue;
-        };
-        let Some(bytes) = module.bytecode.get(start..end) else {
-            continue;
-        };
-        let mut cur = 0usize;
-        while cur < bytes.len() {
-            let Ok(instr) = decode_instruction(bytes, &mut cur) else {
-                break;
-            };
-            collect_instr_type_ids(&instr, module, &mut keep_types);
         }
     }
 

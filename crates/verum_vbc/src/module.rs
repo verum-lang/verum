@@ -326,18 +326,25 @@ impl ContextIds {
     }
 }
 
+/// A callable candidate after exact-name, receiver and argument checks.
+/// Explicit source selections can include named runners outside `*.main`.
+pub(crate) enum EntryCandidate<'a> {
+    Script,
+    Bare,
+    Named(&'a str),
+}
+
 /// The verdict of `VbcModule::entry_main` — the ONE entry-point rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryMain {
-    /// No entry point (library / script-wrapper module).
+    /// No application entry point.
     None,
     /// Exactly one entry function.
     Unique {
         /// Index into `functions`.
         index: usize,
     },
-    /// Multiple qualified `*.main` and no bare `main` — surfaced,
-    /// never picked by registration order.
+    /// Multiple candidates at the selected priority.
     Ambiguous {
         /// The candidate function names.
         candidates: Vec<String>,
@@ -1146,9 +1153,35 @@ impl VbcModule {
             && WellKnownType::from_declaration(name, owner) == Some(WellKnownType::List)
     }
 
-    /// The module's application entry point, by ONE rule both tiers
-    /// share: a bare `main`, or — when a `module X;` header qualified
-    /// the file's functions — the UNIQUE `*.main`. Ambiguity is
+    /// Both tiers and VEX1 pruning must agree on the eligible declarations.
+    /// A method such as `core.runtime.env.EnvTaskId.main` takes a receiver,
+    /// and a platform shim such as `darwin_entry.main(argc, argv)` has the
+    /// wrong ABI, even though both have an entry-like name.
+    pub(crate) fn entry_candidate(
+        &self,
+        function: &FunctionDescriptor,
+        expected: Option<&str>,
+    ) -> Option<EntryCandidate<'_>> {
+        let name = self.get_string(function.name)?;
+        if function.is_method() || expected.is_some_and(|entry| entry != name) {
+            return None;
+        }
+        let candidate = if expected.is_none()
+            && (name == "__verum_script_main" || name.ends_with(".__verum_script_main"))
+        {
+            EntryCandidate::Script
+        } else if name == "main" {
+            EntryCandidate::Bare
+        } else if expected.is_some() || name.ends_with(".main") {
+            EntryCandidate::Named(name)
+        } else {
+            return None;
+        };
+        self.accepts_program_arguments(function).then_some(candidate)
+    }
+
+    /// Both tiers prefer a script wrapper, then a bare `main`, then
+    /// the unique module-qualified `*.main`. Ambiguity is
     /// surfaced, never resolved by luck: before this rule existed the
     /// interpreter said "No main function found" while AOT linked a
     /// binary whose runtime shim silently exited 1 — a tier-identity
@@ -1165,52 +1198,19 @@ impl VbcModule {
     /// Tier 1 select it by this single rule.
     pub fn entry_main_for(&self, expected: Option<&str>) -> EntryMain {
         let mut script_all: Vec<usize> = Vec::new();
-        let mut bare: Option<usize> = None;
         let mut bare_all: Vec<usize> = Vec::new();
         let mut qualified: Vec<(usize, String)> = Vec::new();
         for (idx, func) in self.functions.iter().enumerate() {
-            let Some(name) = self.get_string(func.name) else {
-                continue;
-            };
-            // An entry point takes no receiver. A METHOD named `main`
-            // is not a candidate — `EnvTaskId.main` in the standard
-            // library was competing with a project's own
-            // `<cog>.main.main` and the runner refused to choose,
-            // reporting "ambiguous entry point" on a program with
-            // exactly one entry. The qualified form this rule exists
-            // for is the `module X;` header prefix, which is a MODULE
-            // path, not a type.
-            if func.is_method() || expected.is_some_and(|entry| name != entry) {
-                continue;
-            }
-            // Both runtimes supply either no arguments or an owned list
-            // of command-line texts. In particular the C ABI shim
-            // darwin_entry.main(argc, argv) is not an application entry.
-            if !self.accepts_program_arguments(func) {
-                continue;
-            }
-            if expected.is_none()
-                && (name == "__verum_script_main" || name.ends_with(".__verum_script_main"))
-            {
-                script_all.push(idx);
-            } else if name == "main" {
-                // COUNT them. Overwriting kept the LAST bare `main` and
-                // returned Unique, so a project whose files each declare
-                // one ran an arbitrary neighbour's — silently, while the
-                // runner printed the requested path (T0979):
-                //
-                //   verum run showcase/aaa.vr  ->  I-AM-BBB
-                //   verum run showcase/bbb.vr  ->  I-AM-CCC
-                //
-                // A file WITHOUT a `module` header has no qualifying
-                // prefix, so every such `main` lands on this one name.
-                // The same three files WITH headers already report
-                // "ambiguous entry point" from the qualified arm below —
-                // this makes the unqualified case as honest.
-                bare_all.push(idx);
-                bare = Some(idx);
-            } else if expected.is_some() || name.ends_with(".main") {
-                qualified.push((idx, name.to_string()));
+            match self.entry_candidate(func, expected) {
+                Some(EntryCandidate::Script) => script_all.push(idx),
+                Some(EntryCandidate::Bare) => {
+                    // Count every bare main. Without a module header different
+                    // files may declare the same name. Never run the last one
+                    // by registration order (T0979).
+                    bare_all.push(idx);
+                }
+                Some(EntryCandidate::Named(name)) => qualified.push((idx, name.to_string())),
+                None => {}
             }
         }
         if script_all.len() > 1 {
@@ -1237,7 +1237,7 @@ impl VbcModule {
                     .collect(),
             };
         }
-        if let Some(idx) = bare {
+        if let Some(&idx) = bare_all.first() {
             return EntryMain::Unique { index: idx };
         }
         match qualified.len() {
