@@ -333,23 +333,10 @@ fn is_trivial_scalar_type_ref(ty: &TypeRef) -> bool {
     )
 }
 
-/// Declaration-owned classifier for borrowed `&List<Float>`, `&mut List<Float>`,
-/// `&List<Int>`, and `&mut List<Int>` parameters. Requires both ABI and retained
-/// semantic declarations (when present) to agree and `OwnershipFact::Borrowed`.
-fn classify_list_view_type(
-    module: &VbcModule,
-    ty: &TypeRef,
-) -> Option<(ArrayElemKind, bool)> {
-    use crate::types::Mutability;
+fn classify_list_inner(module: &VbcModule, ty: &TypeRef) -> Option<ArrayElemKind> {
     use verum_common::well_known_types::WellKnownType;
 
-    let TypeRef::Reference {
-        inner, mutability, ..
-    } = ty
-    else {
-        return None;
-    };
-    let TypeRef::Instantiated { base, args } = inner.as_ref() else {
+    let TypeRef::Instantiated { base, args } = ty else {
         return None;
     };
     if args.len() != 1 {
@@ -360,11 +347,34 @@ fn classify_list_view_type(
     if !is_canonical_list {
         return None;
     }
-    let elem = match &args[0] {
-        TypeRef::Concrete(id) if *id == TypeId::FLOAT => ArrayElemKind::Float,
-        TypeRef::Concrete(id) if *id == TypeId::INT => ArrayElemKind::Int,
-        _ => return None,
+    match &args[0] {
+        TypeRef::Concrete(id) if *id == TypeId::FLOAT => Some(ArrayElemKind::Float),
+        TypeRef::Concrete(id) if *id == TypeId::INT => Some(ArrayElemKind::Int),
+        _ => None,
+    }
+}
+
+/// Declaration-owned classifier for borrowed `&List<Float>`, `&mut List<Float>`,
+/// `&List<Int>`, and `&mut List<Int>` parameters. Rejects `&unsafe` raw-pointer
+/// tiers and requires `OwnershipFact::Borrowed`.
+fn classify_list_view_type(
+    module: &VbcModule,
+    ty: &TypeRef,
+) -> Option<(ArrayElemKind, bool)> {
+    use crate::types::{CbgrTier, Mutability};
+
+    let TypeRef::Reference {
+        inner,
+        mutability,
+        tier,
+    } = ty
+    else {
+        return None;
     };
+    if matches!(tier, CbgrTier::Tier2) {
+        return None;
+    }
+    let elem = classify_list_inner(module, inner.as_ref())?;
     let writable = matches!(mutability, Mutability::Mutable);
     Some((elem, writable))
 }
@@ -382,15 +392,25 @@ fn classify_list_view_param(
         return None;
     }
     let abi_ty = &desc.params.get(param_idx)?.type_ref;
-    let (elem, writable) = classify_list_view_type(module, abi_ty)?;
-    if let Some(sem_params) = &desc.semantic_params
+    let (elem, writable) = if let Some(sem_params) = &desc.semantic_params
         && let Some(Some(sem_ty)) = sem_params.get(param_idx)
     {
+        // Real VBC codegen records the ref-preserving `&List<T>` / `&mut List<T>`
+        // in `semantic_params` while stripping the outer `&` in `params[i].type_ref`
+        // (`preserve_refs = false`). Require `semantic_params` to supply the
+        // exact borrowed reference and verify `abi_ty` agrees on the same `List<T>`.
         let (sem_elem, sem_writable) = classify_list_view_type(module, sem_ty)?;
-        if sem_elem != elem || sem_writable != writable {
+        let abi_agrees = match classify_list_view_type(module, abi_ty) {
+            Some((abi_elem, abi_writable)) => abi_elem == sem_elem && abi_writable == sem_writable,
+            None => classify_list_inner(module, abi_ty) == Some(sem_elem),
+        };
+        if !abi_agrees {
             return None;
         }
-    }
+        (sem_elem, sem_writable)
+    } else {
+        classify_list_view_type(module, abi_ty)?
+    };
     Some(VerifiedArrayViewParam {
         param_idx: u16::try_from(param_idx).ok()?,
         view_idx,

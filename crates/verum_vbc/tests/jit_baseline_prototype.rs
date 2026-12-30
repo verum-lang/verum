@@ -1982,3 +1982,95 @@ fn immutable_list_rejects_sete_and_readonly_ref_bails_to_tier0() {
         "READ_ONLY ThinRef must never mutate element via baseline JIT"
     );
 }
+
+#[cfg(feature = "codegen")]
+#[test]
+fn real_compiler_saxpy_list_view_compiles_and_matches_tier0() {
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::verify::verify_scalar_region;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::Value;
+
+    let src = r#"
+fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
+    let n = dst.len();
+    let mut i = 0;
+    let mut acc = 0.0;
+    while i < n {
+        let v = dst[i] + alpha * src[i];
+        dst[i] = v;
+        if v < 0.0 {
+            acc = acc - v;
+        } else {
+            acc = acc + v;
+        }
+        i += 1;
+    }
+    acc
+}
+"#;
+    let ast = FastParser::new()
+        .parse_module_str(src, verum_ast::FileId::new(1))
+        .expect("parse Verum source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("saxpy_real").with_validation());
+    let mut module = cg.compile_module(&ast).expect("compile VBC module");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let fid = module
+        .find_function_by_name("saxpy_real.saxpy_step")
+        .or_else(|| module.find_function_by_name("saxpy_step"))
+        .expect("find saxpy_step");
+
+    let region = verify_scalar_region(&module, fid, &module.typed_facts).unwrap_or_else(|e| {
+        let desc = module.get_function(fid).unwrap();
+        panic!(
+            "real-compiler saxpy_step must verify for baseline JIT, got {e}; params={:?}, sem={:?}, fact={:?}",
+            desc.params,
+            desc.semantic_params,
+            module.typed_facts.get(fid)
+        )
+    });
+    assert_eq!(region.view_params.len(), 2);
+    assert!(region.view_params[0].writable);
+    assert!(!region.view_params[1].writable);
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let dst_vals: Vec<Value> = (0..64)
+        .map(|i| Value::from_f64((i as f64) * 0.1 - 3.0))
+        .collect();
+    let src_vals: Vec<Value> = (0..64)
+        .map(|i| Value::from_f64(((i % 7) as f64) * 0.05 - 0.15))
+        .collect();
+    let alpha = Value::from_f64(0.25);
+
+    let run = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.count_instructions = false;
+        let mut image = InterpreterImage::decode_cache(&vex).expect("decode VEX1");
+        image.prepare_dispatch();
+        let mut vm = image.instantiate(cfg).expect("instantiate");
+        let dl = alloc_test_list(&mut vm, &dst_vals);
+        let sl = alloc_test_list(&mut vm, &src_vals);
+        let out = vm
+            .execute_function_with_args(fid, &[dl, sl, alpha])
+            .unwrap()
+            .as_f64()
+            .to_bits();
+        if policy == JitPolicy::AllowNative {
+            assert!(
+                vm.state.baseline_jit().unwrap().arena_code_bytes() > 0,
+                "real-compiler saxpy_step must execute through baseline JIT"
+            );
+        }
+        let mutated: Vec<u64> = read_test_list(dl).into_iter().map(|v| v.to_bits()).collect();
+        (out, mutated)
+    };
+
+    assert_eq!(run(JitPolicy::AllowNative), run(JitPolicy::Disabled));
+}

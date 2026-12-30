@@ -586,8 +586,10 @@ impl TypedExecutionFacts {
                     let (sem_rep, sem_own) = classify_type_ref(sem_ty);
                     if sem_rep != rep {
                         rep = ValueRep::TaggedValue;
-                        own = sem_own;
                     }
+                    // `semantic_params` preserves `&` / `&mut` / `&checked`
+                    // whereas `params[i].type_ref` strips outer references.
+                    own = sem_own;
                 }
                 param_reps.push(rep);
                 param_ownership.push(own);
@@ -597,8 +599,8 @@ impl TypedExecutionFacts {
                 let (sem_rep, sem_own) = classify_type_ref(sem_ret);
                 if sem_rep != return_rep {
                     return_rep = ValueRep::TaggedValue;
-                    return_ownership = sem_own;
                 }
+                return_ownership = sem_own;
             }
             let _ = facts.insert(FunctionExecutionFact {
                 function_id: desc.id,
