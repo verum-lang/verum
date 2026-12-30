@@ -95,26 +95,51 @@ fn select_source_module(
         .pop().map(|(_, _, module)| module))
 }
 
+fn packet_declaration(module: &Module) -> &verum_ast::TypeDecl {
+    module.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Type(decl) if decl.name.name.as_str() == "Packet" => Some(decl),
+        _ => None,
+    }).expect("declaring file must define Packet")
+}
+
+fn field_archive_checker(provider: &Module) -> TypeChecker {
+    let module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(provider)
+        .unwrap();
+    let mut builder = verum_vbc::archive::ArchiveBuilder::new();
+    builder.add_module("realm.vault", &module, &[]).unwrap();
+    let mut bytes = List::new();
+    verum_vbc::archive::write_archive(&builder.finish(), &mut bytes).unwrap();
+    let archive =
+        verum_vbc::archive::read_archive(std::io::Cursor::new(bytes.as_slice())).unwrap();
+    let metadata = verum_compiler_metadata(&archive);
+    let packet = packet_declaration(provider);
+    assert!(metadata.types.values().any(|ty| {
+        ty.module_path.as_str() == "realm.vault" && ty.source_declaration.as_ref() == Some(packet)
+    }), "archive lost the declaring file's Packet");
+    TypeChecker::new_with_core(Arc::new(metadata))
+}
+
 fn check(
     owner: &str,
     visibility: &str,
     metadata: bool,
     body: &str,
 ) -> Result<(), List<Diagnostic>> {
-    let provider = Parser::new(&format!(
-        "module realm.vault; public type Packet is {{ {visibility} value: Int }};"
-    ))
-    .parse_module()
-    .unwrap();
-    let source = if owner == "realm.vault" {
-        format!("module {owner}; public type Packet is {{ {visibility} value: Int }}; {body}")
+    let header = format!("module realm.vault; public type Packet is {{ {visibility} value: Int }};");
+    let provider = Parser::new(&header).parse_module().unwrap();
+    // The owner's probe extends vault.vr after the exact archived declaration.
+    // Only a separately mounted consumer introduces a different source file.
+    let (source, file) = if owner == "realm.vault" {
+        (format!("{header} {body}"), provider.file_id)
     } else {
-        format!("module {owner}; mount realm.vault.Packet; {body}")
+        (format!("module {owner}; mount realm.vault.Packet; {body}"), FileId::new(1))
     };
     let consumer = verum_fast_parser::FastParser::new()
-        .parse_module_str(&source, FileId::new(1))
+        .parse_module_str(&source, file)
         .unwrap();
     let registry = if owner == "realm.vault" {
+        assert_eq!(packet_declaration(&provider), packet_declaration(&consumer));
         source_registry([(owner, "vault.vr", &consumer)]).unwrap()
     } else {
         source_registry([
@@ -124,16 +149,7 @@ fn check(
         .unwrap()
     };
     let mut checker = if metadata {
-        let module = verum_vbc::codegen::VbcCodegen::new()
-            .compile_module(&provider)
-            .unwrap();
-        let mut builder = verum_vbc::archive::ArchiveBuilder::new();
-        builder.add_module("realm.vault", &module, &[]).unwrap();
-        let mut bytes = List::new();
-        verum_vbc::archive::write_archive(&builder.finish(), &mut bytes).unwrap();
-        let archive =
-            verum_vbc::archive::read_archive(std::io::Cursor::new(bytes.as_slice())).unwrap();
-        TypeChecker::new_with_core(Arc::new(verum_compiler_metadata(&archive)))
+        field_archive_checker(&provider)
     } else {
         TypeChecker::with_minimal_context()
     };
@@ -177,6 +193,27 @@ fn owned_field_matrix_source_and_archive() {
         }
     }
 }
+#[test]
+fn owned_field_matrix_rejects_changed_declaration_at_same_span() {
+    // Both inputs use the same owner, file id, source range and physical layout.
+    // Changing just the field name must still fail at declaration admission.
+    let header = "module realm.vault; public type Packet is { private value: Int };";
+    let archived = Parser::new(&header.replace("value", "other")).parse_module().unwrap();
+    let current = Parser::new(&format!("{header} {}", BODIES[0])).parse_module().unwrap();
+    let before = packet_declaration(&archived);
+    let after = packet_declaration(&current);
+    assert_eq!(before.span, after.span);
+    assert_ne!(before.body, after.body);
+    let registry = source_registry([("realm.vault", "vault.vr", &current)]).unwrap();
+    let mut checker = field_archive_checker(&archived);
+    checker.register_builtins();
+    let errors = check_source_module(&mut checker, "realm.vault", &current, &registry)
+        .expect_err("a changed field reused the archived declaration");
+    assert!(errors.iter().any(|error| error.message().contains(
+        "conflicting source declarations while loading realm.vault.Packet"
+    )), "{errors:?}");
+}
+
 #[test]
 fn unused_missing_module_member_and_glob_are_errors() {
     for mount in [
@@ -317,6 +354,93 @@ fn inactive_impl_is_selected_before_type_registration() {
             .any(|item| matches!(item.kind, ItemKind::Impl(_)))
     );
 }
+#[test]
+fn owned_roster_moves_first_snapshot_after_selecting_all_ancestors() {
+    let target = TargetConfig::for_target("aarch64-apple-darwin");
+    let parse = |owner: &str, source: &str, id| {
+        let module = verum_fast_parser::FastParser::new()
+            .parse_module_str(source, FileId::new(id))
+            .unwrap();
+        (Text::from(owner), Text::from(format!("{owner}.vr")), module)
+    };
+    let entry = parse(
+        "realm.start",
+        r#"module realm.start; @cfg(target_os = "windows") fn omitted() {} fn keep() {}"#,
+        17,
+    );
+    let child = parse("realm.parent.child", "module realm.parent.child; fn child() {}", 2);
+    let parent = parse(
+        "realm.parent",
+        r#"@cfg(target_os = "windows") module realm.parent; public module child;"#,
+        8,
+    );
+    let sibling = parse("realm.other", "module realm.other; fn other() {}", 3);
+    // A child precedes its inactive parent. The duplicate must not replace
+    // the first entry or reorder it relative to the active sibling.
+    let sources = List::from_iter([child, entry.clone(), parent, sibling, entry]);
+    let first = sources[1].2.items.as_ptr();
+    let other = sources[3].2.items.as_ptr();
+    let refs: List<_> = sources
+        .iter()
+        .map(|(owner, path, module)| (owner.as_str(), path.as_str(), module))
+        .collect();
+    let borrowed = prepare_source_roster(&refs, &target, true).unwrap();
+    drop(refs);
+    assert_eq!(sources[1].2, sources[4].2);
+    assert_eq!(borrowed.len(), 2);
+    assert_eq!(borrowed[0].2.items.len() + 1, sources[1].2.items.len());
+    let owned = prepare_owned_source_roster(sources, &target, true).unwrap();
+    assert_eq!(owned, borrowed);
+    assert_eq!(owned[0].2.file_id, FileId::new(17));
+    assert_eq!(owned[1].2.file_id, FileId::new(3));
+    assert_eq!(owned[0].2.items.as_ptr(), first);
+    assert_eq!(owned[1].2.items.as_ptr(), other);
+}
+
+#[test]
+fn owned_roster_rejects_conflicts_before_cfg_and_invalid_members_before_derive() {
+    let target = TargetConfig::for_target("aarch64-apple-darwin");
+    let inactive = Parser::new(r#"@cfg(target_os = "windows") module realm.hidden;"#)
+        .parse_module()
+        .unwrap();
+    let other = Parser::new(r#"@cfg(target_os = "windows") module realm.hidden; fn other() {}"#)
+        .parse_module()
+        .unwrap();
+    let derive = Parser::new("module realm.data; @derive(Clone) type Packet is { value: Int };")
+        .parse_module()
+        .unwrap();
+    let invalid = Parser::new("module realm.bad; @cfg(not()) fn bad() {}")
+        .parse_module()
+        .unwrap();
+    let active = || List::from_iter([("realm.data".into(), "data.vr".into(), derive.clone())]);
+    let expanded = prepare_owned_source_roster(active(), &target, true).unwrap();
+    assert!(expanded[0].2.items.iter().any(|item| matches!(&item.kind, ItemKind::Impl(_))));
+    assert!(prepare_owned_source_roster(active(), &target, false).is_err());
+    for (sources, expected) in [
+        (
+            [("realm.hidden", "a.vr", &inactive), ("realm.hidden", "a.vr", &other)],
+            "conflicting source parts for owner realm.hidden",
+        ),
+        (
+            [("realm.hidden", "a.vr", &inactive), ("realm.hidden", "b.vr", &inactive)],
+            "conflicting source parts for owner realm.hidden",
+        ),
+        (
+            [("realm.data", "data.vr", &derive), ("realm.bad", "bad.vr", &invalid)],
+            "invalid @cfg in realm.bad (bad.vr)",
+        ),
+    ] {
+        let owned = sources
+            .iter()
+            .map(|&(owner, path, module)| (owner.into(), path.into(), module.clone()))
+            .collect();
+        let a = prepare_source_roster(&sources, &target, false).unwrap_err();
+        let b = prepare_owned_source_roster(owned, &target, false).unwrap_err();
+        assert!(a.to_string().contains(expected), "{a}");
+        assert_eq!(a.to_string(), b.to_string());
+    }
+}
+
 #[test]
 fn inactive_parent_never_reenables_a_source_child() {
     let parent =

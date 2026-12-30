@@ -611,7 +611,7 @@ impl VbcLinker {
         // Pass 2: append per-module descriptors + bytecode using each entry's
         // own canonical type/protocol remap table.
         for module in modules {
-            self.append_with_fallback(module, &fallback)?;
+            self.append_with_fallback(&module, &fallback)?;
         }
 
         Ok(module_count)
@@ -758,22 +758,23 @@ impl VbcLinker {
         ))
     }
 
-    /// Gather cross-entry type, protocol, and legacy function fallbacks before copying any bodies.
-    fn populate_archive_wide_remap(
-        &mut self,
+    fn predict_legacy_functions(
+        &self,
         modules: &[VbcModule],
-    ) -> Result<ArchiveWideFallback, LinkError> {
-        let mut fallback = ArchiveWideFallback::default();
-
+        mut slot: usize,
+    ) -> Result<HashMap<u32, Option<FunctionId>>, LinkError> {
         // Older global-registration archives can reference a sibling by its
         // original ordinal. Only a unique declaration can supply that ordinal.
         let mut global = HashMap::new();
-        let mut simulated_dedup = self.dedup_functions.clone();
-        let mut slot = self.out.functions.len();
+        // Earlier links are immutable for this entire prediction. Remember
+        // only new identities so a failed pass cannot publish tentative IDs.
+        let mut pending = verum_common::Map::new();
         for module in modules {
             for function in &module.functions {
                 let target = if let Some(key) = Self::function_dedup_key(module, function) {
-                    if let Some(&existing) = simulated_dedup.get(&key) {
+                    if let Some(&existing) = self.dedup_functions.get(&key)
+                        .or_else(|| pending.get(&key))
+                    {
                         existing
                     } else {
                         let fid = u32::try_from(slot).map(FunctionId).map_err(|_| {
@@ -782,7 +783,7 @@ impl VbcLinker {
                                 source_id: function.id.0,
                             }
                         })?;
-                        simulated_dedup.insert(key, fid);
+                        pending.insert(key, fid);
                         slot += 1;
                         fid
                     }
@@ -806,7 +807,19 @@ impl VbcLinker {
                     .or_insert(Some(target));
             }
         }
-        fallback.legacy_function_ids = std::sync::Arc::new(global);
+        Ok(global)
+    }
+
+    /// Gather cross-entry type, protocol, and legacy function fallbacks before copying any bodies.
+    fn populate_archive_wide_remap(
+        &mut self,
+        modules: &[VbcModule],
+    ) -> Result<ArchiveWideFallback, LinkError> {
+        let mut fallback = ArchiveWideFallback::default();
+
+        fallback.legacy_function_ids = std::sync::Arc::new(
+            self.predict_legacy_functions(modules, self.out.functions.len())?,
+        );
 
         // Pass 1a: allocate canonical IDs for FULL (non-stub) descriptors first
         // so that protocol stubs in earlier entries resolve to the real declaration.
@@ -851,7 +864,7 @@ impl VbcLinker {
     /// identical `SourceDefinitionIdentity` functions, and append bodies.
     fn append_with_fallback(
         &mut self,
-        src: VbcModule,
+        src: &VbcModule,
         fallback: &ArchiveWideFallback,
     ) -> Result<(), LinkError> {
         // String IDs are byte offsets in this entry's own table. Two entries
@@ -878,7 +891,7 @@ impl VbcLinker {
             }
         }
         for src_desc in &src.types {
-            let out_id = self.resolve_canonical_type_id(&src, src_desc);
+            let out_id = self.resolve_canonical_type_id(src, src_desc);
             remap.type_.insert(src_desc.id.0, out_id);
             if src_desc.kind == crate::types::TypeKind::Protocol {
                 remap.protocol.insert(src_desc.id.0, ProtocolId(out_id.0));
@@ -895,7 +908,7 @@ impl VbcLinker {
             }
         }
 
-        remap.ffi = ffi::ForeignTables::new(&self.out, &src)?;
+        remap.ffi = ffi::ForeignTables::new(&self.out, src)?;
         // Each baked entry numbers its own functions and constants from zero.
         // Identical `(origin, name, Some(source_definition))` functions reuse
         // their already-linked output FunctionId instead of emitting a competing duplicate.
@@ -904,7 +917,7 @@ impl VbcLinker {
         let mut skipped_functions = HashSet::new();
         let mut next_fn_slot = self.out.functions.len();
         for (slot, function) in src.functions.iter().enumerate() {
-            let dedup_key = Self::function_dedup_key(&src, function);
+            let dedup_key = Self::function_dedup_key(src, function);
             let target = if let Some(ref key) = dedup_key
                 && let Some(&existing) = self.dedup_functions.get(key)
             {
@@ -1032,7 +1045,7 @@ impl VbcLinker {
 
         // Constants, functions, specializations, multi-variant cfg
         // tables, source-map, ffi, ctors/dtors.
-        self.append_module_bodies(&src, &remap, &skipped_functions)
+        self.append_module_bodies(src, &remap, &skipped_functions)
     }
 
     /// Body-append helper shared between the archive path and the user-module path.
@@ -1198,12 +1211,15 @@ impl VbcLinker {
 
     /// Add a single user-side VBC module — typically the just-codegen'd
     /// output of `compile_ast_to_vbc` for the user's own source files.
-    /// Internally builds a single-module remap pool and delegates to
-    /// the shared body-append helper.
-    pub fn add_user_module(&mut self, module: VbcModule) -> Result<(), LinkError> {
-        let fallback = self.populate_archive_wide_remap(std::slice::from_ref(&module))?;
-        self.append_with_fallback(module, &fallback)?;
-        Ok(())
+    /// A shared input stays in its original ID space. Both remap passes
+    /// borrow it, and only the independently relocated output survives.
+    pub fn add_user_module(
+        &mut self,
+        module: impl std::borrow::Borrow<VbcModule>,
+    ) -> Result<(), LinkError> {
+        let module = module.borrow();
+        let fallback = self.populate_archive_wide_remap(std::slice::from_ref(module))?;
+        self.append_with_fallback(module, &fallback)
     }
 
     /// Consume the linker, return the merged output module ready for
@@ -1607,6 +1623,10 @@ impl VbcLinker {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+#[path = "../tests/unit/linker_prediction.rs"]
+mod linker_prediction;
 
 #[cfg(test)]
 mod tests {

@@ -83,38 +83,24 @@ pub fn is_proof_item(item: &Item) -> bool {
 
 /// Erase all proof-level items from a single module, returning the
 /// filtered module and erasure statistics.
-pub fn erase_proofs_from_module(module: Module) -> (Module, ProofErasureStats) {
+pub fn erase_proofs_from_module(mut module: Module) -> (Module, ProofErasureStats) {
     let mut stats = ProofErasureStats::default();
-
-    let retained_items: List<Item> = module
-        .items
-        .into_iter()
-        .filter(|item| {
-            if is_proof_item(item) {
-                match &item.kind {
-                    ItemKind::Theorem(_) => stats.theorems_erased += 1,
-                    ItemKind::Lemma(_) => stats.lemmas_erased += 1,
-                    ItemKind::Corollary(_) => stats.corollaries_erased += 1,
-                    ItemKind::Axiom(_) => stats.axioms_erased += 1,
-                    ItemKind::Tactic(_) => stats.tactics_erased += 1,
-                    _ => {}
-                }
-                false
-            } else {
-                stats.items_retained += 1;
-                true
-            }
-        })
-        .collect();
-
-    let erased_module = Module {
-        items: retained_items,
-        attributes: module.attributes,
-        file_id: module.file_id,
-        span: module.span,
-    };
-
-    (erased_module, stats)
+    module.items.retain(|item| {
+        if !is_proof_item(item) {
+            return true;
+        }
+        match &item.kind {
+            ItemKind::Theorem(_) => stats.theorems_erased += 1,
+            ItemKind::Lemma(_) => stats.lemmas_erased += 1,
+            ItemKind::Corollary(_) => stats.corollaries_erased += 1,
+            ItemKind::Axiom(_) => stats.axioms_erased += 1,
+            ItemKind::Tactic(_) => stats.tactics_erased += 1,
+            _ => {}
+        }
+        false
+    });
+    stats.items_retained = module.items.len();
+    (module, stats)
 }
 
 /// Erase all proof-level items from a list of modules.

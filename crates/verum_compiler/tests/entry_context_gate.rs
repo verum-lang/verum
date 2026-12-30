@@ -44,6 +44,16 @@ fn embedded_script_and_repl_reject_before_returning_or_recording_vbc() {
     assert!(!valid.has_errors(), "{}", valid.format_diagnostics());
     let recorded = valid.take_compiled_vbc().expect("missing compiled module");
     assert!(std::sync::Arc::ptr_eq(&module, &recorded));
+
+    // The script API owns its session. After the cached handle is gone,
+    // extracting the result must preserve its nonempty bytecode allocation.
+    let bytes = module.bytecode.as_ptr();
+    assert!(!module.bytecode.is_empty());
+    drop(recorded);
+    drop(valid);
+    assert_eq!(std::sync::Arc::strong_count(&module), 1);
+    let image = std::sync::Arc::unwrap_or_clone(module);
+    assert_eq!(image.bytecode.as_ptr(), bytes);
 }
 
 #[test]

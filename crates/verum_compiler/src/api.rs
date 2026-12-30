@@ -1245,15 +1245,19 @@ pub fn compile_script_to_vbc(source: &str) -> Result<verum_vbc::VbcModule, Compi
         script_mode: true,
         ..Default::default()
     };
-    let mut session = Session::new(options);
-    let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
-    let vbc = pipeline.compile_string_to_vbc(source).map_err(|e| {
-        CompilationError::new(
-            CompilationErrorKind::CodegenError,
-            format!("script compilation failed: {e}"),
-        )
-    })?;
-    Ok((*vbc).clone())
+    // The private session records the same image for cache publication.
+    // End its ownership before extracting the module for the scripting hook.
+    let vbc = {
+        let mut session = Session::new(options);
+        let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
+        pipeline.compile_string_to_vbc(source).map_err(|e| {
+            CompilationError::new(
+                CompilationErrorKind::CodegenError,
+                format!("script compilation failed: {e}"),
+            )
+        })?
+    };
+    Ok(std::sync::Arc::unwrap_or_clone(vbc))
 }
 
 static SCRIPTING_HOOK_INIT: std::sync::Once = std::sync::Once::new();

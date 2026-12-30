@@ -472,9 +472,11 @@ impl ScriptEngine {
         // apply here.
         let mut linker = crate::linker::VbcLinker::new(host_link_triple());
         for src in sources {
-            let m = self.compile(src)?;
+            // The hook transfers ownership. Unlike compile(), this path
+            // only needs a shared handle for the final linked image.
+            let module = compile_via_hook(src)?;
             linker
-                .add_user_module((*m).clone())
+                .add_user_module(module)
                 .map_err(|e| ScriptError::Compile(format!("link: {e:?}")))?;
         }
         let merged = Arc::new(linker.finalize());
@@ -1465,8 +1467,8 @@ mod tests {
         let a = engine.compile("fn a_fn() -> Int { 10 }").expect("compile a");
         let b = engine.compile("fn b_fn() -> Int { 20 }").expect("compile b");
         let mut linker = crate::linker::VbcLinker::new("aarch64-apple-darwin");
-        linker.add_user_module((*a).clone()).expect("add a");
-        linker.add_user_module((*b).clone()).expect("add b");
+        linker.add_user_module(a.as_ref()).expect("add a");
+        linker.add_user_module(b.as_ref()).expect("add b");
         let merged = Arc::new(linker.finalize());
         let ra = engine.run(merged.clone(), "a_fn", &[]).expect("run a_fn");
         let rb = engine.run(merged.clone(), "b_fn", &[]).expect("run b_fn");
@@ -1490,8 +1492,8 @@ mod tests {
             .compile("fn load() -> Int { @intrinsic(\"script_global_int\", \"x\") }")
             .expect("compile b");
         let mut linker = crate::linker::VbcLinker::new("aarch64-apple-darwin");
-        linker.add_user_module((*a).clone()).expect("add a");
-        linker.add_user_module((*b).clone()).expect("add b");
+        linker.add_user_module(a.as_ref()).expect("add a");
+        linker.add_user_module(b.as_ref()).expect("add b");
         let merged = Arc::new(linker.finalize());
         // ONE persistent interpreter — host_globals + heap survive across calls.
         let mut interp = Interpreter::new(merged.clone());

@@ -104,9 +104,10 @@ fn register_source_entries(
     sources: &[(&str, &str, &Module)],
     source_text: impl Fn(verum_ast::FileId) -> Option<Text>,
 ) -> anyhow::Result<()> {
-    let sources = unique_source_entries(sources)?;
+    let indices = unique_source_indices(sources)?;
     let mut registry = registry.write();
-    for (owner, source, module) in sources {
+    for index in indices {
+        let (owner, source, module) = sources[index];
         let existing = registry.get_by_path(owner);
         let id = if let Some(existing) = &existing {
             anyhow::ensure!(
@@ -141,12 +142,13 @@ fn register_source_entries(
 
 /// Multiple distinct source parts need an explicit merge contract. A registry's
 /// first-registration-wins behavior must not silently decide their declarations.
-fn unique_source_entries<'a>(
-    sources: &[(&'a str, &'a str, &'a Module)],
-) -> anyhow::Result<List<(&'a str, &'a str, &'a Module)>> {
+fn unique_source_indices<S: AsRef<str>, M: AsRef<Module>>(
+    sources: &[(S, S, M)],
+) -> anyhow::Result<List<usize>> {
     let mut seen = Map::with_capacity(sources.len());
     let mut entries = List::with_capacity(sources.len());
-    for &(owner, source, module) in sources {
+    for (index, (owner, source, module)) in sources.iter().enumerate() {
+        let (owner, source, module) = (owner.as_ref(), source.as_ref(), module.as_ref());
         if let Some(&(previous_source, previous)) = seen.get(&owner) {
             anyhow::ensure!(
                 previous_source == source && previous == module,
@@ -154,7 +156,7 @@ fn unique_source_entries<'a>(
             );
         } else {
             seen.insert(owner, (source, module));
-            entries.push((owner, source, module));
+            entries.push(index);
         }
     }
     Ok(entries)
@@ -165,17 +167,28 @@ pub(crate) fn select_source_roster(
     sources: &[(&str, &str, &Module)],
     target: &TargetConfig,
 ) -> anyhow::Result<List<(Text, Text, Module)>> {
-    let sources = unique_source_entries(sources)?;
+    select_roster(List::from(sources), target, Module::clone)
+}
+
+/// Compare the original sources before cfg or derives can hide a conflict.
+/// Plan with indices so owned ASTs can move once all header borrows end.
+fn select_roster<S: AsRef<str> + Into<Text>, M: AsRef<Module>>(
+    sources: List<(S, S, M)>,
+    target: &TargetConfig,
+    materialize: impl Fn(M) -> Module,
+) -> anyhow::Result<List<(Text, Text, Module)>> {
+    let mut indices = unique_source_indices(&sources)?;
     let evaluator = CfgEvaluator::with_config(target.clone());
-    let mut selections = Map::with_capacity(sources.len());
-    for &(owner, _, module) in &sources {
+    let mut selections = Map::with_capacity(indices.len());
+    for &index in &indices {
+        let owner = sources[index].0.as_ref();
         let selection = evaluator
-            .source_module_selection(module, owner)
+            .source_module_selection(sources[index].2.as_ref(), owner)
             .map_err(|span| anyhow::anyhow!("invalid module @cfg in {owner} at {span:?}"))?;
         selections.insert(owner, selection);
     }
-    let mut selected = List::with_capacity(sources.len());
-    for (owner, path, module) in sources {
+    indices.retain(|&index| {
+        let owner = sources[index].0.as_ref();
         let mut enabled = selections[&owner].include;
         let mut ancestor = owner;
         while enabled && let Some((parent, _)) = ancestor.rsplit_once('.') {
@@ -184,12 +197,21 @@ pub(crate) fn select_source_roster(
             }
             ancestor = parent;
         }
-        if enabled {
-            let mut module = module.clone();
-            select_members(&mut module.items, &evaluator)
-                .map_err(|span| anyhow::anyhow!("invalid @cfg in {owner} ({path}) at {span:?}"))?;
-            selected.push((owner.into(), path.into(), module));
+        enabled
+    });
+    drop(selections);
+
+    let mut selected = List::with_capacity(indices.len());
+    let mut active = indices.into_iter().peekable();
+    for (index, (owner, path, module)) in sources.into_iter().enumerate() {
+        if active.next_if_eq(&index).is_none() {
+            continue;
         }
+        let (owner, path): (Text, Text) = (owner.into(), path.into());
+        let mut module = materialize(module);
+        select_members(&mut module.items, &evaluator)
+            .map_err(|span| anyhow::anyhow!("invalid @cfg in {owner} ({path}) at {span:?}"))?;
+        selected.push((owner, path, module));
     }
     Ok(selected)
 }
@@ -213,7 +235,22 @@ pub(crate) fn prepare_source_roster(
     target: &TargetConfig,
     derive_enabled: bool,
 ) -> anyhow::Result<List<(Text, Text, Module)>> {
-    let mut selected = select_source_roster(sources, target)?;
+    expand_roster_derives(select_source_roster(sources, target)?, derive_enabled)
+}
+
+pub(crate) fn prepare_owned_source_roster(
+    sources: List<(Text, Text, Module)>,
+    target: &TargetConfig,
+    derive_enabled: bool,
+) -> anyhow::Result<List<(Text, Text, Module)>> {
+    let selected = select_roster(sources, target, std::convert::identity)?;
+    expand_roster_derives(selected, derive_enabled)
+}
+
+fn expand_roster_derives(
+    mut selected: List<(Text, Text, Module)>,
+    derive_enabled: bool,
+) -> anyhow::Result<List<(Text, Text, Module)>> {
     for (owner, _, module) in &mut selected {
         crate::derives::expand_source_derives(&mut module.items, derive_enabled)
             .map_err(|err| anyhow::anyhow!("{owner}: {err}"))?;

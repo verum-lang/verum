@@ -46,6 +46,26 @@ struct CodegenSources {
     operations: crate::archive_ctx_loader::CheckedOperations,
 }
 
+/// Only the private, materialized entry can be consumed here. The parsed
+/// snapshot and the checked source used for CBGR reports remain unchanged.
+fn runtime_entry(module: Module, erase_proofs: bool) -> Module {
+    if !erase_proofs {
+        tracing::debug!(
+            "Proof erasure SKIPPED ([codegen] proof_erasure = false); \
+             proof terms will survive into VBC"
+        );
+        return module;
+    }
+    let (module, stats) = crate::phases::proof_erasure::erase_proofs_from_module(module);
+    if stats.total_erased() > 0 {
+        tracing::debug!(
+            "Proof erasure: {} proof items stripped before VBC codegen",
+            stats.total_erased()
+        );
+    }
+    module
+}
+
 impl<'s> CompilationPipeline<'s> {
     /// Keep the checked declaration owner. Runtime-only compilation and cache
     /// replay skip type checking, so derive it from the requested source
@@ -107,15 +127,18 @@ impl<'s> CompilationPipeline<'s> {
         mut inputs: CodegenInputs<'_>,
     ) -> Result<CodegenSources> {
         use crate::meta::const_lowering::ConstLowering;
+        use crate::owned_source_semantics::prepare_owned_source_roster;
         let target = self.session.cfg_evaluator().config().clone();
-        let mut units = vec![(
+        let derive_enabled = self.session.language_features().meta.derive;
+        let mut units = List::with_capacity(self.project_modules.len() + 1);
+        units.push((
             self.project_source_owner(entry)?
-                .map(|owner| owner.to_string())
-                .or_else(|| VbcCodegen::resolve_full_module_path(entry, ""))
+                .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Text::from))
                 .unwrap_or_else(|| "main".into()),
-            self.session.get_source(entry.file_id).map(|source| source.name.to_string()).unwrap_or_else(|| "entry source".into()),
+            self.session.get_source(entry.file_id)
+                .map(|source| source.name.clone()).unwrap_or_else(|| "entry source".into()),
             entry.clone(),
-        )];
+        ));
         // Checked siblings are collected in module-key order. Carry that order
         // into both declaration prepasses and body emission: the first claim
         // of a user type allocates its ID. Keep the entry first and sort only
@@ -130,15 +153,15 @@ impl<'s> CompilationPipeline<'s> {
                 CodegenInputs::TestUnit(_) => module.as_ref().clone(),
             };
             let owner = crate::owned_source_semantics::declared_owner(module, owner.as_str());
-            units.push((owner.to_string(), self.session.get_source(module.file_id)
-                .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), body));
+            let path = self.session.get_source(module.file_id)
+                .map(|source| source.name.clone()).unwrap_or_else(|| owner.clone());
+            units.push((owner, path, body));
         }
         let (original_entry, mut operations) = match inputs {
             CodegenInputs::Project(checked) => (None, checked.finish()?),
             CodegenInputs::TestUnit(parsed) => (Some(parsed), Default::default()),
         };
-        let refs: Vec<_> = units.iter().map(|(owner, path, module)| (owner.as_str(), path.as_str(), module)).collect();
-        let mut units = crate::owned_source_semantics::prepare_source_roster(&refs, &target, self.session.language_features().meta.derive)?;
+        let mut units = prepare_owned_source_roster(units, &target, derive_enabled)?;
         let staged = units.iter().any(|(_, _, module)| ConstLowering::required(module));
         // A composite entry can import executable siblings. Admit their original
         // bodies before publishing a test result, even without staged code.
@@ -149,18 +172,16 @@ impl<'s> CompilationPipeline<'s> {
             // The parsed cache is the original source, before the typechecker
             // stamps resolved call targets. Never weaken the registry's exact
             // source comparison to authorize an annotated replacement.
-            let originals: Vec<_> = units.iter().map(|(owner, path, module)| {
+            let originals = units.into_iter().map(|(owner, path, module)| {
                 let original = if module.file_id == entry.file_id && let Some(parsed) = original_entry {
                     parsed.clone()
                 } else {
                     self.session.get_module(module.file_id)
-                        .map(|source| source.as_ref().clone()).unwrap_or_else(|| module.clone())
+                        .map(|source| source.as_ref().clone()).unwrap_or(module)
                 };
-                (owner.clone(), path.clone(), original)
+                (owner, path, original)
             }).collect();
-            let source_refs: Vec<_> = originals.iter().map(|(owner, path, module)|
-                (owner.as_str(), path.as_str(), module)).collect();
-            let mut selected = crate::owned_source_semantics::prepare_source_roster(&source_refs, &target, self.session.language_features().meta.derive)?;
+            let mut selected = prepare_owned_source_roster(originals, &target, derive_enabled)?;
             let mut semantic = crate::phases::semantic_analysis::SemanticAnalysisPhase::new()
                 .with_language_features(self.session.language_features()).with_target(target);
             if let Some(metadata) = self.stdlib_metadata.get() {
@@ -255,7 +276,6 @@ impl<'s> CompilationPipeline<'s> {
         // still requires original-source admission before its body is erased.
         let CodegenSources { entry: materialized, siblings: sibling_modules, owners, operations } =
             self.materialize_codegen_sources(module, CodegenInputs::Project(siblings))?;
-        let module = &materialized;
         // Phase 4.4: Dependent-type verification at module boundary.
         // The `DependentVerifier` orchestrator dispatches accumulated
         // goals (cubical equality, universe constraints, sheaf descent,
@@ -278,7 +298,7 @@ impl<'s> CompilationPipeline<'s> {
 
             // Instance coherence: scan implement blocks for
             // duplicate protocol implementations on the same type.
-            for item in module.items.iter() {
+            for item in &materialized.items {
                 if let verum_ast::decl::ItemKind::Impl(impl_block) = &item.kind {
                     if let verum_ast::decl::ImplKind::Protocol {
                         protocol, for_type, ..
@@ -354,37 +374,11 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
-        // Phase 4.5: Proof erasure — strip all proof-level items (theorem,
-        // lemma, corollary, axiom, tactic) before VBC codegen. This formally
-        // enforces the VBC-first architecture invariant that runtime carries
-        // zero proof-term overhead. The VBC codegen itself has a defensive
-        // skip for the same item kinds, but doing it upstream keeps the
-        // module in a canonical runtime-only form.
-        //
-
-        // Gated on [codegen].proof_erasure. When the flag is disabled,
-        // proof terms survive into VBC and become runtime values — used
-        // by research scenarios that inspect the proof witness at
-        // runtime. Default: true (production path).
-        let proof_erasure_on = self.session.language_features().codegen.proof_erasure;
-        let erased_module = if proof_erasure_on {
-            let (m, erasure_stats) =
-                crate::phases::proof_erasure::erase_proofs_from_module(module.clone());
-            if erasure_stats.total_erased() > 0 {
-                tracing::debug!(
-                    "Proof erasure: {} proof items stripped before VBC codegen",
-                    erasure_stats.total_erased()
-                );
-            }
-            m
-        } else {
-            tracing::debug!(
-                "Proof erasure SKIPPED ([codegen] proof_erasure = false); \
-                 proof terms will survive into VBC"
-            );
-            module.clone()
-        };
-        let module = &erased_module;
+        // Phase 4.5 follows verification, the last reader of the full entry.
+        let module = &runtime_entry(
+            materialized,
+            self.session.language_features().codegen.proof_erasure,
+        );
 
         // Get profile from session and configure VBC codegen accordingly
         let profile = self.session.options().profile;
@@ -763,7 +757,7 @@ impl<'s> CompilationPipeline<'s> {
                         "VERUM_LINKER_MERGE: archive merge failed ({}); falling back to source-driven codegen",
                         e
                     );
-                } else if let Err(e) = linker.add_user_module(vbc_module.clone()) {
+                } else if let Err(e) = linker.add_user_module(&vbc_module) {
                     tracing::warn!(
                         target: "compile_ast_to_vbc",
                         "VERUM_LINKER_MERGE: user module merge failed ({}); falling back to source-driven codegen",
