@@ -422,3 +422,88 @@ fn word_poll_floating_retire() {
         assert_eq!(s.heap.object_count(), objects + extra);
     }
 }
+
+fn unary_program() -> List<I> {
+    use crate::instruction::UnaryFloatOp::{Abs, Sqrt};
+    let mut code = body();
+    code[0] = I::UnaryF {
+        op: Abs,
+        dst: Reg(3),
+        src: Reg(0),
+    };
+    code[1] = I::UnaryF {
+        op: Sqrt,
+        dst: Reg(4),
+        src: Reg(3),
+    };
+    code
+}
+
+#[test]
+fn unary_versions_match_table_and_forwarded_lanes_after_overwrite() {
+    let seq = unary_program();
+    let mut oracle = frame(&seq);
+    let mut vm = frame(&seq);
+    let mut linked = frame(&seq);
+    let mut outputs = [(Reg(0), 54)];
+    let image = vm.state.module.clone();
+    let code = &image.bytecode;
+    let edge = super::Continuation::link::<64>(code, 0, SLOTS, &mut outputs, 55).unwrap();
+    assert_eq!(edge.plan.operands, 7_u64 << 54);
+    for x in [-4., -0., -81.] {
+        let args = [x, 2., 3.];
+        reset(&mut oracle.state, args);
+        ordinary(&mut oracle.state, STEPS);
+        reset(&mut vm.state, args);
+        assert!(super::super::run(&mut vm.state, code, 0));
+        assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+        let s = &mut linked.state;
+        reset(s, [81., 2., 3.]);
+        let mut values = [Value::unit(); 64];
+        values[54] = Value::from_f64(x);
+        let base = s.reg_base();
+        edge.evaluate(&s.registers, base, &mut values, 0).unwrap();
+        let pc = edge.publish(&mut s.registers, base, &values, &outputs);
+        s.set_pc(pc);
+        s.global_instruction_count = edge.steps();
+        assert_eq!(snapshot(s), snapshot(&oracle.state));
+    }
+    // The two-register encoding omits the extended operation byte.
+    let mut short = code.clone();
+    short[0] = super::Opcode::AbsF as u8;
+    short.remove(1);
+    assert!(super::candidate(&short, 0));
+    let plan = prepare(&short, 0, SLOTS).unwrap();
+    assert_eq!(u64::from(plan.steps), STEPS);
+    assert_eq!(plan.resume, vm.state.pc() - 1);
+    let mut bad = code.clone();
+    bad[1] = u8::MAX;
+    assert!(prepare(&bad, 0, SLOTS).is_none());
+}
+
+#[test]
+fn unary_unpublished_versions_preserve_ad_and_reject_boxed_reuse() {
+    let mut seq = unary_program();
+    let mut vm = frame(&seq);
+    let s = &mut vm.state;
+    reset(s, [-4., 2., 3.]);
+    s.config.trace_enabled = true;
+    refused(s);
+    s.config.trace_enabled = false;
+    s.grad_recording = true;
+    refused(s);
+    s.grad_recording = false;
+    s.set_reg(
+        Reg(0),
+        Value::cbgr_regref(1, s.registers.get_generation(1), false),
+    );
+    refused(s);
+    seq[0] = I::UnaryF {
+        op: crate::instruction::UnaryFloatOp::Sqrt,
+        dst: Reg(3),
+        src: Reg(0),
+    };
+    let mut bad = frame(&seq);
+    reset(&mut bad.state, [-4., 2., 3.]);
+    refused(&mut bad.state);
+}

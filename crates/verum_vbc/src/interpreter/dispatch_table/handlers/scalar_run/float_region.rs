@@ -6,7 +6,7 @@ use super::{InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cb
 use crate::module::FunctionId;
 use crate::{
     encoding,
-    instruction::ExtendedSubOpcode,
+    instruction::{ExtendedSubOpcode, Instruction as I, UnaryFloatOp},
     interpreter::{RegisterFile, transient},
     module::{ConstId, Constant, VbcModule},
 };
@@ -22,21 +22,62 @@ const _: () = assert!(2 * STEPS < EMPTY as usize && 2 * STEPS <= POLL_MASK as us
 // lookup. The cold decoder independently checks every wire operand.
 #[inline(always)]
 pub(super) fn candidate(code: &[u8], pc: usize) -> bool {
-    let float = |op| (Opcode::AddF as u8..=Opcode::DivF as u8).contains(&op);
-    code.get(pc + 8).is_some_and(|&b| float(b)) && float(code[pc + 4])
+    let Some(bytes) = code.get(pc..) else {
+        return false;
+    };
+    let width = |op| if op == Opcode::AbsF as u8 { 3usize } else { 4 };
+    let float = |op| {
+        (Opcode::AddF as u8..=Opcode::DivF as u8).contains(&op)
+            || op == Opcode::NegF as u8
+            || op == Opcode::AbsF as u8
+    };
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let next = width(first);
+    let Some(&second) = bytes.get(next) else {
+        return false;
+    };
+    float(first) && float(second) && bytes.get(next + width(second)).is_some_and(|&b| float(b))
 }
 
-#[derive(Clone, Copy)]
-struct Step {
-    op: Opcode,
-    lhs: u8,
-    rhs: u8,
+// References are version numbers, including when a destination overlaps an
+// operand. The same node is used before and after rebasing a continuation.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum FloatOp {
+    Binary(Opcode, u8, u8),
+    Unary(UnaryFloatOp, u8),
+}
+
+impl FloatOp {
+    pub(super) fn inputs(self) -> impl Iterator<Item = u8> {
+        let (first, other) = match self {
+            Self::Binary(_, a, b) => (a, Some(b)),
+            Self::Unary(_, a) => (a, None),
+        };
+        std::iter::once(first).chain(other)
+    }
+
+    fn remap(self, lane: impl Fn(u8) -> u8) -> Self {
+        match self {
+            Self::Binary(op, a, b) => Self::Binary(op, lane(a), lane(b)),
+            Self::Unary(op, a) => Self::Unary(op, lane(a)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn evaluate(self, read: impl Fn(u8) -> Maybe<f64>) -> Maybe<f64> {
+        Some(match self {
+            Self::Binary(op, a, b) => float_arith::binary(op, read(a)?, read(b)?)?.0,
+            Self::Unary(op, a) => float_arith::unary(op, read(a)?),
+        })
+    }
 }
 
 #[derive(Default)]
 struct Plan {
     inputs: SmallVec<[Reg; STEPS]>,
-    operations: SmallVec<[Step; STEPS]>,
+    operations: SmallVec<[FloatOp; STEPS]>,
     outputs: SmallVec<[(Reg, u8); STEPS]>,
     drops: SmallVec<[Reg; STEPS]>,
     // Entry versions in the actual lane file, including forwarded reads.
@@ -69,7 +110,7 @@ impl Plan {
         self.operands = 0;
         self.reused = 0;
         for (i, step) in self.operations.iter().enumerate() {
-            for lane in [step.lhs, step.rhs] {
+            for lane in step.inputs() {
                 if usize::from(lane) < first {
                     self.operands |= 1_u64.checked_shl(u32::from(lane))?;
                 } else {
@@ -95,11 +136,7 @@ impl Plan {
             float_arith::direct_operand(values[id])?;
         }
         for (i, step) in self.operations.iter().enumerate() {
-            let (n, _) = float_arith::binary(
-                step.op,
-                f64::from_bits(values[usize::from(step.lhs)].to_bits()),
-                f64::from_bits(values[usize::from(step.rhs)].to_bits()),
-            )?;
+            let n = step.evaluate(|id| Some(f64::from_bits(values[usize::from(id)].to_bits())))?;
             values[first + i] = if n.is_nan() {
                 // Only NaNs can overlap VM tags. Preserve the exact Value
                 // representation and decline an inadmissible re-read.
@@ -190,8 +227,31 @@ fn lower(
                 let rhs = plan.read(&mut locals, b)?;
                 locals[usize::from(dst)] = (STEPS + plan.operations.len()) as u8;
                 writes |= 1_u128 << dst;
-                plan.operations.push(Step { op, lhs, rhs });
+                plan.operations.push(FloatOp::Binary(op, lhs, rhs));
                 pc += 4;
+            }
+            Opcode::NegF | Opcode::AbsF if plan.drops.is_empty() => {
+                // Only NegF carries a sub-opcode. Use the wire decoder for
+                // both forms and advance only after admitting the operand.
+                let mut next = pc;
+                let I::UnaryF { op, dst, src } =
+                    crate::bytecode::decode_instruction(code, &mut next).ok()?
+                else {
+                    return None;
+                };
+                let dst = u8::try_from(dst.0).ok()?;
+                let src = u8::try_from(src.0).ok()?;
+                if !(valid(dst) && valid(src)) {
+                    return None;
+                }
+                if conversion.is_some() && locals[usize::from(src)] == EMPTY {
+                    break;
+                }
+                let input = plan.read(&mut locals, src)?;
+                locals[usize::from(dst)] = (STEPS + plan.operations.len()) as u8;
+                writes |= 1_u128 << dst;
+                plan.operations.push(FloatOp::Unary(op, input));
+                pc = next;
             }
             Opcode::Mov if plan.drops.is_empty() => {
                 let Some(&[dst, src]) = code.get(pc + 1..pc + 3) else {
@@ -326,11 +386,7 @@ impl Continuation {
         outputs: &mut [(Reg, u8)],
         first_input: usize,
     ) -> Maybe<Heap<Self>> {
-        if !matches!(
-            code.get(pc).and_then(|&b| Opcode::from_byte(b)),
-            Some(Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF)
-        ) || !candidate(code, pc)
-        {
+        if !candidate(code, pc) {
             return None;
         }
         let mut plan = prepare(code, pc, slots)?;
@@ -357,8 +413,7 @@ impl Continuation {
         }
         plan.inputs = fresh;
         for (i, step) in plan.operations.iter_mut().enumerate() {
-            step.lhs = remap[usize::from(step.lhs)];
-            step.rhs = remap[usize::from(step.rhs)];
+            *step = step.remap(|id| remap[usize::from(id)]);
             remap[STEPS + i] = u8::try_from(next + i).ok()?;
         }
         plan.bind_operands(next)?;
@@ -456,6 +511,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     if !frame.parameter_convention_checked
         || frame.operand_end != u32::MAX
         || state.config.count_instructions
+        || state.config.trace_enabled
         || state.task_may_suspend
         || state.turn_yielded
         || state.hessian_input.is_some()

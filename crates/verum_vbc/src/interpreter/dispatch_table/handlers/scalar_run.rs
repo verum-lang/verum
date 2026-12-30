@@ -221,7 +221,12 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 state.set_reg(Reg(dst.into()), value);
                 next += 3;
             }
-            Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF => {
+            Opcode::AddF
+            | Opcode::SubF
+            | Opcode::MulF
+            | Opcode::DivF
+            | Opcode::NegF
+            | Opcode::AbsF => {
                 if state.grad_recording
                     || state.scalar_recording.is_some()
                     || state.hessian_input.is_some()
@@ -233,6 +238,11 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                     && float_region::run(state, code, cursor, completed)
                 {
                     return true;
+                }
+                // An ungrouped unary must use the table's own wire width,
+                // reference handling and differentiation diagnostics.
+                if matches!(op, Opcode::NegF | Opcode::AbsF) {
+                    break;
                 }
                 let Some(&[dst, a, b]) = code.get(next..next + 3) else {
                     break;

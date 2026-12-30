@@ -487,6 +487,111 @@ mod scope {
         (vm, resume)
     }
 
+    fn unary_list(s: &mut InterpreterState, last: Value) {
+        let data = words(
+            s,
+            TypeId::UNIT,
+            &[
+                Value::from_f64(-1.),
+                Value::from_f64(-4.),
+                Value::from_f64(-9.),
+                last,
+            ],
+        );
+        let len = Value::from_i64(4);
+        let list = words(s, TypeId::LIST, &[len, len, data]);
+        s.set_reg(Reg(5), list);
+    }
+
+    fn warm_unary() -> (Interpreter, u32) {
+        use crate::instruction::UnaryFloatOp::{Abs, Sqrt};
+        let (m, resume) = program(false, SLOTS, false, |_, ops| {
+            // A load between the unary nodes rules out a contiguous
+            // arithmetic suffix. Both overwrites must read the old version.
+            ops.swap(17, 18);
+            ops.swap(18, 19);
+            ops[18] = I::UnaryF {
+                op: Abs,
+                dst: Reg(9),
+                src: Reg(9),
+            };
+            ops[20] = I::UnaryF {
+                op: Sqrt,
+                dst: Reg(9),
+                src: Reg(9),
+            };
+            ops[21] = I::BinaryF {
+                op: BinaryFloatOp::Add,
+                dst: Reg(10),
+                a: Reg(9),
+                b: Reg(8),
+            };
+            ops[22] = I::BinaryF {
+                op: BinaryFloatOp::Add,
+                dst: Reg(6),
+                a: Reg(6),
+                b: Reg(10),
+            };
+        });
+        let mut vm = frames(&m, SLOTS);
+        let s = &mut vm.state;
+        unary_list(s, Value::from_f64(-16.));
+        for _ in 0..4 {
+            prepare(s);
+            for _ in 0..STEPS {
+                step(s);
+                if s.call_stack.depth() == 2 && s.pc() == resume {
+                    break;
+                }
+            }
+            assert_eq!(
+                (s.call_stack.depth(), s.pc(), s.global_instruction_count),
+                (2, resume, 160 + STEPS)
+            );
+            assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(6.).bits());
+        }
+        prepare(s);
+        (vm, resume)
+    }
+
+    #[test]
+    fn one_owner_dispatch_consumes_unary_versions_in_all_turns() {
+        let (mut vm, resume) = warm_unary();
+        let s = &mut vm.state;
+        s.config.max_instructions = 160 + STEPS;
+        let before = s.heap.stats().elided_allocs;
+        let generations = [8, 9].map(|i| s.registers.get_generation(s.reg_base() + i));
+        #[cfg(feature = "heap_census")]
+        let counts = closed_counts(s);
+        step(s);
+        assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + STEPS));
+        #[cfg(feature = "heap_census")]
+        assert_eq!(
+            closed_counts(s),
+            [counts[0] + 1, counts[1] + 4, counts[2] + STEPS]
+        );
+        assert_eq!(s.heap.stats().elided_allocs - before, 6);
+        assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(6.).bits());
+        assert_eq!(s.get_reg(Reg(10)).bits(), Value::from_f64(3.).bits());
+        for (i, g) in [8, 9].into_iter().zip(generations) {
+            assert_eq!(s.registers.get_generation(s.reg_base() + i), g + 4);
+            assert!(s.get_reg(Reg(i as u16)).is_unit());
+        }
+    }
+
+    #[test]
+    fn unary_owner_cannot_publish_partial_turns() {
+        let (mut vm, _) = warm_unary();
+        vm.state.config.max_instructions = 160 + STEPS - 1;
+        check_physical_new(&mut vm.state);
+        let (mut vm, _) = warm_unary();
+        unary_list(&mut vm.state, Value::from_f64(f64::NAN));
+        check_physical_new(&mut vm.state);
+        let (mut vm, _) = warm_unary();
+        vm.state.grad_recording = true;
+        check_physical_new(&mut vm.state);
+    }
+
     #[test]
     fn direct_calls_and_iterator_share_one_closed_generation_schedule() {
         let (mut vm, resume) = warm_call();
@@ -541,7 +646,11 @@ mod scope {
         assert_eq!(s.registers.push_frame(2), top);
         let hidden = clock(s, top);
         s.registers.pop_frame(top);
+        #[cfg(feature = "heap_census")]
+        let visits = terminal_visits(s);
         check_physical_new(s);
+        #[cfg(feature = "heap_census")]
+        assert_eq!(terminal_visits(s), visits);
         assert_eq!(clock(s, base + 8), outer);
         assert_eq!(s.registers.push_frame(2), top);
         // The only changes are the sampling pop and push.
@@ -695,6 +804,38 @@ mod scope {
     }
 
     #[cfg(feature = "heap_census")]
+    fn terminal_visits(s: &InterpreterState) -> [u64; 2] {
+        let report = s.heap.census();
+        assert_eq!(report.iteration_losses, 0);
+        let base = s.module.get_function(CALLER).unwrap().bytecode_offset as usize;
+        let mut counts = [0; 2];
+        for (probe, count) in &report.iteration_probes {
+            if probe.caller != CALLER || probe.target != DOUBLE {
+                continue;
+            }
+            let mut pc = base + probe.header as usize;
+            match probe.reason {
+                "terminal_owner_call" => {
+                    assert!(matches!(
+                        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                        I::Call { func_id, .. } if func_id == DOUBLE.0
+                    ));
+                    counts[0] += *count;
+                }
+                "terminal_owner_method" => {
+                    assert!(matches!(
+                        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                        I::CallM { .. }
+                    ));
+                    counts[1] += *count;
+                }
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    #[cfg(feature = "heap_census")]
     fn closed_counts(s: &InterpreterState) -> [u64; 3] {
         let report = s.heap.census();
         assert_eq!(report.iteration_losses, 0);
@@ -728,6 +869,8 @@ mod scope {
 
         const ENTRY: FunctionId = FunctionId(4);
         const PRESENT: FunctionId = FunctionId(5);
+        const INNER: FunctionId = FunctionId(5);
+        const NESTED_COST: u64 = WITH_CALL + 4 * 4;
         const OUTER: Reg = Reg(13);
         const BEFORE: u64 = 1 + 3; // wrapper Call and three caller initializers
         const AFTER: u64 = 2 + 1; // caller LoadUnit and Ret, then wrapper Ret
@@ -735,6 +878,8 @@ mod scope {
         #[derive(Clone, Copy, Debug)]
         enum Body {
             Direct,
+            DirectStore,
+            NestedStore,
             Pair,
             DeferredPair,
             Guarded { rejoin: bool, jump_if: bool },
@@ -745,6 +890,10 @@ mod scope {
             fn expected(self) -> (f64, u64) {
                 match self {
                     Self::Direct => (15., WITH_CALL),
+                    // Each call returns twice the sum of the first and current
+                    // entry, then overwrites the first entry (4, 12, 30, 68).
+                    Self::DirectStore => (68., WITH_CALL),
+                    Self::NestedStore => (68., NESTED_COST),
                     // Four times (first + current), plus current.
                     Self::Pair | Self::DeferredPair => (24., STEPS + 4 * 2 * 3),
                     Self::Guarded { .. } => (24., STEPS + 4 * 2 * (3 + 4)),
@@ -868,6 +1017,14 @@ mod scope {
                 };
                 match body {
                     Body::Direct => {}
+                    Body::DirectStore | Body::NestedStore => {
+                        ops[21] = I::SetE {
+                            arr: Reg(5),
+                            idx: Reg(7),
+                            value: Reg(6),
+                        };
+                        ops[22] = I::Mov { dst: Reg(10), src: Reg(6) };
+                    }
                     Body::Pair | Body::DeferredPair | Body::Guarded { .. } => {
                         ops[20] = method(11, 10);
                         ops[21] = method(6, 11);
@@ -959,12 +1116,30 @@ mod scope {
                     ],
                 ));
             });
-            if !matches!(body, Body::Direct) {
+            if !matches!(body, Body::Direct | Body::DirectStore | Body::NestedStore) {
                 let selector = m.intern_string("Float.scale");
                 let receiver = m.intern_string("self");
                 let f = &mut m.functions[DOUBLE.0 as usize];
                 f.name = selector;
                 f.params[0].name = receiver;
+            }
+            if matches!(body, Body::NestedStore) {
+                let f = &mut m.functions[DOUBLE.0 as usize];
+                m.bytecode.truncate(f.bytecode_offset as usize);
+                f.register_count = 24;
+                f.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::Mov { dst: Reg(23), src: Reg(0) },
+                        I::Call {
+                            dst: Reg(23),
+                            func_id: INNER.0,
+                            args: RegRange::new(Reg(23), 1),
+                        },
+                        I::DropTyped { src: Reg(0), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+                        I::Ret { value: Reg(23) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
             }
             let items = ParamDescriptor {
                 name: m.intern_string("items"),
@@ -995,6 +1170,21 @@ mod scope {
                 &mut m.bytecode,
             ) as u32;
             assert_eq!(m.add_function(entry), ENTRY);
+            if matches!(body, Body::NestedStore) {
+                let mut child = m.functions[DOUBLE.0 as usize].clone();
+                child.id = INNER;
+                child.name = m.intern_string("inner_double");
+                child.bytecode_offset = m.bytecode.len() as u32;
+                child.bytecode_length = encode_instructions_with_fixup(
+                    &[
+                        I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(23), a: Reg(0), b: Reg(0) },
+                        I::DropTyped { src: Reg(0), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+                        I::Ret { value: Reg(23) },
+                    ],
+                    &mut m.bytecode,
+                ) as u32;
+                assert_eq!(m.add_function(child), INNER);
+            }
             if matches!(body, Body::DeferredPair | Body::Guarded { .. }) {
                 let mut f = FunctionDescriptor::new(m.intern_string("present"));
                 f.id = PRESENT;
@@ -1082,8 +1272,182 @@ mod scope {
         }
 
         #[test]
+        fn terminal_probes_charge_only_taken_calls_at_the_closed_commit() {
+            for (body, expected) in [
+                (Body::Direct, [4, 0]),
+                (Body::DirectStore, [4, 0]),
+                (Body::NestedStore, [4, 0]),
+                (Body::Pair, [0, 8]),
+                (Body::Bypass, [0, 3]),
+            ] {
+                let (mut vm, _) = run(body, false, false);
+                let before = terminal_visits(&vm.state);
+                let owners = closed_counts(&vm.state);
+                assert_eq!(invoke(&mut vm).unwrap().try_as_f64(), Some(body.expected().0));
+                let after = terminal_visits(&vm.state);
+                assert_eq!(closed_counts(&vm.state)[0], owners[0] + 1);
+                assert_eq!(
+                    [after[0] - before[0], after[1] - before[1]],
+                    expected, "{body:?}"
+                );
+            }
+        }
+
+        #[test]
         fn direct_call_reaches_the_original_closed_route_from_the_public_entry() {
             assert_eq!(run(Body::Direct, false, false).1, [1, 4, WITH_CALL]);
+        }
+
+        #[test]
+        fn scalar_call_store_budget_never_publishes_the_next_instruction() {
+            use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
+
+            // Before the fourth Call. The transfer costs 12, each complete
+            // turn 37, then producer + projection 23 and five caller ops.
+            const BEFORE_CALL: u64 = BEFORE + 12 + 3 * 37 + 23 + 5;
+            for counted in [true, false] {
+                for paid in 0..=5 {
+                    let (mut vm, accepted) = run(Body::DirectStore, counted, false);
+                    if !counted {
+                        assert_eq!(accepted, [1, 4, WITH_CALL]);
+                    }
+                    let counts = closed_counts(&vm.state);
+                    let visits = terminal_visits(&vm.state);
+                    let limit = vm.state.global_instruction_count + BEFORE_CALL + paid;
+                    let items = inputs(&mut vm.state, 4.);
+                    vm.state.config.max_instructions = limit;
+                    assert!(matches!(
+                        vm.execute_function_with_args(ENTRY, &[items]),
+                        Err(InterpreterError::InstructionLimitExceeded { count, .. })
+                            if count == limit + 1
+                    ));
+                    assert_eq!(closed_counts(&vm.state), counts);
+                    assert_eq!(terminal_visits(&vm.state), visits);
+                    // Call, AddF, DropTyped, Ret and finally SetE. The first
+                    // three stores remain visible even if the callee traps.
+                    let data = DirectList::borrow(&vm.state, items).unwrap();
+                    let expected = if paid < 5 { 30. } else { 68. };
+                    for (i, value) in [expected, 2., 3., 4.].into_iter().enumerate() {
+                        assert_eq!(
+                            data.get(i as i64).unwrap().try_as_f64(),
+                            Some(value),
+                            "counted={counted} paid={paid} slot={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn nested_call_store_replays_each_budget_edge_with_its_physical_frame() {
+            use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
+
+            // Fourth Call. Each complete turn adds the four-op wrapper to
+            // DirectStore. The nested Call aliases its only argument in r23.
+            const EDGE: u64 = BEFORE + 12 + 3 * 41 + 23 + 5;
+            for paid in 0..=9 {
+                let (mut fast, accepted) = run(Body::NestedStore, false, false);
+                assert_eq!(accepted, [1, 4, NESTED_COST]);
+                let (mut counted, _) = run(Body::NestedStore, true, false);
+                for vm in [&mut fast, &mut counted] {
+                    let counts = closed_counts(&vm.state);
+                    let visits = terminal_visits(&vm.state);
+                    let limit = vm.state.global_instruction_count + EDGE + paid;
+                    vm.state.config.max_instructions = limit;
+                    let items = inputs(&mut vm.state, 4.);
+                    assert!(matches!(
+                        vm.execute_function_with_args(ENTRY, &[items]),
+                        Err(InterpreterError::InstructionLimitExceeded { count, .. })
+                            if count == limit + 1
+                    ));
+                    assert_eq!(closed_counts(&vm.state), counts);
+                    assert_eq!(terminal_visits(&vm.state), visits);
+                    // Call, Mov, Call, AddF, Drop, Ret, Drop, Ret, SetE.
+                    let (depth, target) = match paid {
+                        1 | 2 | 6 | 7 => (3, DOUBLE),
+                        3..=5 => (4, INNER),
+                        _ => (2, CALLER),
+                    };
+                    let stack = &vm.state.call_stack;
+                    assert_eq!(stack.depth(), depth, "paid={paid}");
+                    assert_eq!(stack.current().unwrap().function, target, "paid={paid}");
+                    let data = DirectList::borrow(&vm.state, items).unwrap();
+                    let expected = if paid < 9 { 30. } else { 68. };
+                    assert_eq!(data.get(0).unwrap().try_as_f64(), Some(expected));
+                    if matches!(paid, 2 | 4..=7) {
+                        let value = if paid == 2 { 34. } else { 68. };
+                        assert_eq!(vm.state.get_reg(Reg(23)).try_as_f64(), Some(value));
+                    }
+                }
+                let (a, b) = (&fast.state, &counted.state);
+                assert_eq!(a.pc(), b.pc());
+                assert_eq!(a.call_stack.stack_trace(), b.call_stack.stack_trace());
+                for (f, g) in a.call_stack.iter().zip(b.call_stack.iter()) {
+                    assert_eq!((f.reg_base, f.reg_count), (g.reg_base, g.reg_count));
+                    assert_eq!(
+                        (f.return_pc, f.return_reg, f.caller_base),
+                        (g.return_pc, g.return_reg, g.caller_base)
+                    );
+                }
+                let handler = |s: &InterpreterState| {
+                    s.exception_handlers.peek().map(|h| {
+                        (h.func_id, h.stack_depth, h.reg_base, h.handler_pc)
+                    })
+                };
+                assert_eq!(handler(a), handler(b));
+                assert_eq!(a.registers.top(), b.registers.top());
+                for i in 0..a.registers.top() as u32 {
+                    assert_eq!(
+                        a.registers.get_generation_epoch(i),
+                        b.registers.get_generation_epoch(i),
+                        "paid={paid} slot={i}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn nested_call_store_reserves_both_frames_and_the_last_generation() {
+            use crate::interpreter::{CallStack, registers::GEN_MAX};
+            use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
+
+            for depth in [3, 4] {
+                for spare in [7, 8] {
+                    let (mut vm, accepted) = run(Body::NestedStore, false, false);
+                    assert_eq!(accepted, [1, 4, NESTED_COST]);
+                    vm.state.call_stack = CallStack::with_max_depth(depth);
+                    let counts = closed_counts(&vm.state);
+                    let visits = terminal_visits(&vm.state);
+                    // Entry + caller + wrapper + inner slot 23. Four nested
+                    // push/pop pairs retire this slot exactly eight times.
+                    vm.state.registers.seed_observer_generation(2 + 16 + 24 + 23, GEN_MAX - spare);
+                    let end = vm.state.global_instruction_count + BEFORE + NESTED_COST + AFTER;
+                    vm.state.config.max_instructions = end;
+                    let items = inputs(&mut vm.state, 4.);
+                    let result = vm.execute_function_with_args(ENTRY, &[items]);
+                    let after = closed_counts(&vm.state);
+                    let delta: [u64; 3] = std::array::from_fn(|i| after[i] - counts[i]);
+                    let allowed = depth == 4 && spare == 8;
+                    assert_eq!(delta, if allowed { accepted } else { [0; 3] });
+                    let paid = if allowed { 4 } else { 0 };
+                    assert_eq!(terminal_visits(&vm.state), [visits[0] + paid, visits[1]]);
+                    let data = DirectList::borrow(&vm.state, items).unwrap();
+                    if depth == 3 {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::StackOverflow { depth: 3, max_depth: 3 })
+                        ));
+                        assert_eq!(data.get(0).unwrap().try_as_f64(), Some(1.));
+                    } else {
+                        assert_eq!(result.unwrap().try_as_f64(), Some(68.));
+                        assert_eq!(data.get(0).unwrap().try_as_f64(), Some(68.));
+                        assert_eq!(vm.state.global_instruction_count, end);
+                        assert_eq!(vm.state.call_stack.depth(), 0);
+                        assert_eq!(vm.state.registers.top(), 0);
+                        assert!(vm.state.exception_handlers.is_empty());
+                    }
+                }
+            }
         }
 
         #[test]
@@ -1256,6 +1620,7 @@ mod scope {
             check_live(s);
             let before = closed_counts(s);
             let frees = s.heap.stats().total_frees;
+            let visits = terminal_visits(s);
             let end = stop + steps;
             s.config.max_instructions = if side_exit { 0 } else { end - 1 };
             assert!(!attempt(s));
@@ -1263,6 +1628,7 @@ mod scope {
             assert_eq!(registers(s), initial);
             assert_eq!(closed_counts(s), before);
             assert_eq!(s.heap.stats().total_frees, frees);
+            assert_eq!(terminal_visits(s), visits);
             check_live(s);
             if side_exit {
                 return;
@@ -1272,6 +1638,7 @@ mod scope {
             assert!(attempt(s));
             let after = closed_counts(s);
             assert_eq!(std::array::from_fn(|i| after[i] - before[i]), [1, 4, steps]);
+            assert_eq!(terminal_visits(s), [visits[0], visits[1] + 8]);
             assert_eq!(s.global_instruction_count, end);
             assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(value));
             check_live(s);

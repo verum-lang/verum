@@ -206,6 +206,8 @@ fn snapshot(s: &InterpreterState) -> List<u64> {
 
 fn refuse(s: &mut InterpreterState) {
     let old = snapshot(s);
+    #[cfg(feature = "heap_census")]
+    let visits = terminal_visits(s);
     let slots = |s: &InterpreterState| {
         List::from_iter((0..SLOTS).filter(|&i| i != 1).map(|i| {
             (
@@ -217,6 +219,8 @@ fn refuse(s: &mut InterpreterState) {
     };
     let regs = slots(s);
     check_physical_new(s);
+    #[cfg(feature = "heap_census")]
+    assert_eq!(terminal_visits(s), visits);
     assert_eq!(snapshot(s), old);
     assert_eq!(slots(s), regs);
 }
@@ -393,5 +397,227 @@ fn cached_writing_flow_rechecks_descriptor_backing_loan_and_vacancy() {
             }
         }
         refuse(s);
+    }
+}
+
+// Distinct List descriptors can refer to one mutable buffer. The call
+// executes after the reads, the store before the next iteration's reads.
+fn call_journal(scatter: bool) -> (Interpreter, u32, Value, Value) {
+    call_journal_at(if scatter { 4 } else { 7 })
+}
+
+fn call_journal_at(index: u16) -> (Interpreter, u32, Value, Value) {
+    let (m, resume) = program(false, SLOTS, true, |_, code| {
+        code[21] = I::SetE {
+            arr: Reg(17),
+            idx: Reg(index),
+            value: Reg(6),
+        };
+        // The pending store preserves the result of the return. A later
+        // arithmetic consumer must read that same physical result version.
+        code[22] = I::UnaryF {
+            op: crate::instruction::UnaryFloatOp::Neg,
+            dst: Reg(10),
+            src: Reg(6),
+        };
+    });
+    let mut vm = frames(&m, SLOTS);
+    let s = &mut vm.state;
+    let data = words(s, TypeId::UNIT, &[1., 2., 3., 4.].map(Value::from_f64));
+    let four = Value::from_i64(4);
+    let input = words(s, TypeId::LIST, &[four, four, data]);
+    let output = words(s, TypeId::LIST, &[four, four, data]);
+    let three = Value::from_i64(3);
+    let short = words(s, TypeId::LIST, &[three, four, data]);
+    // A descriptor from the read-only prefix must never become write data.
+    let overlaps = words(s, TypeId::LIST, &[three, three, input]);
+    s.set_reg(Reg(5), input);
+    s.set_reg(Reg(17), output);
+    if index == 13 {
+        s.set_reg(Reg(13), three);
+    }
+    for _ in 0..4 {
+        prepare(s);
+        finish_call_journal(s, resume);
+    }
+    prepare(s);
+    (vm, resume, short, overlaps)
+}
+
+fn finish_call_journal(s: &mut InterpreterState, resume: u32) {
+    for _ in 0..WITH_CALL {
+        if s.call_stack.depth() == 2 && s.pc() == resume {
+            break;
+        }
+        step(s);
+    }
+    assert_eq!((s.call_stack.depth(), s.pc()), (2, resume));
+    assert_eq!(s.global_instruction_count, 160 + WITH_CALL);
+    assert!(s.exception_handlers.peek().is_none());
+}
+
+#[test]
+fn scalar_call_stores_forward_across_turns_and_match_ordinary_dispatch() {
+    let (mut fast, resume, _, _) = call_journal(false);
+    let (mut slow, _, _, _) = call_journal(false);
+    let s = &mut fast.state;
+    let ordinary = &mut slow.state;
+    let first = DirectList::borrow(s, s.get_reg(Reg(5))).unwrap().get(0).unwrap();
+    let expected = [2., 3., 4.].into_iter()
+        .fold(4. * first.try_as_f64().unwrap(), |x, v| 2. * (x + v));
+    let elided = s.heap.stats().elided_allocs;
+    #[cfg(feature = "heap_census")]
+    let visits = terminal_visits(s);
+    s.config.max_instructions = 160 + WITH_CALL;
+    step(s);
+    assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + WITH_CALL));
+    assert_eq!(s.heap.stats().elided_allocs - elided, 6);
+    assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(expected));
+    assert_eq!(s.get_reg(Reg(10)).try_as_f64(), Some(-expected));
+    #[cfg(feature = "heap_census")]
+    assert_eq!(terminal_visits(s), [visits[0] + 4, visits[1]]);
+    ordinary.config.max_instructions = 160 + WITH_CALL - 1;
+    refuse(ordinary);
+    ordinary.config.max_instructions = 0;
+    finish_call_journal(ordinary, resume);
+    assert_eq!(snapshot(s), snapshot(ordinary));
+    for i in 0..SLOTS {
+        if !matches!(i, 5 | 17) {
+            assert_eq!(s.get_reg(Reg(i)).bits(), ordinary.get_reg(Reg(i)).bits(), "r{i}");
+        }
+        assert_eq!(
+            s.registers.get_generation_epoch(s.reg_base() + u32::from(i)),
+            ordinary.registers.get_generation_epoch(ordinary.reg_base() + u32::from(i)),
+        );
+    }
+}
+
+#[test]
+fn scalar_call_stores_abort_on_late_bounds_changed_target_and_earlier_descriptor() {
+    for case in 0..3 {
+        let (mut vm, _, short, overlaps) = call_journal(case == 0);
+        let s = &mut vm.state;
+        match case {
+            0 => s.set_reg(Reg(17), short),
+            1 => s.intercept_verdicts[DOUBLE.0 as usize] = u8::MAX,
+            _ => s.set_reg(Reg(17), overlaps),
+        }
+        refuse(s);
+    }
+}
+
+#[test]
+fn scalar_call_store_declines_an_older_immutable_argument_sharing_output_storage() {
+    for same_descriptor in [true, false] {
+        let (mut vm, _, _, _) = call_journal(false);
+        let s = &mut vm.state;
+        let input = s.get_reg(Reg(5));
+        if same_descriptor {
+            s.set_reg(Reg(17), input);
+        }
+        let before = snapshot(s);
+        let parent = 5;
+        assert!(parent < s.reg_base());
+        s.registers.set_absolute(parent, input);
+        let generation = s.registers.get_generation(parent);
+        let reference = Value::cbgr_regref(parent, generation, false);
+        s.set_reg(Reg(5), reference);
+        check_physical_new(s);
+        assert_eq!(s.registers.get_generation(parent), generation);
+        assert_eq!(s.registers.get_absolute(parent).bits(), input.bits());
+        s.set_reg(Reg(5), input);
+        assert_eq!(snapshot(s), before);
+    }
+}
+
+#[test]
+fn scalar_call_store_checks_the_readers_extent_before_forwarding() {
+    // Store into output[3] on every turn. Both descriptors address the
+    // same backing. Only the long reader may see the staged value 8.
+    for shortened in [false, true] {
+        let (mut vm, resume, short, _) = call_journal_at(13);
+        let s = &mut vm.state;
+        s.config.max_instructions = 160 + WITH_CALL;
+        if shortened {
+            s.set_reg(Reg(5), short);
+            refuse(s);
+        } else {
+            let old = s.heap.stats().elided_allocs;
+            step(s);
+            assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + WITH_CALL));
+            assert_eq!(s.heap.stats().elided_allocs - old, 6);
+            // 4, 6, 8, 2 * (1 + 8). A stale read of the warm list
+            // would double 1 + 18 instead.
+            assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(18.));
+            for r in [5, 17] {
+                let list = DirectList::borrow(s, s.get_reg(Reg(r))).unwrap();
+                assert_eq!(list.get(3).unwrap().try_as_f64(), Some(18.));
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_call_store_rechecks_each_recording_gate_after_warmup() {
+    use crate::interpreter::autodiff_record::{HessianInput, ScalarRecording};
+    for gate in 0..3 {
+        let (mut vm, _, _, _) = call_journal(false);
+        let s = &mut vm.state;
+        // Exercise each gate alone. No tape callback or data pointer is
+        // used here. The only charged instruction must be physical New.
+        match gate {
+            0 => s.grad_recording = true,
+            1 => {
+                s.scalar_recording = Some(ScalarRecording::Forward {
+                    depth: s.call_stack.depth(),
+                });
+            }
+            _ => {
+                s.hessian_input = Some(HessianInput {
+                    owner: 0,
+                    generation: 1,
+                    epoch: 0,
+                    data: 0,
+                    len: 0,
+                });
+            }
+        }
+        refuse(s);
+    }
+}
+
+#[test]
+fn scalar_call_store_checks_the_combined_clock_before_commit() {
+    // The constructor and the body each fit in isolation on both paths.
+    // Only the final addition overflows in the second case. Stop exactly
+    // at the first dispatch to avoid charging the continuation at MAX.
+    for limit in [0, u64::MAX] {
+        for overflow in [false, true] {
+            let (mut vm, resume, _, _) = call_journal(false);
+            let s = &mut vm.state;
+            let start = u64::MAX - WITH_CALL + u64::from(overflow);
+            s.global_instruction_count = start;
+            s.config.max_instructions = limit;
+            let before = snapshot(s);
+            let old = s.heap.stats().elided_allocs;
+            #[cfg(feature = "heap_census")]
+            let visits = terminal_visits(s);
+            step(s);
+            if overflow {
+                assert_eq!(s.global_instruction_count, start + 1);
+                assert_ne!(s.pc(), resume);
+                assert!(s.get_reg(Reg(1)).is_regular_ptr());
+                assert_eq!(s.heap.stats().elided_allocs, old);
+                assert_eq!(snapshot(s), before);
+                #[cfg(feature = "heap_census")]
+                assert_eq!(terminal_visits(s), visits);
+            } else {
+                assert_eq!((s.pc(), s.global_instruction_count), (resume, u64::MAX));
+                assert_eq!(s.heap.stats().elided_allocs - old, 6);
+                assert_ne!(snapshot(s), before);
+                #[cfg(feature = "heap_census")]
+                assert_eq!(terminal_visits(s), [visits[0] + 4, visits[1]]);
+            }
+        }
     }
 }

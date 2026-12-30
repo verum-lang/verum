@@ -358,6 +358,8 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         // The same exclusive loan covers the producer, every tentative SetE
         // and the vacancy check. A late refusal leaves the original New paid
         // and neither a list mutation nor a receiver grant behind.
+        #[cfg(feature = "heap_census")]
+        let mut terminal_calls = Default::default();
         let ((publish, end), bits) = DirectStores::run_owner(
             state,
             call.receiver,
@@ -393,6 +395,10 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                     || phase!("poll", !may_publish(s, s.global_instruction_count, end))
                 {
                     return None;
+                }
+                #[cfg(feature = "heap_census")]
+                {
+                    terminal_calls = body.terminal_calls();
                 }
                 Some((body.seal(), end))
             },
@@ -442,6 +448,10 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
         );
         state.global_instruction_count = end;
         state.set_pc(resume);
+        #[cfg(feature = "heap_census")]
+        for (pc, target, reason, visits) in terminal_calls.into_iter().flatten() {
+            state.heap.record_probe(key.caller, pc, target, reason, visits);
+        }
         #[cfg(feature = "dispatch_samples")]
         crate::interpreter::samples::region("iteration_closed_owner");
         Some(())

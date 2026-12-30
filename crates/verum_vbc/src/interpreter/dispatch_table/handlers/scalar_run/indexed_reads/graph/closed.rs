@@ -7,7 +7,7 @@ use super::{Calls, DirectStores, Exit, Flow, InterpreterState, Maybe, Reg, VALUE
 use crate::interpreter::registers::FrameSlots;
 
 // Entry, two arms, a join and up to two call continuations.
-const BLOCKS: usize = 6;
+pub(super) const BLOCKS: usize = 6;
 
 pub(super) struct Projection {
     caller: FunctionId,
@@ -29,20 +29,22 @@ impl Projection {
         {
             return None;
         }
-        // A writing projection must see the whole set of protected owners
-        // at every store. A single block guarantees that set is stable and
-        // every turn stages exactly the same number of operations. Keep
-        // conditional stores, calls and record projections on ordinary Flow.
+        // Admit a straight chain of scalar calls followed by a single
+        // writing block. Every productive turn visits every root before
+        // the first store. PrivateCall still rechecks each live target.
         let stores = if flow.writes {
-            let [block] = flow.blocks.as_slice() else { return None };
-            if flow.calls != Calls::None
-                || !matches!(block.exit, Exit::Back)
-                || block.plan.stores == 0
-                || block.plan.owners.iter().any(|o| !matches!(o, Owner::Register(_)))
+            let (tail, prefix) = flow.blocks.as_slice().split_last()?;
+            if !matches!(tail.exit, Exit::Back)
+                || tail.plan.stores == 0
+                || flow.calls != if prefix.is_empty() { Calls::None } else { Calls::Ordinary }
+                || prefix.iter().enumerate().any(|(i, b)| {
+                    !matches!(b.exit, Exit::Call { next, .. } if usize::from(next) == i + 1)
+                })
+                || flow.blocks.iter().map(|b| b.plan.owners.len()).sum::<usize>() > super::super::LISTS
             {
                 return None;
             }
-            block.plan.stores
+            tail.plan.stores
         } else {
             0
         };
@@ -76,8 +78,12 @@ impl Projection {
         let mut inputs = [0; BLOCKS];
         for (n, block) in flow.blocks.iter().enumerate() {
             let plan = &block.plan;
-            if plan.stores != stores || (plan.store_owners != 0) != flow.writes
-                || plan.values.len() > VALUES {
+            let expected = if n + 1 == flow.blocks.len() { stores } else { 0 };
+            if plan.stores != expected
+                || (plan.store_owners != 0) != (expected != 0)
+                || plan.values.len() > VALUES
+                || (flow.writes && plan.owners.iter().any(|o| !matches!(o, Owner::Register(_))))
+            {
                 return None;
             }
             for owner in &plan.owners {
@@ -197,7 +203,7 @@ impl Flow {
         image.layout = proof.layout;
         image.accessed = proof.accessed;
         let [_, cond, projection, index] = incoming;
-        let mut roots = [const { None }; BLOCKS];
+        let mut roots: [Maybe<super::super::ReadRoots<'_>>; BLOCKS] = [const { None }; BLOCKS];
         let mut calls = [const { None }; BLOCKS];
         let mut lanes = [Value::unit(); VALUES];
         let mut steps = 0u64;
@@ -217,7 +223,22 @@ impl Flow {
                 // Resolve only taken arms. These borrows remain local to the
                 // read-only preview and no block may rebind any of their roots.
                 if roots[at].is_none() {
-                    roots[at] = Some(plan.closed_roots(state, parent.reg_base)?);
+                    let mut local = plan.closed_roots(state, parent.reg_base)?;
+                    if plan.stores != 0 {
+                        // Append protection only, preserving the tail's local
+                        // owner indices. All later turns read through the
+                        // same address-ordered journal, even across calls.
+                        for earlier in &roots[..at] {
+                            let previous = earlier.as_ref()?;
+                            let end = local.guarded.checked_add(previous.guarded)?;
+                            local.fields.get_mut(local.guarded..end)?
+                                .copy_from_slice(&previous.fields[..previous.guarded]);
+                            local.protected.get_mut(local.guarded..end)?
+                                .copy_from_slice(&previous.protected[..previous.guarded]);
+                            local.guarded = end;
+                        }
+                    }
+                    roots[at] = Some(local);
                 }
                 let ready = proof.inputs[at];
                 image.bind_inputs::<true>(state, plan, ready, &mut lanes)?;
@@ -285,6 +306,20 @@ impl Flow {
                         image.add_frame(delta)?;
                         steps = steps.checked_add(extra)?;
                         fresh |= image.write_graph(dst, result)?;
+                        #[cfg(feature = "heap_census")]
+                        {
+                            // The binding in calls[at] is stable throughout
+                            // this preview. Do not infer visits from turns.
+                            let slot = image.terminal_calls[at].get_or_insert_with(|| {
+                                let (pc, reason) = match block.exit {
+                                    Exit::Call { site, .. } => (site.pc(), "terminal_owner_call"),
+                                    Exit::Method { site, .. } => (site.pc(), "terminal_owner_method"),
+                                    _ => unreachable!(),
+                                };
+                                (pc, call.target(), reason, 0)
+                            });
+                            slot.3 += 1;
+                        }
                         next
                     }
                     Exit::Branch { test, arms } => {

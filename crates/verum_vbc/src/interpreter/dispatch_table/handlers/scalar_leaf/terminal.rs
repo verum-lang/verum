@@ -752,6 +752,11 @@ pub(in crate::interpreter::dispatch_table::handlers) struct PrivateCall<'a> {
 }
 
 impl<'a> PrivateCall<'a> {
+    #[cfg(feature = "heap_census")]
+    pub(in crate::interpreter::dispatch_table::handlers) fn target(&self) -> FunctionId {
+        self.target
+    }
+
     pub(in crate::interpreter::dispatch_table::handlers) fn bind(
         state: &'a InterpreterState,
         target: FunctionId,
@@ -874,6 +879,19 @@ fn call(
     state.context_stack.end_scope(state.call_stack.depth() + 1);
     state.global_instruction_count = end;
     state.set_reg(dst, value);
+    // Linked graph sites and owner transfers already have committed probes.
+    #[cfg(feature = "heap_census")]
+    if matches!(entry, Entry::Handler)
+        && transfer.is_none()
+        && let Some(caller) = state.call_stack.current()
+    {
+        let reason = if has_receiver == 0 {
+            "terminal_handler_call_resume"
+        } else {
+            "terminal_handler_method_resume"
+        };
+        state.heap.census_iteration_probe(caller.function, caller.pc, id, reason);
+    }
     true
 }
 
@@ -927,7 +945,22 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     let site = plan.return_pc as usize;
     state.global_instruction_count = end;
     state.set_pc(plan.end);
-    Some((site, do_return(state, value)))
+    let returned = do_return(state, value);
+    #[cfg(feature = "heap_census")]
+    match &returned {
+        Ok(DispatchResult::Continue) => {
+            if let Some(caller) = state.call_stack.current() {
+                state.heap.census_iteration_probe(
+                    caller.function, caller.pc, id, "terminal_frame_resume",
+                );
+            }
+        }
+        Ok(DispatchResult::FinalReturn(_)) => {
+            state.heap.census_iteration_probe(id, 0, id, "terminal_frame_root");
+        }
+        _ => {}
+    }
+    Some((site, returned))
 }
 
 #[cfg(test)]

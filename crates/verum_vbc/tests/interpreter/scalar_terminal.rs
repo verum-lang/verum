@@ -466,6 +466,54 @@ fn selected_edges_consume_aliasing_operands_and_retire_both_physical_windows() {
     }
 }
 
+#[cfg(feature = "heap_census")]
+#[test]
+fn terminal_probes_separate_a_paid_handler_from_a_physical_frame() {
+    for (method, opcode, reason) in [
+        (false, Opcode::Call, "terminal_handler_call_resume"),
+        (true, Opcode::CallM, "terminal_handler_method_resume"),
+    ] {
+        for short in [true, false] {
+            let mut vm = edge(method, false);
+            let s = start_edge(&mut vm, CALLER, Value::from_f64(-3.25));
+            let steps = u64::from(s.transient.leaves.terminal.plans[0].steps);
+            let visits = |s: &InterpreterState, resume: u32, reason: &str| {
+                let report = s.heap.census();
+                assert_eq!(report.iteration_losses, 0);
+                report.iteration_probes.iter()
+                    .filter(|(p, _)| p.caller == CALLER && p.target == ROOT
+                        && p.header == resume && p.reason == reason)
+                    .map(|(_, n)| *n)
+                    .sum::<u64>()
+            };
+            s.config.max_instructions = if short { steps } else { steps + 1 };
+            assert!(matches!(
+                DISPATCH_TABLE[opcode as usize](s),
+                Ok(DispatchResult::Continue)
+            ));
+            if short {
+                assert_eq!(s.call_stack.depth(), 2);
+                let resume = s.call_stack.current().unwrap().return_pc;
+                assert_eq!(visits(s, resume, reason), 0);
+                validate_frame_parameter_convention(s).unwrap();
+                s.global_instruction_count += 1;
+                assert!(terminal_return(s, ROOT).is_none());
+                assert_eq!(visits(s, resume, "terminal_frame_resume"), 0);
+                s.config.max_instructions = 1 + steps;
+                let (_, result) = terminal_return(s, ROOT).unwrap();
+                assert!(matches!(result.unwrap(), DispatchResult::Continue));
+                assert_eq!(s.pc(), resume);
+                assert_eq!(visits(s, resume, "terminal_frame_resume"), 1);
+                assert_eq!(visits(s, resume, reason), 0);
+            } else {
+                assert_eq!(s.call_stack.depth(), 1);
+                assert_eq!(visits(s, s.pc(), reason), 1);
+                assert_eq!(visits(s, s.pc(), "terminal_frame_resume"), 0);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_selected_edge_cannot_hide_a_nested_stack_or_instruction_limit() {
     for method in [false, true] {
@@ -654,6 +702,96 @@ fn float_module(op: BinaryFloatOp, literal: f64) -> VbcModule {
         ],
     );
     module
+}
+
+#[test]
+fn retiring_a_literal_kills_only_that_version_and_never_extends_the_frame() {
+    for reload in [false, true] {
+        let mut m = VbcModule::new("retire_input".into());
+        let first = m.add_constant(Constant::Float(20.));
+        let next = m.add_constant(Constant::Float(1.));
+        function(
+            &mut m,
+            "compute",
+            TypeId::FLOAT,
+            TypeId::FLOAT,
+            WIDTH,
+            &[
+                I::LoadK { dst: Reg(1), const_id: first.0 },
+                I::DropTyped { src: Reg(1), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+                I::LoadK { dst: Reg(if reload { 1 } else { 2 }), const_id: next.0 },
+                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(WIDTH - 1), a: Reg(0), b: Reg(1) },
+                I::Ret { value: Reg(WIDTH - 1) },
+            ],
+        );
+        let vm = cold(m);
+        let f = vm.state.module.get_function(ROOT).unwrap();
+        let plan = super::Plan::build(&vm.state, f);
+        if !reload {
+            assert!(plan.is_none());
+            continue;
+        }
+        let plan = plan.unwrap();
+        assert_eq!(plan.increments[1], 3);
+        let x = plan.evaluate(&vm.state, |_| Value::from_f64(2.)).unwrap();
+        assert_eq!(x.try_as_f64(), Some(3.));
+        // The same final write is one slot past a narrower frame.
+        let mut narrow = f.clone();
+        narrow.register_count -= 1;
+        assert!(super::Plan::build(&vm.state, &narrow).is_none());
+    }
+}
+
+#[test]
+fn a_conditional_after_a_literal_and_drop_remains_on_ordinary_dispatch() {
+    use crate::instruction::CompareOp;
+
+    // A Float literal followed by a matching retirement is independently
+    // legal. Retiring it must invalidate precisely that version, including
+    // on an arm which has not run during warm-up.
+    let linear = cold(float_module(BinaryFloatOp::Add, 20.));
+    let f = linear.state.module.get_function(ROOT).unwrap();
+    let plan = super::Plan::build(&linear.state, f).unwrap();
+    assert_eq!(plan.drops.as_slice(), &[Reg(1)]);
+    assert_eq!(plan.increments[1], 3);
+
+    for stale in [false, true] {
+        let mut m = VbcModule::new("conditional_input".into());
+        let threshold = m.add_constant(Constant::Float(20.));
+        let other = m.add_constant(Constant::Float(1.));
+        function(
+            &mut m,
+            "compute",
+            TypeId::FLOAT,
+            TypeId::FLOAT,
+            WIDTH,
+            &[
+                I::LoadK { dst: Reg(2), const_id: threshold.0 },
+                I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
+                I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+                I::JmpNot { cond: Reg(3), offset: 3 },
+                I::Mov { dst: Reg(1), src: Reg(0) },
+                I::Jmp { offset: 3 },
+                I::LoadK { dst: Reg(if stale { 4 } else { 2 }), const_id: other.0 },
+                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(1), a: Reg(0), b: Reg(2) },
+                I::Ret { value: Reg(1) },
+            ],
+        );
+        let mut vm = cold(m);
+        // This starts with LoadK, not the comparison required by the
+        // selection path. Neither version can currently be lowered.
+        let f = vm.state.module.get_function(ROOT).unwrap();
+        assert!(super::Plan::build(&vm.state, f).is_none());
+        if stale {
+            continue;
+        }
+        for (x, expected, cost) in [(23., 23., 7), (20., 21., 7), (-4., -3., 7)] {
+            let before = vm.state.global_instruction_count;
+            let value = vm.execute_function_with_args(ROOT, &[Value::from_f64(x)]).unwrap();
+            assert_eq!(value.try_as_f64(), Some(expected));
+            assert_eq!(vm.state.global_instruction_count - before, cost);
+        }
+    }
 }
 
 #[test]

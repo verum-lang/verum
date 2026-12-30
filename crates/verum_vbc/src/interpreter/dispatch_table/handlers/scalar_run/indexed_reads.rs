@@ -7,7 +7,8 @@ use super::super::{
     memory_collections::{DirectRecord, RepeatedReads, direct_record},
 };
 use super::{
-    InterpreterState, POLL_MASK, arithmetic, float_arith, float_region::Continuation,
+    InterpreterState, POLL_MASK, arithmetic, float_arith,
+    float_region::{Continuation, FloatOp},
     inline_int_i64,
 };
 use crate::{
@@ -64,7 +65,7 @@ enum ValueDef {
     Store(u8, Integer, Id, u8),
     Input(Reg),
     NumericConstant(u32),
-    FloatArithmetic(Opcode, Id, Id),
+    FloatArithmetic(FloatOp),
     FloatTest(Opcode, Id, Id),
     Unit,
     Equal(Integer, Integer, bool),
@@ -106,6 +107,9 @@ struct ReadRoots<'a> {
     fields: [Value; LISTS],
     sources: [usize; LISTS],
     protected: [usize; LISTS],
+    // A closed store may have to protect descriptors from preceding
+    // scalar call blocks. Only this block's owners index lists/sources.
+    guarded: usize,
 }
 
 #[derive(Default)]
@@ -149,8 +153,8 @@ impl Plan {
                 ValueDef::IntToFloat(Integer(a)) => invariant(a),
                 ValueDef::Arithmetic(_, Integer(a), Integer(b))
                 | ValueDef::Equal(Integer(a), Integer(b), _)
-                | ValueDef::FloatTest(_, a, b)
-                | ValueDef::FloatArithmetic(_, a, b) => invariant(a) && invariant(b),
+                | ValueDef::FloatTest(_, a, b) => invariant(a) && invariant(b),
+                ValueDef::FloatArithmetic(op) => op.inputs().all(invariant),
                 ValueDef::Read(..)
                 | ValueDef::Field(_)
                 | ValueDef::Store(..)
@@ -262,12 +266,19 @@ impl Plan {
                 let right = self.float(b)?;
                 (dst, self.intern(ValueDef::FloatTest(op, left, right))?)
             }
+            I::UnaryF { op, dst, src } if src.0 < slots => {
+                let input = self.float(src)?;
+                (
+                    dst,
+                    self.intern(ValueDef::FloatArithmetic(FloatOp::Unary(op, input)))?,
+                )
+            }
             I::BinaryF { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
                 let left = self.float(a)?;
                 let right = self.float(b)?;
                 (
                     dst,
-                    self.intern(ValueDef::FloatArithmetic(op, left, right))?,
+                    self.intern(ValueDef::FloatArithmetic(FloatOp::Binary(op, left, right)))?,
                 )
             }
             I::LoadI { dst, value } if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&value) => {
@@ -496,6 +507,7 @@ impl Plan {
             fields,
             sources,
             protected,
+            guarded: self.owners.len(),
         })
     }
 
@@ -513,6 +525,7 @@ impl Plan {
             fields,
             sources,
             protected,
+            guarded,
         } = roots;
         // Numbering is topological. A private producer and all consumers
         // run in this invocation. Never import an unboxed word through a
@@ -583,9 +596,9 @@ impl Plan {
                         _ => return None,
                     })
                 }
-                ValueDef::FloatArithmetic(op, a, b) => {
-                    float_arith::direct_binary(op, values[usize::from(a)], values[usize::from(b)])?
-                }
+                ValueDef::FloatArithmetic(op) => Value::from_f64(
+                    op.evaluate(|id| float_arith::direct_operand(values[usize::from(id)]))?,
+                ),
                 ValueDef::Literal(v) => Value::from_i64(i64::from_le_bytes(v)),
                 ValueDef::IntToFloat(a) => super::integer_to_float(integer(a)),
                 ValueDef::Arithmetic(op, a, b) => {
@@ -624,8 +637,8 @@ impl Plan {
                         fields[slot],
                         integer(idx),
                         values[usize::from(source)],
-                        &fields[..self.owners.len()],
-                        &protected[..self.owners.len()],
+                        &fields[..*guarded],
+                        &protected[..*guarded],
                     )?;
                     Value::unit()
                 }
@@ -662,7 +675,12 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
             Opcode::GetF if projected && carrier.is_none() => {}
             Opcode::LoadI | Opcode::AddI | Opcode::SubI | Opcode::MulI | Opcode::GetE
                 if !projected || carrier.is_some() => {}
-            Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF
+            Opcode::AddF
+            | Opcode::SubF
+            | Opcode::MulF
+            | Opcode::DivF
+            | Opcode::NegF
+            | Opcode::AbsF
                 if projected && carrier.is_none() => {}
             Opcode::Mov if !projected || mixed && carrier.is_none() => {}
             Opcode::Jmp if mixed && carrier.is_none() => {
@@ -691,7 +709,7 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
         }
         let before = pc;
         let inst = decode_instruction(code, &mut pc).ok()?;
-        if matches!(inst, I::BinaryF { .. }) {
+        if matches!(inst, I::BinaryF { .. } | I::UnaryF { .. }) {
             // Keep a lone consumer at its own PC. Growing a guarded
             // transaction for one instruction adds a new failure point
             // without avoiding an intervening dispatch.
@@ -704,6 +722,8 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
                             | Opcode::SubF
                             | Opcode::MulF
                             | Opcode::DivF
+                            | Opcode::NegF
+                            | Opcode::AbsF
                             | Opcode::Mov
                             | Opcode::Jmp
                     )
@@ -987,6 +1007,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     if !frame.parameter_convention_checked
         || frame.operand_end != u32::MAX
         || prefix >= super::WIDTH
+        || state.config.trace_enabled
         || state.config.count_instructions
         || state.config.typed_copy_limits.max_work == 0
         || state.task_may_suspend

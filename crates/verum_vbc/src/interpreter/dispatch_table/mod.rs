@@ -1572,6 +1572,8 @@ static SCALAR_START: [bool; 256] = {
     eligible[Opcode::SubF as usize] = true;
     eligible[Opcode::MulF as usize] = true;
     eligible[Opcode::DivF as usize] = true;
+    eligible[Opcode::NegF as usize] = true;
+    eligible[Opcode::AbsF as usize] = true;
     eligible
 };
 

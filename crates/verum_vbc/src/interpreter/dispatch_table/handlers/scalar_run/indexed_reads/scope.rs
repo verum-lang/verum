@@ -40,6 +40,8 @@ impl Plan {
 }
 
 pub(super) struct Shadow {
+    #[cfg(feature = "heap_census")]
+    pub(super) terminal_calls: super::graph::TerminalCalls,
     pub(super) layout: FrameSlots,
     written: u64,
     pub(super) accessed: u64,
@@ -55,6 +57,8 @@ pub(super) struct Shadow {
 impl Shadow {
     fn empty(steps: u64) -> Self {
         Self {
+            #[cfg(feature = "heap_census")]
+            terminal_calls: Default::default(),
             layout: FrameSlots::DIRECT,
             written: 0,
             // No deferred owner may cross a linear continuation without
@@ -357,6 +361,11 @@ pub(in crate::interpreter) struct ClosedBody<'a> {
 }
 
 impl ClosedBody<'_> {
+    #[cfg(feature = "heap_census")]
+    pub(in crate::interpreter) fn terminal_calls(&self) -> super::graph::TerminalCalls {
+        self.image.terminal_calls
+    }
+
     pub(in crate::interpreter) fn frame_increments(&self) -> &[u16] {
         &self.image.increments[..self.image.width]
     }

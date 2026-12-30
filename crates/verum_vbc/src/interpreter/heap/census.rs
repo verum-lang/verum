@@ -276,6 +276,8 @@ pub struct IterationProbe {
     /// Current caller in this image.
     pub caller: FunctionId,
     /// Function-relative site (Bind, backedge, indexed header, store block or Call).
+    /// Terminal reasons ending in "_resume" identify the caller's return PC,
+    /// not the opcode. A top-level terminal has caller == target and PC zero.
     pub header: u32,
     /// Selected producer or callee. Local operations use the caller.
     pub target: FunctionId,
@@ -668,7 +670,7 @@ impl Heap {
         }
     }
 
-    fn record_probe(
+    pub(in crate::interpreter) fn record_probe(
         &mut self,
         caller: FunctionId,
         header: u32,

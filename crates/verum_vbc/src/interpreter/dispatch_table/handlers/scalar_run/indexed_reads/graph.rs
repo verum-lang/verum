@@ -11,6 +11,12 @@ use super::{
 pub(in crate::interpreter) use observers::{ObserverImage, run_observers};
 use verum_common::List;
 
+// One terminal edge per block. The preview carries no addresses and no
+// permission to publish. Only a successfully sealed owner pays these visits.
+#[cfg(feature = "heap_census")]
+pub(super) type TerminalCalls =
+    [Maybe<(u32, crate::module::FunctionId, &'static str, u64)>; closed::BLOCKS];
+
 enum Exit {
     Next(u8),
     Branch {
@@ -119,7 +125,9 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         | Opcode::AddF
         | Opcode::SubF
         | Opcode::MulF
-        | Opcode::DivF => {}
+        | Opcode::DivF
+        | Opcode::NegF
+        | Opcode::AbsF => {}
         _ => return None,
     }
     Some((op, decode_instruction(code, pc).ok()?))
@@ -147,7 +155,12 @@ impl Block {
                 ValueDef::IntToFloat(a) => consumed |= bit(a.0),
                 ValueDef::Read(_, idx, _) => observed |= bit(idx.0),
                 ValueDef::Equal(a, b, _) => observed |= bit(a.0) | bit(b.0),
-                ValueDef::FloatArithmetic(_, a, b) | ValueDef::FloatTest(_, a, b) => {
+                ValueDef::FloatArithmetic(op) => {
+                    for src in op.inputs() {
+                        observed |= bit(src);
+                    }
+                }
+                ValueDef::FloatTest(_, a, b) => {
                     observed |= bit(a) | bit(b);
                 }
                 // A staged store observes both reaching versions immediately.
