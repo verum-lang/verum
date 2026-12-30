@@ -1,0 +1,81 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/actor/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.actor —
+// single-writer PagerActor request/reply state machine (Write, cached Read,
+// Commit, Checkpoint, Failed on invalid page, and pager_apply_batch ordering).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, actor
+
+module core_tests.database.sqlite.native.l1_pager.actor;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.pager.{
+    PageFrame, pager_open_memory_with_size,
+};
+mount core.database.sqlite.native.l1_pager.actor.{
+    PagerActor, PagerRequest, PagerReply, PagerCheckpointMode,
+    actor_new, pager_apply, pager_apply_batch,
+};
+
+@test
+fn test_pager_actor_apply_and_batch_dispatch() {
+    let pager = pager_open_memory_with_size(512).unwrap();
+    let mut actor: PagerActor = actor_new(pager, 16);
+    assert_eq(actor.pending(), 0);
+    assert_eq(actor.cache_hits(), 0);
+    assert_eq(actor.cache_misses(), 0);
+
+    // Write page 1 -> WriteOk and pending counter increments
+    let mut payload: List<Byte> = List.from_elem(0x11 as Byte, 512);
+    payload[0] = 0x7F as Byte;
+    match pager_apply(&mut actor, PagerRequest.Write(PageFrame.new(1, payload), 10)) {
+        PagerReply.WriteOk(tok) => assert_eq(tok, 10),
+        _ => assert(false),
+    }
+    assert_eq(actor.pending(), 1);
+
+    // Subsequent Read hits the actor cache and preserves written byte
+    match pager_apply(&mut actor, PagerRequest.Read(1, 11)) {
+        PagerReply.ReadOk(frame, tok) => {
+            assert_eq(tok, 11);
+            assert_eq(frame.page_number(), 1);
+            assert_eq(frame.bytes()[0], 0x7F as Byte);
+        }
+        _ => assert(false),
+    }
+    assert(actor.cache_hits() >= 1);
+
+    // Commit clears pending writes
+    match pager_apply(&mut actor, PagerRequest.Commit(12)) {
+        PagerReply.CommitOk(tok) => assert_eq(tok, 12),
+        _ => assert(false),
+    }
+    assert_eq(actor.pending(), 0);
+
+    // Invalid page 0 returns Failed with correlation token intact
+    match pager_apply(&mut actor, PagerRequest.Read(0, 13)) {
+        PagerReply.Failed(_, tok) => assert_eq(tok, 13),
+        _ => assert(false),
+    }
+
+    // Batch apply processes Write -> Commit -> Checkpoint -> Read in order
+    let mut batch: List<PagerRequest> = List.new();
+    batch.push(PagerRequest.Write(PageFrame.new(2, List.from_elem(0x55 as Byte, 512)), 20));
+    batch.push(PagerRequest.Commit(21));
+    batch.push(PagerRequest.Checkpoint(PagerCheckpointMode.Truncate, 22));
+    batch.push(PagerRequest.Read(2, 23));
+
+    let replies = pager_apply_batch(&mut actor, batch);
+    assert_eq(replies.len(), 4);
+    assert(replies[0] is PagerReply.WriteOk(20));
+    assert(replies[1] is PagerReply.CommitOk(21));
+    assert(replies[2] is PagerReply.CheckpointOk(_, 22));
+    match &replies[3] {
+        PagerReply.ReadOk(f, 23) => assert_eq(f.bytes()[0], 0x55 as Byte),
+        _ => assert(false),
+    }
+}

@@ -1,0 +1,85 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/dst_wrapped_pager/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.dst_wrapped_pager —
+// deterministic schedule-driven fault injection (non-terminal DiskFull vs
+// terminal PowerLoss), post-crash short-circuit, take_injected log draining,
+// dst_pager_reopen_after_crash recovery, and seed-based open determinism.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, dst_wrapped_pager
+
+module core_tests.database.sqlite.native.l1_pager.dst_wrapped_pager;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.dst.fault.{
+    FaultDiskFull, FaultPowerLoss, scheduled, schedule_empty,
+};
+mount core.database.sqlite.native.l1_pager.pager.PageFrame;
+mount core.database.sqlite.native.l1_pager.dst_wrapped_pager.{
+    DstWrappedPager,
+    dst_wrapped_pager_open, dst_wrapped_pager_open_with_schedule,
+    dst_pager_read, dst_pager_write, dst_pager_flush, dst_pager_commit,
+    dst_pager_close, dst_pager_reopen_after_crash,
+};
+
+@test
+fn test_dst_wrapped_pager_fault_injection_crash_and_reopen() {
+    let mut sched = schedule_empty();
+    sched.push(scheduled(1, FaultDiskFull));     // op 1: non-terminal fault
+    sched.push(scheduled(3, FaultPowerLoss));    // op 3: terminal crash
+
+    let mut wp: DstWrappedPager = dst_wrapped_pager_open_with_schedule(sched, 512).unwrap();
+    assert_eq(wp.page_size(), 512);
+    assert_eq(wp.op_count(), 0);
+    assert(!wp.is_crashed());
+    assert_eq(wp.injected_count(), 0);
+
+    // op 0: clean write succeeds
+    let f1 = PageFrame.new(1, List.from_elem(0x42 as Byte, 512));
+    dst_pager_write(&mut wp, &f1).unwrap();
+    assert_eq(wp.op_count(), 1);
+    assert_eq(wp.observed_dirty_count(), 1);
+
+    // op 1: FaultDiskFull injected (non-terminal)
+    assert(dst_pager_flush(&mut wp).is_err());
+    assert(!wp.is_crashed());
+    assert_eq(wp.injected_count(), 1);
+
+    // op 2: clean read succeeds
+    let back = dst_pager_read(&mut wp, 1).unwrap();
+    assert_eq(back.bytes()[0], 0x42 as Byte);
+
+    // op 3: FaultPowerLoss injected (terminal)
+    assert(dst_pager_commit(&mut wp).is_err());
+    assert(wp.is_crashed());
+    assert_eq(wp.injected_count(), 2);
+
+    // Subsequent ops short-circuit while crashed without advancing op_count
+    assert(dst_pager_read(&mut wp, 1).is_err());
+    assert_eq(wp.op_count(), 4);
+
+    // Reopen clears crashed state while preserving op_count and injection log
+    dst_pager_reopen_after_crash(&mut wp, 512).unwrap();
+    assert(!wp.is_crashed());
+    let events = wp.take_injected();
+    assert_eq(events.len(), 2);
+    assert_eq(events[0].op_idx, 1);
+    assert_eq(events[0].fault_kind, "disk_full");
+    assert(!events[0].terminal);
+    assert_eq(events[1].op_idx, 3);
+    assert_eq(events[1].fault_kind, "power_loss");
+    assert(events[1].terminal);
+    assert_eq(wp.injected_count(), 0);
+
+    // Post-crash op succeeds on fresh backing pager
+    dst_pager_write(&mut wp, &f1).unwrap();
+    dst_pager_close(&mut wp).unwrap();
+
+    // Seed-based constructor succeeds cleanly
+    let mut seeded = dst_wrapped_pager_open(99_i64, 20, 512).unwrap();
+    assert_eq(seeded.page_size(), 512);
+    dst_pager_close(&mut seeded).unwrap();
+}

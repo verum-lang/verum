@@ -1,0 +1,72 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/wal_actor_bridge/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.wal_actor_bridge —
+// WalPagerActor request/reply parity with PagerActor (Write, Read, Commit,
+// Checkpoint, Failed on invalid page, and wal_pager_apply_batch).
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, wal_actor_bridge
+
+module core_tests.database.sqlite.native.l1_pager.wal_actor_bridge;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l0_vfs.memdb_vfs.open_memory_rwc;
+mount core.database.sqlite.native.l1_pager.pager.{
+    PageFrame, pager_open_memory_with_size,
+};
+mount core.database.sqlite.native.l1_pager.actor.{
+    PagerRequest, PagerReply, PagerCheckpointMode,
+};
+mount core.database.sqlite.native.l1_pager.wal_writer.{
+    WalBackend, wal_writer_create,
+};
+mount core.database.sqlite.native.l1_pager.wal_pager.wal_pager_new;
+mount core.database.sqlite.native.l1_pager.wal_actor_bridge.{
+    WalPagerActor, wal_actor_new, wal_pager_apply, wal_pager_apply_batch,
+};
+
+@test
+fn test_wal_actor_bridge_apply_and_batch() {
+    let base = pager_open_memory_with_size(512).unwrap();
+    let wal_mem = open_memory_rwc(&":wal_actor:".clone()).unwrap();
+    let wal = wal_writer_create(WalBackend.WbMem(wal_mem), 512, 1_u32, 2_u32).unwrap();
+    let mut actor: WalPagerActor = wal_actor_new(wal_pager_new(base, wal));
+
+    assert_eq(actor.pending(), 0);
+    assert_eq(actor.mx_frame(), 0);
+    assert_eq(actor.n_backfill(), 0);
+
+    // Write + Commit + Read + Checkpoint via single wal_pager_apply calls
+    assert(wal_pager_apply(&mut actor, PagerRequest.Write(PageFrame.new(1, List.from_elem(0x33 as Byte, 512)), 1)) is PagerReply.WriteOk(1));
+    assert_eq(actor.pending(), 1);
+    assert(wal_pager_apply(&mut actor, PagerRequest.Commit(2)) is PagerReply.CommitOk(2));
+    assert_eq(actor.pending(), 0);
+    assert_eq(actor.mx_frame(), 1);
+
+    match wal_pager_apply(&mut actor, PagerRequest.Read(1, 3)) {
+        PagerReply.ReadOk(f, 3) => assert_eq(f.bytes()[0], 0x33 as Byte),
+        _ => assert(false),
+    }
+
+    // Batch apply with Write, Commit, Checkpoint(Restart), Read, and invalid Write(page 0)
+    let mut reqs: List<PagerRequest> = List.new();
+    reqs.push(PagerRequest.Write(PageFrame.new(2, List.from_elem(0x77 as Byte, 512)), 10));
+    reqs.push(PagerRequest.Commit(11));
+    reqs.push(PagerRequest.Checkpoint(PagerCheckpointMode.Restart, 12));
+    reqs.push(PagerRequest.Read(2, 13));
+    reqs.push(PagerRequest.Write(PageFrame.new(0, List.from_elem(0 as Byte, 512)), 14));
+
+    let reps = wal_pager_apply_batch(&mut actor, reqs);
+    assert_eq(reps.len(), 5);
+    assert(reps[0] is PagerReply.WriteOk(10));
+    assert(reps[1] is PagerReply.CommitOk(11));
+    assert(reps[2] is PagerReply.CheckpointOk(_, 12));
+    match &reps[3] {
+        PagerReply.ReadOk(f, 13) => assert_eq(f.bytes()[0], 0x77 as Byte),
+        _ => assert(false),
+    }
+    assert(reps[4] is PagerReply.Failed(_, 14));
+}

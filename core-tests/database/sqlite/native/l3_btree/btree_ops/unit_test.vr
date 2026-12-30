@@ -1,0 +1,81 @@
+// =============================================================================
+// database/sqlite/native/l3_btree/btree_ops/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l3_btree.btree_ops —
+// btree_seek, btree_insert_at_cursor, and btree_delete_at_cursor against a
+// valid materialized SQLite TableLeaf page in PageStore, plus unpositioned
+// cursor error handling.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l3_btree, btree_ops
+
+module core_tests.database.sqlite.native.l3_btree.btree_ops;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.btree.{BtreeKind, btree_new};
+mount core.database.sqlite.native.l3_btree.cursor.{cursor_new, cursor_root};
+mount core.database.sqlite.native.l3_btree.cursor_seek.{
+    PageStore, page_store_new, SeekOutcome,
+};
+mount core.database.sqlite.native.l3_btree.comparator.SeekKey;
+mount core.database.sqlite.native.btree_seek_op_codes.op.SeekOp;
+mount core.database.sqlite.native.l3_btree.balance.balance_context_new;
+mount core.database.sqlite.native.l3_btree.btree_ops.{
+    btree_seek, btree_insert_at_cursor, btree_delete_at_cursor,
+};
+
+fn build_table_leaf_page2() -> List<Byte> {
+    // Valid 512-byte SQLite TableLeaf page (0x0D) with two cells:
+    //   cell 0 @ 500: rowid=10, record [Int8(42), One(1)] -> [4, 10, 3, 1, 9, 42]
+    //   cell 1 @ 490: rowid=20, record [Int8(99), Zero(0)] -> [4, 20, 3, 1, 8, 99]
+    let mut p: List<Byte> = List.from_elem(0 as Byte, 512);
+    p[0] = 0x0D as Byte;
+    p[3] = 0x00 as Byte; p[4] = 0x02 as Byte;     // cell count = 2
+    p[5] = 0x01 as Byte; p[6] = 0xEA as Byte;     // cell content start = 490
+    p[8] = 0x01 as Byte; p[9] = 0xF4 as Byte;     // ptr[0] = 500
+    p[10] = 0x01 as Byte; p[11] = 0xEA as Byte;   // ptr[1] = 490
+
+    // Cell 0 @ 500
+    p[500] = 4 as Byte; p[501] = 10 as Byte; p[502] = 3 as Byte;
+    p[503] = 1 as Byte; p[504] = 9 as Byte;  p[505] = 42 as Byte;
+    // Cell 1 @ 490
+    p[490] = 4 as Byte; p[491] = 20 as Byte; p[492] = 3 as Byte;
+    p[493] = 1 as Byte; p[494] = 8 as Byte;  p[495] = 99 as Byte;
+    p
+}
+
+@test
+fn test_btree_ops_seek_insert_and_delete_on_leaf_page() {
+    let mut pages: PageStore = page_store_new();
+    pages.install(2, build_table_leaf_page2());
+
+    let tree = btree_new(BtreeKind.TableBtree, 2, 512, 0).unwrap();
+    let ctx = balance_context_new(512, 0);
+
+    // Unpositioned cursor rejects insert and delete
+    let mut unpos = cursor_new(&tree);
+    let cell15: List<Byte> = [4 as Byte, 15 as Byte, 3 as Byte, 1 as Byte, 9 as Byte, 77 as Byte];
+    assert(btree_insert_at_cursor(&mut unpos, &mut pages, &ctx, &cell15).is_err());
+    assert(btree_delete_at_cursor(&mut unpos, &mut pages, &ctx).is_err());
+
+    // Position at root and seek existing rowid=10
+    let mut cur = cursor_new(&tree);
+    cursor_root(&mut cur).unwrap();
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(10_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoExactMatch);
+
+    // Seek missing rowid=15 lands on larger neighbor (rowid=20), then insert rowid=15
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoGe).unwrap() is SeekOutcome.SoFoundLarger);
+    let _ins_log = btree_insert_at_cursor(&mut cur, &mut pages, &ctx, &cell15).unwrap();
+
+    // Re-seeking rowid=15 now hits SoExactMatch
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoExactMatch);
+
+    // Delete rowid=15 at cursor -> subsequent SoEq seek returns SoEmpty
+    let _del_log = btree_delete_at_cursor(&mut cur, &mut pages, &ctx).unwrap();
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoEmpty);
+    // Original neighbors rowid=10 and rowid=20 remain intact
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(10_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoExactMatch);
+    assert(btree_seek(&mut cur, &pages, &SeekKey.SkRowId(20_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoExactMatch);
+}

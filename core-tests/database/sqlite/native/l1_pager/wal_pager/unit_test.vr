@@ -1,0 +1,72 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/wal_pager/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.wal_pager —
+// read-your-writes buffering, WAL commit publication, WalReaderSnapshot
+// isolation across subsequent writes, and Truncate checkpoint draining to base.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, wal_pager
+
+module core_tests.database.sqlite.native.l1_pager.wal_pager;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l0_vfs.memdb_vfs.open_memory_rwc;
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.sync_default;
+mount core.database.sqlite.native.l1_pager.pager.{
+    PageFrame, pager_open_memory_with_size,
+};
+mount core.database.sqlite.native.l1_pager.wal_writer.{
+    WalBackend, wal_writer_create,
+};
+mount core.database.sqlite.native.l1_pager.wal_pager.{
+    WalPager, CheckpointMode,
+    wal_pager_new, wal_pager_read, wal_pager_read_snapshot,
+    wal_pager_write, wal_pager_commit, wal_pager_checkpoint,
+};
+
+@test
+fn test_wal_pager_read_your_writes_snapshots_and_checkpoint() {
+    let base = pager_open_memory_with_size(512).unwrap();
+    let wal_mem = open_memory_rwc(&":wal_pager:".clone()).unwrap();
+    let wal = wal_writer_create(WalBackend.WbMem(wal_mem), 512, 0x10_u32, 0x20_u32).unwrap();
+    let mut wp: WalPager = wal_pager_new(base, wal);
+
+    assert_eq(wp.page_size(), 512);
+    assert_eq(wp.mx_frame(), 0);
+    assert_eq(wp.pending_write_count(), 0);
+
+    // Invalid page number and wrong page length rejected
+    assert(wal_pager_write(&mut wp, &PageFrame.new(0, List.from_elem(0 as Byte, 512))).is_err());
+    assert(wal_pager_write(&mut wp, &PageFrame.new(1, List.from_elem(0 as Byte, 64))).is_err());
+
+    // Transaction 1: buffer page 1 = 0xAA, verify read-your-writes before commit
+    wal_pager_write(&mut wp, &PageFrame.new(1, List.from_elem(0xAA as Byte, 512))).unwrap();
+    assert_eq(wp.pending_write_count(), 1);
+    assert_eq(wal_pager_read(&mut wp, 1).unwrap().bytes()[0], 0xAA as Byte);
+
+    // Commit tx 1 -> 1 frame appended
+    assert_eq(wal_pager_commit(&mut wp, sync_default()).unwrap(), 1);
+    assert_eq(wp.pending_write_count(), 0);
+    assert_eq(wp.mx_frame(), 1);
+    assert_eq(wp.frames_since_last_checkpoint(), 1);
+
+    // Freeze reader snapshot at tx 1
+    let snap1 = wp.take_reader_snapshot();
+
+    // Transaction 2: overwrite page 1 = 0xBB and commit
+    wal_pager_write(&mut wp, &PageFrame.new(1, List.from_elem(0xBB as Byte, 512))).unwrap();
+    assert_eq(wal_pager_commit(&mut wp, sync_default()).unwrap(), 1);
+    assert_eq(wp.mx_frame(), 2);
+
+    // Live reader sees 0xBB while frozen snapshot still sees 0xAA
+    assert_eq(wal_pager_read(&mut wp, 1).unwrap().bytes()[0], 0xBB as Byte);
+    assert_eq(wal_pager_read_snapshot(&mut wp, &snap1, 1).unwrap().bytes()[0], 0xAA as Byte);
+
+    // Truncate checkpoint drains WAL into base pager and resets mx_frame to 0
+    let _ckpt = wal_pager_checkpoint(&mut wp, CheckpointMode.Truncate, 0x30_u32, 0x40_u32).unwrap();
+    assert_eq(wp.mx_frame(), 0);
+    assert_eq(wal_pager_read(&mut wp, 1).unwrap().bytes()[0], 0xBB as Byte);
+}

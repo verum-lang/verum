@@ -1,0 +1,84 @@
+// =============================================================================
+// database/sqlite/native/l4_vdbe/cursor_btree_dispatch/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l4_vdbe.cursor_btree_dispatch —
+// dual-backend dispatch (CskBtree + PageStore vs CskEphemeral row-store /
+// Maybe.None fallback) across dispatch_rewind, dispatch_column, dispatch_next,
+// and dispatch_rowid.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l4_vdbe, cursor_btree_dispatch
+
+module core_tests.database.sqlite.native.l4_vdbe.cursor_btree_dispatch;
+
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.BtreeKind;
+mount core.database.sqlite.native.l3_btree.cursor_seek.{PageStore, page_store_new};
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RInt};
+mount core.database.sqlite.native.l4_vdbe.cursor_table.cursor_table_new;
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_bridge.op_open_read;
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_dispatch.{
+    ColumnResult, AdvanceResult,
+    dispatch_column, dispatch_next, dispatch_rewind, dispatch_rowid,
+};
+
+fn build_leaf_page2() -> List<Byte> {
+    let mut p: List<Byte> = List.from_elem(0 as Byte, 512);
+    p[0] = 0x0D as Byte;
+    p[3] = 0x00 as Byte; p[4] = 0x02 as Byte;
+    p[5] = 0x01 as Byte; p[6] = 0xEA as Byte;
+    p[8] = 0x01 as Byte; p[9] = 0xF4 as Byte;
+    p[10] = 0x01 as Byte; p[11] = 0xEA as Byte;
+    // Cell 0 @ 500: rowid=10, cols=(42, 1)
+    p[500] = 4 as Byte; p[501] = 10 as Byte; p[502] = 3 as Byte;
+    p[503] = 1 as Byte; p[504] = 9 as Byte;  p[505] = 42 as Byte;
+    // Cell 1 @ 490: rowid=20, cols=(99, 0)
+    p[490] = 4 as Byte; p[491] = 20 as Byte; p[492] = 3 as Byte;
+    p[493] = 1 as Byte; p[494] = 8 as Byte;  p[495] = 99 as Byte;
+    p
+}
+
+@test
+fn test_cursor_dispatch_btree_and_ephemeral_backends() {
+    let mut pages: PageStore = page_store_new();
+    pages.install(2, build_leaf_page2());
+
+    let mut ct = cursor_table_new(2, 512, 0);
+
+    // Slot 0: CskBtree backed by PageStore
+    ct.open_read(0, 2, 2, BtreeKind.TableBtree).unwrap();
+    // Without a stored BtreeCursor, dispatch_rowid returns 0
+    assert_eq(dispatch_rowid(&mut ct, Maybe.Some(&pages), 0), 0_i64);
+
+    let btree_cur = op_open_read(2, 512, 0).unwrap();
+    ct.store_btree_cursor(0, btree_cur);
+
+    // Rewind -> rowid 10 -> Column -> Next -> rowid 20 -> Next -> EOF (rowid 0)
+    let _rw: AdvanceResult = dispatch_rewind(&mut ct, Maybe.Some(&pages), 0);
+    assert_eq(dispatch_rowid(&mut ct, Maybe.Some(&pages), 0), 10_i64);
+    let _c0: ColumnResult = dispatch_column(&mut ct, Maybe.Some(&pages), 0, 0);
+
+    let _n1: AdvanceResult = dispatch_next(&mut ct, Maybe.Some(&pages), 0);
+    assert_eq(dispatch_rowid(&mut ct, Maybe.Some(&pages), 0), 20_i64);
+    let _c1: ColumnResult = dispatch_column(&mut ct, Maybe.Some(&pages), 0, 0);
+
+    let _n2: AdvanceResult = dispatch_next(&mut ct, Maybe.Some(&pages), 0);
+    assert_eq(dispatch_rowid(&mut ct, Maybe.Some(&pages), 0), 0_i64);
+
+    // Slot 1: CskEphemeral row-store backend (pages = Maybe.None)
+    ct.open_ephemeral(1, 1).unwrap();
+    let row1: List<Register> = [RInt(100_i64)];
+    let row2: List<Register> = [RInt(200_i64)];
+    let _ = ct.append_row(1, row1);
+    let _ = ct.append_row(1, row2);
+
+    let _erw: AdvanceResult = dispatch_rewind(&mut ct, Maybe.None, 1);
+    assert_eq(dispatch_rowid(&mut ct, Maybe.None, 1), 1_i64);
+    let _ec0: ColumnResult = dispatch_column(&mut ct, Maybe.None, 1, 0);
+
+    let _en1: AdvanceResult = dispatch_next(&mut ct, Maybe.None, 1);
+    assert_eq(dispatch_rowid(&mut ct, Maybe.None, 1), 2_i64);
+}

@@ -1,0 +1,115 @@
+// =============================================================================
+// database/sqlite/native/l0_vfs/file_vfs/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l0_vfs.file_vfs —
+// FileVfs VfsProtocol queries (random_bytes, current_time, full_pathname,
+// get_last_error, NUL-byte path rejection, access) and DatabaseFile open/write/
+// read/file_size/truncate/sync/shm_map-unsupported/close/delete round-trip.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l0_vfs, file_vfs
+
+module core_tests.database.sqlite.native.l0_vfs.file_vfs;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
+    VfsProtocol, SqliteFile, OpenFlags, SyncFlags, AccessKind, Timestamp,
+    VfsError, VfsErrorKind, flags_rwc, sync_default,
+};
+mount core.database.sqlite.native.l0_vfs.file_vfs.{FileVfs, DatabaseFile};
+
+fn vfs_random<V: VfsProtocol>(v: &V, n: Int) -> Result<List<Byte>, VfsError> { v.random_bytes(n) }
+fn vfs_time<V: VfsProtocol>(v: &V) -> Timestamp { v.current_time() }
+fn vfs_fullpath<V: VfsProtocol>(v: &V, p: &Text) -> Result<Text, VfsError> { v.full_pathname(p) }
+fn vfs_last_err<V: VfsProtocol>(v: &V) -> Maybe<VfsError> { v.get_last_error() }
+fn vfs_access<V: VfsProtocol>(v: &V, p: &Text, k: AccessKind) -> Result<Bool, VfsError> { v.access(p, k) }
+fn vfs_open<V: VfsProtocol>(v: &V, p: &Text, f: OpenFlags) -> Result<V.File, VfsError> { v.open(p, f) }
+fn vfs_delete<V: VfsProtocol>(v: &V, p: &Text, s: Bool) -> Result<(), VfsError> { v.delete(p, s) }
+
+fn file_write<F: SqliteFile>(f: &mut F, data: &[Byte], off: Int) -> Result<(), VfsError> { f.write(data, off) }
+fn file_read<F: SqliteFile>(f: &F, buf: &mut [Byte], off: Int) -> Result<(), VfsError> { f.read(buf, off) }
+fn file_size<F: SqliteFile>(f: &F) -> Result<Int, VfsError> { f.file_size() }
+fn file_trunc<F: SqliteFile>(f: &mut F, sz: Int) -> Result<(), VfsError> { f.truncate(sz) }
+fn file_sync<F: SqliteFile>(f: &mut F, fl: SyncFlags) -> Result<(), VfsError> { f.sync(fl) }
+fn file_shm_map<F: SqliteFile>(f: &mut F, r: Int, sz: Int, ext: Bool) -> Result<List<Byte>, VfsError> { f.shm_map(r, sz, ext) }
+fn file_close<F: SqliteFile>(f: &mut F) -> Result<(), VfsError> { f.close() }
+
+@test
+fn test_file_vfs_entropy_time_and_path_validation() {
+    let vfs = FileVfs {};
+
+    // Zero-length entropy read succeeds cleanly (non-zero kernel getentropy path is native/AOT)
+    assert_eq(vfs_random(&vfs, 0).unwrap().len(), 0);
+
+    // Wall-clock timestamp returns positive nanoseconds since epoch
+    let ts = vfs_time(&vfs);
+    assert(ts.nanos > 0_i64);
+
+    // Passthrough full_pathname and empty last error
+    let sample = "/tmp/sample.db".clone();
+    assert_eq(vfs_fullpath(&vfs, &sample).unwrap(), sample);
+    assert(vfs_last_err(&vfs) is Maybe.None);
+
+    // Missing file reports access == false
+    let absent = "/tmp/verum_sqlite_file_vfs_nonexistent_987654321.db".clone();
+    assert_eq(vfs_access(&vfs, &absent, AccessKind.Exists).unwrap(), false);
+
+    // Embedded NUL byte in path rejected with InvalidArgument
+    let mut bad_bytes: List<Byte> = List.new();
+    bad_bytes.push(47 as Byte);
+    bad_bytes.push(0 as Byte);
+    bad_bytes.push(97 as Byte);
+    let bad_path = Text.from_utf8(bad_bytes.as_slice()).unwrap();
+    match vfs_access(&vfs, &bad_path, AccessKind.Exists) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.InvalidArgument),
+        Result.Ok(_) => assert(false),
+    }
+}
+
+@test
+fn test_file_vfs_open_write_read_truncate_and_delete() {
+    let vfs = FileVfs {};
+    let path = "/tmp/verum_sqlite_file_vfs_roundtrip_test.db".clone();
+    let _ = vfs_delete(&vfs, &path, false);
+
+    let mut f: DatabaseFile = vfs_open(&vfs, &path, flags_rwc()).unwrap();
+    assert_eq(vfs_access(&vfs, &path, AccessKind.Exists).unwrap(), true);
+    assert_eq(vfs_access(&vfs, &path, AccessKind.CanReadWrite).unwrap(), true);
+
+    let mut payload: List<Byte> = List.new();
+    payload.push(0x56 as Byte);
+    payload.push(0x45 as Byte);
+    payload.push(0x52 as Byte);
+    payload.push(0x55 as Byte);
+    payload.push(0x4D as Byte);
+    payload.push(0x21 as Byte);
+    file_write(&mut f, payload.as_slice(), 0).unwrap();
+    file_sync(&mut f, sync_default()).unwrap();
+    assert_eq(file_size(&f).unwrap(), 6);
+
+    let mut buf: List<Byte> = List.from_elem(0 as Byte, 6);
+    file_read(&f, buf.as_mut_slice(), 0).unwrap();
+    assert_eq(buf[0], 0x56 as Byte);
+    assert_eq(buf[4], 0x4D as Byte);
+    assert_eq(buf[5], 0x21 as Byte);
+
+    // Truncate shrinks file size
+    file_trunc(&mut f, 3).unwrap();
+    assert_eq(file_size(&f).unwrap(), 3);
+
+    // Shared-memory WAL-index mapping is explicitly Unsupported
+    match file_shm_map(&mut f, 0, 32768, true) {
+        Result.Err(e) => assert(e.kind is VfsErrorKind.Unsupported),
+        Result.Ok(_) => assert(false),
+    }
+
+    // Close (idempotent on second call) and delete
+    file_close(&mut f).unwrap();
+    file_close(&mut f).unwrap();
+    vfs_delete(&vfs, &path, false).unwrap();
+    assert_eq(vfs_access(&vfs, &path, AccessKind.Exists).unwrap(), false);
+}

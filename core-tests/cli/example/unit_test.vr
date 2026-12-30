@@ -1,0 +1,77 @@
+// =============================================================================
+// core-tests/cli/example/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.cli.example`:
+//   * `build_demo_spec()` metadata, persistent flags, subcommands, and help
+//   * `build_demo_app()` end-to-end dispatch of `build_handler` & `deploy_handler`
+//   * `--help` / `--version` short-circuits and invalid flag rejection
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: cli, example
+
+module core_tests.cli.example;
+
+mount core.prelude.*;
+mount core.cli.prelude.*;
+mount core.cli.example.{build_demo_spec, build_demo_app};
+
+@test
+fn test_demo_spec_structure_and_help() {
+    let spec: CommandSpec = build_demo_spec();
+    assert(spec.find_flag_long(&"verbose".to_text()) is Maybe.Some(_));
+    assert(spec.find_flag_short('v') is Maybe.Some(_));
+    assert(spec.find_flag_long(&"config".to_text()) is Maybe.Some(_));
+
+    let subs = spec.subcommand_names();
+    assert_eq(subs.len(), 2);
+    assert(spec.find_subcommand(&"build".to_text()) is Maybe.Some(_));
+    assert(spec.find_subcommand(&"deploy".to_text()) is Maybe.Some(_));
+
+    let help = render_help(&spec, &HelpStyle.plain());
+    assert(help.contains(&"mytool"));
+    assert(help.contains(&"build"));
+    assert(help.contains(&"deploy"));
+    assert(help.contains(&"--verbose"));
+}
+
+@test
+fn test_demo_app_dispatch_and_error_paths() {
+    let app = build_demo_app().with_help_style(HelpStyle.plain());
+
+    // Build subcommand with root persistent -v flag, positional target, and --release
+    let r1 = app.try_run(List.from([
+        "mytool".to_text(),
+        "-v".to_text(),
+        "build".to_text(),
+        "kernel".to_text(),
+        "--release".to_text(),
+    ])).unwrap();
+    assert_eq(r1.code(), 0);
+
+    // Deploy subcommand with short value flag + dry-run switch
+    let r2 = app.try_run(List.from([
+        "mytool".to_text(),
+        "deploy".to_text(),
+        "-e".to_text(),
+        "prod".to_text(),
+        "--dry-run".to_text(),
+    ])).unwrap();
+    assert_eq(r2.code(), 0);
+
+    // Deploy without --dry-run exercises the live-deploy branch
+    let r3 = app.try_run(List.from([
+        "mytool".to_text(),
+        "deploy".to_text(),
+        "--env=staging".to_text(),
+    ])).unwrap();
+    assert_eq(r3.code(), 0);
+
+    // Built-in --help and --version short-circuits
+    assert_eq(app.try_run(List.from(["mytool".to_text(), "--help".to_text()])).unwrap().code(), 0);
+    assert_eq(app.try_run(List.from(["mytool".to_text(), "--version".to_text()])).unwrap().code(), 0);
+
+    // Unknown flag surfaces Err(ParseError)
+    assert(app.try_run(List.from(["mytool".to_text(), "--bogus".to_text()])).is_err());
+}

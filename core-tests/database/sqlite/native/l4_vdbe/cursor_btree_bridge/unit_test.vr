@@ -1,0 +1,93 @@
+// =============================================================================
+// database/sqlite/native/l4_vdbe/cursor_btree_bridge/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l4_vdbe.cursor_btree_bridge —
+// op_open_read, op_rewind, op_last, op_next, op_prev, op_seek, op_rowid,
+// op_column (Int8/Zero/One/trailing-NULL/negative-index), op_insert, op_delete,
+// and CursorBridgeError formatting.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l4_vdbe, cursor_btree_bridge
+
+module core_tests.database.sqlite.native.l4_vdbe.cursor_btree_bridge;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.cursor_seek.{
+    PageStore, page_store_new, SeekOutcome,
+};
+mount core.database.sqlite.native.l3_btree.comparator.SeekKey;
+mount core.database.sqlite.native.btree_seek_op_codes.op.SeekOp;
+mount core.database.sqlite.native.l4_vdbe.register.{RInt, RNull};
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_bridge.{
+    CursorBridgeError, BeInvalidCursor, BePageNotFound, BeCellOutOfRange, BeUnsupportedOp,
+    op_open_read, op_column, op_next, op_prev, op_rewind, op_last,
+    op_seek, op_insert, op_delete, op_rowid,
+};
+
+fn build_leaf_page2() -> List<Byte> {
+    let mut p: List<Byte> = List.from_elem(0 as Byte, 512);
+    p[0] = 0x0D as Byte;
+    p[3] = 0x00 as Byte; p[4] = 0x02 as Byte;
+    p[5] = 0x01 as Byte; p[6] = 0xEA as Byte;
+    p[8] = 0x01 as Byte; p[9] = 0xF4 as Byte;
+    p[10] = 0x01 as Byte; p[11] = 0xEA as Byte;
+    // Cell 0 @ 500: rowid=10, cols=(42, 1)
+    p[500] = 4 as Byte; p[501] = 10 as Byte; p[502] = 3 as Byte;
+    p[503] = 1 as Byte; p[504] = 9 as Byte;  p[505] = 42 as Byte;
+    // Cell 1 @ 490: rowid=20, cols=(99, 0)
+    p[490] = 4 as Byte; p[491] = 20 as Byte; p[492] = 3 as Byte;
+    p[493] = 1 as Byte; p[494] = 8 as Byte;  p[495] = 99 as Byte;
+    p
+}
+
+@test
+fn test_cursor_btree_bridge_scan_decode_seek_insert_delete() {
+    // Error formatting coverage
+    let e_inv: CursorBridgeError = BeInvalidCursor("closed".clone());
+    let e_pg: CursorBridgeError = BePageNotFound(9);
+    let e_oob: CursorBridgeError = BeCellOutOfRange(-1);
+    let e_uns: CursorBridgeError = BeUnsupportedOp("idx".clone());
+    assert(f"{e_inv}".len() > 0);
+    assert(f"{e_pg}".len() > 0);
+    assert(f"{e_oob}".len() > 0);
+    assert(f"{e_uns}".len() > 0);
+
+    let mut pages: PageStore = page_store_new();
+    pages.install(2, build_leaf_page2());
+
+    let mut c = op_open_read(2, 512, 0).unwrap();
+
+    // Forward scan via op_rewind + op_next
+    assert(op_rewind(&mut c, &pages).unwrap());
+    assert_eq(op_rowid(&c, &pages).unwrap(), 10_i64);
+    assert_eq(op_column(&c, &pages, 0).unwrap(), RInt(42_i64));
+    assert_eq(op_column(&c, &pages, 1).unwrap(), RInt(1_i64));
+    // Trailing column index past record arity yields RNull (ALTER TABLE ADD COLUMN rule)
+    assert_eq(op_column(&c, &pages, 5).unwrap(), RNull);
+    // Negative column index returns BeCellOutOfRange
+    assert(op_column(&c, &pages, -1).is_err());
+
+    assert(op_next(&mut c, &pages).unwrap());
+    assert_eq(op_rowid(&c, &pages).unwrap(), 20_i64);
+    assert_eq(op_column(&c, &pages, 0).unwrap(), RInt(99_i64));
+    assert_eq(op_column(&c, &pages, 1).unwrap(), RInt(0_i64));
+    assert(!op_next(&mut c, &pages).unwrap());
+
+    // Reverse scan via op_last + op_prev
+    assert(op_last(&mut c, &pages).unwrap());
+    assert_eq(op_rowid(&c, &pages).unwrap(), 20_i64);
+    assert(op_prev(&mut c, &pages).unwrap());
+    assert_eq(op_rowid(&c, &pages).unwrap(), 10_i64);
+
+    // Seek + op_insert + op_delete
+    assert(op_seek(&mut c, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoGe).unwrap() is SeekOutcome.SoFoundLarger);
+    let cell15: List<Byte> = [4 as Byte, 15 as Byte, 3 as Byte, 1 as Byte, 9 as Byte, 77 as Byte];
+    let _ = op_insert(&mut c, &mut pages, 512, 0, &cell15).unwrap();
+    assert(op_seek(&mut c, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoExactMatch);
+    assert_eq(op_column(&c, &pages, 0).unwrap(), RInt(77_i64));
+
+    let _ = op_delete(&mut c, &mut pages, 512, 0).unwrap();
+    assert(op_seek(&mut c, &pages, &SeekKey.SkRowId(15_i64), SeekOp.SoEq).unwrap() is SeekOutcome.SoEmpty);
+}

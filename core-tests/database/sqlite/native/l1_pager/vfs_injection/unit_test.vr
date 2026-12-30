@@ -1,0 +1,57 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/vfs_injection/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.vfs_injection —
+// pager_open_with_vfs / pager_open_with_vfs_default across ViMemory,
+// ViPosixFile round-trip, invalid page sizes, and ViDstWrapped guidance error.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, vfs_injection
+
+module core_tests.database.sqlite.native.l1_pager.vfs_injection;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
+    VfsProtocol, flags_rwc,
+};
+mount core.database.sqlite.native.l0_vfs.file_vfs.FileVfs;
+mount core.database.sqlite.native.l1_pager.pager.{
+    PageFrame, pager_read, pager_write, pager_commit, pager_close,
+};
+mount core.database.sqlite.native.l1_pager.vfs_injection.{
+    VfsInjection, pager_open_with_vfs, pager_open_with_vfs_default,
+};
+
+fn vfs_delete<V: VfsProtocol>(v: &V, p: &Text) { let _ = v.delete(p, false); }
+
+@test
+fn test_vfs_injection_memory_posix_and_dst_error() {
+    // ViMemory default page size (4096) and explicit 512-byte page size
+    let mut p_def = pager_open_with_vfs_default(VfsInjection.ViMemory).unwrap();
+    let f4k = PageFrame.new(1, List.from_elem(0x19 as Byte, 4096));
+    pager_write(&mut p_def, &f4k).unwrap();
+    assert_eq(pager_read(&mut p_def, 1).unwrap().bytes()[0], 0x19 as Byte);
+    pager_close(&mut p_def).unwrap();
+
+    let mut p_512 = pager_open_with_vfs(VfsInjection.ViMemory, 512).unwrap();
+    pager_close(&mut p_512).unwrap();
+
+    // Invalid page size rejected
+    assert(pager_open_with_vfs(VfsInjection.ViMemory, 300).is_err());
+
+    // ViDstWrapped returns explicit error directing callers to dst_wrapped_pager_open
+    assert(pager_open_with_vfs(VfsInjection.ViDstWrapped(42_i64, 10), 512).is_err());
+
+    // ViPosixFile opens, persists a page, and cleans up
+    let vfs = FileVfs {};
+    let path = "/tmp/verum_sqlite_vfs_injection_test.db".clone();
+    vfs_delete(&vfs, &path);
+    let mut pf = pager_open_with_vfs(VfsInjection.ViPosixFile(path.clone(), flags_rwc()), 512).unwrap();
+    pager_write(&mut pf, &PageFrame.new(1, List.from_elem(0x6E as Byte, 512))).unwrap();
+    pager_commit(&mut pf).unwrap();
+    assert_eq(pager_read(&mut pf, 1).unwrap().bytes()[0], 0x6E as Byte);
+    pager_close(&mut pf).unwrap();
+    vfs_delete(&vfs, &path);
+}

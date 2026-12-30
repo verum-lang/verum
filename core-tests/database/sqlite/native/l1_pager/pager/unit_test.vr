@@ -1,0 +1,88 @@
+// =============================================================================
+// database/sqlite/native/l1_pager/pager/unit_test.vr
+// =============================================================================
+// Unit tests for core.database.sqlite.native.l1_pager.pager —
+// page size constants, PagerErrorKind traits, in-memory open/read/write/flush/
+// commit/close lifecycle, invalid page size & closed-pager guards, and config.
+// =============================================================================
+
+// @test: unit
+// @level: L1
+// @tags: database, sqlite, l1_pager, pager
+
+module core_tests.database.sqlite.native.l1_pager.pager;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.pager.{
+    PAGE_SIZE_MIN, PAGE_SIZE_MAX, PAGE_SIZE_DEFAULT,
+    DEFAULT_CACHE_PAGES, MIN_CACHE_PAGES,
+    PageFrame, PagerErrorKind, SyncMode,
+    pager_config_default, pager_open_memory, pager_open_memory_with_size,
+    pager_open_memory_with_config,
+    pager_read, pager_write, pager_flush, pager_commit, pager_close,
+};
+
+@test
+fn test_pager_constants_error_kinds_and_memory_lifecycle() {
+    assert_eq(PAGE_SIZE_MIN, 512);
+    assert_eq(PAGE_SIZE_MAX, 65536);
+    assert_eq(PAGE_SIZE_DEFAULT, 4096);
+    assert_eq(DEFAULT_CACHE_PAGES, 500);
+    assert_eq(MIN_CACHE_PAGES, 1);
+
+    let k_inv: PagerErrorKind = PagerErrorKind.InvalidPageSize;
+    let k_cls: PagerErrorKind = PagerErrorKind.Closed;
+    assert_eq(k_inv, PagerErrorKind.InvalidPageSize);
+    assert(k_inv != k_cls);
+    assert(f"{k_inv}".len() > 0);
+    let _modes = [SyncMode.SyncOff, SyncMode.SyncNormal, SyncMode.SyncFull, SyncMode.SyncExtra];
+
+    // Non-power-of-two and out-of-range page sizes rejected
+    assert(pager_open_memory_with_size(100).is_err());
+    assert(pager_open_memory_with_size(1000).is_err());
+    assert(pager_open_memory_with_size(131072).is_err());
+
+    // Open in-memory pager at 512 bytes, write page 1, read back, flush, commit, close
+    let mut p = pager_open_memory_with_size(512).unwrap();
+    let mut data: List<Byte> = List.from_elem(0 as Byte, 512);
+    data[0] = 0xAB as Byte;
+    data[511] = 0xCD as Byte;
+    let frame = PageFrame.new(1, data);
+    assert_eq(frame.page_number(), 1);
+    assert(!frame.is_dirty());
+
+    pager_write(&mut p, &frame).unwrap();
+    let got = pager_read(&mut p, 1).unwrap();
+    assert_eq(got.page_number(), 1);
+    assert_eq(got.bytes().len(), 512);
+    assert_eq(got.bytes()[0], 0xAB as Byte);
+    assert_eq(got.bytes()[511], 0xCD as Byte);
+
+    // Wrong-length frame and page 0 rejected
+    let short_frame = PageFrame.new(1, List.from_elem(0 as Byte, 64));
+    assert(pager_write(&mut p, &short_frame).is_err());
+    assert(pager_read(&mut p, 0).is_err());
+
+    pager_flush(&mut p).unwrap();
+    pager_commit(&mut p).unwrap();
+    pager_close(&mut p).unwrap();
+
+    // Closed pager rejects further reads and writes
+    assert(pager_read(&mut p, 1).is_err());
+    assert(pager_write(&mut p, &frame).is_err());
+}
+
+@test
+fn test_pager_default_and_custom_config_open() {
+    let mut p_def = pager_open_memory().unwrap();
+    pager_close(&mut p_def).unwrap();
+
+    let cfg = pager_config_default();
+    let mut p_cfg = pager_open_memory_with_config(512, cfg).unwrap();
+    let f = PageFrame.new(1, List.from_elem(0x2A as Byte, 512));
+    pager_write(&mut p_cfg, &f).unwrap();
+    let back = pager_read(&mut p_cfg, 1).unwrap();
+    assert_eq(back.bytes()[0], 0x2A as Byte);
+    pager_close(&mut p_cfg).unwrap();
+}
