@@ -103,19 +103,21 @@ fn read_verified(path: &Path, expected: Expected) -> io::Result<List<u8>> {
     }
     // Hash exactly the private bytes we will retain. No second open, mutable
     // mapping, post-verification copy or allocation sized by untrusted input.
-    let mut bytes = List::from_elem(0u8, expected.len);
-    let mut hash = blake3::Hasher::new();
-    // Batch reads into the final allocation. A larger block reduces I/O
-    // calls without a scratch buffer or a separate pass over the payload.
-    for chunk in bytes.as_mut_slice().chunks_mut(4 * 1024 * 1024) {
-        file.read_exact(chunk)?;
-        hash.update(chunk);
+    // Reserve exact capacity without pre-zeroing 40+ MiB before the read
+    // populates every byte via `BorrowedBuf`.
+    let mut raw = Vec::with_capacity(expected.len);
+    (&mut file).take(expected.len as u64).read_to_end(&mut raw)?;
+    if raw.len() != expected.len || file.read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected {} bytes, found {}", expected.len, raw.len()),
+        ));
     }
-    if file.read(&mut [0])? != 0 || hash.finalize() != expected.digest {
+    if blake3::hash(&raw) != expected.digest {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "runtime digest mismatch",
         ));
     }
-    Ok(bytes)
+    Ok(List::from(raw))
 }
