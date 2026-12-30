@@ -2124,3 +2124,575 @@ fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
 
     assert_eq!(run(JitPolicy::AllowNative), run(JitPolicy::Disabled));
 }
+
+fn alloc_test_fixed_array(
+    vm: &mut verum_vbc::interpreter::Interpreter,
+    elems: &[verum_vbc::Value],
+) -> verum_vbc::Value {
+    use verum_vbc::types::TypeId;
+    use verum_vbc::Value;
+    let obj = vm
+        .state
+        .heap
+        .alloc_array(TypeId::ARRAY, elems.len())
+        .unwrap();
+    unsafe {
+        let base = (obj.as_ptr() as *mut u8).add(verum_vbc::interpreter::OBJECT_HEADER_SIZE)
+            as *mut Value;
+        for (i, &v) in elems.iter().enumerate() {
+            base.add(i).write(v);
+        }
+    }
+    Value::from_ptr(obj.as_ptr() as *mut u8)
+}
+
+fn read_test_fixed_array(arr: verum_vbc::Value, len: usize) -> Vec<verum_vbc::Value> {
+    use verum_vbc::Value;
+    unsafe {
+        let base = arr
+            .as_ptr::<u8>()
+            .add(verum_vbc::interpreter::OBJECT_HEADER_SIZE) as *const Value;
+        (0..len).map(|i| base.add(i).read()).collect()
+    }
+}
+
+fn alloc_test_record(
+    vm: &mut verum_vbc::interpreter::Interpreter,
+    type_id: verum_vbc::types::TypeId,
+    fields: &[verum_vbc::Value],
+) -> verum_vbc::Value {
+    use verum_vbc::Value;
+    let obj = vm
+        .state
+        .heap
+        .alloc(type_id, fields.len() * std::mem::size_of::<Value>())
+        .unwrap();
+    unsafe {
+        let base = (obj.as_ptr() as *mut u8).add(verum_vbc::interpreter::OBJECT_HEADER_SIZE)
+            as *mut Value;
+        for (i, &v) in fields.iter().enumerate() {
+            base.add(i).write(v);
+        }
+    }
+    Value::from_ptr(obj.as_ptr() as *mut u8)
+}
+
+fn read_test_record(rec: verum_vbc::Value, field_count: usize) -> Vec<verum_vbc::Value> {
+    use verum_vbc::Value;
+    unsafe {
+        let base = rec
+            .as_ptr::<u8>()
+            .add(verum_vbc::interpreter::OBJECT_HEADER_SIZE) as *const Value;
+        (0..field_count).map(|i| base.add(i).read()).collect()
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn real_compiler_fixed_array_and_density7_record_views_match_tier0() {
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::jit::verify::{verify_scalar_region, ArrayElemKind, ViewKind};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::value::{Capabilities, ThinRef};
+    use verum_vbc::Value;
+
+    let src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn dot_fixed(a: &[Float; 49], b: &[Float; 49]) -> Float {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        sum = sum + a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+fn scale_fixed_mut(dst: &mut [Float; 49], alpha: Float) -> Float {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        let v = dst[i] * alpha;
+        dst[i] = v;
+        acc = acc + v;
+        i += 1;
+    }
+    acc
+}
+
+fn density7_purity(d: &Density7) -> Float {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        let r = d.re[i];
+        let im = d.im[i];
+        sum = sum + r * r + im * im;
+        i += 1;
+    }
+    sum
+}
+
+fn density7_scale_re(d: &mut Density7, alpha: Float) -> Float {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        let v = d.re[i] * alpha;
+        d.re[i] = v;
+        acc = acc + v;
+        i += 1;
+    }
+    acc
+}
+"#;
+    let ast = FastParser::new()
+        .parse_module_str(src, verum_ast::FileId::new(1))
+        .expect("parse Verum source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("density7_real").with_validation());
+    let mut module = cg.compile_module(&ast).expect("compile VBC module");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let find_fn = |name: &str| {
+        module
+            .find_function_by_name(&format!("density7_real.{name}"))
+            .or_else(|| module.find_function_by_name(name))
+            .unwrap_or_else(|| panic!("missing function {name}"))
+    };
+    let dot_id = find_fn("dot_fixed");
+    let scale_id = find_fn("scale_fixed_mut");
+    let purity_id = find_fn("density7_purity");
+    let scale_re_id = find_fn("density7_scale_re");
+
+    // Verify all four functions admit into baseline JIT with exact expected ViewKinds.
+    let dot_reg = verify_scalar_region(&module, dot_id, &module.typed_facts).unwrap_or_else(|e| {
+        let desc = module.get_function(dot_id).unwrap();
+        panic!("dot_fixed must verify: {e}; params={:?}, sem={:?}", desc.params, desc.semantic_params)
+    });
+    assert_eq!(dot_reg.view_params.len(), 2);
+    assert_eq!(
+        dot_reg.view_params[0].kind,
+        ViewKind::FixedArray { elem: ArrayElemKind::Float, length: 49 }
+    );
+    assert!(!dot_reg.view_params[0].writable);
+
+    let scale_reg = verify_scalar_region(&module, scale_id, &module.typed_facts)
+        .expect("scale_fixed_mut must verify");
+    assert_eq!(scale_reg.view_params.len(), 1);
+    assert!(scale_reg.view_params[0].writable);
+
+    let purity_reg = verify_scalar_region(&module, purity_id, &module.typed_facts).unwrap_or_else(|e| {
+        let desc = module.get_function(purity_id).unwrap();
+        panic!("density7_purity must verify: {e}; params={:?}, sem={:?}", desc.params, desc.semantic_params)
+    });
+    assert_eq!(purity_reg.view_params.len(), 3);
+    let ViewKind::Record { type_id: density_tid, field_count: 2 } = purity_reg.view_params[0].kind else {
+        panic!("expected Record view for Density7, got {:?}", purity_reg.view_params[0].kind);
+    };
+    assert!(!purity_reg.view_params[0].writable);
+    assert!(matches!(
+        purity_reg.view_params[1].kind,
+        ViewKind::RecordFieldArray { owner_view_idx: 0, fixed_len: Some(49), elem: ArrayElemKind::Float, .. }
+    ));
+    assert!(matches!(
+        purity_reg.view_params[2].kind,
+        ViewKind::RecordFieldArray { owner_view_idx: 0, fixed_len: Some(49), elem: ArrayElemKind::Float, .. }
+    ));
+
+    let scale_re_reg = verify_scalar_region(&module, scale_re_id, &module.typed_facts)
+        .expect("density7_scale_re must verify");
+    assert_eq!(scale_re_reg.view_params.len(), 2);
+    assert!(scale_re_reg.view_params[0].writable);
+    assert!(scale_re_reg.view_params[1].writable);
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let re_vals: Vec<Value> = (0..49)
+        .map(|i| Value::from_f64(((i as f64) * 0.125) - 2.0))
+        .collect();
+    let im_vals: Vec<Value> = (0..49)
+        .map(|i| Value::from_f64((((i % 7) as f64) * 0.25) - 0.75))
+        .collect();
+    let alpha = Value::from_f64(1.5);
+
+    // 1. dot_fixed parity + wrong-length bailout
+    let run_dot = |policy: JitPolicy, a_slice: &[Value], b_slice: &[Value]| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let a = alloc_test_fixed_array(&mut vm, a_slice);
+        let b = alloc_test_fixed_array(&mut vm, b_slice);
+        let out = vm.execute_function_with_args(dot_id, &[a, b]);
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+        (out.map(|v| v.as_f64().to_bits()), exits)
+    };
+    let (jit_dot, dot_exits) = run_dot(JitPolicy::AllowNative, &re_vals, &im_vals);
+    let (t0_dot, _) = run_dot(JitPolicy::Disabled, &re_vals, &im_vals);
+    assert_eq!(dot_exits, expected_frame_exits(false));
+    assert_eq!(jit_dot.unwrap(), t0_dot.unwrap());
+    // Wrong array length (48 != 49) must bail to Tier-0 with 0 native completions.
+    let (wrong_len_res, wrong_len_exits) = run_dot(JitPolicy::AllowNative, &re_vals[..48], &im_vals);
+    assert_eq!(wrong_len_exits, Default::default());
+    assert!(matches!(wrong_len_res, Err(InterpreterError::IndexOutOfBounds { index: 48, length: 48 })));
+
+    // 2. density7_purity normal + quiet-NaN deopt parity
+    let run_purity = |policy: JitPolicy, r_vals: &[Value], i_vals: &[Value]| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let ra = alloc_test_fixed_array(&mut vm, r_vals);
+        let ia = alloc_test_fixed_array(&mut vm, i_vals);
+        let rec = alloc_test_record(&mut vm, density_tid, &[ra, ia]);
+        let out = vm.execute_function_with_args(purity_id, &[rec]).unwrap().as_f64();
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+        (out, exits)
+    };
+    let (jit_p, p_exits) = run_purity(JitPolicy::AllowNative, &re_vals, &im_vals);
+    let (t0_p, _) = run_purity(JitPolicy::Disabled, &re_vals, &im_vals);
+    assert_eq!(p_exits, expected_frame_exits(false));
+    assert_eq!(jit_p.to_bits(), t0_p.to_bits());
+
+    let mut nan_re = re_vals.clone();
+    nan_re[17] = Value::from_f64(f64::NAN);
+    let (jit_nan_p, nan_exits) = run_purity(JitPolicy::AllowNative, &nan_re, &im_vals);
+    let (t0_nan_p, _) = run_purity(JitPolicy::Disabled, &nan_re, &im_vals);
+    assert_eq!(nan_exits, expected_frame_exits(true));
+    assert!(jit_nan_p.is_nan() && t0_nan_p.is_nan());
+
+    // 3. density7_scale_re normal + metered max_instructions cutoffs + READ_ONLY ThinRef bailout
+    let run_scale_re = |policy: JitPolicy, max_instr: u64, ro_ref: bool| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = max_instr;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let ra = alloc_test_fixed_array(&mut vm, &re_vals);
+        let ia = alloc_test_fixed_array(&mut vm, &im_vals);
+        let rec = alloc_test_record(&mut vm, density_tid, &[ra, ia]);
+        let arg = if ro_ref {
+            let hdr = unsafe { &*(rec.as_ptr::<verum_vbc::interpreter::ObjectHeader>()) };
+            Value::from_thin_ref(ThinRef::new(
+                rec.as_ptr::<u8>(),
+                hdr.generation,
+                hdr.epoch,
+                Capabilities::READ_ONLY,
+            ))
+        } else {
+            rec
+        };
+        let out = vm.execute_function_with_args(scale_re_id, &[arg, alpha]);
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+        let after: Vec<u64> = read_test_fixed_array(ra, 49)
+            .into_iter()
+            .map(|v| v.to_bits())
+            .collect();
+        (out, after, exits, vm.state.global_instruction_count)
+    };
+    let (jit_sr, jit_sr_after, sr_exits, _) = run_scale_re(JitPolicy::AllowNative, 0, false);
+    let (t0_sr, t0_sr_after, _, _) = run_scale_re(JitPolicy::Disabled, 0, false);
+    assert_eq!(sr_exits, expected_frame_exits(false));
+    assert_eq!(jit_sr.unwrap().as_f64().to_bits(), t0_sr.unwrap().as_f64().to_bits());
+    assert_eq!(jit_sr_after, t0_sr_after);
+
+    for limit in [1, 17, 40, 80, 200] {
+        let (t0_r, t0_a, _, t0_c) = run_scale_re(JitPolicy::Disabled, limit, false);
+        let (jit_r, jit_a, exits, jit_c) = run_scale_re(JitPolicy::AllowNative, limit, false);
+        assert_eq!(exits.returned, 0);
+        assert_eq!(jit_c, t0_c, "limit={limit}");
+        assert_eq!(jit_a, t0_a, "limit={limit}");
+        assert!(matches!(t0_r, Err(InterpreterError::InstructionLimitExceeded { .. })));
+        assert!(matches!(jit_r, Err(InterpreterError::InstructionLimitExceeded { .. })));
+    }
+
+    let (_, ro_after, ro_exits, _) = run_scale_re(JitPolicy::AllowNative, 0, true);
+    assert_eq!(ro_exits, Default::default());
+    // Unmutated if Tier-0 rejects write or exact Tier-0 parity; crucially never entered native JIT.
+    let (_, t0_ro_after, _, _) = run_scale_re(JitPolicy::Disabled, 0, true);
+    assert_eq!(ro_after, t0_ro_after);
+
+    // 4. scale_fixed_mut parity + READ_ONLY ThinRef bailout
+    let run_scale_fixed = |policy: JitPolicy, ro_ref: bool| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let arr = alloc_test_fixed_array(&mut vm, &re_vals);
+        let arg = if ro_ref {
+            let hdr = unsafe { &*(arr.as_ptr::<verum_vbc::interpreter::ObjectHeader>()) };
+            Value::from_thin_ref(ThinRef::new(
+                arr.as_ptr::<u8>(),
+                hdr.generation,
+                hdr.epoch,
+                Capabilities::READ_ONLY,
+            ))
+        } else {
+            arr
+        };
+        let out = vm.execute_function_with_args(scale_id, &[arg, alpha]);
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+        let after: Vec<u64> = read_test_fixed_array(arr, 49)
+            .into_iter()
+            .map(|v| v.to_bits())
+            .collect();
+        (out, after, exits)
+    };
+    let (jit_sf, jit_sf_after, sf_exits) = run_scale_fixed(JitPolicy::AllowNative, false);
+    let (t0_sf, t0_sf_after, _) = run_scale_fixed(JitPolicy::Disabled, false);
+    assert_eq!(sf_exits, expected_frame_exits(false));
+    assert_eq!(jit_sf.unwrap().as_f64().to_bits(), t0_sf.unwrap().as_f64().to_bits());
+    assert_eq!(jit_sf_after, t0_sf_after);
+
+    let (ro_sf_res, ro_sf_after, ro_sf_exits) = run_scale_fixed(JitPolicy::AllowNative, true);
+    assert_eq!(ro_sf_exits, Default::default());
+    assert!(ro_sf_res.is_err());
+    let orig_bits: Vec<u64> = re_vals.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(ro_sf_after, orig_bits);
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn real_compiler_record_scalar_getf_setf_and_negative_controls() {
+    use verum_fast_parser::FastParser;
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::jit::verify::{verify_scalar_region, ViewKind};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::types::{CbgrTier, Mutability, StringId, TypeId, TypeRef};
+    use verum_vbc::value::{Capabilities, ThinRef};
+    use verum_vbc::Value;
+
+    let src = r#"
+type Particle is {
+    x: Float,
+    count: Int,
+    active: Bool,
+};
+
+fn step_particle(p: &mut Particle, dt: Float, steps: Int) -> Float {
+    let mut i = 0;
+    while i < steps {
+        if p.active {
+            p.x = p.x + dt;
+            p.count = p.count + 1;
+        } else {
+            p.x = p.x - dt * 0.5;
+        }
+        p.active = !p.active;
+        i += 1;
+    }
+    p.x
+}
+
+fn read_particle(p: &Particle) -> Float {
+    if p.active {
+        p.x + (p.count as Float)
+    } else {
+        -p.x
+    }
+}
+"#;
+    let ast = FastParser::new()
+        .parse_module_str(src, verum_ast::FileId::new(1))
+        .expect("parse Verum source");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("particle_real").with_validation());
+    let mut module = cg.compile_module(&ast).expect("compile VBC module");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let find_fn = |name: &str| {
+        module
+            .find_function_by_name(&format!("particle_real.{name}"))
+            .or_else(|| module.find_function_by_name(name))
+            .unwrap_or_else(|| panic!("missing function {name}"))
+    };
+    let step_id = find_fn("step_particle");
+    let read_id = find_fn("read_particle");
+
+    let step_reg = verify_scalar_region(&module, step_id, &module.typed_facts).unwrap_or_else(|e| {
+        let desc = module.get_function(step_id).unwrap();
+        panic!("step_particle must verify: {e}; params={:?}, sem={:?}", desc.params, desc.semantic_params)
+    });
+    assert_eq!(step_reg.view_params.len(), 1);
+    let ViewKind::Record { type_id: particle_tid, field_count: 3 } = step_reg.view_params[0].kind else {
+        panic!("expected Record view for Particle");
+    };
+    assert!(step_reg.view_params[0].writable);
+
+    let read_reg = verify_scalar_region(&module, read_id, &module.typed_facts)
+        .expect("read_particle must verify");
+    assert_eq!(read_reg.view_params.len(), 1);
+    assert!(!read_reg.view_params[0].writable);
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+
+    let run_step = |policy: JitPolicy, x0: f64, c0: i64, a0: bool, steps: i64, max_instr: u64, ro_ref: bool, wrong_tid: bool| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = max_instr;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let tid = if wrong_tid { TypeId(particle_tid.0 + 77) } else { particle_tid };
+        let rec = alloc_test_record(
+            &mut vm,
+            tid,
+            &[Value::from_f64(x0), Value::from_i64(c0), Value::from_bool(a0)],
+        );
+        let arg = if ro_ref {
+            let hdr = unsafe { &*(rec.as_ptr::<verum_vbc::interpreter::ObjectHeader>()) };
+            Value::from_thin_ref(ThinRef::new(
+                rec.as_ptr::<u8>(),
+                hdr.generation,
+                hdr.epoch,
+                Capabilities::READ_ONLY,
+            ))
+        } else {
+            rec
+        };
+        let out = vm.execute_function_with_args(step_id, &[arg, Value::from_f64(0.25), Value::from_i64(steps)]);
+        let exits = vm.state.baseline_jit().map(|c| c.live_frame_exits()).unwrap_or_default();
+        let fields: Vec<u64> = read_test_record(rec, 3).into_iter().map(|v| v.to_bits()).collect();
+        (out, fields, exits, vm.state.global_instruction_count)
+    };
+
+    // 1. Exact normal parity on Float + Int + Bool record mutations.
+    let (jit_res, jit_fields, exits, _) = run_step(JitPolicy::AllowNative, 1.5, 10, true, 15, 0, false, false);
+    let (t0_res, t0_fields, _, _) = run_step(JitPolicy::Disabled, 1.5, 10, true, 15, 0, false, false);
+    assert_eq!(exits, expected_frame_exits(false));
+    assert_eq!(jit_res.unwrap().as_f64().to_bits(), t0_res.unwrap().as_f64().to_bits());
+    assert_eq!(jit_fields, t0_fields);
+
+    // 2. 49-bit int overflow on p.count triggers clean deopt to Tier-0 with exact parity.
+    let near_max = (1i64 << 47) - 3;
+    let (jit_ovf, jit_ovf_f, ovf_exits, _) = run_step(JitPolicy::AllowNative, 0.0, near_max, true, 10, 0, false, false);
+    let (t0_ovf, t0_ovf_f, _, _) = run_step(JitPolicy::Disabled, 0.0, near_max, true, 10, 0, false, false);
+    assert_eq!(ovf_exits, expected_frame_exits(true));
+    assert_eq!(jit_ovf.unwrap().as_f64().to_bits(), t0_ovf.unwrap().as_f64().to_bits());
+    assert_eq!(jit_ovf_f.len(), t0_ovf_f.len());
+    // Note: boxed-int pointer addresses differ across VMs; compare logical values.
+    assert_eq!(jit_ovf_f[0], t0_ovf_f[0]);
+    assert_eq!(jit_ovf_f[2], t0_ovf_f[2]);
+
+    // 3. Quiet NaN on p.x deopts cleanly to Tier-0.
+    let (jit_nan, _, nan_exits, _) = run_step(JitPolicy::AllowNative, f64::NAN, 0, true, 3, 0, false, false);
+    assert_eq!(nan_exits, expected_frame_exits(true));
+    assert!(jit_nan.unwrap().as_f64().is_nan());
+
+    // 4. Metered step-limit parity.
+    for limit in [1, 15, 35, 70] {
+        let (t0_l, t0_lf, _, t0_c) = run_step(JitPolicy::Disabled, 1.5, 10, true, 15, limit, false, false);
+        let (jit_l, jit_lf, l_exits, jit_c) = run_step(JitPolicy::AllowNative, 1.5, 10, true, 15, limit, false, false);
+        assert_eq!(l_exits.returned, 0);
+        assert_eq!(jit_c, t0_c, "limit={limit}");
+        assert_eq!(jit_lf, t0_lf, "limit={limit}");
+        assert!(matches!(t0_l, Err(InterpreterError::InstructionLimitExceeded { .. })));
+        assert!(matches!(jit_l, Err(InterpreterError::InstructionLimitExceeded { .. })));
+    }
+
+    // 5. READ_ONLY ThinRef & wrong TypeId bail out before native execution.
+    let (ro_res, ro_fields, ro_exits, _) = run_step(JitPolicy::AllowNative, 1.5, 10, true, 5, 0, true, false);
+    assert_eq!(ro_exits, Default::default());
+    assert!(ro_res.is_err());
+    assert_eq!(
+        ro_fields,
+        vec![Value::from_f64(1.5).to_bits(), Value::from_i64(10).to_bits(), Value::from_bool(true).to_bits()]
+    );
+
+    let (_, _, wt_exits, _) = run_step(JitPolicy::AllowNative, 1.5, 10, true, 5, 0, false, true);
+    assert_eq!(wt_exits, Default::default());
+
+    // 6. Static negative controls:
+    // (a) SetF on immutable &Particle rejected.
+    let mut m_immut = module.clone();
+    let s_im = m_immut.bytecode.len() as u32;
+    let body_im = vec![
+        I::LoadF { dst: Reg(1), value: 3.0 },
+        I::SetF { obj: Reg(0), field_idx: 0, value: Reg(1) },
+        I::Ret { value: Reg(1) },
+    ];
+    let l_im = encode_instructions_with_fixup(&body_im, &mut m_immut.bytecode) as u32;
+    let bad_fid = FunctionId(m_immut.functions.len() as u32);
+    let mut d_im = FunctionDescriptor::new(m_immut.intern_string("bad_immut_setf"));
+    d_im.id = bad_fid;
+    d_im.params.push(ParamDescriptor {
+        name: m_immut.intern_string("p"),
+        type_ref: TypeRef::Reference {
+            inner: Box::new(TypeRef::Concrete(particle_tid)),
+            mutability: Mutability::Immutable,
+            tier: CbgrTier::Tier0,
+        },
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d_im.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d_im.register_count = 2;
+    d_im.bytecode_offset = s_im;
+    d_im.bytecode_length = l_im;
+    m_immut.add_function(d_im);
+    m_immut.typed_facts = TypedExecutionFacts::derive_for_module(&m_immut);
+    assert!(matches!(
+        verify_scalar_region(&m_immut, bad_fid, &m_immut.typed_facts),
+        Err(JitRejectReason::UnsupportedInstruction { .. })
+    ));
+
+    // (b) &unsafe Particle (CbgrTier::Tier2) rejected at parameter classification.
+    let mut m_unsafe = module.clone();
+    let s_un = m_unsafe.bytecode.len() as u32;
+    let body_un = vec![
+        I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+        I::Ret { value: Reg(1) },
+    ];
+    let l_un = encode_instructions_with_fixup(&body_un, &mut m_unsafe.bytecode) as u32;
+    let un_fid = FunctionId(m_unsafe.functions.len() as u32);
+    let mut d_un = FunctionDescriptor::new(m_unsafe.intern_string("bad_unsafe_ref"));
+    d_un.id = un_fid;
+    d_un.params.push(ParamDescriptor {
+        name: m_unsafe.intern_string("p"),
+        type_ref: TypeRef::Reference {
+            inner: Box::new(TypeRef::Concrete(particle_tid)),
+            mutability: Mutability::Immutable,
+            tier: CbgrTier::Tier2,
+        },
+        type_name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+    });
+    d_un.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    d_un.register_count = 2;
+    d_un.bytecode_offset = s_un;
+    d_un.bytecode_length = l_un;
+    m_unsafe.add_function(d_un);
+    m_unsafe.typed_facts = TypedExecutionFacts::derive_for_module(&m_unsafe);
+    assert!(matches!(
+        verify_scalar_region(&m_unsafe, un_fid, &m_unsafe.typed_facts),
+        Err(JitRejectReason::UnsupportedValueRep { .. })
+    ));
+}

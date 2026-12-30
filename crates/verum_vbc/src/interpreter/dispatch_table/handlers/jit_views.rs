@@ -1,0 +1,222 @@
+//! Live CBGR and heap-layout validation for baseline JIT borrowed views (T6607):
+//! - `&List<T>` / `&mut List<T>` (delegates to `list_storage::resolve_live_list_view`)
+//! - `&[T; N]` / `&mut [T; N]` (live `TypeId::ARRAY` object, exact `N * 8` payload)
+//! - `&Record` / `&mut Record` (live record object, exact `field_count * 8` payload)
+//! - Derived `RecordFieldArray` (nested `[T; N]` or `List<T>` field read from a
+//!   validated record parameter).
+//!
+//! Every view fails closed to `None` (lossless Tier-0 fallback) on stale
+//! generations, epoch mismatches, missing READ/WRITE capabilities, active
+//! projections, packed storage, wrong type IDs, or active autodiff tapes.
+
+use super::super::super::heap;
+use super::super::super::state::InterpreterState;
+use super::{cbgr_helpers, list_storage};
+use crate::instruction::Reg;
+use crate::jit::verify::{VerifiedArrayViewParam, ViewKind};
+use crate::jit::JitArrayView;
+use crate::types::TypeId;
+use crate::value::{Capabilities, Value};
+
+fn autodiff_active(state: &InterpreterState) -> bool {
+    state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+}
+
+fn resolve_live_fixed_array_object(
+    state: &InterpreterState,
+    value: Value,
+    expected_len: u64,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    if !value.is_regular_ptr() || value.is_nil() {
+        return None;
+    }
+    let owner = value.as_ptr::<heap::ObjectHeader>();
+    if owner.is_null() || !state.heap.contains(owner) {
+        return None;
+    }
+    if state.heap.projection_len(value).ok()?.is_some() {
+        return None;
+    }
+    let required_bytes = usize::try_from(expected_len)
+        .ok()?
+        .checked_mul(std::mem::size_of::<Value>())?;
+    // SAFETY: exact heap membership verified above.
+    let header = unsafe { &*owner };
+    if header.type_id != TypeId::ARRAY
+        || !header.is_valid()
+        || header
+            .flags
+            .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
+        || (header.size as usize) != required_bytes
+        || (header.capabilities & Capabilities::READ) == 0
+    {
+        return None;
+    }
+    if writable && (header.capabilities & Capabilities::WRITE) == 0 {
+        return None;
+    }
+    let bv = state.heap.backing_view(owner.cast::<u8>());
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.payload_size != Some(required_bytes)
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    if writable
+        && (state.heap.has_projections(owner as usize)
+            || state.source_heap_slots.contains_key(&(owner as usize)))
+    {
+        return None;
+    }
+    Some((bv.data.cast::<u64>(), expected_len))
+}
+
+fn resolve_live_fixed_array_view(
+    state: &InterpreterState,
+    receiver: Value,
+    expected_len: u64,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    if autodiff_active(state) {
+        return None;
+    }
+    let place = cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
+    if !place.capabilities.has(Capabilities::READ) {
+        return None;
+    }
+    if writable {
+        place.require_write().ok()?;
+    }
+    resolve_live_fixed_array_object(state, place.value, expected_len, writable)
+}
+
+fn resolve_live_record_view(
+    state: &InterpreterState,
+    receiver: Value,
+    expected_type: TypeId,
+    field_count: u16,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    if autodiff_active(state) {
+        return None;
+    }
+    let place = cbgr_helpers::resolve_receiver_place(state, receiver)
+        .ok()?
+        .into_record(state)
+        .ok()?;
+    if !place.capabilities.has(Capabilities::READ) {
+        return None;
+    }
+    if writable {
+        place.require_write().ok()?;
+    }
+    if state.heap.projection_len(place.value).ok()?.is_some() {
+        return None;
+    }
+    if !place.value.is_regular_ptr() || place.value.is_nil() {
+        return None;
+    }
+    let owner = place.value.as_ptr::<heap::ObjectHeader>();
+    if owner.is_null() || !state.heap.contains(owner) {
+        return None;
+    }
+    let required_bytes = usize::from(field_count).checked_mul(std::mem::size_of::<Value>())?;
+    // SAFETY: exact heap membership verified above.
+    let header = unsafe { &*owner };
+    if header.type_id != expected_type
+        || !header.is_valid()
+        || header
+            .flags
+            .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
+        || (header.size as usize) != required_bytes
+        || (header.capabilities & Capabilities::READ) == 0
+    {
+        return None;
+    }
+    if writable && (header.capabilities & Capabilities::WRITE) == 0 {
+        return None;
+    }
+    let bv = state.heap.backing_view(owner.cast::<u8>());
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.payload_size != Some(required_bytes)
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    if writable
+        && (state.heap.has_projections(owner as usize)
+            || state.source_heap_slots.contains_key(&(owner as usize)))
+    {
+        return None;
+    }
+    Some((bv.data.cast::<u64>(), u64::from(field_count)))
+}
+
+/// Populate `out_views[0..view_params.len()]` with live CBGR-validated base
+/// pointers and element counts. Parent `Record` views always precede derived
+/// `RecordFieldArray` entries in `view_params`.
+pub(crate) fn resolve_live_view_table(
+    state: &InterpreterState,
+    reg_base: u32,
+    view_params: &[VerifiedArrayViewParam],
+    out_views: &mut [JitArrayView],
+) -> bool {
+    for vp in view_params {
+        let slot = usize::from(vp.view_idx);
+        if slot >= out_views.len() {
+            return false;
+        }
+        let resolved = match vp.kind {
+            ViewKind::List { .. } => {
+                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                list_storage::resolve_live_list_view(state, val, vp.writable)
+            }
+            ViewKind::FixedArray { length, .. } => {
+                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                resolve_live_fixed_array_view(state, val, length, vp.writable)
+            }
+            ViewKind::Record {
+                type_id,
+                field_count,
+            } => {
+                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                resolve_live_record_view(state, val, type_id, field_count, vp.writable)
+            }
+            ViewKind::RecordFieldArray {
+                owner_view_idx,
+                field_idx,
+                fixed_len,
+                ..
+            } => {
+                let parent_slot = usize::from(owner_view_idx);
+                if parent_slot >= slot {
+                    return false;
+                }
+                let parent = out_views[parent_slot];
+                if parent.data.is_null() || u64::from(field_idx) >= parent.len {
+                    return false;
+                }
+                // SAFETY: parent record view was validated live with `parent.len` Value slots.
+                let field_val = unsafe {
+                    parent
+                        .data
+                        .cast::<Value>()
+                        .add(usize::from(field_idx))
+                        .read_unaligned()
+                };
+                match fixed_len {
+                    Some(n) => resolve_live_fixed_array_object(state, field_val, n, vp.writable),
+                    None => list_storage::resolve_live_list_view(state, field_val, vp.writable),
+                }
+            }
+        };
+        let Some((data, len)) = resolved else {
+            return false;
+        };
+        out_views[slot] = JitArrayView { data, len };
+    }
+    true
+}

@@ -27,25 +27,50 @@ pub const MAX_JIT_REGISTERS: u16 = 256;
 /// Maximum instructions admitted in a single baseline scalar region.
 pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
 
-/// Maximum borrowed `&List<Float>` / `&mut List<Float>` / `&List<Int>` /
-/// `&mut List<Int>` parameters admitted into one baseline JIT region.
+/// Maximum borrowed container/record views (including derived record-field
+/// array views) admitted into one baseline JIT region.
 pub const MAX_JIT_VIEWS: usize = 8;
 
-/// Element representation of a declaration-verified borrowed `List<T>` view.
+/// Maximum fields in a concrete record view (fits AArch64 scaled imm12).
+const MAX_RECORD_VIEW_FIELDS: usize = 256;
+
+/// Element representation of a declaration-verified borrowed array/list view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrayElemKind {
     Float,
     Int,
 }
 
-/// One declaration-verified borrowed `List<T>` parameter passed to the JIT.
+/// Concrete storage kind of a declaration-verified borrowed view passed to or
+/// derived inside the baseline JIT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    /// Borrowed `&List<T>` or `&mut List<T>`.
+    List { elem: ArrayElemKind },
+    /// Borrowed `&[T; N]` or `&mut [T; N]`.
+    FixedArray { elem: ArrayElemKind, length: u64 },
+    /// Borrowed `&Record` or `&mut Record` (concrete non-generic record).
+    Record { type_id: TypeId, field_count: u16 },
+    /// Derived array/list view loaded via `GetF` from a validated `Record` view
+    /// at `(owner_view_idx, field_idx)`. Parent `Record` always precedes child
+    /// entries in `VerifiedScalarRegion::view_params`.
+    RecordFieldArray {
+        owner_view_idx: u8,
+        field_idx: u16,
+        elem: ArrayElemKind,
+        fixed_len: Option<u64>,
+    },
+}
+
+/// One declaration-verified borrowed view (parameter or derived record field)
+/// resolved into the runtime `JitArrayView` table (`0..MAX_JIT_VIEWS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedArrayViewParam {
-    /// Parameter register index in `[0..param_count)`.
+    /// Owning parameter register index in `[0..param_count)`.
     pub param_idx: u16,
     /// Compact slot index in the runtime `JitArrayView` table (`0..MAX_JIT_VIEWS`).
     pub view_idx: u8,
-    pub elem: ArrayElemKind,
+    pub kind: ViewKind,
     pub writable: bool,
 }
 
@@ -103,6 +128,9 @@ pub struct VerifiedInstruction {
     pub deopt_to_tier0: bool,
     /// Verified direct pure-scalar native callee for `Instruction::Call`.
     pub native_callee: Option<VerifiedNativeCall>,
+    /// Verified field kind for `Instruction::GetF` / `Instruction::SetF`
+    /// (`Float`, `Int`, `Bool`, or derived `ArrayView`).
+    pub resolved_field_kind: Option<ScalarSlotKind>,
     /// Flow-sensitive per-register scalar slot kinds verified on entry to `pc`.
     pub in_slot_kinds: List<ScalarSlotKind>,
 }
@@ -120,12 +148,23 @@ pub enum ScalarSlotKind {
     Float,
     Bool,
     Unit,
-    /// Declaration-verified borrowed `&List<T>` / `&mut List<T>` parameter
-    /// (or an exact `Mov` alias of one).
+    /// Declaration-verified borrowed `&List<T>` / `&[T; N]` parameter, a
+    /// derived record-field array/list (`source_field = Some((owner_view_idx, field_idx))`),
+    /// or an exact `Mov` alias of one.
     ArrayView {
         view_idx: u8,
         param_idx: u16,
+        source_field: Option<(u8, u16)>,
         elem: ArrayElemKind,
+        writable: bool,
+    },
+    /// Declaration-verified borrowed `&Record` / `&mut Record` parameter
+    /// (or an exact `Mov` alias of one).
+    RecordView {
+        view_idx: u8,
+        param_idx: u16,
+        type_id: TypeId,
+        field_count: u16,
         writable: bool,
     },
 }
@@ -148,10 +187,10 @@ impl ScalarSlotKind {
         matches!(self, Self::Int | Self::Float | Self::Bool | Self::Unit)
     }
 
-    /// True iff this slot holds a scalar or verified `ArrayView` suitable for `Mov`.
+    /// True iff this slot holds a scalar or verified view suitable for `Mov`.
     #[inline]
     pub fn is_movable(self) -> bool {
-        self.is_live_value() || matches!(self, Self::ArrayView { .. })
+        self.is_live_value() || matches!(self, Self::ArrayView { .. } | Self::RecordView { .. })
     }
 }
 
@@ -354,13 +393,56 @@ fn classify_list_inner(module: &VbcModule, ty: &TypeRef) -> Option<ArrayElemKind
     }
 }
 
-/// Declaration-owned classifier for borrowed `&List<Float>`, `&mut List<Float>`,
-/// `&List<Int>`, and `&mut List<Int>` parameters. Rejects `&unsafe` raw-pointer
+fn classify_fixed_array_inner(ty: &TypeRef) -> Option<(ArrayElemKind, u64)> {
+    let TypeRef::Array { element, length } = ty else {
+        return None;
+    };
+    let elem = match element.as_ref() {
+        TypeRef::Concrete(id) if *id == TypeId::FLOAT => ArrayElemKind::Float,
+        TypeRef::Concrete(id) if *id == TypeId::INT => ArrayElemKind::Int,
+        _ => return None,
+    };
+    Some((elem, *length))
+}
+
+fn classify_record_inner(module: &VbcModule, ty: &TypeRef) -> Option<(TypeId, u16)> {
+    use crate::types::TypeKind;
+
+    let TypeRef::Concrete(type_id) = ty else {
+        return None;
+    };
+    let td = module.get_type(*type_id)?;
+    if td.kind != TypeKind::Record
+        || !td.type_params.is_empty()
+        || td.fields.is_empty()
+        || td.fields.len() > MAX_RECORD_VIEW_FIELDS
+    {
+        return None;
+    }
+    let field_count = u16::try_from(td.fields.len()).ok()?;
+    Some((*type_id, field_count))
+}
+
+fn classify_view_inner(module: &VbcModule, ty: &TypeRef) -> Option<ViewKind> {
+    if let Some(elem) = classify_list_inner(module, ty) {
+        return Some(ViewKind::List { elem });
+    }
+    if let Some((elem, length)) = classify_fixed_array_inner(ty) {
+        return Some(ViewKind::FixedArray { elem, length });
+    }
+    if let Some((type_id, field_count)) = classify_record_inner(module, ty) {
+        return Some(ViewKind::Record {
+            type_id,
+            field_count,
+        });
+    }
+    None
+}
+
+/// Declaration-owned classifier for borrowed `&List<T>`, `&[T; N]`, and
+/// `&Record` (shared or `&mut`) parameters. Rejects `&unsafe` raw-pointer
 /// tiers and requires `OwnershipFact::Borrowed`.
-fn classify_list_view_type(
-    module: &VbcModule,
-    ty: &TypeRef,
-) -> Option<(ArrayElemKind, bool)> {
+fn classify_view_ref_type(module: &VbcModule, ty: &TypeRef) -> Option<(ViewKind, bool)> {
     use crate::types::{CbgrTier, Mutability};
 
     let TypeRef::Reference {
@@ -374,12 +456,12 @@ fn classify_list_view_type(
     if matches!(tier, CbgrTier::Tier2) {
         return None;
     }
-    let elem = classify_list_inner(module, inner.as_ref())?;
+    let kind = classify_view_inner(module, inner.as_ref())?;
     let writable = matches!(mutability, Mutability::Mutable);
-    Some((elem, writable))
+    Some((kind, writable))
 }
 
-fn classify_list_view_param(
+fn classify_view_param(
     module: &VbcModule,
     desc: &crate::module::FunctionDescriptor,
     param_idx: usize,
@@ -392,31 +474,74 @@ fn classify_list_view_param(
         return None;
     }
     let abi_ty = &desc.params.get(param_idx)?.type_ref;
-    let (elem, writable) = if let Some(sem_params) = &desc.semantic_params
+    let (kind, writable) = if let Some(sem_params) = &desc.semantic_params
         && let Some(Some(sem_ty)) = sem_params.get(param_idx)
     {
-        // Real VBC codegen records the ref-preserving `&List<T>` / `&mut List<T>`
-        // in `semantic_params` while stripping the outer `&` in `params[i].type_ref`
+        // Real VBC codegen records the ref-preserving `&T` / `&mut T` in
+        // `semantic_params` while stripping the outer `&` in `params[i].type_ref`
         // (`preserve_refs = false`). Require `semantic_params` to supply the
-        // exact borrowed reference and verify `abi_ty` agrees on the same `List<T>`.
-        let (sem_elem, sem_writable) = classify_list_view_type(module, sem_ty)?;
-        let abi_agrees = match classify_list_view_type(module, abi_ty) {
-            Some((abi_elem, abi_writable)) => abi_elem == sem_elem && abi_writable == sem_writable,
-            None => classify_list_inner(module, abi_ty) == Some(sem_elem),
+        // exact borrowed reference and verify `abi_ty` agrees on the same target.
+        let (sem_kind, sem_writable) = classify_view_ref_type(module, sem_ty)?;
+        let abi_agrees = match classify_view_ref_type(module, abi_ty) {
+            Some((abi_kind, abi_writable)) => abi_kind == sem_kind && abi_writable == sem_writable,
+            None => {
+                classify_view_inner(module, abi_ty) == Some(sem_kind)
+                    || (matches!(sem_kind, ViewKind::FixedArray { .. })
+                        && matches!(abi_ty, TypeRef::Concrete(id) if *id == TypeId::ARRAY))
+            }
         };
         if !abi_agrees {
             return None;
         }
-        (sem_elem, sem_writable)
+        (sem_kind, sem_writable)
     } else {
-        classify_list_view_type(module, abi_ty)?
+        classify_view_ref_type(module, abi_ty)?
     };
     Some(VerifiedArrayViewParam {
         param_idx: u16::try_from(param_idx).ok()?,
         view_idx,
-        elem,
+        kind,
         writable,
     })
+}
+
+enum RecordFieldKind {
+    Scalar(ScalarSlotKind),
+    FixedArray(ArrayElemKind, u64),
+    List(ArrayElemKind),
+}
+
+fn classify_record_field(
+    module: &VbcModule,
+    type_id: TypeId,
+    field_idx: u16,
+) -> Option<RecordFieldKind> {
+    let td = module.get_type(type_id)?;
+    let field = td.fields.get(usize::from(field_idx))?;
+    let declared = field.declaration_type.as_ref().unwrap_or(&field.type_ref);
+    if matches!(declared, TypeRef::Reference { .. }) {
+        return None;
+    }
+    match declared {
+        TypeRef::Concrete(id) if *id == TypeId::FLOAT => {
+            Some(RecordFieldKind::Scalar(ScalarSlotKind::Float))
+        }
+        TypeRef::Concrete(id) if *id == TypeId::INT => {
+            Some(RecordFieldKind::Scalar(ScalarSlotKind::Int))
+        }
+        TypeRef::Concrete(id) if *id == TypeId::BOOL => {
+            Some(RecordFieldKind::Scalar(ScalarSlotKind::Bool))
+        }
+        _ => {
+            if let Some((elem, len)) = classify_fixed_array_inner(declared) {
+                Some(RecordFieldKind::FixedArray(elem, len))
+            } else if let Some(elem) = classify_list_inner(module, declared) {
+                Some(RecordFieldKind::List(elem))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Verify that `func_id` in `module` satisfies every precondition of the
@@ -497,7 +622,7 @@ pub fn verify_scalar_region_with_callees(
         }
         if view_params.len() < MAX_JIT_VIEWS
             && let Some(vp) =
-                classify_list_view_param(module, desc, idx, fact, view_params.len() as u8)
+                classify_view_param(module, desc, idx, fact, view_params.len() as u8)
         {
             view_params.push(vp);
             continue;
@@ -650,7 +775,9 @@ pub fn verify_scalar_region_with_callees(
             }
             Instruction::Not { dst, src }
             | Instruction::CvtIF { dst, src }
-            | Instruction::CvtBI { dst, src } => {
+            | Instruction::CvtBI { dst, src }
+            | Instruction::CvtToF { dst, src }
+            | Instruction::CvtToI { dst, src } => {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
             }
@@ -758,6 +885,14 @@ pub fn verify_scalar_region_with_callees(
             Instruction::SetE { arr, idx, value } if has_views => {
                 check_reg(pc, *arr)?;
                 check_reg(pc, *idx)?;
+                check_reg(pc, *value)?;
+            }
+            Instruction::GetF { dst, obj, .. } if has_views => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *obj)?;
+            }
+            Instruction::SetF { obj, value, .. } if has_views => {
+                check_reg(pc, *obj)?;
                 check_reg(pc, *value)?;
             }
             Instruction::Call {
@@ -880,6 +1015,7 @@ pub fn verify_scalar_region_with_callees(
             const_bits,
             deopt_to_tier0,
             native_callee,
+            resolved_field_kind: None,
             in_slot_kinds: List::new(),
         });
     }
@@ -944,30 +1080,45 @@ pub fn verify_scalar_region_with_callees(
         for vp in view_params.iter() {
             let p = usize::from(vp.param_idx);
             if p < n_regs {
-                states[0][p] = ScalarSlotKind::ArrayView {
-                    view_idx: vp.view_idx,
-                    param_idx: vp.param_idx,
-                    elem: vp.elem,
-                    writable: vp.writable,
+                states[0][p] = match vp.kind {
+                    ViewKind::List { elem } | ViewKind::FixedArray { elem, .. } => {
+                        ScalarSlotKind::ArrayView {
+                            view_idx: vp.view_idx,
+                            param_idx: vp.param_idx,
+                            source_field: None,
+                            elem,
+                            writable: vp.writable,
+                        }
+                    }
+                    ViewKind::Record {
+                        type_id,
+                        field_count,
+                    } => ScalarSlotKind::RecordView {
+                        view_idx: vp.view_idx,
+                        param_idx: vp.param_idx,
+                        type_id,
+                        field_count,
+                        writable: vp.writable,
+                    },
+                    ViewKind::RecordFieldArray { .. } => unreachable!("derived views added in pass 3"),
                 };
             }
         }
         visited[0] = true;
     }
 
-    let is_pinned_view_param = |r: crate::instruction::Reg| -> bool {
-        view_params.iter().any(|vp| vp.param_idx == r.0)
-    };
+    let pinned_param_views: List<u16> = view_params.iter().map(|vp| vp.param_idx).collect();
     let check_not_view_param = |pc: u32, r: crate::instruction::Reg| -> Result<(), JitRejectReason> {
-        if is_pinned_view_param(r) {
+        if pinned_param_views.contains(&r.0) {
             Err(JitRejectReason::UnsupportedInstruction {
                 pc,
-                detail: format!("cannot overwrite borrowed ArrayView parameter r{}", r.0).into(),
+                detail: format!("cannot overwrite borrowed view parameter r{}", r.0).into(),
             })
         } else {
             Ok(())
         }
     };
+    let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = vec![None; n_instr];
 
     let mut worklist: Vec<usize> = if n_instr > 0 { vec![0] } else { Vec::new() };
     let mut in_worklist: Vec<bool> = vec![false; n_instr];
@@ -1077,6 +1228,203 @@ pub fn verify_scalar_region_with_callees(
                 };
                 require_read(pc, &out, *value, expected_val)?;
             }
+            Instruction::GetF {
+                dst,
+                obj,
+                field_idx,
+            } => {
+                check_not_view_param(pc, *dst)?;
+                let ScalarSlotKind::RecordView {
+                    view_idx: owner_view_idx,
+                    param_idx: owner_param_idx,
+                    type_id,
+                    field_count,
+                    writable,
+                } = out[usize::from(obj.0)]
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("GetF requires verified RecordView in r{}", obj.0).into(),
+                    });
+                };
+                if *field_idx >= u32::from(field_count) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "GetF field_idx {field_idx} out of bounds for record ({field_count} fields)"
+                        )
+                        .into(),
+                    });
+                }
+                let field_slot = *field_idx as u16;
+                let Some(fk) = classify_record_field(module, type_id, field_slot) else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "GetF unsupported field #{field_idx} on record TypeId({})",
+                            type_id.0
+                        )
+                        .into(),
+                    });
+                };
+                let dst_kind = match fk {
+                    RecordFieldKind::Scalar(sk) => sk,
+                    RecordFieldKind::FixedArray(elem, len) => {
+                        let derived_idx = if let Some(existing) = view_params.iter().find(|vp| {
+                            vp.writable == writable
+                                && vp.kind
+                                    == ViewKind::RecordFieldArray {
+                                        owner_view_idx,
+                                        field_idx: field_slot,
+                                        elem,
+                                        fixed_len: Some(len),
+                                    }
+                        }) {
+                            existing.view_idx
+                        } else {
+                            if view_params.len() >= MAX_JIT_VIEWS {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "derived record-field views exceed limit {MAX_JIT_VIEWS}"
+                                    )
+                                    .into(),
+                                });
+                            }
+                            let next_idx = view_params.len() as u8;
+                            view_params.push(VerifiedArrayViewParam {
+                                param_idx: owner_param_idx,
+                                view_idx: next_idx,
+                                kind: ViewKind::RecordFieldArray {
+                                    owner_view_idx,
+                                    field_idx: field_slot,
+                                    elem,
+                                    fixed_len: Some(len),
+                                },
+                                writable,
+                            });
+                            next_idx
+                        };
+                        ScalarSlotKind::ArrayView {
+                            view_idx: derived_idx,
+                            param_idx: owner_param_idx,
+                            source_field: Some((owner_view_idx, field_slot)),
+                            elem,
+                            writable,
+                        }
+                    }
+                    RecordFieldKind::List(elem) => {
+                        let derived_idx = if let Some(existing) = view_params.iter().find(|vp| {
+                            vp.writable == writable
+                                && vp.kind
+                                    == ViewKind::RecordFieldArray {
+                                        owner_view_idx,
+                                        field_idx: field_slot,
+                                        elem,
+                                        fixed_len: None,
+                                    }
+                        }) {
+                            existing.view_idx
+                        } else {
+                            if view_params.len() >= MAX_JIT_VIEWS {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "derived record-field views exceed limit {MAX_JIT_VIEWS}"
+                                    )
+                                    .into(),
+                                });
+                            }
+                            let next_idx = view_params.len() as u8;
+                            view_params.push(VerifiedArrayViewParam {
+                                param_idx: owner_param_idx,
+                                view_idx: next_idx,
+                                kind: ViewKind::RecordFieldArray {
+                                    owner_view_idx,
+                                    field_idx: field_slot,
+                                    elem,
+                                    fixed_len: None,
+                                },
+                                writable,
+                            });
+                            next_idx
+                        };
+                        ScalarSlotKind::ArrayView {
+                            view_idx: derived_idx,
+                            param_idx: owner_param_idx,
+                            source_field: Some((owner_view_idx, field_slot)),
+                            elem,
+                            writable,
+                        }
+                    }
+                };
+                if let Some(prev) = resolved_field_kinds[idx]
+                    && prev != dst_kind
+                {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "GetF resolved conflicting field kinds across CFG paths".into(),
+                    });
+                }
+                resolved_field_kinds[idx] = Some(dst_kind);
+                out[usize::from(dst.0)] = dst_kind;
+            }
+            Instruction::SetF {
+                obj,
+                field_idx,
+                value,
+            } => {
+                let ScalarSlotKind::RecordView {
+                    type_id,
+                    field_count,
+                    writable,
+                    ..
+                } = out[usize::from(obj.0)]
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("SetF requires verified writable RecordView in r{}", obj.0)
+                            .into(),
+                    });
+                };
+                if !writable {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("SetF rejected on immutable RecordView r{}", obj.0).into(),
+                    });
+                }
+                if *field_idx >= u32::from(field_count) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "SetF field_idx {field_idx} out of bounds for record ({field_count} fields)"
+                        )
+                        .into(),
+                    });
+                }
+                let field_slot = *field_idx as u16;
+                let Some(RecordFieldKind::Scalar(sk)) =
+                    classify_record_field(module, type_id, field_slot)
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "SetF only supports scalar Float/Int/Bool fields (field #{field_idx})"
+                        )
+                        .into(),
+                    });
+                };
+                require_read(pc, &out, *value, sk)?;
+                if let Some(prev) = resolved_field_kinds[idx]
+                    && prev != sk
+                {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "SetF resolved conflicting field kinds across CFG paths".into(),
+                    });
+                }
+                resolved_field_kinds[idx] = Some(sk);
+            }
             Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
                 check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
@@ -1119,6 +1467,34 @@ pub fn verify_scalar_region_with_callees(
             Instruction::CvtFI { dst, src, .. } => {
                 check_not_view_param(pc, *dst)?;
                 require_read(pc, &out, *src, ScalarSlotKind::Float)?;
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::CvtToF { dst, src } => {
+                check_not_view_param(pc, *dst)?;
+                let sk = out[usize::from(src.0)];
+                if !matches!(
+                    sk,
+                    ScalarSlotKind::Int | ScalarSlotKind::Float | ScalarSlotKind::Bool
+                ) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("CvtToF from non-numeric slot r{}: {:?}", src.0, sk).into(),
+                    });
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::CvtToI { dst, src } => {
+                check_not_view_param(pc, *dst)?;
+                let sk = out[usize::from(src.0)];
+                if !matches!(
+                    sk,
+                    ScalarSlotKind::Int | ScalarSlotKind::Float | ScalarSlotKind::Bool
+                ) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("CvtToI from non-numeric slot r{}: {:?}", src.0, sk).into(),
+                    });
+                }
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::BinaryI { dst, a, b, .. } => {
@@ -1252,6 +1628,7 @@ pub fn verify_scalar_region_with_callees(
     let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
     for (idx, item) in instructions.iter_mut().enumerate() {
         item.in_slot_kinds = states[idx].clone();
+        item.resolved_field_kind = resolved_field_kinds[idx];
         if visited[idx] {
             for r in 0..n_regs {
                 summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);

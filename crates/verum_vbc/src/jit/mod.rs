@@ -761,7 +761,9 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     match kind {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
-        ScalarSlotKind::Unit | ScalarSlotKind::ArrayView { .. } => Ok(Value::unit()),
+        ScalarSlotKind::Unit
+        | ScalarSlotKind::ArrayView { .. }
+        | ScalarSlotKind::RecordView { .. } => Ok(Value::unit()),
         ScalarSlotKind::Int | ScalarSlotKind::Unknown | ScalarSlotKind::Dead => {
             Ok(Value::try_from_i64(raw)?)
         }
@@ -816,24 +818,24 @@ pub(crate) fn try_execute_live_frame(
         }
 
         // Unbox live argument registers according to verified `TypedExecutionFacts`
-        // and validate borrowed `List<T>` views into inline stack buffers.
+        // and validate borrowed List/FixedArray/Record/derived views into inline stack buffers.
         let param_reps = entry.param_reps();
         let view_params = entry.view_params();
         let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
-        for vp in view_params.iter() {
-            let val = state.registers.get(reg_base, Reg(vp.param_idx));
-            let Some((data, len)) = crate::interpreter::dispatch_table::handlers::list_storage::resolve_live_list_view(
-                state,
-                val,
-                vp.writable,
-            ) else {
-                return Ok(LiveJitStep::Skipped);
-            };
-            stack_views[usize::from(vp.view_idx)] = JitArrayView { data, len };
+        if !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table(
+            state,
+            reg_base,
+            view_params,
+            &mut stack_views,
+        ) {
+            return Ok(LiveJitStep::Skipped);
         }
         let active_views = &stack_views[..view_params.len()];
         let is_view_param = |p_idx: usize| -> bool {
-            view_params.iter().any(|vp| usize::from(vp.param_idx) == p_idx)
+            view_params.iter().any(|vp| {
+                !matches!(vp.kind, verify::ViewKind::RecordFieldArray { .. })
+                    && usize::from(vp.param_idx) == p_idx
+            })
         };
 
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
@@ -937,6 +939,7 @@ pub(crate) fn try_execute_live_frame(
                     frame_reg_count,
                     &regs,
                     entry.slot_kinds_at_pc(vbc_pc),
+                    active_views,
                 )?;
                 state.call_stack.set_pc(vbc_pc);
                 Ok(LiveJitStep::Deopted)
@@ -965,12 +968,37 @@ fn materialize_live_regs(
     frame_reg_count: u16,
     regs: &[i64],
     slot_kinds: &[ScalarSlotKind],
+    active_views: &[JitArrayView],
 ) -> InterpreterResult<()> {
     for (i, &raw) in regs.iter().enumerate().take(usize::from(frame_reg_count)) {
         let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
-        if let ScalarSlotKind::ArrayView { param_idx, .. } = kind {
-            // Parameter register itself is never overwritten; restore any `Mov`
-            // alias register from the live original parameter `Value`.
+        if let ScalarSlotKind::ArrayView {
+            param_idx,
+            source_field,
+            ..
+        } = kind
+        {
+            if let Some((owner_view_idx, field_idx)) = source_field {
+                // Restore the exact live field Value read by `GetF` on deopt so
+                // Tier-0 resumes with the identical field object in register `i`.
+                let parent = active_views[usize::from(owner_view_idx)];
+                debug_assert!(!parent.data.is_null() && u64::from(field_idx) < parent.len);
+                // SAFETY: `parent` was validated live for `parent.len` Value slots at entry.
+                let field_val = unsafe {
+                    parent
+                        .data
+                        .cast::<Value>()
+                        .add(usize::from(field_idx))
+                        .read_unaligned()
+                };
+                state.registers.set(reg_base, Reg(i as u16), field_val);
+            } else if i != usize::from(param_idx) {
+                let orig = state.registers.get(reg_base, Reg(param_idx));
+                state.registers.set(reg_base, Reg(i as u16), orig);
+            }
+            continue;
+        }
+        if let ScalarSlotKind::RecordView { param_idx, .. } = kind {
             if i != usize::from(param_idx) {
                 let orig = state.registers.get(reg_base, Reg(param_idx));
                 state.registers.set(reg_base, Reg(i as u16), orig);

@@ -90,6 +90,7 @@ const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 const COND_HS: u32 = 0x2; // C == 1 (unsigned >=; single-branch bounds check)
 const COND_MI: u32 = 0x4; // N == 1 (IEEE-754 ordered < after FCMP)
+const COND_HI: u32 = 0x8; // C == 1 && Z == 0 (unsigned >)
 const COND_LS: u32 = 0x9; // C == 0 || Z == 1 (IEEE-754 ordered <= after FCMP)
 const COND_GE: u32 = 0xA;
 const COND_LT: u32 = 0xB;
@@ -1176,6 +1177,64 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 }
                 asm.emit_str_x(rd, regs_reg, dst.0);
             }
+            Instruction::CvtToF { dst, src } => {
+                let sk = item.in_slot_kinds[usize::from(src.0)];
+                match sk {
+                    ScalarSlotKind::Int => {
+                        let rs = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                        cache.invalidate(dst.0);
+                        asm.emit_scvtf_dx(D0, rs);
+                        asm.emit_str_d(D0, regs_reg, dst.0);
+                    }
+                    ScalarSlotKind::Bool => {
+                        let rs = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                        asm.emit_cmp_zero(rs);
+                        asm.emit_cset_x(X11, COND_NE);
+                        cache.invalidate(dst.0);
+                        asm.emit_scvtf_dx(D0, X11);
+                        asm.emit_str_d(D0, regs_reg, dst.0);
+                    }
+                    ScalarSlotKind::Float => {
+                        cache.invalidate(dst.0);
+                        asm.emit_ldr_x(X10, regs_reg, src.0);
+                        asm.emit_str_x(X10, regs_reg, dst.0);
+                    }
+                    _ => unreachable!("verified CvtToF requires Int/Bool/Float"),
+                }
+            }
+            Instruction::CvtToI { dst, src } => {
+                let sk = item.in_slot_kinds[usize::from(src.0)];
+                match sk {
+                    ScalarSlotKind::Int => {
+                        if dst != src {
+                            let rs = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                            let cval = cache.known_const.get(usize::from(src.0)).copied().flatten();
+                            let rd = cache.alloc_dst(dst.0, rs, 31);
+                            if rd != rs {
+                                asm.emit_mov_reg(rd, rs);
+                            }
+                            asm.emit_str_x(rd, regs_reg, dst.0);
+                            if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
+                                *c = cval;
+                            }
+                        }
+                    }
+                    ScalarSlotKind::Bool => {
+                        let rs = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                        let rd = cache.alloc_dst(dst.0, rs, 31);
+                        asm.emit_cmp_zero(rs);
+                        asm.emit_cset_x(rd, COND_NE);
+                        asm.emit_str_x(rd, regs_reg, dst.0);
+                    }
+                    ScalarSlotKind::Float => {
+                        asm.emit_ldr_d(D0, regs_reg, src.0);
+                        let rd = cache.alloc_dst(dst.0, 31, 31);
+                        asm.emit_fcvtzs_xd(rd, D0);
+                        asm.emit_str_x(rd, regs_reg, dst.0);
+                    }
+                    _ => unreachable!("verified CvtToI requires Int/Bool/Float"),
+                }
+            }
             Instruction::LoadTrue { dst } => {
                 let rd = cache.alloc_dst(dst.0, 31, 31);
                 asm.emit_movz_x(rd, 1, 0);
@@ -1474,6 +1533,142 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                         asm.emit_ldr_x(X12, X24, u16::from(view_idx) * 2);
                         asm.emit_str_x_reg_scaled3(X11, X12, ridx);
                     }
+                }
+            }
+            Instruction::GetF {
+                dst,
+                obj,
+                field_idx,
+            } => {
+                let ScalarSlotKind::RecordView { view_idx, .. } =
+                    item.in_slot_kinds[usize::from(obj.0)]
+                else {
+                    unreachable!("verified GetF requires RecordView");
+                };
+                let field_slot = u16::try_from(*field_idx).expect("verified field_idx fits u16");
+                match item.resolved_field_kind {
+                    Some(ScalarSlotKind::ArrayView { .. }) => {
+                        // Derived record-field array view is resolved once at
+                        // frame entry into `views[derived_idx]`. No runtime load
+                        // needed; clear any stale cached scalar in `dst`.
+                        cache.invalidate(dst.0);
+                    }
+                    Some(ScalarSlotKind::Float) => {
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_ldr_x(X11, X10, field_slot);
+                        asm.emit_movz_x(X9, 0x7FF8, 3);
+                        asm.emit_and_x(X12, X11, X9);
+                        asm.emit_cmp_x(X12, X9);
+                        let nan_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: nan_idx,
+                            branch_kind: PatchKind::BCond(COND_EQ),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        cache.invalidate(dst.0);
+                        asm.emit_str_x(X11, regs_reg, dst.0);
+                    }
+                    Some(ScalarSlotKind::Int) => {
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_ldr_x(X11, X10, field_slot);
+                        asm.emit_lsr_48(X12, X11);
+                        asm.emit_movz_x(X9, 0x7FF9, 0);
+                        asm.emit_cmp_x(X12, X9);
+                        let tag_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: tag_idx,
+                            branch_kind: PatchKind::BCond(COND_NE),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        let rd = cache.alloc_dst(dst.0, 31, 31);
+                        asm.emit_sbfx_48(rd, X11);
+                        asm.emit_str_x(rd, regs_reg, dst.0);
+                    }
+                    Some(ScalarSlotKind::Bool) => {
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_ldr_x(X11, X10, field_slot);
+                        asm.emit_movz_x(X9, 0x7FFA, 3);
+                        asm.emit_eor_x(X12, X11, X9);
+                        asm.emit_movz_x(X9, 1, 0);
+                        asm.emit_cmp_x(X12, X9);
+                        let tag_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: tag_idx,
+                            branch_kind: PatchKind::BCond(COND_HI),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        let rd = cache.alloc_dst(dst.0, 31, 31);
+                        asm.emit_mov_reg(rd, X12);
+                        asm.emit_str_x(rd, regs_reg, dst.0);
+                    }
+                    other => unreachable!("verified GetF unexpected field kind: {other:?}"),
+                }
+            }
+            Instruction::SetF {
+                obj,
+                field_idx,
+                value: val,
+            } => {
+                let ScalarSlotKind::RecordView {
+                    view_idx,
+                    writable: true,
+                    ..
+                } = item.in_slot_kinds[usize::from(obj.0)]
+                else {
+                    unreachable!("verified SetF requires writable RecordView");
+                };
+                let field_slot = u16::try_from(*field_idx).expect("verified field_idx fits u16");
+                match item.resolved_field_kind {
+                    Some(ScalarSlotKind::Float) => {
+                        asm.emit_ldr_x(X11, regs_reg, val.0);
+                        asm.emit_movz_x(X9, 0x7FF8, 3);
+                        asm.emit_and_x(X12, X11, X9);
+                        asm.emit_cmp_x(X12, X9);
+                        let nan_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: nan_idx,
+                            branch_kind: PatchKind::BCond(COND_EQ),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_str_x(X11, X10, field_slot);
+                    }
+                    Some(ScalarSlotKind::Int) => {
+                        let rval = cache.read_int(&mut asm, regs_reg, val.0, X11);
+                        asm.emit_sbfx_48(X9, rval);
+                        asm.emit_cmp_x(X9, rval);
+                        let box_idx = asm.pos();
+                        asm.emit(0);
+                        deopt_stubs.push(DeoptStub {
+                            branch_word_index: box_idx,
+                            branch_kind: PatchKind::BCond(COND_NE),
+                            status: STATUS_DEOPT_TO_TIER0,
+                            vbc_pc: item.pc,
+                        });
+                        asm.emit_ubfx_48(X12, rval);
+                        asm.emit_movz_x(X9, 0x7FF9, 3);
+                        asm.emit_orr_x(X11, X12, X9);
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_str_x(X11, X10, field_slot);
+                    }
+                    Some(ScalarSlotKind::Bool) => {
+                        let rval = cache.read_int(&mut asm, regs_reg, val.0, X11);
+                        asm.emit_cmp_zero(rval);
+                        asm.emit_cset_x(X12, COND_NE);
+                        asm.emit_movz_x(X9, 0x7FFA, 3);
+                        asm.emit_orr_x(X11, X12, X9);
+                        asm.emit_ldr_x(X10, X24, u16::from(view_idx) * 2);
+                        asm.emit_str_x(X11, X10, field_slot);
+                    }
+                    other => unreachable!("verified SetF unexpected field kind: {other:?}"),
                 }
             }
             Instruction::Jmp { .. } => {

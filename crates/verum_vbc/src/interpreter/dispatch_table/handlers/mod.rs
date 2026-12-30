@@ -201,6 +201,7 @@ mod byte_span;
 pub(super) mod ffi_extended;
 // Family gateways (T0852) — honest homes for the ex-FfiExtended squatters.
 pub(super) mod mem_extended;
+pub(crate) mod jit_views;
 pub(crate) mod list_storage;
 mod deque_storage;
 mod map_probe;
