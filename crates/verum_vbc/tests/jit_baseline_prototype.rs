@@ -2470,6 +2470,94 @@ fn density7_scale_re(d: &mut Density7, alpha: Float) -> Float {
     assert!(ro_sf_res.is_err());
     let orig_bits: Vec<u64> = re_vals.iter().map(|v| v.to_bits()).collect();
     assert_eq!(ro_sf_after, orig_bits);
+
+    // 5. Real Verum `main()` allocating `Density7 { re: [0.0; 49], im: [0.0; 49] }`
+    // (lowered via `NewList` + `ListPush`) and passing `&mut d` / `&d` via
+    // `RefLocal` / `Ref` must enter native JIT on BOTH calls and match Tier-0.
+    let e2e_src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn density7_purity(d: &Density7) -> Float {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        let r = d.re[i];
+        let im = d.im[i];
+        sum = sum + r * r + im * im;
+        i += 1;
+    }
+    sum
+}
+
+fn density7_scale_re(d: &mut Density7, alpha: Float) -> Float {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while i < 49 {
+        let v = d.re[i] * alpha;
+        d.re[i] = v;
+        acc = acc + v;
+        i += 1;
+    }
+    acc
+}
+
+fn run_e2e() -> Float {
+    let mut d = Density7 {
+        re: [0.5; 49],
+        im: [-0.25; 49],
+    };
+    let s1 = density7_scale_re(&mut d, 2.0);
+    let s2 = density7_purity(&d);
+    s1 + s2
+}
+"#;
+    let e2e_ast = FastParser::new()
+        .parse_module_str(e2e_src, verum_ast::FileId::new(2))
+        .expect("parse e2e Density7");
+    let mut e2e_cg = VbcCodegen::with_config(CodegenConfig::new("density7_e2e").with_validation());
+    let mut e2e_mod = e2e_cg.compile_module(&e2e_ast).expect("compile e2e Density7");
+    e2e_mod.typed_facts = TypedExecutionFacts::derive_for_module(&e2e_mod);
+    let run_e2e_id = e2e_mod
+        .find_function_by_name("density7_e2e.run_e2e")
+        .or_else(|| e2e_mod.find_function_by_name("run_e2e"))
+        .expect("find run_e2e");
+    let e2e_vex = serialize_interpreter_cache(&mut e2e_mod)
+        .expect("serialize e2e VEX1")
+        .to_vec();
+
+    let run_e2e = |policy: JitPolicy| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.timeout_ms = 0;
+        cfg.max_instructions = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&e2e_vex).expect("decode e2e");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate e2e");
+        let out = vm.execute_function(run_e2e_id).unwrap().as_f64().to_bits();
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (out, exits)
+    };
+    let (jit_e2e, e2e_exits) = run_e2e(JitPolicy::AllowNative);
+    let (t0_e2e, _) = run_e2e(JitPolicy::Disabled);
+    assert_eq!(jit_e2e, t0_e2e);
+    if NATIVE_LIST_HOST {
+        assert_eq!(
+            e2e_exits,
+            verum_vbc::jit::LiveFrameExits {
+                returned: 2,
+                deoptimized: 0,
+            },
+            "both density7_scale_re(&mut d, ..) and density7_purity(&d) on [val; 49] repeat-literal backing must return natively"
+        );
+    }
 }
 
 #[cfg(feature = "codegen")]

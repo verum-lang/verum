@@ -30,6 +30,13 @@ fn resolve_live_fixed_array_object(
     expected_len: u64,
     writable: bool,
 ) -> Option<(*mut u64, u64)> {
+    // VBC codegen lowers `[val; N]` repeat literals via `NewList` + `ListPush`
+    // (`TypeId::LIST`) and explicit array allocations via `NewArray` (`TypeId::ARRAY`).
+    // Accept both canonical managed carriers once exact length (`== expected_len`)
+    // and full CBGR read/write/unprojected invariants hold.
+    if let Some((data, len)) = list_storage::resolve_live_list_view(state, value, writable) {
+        return (len == expected_len).then_some((data, len));
+    }
     if !value.is_regular_ptr() || value.is_nil() {
         return None;
     }
