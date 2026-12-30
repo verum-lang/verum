@@ -715,5 +715,83 @@ fn structural_digest_covers_every_cell_and_distinguishes_query_and_manifest() {
     );
 }
 
+#[test]
+fn t6832_no_unconsumed_input_on_either_side_of_admission() {
+    use verum_proof::transition_table::{Difference, Failure as TableError};
+
+    let (left, right) = fixture();
+    let tables = model(&left, &right);
+    let review = reviewed(true, true);
+    let candidate = proposal(true, true);
+    let approval = request(&review, tables);
+    admit(approval, request(&candidate, tables)).unwrap();
+
+    for side in [0, 1] {
+        let rows = tables[side].rows;
+        // Preserve cardinality. Both affected cells are explicit absences
+        // off the observed path, yet one key is duplicated and one omitted.
+        let mut replaced: Box<[_]> = rows.into();
+        replaced[19] = replaced[18];
+        let mut same_size = tables;
+        same_size[side].rows = &replaced;
+        let err = admit(approval, request(&candidate, same_size)).unwrap_err();
+        let Failure::Tables(TableError::Rows(diff)) = err else {
+            panic!("expected physical row witnesses");
+        };
+        assert_eq!(diff[side].missing_from_submission, Some(19));
+        assert_eq!(diff[side].extra_in_submission, Some(19));
+        assert_eq!(diff[side].submitted.duplicate, Some([18, 19]));
+        assert_eq!(diff[1 - side], Difference::default());
+
+        // A malformed review can agree with the submission. Inserting the
+        // same extra key on both sides of that comparison leaves no diff.
+        // It sorts strictly after every state, at physical input offset 0.
+        let mut extended = [rows[19]; 21];
+        extended[1..].copy_from_slice(rows);
+        extended[0].before = "zz-outside";
+        let mut trailing = tables;
+        trailing[side].rows = &extended;
+        assert_eq!(
+            admit(request(&review, trailing), request(&candidate, trailing)).unwrap_err(),
+            Failure::Tables(TableError::OutsideDomain { side, row: 0 }),
+        );
+
+        // Delete each cell from both copies, including every explicit Absent.
+        // Report domain indices, independent of the physical row order.
+        for omitted in 0..rows.len() {
+            let mut shortened: Box<[_]> = rows.into();
+            shortened.swap(omitted, 19);
+            let mut incomplete = tables;
+            incomplete[side].rows = &shortened[..19];
+            assert_eq!(
+                admit(
+                    request(&review, incomplete),
+                    request(&candidate, incomplete)
+                )
+                .unwrap_err(),
+                Failure::Tables(TableError::MissingDefinition {
+                    side,
+                    state: omitted / X.len(),
+                    input: omitted % X.len(),
+                }),
+            );
+        }
+    }
+
+    // A redundant but well-formed clause with a fresh label must not be
+    // ignored even if all observed conclusions and path steps remain valid.
+    let mut additional = proposal(true, true);
+    let mut extra = additional.clauses[0].clone();
+    extra.label = "extra_initial".into();
+    additional.clauses = additional.clauses.iter().cloned().chain([extra]).collect();
+    assert_eq!(
+        refused(&review, &additional),
+        Failure::Mismatch {
+            site: Site::Clauses,
+            argument: None
+        },
+    );
+}
+
 #[path = "intent/ground.rs"]
 mod ground;

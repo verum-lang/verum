@@ -249,3 +249,64 @@ fn successful_release_needs_a_held_predecessor_even_when_the_expiry_is_zero() {
         Some("type_mismatch"),
     );
 }
+
+// T6831. At a projected vacant state, O,F,L,T can all hold while H fails.
+// This tests one model of the weakened background, not core minimality,
+// source correspondence, eligibility of an operation, or a TTL upper bound.
+#[test]
+fn retained_expiry_allows_a_reduced_renewal_that_the_tag_refutes() {
+    use crate::{Release::Retain, path, succ};
+
+    let one = || succ(zero());
+    let two = || succ(one());
+    let ttl = || live(Clock::Before, zero(), two()); // T instantiated at 0 < 2
+    let ground = || {
+        let owner = T::id_ty(nat(), zero(), zero());
+        let fence = T::id_ty(nat(), one(), one());
+        let clock = live(Clock::Before, zero(), one());
+        T::sigma(owner, T::sigma(fence, T::sigma(clock, ttl())))
+    };
+    // Independently require a history of vacant(1), the four positive
+    // premises and a refutation of the five-premise guard at that state.
+    let tail = || T::sigma(ground(), T::pi(T::sigma(empty(), ground()), empty()));
+    let pins = reviewed();
+    for (release, pin, error) in [
+        (Retain, pins.retained_violation, None),
+        (Reset, pins.reset_violation, Some("type_mismatch")),
+    ] {
+        let T::Sigma(reached, _) = pin else {
+            panic!("expected indexed history")
+        };
+        let approved = T::sigma(*reached, tail());
+        let state_at_release = || vacant(one());
+        let root = T::sigma(T::app(history(release), state_at_release()), tail());
+        // Specialize both existing guard families, in the exact telescope
+        // order. Conversion must recover the concrete types pinned above.
+        let trace = || path(release, one());
+        let at = |predicate| {
+            let body = T::lam(T::universe(0), predicate);
+            let args = (0..5).fold(body, |b, _| T::lam(nat(), b));
+            let family = T::lam(state(), T::lam(T::app(history(release), v(0)), args));
+            [
+                state_at_release(),
+                trace(),
+                zero(),
+                zero(),
+                one(),
+                zero(),
+                one(),
+                ttl(),
+            ]
+            .into_iter()
+            .fold(family, T::app)
+        };
+        let strict = T::pair(zero(), T::refl(one()));
+        let positive = T::pair(one(), T::refl(two()));
+        let matches = T::pair(T::refl(one()), T::pair(strict, positive));
+        let row = T::pair(T::refl(zero()), matches);
+        let establish = T::app(T::lam(at(reduced(Use::Renew, 0)), v(0)), row);
+        let deny = T::lam(at(original(Use::Renew, 0)), T::fst(v(0)));
+        let witness = T::pair(trace(), T::pair(establish, deny));
+        check(&approved, root, witness, error);
+    }
+}

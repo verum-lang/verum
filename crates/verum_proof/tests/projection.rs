@@ -186,6 +186,30 @@ fn no_projection_is_distinct_from_an_invalid_context_or_budget() {
     assert_eq!(huge.statement(), Err(ProjectionError::TooLarge));
 }
 
+// The supervised checker may return a logical verdict only once the
+// requested process limits have actually been installed.
+#[cfg(feature = "process")]
+fn check_worker(report: &admission::Report, expected: ReplayOutcome) {
+    assert!(report.is_consistent(), "{report:?}");
+    let receipt = report.worker.as_ref().expect("supervised replay");
+    #[cfg(unix)]
+    {
+        assert!(receipt.installed.is_some());
+        assert_eq!(report.outcome, expected, "{report:?}");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+        assert!(receipt.installed.is_none());
+        assert_eq!(report.outcome, ReplayOutcome::Inconclusive);
+        let d = report.diagnostic.as_ref().unwrap();
+        assert_eq!(
+            (d.stage.as_str(), d.code.as_str()),
+            ("process", "sandbox_unavailable")
+        );
+    }
+}
+
 #[cfg(feature = "process")]
 #[test]
 fn only_the_reviewed_root_reaches_the_supervised_kernel() {
@@ -200,10 +224,8 @@ fn only_the_reviewed_root_reaches_the_supervised_kernel() {
     let mut policy = ReplayLimits::default();
     policy.admission.max_bytes = bytes.len();
     let ok = p.replay_supervised(worker, &bytes, policy).unwrap();
-    assert_eq!(ok.outcome, ReplayOutcome::Accepted, "{ok:?}");
-    let receipt = ok.worker.unwrap();
-    assert_eq!(receipt.requested, policy);
-    assert!(receipt.installed.is_some());
+    check_worker(&ok, ReplayOutcome::Accepted);
+    assert_eq!(ok.worker.unwrap().requested, policy);
 
     let other = Projection {
         denied: (0, 3),
@@ -218,8 +240,7 @@ fn only_the_reviewed_root_reaches_the_supervised_kernel() {
 
     *leaf(&mut j.certificate.term) = T::var(0);
     let wrong = p.replay_supervised(worker, &encode(&j), policy).unwrap();
-    assert_eq!(wrong.outcome, ReplayOutcome::Rejected);
-    assert!(wrong.worker.unwrap().installed.is_some());
+    check_worker(&wrong, ReplayOutcome::Rejected);
 
     policy.admission.max_bytes -= 1;
     let exhausted = p.replay_supervised(&absent, &bytes, policy).unwrap();
@@ -296,13 +317,141 @@ fn argument_domain_result_type_and_statement_have_distinct_rejections() {
         #[cfg(feature = "process")]
         {
             let worker = std::path::Path::new(env!("CARGO_BIN_EXE_verum-proof"));
-            let report = p.replay_supervised(worker, &bytes, Default::default()).unwrap();
-            exact(&report);
+            let report = p
+                .replay_supervised(worker, &bytes, Default::default())
+                .unwrap();
             if stage == "statement" {
+                exact(&report);
                 assert!(report.worker.is_none());
             } else {
-                assert!(report.worker.unwrap().installed.is_some());
+                check_worker(&report, ReplayOutcome::Rejected);
+                #[cfg(unix)]
+                exact(&report);
             }
         }
+    }
+}
+
+// A dependent application, not an encoding of any particular source theorem.
+// S, M : S -> U, s t : S, F : U, k : M(s) -> F, x y : M(s), z : M(t).
+#[test]
+fn t6830_indexed_argument_and_exact_evidence_have_separate_checks() {
+    use verum_proof::proof_checker::{Certificate, CheckError};
+    use verum_proof::proof_checker_nbe;
+
+    let v = T::var;
+    let app = T::app;
+    let domains = [
+        T::universe(0),
+        T::pi(v(0), T::universe(0)),
+        v(1),
+        v(2),
+        T::universe(0),
+        T::pi(app(v(3), v(2)), v(1)),
+        app(v(4), v(3)),
+        app(v(5), v(4)),
+        app(v(6), v(4)),
+    ];
+    // z=0, y=1, x=2, k=3, F=4, t=5, s=6, M=7, S=8.
+    let close = |result: T| {
+        domains
+            .iter()
+            .rev()
+            .fold(result, |r, d| T::pi(d.clone(), r))
+    };
+    let root = close(v(4));
+    let ms = app(v(7), v(6));
+    let mt = app(v(7), v(5));
+    let claim = |body: T, statement: &T| Judgment {
+        profile: admission::PROFILE.into(),
+        statement: statement.clone(),
+        certificate: Certificate {
+            term: domains.iter().rev().fold(body, |r, d| T::lam(d.clone(), r)),
+            claimed_type: statement.clone(),
+            metadata: Default::default(),
+        },
+    };
+
+    // The approved witness selects x. A different valid witness selects y.
+    let first = claim(app(v(3), v(2)), &root);
+    let pinned = encode(&first);
+    let other = claim(app(v(3), v(1)), &root);
+    let bytes = encode(&other);
+    assert_eq!(other.statement, first.statement);
+    assert_eq!(
+        other.certificate.claimed_type,
+        first.certificate.claimed_type
+    );
+    assert_ne!(other.certificate.term, first.certificate.term);
+    assert_ne!(bytes, pinned);
+    for input in [&pinned, &bytes] {
+        let report = admission::replay(input);
+        assert!(report.is_consistent() && report.accepted);
+        assert_eq!(report.checker, admission::checker_identity());
+    }
+
+    // Compare the actual kernel types independently: admission stops at the
+    // first failure, so a substitution verdict alone says nothing about NbE.
+    for (bad, expected_error, code) in [
+        (
+            claim(app(v(3), v(0)), &root),
+            CheckError::DomainMismatch {
+                expected: ms.clone(),
+                actual: mt,
+            },
+            "domain_mismatch",
+        ),
+        (
+            claim(v(2), &root),
+            CheckError::TypeMismatch {
+                expected: v(4),
+                actual: ms.clone(),
+            },
+            "type_mismatch",
+        ),
+    ] {
+        assert_eq!(bad.statement, root);
+        assert_ne!(encode(&bad), pinned);
+        assert_eq!(bad.certificate.verify().unwrap_err(), expected_error);
+        assert_eq!(
+            proof_checker_nbe::verify_certificate(&bad.certificate).unwrap_err(),
+            expected_error,
+        );
+        let report = admission::replay(&encode(&bad));
+        assert!(report.is_consistent() && !report.accepted);
+        assert_eq!(report.outcome, ReplayOutcome::Rejected);
+        let d = report.diagnostic.unwrap();
+        assert_eq!((d.stage.as_str(), d.code.as_str()), ("substitution", code));
+    }
+
+    // x does prove M(s), a different judgment. Keep both layers distinct.
+    let changed = claim(v(2), &close(ms));
+    assert_ne!(changed.statement, root);
+    let new_bytes = encode(&changed);
+    assert!(admission::replay(&new_bytes).accepted);
+    let mut split = changed;
+    split.statement = root.clone();
+    let mismatch = admission::replay(&encode(&split));
+    assert_eq!(mismatch.outcome, ReplayOutcome::Rejected);
+    let d = mismatch.diagnostic.unwrap();
+    assert_eq!(
+        (d.stage.as_str(), d.code.as_str()),
+        ("statement", "statement_mismatch")
+    );
+
+    #[cfg(feature = "process")]
+    {
+        use verum_proof::projection::replay_supervised_at;
+        let worker = std::path::Path::new(env!("CARGO_BIN_EXE_verum-proof"));
+        let valid = replay_supervised_at(&root, worker, &bytes, Default::default());
+        check_worker(&valid, ReplayOutcome::Accepted);
+        let refused = replay_supervised_at(&root, worker, &new_bytes, Default::default());
+        assert_eq!(refused.outcome, ReplayOutcome::Rejected);
+        assert!(refused.worker.is_none());
+        let d = refused.diagnostic.unwrap();
+        assert_eq!(
+            (d.stage.as_str(), d.code.as_str()),
+            ("statement", "projection_mismatch")
+        );
     }
 }
