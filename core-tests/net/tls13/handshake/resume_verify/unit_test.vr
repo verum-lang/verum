@@ -1,0 +1,22 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/resume_verify/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.resume_verify`: freshness
+// window default constant and `ResumeVerifyError` variant discrimination.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.handshake.resume_verify.{
+    DEFAULT_FRESHNESS_WINDOW_MS, ResumeVerifyError,
+};
+
+@test
+fn test_resume_verify_constants_and_errors() {
+    assert_eq(DEFAULT_FRESHNESS_WINDOW_MS, 10_000_u64);
+    let e1 = ResumeVerifyError.NoAcceptableIdentity;
+    let e2 = ResumeVerifyError.BinderMismatch;
+    let e3 = ResumeVerifyError.TicketExpired;
+    assert(e1 is ResumeVerifyError.NoAcceptableIdentity);
+    assert(e2 is ResumeVerifyError.BinderMismatch);
+    assert(e3 is ResumeVerifyError.TicketExpired);
+}

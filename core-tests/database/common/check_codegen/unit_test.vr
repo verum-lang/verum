@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/database/common/check_codegen/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.check_codegen`: compilation of
+// Verum refinement predicates (`int_range`, `positive`, `not_empty`, `one_of_text`,
+// `or_null`, `all`, `any`, `not_`) into SQL CHECK clauses across adapters.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.error.AdapterId;
+mount core.database.common.check_codegen.{
+    int_range, positive, not_empty, one_of_text, or_null, all,
+    to_check_sql, to_check_sql_for_column,
+};
+
+@test
+fn test_refinement_to_sql_check_codegen() {
+    let p_age = int_range(0, 150);
+    let sql_pg = to_check_sql(&p_age, &"age".to_text(), AdapterId.AdPostgres).unwrap();
+    assert(sql_pg.contains("age"));
+    assert(sql_pg.contains("0"));
+    assert(sql_pg.contains("150"));
+
+    let p_role = one_of_text(["admin".to_text(), "user".to_text()]);
+    let sql_role = to_check_sql(&p_role, &"role".to_text(), AdapterId.AdSqlite).unwrap();
+    assert(sql_role.contains("admin"));
+    assert(sql_role.contains("user"));
+
+    let p_opt = or_null(positive());
+    let sql_nullable = to_check_sql_for_column(&p_opt, &"score".to_text(), true, AdapterId.AdPostgres).unwrap();
+    let sql_not_null = to_check_sql_for_column(&p_opt, &"score".to_text(), false, AdapterId.AdPostgres).unwrap();
+    assert(sql_nullable.contains("IS NULL"));
+    assert(!sql_not_null.contains("IS NULL"));
+
+    let p_combo = all([not_empty()]);
+    let sql_name = to_check_sql(&p_combo, &"name".to_text(), AdapterId.AdMysql).unwrap();
+    assert(sql_name.contains("name"));
+}

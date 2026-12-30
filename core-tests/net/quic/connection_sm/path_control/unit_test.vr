@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/net/quic/connection_sm/path_control/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.connection_sm.path_control`: RFC 9000
+// `on_path_challenge` echoing the 8-byte challenge into a `PathResponse` frame.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.frame.QuicFrame;
+mount core.net.quic.connection_sm.path_control.on_path_challenge;
+
+@test
+fn test_path_challenge_emits_matching_path_response() {
+    let challenge: [Byte; 8] = [
+        0x10_u8, 0x20_u8, 0x30_u8, 0x40_u8,
+        0x50_u8, 0x60_u8, 0x70_u8, 0x80_u8,
+    ];
+    let frame = on_path_challenge(&challenge);
+    match frame {
+        QuicFrame.PathResponse(echo) => {
+            assert_eq(echo[0], 0x10_u8);
+            assert_eq(echo[7], 0x80_u8);
+        }
+        _ => panic("expected QuicFrame.PathResponse"),
+    }
+}

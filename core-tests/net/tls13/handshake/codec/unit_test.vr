@@ -1,0 +1,38 @@
+// =============================================================================
+// core-tests/net/tls13/handshake/codec/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.handshake.codec`: big-endian integer
+// encoders (`put_u8`/`put_u16`/`put_u24`/`put_u32`/`put_bytes`) and
+// `Tls13HandshakeReader` bounds-checked decoding round-trips.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.handshake.codec.{
+    put_u8, put_u16, put_u24, put_u32, put_bytes,
+    Tls13HandshakeReader,
+};
+
+@test
+fn test_tls13_codec_encode_decode_roundtrip_and_eof() {
+    let mut wire: List<Byte> = [];
+    put_u8(&mut wire, 0x16_u8);
+    put_u16(&mut wire, 0x0303_u16);
+    put_u24(&mut wire, 0x010203_u32);
+    put_u32(&mut wire, 0xdeadbeef_u32);
+    let payload: [Byte; 3] = [0xaa_u8, 0xbb_u8, 0xcc_u8];
+    put_bytes(&mut wire, &payload[..]);
+
+    let mut r = Tls13HandshakeReader.new(wire.as_slice());
+    assert_eq(r.remaining(), 13);
+    assert(!r.is_at_end());
+    assert_eq(r.take_u8().unwrap(), 0x16_u8);
+    assert_eq(r.take_u16().unwrap(), 0x0303_u16);
+    assert_eq(r.take_u24().unwrap(), 0x010203_u32);
+    assert_eq(r.take_u32().unwrap(), 0xdeadbeef_u32);
+    let rest = r.take_bytes(3).unwrap();
+    assert_eq(rest.len(), 3);
+    assert_eq(rest[0], 0xaa_u8);
+    assert_eq(rest[2], 0xcc_u8);
+    assert(r.is_at_end());
+    assert(r.take_u8().is_err());
+}

@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/database/common/pool_supervisor/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.pool_supervisor`:
+// `HealthCheckConfig`, restart constants, supervisor child specs, and
+// `VegasSizerState` adaptive latency-based resizing.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.pool.AdaptiveSizerConfig;
+mount core.database.common.pool_supervisor.{
+    POOL_MAX_RESTARTS, POOL_SHUTDOWN_TIMEOUT_MS, VEGAS_ALPHA, VEGAS_BETA,
+    HealthCheckConfig, HealthCheckerMetrics, VegasSizerState, SizerMetrics,
+    pool_child_spec, health_checker_child_spec, adaptive_sizer_child_spec,
+};
+
+@test
+fn test_pool_supervisor_configs_specs_and_vegas_sizer() {
+    assert_eq(POOL_MAX_RESTARTS, 10);
+    assert_eq(POOL_SHUTDOWN_TIMEOUT_MS, 10_000);
+    assert_eq(VEGAS_ALPHA, 3);
+    assert_eq(VEGAS_BETA, 6);
+
+    let hc = HealthCheckConfig.default()
+        .with_period_ms(15_000)
+        .with_ping_timeout_ms(2_000);
+    let agg = HealthCheckConfig.aggressive();
+    let hm = HealthCheckerMetrics.empty();
+    let _ = (hc, agg, hm);
+
+    let s1 = pool_child_spec("pg-main".to_text());
+    let s2 = health_checker_child_spec(&"pg-main".to_text());
+    let s3 = adaptive_sizer_child_spec(&"pg-main".to_text());
+    let _ = (s1, s2, s3);
+
+    let mut sizer = VegasSizerState.new(AdaptiveSizerConfig.default(4));
+    assert_eq(sizer.sample_count(), 0);
+    sizer.record_acquire_latency(5);
+    sizer.record_acquire_latency(8);
+    assert_eq(sizer.sample_count(), 2);
+    assert_eq(sizer.min_rtt_ms(), 5);
+    let limit = sizer.tick();
+    assert(limit > 0);
+    let metrics = SizerMetrics.from_state(&sizer);
+    let _ = metrics;
+    sizer.decay();
+}

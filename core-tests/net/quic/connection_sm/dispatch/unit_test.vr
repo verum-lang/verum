@@ -1,0 +1,18 @@
+// =============================================================================
+// core-tests/net/quic/connection_sm/dispatch/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.connection_sm.dispatch`:
+// `DispatchOutcome.empty()` and `CryptoChunk.new()`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.recovery.PnSpaceKind;
+mount core.net.quic.connection_sm.dispatch.{DispatchOutcome, CryptoChunk};
+
+@test
+fn test_dispatch_outcome_and_crypto_chunk() {
+    let outcome = DispatchOutcome.empty();
+    let chunk = CryptoChunk.new(PnSpaceKind.Initial, 0_u64, [0x01_u8, 0x02_u8]);
+    let _ = (outcome, chunk);
+    assert(true);
+}

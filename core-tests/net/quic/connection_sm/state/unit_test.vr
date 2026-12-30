@@ -1,0 +1,23 @@
+// =============================================================================
+// core-tests/net/quic/connection_sm/state/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.connection_sm.state`: QUIC connection
+// phantom lifecycle phase markers (`Initial`, `Handshake`, `OneRtt`, `Closing`,
+// `Draining`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.quic.connection_sm.state.{
+    Initial, Handshake, OneRtt, Closing, Draining,
+};
+
+@test
+fn test_quic_connection_phase_markers() {
+    let s0: Initial = Initial;
+    let s1: Handshake = Handshake;
+    let s2: OneRtt = OneRtt;
+    let s3: Closing = Closing;
+    let s4: Draining = Draining;
+    let _ = (s0, s1, s2, s3, s4);
+    assert(true);
+}

@@ -1,0 +1,20 @@
+// =============================================================================
+// core-tests/net/quic/transport/abstraction/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.quic.transport.abstraction`:
+// `InboundDatagram` construction/accessors and `EcnCodepoint` variants.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.addr.{Ipv4Addr, SocketAddr, SocketAddrV4};
+mount core.net.quic.transport.abstraction.{InboundDatagram, EcnCodepoint};
+
+@test
+fn test_inbound_datagram_and_ecn_codepoints() {
+    let peer = SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.new(127_u8, 0_u8, 0_u8, 1_u8), 4433_u16));
+    let dgram = InboundDatagram.new([0xc0_u8, 0x00_u8, 0x00_u8, 0x01_u8], peer, EcnCodepoint.Ect0);
+    assert_eq(dgram.bytes().len(), 4);
+    assert_eq(dgram.bytes()[0], 0xc0_u8);
+    assert(dgram.ecn() is EcnCodepoint.Ect0);
+    let _ = dgram.peer_address();
+}

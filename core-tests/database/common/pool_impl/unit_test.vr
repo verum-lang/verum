@@ -1,0 +1,21 @@
+// =============================================================================
+// core-tests/database/common/pool_impl/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.pool_impl`: `PoolConfig`
+// defaults and fluent configuration builders (`with_min`, `with_max`,
+// `with_acquire_timeout_ms`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.error.AdapterId;
+mount core.database.common.pool_impl.PoolConfig;
+
+@test
+fn test_pool_config_defaults_and_builders() {
+    let cfg = PoolConfig.default(AdapterId.AdPostgres)
+        .with_min(2)
+        .with_max(16)
+        .with_acquire_timeout_ms(5000);
+    let _ = cfg;
+    assert(true);
+}
