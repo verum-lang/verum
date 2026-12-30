@@ -1,0 +1,41 @@
+// =============================================================================
+// core-tests/net/h3/qpack/huffman/unit_test.vr — RFC 7541 Appendix B Huffman
+// =============================================================================
+
+mount core.net.h3.qpack.huffman.{
+    encoded_bit_length, encoded_byte_length, encode, decode,
+};
+
+@test
+fn test_qpack_huffman_rfc7541_vector_and_roundtrip() {
+    // RFC 7541 §C.4.1: "www.example.com" -> f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff (12 bytes).
+    let host = b"www.example.com";
+    assert_eq(encoded_byte_length(&host[..]), 12);
+    assert(encoded_bit_length(&host[..]) <= 12 * 8);
+
+    let mut enc: List<Byte> = [];
+    encode(&host[..], &mut enc);
+    assert_eq(enc.len(), 12);
+    assert_eq(enc[0], 0xF1_u8);
+    assert_eq(enc[1], 0xE3_u8);
+    assert_eq(enc[11], 0xFF_u8);
+
+    let dec = decode(enc.as_slice()).unwrap();
+    assert_eq(dec.len(), host.len());
+    let mut i = 0;
+    while i < host.len() {
+        assert_eq(dec[i], host[i]);
+        i = i + 1;
+    }
+
+    // Empty input round-trips to empty output.
+    let empty: [Byte; 0] = [];
+    let mut enc_empty: List<Byte> = [];
+    encode(&empty[..], &mut enc_empty);
+    assert_eq(enc_empty.len(), 0);
+    assert_eq(decode(&empty[..]).unwrap().len(), 0);
+
+    // Invalid padding (non-1 trailing bits) must be rejected per RFC 7541 §5.2.
+    let bad_pad: [Byte; 1] = [0x00_u8];
+    assert(decode(&bad_pad[..]).is_err());
+}

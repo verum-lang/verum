@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/hash/crypto/sha384/unit_test.vr — FIPS 180-4 SHA-384 vectors
+// =============================================================================
+
+mount core.hash.crypto.sha384.{BLOCK_SIZE, OUTPUT_SIZE, Sha384};
+
+@test
+fn test_sha384_fips180_4_abc_and_streaming() {
+    assert_eq(BLOCK_SIZE, 128);
+    assert_eq(OUTPUT_SIZE, 48);
+
+    // SHA-384("abc") = cb00753f 45a35e8b ... 34c825a7
+    let d = Sha384.digest(b"abc");
+    assert_eq(d[0], 0xCB_u8);
+    assert_eq(d[1], 0x00_u8);
+    assert_eq(d[2], 0x75_u8);
+    assert_eq(d[3], 0x3F_u8);
+    assert_eq(d[46], 0x25_u8);
+    assert_eq(d[47], 0xA7_u8);
+
+    let mut h = Sha384.new();
+    h.update(b"a");
+    h.update(b"bc");
+    let d2 = h.finalize();
+    assert_eq(d2[0], d[0]);
+    assert_eq(d2[47], d[47]);
+}

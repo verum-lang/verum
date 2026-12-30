@@ -1,0 +1,32 @@
+// =============================================================================
+// core-tests/net/h3/qpack/encoder/unit_test.vr — RFC 9204 §4.5 field section
+// =============================================================================
+
+mount core.net.h3.qpack.decoder.{QpackHeaderField, decode_field_section};
+mount core.net.h3.qpack.encoder.{encode_field_section};
+
+@test
+fn test_qpack_encoder_static_literal_and_sensitive_roundtrip() {
+    let headers: List<QpackHeaderField> = [
+        QpackHeaderField { name: ":method", value: "GET" },
+        QpackHeaderField { name: ":path", value: "/v1/health" },
+        QpackHeaderField { name: "x-verum-trace", value: "abc-123" },
+        QpackHeaderField { name: "authorization", value: "Bearer secret" },
+    ];
+
+    let wire = encode_field_section(&headers);
+    assert(wire.len() > 2);
+    assert_eq(wire[0], 0_u8); // Required Insert Count = 0
+    assert_eq(wire[1], 0_u8); // Delta Base = 0
+
+    let decoded = decode_field_section(wire.as_slice()).unwrap();
+    assert_eq(decoded.len(), 4);
+    assert_eq(decoded[0].name, ":method");
+    assert_eq(decoded[0].value, "GET");
+    assert_eq(decoded[1].name, ":path");
+    assert_eq(decoded[1].value, "/v1/health");
+    assert_eq(decoded[2].name, "x-verum-trace");
+    assert_eq(decoded[2].value, "abc-123");
+    assert_eq(decoded[3].name, "authorization");
+    assert_eq(decoded[3].value, "Bearer secret");
+}

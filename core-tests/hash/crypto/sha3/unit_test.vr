@@ -1,0 +1,40 @@
+// =============================================================================
+// core-tests/hash/crypto/sha3/unit_test.vr — FIPS 202 SHA3-256 & SHA3-512
+// =============================================================================
+
+mount core.hash.crypto.sha3.{
+    SHA3_256_RATE, SHA3_256_OUTPUT_SIZE, SHA3_512_RATE, SHA3_512_OUTPUT_SIZE,
+    Sha3_256, Sha3_512,
+};
+
+@test
+fn test_sha3_fips202_abc_vectors() {
+    assert_eq(SHA3_256_RATE, 136);
+    assert_eq(SHA3_256_OUTPUT_SIZE, 32);
+    assert_eq(SHA3_512_RATE, 72);
+    assert_eq(SHA3_512_OUTPUT_SIZE, 64);
+
+    // FIPS 202 SHA3-256("abc") = 3a985da7 4fe225b2 ... 431532
+    let d256 = Sha3_256.digest(b"abc");
+    assert_eq(d256[0], 0x3A_u8);
+    assert_eq(d256[1], 0x98_u8);
+    assert_eq(d256[2], 0x5D_u8);
+    assert_eq(d256[3], 0xA7_u8);
+    assert_eq(d256[30], 0x15_u8);
+    assert_eq(d256[31], 0x32_u8);
+
+    // Streaming SHA3-256 matches one-shot digest.
+    let mut h = Sha3_256.new();
+    h.update(b"a");
+    h.update(b"bc");
+    let d256_s = h.finalize();
+    assert_eq(d256_s[0], d256[0]);
+    assert_eq(d256_s[31], d256[31]);
+
+    // FIPS 202 SHA3-512("abc") starts with b751850b...
+    let d512 = Sha3_512.digest(b"abc");
+    assert_eq(d512[0], 0xB7_u8);
+    assert_eq(d512[1], 0x51_u8);
+    assert_eq(d512[2], 0x85_u8);
+    assert_eq(d512[3], 0x0B_u8);
+}

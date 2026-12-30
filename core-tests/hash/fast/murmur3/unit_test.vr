@@ -1,0 +1,24 @@
+// =============================================================================
+// core-tests/hash/fast/murmur3/unit_test.vr — MurmurHash3 32-bit & 128-bit
+// =============================================================================
+
+mount core.hash.fast.murmur3.{murmur3_32, murmur3_128};
+
+@test
+fn test_murmur3_32_and_128_determinism_and_seeds() {
+    let h0 = murmur3_32(&[], 0_u32);
+    assert_eq(h0, 0_u32);
+
+    let a = murmur3_32(b"verum", 0_u32);
+    let b = murmur3_32(b"verum", 0_u32);
+    let c = murmur3_32(b"verum", 12345_u32);
+    assert_eq(a, b);
+    assert(a != c);
+
+    let h128_a = murmur3_128(b"verum-murmur3-128", 0_u64);
+    let h128_b = murmur3_128(b"verum-murmur3-128", 0_u64);
+    let h128_c = murmur3_128(b"verum-murmur3-128", 99_u64);
+    assert_eq(h128_a.low(), h128_b.low());
+    assert_eq(h128_a.high(), h128_b.high());
+    assert(h128_a.low() != h128_c.low() || h128_a.high() != h128_c.high());
+}

@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/tracing/data/unit_test.vr — OpenTelemetry SpanKind & SpanStatus
+// =============================================================================
+
+mount core.tracing.data.{SpanKind, SpanStatusCode, SpanStatus};
+
+@test
+fn test_tracing_data_span_status_and_kinds() {
+    let _k_int = SpanKind.KindInternal;
+    let _k_srv = SpanKind.KindServer;
+    let _k_cli = SpanKind.KindClient;
+    let _k_prod = SpanKind.KindProducer;
+    let _k_cons = SpanKind.KindConsumer;
+
+    let unset = SpanStatus.unset();
+    assert(unset.code() is SpanStatusCode.Unset);
+    assert(unset.description().is_none());
+
+    let ok = SpanStatus.ok();
+    assert(ok.code() is SpanStatusCode.Ok);
+    assert(ok.description().is_none());
+
+    let err = SpanStatus.error("upstream timeout");
+    assert(err.code() is SpanStatusCode.Error);
+    assert_eq(err.description(), Maybe.Some("upstream timeout"));
+}

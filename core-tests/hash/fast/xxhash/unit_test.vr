@@ -1,0 +1,18 @@
+// =============================================================================
+// core-tests/hash/fast/xxhash/unit_test.vr — XXH64 reference vector & streaming
+// =============================================================================
+
+mount core.hash.fast.xxhash.{xxh64, XxHash64};
+
+@test
+fn test_xxh64_reference_vector_and_streaming() {
+    // Official XXH64("", seed=0) = 0xEF46DB3751D8E999.
+    assert_eq(xxh64(&[], 0_u64), 0xEF46DB3751D8E999_u64);
+
+    let one_shot = xxh64(b"The quick brown fox jumps over the lazy dog", 42_u64);
+    let mut streaming = XxHash64.new(42_u64);
+    streaming.update(b"The quick brown fox ");
+    streaming.update(b"jumps over the lazy dog");
+    assert_eq(streaming.finalize(), one_shot);
+    assert(one_shot != xxh64(b"The quick brown fox jumps over the lazy dog", 0_u64));
+}

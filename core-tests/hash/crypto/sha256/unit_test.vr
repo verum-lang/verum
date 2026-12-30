@@ -1,0 +1,32 @@
+// =============================================================================
+// core-tests/hash/crypto/sha256/unit_test.vr — FIPS 180-4 SHA-256 vectors
+// =============================================================================
+
+mount core.hash.crypto.sha256.{BLOCK_SIZE, OUTPUT_SIZE, Sha256};
+
+@test
+fn test_sha256_fips180_4_abc_and_streaming() {
+    assert_eq(BLOCK_SIZE, 64);
+    assert_eq(OUTPUT_SIZE, 32);
+
+    // SHA-256("abc") = ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+    let d = Sha256.digest(b"abc");
+    assert_eq(d[0], 0xBA_u8);
+    assert_eq(d[1], 0x78_u8);
+    assert_eq(d[2], 0x16_u8);
+    assert_eq(d[3], 0xBF_u8);
+    assert_eq(d[30], 0x15_u8);
+    assert_eq(d[31], 0xAD_u8);
+
+    // Streaming update + fork preserves independent branch states.
+    let mut h = Sha256.new();
+    h.update(b"ab");
+    let mut forked = h.fork();
+    h.update(b"c");
+    forked.update(b"d");
+    let d_stream = h.finalize();
+    let d_fork = forked.finalize();
+    assert_eq(d_stream[0], d[0]);
+    assert_eq(d_stream[31], d[31]);
+    assert(d_fork[0] != d[0] || d_fork[1] != d[1]);
+}

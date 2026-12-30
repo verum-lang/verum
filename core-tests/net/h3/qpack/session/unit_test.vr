@@ -1,0 +1,30 @@
+// =============================================================================
+// core-tests/net/h3/qpack/session/unit_test.vr — RFC 9204 stateful QpackSession
+// =============================================================================
+
+mount core.net.h3.qpack.decoder.{QpackHeaderField};
+mount core.net.h3.qpack.session.{QpackSession};
+
+@test
+fn test_qpack_session_encode_decode_roundtrip() {
+    let mut client = QpackSession.new(4096_u64, 4096_u64);
+    let mut server = QpackSession.new(4096_u64, 4096_u64);
+
+    assert(client.set_encoder_capacity(1024_u64).is_ok());
+
+    let headers: List<QpackHeaderField> = [
+        QpackHeaderField { name: ":method", value: "POST" },
+        QpackHeaderField { name: ":scheme", value: "https" },
+        QpackHeaderField { name: "content-type", value: "application/json" },
+    ];
+
+    let encoded = client.encode_field_section(&headers).unwrap();
+    let decoded = server.decode_field_section(encoded.as_slice()).unwrap();
+    assert_eq(decoded.len(), 3);
+    assert_eq(decoded[0].name, ":method");
+    assert_eq(decoded[0].value, "POST");
+    assert_eq(decoded[1].name, ":scheme");
+    assert_eq(decoded[1].value, "https");
+    assert_eq(decoded[2].name, "content-type");
+    assert_eq(decoded[2].value, "application/json");
+}

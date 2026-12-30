@@ -1,0 +1,23 @@
+// =============================================================================
+// core-tests/hash/checksum/crc32c/unit_test.vr — Castagnoli CRC-32C check value
+// =============================================================================
+
+mount core.hash.checksum.crc32c.{
+    CRC32C_POLYNOMIAL, Crc32c, crc32c, crc32c_continue,
+};
+
+@test
+fn test_crc32c_castagnoli_check_value_and_continue() {
+    assert_eq(CRC32C_POLYNOMIAL, 0x82F63B78_u32);
+    // Standard RFC 3720 / Castagnoli CRC-32C check value for ASCII "123456789".
+    assert_eq(crc32c(b"123456789"), 0xE3069283_u32);
+    assert_eq(crc32c(&[]), 0x00000000_u32);
+
+    let part1 = crc32c(b"12345");
+    assert_eq(crc32c_continue(part1, b"6789"), 0xE3069283_u32);
+
+    let mut h = Crc32c.new();
+    h.update(b"123");
+    h.update(b"456789");
+    assert_eq(h.finalize(), 0xE3069283_u32);
+}

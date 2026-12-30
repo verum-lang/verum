@@ -1,0 +1,21 @@
+// =============================================================================
+// core-tests/hash/checksum/crc32/unit_test.vr — IEEE 802.3 CRC-32 check value
+// =============================================================================
+
+mount core.hash.checksum.crc32.{POLY, Crc32, crc32};
+
+@test
+fn test_crc32_ieee_check_value_and_streaming() {
+    assert_eq(POLY, 0xEDB88320_u32);
+    // Standard IEEE 802.3 CRC-32 check value for ASCII "123456789".
+    assert_eq(crc32(b"123456789"), 0xCBF43926_u32);
+    assert_eq(crc32(&[]), 0x00000000_u32);
+
+    // Incremental update must match one-shot digest and peek() must not finalize.
+    let mut h = Crc32.new();
+    h.update(b"1234");
+    let mid = h.peek();
+    h.update(b"56789");
+    assert_eq(h.finalize(), 0xCBF43926_u32);
+    assert(mid != 0xCBF43926_u32);
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/hash/crypto/blake3/unit_test.vr — Official BLAKE3 vectors
+// =============================================================================
+
+mount core.hash.crypto.blake3.{
+    BLOCK_SIZE, CHUNK_SIZE, OUTPUT_SIZE, KEY_LEN,
+    blake3, blake3_keyed, blake3_derive_key,
+};
+
+@test
+fn test_blake3_vectors_keyed_and_kdf() {
+    assert_eq(BLOCK_SIZE, 64);
+    assert_eq(CHUNK_SIZE, 1024);
+    assert_eq(OUTPUT_SIZE, 32);
+    assert_eq(KEY_LEN, 32);
+
+    // Official BLAKE3("") = af1349b9 f5f9a1a6 a0404dea 36dcc949 9bcb25c9 adc112b7 cc9a93ca e41f3262
+    let empty = blake3(&[]);
+    assert_eq(empty[0], 0xAF_u8);
+    assert_eq(empty[1], 0x13_u8);
+    assert_eq(empty[2], 0x49_u8);
+    assert_eq(empty[3], 0xB9_u8);
+    assert_eq(empty[30], 0x32_u8);
+    assert_eq(empty[31], 0x62_u8);
+
+    // Keyed mode and key-derivation mode are domain-separated from plain hashing.
+    let key: [Byte; 32] = [0x42_u8; 32];
+    let keyed = blake3_keyed(&key, b"msg");
+    let plain = blake3(b"msg");
+    assert(keyed[0] != plain[0] || keyed[1] != plain[1]);
+
+    let k1 = blake3_derive_key(&"verum app v1", b"ikm");
+    let k2 = blake3_derive_key(&"verum app v2", b"ikm");
+    assert(k1[0] != k2[0] || k1[1] != k2[1]);
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/hash/crypto/sha512/unit_test.vr — FIPS 180-4 SHA-512 vectors
+// =============================================================================
+
+mount core.hash.crypto.sha512.{BLOCK_SIZE, OUTPUT_SIZE, Sha512};
+
+@test
+fn test_sha512_fips180_4_abc_and_streaming() {
+    assert_eq(BLOCK_SIZE, 128);
+    assert_eq(OUTPUT_SIZE, 64);
+
+    // SHA-512("abc") = ddaf35a1 93617aba ... a54ca49f
+    let d = Sha512.digest(b"abc");
+    assert_eq(d[0], 0xDD_u8);
+    assert_eq(d[1], 0xAF_u8);
+    assert_eq(d[2], 0x35_u8);
+    assert_eq(d[3], 0xA1_u8);
+    assert_eq(d[62], 0xA4_u8);
+    assert_eq(d[63], 0x9F_u8);
+
+    let mut h = Sha512.new();
+    h.update(b"ab");
+    h.update(b"c");
+    let d2 = h.finalize();
+    assert_eq(d2[0], d[0]);
+    assert_eq(d2[63], d[63]);
+}

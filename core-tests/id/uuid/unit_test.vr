@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/id/uuid/unit_test.vr — RFC 9562 UUID v4 / v7 / nil / max / parse
+// =============================================================================
+
+mount core.id.uuid.{Uuid};
+
+@test
+fn test_uuid_v4_v7_nil_max_and_parse_roundtrip() {
+    let nil_u = Uuid.nil();
+    let max_u = Uuid.max();
+    assert(nil_u.is_nil());
+    assert(!nil_u.is_max());
+    assert(max_u.is_max());
+    assert(!max_u.is_nil());
+    assert_eq(nil_u.to_text(), "00000000-0000-0000-0000-000000000000");
+    assert_eq(max_u.to_text(), "ffffffff-ffff-ffff-ffff-ffffffffffff");
+
+    let u4 = Uuid.new_v4();
+    assert_eq(u4.version(), 4);
+    let t4 = u4.to_text();
+    assert_eq(t4.len(), 36);
+    assert_eq(Uuid.parse(&t4).unwrap().to_text(), t4);
+
+    let u7 = Uuid.new_v7();
+    assert_eq(u7.version(), 7);
+    let bytes7 = u7.to_bytes();
+    assert_eq(Uuid.from_bytes(&bytes7).to_text(), u7.to_text());
+
+    // Canonical RFC 9562 parse round-trip and invalid format rejection.
+    let known = "550e8400-e29b-41d4-a716-446655440000";
+    let parsed = Uuid.parse(&known).unwrap();
+    assert_eq(parsed.version(), 4);
+    assert_eq(parsed.to_text(), known);
+    assert(Uuid.parse(&"not-a-uuid").is_err());
+}

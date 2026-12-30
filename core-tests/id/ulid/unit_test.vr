@@ -1,0 +1,39 @@
+// =============================================================================
+// core-tests/id/ulid/unit_test.vr — ULID generation, parsing & lexicographic order
+// =============================================================================
+
+mount core.id.ulid.{Ulid, ULID_ALPHABET};
+
+@test
+fn test_ulid_roundtrip_and_monotonic_order() {
+    assert_eq(ULID_ALPHABET.len(), 32);
+
+    let nil_id = Ulid.nil();
+    assert(nil_id.is_nil());
+    assert_eq(nil_id.timestamp_ms(), 0_u64);
+    assert_eq(nil_id.to_text(), "00000000000000000000000000");
+
+    let rand_a: [Byte; 10] = [0x01_u8; 10];
+    let rand_b: [Byte; 10] = [0x02_u8; 10];
+    let u1 = Ulid.from_parts(1_700_000_000_000_u64, &rand_a);
+    let u2 = Ulid.from_parts(1_700_000_000_001_u64, &rand_b);
+    assert(!u1.is_nil());
+    assert_eq(u1.timestamp_ms(), 1_700_000_000_000_u64);
+
+    let text1 = u1.to_text();
+    let text2 = u2.to_text();
+    assert_eq(text1.len(), 26);
+    assert(text1 < text2);
+
+    let parsed = Ulid.parse(&text1).unwrap();
+    assert_eq(parsed.timestamp_ms(), u1.timestamp_ms());
+    assert_eq(parsed.to_text(), text1);
+
+    let raw = u1.to_bytes();
+    let rebuilt = Ulid.from_bytes(&raw);
+    assert_eq(rebuilt.to_text(), text1);
+
+    // Invalid ULID length / excluded character 'U' must fail.
+    assert(Ulid.parse(&"too-short").is_err());
+    assert(Ulid.parse(&"01ARZ3NDEKTSV4RRFFQ69G5FAU").is_err());
+}

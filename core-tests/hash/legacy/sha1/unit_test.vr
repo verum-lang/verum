@@ -1,0 +1,27 @@
+// =============================================================================
+// core-tests/hash/legacy/sha1/unit_test.vr — FIPS 180-4 SHA-1 vector & streaming
+// =============================================================================
+
+mount core.hash.legacy.sha1.{SHA1_DIGEST_SIZE, SHA1_BLOCK_SIZE, Sha1};
+
+@test
+fn test_sha1_fips180_4_abc_and_streaming() {
+    assert_eq(SHA1_DIGEST_SIZE, 20);
+    assert_eq(SHA1_BLOCK_SIZE, 64);
+
+    // SHA-1("abc") = a9993e36 4706816a ba3e2571 7850c26c 9cd0d89d
+    let d = Sha1.digest(b"abc");
+    assert_eq(d[0], 0xA9_u8);
+    assert_eq(d[1], 0x99_u8);
+    assert_eq(d[2], 0x3E_u8);
+    assert_eq(d[3], 0x36_u8);
+    assert_eq(d[18], 0xD8_u8);
+    assert_eq(d[19], 0x9D_u8);
+
+    let mut h = Sha1.new();
+    h.update(b"a");
+    h.update(b"bc");
+    let d2 = h.finalize();
+    assert_eq(d2[0], d[0]);
+    assert_eq(d2[19], d[19]);
+}
