@@ -44,6 +44,10 @@ pub(super) struct Shadow {
     slots: [Value; SLOTS],
     drops: [u16; SLOTS],
     steps: u64,
+    // Direct scalar plans may include a nested frame. Consecutive calls
+    // reuse the same window above this caller, including iterator frames.
+    increments: [u16; 48],
+    width: usize,
 }
 
 impl Shadow {
@@ -53,7 +57,17 @@ impl Shadow {
             slots: [Value::unit(); SLOTS],
             drops: [0; SLOTS],
             steps,
+            increments: [0; 48],
+            width: 0,
         }
+    }
+
+    pub(super) fn add_frame(&mut self, delta: &[u16]) -> Maybe<()> {
+        for (total, amount) in self.increments.get_mut(..delta.len())?.iter_mut().zip(delta) {
+            *total = total.checked_add(*amount)?;
+        }
+        self.width = self.width.max(delta.len());
+        Some(())
     }
 
     // Input value numbers always mean the version on block entry. No lane
@@ -325,6 +339,10 @@ pub(in crate::interpreter) struct ClosedBody<'a> {
 }
 
 impl ClosedBody<'_> {
+    pub(in crate::interpreter) fn frame_increments(&self) -> &[u16] {
+        &self.image.increments[..self.image.width]
+    }
+
     pub(in crate::interpreter) fn steps(&self) -> u64 {
         self.image.steps
     }
@@ -339,7 +357,14 @@ impl ClosedBody<'_> {
         self,
     ) -> impl FnOnce(&mut crate::interpreter::RegisterFile) + use<> {
         let Self { base, image, .. } = self;
-        move |registers| image.publish(registers, base)
+        move |registers| {
+            if image.width != 0 {
+                // The joint preflight includes every iterator and call lifetime.
+                let top = registers.top() as u32;
+                assert!(registers.try_retire_scalar_frames(top, &image.increments[..image.width]));
+            }
+            image.publish(registers, base)
+        }
     }
 
     pub(in crate::interpreter) fn accepts_slots(&self) -> bool {

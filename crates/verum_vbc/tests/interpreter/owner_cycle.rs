@@ -137,6 +137,12 @@ mod scope {
     const STEPS: u64 = 12 + 4 * 34 + 20;
 
     fn fixture_with(branch: bool, slots: u16) -> (Interpreter, u32) {
+        fixture_body(branch, slots, false)
+    }
+
+    const DOUBLE: FunctionId = FunctionId(3);
+
+    fn fixture_body(branch: bool, slots: u16, call: bool) -> (Interpreter, u32) {
         let old = super::super::super::super::super::tests::cycle::terminal::image(false);
         let mut m = (*old.state.module).clone();
         let mov = |dst, src| I::Mov {
@@ -274,6 +280,13 @@ mod scope {
                 type_ref: TypeRef::Concrete(TypeId::FLOAT),
             };
         }
+        if call {
+            ops[20] = I::Call {
+                dst: Reg(6),
+                func_id: DOUBLE.0,
+                args: RegRange::new(Reg(10), 1),
+            };
+        }
         let start = m.functions[1].bytecode_offset as usize;
         m.bytecode.truncate(start);
         let n = encode_instructions_with_fixup(&ops, &mut m.bytecode);
@@ -309,7 +322,31 @@ mod scope {
             encode_instructions_with_fixup(&[mov(1, 0), I::Ret { value: Reg(1) }], &mut m.bytecode)
                 as u32;
         m.add_function(f);
-        m.header.function_table_count = 3;
+        if call {
+            let mut f = FunctionDescriptor::new(m.intern_string("double"));
+            f.id = DOUBLE;
+            f.has_source_body = true;
+            f.owned_value_parameters = true;
+            let float = TypeRef::Concrete(TypeId::FLOAT);
+            f.params.push(ParamDescriptor {
+                name: m.intern_string("input"),
+                type_ref: float.clone(),
+                ..Default::default()
+            });
+            f.return_type = float.clone();
+            f.register_count = 2;
+            f.bytecode_offset = m.bytecode.len() as u32;
+            f.bytecode_length = encode_instructions_with_fixup(
+                &[
+                    add(1, 0, 0),
+                    I::DropTyped { src: Reg(0), type_ref: float },
+                    I::Ret { value: Reg(1) },
+                ],
+                &mut m.bytecode,
+            ) as u32;
+            m.add_function(f);
+        }
+        m.header.function_table_count = m.functions.len() as u32;
         let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
             .unwrap()
             .instantiate(InterpreterConfig::default())
@@ -374,6 +411,13 @@ mod scope {
             use crate::interpreter::dispatch_table::handlers::scalar_leaf;
             assert!(scalar_leaf::terminal_return(s, f).is_none());
         }
+        if f == DOUBLE && s.pc() == 0 {
+            use crate::interpreter::dispatch_table::handlers::scalar_leaf;
+            if let Some((_, result)) = scalar_leaf::terminal_return(s, f) {
+                assert!(matches!(result.unwrap(), DispatchResult::Continue));
+                return;
+            }
+        }
         if f == FunctionId(0)
             && s.pc() == 0
             && let Some((_, _, result)) = super::super::super::super::super::run(s, f)
@@ -398,6 +442,107 @@ mod scope {
 
     fn warm() -> (Interpreter, u32) {
         warm_with(SLOTS)
+    }
+
+    const WITH_CALL: u64 = STEPS + 4 * 3;
+
+    fn warm_call() -> (Interpreter, u32) {
+        let (mut vm, resume) = fixture_body(false, SLOTS, true);
+        let s = &mut vm.state;
+        for _ in 0..4 {
+            prepare(s);
+            for _ in 0..WITH_CALL {
+                step(s);
+                if s.call_stack.depth() == 2 && s.pc() == resume {
+                    break;
+                }
+            }
+            assert_eq!((s.call_stack.depth(), s.pc()), (2, resume));
+            assert_eq!(s.global_instruction_count, 160 + WITH_CALL);
+            assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(15.0));
+        }
+        prepare(s);
+        (vm, resume)
+    }
+
+    #[test]
+    fn direct_calls_and_iterator_share_one_closed_generation_schedule() {
+        let (mut vm, resume) = warm_call();
+        let s = &mut vm.state;
+        let top = s.registers.top() as u32;
+        assert_eq!(s.registers.push_frame(12), top);
+        let first = s.registers.get_generation(top);
+        let second = s.registers.get_generation(top + 1);
+        s.registers.pop_frame(top);
+        let before = s.heap.stats().elided_allocs;
+        s.config.max_instructions = 160 + WITH_CALL;
+        step(s);
+        assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + WITH_CALL));
+        assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(15.0));
+        assert_eq!(s.heap.stats().elided_allocs - before, 6);
+        assert_eq!(s.registers.push_frame(12), top);
+        // Two sampling edges, six iterator/transfer frames and four calls.
+        // The first argument of each call also retires its Float explicitly.
+        assert_eq!(s.registers.get_generation(top) - first, 2 + 12 + 4 * 3);
+        assert_eq!(s.registers.get_generation(top + 1) - second, 2 + 12 + 4 * 2);
+        s.registers.pop_frame(top);
+    }
+
+    #[test]
+    fn unpublished_calls_reject_short_budget_and_changed_binding() {
+        for short in [true, false] {
+            let (mut vm, _) = warm_call();
+            let s = &mut vm.state;
+            if short {
+                s.config.max_instructions = 160 + WITH_CALL - 1;
+            } else {
+                s.intercept_verdicts[DOUBLE.0 as usize] = u8::MAX;
+            }
+            check_physical_new(s);
+        }
+    }
+
+    #[test]
+    fn fourth_turn_failure_rolls_back_all_three_private_calls() {
+        let (mut vm, _) = warm_call();
+        let s = &mut vm.state;
+        let data = words(s, TypeId::UNIT, &[Value::from_f64(1.); 3]);
+        let n = Value::from_i64(3);
+        let list = words(s, TypeId::LIST, &[n, n, data]);
+        s.set_reg(Reg(5), list);
+        let top = s.registers.top() as u32;
+        let base = s.reg_base();
+        let clock = |s: &InterpreterState, start| {
+            [start, start + 1].map(|i| s.registers.get_generation(i))
+        };
+        let outer = clock(s, base + 8);
+        assert_eq!(s.registers.push_frame(2), top);
+        let hidden = clock(s, top);
+        s.registers.pop_frame(top);
+        check_physical_new(s);
+        assert_eq!(clock(s, base + 8), outer);
+        assert_eq!(s.registers.push_frame(2), top);
+        // The only changes are the sampling pop and push.
+        assert_eq!(clock(s, top), hidden.map(|v| v + 2));
+        s.registers.pop_frame(top);
+    }
+
+    #[test]
+    fn joint_generation_budget_includes_the_overlapping_call_tail() {
+        use crate::interpreter::{RegisterFile, registers::GEN_MAX};
+        for (slot, required) in [(0, 18 + 12), (1, 18 + 8), (2, 4)] {
+            for short in [false, true] {
+                let mut file = RegisterFile::with_capacity(4);
+                file.seed_observer_generation(slot, GEN_MAX - required + u32::from(short));
+                file.prepare_entry();
+                assert!(file.can_repeat_frame(0, 2, 6));
+                assert_eq!(
+                    file.can_repeat_with_calls(0, 2, 6, &[12, 8, 4]),
+                    !short,
+                );
+                assert_eq!(file.global_epoch(), 0);
+            }
+        }
     }
 
     fn warm_with(slots: u16) -> (Interpreter, u32) {

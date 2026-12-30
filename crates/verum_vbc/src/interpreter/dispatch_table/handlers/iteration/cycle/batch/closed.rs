@@ -315,10 +315,11 @@ pub(in crate::interpreter::dispatch_table::handlers) fn closed_route(
                 .registers
                 .get_generation(frame.reg_base + u32::from(call.receiver.0))
                 >= GEN_MAX
-            || !state.registers.can_repeat_frame(
+            || !state.registers.can_repeat_with_calls(
                 state.registers.top() as u32,
                 call.registers,
                 u16::try_from(count + 2).ok()?,
+                body.frame_increments(),
             )
         {
             return None;

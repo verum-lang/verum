@@ -270,6 +270,30 @@ impl RegisterFile {
                 .all(|&g| g <= GEN_MAX - 3 * u32::from(turns))
     }
 
+    /// Virtual callees and the iterator reuse overlapping slots. Checking
+    /// them separately could let the second retirement cross an epoch.
+    pub(super) fn can_repeat_with_calls(
+        &self,
+        base: u32,
+        width: u16,
+        turns: u16,
+        calls: &[u16],
+    ) -> bool {
+        if calls.is_empty() {
+            return self.can_repeat_frame(base, width, turns);
+        }
+        let width = usize::from(width);
+        let end = self.top + width.max(calls.len());
+        self.direct_access()
+            && base as usize == self.top
+            && end <= self.registers.len().min(MAX_SIZE)
+            && self.slot_generations[self.top..end].iter().enumerate().all(|(i, &g)| {
+                let producer = if i < width { 3 * u32::from(turns) } else { 0 };
+                let callee = u32::from(calls.get(i).copied().unwrap_or_default());
+                g <= GEN_MAX - producer - callee
+            })
+    }
+
     /// Publish the inactive window once, before any dispatch or reentry.
     /// Only the final values survive, but every lifetime invalidates old refs.
     #[inline]

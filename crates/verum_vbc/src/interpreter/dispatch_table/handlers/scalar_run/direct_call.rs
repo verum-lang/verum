@@ -3,7 +3,7 @@
 //! A miss leaves the original Call uncharged, even when it aliases an input.
 
 use super::super::{direct_calls::Sites, scalar_leaf};
-use super::{InterpreterState, Maybe, Reg};
+use super::{FunctionId, InterpreterState, Maybe, Reg};
 use crate::instruction::RegRange;
 
 /// Wire facts only. The selected target and its parameter convention belong
@@ -49,6 +49,42 @@ impl Site {
         u32::from(self.operand) - 1
     }
 
+    /// A closed loop cannot pass its private result or cursor as an argument.
+    /// Account for the destination in the same write mask as block outputs.
+    pub(super) fn scalar_destination(self, allowed: impl Fn(Reg) -> bool) -> Maybe<Reg> {
+        if !allowed(self.dst) {
+            return None;
+        }
+        for i in 0..u16::from(self.args.count) {
+            if !allowed(Reg(self.args.start.0.checked_add(i)?)) {
+                return None;
+            }
+        }
+        Some(self.dst)
+    }
+
+    fn target(self, state: &InterpreterState, caller: FunctionId) -> Maybe<FunctionId> {
+        let body = Sites::plain_body(state, caller, self.operand)?;
+        (body.target == state.module.resolved_function_id(self.function)
+            && body.resume == self.resume
+            && body.dst == self.dst
+            && body.args == self.args
+            && state.module.get_function(body.target)?.register_count == body.registers)
+            .then_some(body.target)
+    }
+
+    /// Bind lazily on the taken path. The handle cannot outlive this preview.
+    pub(super) fn bind(self, state: &InterpreterState) -> Maybe<scalar_leaf::PrivateCall<'_>> {
+        let frame = state.call_stack.current()?;
+        let depth = state.call_stack.depth();
+        let locals = &state.transient.local_lists;
+        if locals.check_direct_frame(depth) || locals.check_text_call(depth) {
+            return None;
+        }
+        let target = self.target(state, frame.function)?;
+        scalar_leaf::PrivateCall::bind(state, target, self.args, self.dst)
+    }
+
     #[inline]
     pub(super) fn run(self, state: &mut InterpreterState) -> bool {
         let Some(frame) = state.call_stack.current() else {
@@ -67,22 +103,17 @@ impl Site {
             return false;
         }
         let caller = frame.function;
-        let Some(body) = Sites::plain_body(state, caller, self.operand) else {
+        let Some(target) = self.target(state, caller) else {
             return false;
         };
-        if body.target != state.module.resolved_function_id(self.function)
-            || body.resume != self.resume
-            || body.dst != self.dst
-            || body.args != self.args
-            || !scalar_leaf::linked_call(state, body.target, body.args, body.dst)
-        {
+        if !scalar_leaf::linked_call(state, target, self.args, self.dst) {
             return false;
         }
         state.set_pc(self.resume);
         #[cfg(feature = "heap_census")]
         state
             .heap
-            .census_iteration_probe(caller, self.pc(), body.target, "graph_call");
+            .census_iteration_probe(caller, self.pc(), target, "graph_call");
         #[cfg(feature = "dispatch_samples")]
         crate::interpreter::samples::region("indexed_call");
         true

@@ -651,25 +651,19 @@ pub(in crate::interpreter::dispatch_table::handlers) fn linked_method(
     )
 }
 
+/// Both publication modes must prove the same calling convention, frame
+/// layout and exclusion of any outstanding owner protocol.
 #[inline]
-fn call(
-    state: &mut InterpreterState,
+fn admitted(
+    state: &InterpreterState,
+    plan: &Plan,
     id: FunctionId,
     receiver: Maybe<Value>,
     args: RegRange,
     dst: Reg,
     entry: Entry,
-) -> bool {
-    let cache = &state.transient.leaves.terminal;
-    let Some(&slot) = cache.index.get(id.0 as usize) else {
-        return false;
-    };
-    let Some(plan) = cache.plans.get(usize::from(slot.wrapping_sub(1))) else {
-        return false;
-    };
-    let Some(caller) = state.call_stack.current() else {
-        return false;
-    };
+) -> Maybe<u32> {
+    let caller = state.call_stack.current()?;
     let transfer = plan.transfer;
     let direct = receiver.is_none() && matches!(entry, Entry::Handler);
     if transfer.is_some()
@@ -677,7 +671,7 @@ fn call(
             || state.transient.observes_branch()
             || state.intercept_verdicts.get(id.0 as usize) != Some(&super::super::calls::IV_NONE))
     {
-        return false;
+        return None;
     }
     // The direct handler confirms an observed entry against an actual
     // child frame. A fused return cannot satisfy that confirmation.
@@ -687,12 +681,10 @@ fn call(
             .local_lists
             .permits_direct_return(state.call_stack.depth(), transfer.map(|_| (args, dst)))
     {
-        return false;
+        return None;
     }
     let has_receiver = u16::from(receiver.is_some());
-    let Some(base) = caller.reg_base.checked_add(u32::from(caller.reg_count)) else {
-        return false;
-    };
+    let base = caller.reg_base.checked_add(u32::from(caller.reg_count))?;
     if !eligible(state, id)
         || !transient::verified_entry(state, caller.function)
         || !caller.parameter_convention_checked
@@ -725,8 +717,71 @@ fn call(
                 )
             })
     {
-        return false;
+        return None;
     }
+    Some(base)
+}
+
+/// An observed scalar call valid only while the entire VM is immutably
+/// borrowed. Never retain it in the executable image or across a commit.
+pub(in crate::interpreter::dispatch_table::handlers) struct PrivateCall<'a> {
+    state: &'a InterpreterState,
+    plan: &'a Plan,
+    target: FunctionId,
+    args: RegRange,
+    dst: Reg,
+}
+
+impl<'a> PrivateCall<'a> {
+    pub(in crate::interpreter::dispatch_table::handlers) fn bind(
+        state: &'a InterpreterState,
+        target: FunctionId,
+        args: RegRange,
+        dst: Reg,
+    ) -> Maybe<Self> {
+        let cache = &state.transient.leaves.terminal;
+        let index = cache.index.get(target.0 as usize)?.checked_sub(1)?;
+        let plan = cache.plans.get(usize::from(index))?;
+        if state.transient.observes_branch() {
+            return None;
+        }
+        admitted(state, plan, target, None, args, dst, Entry::Graph)?;
+        Some(Self { state, plan, target, args, dst })
+    }
+
+    pub(in crate::interpreter::dispatch_table::handlers) fn evaluate(
+        &self,
+        read: impl Fn(Reg) -> Value,
+    ) -> Maybe<(Reg, Value, u64, &[u16])> {
+        let input = |i| read(Reg(self.args.start.0 + i));
+        let (value, end) = self.plan.complete(self.state, self.target, Entry::Graph, input)?;
+        // The loop path already includes the Call instruction.
+        let extra = end.checked_sub(self.state.global_instruction_count)?.checked_sub(1)?;
+        Some((self.dst, value, extra, &self.plan.increments))
+    }
+}
+
+#[inline]
+fn call(
+    state: &mut InterpreterState,
+    id: FunctionId,
+    receiver: Maybe<Value>,
+    args: RegRange,
+    dst: Reg,
+    entry: Entry,
+) -> bool {
+    let cache = &state.transient.leaves.terminal;
+    let Some(&slot) = cache.index.get(id.0 as usize) else {
+        return false;
+    };
+    let Some(plan) = cache.plans.get(usize::from(slot.wrapping_sub(1))) else {
+        return false;
+    };
+    let Some(base) = admitted(state, plan, id, receiver, args, dst, entry) else {
+        return false;
+    };
+    let transfer = plan.transfer;
+    let has_receiver = u16::from(receiver.is_some());
     let read = |i: u16| {
         if i == 0
             && let Some(value) = receiver

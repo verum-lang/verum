@@ -4,8 +4,8 @@
 use super::super::{FunctionId, Heap, Owner, scope::Shadow};
 use super::{Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
 
-// A call-free Flow has an entry, at most two arms and one join.
-const BLOCKS: usize = 4;
+// Entry, two arms, a join and up to two direct call continuations.
+const BLOCKS: usize = 6;
 
 pub(super) struct Projection {
     caller: FunctionId,
@@ -17,8 +17,7 @@ pub(super) struct Projection {
 
 impl Projection {
     fn link(flow: &Flow, caller: FunctionId, incoming: [Reg; 4], slots: u16) -> Maybe<Self> {
-        if flow.calls
-            || flow.writes
+        if flow.writes
             || flow.observer.is_some()
             || flow.blocks.len() > BLOCKS
             || u32::from(slots) > u64::BITS
@@ -90,6 +89,10 @@ impl Projection {
                 }
                 retired |= 1u64 << drop.reg.0;
             }
+            if let Exit::Call { site, .. } = block.exit {
+                let dst = site.scalar_destination(scalar)?;
+                writes |= 1u64 << dst.0;
+            }
         }
         (roots & writes == 0 && retired & descriptors == 0).then_some(Self {
             descriptors,
@@ -134,6 +137,7 @@ impl Flow {
         }
         let [_, cond, projection, index] = incoming;
         let mut roots = [const { None }; BLOCKS];
+        let mut calls = [const { None }; BLOCKS];
         let mut lanes = [Value::unit(); VALUES];
         let mut steps = 0u64;
         for &item in items {
@@ -186,10 +190,23 @@ impl Flow {
                     image.write(reg, lanes[usize::from(id)]);
                     fresh |= 1u64 << reg.0;
                 }
-                // Flow::link proves a single forward branch, all targets and
-                // both complete costs, including exactly one initial Mov.
+                // Flow::link accounts for the initial Mov and the Call site.
+                // Add only the dynamic cost of the actual callee path.
                 let next = match block.exit {
                     Exit::Next(n) => n,
+                    Exit::Call { site, next } => {
+                        let call = match &mut calls[at] {
+                            Some(call) => call,
+                            slot => slot.insert(site.bind(state)?),
+                        };
+                        let (dst, result, extra, delta) =
+                            call.evaluate(|reg| image.input(state, reg))?;
+                        image.add_frame(delta)?;
+                        steps = steps.checked_add(extra)?;
+                        image.write(dst, result);
+                        fresh |= 1u64 << dst.0;
+                        next
+                    }
                     Exit::Branch { test, arms } => {
                         choice = usize::from(lanes[usize::from(test)].is_truthy());
                         arms[choice]
