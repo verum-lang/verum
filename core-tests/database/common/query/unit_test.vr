@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/database/common/query/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.query`: `sql_fingerprint`
+// determinism/sensitivity and `StmtKind.{returns_rows, writes}` classification.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.query.{sql_fingerprint, StmtKind};
+
+@test
+fn test_sql_fingerprint_and_stmt_kind_classification() {
+    let q1 = "SELECT id, name FROM users WHERE id = $1".to_text();
+    let q2 = "DELETE FROM users WHERE id = $1".to_text();
+    let fp1a = sql_fingerprint(&q1);
+    let fp1b = sql_fingerprint(&q1);
+    let fp2 = sql_fingerprint(&q2);
+    assert_eq(fp1a, fp1b);
+    assert(fp1a != fp2);
+
+    assert(StmtKind.SkSelect.returns_rows());
+    assert(!StmtKind.SkSelect.writes());
+
+    assert(!StmtKind.SkDml.returns_rows());
+    assert(StmtKind.SkDml.writes());
+
+    assert(!StmtKind.SkDdl.returns_rows());
+    assert(StmtKind.SkDdl.writes());
+
+    assert(!StmtKind.SkTx.returns_rows());
+    assert(!StmtKind.SkTx.writes());
+
+    assert(!StmtKind.SkUtility.returns_rows());
+    assert(!StmtKind.SkUtility.writes());
+}

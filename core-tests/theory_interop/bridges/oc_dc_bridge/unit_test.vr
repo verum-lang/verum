@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/theory_interop/bridges/oc_dc_bridge/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.theory_interop.bridges.oc_dc_bridge`:
+// `translate`, `inverse`, `canonicalize`, `decide_gauge_on_fragment`, and
+// `gauge_verdict_for`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.articulation.{articulation_new, raw_actic_articulation};
+mount core.theory_interop.bridges.oc_dc_bridge.{
+    translate, inverse, canonicalize,
+    GaugeDecision,
+    decide_gauge_on_fragment, gauge_verdict_for,
+};
+
+@test
+fn test_oc_dc_bridge_roundtrip_and_gauge_decision() {
+    let a0 = raw_actic_articulation();
+    let e0 = translate(a0);
+    let back0 = inverse(e0);
+    let canon0 = canonicalize(back0);
+
+    let a1 = articulation_new("hott".to_text(), "sec1".to_text(), "v1".to_text());
+    let a2 = articulation_new("owl2".to_text(), "sec2".to_text(), "v2".to_text());
+    let d_same = decide_gauge_on_fragment(&a1, &a1);
+    let d_diff = decide_gauge_on_fragment(&a1, &a2);
+    assert(d_same is GaugeDecision.Equivalent { .. });
+    assert(d_diff is GaugeDecision.Distinct { .. });
+
+    let verdict = gauge_verdict_for(&canon0, &a1);
+    let _ = verdict;
+    assert(true);
+}

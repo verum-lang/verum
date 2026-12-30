@@ -1,0 +1,34 @@
+// =============================================================================
+// core-tests/database/common/schema_diff/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.schema_diff`: `diff` across
+// table additions and removals, `delta_kind_name`, and `delta_severity`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.error.AdapterId;
+mount core.database.common.schema.{SchemaSnapshot, TableSnap};
+mount core.database.common.schema_diff.{
+    DeltaSeverity, delta_kind_name, delta_severity, diff,
+};
+
+@test
+fn test_schema_diff_table_added_and_dropped() {
+    let empty_a = SchemaSnapshot.empty(AdapterId.AdSqlite);
+    let empty_b = SchemaSnapshot.empty(AdapterId.AdSqlite);
+    assert_eq(diff(&empty_a, &empty_b).len(), 0);
+
+    let mut with_items = SchemaSnapshot.empty(AdapterId.AdSqlite);
+    with_items.add_table(TableSnap.empty("main".to_text(), "items".to_text()));
+    assert_eq(with_items.table_count(), 1);
+
+    let add_deltas = diff(&empty_a, &with_items);
+    assert_eq(add_deltas.len(), 1);
+    assert_eq(delta_kind_name(&add_deltas[0]), "table_added");
+    assert(delta_severity(&add_deltas[0]) is DeltaSeverity.DsLossless);
+
+    let drop_deltas = diff(&with_items, &empty_a);
+    assert_eq(drop_deltas.len(), 1);
+    assert_eq(delta_kind_name(&drop_deltas[0]), "table_dropped");
+    assert(delta_severity(&drop_deltas[0]) is DeltaSeverity.DsDestructive);
+}

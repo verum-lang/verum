@@ -1,0 +1,33 @@
+// =============================================================================
+// core-tests/database/common/copy_metrics/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.copy_metrics`: `CopyMetrics`
+// chunk/byte/cancellation recording, `snapshot()`, and `microseconds_since_last_write`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.copy_metrics.{CopyMetrics, CopyMetricsSnapshot};
+
+@test
+fn test_copy_metrics_recording_and_snapshot() {
+    let m = CopyMetrics.new();
+    let s0: CopyMetricsSnapshot = m.snapshot();
+    assert_eq(s0.chunks_sent(), 0);
+    assert_eq(s0.bytes_sent(), 0);
+    assert_eq(s0.cancellations(), 0);
+    assert_eq(s0.microseconds_since_last_write(), -1);
+
+    m.record_chunk(1024);
+    m.record_chunk(512);
+    m.record_cancellation();
+
+    let s1 = m.snapshot();
+    assert_eq(s1.chunks_sent(), 2);
+    assert_eq(s1.bytes_sent(), 1536);
+    assert_eq(s1.cancellations(), 1);
+    assert(s1.last_write_us() >= 0);
+
+    let m2 = m.clone();
+    let s2 = m2.snapshot();
+    assert_eq(s2.bytes_sent(), 1536);
+}

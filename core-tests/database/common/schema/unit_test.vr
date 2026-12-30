@@ -1,0 +1,20 @@
+// =============================================================================
+// core-tests/database/common/schema/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.common.schema`: `SchemaSnapshot.empty`,
+// `TableSnap.empty`, missing table/column lookup, and primary-key queries.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.database.common.error.AdapterId;
+mount core.database.common.schema.{SchemaSnapshot, TableSnap};
+
+@test
+fn test_schema_and_table_snapshot_empty_queries() {
+    let snap = SchemaSnapshot.empty(AdapterId.AdPostgres);
+    assert(snap.table(&"public".to_text(), &"users".to_text()).is_none());
+
+    let tbl = TableSnap.empty("public".to_text(), "users".to_text());
+    assert(tbl.column(&"id".to_text()).is_none());
+    assert_eq(tbl.primary_key_columns().len(), 0);
+}
