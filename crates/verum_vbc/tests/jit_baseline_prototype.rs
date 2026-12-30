@@ -2127,6 +2127,7 @@ fn saxpy_step(dst: &mut List<Float>, src: &List<Float>, alpha: Float) -> Float {
     assert_eq!(run(JitPolicy::AllowNative), run(JitPolicy::Disabled));
 }
 
+#[cfg(feature = "codegen")]
 fn alloc_test_fixed_array(
     vm: &mut verum_vbc::interpreter::Interpreter,
     elems: &[verum_vbc::Value],
@@ -2148,6 +2149,7 @@ fn alloc_test_fixed_array(
     Value::from_ptr(obj.as_ptr() as *mut u8)
 }
 
+#[cfg(feature = "codegen")]
 fn read_test_fixed_array(arr: verum_vbc::Value, len: usize) -> Vec<verum_vbc::Value> {
     use verum_vbc::Value;
     unsafe {
@@ -2179,6 +2181,7 @@ fn alloc_test_record(
     Value::from_ptr(obj.as_ptr() as *mut u8)
 }
 
+#[cfg(feature = "codegen")]
 fn read_test_record(rec: verum_vbc::Value, field_count: usize) -> Vec<verum_vbc::Value> {
     use verum_vbc::Value;
     unsafe {
@@ -3466,6 +3469,261 @@ fn make_density() -> Density7 {
             exits.returned >= 8,
             "expected >= 8 native returns, got {exits:?}"
         );
+        assert_eq!(exits.deoptimized, 0, "expected zero deopts, got {exits:?}");
+    }
+    let _ = exits;
+}
+
+#[test]
+fn intercepted_runtime_bridge_and_wrapper_names_fail_closed_in_jit() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    let mut m = VbcModule::new("intercept_guard".to_string());
+    for (idx, name) in [
+        "verum_get_runtime_async_worker_threads",
+        "Heap.into_raw",
+        "core.io.stdio.println_empty",
+        "ordinary_const",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let start = m.bytecode.len() as u32;
+        let body = vec![I::LoadSmallI { dst: Reg(0), value: 7 }, I::Ret { value: Reg(0) }];
+        let len = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        let mut d = FunctionDescriptor::new(m.intern_string(name));
+        d.id = FunctionId(idx as u32);
+        d.return_type = TypeRef::Concrete(TypeId::INT);
+        d.register_count = 1;
+        d.bytecode_offset = start;
+        d.bytecode_length = len;
+        m.add_function(d);
+    }
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let arc_m = Arc::new(m);
+    let mut cache = JitCache::new(&arc_m, 4);
+    assert!(
+        cache.get_or_compile(&arc_m, FunctionId(0)).is_none(),
+        "runtime_bridge getter must not bypass interpreter intercept via JIT"
+    );
+    assert!(
+        cache.get_or_compile(&arc_m, FunctionId(1)).is_none(),
+        "Heap.into_raw wrapper name must not bypass wrapper intercept via JIT"
+    );
+    assert!(
+        cache.get_or_compile(&arc_m, FunctionId(2)).is_none(),
+        "core.io.stdio.println_empty must not bypass stdio intercept via JIT"
+    );
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    assert!(
+        cache.get_or_compile(&arc_m, FunctionId(3)).is_some(),
+        "ordinary pure scalar function must still compile natively"
+    );
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn float_method_abs_sqrt_direct_lowering_and_jit_record_plan_retention_parity() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_vbc::bytecode::decode_instruction;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::JitCache;
+    use verum_vbc::serialize::serialize_interpreter_cache;
+
+    // Verifies TWO Wave 9 properties end-to-end:
+    // 1. `(a - b).abs()` and `(a*a + b*b).sqrt()` on concrete Float lower directly
+    //    to `UnaryF::Abs` / `MathExtended::SqrtF64` (zero `CallM`), unlocking
+    //    `Density7.is_hermitian` and `Density7.integration_l1` into baseline JIT.
+    // 2. Repeatedly constructing `Density7` and calling view-forwarding native JIT
+    //    methods (`d_diff -> coh_e -> purity`, `reflexivity -> purity`) retains the
+    //    EXACT same live heap object count under `AllowNative` as under `Disabled`
+    //    (proving `RecordReaders::permitted` sees verified native call sites).
+    let src = r#"
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn eps() -> Float {
+    0.0000000001
+}
+
+implement Density7 {
+    fn from_diag(v: Float) -> Density7 {
+        let mut re = [0.0; 49];
+        let mut im = [0.0; 49];
+        for i in 0..7 {
+            re[i * 7 + i] = v;
+        }
+        Density7 { re: re, im: im }
+    }
+
+    fn purity(&self) -> Float {
+        let mut s = 0.0;
+        for i in 0..49 {
+            let a = self.re[i];
+            let b = self.im[i];
+            s = s + a * a + b * b;
+        }
+        s
+    }
+
+    fn reflexivity(&self) -> Float {
+        1.0 / (7.0 * self.purity())
+    }
+
+    fn coh_e(&self) -> Float {
+        let p = self.purity();
+        let mut diag = 0.0;
+        for i in 0..7 {
+            let a = self.re[i * 7 + i];
+            diag = diag + a * a;
+        }
+        (p - diag) / p
+    }
+
+    fn d_diff(&self) -> Float {
+        1.0 + 6.0 * self.coh_e()
+    }
+
+    fn integration_l1(&self) -> Float {
+        let mut s = 0.0;
+        for i in 0..7 {
+            for j in 0..7 {
+                if i != j {
+                    let k = i * 7 + j;
+                    let a = self.re[k];
+                    let b = self.im[k];
+                    s = s + (a * a + b * b).sqrt();
+                }
+            }
+        }
+        s
+    }
+
+    fn is_hermitian(&self) -> Bool {
+        for i in 0..7 {
+            for j in 0..7 {
+                let k1 = i * 7 + j;
+                let k2 = j * 7 + i;
+                if (self.re[k1] - self.re[k2]).abs() > eps() {
+                    return false;
+                }
+                if (self.im[k1] + self.im[k2]).abs() > eps() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn abs_neg_zero() -> Float {
+    let z = -0.0;
+    z.abs()
+}
+
+fn run_loop(n: Int) -> Float {
+    let mut acc = 0.0;
+    for t in 0..n {
+        let rho = Density7.from_diag(1.0 / 7.0);
+        let p = rho.purity();
+        let r = rho.reflexivity();
+        let d = rho.d_diff();
+        let l1 = rho.integration_l1();
+        if rho.is_hermitian() {
+            acc = acc + p + r + d + l1;
+        }
+    }
+    acc
+}
+"#;
+    let ast = FastParser::new()
+        .parse_module_str(src, FileId::new(0))
+        .expect("parse fixture");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("float_method_direct"));
+    let mut module = codegen.compile_module(&ast).expect("compile fixture");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let find_fn = |suffix: &str| -> FunctionId {
+        module
+            .functions
+            .iter()
+            .find(|f| module.get_string(f.name).is_some_and(|n| n.ends_with(suffix)))
+            .map(|f| f.id)
+            .unwrap_or_else(|| panic!("missing function {suffix}"))
+    };
+    let herm_id = find_fn("Density7.is_hermitian");
+    let intl1_id = find_fn("Density7.integration_l1");
+    let abs_nz_id = find_fn("abs_neg_zero");
+    let run_id = find_fn("run_loop");
+
+    // 1. Structural check: zero CallM in is_hermitian and integration_l1!
+    for (label, fid) in [("is_hermitian", herm_id), ("integration_l1", intl1_id)] {
+        let desc = module.get_function(fid).unwrap();
+        let body = &module.bytecode
+            [desc.bytecode_offset as usize..(desc.bytecode_offset + desc.bytecode_length) as usize];
+        let mut off = 0;
+        while off < body.len() {
+            let op = decode_instruction(body, &mut off).unwrap();
+            assert!(
+                !matches!(op, I::CallM { .. }),
+                "{label} must lower Float.abs/Float.sqrt directly without CallM, found {op:?}"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        let arc_m = Arc::new(module.clone());
+        let mut cache = JitCache::new(&arc_m, arc_m.functions.len());
+        assert!(cache.get_or_compile(&arc_m, herm_id).is_some());
+        assert!(cache.get_or_compile(&arc_m, intl1_id).is_some());
+        assert!(cache.get_or_compile(&arc_m, abs_nz_id).is_some());
+    }
+
+    let vex = serialize_interpreter_cache(&mut module)
+        .expect("serialize VEX1")
+        .to_vec();
+    let run = |policy: JitPolicy, iters: i64| {
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = 0;
+        cfg.timeout_ms = 0;
+        cfg.count_instructions = false;
+        let mut img = InterpreterImage::decode_cache(&vex).expect("decode");
+        img.prepare_dispatch();
+        let mut vm = img.instantiate(cfg).expect("instantiate");
+        let nz = vm.execute_function(abs_nz_id).unwrap().as_f64();
+        let out = vm
+            .execute_function_with_args(run_id, &[verum_vbc::Value::from_i64(iters)])
+            .unwrap()
+            .as_f64();
+        let live = vm.state.heap.object_count();
+        let exits = vm
+            .state
+            .baseline_jit()
+            .map(|c| c.live_frame_exits())
+            .unwrap_or_default();
+        (nz, out, live, exits)
+    };
+
+    let (nz_t0, out_t0, live_t0, _) = run(JitPolicy::Disabled, 60);
+    let (nz_jit, out_jit, live_jit, exits) = run(JitPolicy::AllowNative, 60);
+    assert_eq!(nz_t0.to_bits(), 0.0f64.to_bits(), "Tier-0 (-0.0).abs() == +0.0");
+    assert_eq!(nz_jit.to_bits(), 0.0f64.to_bits(), "JIT (-0.0).abs() == +0.0");
+    assert_eq!(out_jit.to_bits(), out_t0.to_bits(), "run_loop exact parity");
+    assert_eq!(
+        live_jit, live_t0,
+        "JIT mode must preserve Tier-0 RecordPlan deterministic retirement (live_jit={live_jit} vs live_t0={live_t0})"
+    );
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(exits.returned >= 300, "expected >= 300 native returns, got {exits:?}");
         assert_eq!(exits.deoptimized, 0, "expected zero deopts, got {exits:?}");
     }
     let _ = exits;

@@ -18281,7 +18281,64 @@ impl VbcCodegen {
                 sidecar_args.as_ref().map(|v| v.len())
             );
         }
-        if let Some(func_id) = devirt_func_id {
+        let plain_float_unary = if args.is_empty()
+            && receiver_slots == 1
+            && !reference_receiver
+            && !receiver_is_borrowed
+            && !unit_instance
+            && !write_back_receiver
+            && place_borrow.is_none()
+            && !self.ctx.is_raw_pointer(receiver_reg)
+            && !self.ctx.is_raw_pointer(actual_receiver)
+            && dynamic.is_none()
+            && type_args.is_empty()
+            && sidecar_args.is_none()
+            && member_arguments.is_none()
+            && protocol_receiver.is_none()
+            && receiver_result_declaration.as_ref()
+                == Some(&crate::types::TypeRef::Concrete(crate::types::TypeId::FLOAT))
+            && resolved_method.as_ref().is_none_or(|m| {
+                m.external_intrinsic().is_some()
+                    || matches!(
+                        self.declared_callable_name(m.id).as_deref(),
+                        Some(
+                            "Float.abs"
+                                | "core.base.primitives.Float.abs"
+                                | "Float.sqrt"
+                                | "core.base.primitives.Float.sqrt"
+                        )
+                    )
+            })
+        {
+            let selector = declaration_selector
+                .as_deref()
+                .unwrap_or(effective_method_name.as_str());
+            match selector {
+                "abs" | "Float.abs" | "core.base.primitives.Float.abs" => Some(false),
+                "sqrt" | "Float.sqrt" | "core.base.primitives.Float.sqrt" => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(is_sqrt) = plain_float_unary {
+            if is_sqrt {
+                let mut operands = Vec::new();
+                Self::write_reg(&mut operands, result.0);
+                Self::write_reg(&mut operands, actual_receiver.0);
+                self.ctx.emit(Instruction::MathExtended {
+                    sub_op: crate::instruction::MathSubOpcode::SqrtF64 as u8,
+                    operands,
+                });
+            } else {
+                self.ctx.emit(Instruction::UnaryF {
+                    op: UnaryFloatOp::Abs,
+                    dst: result,
+                    src: actual_receiver,
+                });
+            }
+            let _ = method_id;
+        } else if let Some(func_id) = devirt_func_id {
             // Allocate a consecutive (receiver, args...) block.
             let call_block_start = self.ctx.registers.alloc_fresh();
             for _ in 1..(args.len() + 1) {

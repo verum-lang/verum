@@ -97,7 +97,7 @@ pub(super) fn is_heap_cell(state: &InterpreterState, value: Value) -> bool {
     unsafe { stamp.read() == TypeId::HEAP.0 }
 }
 
-pub(in crate::interpreter) fn wrapper_name_matches(name: &str) -> bool {
+pub(crate) fn wrapper_name_matches(name: &str) -> bool {
     heap_cell_method(name).is_some()
 }
 

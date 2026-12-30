@@ -377,6 +377,9 @@ pub struct CompiledEntry {
     has_deopt_ops: bool,
     bytecode_digest: [u8; 32],
     deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
+    /// Exact operand PCs (`call_pc + 1`) of every verified, non-intercepted
+    /// direct `Instruction::Call` lowered to native `BLR` inside this entry.
+    native_call_pcs: List<u16>,
 }
 
 impl CompiledEntry {
@@ -576,6 +579,22 @@ impl JitCache {
         self.arena.slab_count()
     }
 
+    #[inline]
+    pub fn has_verified_native_call_site(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        operand_pc: u16,
+    ) -> bool {
+        if !self.is_bound_to(module) {
+            return false;
+        }
+        match self.slots.get(caller.0 as usize) {
+            Some(JitSlot::Compiled(entry)) => entry.native_call_pcs.contains(&operand_pc),
+            _ => false,
+        }
+    }
+
     /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
     /// levels of verified pure-scalar callees), caching the compact entry inside
     /// this image's W^X arena. Fails closed (`None`) if `module` does not match
@@ -612,6 +631,12 @@ impl JitCache {
         }
         let idx = callee_id.0 as usize;
         if idx >= self.verified_functions {
+            return CalleeResolution::Unavailable;
+        }
+        if !module
+            .get_function(callee_id)
+            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
+        {
             return CalleeResolution::Unavailable;
         }
         if matches!(self.slots[idx], JitSlot::Unseen) {
@@ -661,6 +686,13 @@ impl JitCache {
     ) -> CompileSlotOutcome {
         let idx = func_id.0 as usize;
         if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Unseen) {
+            return CompileSlotOutcome::Rejected;
+        }
+        if !module
+            .get_function(func_id)
+            .is_some_and(|d| is_non_intercepted_jit_callee(module, d))
+        {
+            self.slots[idx] = JitSlot::Rejected;
             return CompileSlotOutcome::Rejected;
         }
         self.slots[idx] = JitSlot::Compiling;
@@ -727,6 +759,15 @@ impl JitCache {
         let fast_entry_ptr = emitted
             .fast_entry_offset
             .map(|off| entry_ptr.wrapping_add(off));
+        let mut native_call_pcs: List<u16> = List::new();
+        for instr in region.instructions.iter() {
+            if instr.native_callee.is_some()
+                && !instr.deopt_to_tier0
+                && let Ok(operand_pc) = u16::try_from(instr.pc.saturating_add(1))
+            {
+                native_call_pcs.push(operand_pc);
+            }
+        }
         let entry = CompiledEntry {
             entry_ptr,
             fast_entry_ptr,
@@ -741,6 +782,7 @@ impl JitCache {
             has_deopt_ops: region.has_deopt_ops,
             bytecode_digest: region.bytecode_digest,
             deopt_slot_maps,
+            native_call_pcs,
         };
         self.slots[idx] = JitSlot::Compiled(Box::new(entry));
         CompileSlotOutcome::Compiled
@@ -760,6 +802,54 @@ pub(crate) enum LiveJitStep {
     /// `DeoptToTier0`) after materializing all live scalar registers and exact
     /// `vbc_pc` onto the active Tier-0 frame.
     Deopted,
+}
+
+fn is_non_intercepted_jit_callee(
+    module: &VbcModule,
+    desc: &crate::module::FunctionDescriptor,
+) -> bool {
+    if desc.requires_intrinsic_implementation() {
+        return false;
+    }
+    if crate::record_call::source_record(module, desc).is_some()
+        || crate::record_call::source_cursor(module, desc).is_some()
+        || crate::record_call::source_text(module, desc)
+    {
+        return true;
+    }
+    let Some(name) = module.strings.get(desc.name) else {
+        return true;
+    };
+    if crate::interpreter::dispatch_table::handlers::wrapper_name_matches(name) {
+        return false;
+    }
+    if name.starts_with("core.io.")
+        || name.starts_with("core.sys.")
+        || name.starts_with("core.net.")
+        || name.starts_with("core.shell.")
+        || name.starts_with("core.process.")
+        || name.starts_with("core.base.env.")
+        || name.starts_with("core.base.panic.")
+        || name.starts_with("core.base.error.Backtrace.")
+    {
+        return false;
+    }
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    !matches!(
+        bare,
+        "verum_get_runtime_async_worker_threads"
+            | "verum_get_runtime_task_stack_size"
+            | "sh"
+            | "sh_check"
+            | "block_on"
+            | "panic_impl"
+            | "catch_unwind"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "println_empty"
+    )
 }
 
 fn unbox_arg(val: Value, rep: ValueRep) -> Option<i64> {

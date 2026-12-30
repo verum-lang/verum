@@ -112,7 +112,7 @@ pub(super) mod char_runtime;
 // See `wrapper_runtime` doc comment (HEAP-INTORAW-1 /
 // SHARED-STRONGCOUNT-1).
 pub(super) mod wrapper_runtime;
-pub(in crate::interpreter) use wrapper_runtime::wrapper_name_matches;
+pub(crate) use wrapper_runtime::wrapper_name_matches;
 // CTX-STORE-AUTHORITY-1: slot-flat semantics over the ONE interpreter
 // ContextStack, backing the user-callable `sys.common.ctx_get/ctx_set/
 // ctx_clear` surface via the `__ctx_slot_*_raw` / `__ctx_store_tier0_raw`

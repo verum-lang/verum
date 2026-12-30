@@ -82,15 +82,18 @@ impl Sites {
     }
 
     /// A last-use proof may cross a plain Call only if this exact site
-    /// already entered an ordinary frame. A target ID or a prior invocation
-    /// in a different image cannot rule out implicit intercept arguments.
-    /// Match handle_call without warming a site or changing its verdict.
+    /// already entered an ordinary frame (or was verified as a non-intercepted
+    /// direct native call in the active image's baseline JIT cache). A target ID
+    /// or a prior invocation in a different image cannot rule out implicit
+    /// intercept arguments. Match handle_call without warming a site or changing
+    /// its verdict.
     pub(in crate::interpreter) fn reads_only_arguments(
         state: &InterpreterState,
         caller: FunctionId,
         operand_pc: u16,
     ) -> bool {
         Self::plain_body(state, caller, operand_pc).is_some()
+            || state.baseline_jit_verified_call_site(caller, operand_pc)
     }
 
     #[inline]

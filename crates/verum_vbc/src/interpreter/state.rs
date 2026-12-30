@@ -4344,6 +4344,22 @@ impl InterpreterState {
         self.baseline_jit.as_deref()
     }
 
+    /// True iff `(caller, operand_pc)` is a verified, non-intercepted direct
+    /// `Call` lowered to native `BLR` in the active image's baseline JIT cache.
+    #[inline]
+    pub(in crate::interpreter) fn baseline_jit_verified_call_site(
+        &self,
+        caller: FunctionId,
+        operand_pc: u16,
+    ) -> bool {
+        if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
+            return false;
+        }
+        self.baseline_jit.as_deref().is_some_and(|cache| {
+            cache.has_verified_native_call_site(&self.module, caller, operand_pc)
+        })
+    }
+
     /// Returns a snapshot of current execution state for debugging.
     pub fn debug_snapshot(&self) -> DebugSnapshot {
         DebugSnapshot {
