@@ -8,5 +8,6 @@ pub mod lean_export;
 pub mod limits;
 #[cfg(feature = "process")]
 pub mod process;
+pub mod projection;
 pub mod proof_checker;
 pub mod proof_checker_nbe;
