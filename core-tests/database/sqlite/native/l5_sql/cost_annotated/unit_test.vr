@@ -1,0 +1,38 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l5_sql, cost_annotated
+// @description: Unit tests for core.database.sqlite.native.l5_sql.cost_annotated (StatsCatalogue, annotate_with_cost, annotate_with_cost_schema, explain_annotated)
+
+module core_tests.database.sqlite.native.l5_sql.cost_annotated;
+
+mount core.database.sqlite.native.planner_cost.stats.table_stats_default;
+mount core.database.sqlite.native.l6_session.schema_cache.schema_cache_new;
+mount core.database.sqlite.native.l5_sql.parser.stmt.parse_one;
+mount core.database.sqlite.native.l5_sql.planner.plan_statement;
+mount core.database.sqlite.native.l5_sql.cost_annotated.{
+    stats_catalogue_new, annotate_with_cost, annotate_with_cost_schema, explain_annotated,
+};
+
+@test
+fn test_stats_catalogue_and_cost_annotation() {
+    let mut cat = stats_catalogue_new();
+    assert(!cat.fully_populated());
+    let _missing = cat.table_stats_for(&"users".clone());
+
+    cat.record_table(table_stats_default("users".clone(), 1000_i64));
+    assert(cat.fully_populated());
+    let _present = cat.table_stats_for(&"users".clone());
+
+    let stmt = parse_one(&"SELECT id, name FROM users WHERE id = 1 ORDER BY name LIMIT 10".clone()).unwrap();
+    let plan = plan_statement(&stmt).unwrap();
+
+    let annotated = annotate_with_cost(&plan, &cat);
+    let explained = explain_annotated(&annotated);
+    assert(explained.len() > 0);
+
+    let schema = schema_cache_new();
+    let schema_annotated = annotate_with_cost_schema(&plan, &cat, &schema);
+    let explained2 = explain_annotated(&schema_annotated);
+    assert(explained2.len() > 0);
+}

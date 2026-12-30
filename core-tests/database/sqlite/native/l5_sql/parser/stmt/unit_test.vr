@@ -1,0 +1,42 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l5_sql, parser, stmt
+// @description: Unit tests for core.database.sqlite.native.l5_sql.parser.stmt (parse_one, parse_batch, parse_statement across SELECT/DML/DDL/TX/PRAGMA/EXPLAIN and errors)
+
+module core_tests.database.sqlite.native.l5_sql.parser.stmt;
+
+mount core.database.sqlite.native.l5_sql.ast.SqlStatement;
+mount core.database.sqlite.native.l5_sql.parser.stmt.{
+    parse_one, parse_batch,
+};
+
+@test
+fn test_parse_one_core_statement_families() {
+    assert(parse_one(&"SELECT 1 + 2 AS s;".clone()).unwrap() is SqlStatement.SSelect(_));
+    assert(parse_one(&"INSERT INTO t (a) VALUES (1)".clone()).unwrap() is SqlStatement.SInsert(_));
+    assert(parse_one(&"UPDATE t SET a = 2 WHERE a = 1".clone()).unwrap() is SqlStatement.SUpdate(_));
+    assert(parse_one(&"DELETE FROM t WHERE a = 2".clone()).unwrap() is SqlStatement.SDelete(_));
+    assert(parse_one(&"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)".clone()).unwrap() is SqlStatement.SCreateTable(_));
+    assert(parse_one(&"DROP TABLE IF EXISTS t".clone()).unwrap() is SqlStatement.SDropTable(_));
+    assert(parse_one(&"BEGIN IMMEDIATE".clone()).unwrap() is SqlStatement.SBeginTransaction(_));
+    assert(parse_one(&"COMMIT".clone()).unwrap() is SqlStatement.SCommit);
+    assert(parse_one(&"ROLLBACK".clone()).unwrap() is SqlStatement.SRollback(_));
+    assert(parse_one(&"SAVEPOINT sp1".clone()).unwrap() is SqlStatement.SSavepoint(_));
+    assert(parse_one(&"RELEASE sp1".clone()).unwrap() is SqlStatement.SRelease(_));
+    assert(parse_one(&"PRAGMA cache_size = 2000".clone()).unwrap() is SqlStatement.SPragma(_));
+    assert(parse_one(&"EXPLAIN QUERY PLAN SELECT 1".clone()).unwrap() is SqlStatement.SExplain(_, true));
+    assert(parse_one(&"EXPLAIN SELECT 1".clone()).unwrap() is SqlStatement.SExplain(_, false));
+}
+
+@test
+fn test_parse_batch_and_error_guards() {
+    let stmts = parse_batch(&";; SELECT 1; ; SELECT 2 ;;".clone()).unwrap();
+    assert_eq(stmts.len(), 2);
+
+    // parse_one rejects empty input and multi-statement batches
+    assert(parse_one(&"   ; ; ".clone()) is Result.Err(_));
+    assert(parse_one(&"SELECT 1; SELECT 2".clone()) is Result.Err(_));
+    // Unrecognized leading token fails
+    assert(parse_one(&"FOOBAR 123".clone()) is Result.Err(_));
+}

@@ -1,0 +1,50 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l5_sql, planner
+// @description: Unit tests for core.database.sqlite.native.l5_sql.planner (plan_statement across SELECT/VALUES/INSERT/UPDATE/DELETE/DDL/TX/PRAGMA, PlanError, clone helpers)
+
+module core_tests.database.sqlite.native.l5_sql.planner;
+
+mount core.database.sqlite.native.l5_sql.parser.stmt.parse_one;
+mount core.database.sqlite.native.l5_sql.planner.{
+    PlanError, PlanNode, plan_error, plan_statement,
+};
+
+@test
+fn test_plan_statement_across_sql_families() {
+    let s_sel = parse_one(&"SELECT 1 + 2".clone()).unwrap();
+    assert(plan_statement(&s_sel) is Result.Ok(_));
+
+    let s_tbl = parse_one(&"SELECT a, b FROM items WHERE a = 1 ORDER BY b LIMIT 5".clone()).unwrap();
+    assert(plan_statement(&s_tbl) is Result.Ok(PlanNode.PnLimit(_, _, _)));
+
+    let s_ins = parse_one(&"INSERT INTO items (a, b) VALUES (1, 'x')".clone()).unwrap();
+    assert(plan_statement(&s_ins) is Result.Ok(PlanNode.PnInsert(_, _, _, _)));
+
+    let s_upd = parse_one(&"UPDATE items SET b = 'y' WHERE a = 1".clone()).unwrap();
+    assert(plan_statement(&s_upd) is Result.Ok(PlanNode.PnUpdate(_, _, _, _, _)));
+
+    let s_del = parse_one(&"DELETE FROM items WHERE a = 1".clone()).unwrap();
+    assert(plan_statement(&s_del) is Result.Ok(PlanNode.PnDelete(_, _, _)));
+
+    let s_ddl = parse_one(&"CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)".clone()).unwrap();
+    assert(plan_statement(&s_ddl) is Result.Ok(PlanNode.PnCreateTable(_)));
+
+    let s_tx = parse_one(&"BEGIN IMMEDIATE".clone()).unwrap();
+    assert(plan_statement(&s_tx) is Result.Ok(_));
+
+    let s_pragma = parse_one(&"PRAGMA cache_size = 1000".clone()).unwrap();
+    // Non-catalog PRAGMAs are handled outside the structural SQL planner
+    assert(plan_statement(&s_pragma) is Result.Err(_));
+}
+
+@test
+fn test_plan_error_equality_and_display() {
+    let e1 = plan_error("unsupported join".clone());
+    let e2 = plan_error("unsupported join".clone());
+    let e3 = plan_error("other".clone());
+    assert(e1 == e2);
+    assert(e1 != e3);
+    assert(f"{e1}".contains("unsupported join"));
+}

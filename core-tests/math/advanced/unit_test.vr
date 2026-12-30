@@ -1,0 +1,67 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: math, advanced, kernels
+// @description: Unit tests for core.math.advanced (KernelVariant CPU/GPU availability, SimdLevel, KernelRegistry, KernelError formatting)
+
+module core_tests.math.advanced;
+
+mount core.math.gpu.GPUBackend;
+mount core.math.advanced.{
+    KernelVariant, KernelRegistry, KernelError, SimdLevel,
+};
+
+@test
+fn test_kernel_variant_cpu_and_gpu_availability() {
+    let scalar = KernelVariant.cpu(SimdLevel.Scalar);
+    assert(scalar.available());
+    assert(scalar.backend is GPUBackend.None);
+    assert_eq(scalar.shared_memory, 0);
+
+    // Non-CPU backend or non-zero device resources are rejected for host callbacks
+    let gpu_var = KernelVariant {
+        backend: GPUBackend.Metal,
+        compute_capability: Maybe.None,
+        simd: Maybe.None,
+        block_size: Maybe.None,
+        shared_memory: 0,
+    };
+    assert(!gpu_var.available());
+
+    let shared_mem_var = KernelVariant {
+        backend: GPUBackend.None,
+        compute_capability: Maybe.None,
+        simd: Maybe.Some(SimdLevel.Scalar),
+        block_size: Maybe.None,
+        shared_memory: 4096,
+    };
+    assert(!shared_mem_var.available());
+
+    let block_var = KernelVariant {
+        backend: GPUBackend.None,
+        compute_capability: Maybe.None,
+        simd: Maybe.None,
+        block_size: Maybe.Some((16, 16)),
+        shared_memory: 0,
+    };
+    assert(!block_var.available());
+}
+
+@test
+fn test_kernel_registry_and_error_formatting() {
+    let _reg: KernelRegistry<Float> = KernelRegistry.new();
+    let e1 = f"{KernelError.InvalidName}";
+    let e2 = f"{KernelError.DuplicateName}";
+    let e3 = f"{KernelError.UnknownName}";
+    let e4 = f"{KernelError.InvalidArity}";
+    let e5 = f"{KernelError.UnsupportedVariant}";
+    let e6 = f"{KernelError.UnsupportedTensor}";
+    let e7 = f"{KernelError.ShapeMismatch}";
+    assert(e1.contains("invalid name"));
+    assert(e2.contains("duplicate name"));
+    assert(e3.contains("unknown name"));
+    assert(e4.contains("invalid arity"));
+    assert(e5.contains("unsupported variant"));
+    assert(e6.contains("unsupported tensor"));
+    assert(e7.contains("shape mismatch"));
+}

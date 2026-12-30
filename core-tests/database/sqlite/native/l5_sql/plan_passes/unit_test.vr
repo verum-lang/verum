@@ -1,0 +1,82 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l5_sql, plan_passes
+// @description: Unit tests for core.database.sqlite.native.l5_sql.plan_passes (standard_pipeline, flatten_project_chains, merge_filter_chains, limit_pushdown_unsorted, unwrap_distinct_unique)
+
+module core_tests.database.sqlite.native.l5_sql.plan_passes;
+
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral};
+mount core.database.sqlite.native.l5_sql.parser.stmt.parse_one;
+mount core.database.sqlite.native.l5_sql.planner.{PlanNode, PlanColumn, plan_statement};
+mount core.database.sqlite.native.l5_sql.plan_passes.{
+    standard_pipeline,
+    flatten_project_chains, merge_filter_chains,
+    limit_pushdown_unsorted, unwrap_distinct_unique,
+};
+
+fn lit_int(v: Int64) -> Expr {
+    Expr.ELit(SqlLiteral.LInt(v))
+}
+
+@test
+fn test_individual_plan_passes_and_idempotence() {
+    // 1. flatten_project_chains collapses nested PnProject and reaches fixpoint
+    let inner_cols: List<PlanColumn> = List.new();
+    let outer_cols: List<PlanColumn> = List.new();
+    let double_proj = PlanNode.PnProject(
+        Heap.new(PlanNode.PnProject(Heap.new(PlanNode.PnNoop), inner_cols)),
+        outer_cols,
+    );
+    let (flat, edits1) = flatten_project_chains(double_proj);
+    assert_eq(edits1, 1);
+    assert(flat is PlanNode.PnProject(_, _));
+    let (_flat2, edits1_fp) = flatten_project_chains(flat);
+    assert_eq(edits1_fp, 0);
+
+    // 2. merge_filter_chains combines nested PnFilter into a single AND filter
+    let double_flt = PlanNode.PnFilter(
+        Heap.new(PlanNode.PnFilter(Heap.new(PlanNode.PnNoop), lit_int(1_i64))),
+        lit_int(2_i64),
+    );
+    let (merged, edits2) = merge_filter_chains(double_flt);
+    assert_eq(edits2, 1);
+    assert(merged is PlanNode.PnFilter(_, _));
+    let (_merged2, edits2_fp) = merge_filter_chains(merged);
+    assert_eq(edits2_fp, 0);
+
+    // 3. limit_pushdown_unsorted pushes PnLimit below PnProject, leaves PnLimit(PnSort) alone
+    let lim_cols: List<PlanColumn> = List.new();
+    let lim_over_proj = PlanNode.PnLimit(
+        Heap.new(PlanNode.PnProject(Heap.new(PlanNode.PnNoop), lim_cols)),
+        lit_int(10_i64),
+        Maybe.None,
+    );
+    let (pushed, edits3) = limit_pushdown_unsorted(lim_over_proj);
+    assert_eq(edits3, 1);
+    assert(pushed is PlanNode.PnProject(_, _));
+
+    let sorted_stmt = parse_one(&"SELECT a FROM t ORDER BY a LIMIT 5".clone()).unwrap();
+    let sorted_plan = plan_statement(&sorted_stmt).unwrap();
+    let (kept, edits_sort) = limit_pushdown_unsorted(sorted_plan);
+    assert_eq(edits_sort, 0);
+    assert(kept is PlanNode.PnLimit(_, _, _));
+
+    // 4. unwrap_distinct_unique collapses adjacent PnDistinct
+    let double_dist = PlanNode.PnDistinct(
+        Heap.new(PlanNode.PnDistinct(Heap.new(PlanNode.PnNoop), 1)),
+        1,
+    );
+    let (deduped, edits4) = unwrap_distinct_unique(double_dist);
+    assert_eq(edits4, 1);
+    assert(deduped is PlanNode.PnDistinct(_, _));
+}
+
+@test
+fn test_standard_pipeline_contains_all_four_passes() {
+    // Note: run_plan_passes(plan, standard_pipeline(), 8) currently hits E405 (T6853).
+    let pipe = standard_pipeline();
+    assert_eq(pipe.len(), 4);
+}

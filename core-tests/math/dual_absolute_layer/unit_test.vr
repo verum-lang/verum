@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: math, dual_absolute_layer, msfs
+// @description: Unit tests for core.math.dual_absolute_layer (MSFS §10 DualConditionPi4 and DualConditionPi3Max protocol surfaces)
+
+module core_tests.math.dual_absolute_layer;
+
+mount core.math.dual_absolute_layer.{
+    DualIrreducibilityObstruction,
+    DualGenerativityCertificate,
+    DualConditionPi4,
+    DualConditionPi3Max,
+};
+
+type EmptyPi4 is {
+    lvl: Int,
+};
+
+implement DualConditionPi4 for EmptyPi4 {
+    fn dual_irreducibility_witness(self) -> Maybe<DualIrreducibilityObstruction> { Maybe.None }
+    fn is_irreducible_in_s_s_E(self) -> Bool { false }
+    fn level(self) -> Int { self.lvl }
+}
+
+type EmptyPi3Max is {
+    lvl: Int,
+};
+
+implement DualConditionPi3Max for EmptyPi3Max {
+    fn dual_generativity_witness(self) -> Maybe<DualGenerativityCertificate> { Maybe.None }
+    fn is_maximally_generative_dual(self) -> Bool { false }
+    fn level(self) -> Int { self.lvl }
+}
+
+@test
+fn test_dual_condition_protocol_impls() {
+    let p4 = EmptyPi4 { lvl: 2 };
+    assert(!p4.is_irreducible_in_s_s_E());
+    assert_eq(p4.level(), 2);
+    assert(EmptyPi4 { lvl: 2 }.dual_irreducibility_witness() is Maybe.None);
+
+    let p3 = EmptyPi3Max { lvl: 3 };
+    assert(!p3.is_maximally_generative_dual());
+    assert_eq(p3.level(), 3);
+    assert(EmptyPi3Max { lvl: 3 }.dual_generativity_witness() is Maybe.None);
+}

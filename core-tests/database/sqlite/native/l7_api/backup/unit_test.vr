@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, backup
+// @description: Unit tests for core.database.sqlite.native.l7_api.backup (backup_init_into, page_count/remaining, backup_finish/abandon, readonly/unpersisted error guards)
+
+module core_tests.database.sqlite.native.l7_api.backup;
+
+mount core.database.sqlite.native.l7_api.database.{SqliteApiDbError, open_admin, open_readonly};
+mount core.database.sqlite.native.l7_api.backup.{
+    backup_init_into, backup_finish, backup_abandon,
+};
+
+@test
+fn test_backup_init_into_empty_memory_and_finish() {
+    let src = open_admin().unwrap();
+    let dst = open_admin().unwrap();
+
+    let session = backup_init_into(&src, dst).unwrap();
+    assert_eq(session.page_count(), 0);
+    assert_eq(session.remaining(), 0);
+
+    let returned_dst = backup_finish(session);
+    returned_dst.close();
+}
+
+@test
+fn test_backup_init_abandon_and_error_guards() {
+    // Readonly destination rejected
+    let src1 = open_admin().unwrap();
+    let ro_dst = open_readonly().unwrap();
+    assert(backup_init_into(&src1, ro_dst) is Result.Err(SqliteApiDbError.DbReadonly));
+
+    // Unpersisted SQL catalog changes on source rejected with DbUnsupported
+    let mut dirty_src = open_admin().unwrap();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY)".clone();
+    assert(dirty_src.execute(&ddl) is Result.Ok(_));
+    let dst2 = open_admin().unwrap();
+    assert(backup_init_into(&dirty_src, dst2) is Result.Err(SqliteApiDbError.DbUnsupported(_)));
+
+    // Abandon returns destination cleanly on a valid session
+    let src3 = open_admin().unwrap();
+    let clean_dst = open_admin().unwrap();
+    let s2 = backup_init_into(&src3, clean_dst).unwrap();
+    let abandoned = backup_abandon(s2);
+    abandoned.close();
+}

@@ -1,0 +1,47 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l5_sql, parser, token_stream
+// @description: Unit tests for core.database.sqlite.native.l5_sql.parser.token_stream (SqlTokenStream peek, advance, keyword/punct/op matching, SqlParseError)
+
+module core_tests.database.sqlite.native.l5_sql.parser.token_stream;
+
+mount core.database.sqlite.native.l5_sql.lexer.{SqlKeyword, Punct, Operator, lex};
+mount core.database.sqlite.native.l5_sql.parser.token_stream.{
+    SqlParseError, parse_error, stream_new,
+};
+
+@test
+fn test_token_stream_navigation_and_matchers() {
+    let tokens = lex(&"SELECT a, b FROM t WHERE a = 1;".clone()).unwrap();
+    let mut ts = stream_new(tokens);
+
+    assert_eq(ts.position(), 0);
+    assert(ts.len() > 8);
+    assert(!ts.at_eof());
+
+    assert(ts.check_keyword(SqlKeyword.KwSelect));
+    assert(!ts.check_keyword(SqlKeyword.KwFrom));
+    assert(ts.accept_keyword(SqlKeyword.KwSelect));
+    assert_eq(ts.position(), 1);
+
+    // Expect wrong keyword fails with SqlParseError at current position
+    assert(ts.expect_keyword(SqlKeyword.KwFrom) == Result.Err(parse_error("expected keyword".clone(), 1)));
+
+    // Consume `a`, `,`, `b`
+    let _a = ts.advance();
+    assert(ts.check_punct(Punct.PComma));
+    assert(ts.expect_punct(Punct.PComma) is Result.Ok(_));
+    assert(ts.expect_punct(Punct.PComma) is Result.Err(_));
+    let _b = ts.advance();
+
+    assert(ts.expect_keyword(SqlKeyword.KwFrom) is Result.Ok(_));
+    let _t = ts.advance();
+    assert(ts.expect_keyword(SqlKeyword.KwWhere) is Result.Ok(_));
+    let _a2 = ts.advance();
+    assert(ts.check_op(Operator.OpEq));
+    let _eq = ts.advance();
+    let _one = ts.advance();
+    assert(ts.accept_punct(Punct.PSemicolon));
+    assert(ts.at_eof());
+}

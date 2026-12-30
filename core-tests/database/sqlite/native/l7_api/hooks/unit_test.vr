@@ -1,0 +1,26 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, hooks
+// @description: Unit tests for core.database.sqlite.native.l7_api.hooks (has_{commit,rollback,update,authorizer}_hook defaults and clear_commit_hook)
+
+module core_tests.database.sqlite.native.l7_api.hooks;
+
+mount core.database.sqlite.native.l7_api.database.open_admin;
+mount core.database.sqlite.native.l7_api.hooks.{
+    clear_commit_hook, has_commit_hook, has_rollback_hook, has_update_hook, has_authorizer,
+};
+
+@test
+fn test_hooks_default_absence_and_clear() {
+    let db = open_admin().unwrap();
+    assert(!has_commit_hook(&db));
+    assert(!has_rollback_hook(&db));
+    assert(!has_update_hook(&db));
+    assert(!has_authorizer(&db));
+    db.close();
+
+    // Note: subsequent calls on the same Database after &mut self hit E312 (same class as T6841).
+    let mut db2 = open_admin().unwrap();
+    clear_commit_hook(&mut db2);
+}

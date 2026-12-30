@@ -1,0 +1,49 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: database, sqlite, native, l7_api, blob
+// @description: Unit tests for core.database.sqlite.native.l7_api.blob (blob_open, blob_bytes, blob_read, blob_write, blob_reopen, blob_close error guards)
+
+module core_tests.database.sqlite.native.l7_api.blob;
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.l7_api.database.{SqliteApiDbError, open_admin, open_readonly};
+mount core.database.sqlite.native.l7_api.blob.{
+    blob_open, blob_bytes, blob_read, blob_write, blob_reopen, blob_close,
+};
+
+@test
+fn test_blob_open_guards() {
+    let main_schema = "main".clone();
+    let tbl = "missing".clone();
+    let col = "c".clone();
+
+    // Note: chaining multiple &mut Database calls on the same handle currently triggers E312 (same class as T6841).
+    let mut ro1 = open_readonly().unwrap();
+    assert(blob_open(&mut ro1, &main_schema, &tbl, &col, 1_i64, true) == Result.Err(SqliteApiDbError.DbReadonly));
+
+    let mut ro2 = open_readonly().unwrap();
+    assert(blob_open(&mut ro2, &main_schema, &tbl, &col, 0_i64, false) is Result.Err(SqliteApiDbError.DbBindRange(_)));
+
+    let mut ro3 = open_readonly().unwrap();
+    assert(blob_open(&mut ro3, &main_schema, &tbl, &col, 1_i64, false) is Result.Err(SqliteApiDbError.DbCannotOpen(_)));
+}
+
+@test
+fn test_blob_closed_handle_operations() {
+    let db = open_admin().unwrap();
+    assert(blob_bytes(&db, 999_i64) is Result.Err(SqliteApiDbError.DbCannotOpen(_)));
+    assert(blob_read(&db, 999_i64, 0, 4) is Result.Err(SqliteApiDbError.DbCannotOpen(_)));
+    db.close();
+
+    let mut db_w = open_admin().unwrap();
+    let mut data: List<Byte> = List.new();
+    data.push(1_u8);
+    assert(blob_write(&mut db_w, 999_i64, 0, data.as_slice()) is Result.Err(SqliteApiDbError.DbCannotOpen(_)));
+
+    let mut db_r = open_admin().unwrap();
+    assert(blob_reopen(&mut db_r, 999_i64, 1_i64) is Result.Err(SqliteApiDbError.DbCannotOpen(_)));
+
+    let mut db_c = open_admin().unwrap();
+    assert(blob_close(&mut db_c, 999_i64) is Result.Ok(_));
+}

@@ -1,0 +1,130 @@
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: math, infinity_topos, cech, descent, coherence
+// @description: Unit tests for core.math.infinity_topos (compute_cech_nerve, face/degeneracy maps, check_descent obstructions, Translation & check_coherence)
+
+module core_tests.math.infinity_topos;
+
+mount core.collections.list.List;
+mount core.math.infinity_topos.{
+    CechNerve, CechRestrictions, DescentObstruction, DescentResult,
+    CoherenceViolation, Translation,
+    compute_cech_nerve, check_descent, check_coherence,
+};
+
+type ConstRestrictions is {};
+
+implement CechRestrictions for ConstRestrictions {
+    fn to_member(&self, _target: Int, _member: Int, global_section: Int) -> Int {
+        global_section
+    }
+    fn from_first(&self, _first: Int, _second: Int, first_section: Int) -> Int {
+        first_section
+    }
+    fn from_second(&self, _first: Int, _second: Int, second_section: Int) -> Int {
+        second_section
+    }
+}
+
+type SkewOverlapRestrictions is {};
+
+implement CechRestrictions for SkewOverlapRestrictions {
+    fn to_member(&self, _target: Int, _member: Int, global_section: Int) -> Int {
+        global_section
+    }
+    fn from_first(&self, first: Int, _second: Int, first_section: Int) -> Int {
+        first_section + first
+    }
+    fn from_second(&self, _first: Int, second: Int, second_section: Int) -> Int {
+        second_section + second
+    }
+}
+
+@test
+fn test_cech_nerve_simplicial_identities_and_validation() {
+    let mut cover: List<Int> = List.new();
+    cover.push(10);
+    cover.push(20);
+
+    // Invalid levels rejected
+    assert(compute_cech_nerve(&cover, 0, -1) is Result.Err(_));
+    assert(compute_cech_nerve(&cover, 0, 6) is Result.Err(_));
+
+    let nerve = compute_cech_nerve(&cover, 0, 2).unwrap();
+    assert(nerve.component_count(0) == Maybe.Some(2));
+    assert(nerve.component_count(1) == Maybe.Some(4));
+    assert(nerve.component_count(2) == Maybe.Some(8));
+    assert(nerve.component_count(3) is Maybe.None);
+
+    // Component (1, 1) in radix 2 over [10, 20] is [10, 20]
+    let c11 = nerve.component(1, 1).unwrap();
+    assert_eq(c11.len(), 2);
+    assert_eq(c11[0], 10);
+    assert_eq(c11[1], 20);
+
+    // Simplicial identity: d_0(s_0(x)) == x and d_1(s_0(x)) == x
+    let deg0 = nerve.degeneracy(0, 1, 0).unwrap();
+    assert(nerve.face(1, deg0, 0) == Maybe.Some(1));
+    assert(nerve.face(1, deg0, 1) == Maybe.Some(1));
+}
+
+@test
+fn test_check_descent_satisfied_and_obstructions() {
+    let mut cover: List<Int> = List.new();
+    cover.push(1);
+    cover.push(2);
+    let nerve = compute_cech_nerve(&cover, 0, 1).unwrap();
+    let nerve_lvl0 = compute_cech_nerve(&cover, 0, 0).unwrap();
+
+    let mut matching: List<Int> = List.new();
+    matching.push(7);
+    matching.push(7);
+    let const_r = ConstRestrictions {};
+
+    // Satisfied descent
+    assert(check_descent(&const_r, &matching, &nerve, 7) is DescentResult.Satisfied { global_section: 7 });
+
+    // Section count mismatch
+    let mut short: List<Int> = List.new();
+    short.push(7);
+    assert(check_descent(&const_r, &short, &nerve, 7) is DescentResult.Failed { obstruction: DescentObstruction.SectionCount { members: 2, sections: 1 } });
+
+    // Missing overlap level (max_level < 1)
+    assert(check_descent(&const_r, &matching, &nerve_lvl0, 7) is DescentResult.Failed { obstruction: DescentObstruction.MissingOverlapLevel });
+
+    // Global restriction mismatch
+    assert(check_descent(&const_r, &matching, &nerve, 9) is DescentResult.Failed { obstruction: DescentObstruction.GlobalRestriction { .. } });
+
+    // Overlap restriction disagreement on (1, 2)
+    let skew = SkewOverlapRestrictions {};
+    assert(check_descent(&skew, &matching, &nerve, 7) is DescentResult.Failed { obstruction: DescentObstruction.OverlapRestriction { .. } });
+}
+
+@test
+fn test_check_coherence_clean_and_violations() {
+    let _miss = CoherenceViolation.missing_translation("A".clone(), "C".clone());
+
+    let mut m12: List<(Text, Text)> = List.new();
+    m12.push(("p".clone(), "q".clone()));
+    let mut m23: List<(Text, Text)> = List.new();
+    m23.push(("q".clone(), "r".clone()));
+    let mut m13_ok: List<(Text, Text)> = List.new();
+    m13_ok.push(("p".clone(), "r".clone()));
+
+    let mut coherent: List<Translation> = List.new();
+    coherent.push(Translation.new("T1".clone(), "T2".clone(), 0.0, m12.clone()));
+    coherent.push(Translation.new("T2".clone(), "T3".clone(), 0.0, m23.clone()));
+    coherent.push(Translation.new("T1".clone(), "T3".clone(), 0.0, m13_ok));
+    assert_eq(check_coherence(&coherent).len(), 0);
+
+    // Mismatched mapping + nonzero functorial deviation triggers both violations
+    let mut m13_bad: List<(Text, Text)> = List.new();
+    m13_bad.push(("p".clone(), "wrong".clone()));
+    let mut broken: List<Translation> = List.new();
+    broken.push(Translation.new("T1".clone(), "T2".clone(), 0.25, m12));
+    broken.push(Translation.new("T2".clone(), "T3".clone(), 0.25, m23));
+    broken.push(Translation.new("T1".clone(), "T3".clone(), 0.0, m13_bad));
+    let vs = check_coherence(&broken);
+    assert_eq(vs.len(), 2);
+}
