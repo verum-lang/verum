@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/vacuum_into_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vacuum_into_api, mode
+
+mount core.database.sqlite.native.vacuum_into_api.mode.{
+    VacuumMode, mode_name, requires_exclusive_on_source,
+    produces_new_file, can_run_concurrent_with_readers,
+};
+
+@test
+fn test_vacuum_modes() {
+    let ip = VacuumMode.VmInPlace;
+    let it = VacuumMode.VmInto;
+
+    assert_eq(mode_name(&ip), "in_place");
+    assert_eq(mode_name(&it), "into");
+    assert(requires_exclusive_on_source(&ip) && !requires_exclusive_on_source(&it));
+    assert(!produces_new_file(&ip) && produces_new_file(&it));
+    assert(!can_run_concurrent_with_readers(&ip) && can_run_concurrent_with_readers(&it));
+}

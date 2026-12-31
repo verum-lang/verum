@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/vdbe_register_model/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vdbe_register_model, flags
+
+mount core.database.sqlite.native.vdbe_register_model.flags.{
+    f_null, f_dyn, f_static, f_ephemeral, f_zeroblob, f_subtype,
+    is_set, set_bit, clear_bit, owns_buffer, is_static_buffer,
+    is_ephemeral_buffer, ownership_bits_valid,
+    is_null_flag, is_zeroblob_flag, is_subtype_valid,
+};
+
+@test
+fn test_vdbe_register_mem_flags() {
+    let mut fl = set_bit(f_null(), f_dyn());
+    assert(is_null_flag(fl));
+    assert(owns_buffer(fl));
+    assert(ownership_bits_valid(fl));
+
+    // Setting two ownership bits violates mutual exclusion
+    let bad = set_bit(fl, f_static());
+    assert(is_static_buffer(bad));
+    assert(!ownership_bits_valid(bad));
+
+    fl = clear_bit(fl, f_dyn());
+    fl = set_bit(fl, f_ephemeral());
+    assert(is_ephemeral_buffer(fl) && ownership_bits_valid(fl));
+
+    let zb = set_bit(f_zeroblob(), f_subtype());
+    assert(is_zeroblob_flag(zb) && is_subtype_valid(zb));
+    assert(is_set(zb, f_subtype()));
+}

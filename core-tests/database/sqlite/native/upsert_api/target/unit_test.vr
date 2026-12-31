@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/upsert_api/target/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, upsert_api, target
+
+mount core.database.sqlite.native.upsert_api.target.{
+    new_any, new_on, with_where, is_specific, arity, has_partial_pred,
+};
+
+@test
+fn test_upsert_conflict_targets() {
+    let any_t = new_any();
+    assert(!is_specific(&any_t));
+    assert_eq(arity(&any_t), 0);
+    assert(!has_partial_pred(&any_t));
+
+    let mut cols: List<Text> = List.new();
+    cols.push("tenant_id".clone());
+    cols.push("sku".clone());
+    let spec = with_where(new_on(cols), "active = 1".clone());
+    assert(is_specific(&spec));
+    assert_eq(arity(&spec), 2);
+    assert(has_partial_pred(&spec));
+}

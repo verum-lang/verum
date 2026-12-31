@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/vfs_xshm_methods/method/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_xshm_methods, method
+
+mount core.database.sqlite.native.vfs_xshm_methods.method.{
+    ShmMethod, method_name, may_block, must_always_succeed, region_size_bytes,
+};
+
+@test
+fn test_vfs_xshm_methods_taxonomy() {
+    assert_eq(region_size_bytes(), 32768);
+    assert_eq(method_name(&ShmMethod.SmMap), "xShmMap");
+    assert_eq(method_name(&ShmMethod.SmLock), "xShmLock");
+    assert_eq(method_name(&ShmMethod.SmBarrier), "xShmBarrier");
+    assert_eq(method_name(&ShmMethod.SmUnmap), "xShmUnmap");
+
+    assert(may_block(&ShmMethod.SmMap) && !may_block(&ShmMethod.SmBarrier));
+    assert(must_always_succeed(&ShmMethod.SmBarrier) && must_always_succeed(&ShmMethod.SmUnmap));
+    assert(!must_always_succeed(&ShmMethod.SmLock));
+}

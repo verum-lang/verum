@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/vfs_xshm_methods/lock_op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_xshm_methods, lock_op
+
+mount core.database.sqlite.native.vfs_xshm_methods.lock_op.{
+    f_unlock, f_lock, f_shared, f_exclusive, total_slots,
+    is_unlock, is_lock, is_shared_mode, is_exclusive_mode,
+    is_well_formed, range_is_valid,
+};
+
+@test
+fn test_vfs_xshm_lock_ops_and_slot_ranges() {
+    assert_eq(total_slots(), 8);
+    let ls = f_lock() | f_shared();
+    let ue = f_unlock() | f_exclusive();
+    let bad_both = f_lock() | f_unlock() | f_shared();
+
+    assert(is_lock(ls) && is_shared_mode(ls) && is_well_formed(ls));
+    assert(is_unlock(ue) && is_exclusive_mode(ue) && is_well_formed(ue));
+    assert(!is_well_formed(bad_both));
+    assert(!is_well_formed(f_lock()));
+
+    assert(range_is_valid(0, 8));
+    assert(range_is_valid(3, 2));
+    assert(!range_is_valid(-1, 1));
+    assert(!range_is_valid(7, 2));
+}

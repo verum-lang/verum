@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/version_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, version_api, engine
+
+mount core.database.sqlite.native.version_api.identity.{new_version};
+mount core.database.sqlite.native.version_api.compile_option.{default_registry};
+mount core.database.sqlite.native.version_api.engine.{
+    sqlite3_libversion, sqlite3_libversion_number, sqlite3_sourceid,
+    sqlite3_compileoption_get, sqlite3_compileoption_used,
+};
+
+@test
+fn test_version_api_engine_facades() {
+    let v = new_version(3, 47, 0, "loom-src-1".clone());
+    let reg = default_registry();
+
+    assert_eq(sqlite3_libversion(&v), "3.47.0");
+    assert_eq(sqlite3_libversion_number(&v), 3047000);
+    assert_eq(sqlite3_sourceid(&v), "loom-src-1");
+    assert(sqlite3_compileoption_get(&reg, 0) is Maybe.Some(_));
+    assert_eq(sqlite3_compileoption_used(&reg, &"SQLITE_ENABLE_RTREE".clone()), 1);
+    assert_eq(sqlite3_compileoption_used(&reg, &"MISSING".clone()), 0);
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/vdbe_register_model/cell/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vdbe_register_model, cell
+
+mount core.database.sqlite.native.vdbe_register_model.cell.{
+    null_cell, int_cell, real_cell, str_cell, blob_cell,
+    is_null, is_numeric_cell, carries_payload, is_user_visible,
+    flags_consistent, reset_to_null,
+};
+
+@test
+fn test_vdbe_register_mem_cells() {
+    let nc = null_cell();
+    let ic = int_cell(7_i64);
+    let rc = real_cell(2.5);
+    let sc = str_cell(12);
+    let bc = blob_cell(32);
+
+    assert(is_null(&nc) && !is_numeric_cell(&nc) && flags_consistent(&nc));
+    assert(is_numeric_cell(&ic) && is_numeric_cell(&rc));
+    assert(carries_payload(&sc) && carries_payload(&bc) && !carries_payload(&ic));
+    assert(is_user_visible(&sc) && is_user_visible(&bc));
+
+    let cleared = reset_to_null(ic);
+    assert(is_null(&cleared) && flags_consistent(&cleared));
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/vacuum_into_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vacuum_into_api, spec
+
+mount core.database.sqlite.native.vacuum_into_api.spec.{
+    in_place, into_file, with_schema, is_well_formed,
+    touches_attached_db, needs_exclusive_source, outputs_new_file,
+};
+
+@test
+fn test_vacuum_specs() {
+    let ip = in_place();
+    assert(is_well_formed(&ip));
+    assert(needs_exclusive_source(&ip));
+    assert(!outputs_new_file(&ip));
+    assert(!touches_attached_db(&ip));
+
+    let aux = with_schema(into_file("/tmp/backup.db".clone()), "aux1".clone());
+    assert(is_well_formed(&aux));
+    assert(!needs_exclusive_source(&aux));
+    assert(outputs_new_file(&aux));
+    assert(touches_attached_db(&aux));
+
+    let empty_target = into_file("".clone());
+    assert(!is_well_formed(&empty_target));
+}

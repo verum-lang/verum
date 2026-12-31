@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/vdbe_register_model/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vdbe_register_model, kind
+
+mount core.database.sqlite.native.vdbe_register_model.kind.{
+    MemKind, kind_name, is_numeric, is_textual,
+    is_payload_bearing, is_sql_value, sqlite_type_code,
+};
+
+@test
+fn test_vdbe_register_mem_kinds() {
+    assert_eq(kind_name(&MemKind.MkNull), "null");
+    assert_eq(kind_name(&MemKind.MkInt), "int");
+    assert_eq(kind_name(&MemKind.MkReal), "real");
+    assert_eq(kind_name(&MemKind.MkStr), "str");
+    assert_eq(kind_name(&MemKind.MkBlob), "blob");
+    assert_eq(kind_name(&MemKind.MkRowSet), "rowset");
+    assert_eq(kind_name(&MemKind.MkFrame), "frame");
+    assert_eq(kind_name(&MemKind.MkUndefined), "undefined");
+
+    assert(is_numeric(&MemKind.MkInt) && is_numeric(&MemKind.MkReal) && !is_numeric(&MemKind.MkStr));
+    assert(is_textual(&MemKind.MkStr) && !is_textual(&MemKind.MkBlob));
+    assert(is_payload_bearing(&MemKind.MkStr) && is_payload_bearing(&MemKind.MkBlob) && !is_payload_bearing(&MemKind.MkInt));
+    assert(is_sql_value(&MemKind.MkNull) && !is_sql_value(&MemKind.MkRowSet) && !is_sql_value(&MemKind.MkFrame));
+
+    assert_eq(sqlite_type_code(&MemKind.MkInt), 1);
+    assert_eq(sqlite_type_code(&MemKind.MkReal), 2);
+    assert_eq(sqlite_type_code(&MemKind.MkStr), 3);
+    assert_eq(sqlite_type_code(&MemKind.MkBlob), 4);
+    assert_eq(sqlite_type_code(&MemKind.MkNull), 5);
+    assert_eq(sqlite_type_code(&MemKind.MkUndefined), 0);
+}

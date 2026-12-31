@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/value_api/datatype/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_api, datatype
+
+mount core.database.sqlite.native.value_api.datatype.{
+    Datatype, datatype_numeric, datatype_name, from_numeric,
+};
+
+@test
+fn test_value_api_datatypes() {
+    assert_eq(datatype_numeric(&Datatype.DtInteger), 1);
+    assert_eq(datatype_numeric(&Datatype.DtFloat), 2);
+    assert_eq(datatype_numeric(&Datatype.DtText), 3);
+    assert_eq(datatype_numeric(&Datatype.DtBlob), 4);
+    assert_eq(datatype_numeric(&Datatype.DtNull), 5);
+
+    assert_eq(datatype_name(&from_numeric(1)), "INTEGER");
+    assert_eq(datatype_name(&from_numeric(2)), "FLOAT");
+    assert_eq(datatype_name(&from_numeric(3)), "TEXT");
+    assert_eq(datatype_name(&from_numeric(4)), "BLOB");
+    assert_eq(datatype_name(&from_numeric(5)), "NULL");
+    assert_eq(datatype_name(&from_numeric(99)), "NULL");
+}

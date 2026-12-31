@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/verify/file_format_invariants/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, verify, file_format_invariants
+
+mount core.database.sqlite.native.verify.file_format_invariants.{
+    header_magic_valid, page_size_is_legal, reserved_space_valid,
+    version_byte_valid, auto_vacuum_mode_valid, page_count_in_range,
+    header_well_formed,
+};
+
+@test
+fn test_verify_file_format_invariants() {
+    let magic_str = "SQLite format 3";
+    let magic_bytes = magic_str.as_bytes();
+    let mut hdr: List<Byte> = List.new();
+    let mut i = 0;
+    while i < magic_bytes.len() {
+        hdr.push(magic_bytes[i]);
+        i = i + 1;
+    }
+    hdr.push(0 as Byte);
+
+    assert(header_magic_valid(&hdr));
+    assert(!header_magic_valid(&List.new()));
+
+    assert(page_size_is_legal(4096));
+    assert(page_size_is_legal(65536));
+    assert(!page_size_is_legal(3000));
+
+    assert(reserved_space_valid(0, 4096));
+    assert(!reserved_space_valid(300, 4096));
+    assert(version_byte_valid(1 as Byte) && version_byte_valid(2 as Byte));
+    assert(!version_byte_valid(3 as Byte));
+    assert(auto_vacuum_mode_valid(0) && auto_vacuum_mode_valid(2) && !auto_vacuum_mode_valid(3));
+    assert(page_count_in_range(10, 1000) && !page_count_in_range(0, 1000));
+    assert(header_well_formed(&hdr, 4096, 0, 10, 1000));
+}

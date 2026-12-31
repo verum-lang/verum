@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/verify/wal_invariants/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, verify, wal_invariants
+
+mount core.database.sqlite.native.verify.wal_invariants.{
+    checksum_chain_continuous, last_commit_index, no_split_commit,
+    checkpoint_is_idempotent, recovery_truncates_to_last_commit,
+    recovery_preserves_commits,
+};
+
+@test
+fn test_verify_wal_invariants_empty_boundaries() {
+    let empty_frames = List.new();
+    let empty_chain = List.new();
+    let empty_imgs = List.new();
+
+    assert(checksum_chain_continuous(&empty_frames, 1, 2, &empty_chain));
+    assert(last_commit_index(&empty_frames) is Maybe.None);
+    assert(no_split_commit(&empty_frames));
+    assert(checkpoint_is_idempotent(&empty_imgs, &empty_imgs, &empty_imgs));
+    assert(recovery_truncates_to_last_commit(0, &empty_frames) is Maybe.None);
+    assert(recovery_preserves_commits(&empty_frames, 0));
+}

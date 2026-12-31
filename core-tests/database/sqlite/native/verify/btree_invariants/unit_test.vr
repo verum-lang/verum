@@ -1,0 +1,55 @@
+// =============================================================================
+// database/sqlite/native/verify/btree_invariants/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, verify, btree_invariants
+
+mount core.database.sqlite.native.verify.btree_invariants.{
+    cells_strictly_ascending, cells_ascending_or_equal,
+    page_fill_factor_ok, heights_uniform, no_duplicate_child_pointers,
+    all_separators_well_formed, btree_well_formed,
+};
+
+@test
+fn test_verify_btree_invariants() {
+    let mut asc: List<Int64> = List.new();
+    asc.push(1_i64);
+    asc.push(5_i64);
+    asc.push(9_i64);
+    assert(cells_strictly_ascending(&asc));
+    assert(cells_ascending_or_equal(&asc));
+
+    let mut dup: List<Int64> = List.new();
+    dup.push(1_i64);
+    dup.push(5_i64);
+    dup.push(5_i64);
+    assert(!cells_strictly_ascending(&dup));
+    assert(cells_ascending_or_equal(&dup));
+
+    assert(page_fill_factor_ok(0, 4096, true));
+    assert(page_fill_factor_ok(1400, 4096, false));
+    assert(!page_fill_factor_ok(500, 4096, false));
+
+    let mut h_ok: List<Int> = List.new();
+    h_ok.push(3);
+    h_ok.push(3);
+    assert(heights_uniform(&h_ok));
+    h_ok.push(2);
+    assert(!heights_uniform(&h_ok));
+
+    let mut children: List<Int64> = List.new();
+    children.push(2_i64);
+    children.push(3_i64);
+    assert(no_duplicate_child_pointers(&children));
+    children.push(2_i64);
+    assert(!no_duplicate_child_pointers(&children));
+
+    assert(all_separators_well_formed(&List.new()));
+    let mut pages: List<List<Int64>> = List.new();
+    pages.push(asc);
+    let mut h1: List<Int> = List.new();
+    h1.push(1);
+    assert(btree_well_formed(&pages, &h1, &List.new(), &List.new()));
+}

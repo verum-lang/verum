@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/view_variants_api/scope/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, view_variants_api, scope
+
+mount core.database.sqlite.native.view_variants_api.scope.{
+    ViewScope, scope_name, survives_connection_close,
+    belongs_to_main, attached_db_name,
+};
+
+@test
+fn test_view_variants_scopes() {
+    let m = ViewScope.VsMain;
+    let t = ViewScope.VsTemp;
+    let a = ViewScope.VsAttached("aux".clone());
+
+    assert_eq(scope_name(&m), "main");
+    assert_eq(scope_name(&t), "temp");
+    assert_eq(scope_name(&a), "attached");
+
+    assert(survives_connection_close(&m) && survives_connection_close(&a));
+    assert(!survives_connection_close(&t));
+    assert(belongs_to_main(&m) && !belongs_to_main(&t));
+    assert_eq(attached_db_name(&a), "aux");
+    assert_eq(attached_db_name(&m), "");
+}

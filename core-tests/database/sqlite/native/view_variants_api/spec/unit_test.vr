@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/view_variants_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, view_variants_api, spec
+
+mount core.database.sqlite.native.view_variants_api.spec.{
+    new, as_temp, in_attached, with_if_not_exists, with_column_aliases,
+    is_persistent, in_main_schema, has_column_aliases, alias_count,
+};
+
+@test
+fn test_view_variants_specs() {
+    let mut aliases: List<Text> = List.new();
+    aliases.push("uid".clone());
+    aliases.push("total".clone());
+
+    let main_v = with_column_aliases(
+        with_if_not_exists(new("v_summary".clone(), "SELECT id, amt FROM orders".clone())),
+        aliases,
+    );
+    assert(is_persistent(&main_v));
+    assert(in_main_schema(&main_v));
+    assert(has_column_aliases(&main_v));
+    assert_eq(alias_count(&main_v), 2);
+
+    let tmp_v = as_temp(new("v_tmp".clone(), "SELECT 1".clone()));
+    assert(!is_persistent(&tmp_v) && !in_main_schema(&tmp_v) && !has_column_aliases(&tmp_v));
+
+    let aux_v = in_attached(new("v_aux".clone(), "SELECT 1".clone()), "analytics".clone());
+    assert(is_persistent(&aux_v) && !in_main_schema(&aux_v));
+}

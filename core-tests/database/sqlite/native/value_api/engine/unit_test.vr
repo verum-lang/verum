@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/value_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_api, engine
+
+mount core.database.sqlite.native.value_api.value.{
+    new_int, new_double, new_text, new_null,
+    mark_from_bind, mark_nochange, set_subtype,
+};
+mount core.database.sqlite.native.value_api.engine.{
+    sqlite3_value_type, sqlite3_value_numeric_type,
+    sqlite3_value_int, sqlite3_value_int64, sqlite3_value_double,
+    sqlite3_value_text, sqlite3_value_bytes,
+    sqlite3_value_subtype, sqlite3_value_frombind, sqlite3_value_nochange,
+};
+
+@test
+fn test_value_api_engine_accessors() {
+    let mut vi = new_int(123_i64);
+    mark_from_bind(&mut vi);
+    set_subtype(&mut vi, 0x4A);
+    assert_eq(sqlite3_value_type(&vi), 1);
+    assert_eq(sqlite3_value_numeric_type(&vi), 1);
+    assert_eq(sqlite3_value_int(&vi), 123);
+    assert_eq(sqlite3_value_int64(&vi), 123_i64);
+    assert_eq(sqlite3_value_double(&vi), 123.0);
+    assert_eq(sqlite3_value_subtype(&vi), 0x4A);
+    assert_eq(sqlite3_value_frombind(&vi), 1);
+    assert_eq(sqlite3_value_nochange(&vi), 0);
+
+    let mut vt = new_text("verum".clone());
+    mark_nochange(&mut vt);
+    assert_eq(sqlite3_value_type(&vt), 3);
+    assert_eq(sqlite3_value_text(&vt), "verum");
+    assert_eq(sqlite3_value_bytes(&vt), 5);
+    assert_eq(sqlite3_value_nochange(&vt), 1);
+
+    let vd = new_double(2.5);
+    assert_eq(sqlite3_value_type(&vd), 2);
+    assert_eq(sqlite3_value_double(&vd), 2.5);
+
+    let vn = new_null();
+    assert_eq(sqlite3_value_type(&vn), 5);
+    assert_eq(sqlite3_value_int(&vn), 0);
+}

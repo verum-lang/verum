@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/vfs_api/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_api, registry
+
+mount core.database.sqlite.native.vfs_api.registry.{new_registry};
+
+@test
+fn test_vfs_api_registry_register_find_and_unregister() {
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+    assert_eq(reg.sqlite3_vfs_find(&Maybe.None), 0_i64);
+
+    assert_eq(reg.sqlite3_vfs_register("unix".clone(), 10_i64, true), 0);
+    assert_eq(reg.sqlite3_vfs_register("unix".clone(), 11_i64, false), 1); // duplicate
+    assert_eq(reg.sqlite3_vfs_register("memdb".clone(), 20_i64, false), 0);
+    assert_eq(reg.len(), 2);
+
+    assert_eq(reg.sqlite3_vfs_find(&Maybe.None), 10_i64);
+    assert_eq(reg.sqlite3_vfs_find(&Maybe.Some("memdb".clone())), 20_i64);
+    assert_eq(reg.sqlite3_vfs_find(&Maybe.Some("missing".clone())), 0_i64);
+
+    // Unregistering default promotes first remaining entry
+    assert_eq(reg.sqlite3_vfs_unregister(10_i64), 0);
+    assert_eq(reg.sqlite3_vfs_unregister(999_i64), 1);
+    assert_eq(reg.sqlite3_vfs_find(&Maybe.None), 20_i64);
+}

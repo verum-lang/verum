@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/value_dup_api/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_dup_api, registry
+
+mount core.database.sqlite.native.value_dup_api.registry.{new_registry};
+
+@test
+fn test_value_dup_registry_dup_free_and_double_free() {
+    let mut reg = new_registry();
+    assert_eq(reg.outstanding_count(), 0);
+
+    let id1 = reg.sqlite3_value_dup(10_i64);
+    let id2 = reg.sqlite3_value_dup(20_i64);
+    assert_eq(reg.outstanding_count(), 2);
+
+    assert(reg.sqlite3_value_free(id1));
+    assert_eq(reg.outstanding_count(), 1);
+    // Double free returns false
+    assert(!reg.sqlite3_value_free(id1));
+    assert(!reg.sqlite3_value_free(999_i64));
+
+    assert(reg.sqlite3_value_free(id2));
+    assert_eq(reg.outstanding_count(), 0);
+}

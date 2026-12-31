@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/utf16_codec/byte_order/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, utf16_codec, byte_order
+
+mount core.database.sqlite.native.utf16_codec.byte_order.{
+    ByteOrder, order_name, is_little, swap_pairs,
+};
+
+@test
+fn test_utf16_byte_order_and_swap_pairs() {
+    assert_eq(order_name(&ByteOrder.BoLittle), "LE");
+    assert_eq(order_name(&ByteOrder.BoBig), "BE");
+    assert(is_little(&ByteOrder.BoLittle) && !is_little(&ByteOrder.BoBig));
+
+    let mut raw: List<u8> = List.new();
+    raw.push(0x41 as u8);
+    raw.push(0x00 as u8);
+    raw.push(0x42 as u8);
+    raw.push(0x00 as u8);
+    raw.push(0xFF as u8); // odd trailing byte preserved
+    let swapped = swap_pairs(&raw);
+    assert_eq(swapped.len(), 5);
+    assert_eq(swapped[0], 0x00 as u8);
+    assert_eq(swapped[1], 0x41 as u8);
+    assert_eq(swapped[2], 0x00 as u8);
+    assert_eq(swapped[3], 0x42 as u8);
+    assert_eq(swapped[4], 0xFF as u8);
+}

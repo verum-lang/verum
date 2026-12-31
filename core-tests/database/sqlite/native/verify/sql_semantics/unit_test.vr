@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/verify/sql_semantics/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, verify, sql_semantics
+
+mount core.database.sqlite.native.verify.sql_semantics.{
+    filter_is_monotone, VerifyJoinKind, join_cardinality_legal,
+    DeclaredColumnType, types_compatible,
+    count_is_partition_safe, sum_is_partition_safe,
+};
+
+@test
+fn test_verify_sql_semantics_invariants() {
+    assert(filter_is_monotone(10, 4));
+    assert(!filter_is_monotone(10, 11));
+
+    assert(join_cardinality_legal(&VerifyJoinKind.JkInner, 3_i64, 4_i64, 12_i64));
+    assert(!join_cardinality_legal(&VerifyJoinKind.JkInner, 3_i64, 4_i64, 13_i64));
+    assert(join_cardinality_legal(&VerifyJoinKind.JkLeftOuter, 3_i64, 4_i64, 3_i64));
+    assert(!join_cardinality_legal(&VerifyJoinKind.JkLeftOuter, 3_i64, 4_i64, 2_i64));
+    assert(join_cardinality_legal(&VerifyJoinKind.JkFull, 3_i64, 4_i64, 7_i64));
+
+    assert(types_compatible(&DeclaredColumnType.CtAny, &DeclaredColumnType.CtText));
+    assert(types_compatible(&DeclaredColumnType.CtReal, &DeclaredColumnType.CtInt));
+    assert(!types_compatible(&DeclaredColumnType.CtInt, &DeclaredColumnType.CtText));
+
+    let mut parts: List<Int64> = List.new();
+    parts.push(4_i64);
+    parts.push(6_i64);
+    assert(count_is_partition_safe(&parts, 10_i64));
+    assert(sum_is_partition_safe(&parts, 10_i64));
+    assert(!sum_is_partition_safe(&parts, 11_i64));
+}

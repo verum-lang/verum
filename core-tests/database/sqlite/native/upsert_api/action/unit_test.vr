@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/upsert_api/action/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, upsert_api, action
+
+mount core.database.sqlite.native.upsert_api.action.{
+    assign, UpsertAction, action_name, is_do_nothing, is_do_update,
+    do_update_cardinality, do_update_has_where,
+};
+
+@test
+fn test_upsert_action_do_nothing_and_assign() {
+    let _a = assign("qty".clone(), "excluded.qty".clone());
+    let dn = UpsertAction.UaDoNothing;
+
+    assert_eq(action_name(&dn), "DO NOTHING");
+    assert(is_do_nothing(&dn));
+    assert(!is_do_update(&dn));
+    assert_eq(do_update_cardinality(&dn), 0);
+    assert(!do_update_has_where(&dn));
+}

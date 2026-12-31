@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/value_api/value/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_api, value
+
+mount core.database.sqlite.native.value_api.value.{
+    ValuePayload, payload_byte_len, new_int, new_double, new_text,
+    new_blob, new_null, mark_from_bind, mark_nochange, set_subtype,
+};
+
+@test
+fn test_value_api_payload_and_constructors() {
+    assert_eq(payload_byte_len(&ValuePayload.VpText("hello".clone())), 5);
+    assert_eq(payload_byte_len(&ValuePayload.VpInt(9_i64)), 0);
+
+    let mut raw: List<u8> = List.new();
+    raw.push(1 as u8);
+    raw.push(2 as u8);
+    assert_eq(payload_byte_len(&ValuePayload.VpBlob(raw)), 2);
+
+    let mut v = new_int(42_i64);
+    mark_from_bind(&mut v);
+    mark_nochange(&mut v);
+    set_subtype(&mut v, 74);
+
+    let _d = new_double(3.5);
+    let _t = new_text("abc".clone());
+    let mut b_in: List<u8> = List.new();
+    b_in.push(9 as u8);
+    let _b = new_blob(b_in);
+    let _n = new_null();
+}

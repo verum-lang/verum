@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/utf16_codec/codec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, utf16_codec, codec
+
+mount core.database.sqlite.native.utf16_codec.byte_order.{ByteOrder};
+mount core.database.sqlite.native.utf16_codec.codec.{
+    decode_u16, encode_u16, round_to_code_units, code_units_in,
+};
+
+@test
+fn test_utf16_encode_decode_and_code_unit_counts() {
+    let mut le: List<u8> = List.new();
+    encode_u16(&mut le, 0x1234, &ByteOrder.BoLittle);
+    assert_eq(decode_u16(&le, 0, &ByteOrder.BoLittle), 0x1234);
+    assert_eq(decode_u16(&le, 0, &ByteOrder.BoBig), 0x3412);
+    assert_eq(decode_u16(&le, 2, &ByteOrder.BoLittle), -1);
+
+    let mut be: List<u8> = List.new();
+    encode_u16(&mut be, 0xABCD, &ByteOrder.BoBig);
+    assert_eq(decode_u16(&be, 0, &ByteOrder.BoBig), 0xABCD);
+
+    assert_eq(round_to_code_units(7), 6);
+    assert_eq(code_units_in(7), 3);
+    assert_eq(code_units_in(8), 4);
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/version_api/compile_option/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, version_api, compile_option
+
+mount core.database.sqlite.native.version_api.compile_option.{
+    new_registry, default_registry,
+};
+
+@test
+fn test_version_api_compile_options() {
+    let mut r = default_registry();
+    assert(r.len() >= 9);
+    assert(r.used(&"ENABLE_FTS5".clone()));
+    assert(r.used(&"SQLITE_ENABLE_FTS5".clone()));
+    assert(r.used(&"sqlite_enable_json1".clone()));
+    assert(!r.used(&"NONEXISTENT_FLAG".clone()));
+
+    let mut empty = new_registry();
+    assert_eq(empty.len(), 0);
+    empty.add("CUSTOM_FLAG".clone());
+    assert_eq(empty.get(0), Maybe.Some("CUSTOM_FLAG".clone()));
+    assert(empty.get(1) is Maybe.None);
+}

@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/upsert_api/clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, upsert_api, clause
+
+mount core.database.sqlite.native.upsert_api.target.{new_any, new_on, with_where};
+mount core.database.sqlite.native.upsert_api.action.{UpsertAction};
+mount core.database.sqlite.native.upsert_api.clause.{
+    new, is_noop, action_updates, has_partial_target,
+    update_set_size, has_update_where, target_is_any,
+};
+
+@test
+fn test_upsert_clauses() {
+    let c_any = new(new_any(), UpsertAction.UaDoNothing);
+    assert(is_noop(&c_any));
+    assert(!action_updates(&c_any));
+    assert(target_is_any(&c_any));
+    assert(!has_partial_target(&c_any));
+    assert_eq(update_set_size(&c_any), 0);
+    assert(!has_update_where(&c_any));
+
+    let mut cols: List<Text> = List.new();
+    cols.push("id".clone());
+    let c_part = new(with_where(new_on(cols), "deleted_at IS NULL".clone()), UpsertAction.UaDoNothing);
+    assert(!target_is_any(&c_part));
+    assert(has_partial_target(&c_part));
+}

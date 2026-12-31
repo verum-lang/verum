@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/vfs_api/entry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_api, entry
+
+mount core.database.sqlite.native.vfs_api.entry.{
+    new_entry, promote_to_default, entry_matches,
+};
+
+@test
+fn test_vfs_api_entry_matching() {
+    let mut e = new_entry("unix".clone(), 101_i64);
+    assert(entry_matches(&e, &"unix".clone()));
+    assert(!entry_matches(&e, &"memdb".clone()));
+    promote_to_default(&mut e);
+}

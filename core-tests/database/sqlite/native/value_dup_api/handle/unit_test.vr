@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/value_dup_api/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_dup_api, handle
+
+mount core.database.sqlite.native.value_dup_api.handle.{
+    new_handle, is_live, free,
+};
+
+@test
+fn test_value_dup_handle_lifecycle() {
+    let mut h = new_handle(1_i64, 99_i64);
+    assert(is_live(&h));
+    free(&mut h);
+    assert(!is_live(&h));
+}

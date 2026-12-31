@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/version_api/identity/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, version_api, identity
+
+mount core.database.sqlite.native.version_api.identity.{
+    new_version, version_number, version_text,
+};
+
+@test
+fn test_version_api_identity() {
+    let v = new_version(3, 46, 1, "2026-01-01 abcdef".clone());
+    assert_eq(version_number(&v), 3046001);
+    assert_eq(version_text(&v), "3.46.1");
+}

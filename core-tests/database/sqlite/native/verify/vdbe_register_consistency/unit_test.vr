@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/verify/vdbe_register_consistency/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, verify, vdbe_register_consistency
+
+mount core.database.sqlite.native.verify.vdbe_register_consistency.{
+    tag_top, tag_bot, tag_only_int, tag_only_real, tag_only_text,
+    tag_join, tag_meet, tag_subset, tag_is_bot,
+    register_state_new, register_state_set, register_state_get,
+    register_state_join, all_uses_consistent,
+};
+
+@test
+fn test_verify_vdbe_register_tag_lattice() {
+    let bot = tag_bot();
+    let top = tag_top();
+    let ti = tag_only_int();
+    let tr = tag_only_real();
+
+    assert(tag_is_bot(&bot));
+    assert(!tag_is_bot(&ti));
+    assert(tag_subset(&bot, &ti));
+    assert(tag_subset(&ti, &top));
+
+    let joined = tag_join(&ti, &tr);
+    assert(tag_subset(&ti, &joined) && tag_subset(&tr, &joined));
+    assert(tag_is_bot(&tag_meet(&ti, &tr)));
+
+    let mut s1 = register_state_new(2);
+    let mut s2 = register_state_new(2);
+    register_state_set(&mut s1, 0, tag_only_int());
+    register_state_set(&mut s2, 0, tag_only_text());
+    let sj = register_state_join(&s1, &s2);
+    let t0 = register_state_get(&sj, 0);
+    assert(tag_subset(&tag_only_int(), &t0));
+    assert(tag_subset(&tag_only_text(), &t0));
+    assert(all_uses_consistent(&sj, &List.new()));
+}
