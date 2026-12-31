@@ -42,8 +42,8 @@ use verum_common::{List, Map, Text};
 /// Maximum call-graph compilation nesting depth for direct native scalar calls.
 const MAX_CALLEE_COMPILE_DEPTH: usize = 4;
 
-/// Inline stack window for zero-allocation native execution (`<= 128` VBC regs).
-const STACK_REG_WINDOW: usize = 128;
+/// Inline stack window for zero-allocation native execution (`<= MAX_JIT_REGISTERS`).
+const STACK_REG_WINDOW: usize = verify::MAX_JIT_REGISTERS as usize;
 
 /// Inline stack window for zero-allocation argument unboxing (`<= 64` params).
 const STACK_ARG_WINDOW: usize = 64;

@@ -2595,8 +2595,9 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
             // A guard leaves the failing instruction to Tier 0. An actual
             // branch (including an exhausted backedge) retires the branch.
             unpaid_prefix.push(idx - segment);
-            if item.branch_target.is_some()
-                || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV)
+            if !item.deopt_to_tier0
+                && (item.branch_target.is_some()
+                    || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV))
             {
                 retire(&mut asm, idx + 1 - segment);
                 segment = idx + 1;
@@ -2612,6 +2613,10 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 status: STATUS_DEOPT_TO_TIER0,
                 vbc_pc: item.pc,
             });
+            if metered {
+                segment = idx + 1;
+            }
+            cache.clear();
             idx += 1;
             continue;
         }

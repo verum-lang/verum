@@ -2275,8 +2275,15 @@ fn compute_function_liveness(
                         def = Some(usize::from(dst.0));
                         extra_uses.push(usize::from(obj.0));
                     }
+                    Instruction::ChkRef { ref_reg } => {
+                        extra_uses.push(usize::from(ref_reg.0));
+                    }
                     Instruction::Ref { dst, src }
                     | Instruction::RefMut { dst, src }
+                    | Instruction::RefLocal { dst, src }
+                    | Instruction::RefObj { dst, src }
+                    | Instruction::RefChecked { dst, src, .. }
+                    | Instruction::RefUnsafe { dst, src, .. }
                     | Instruction::Deref { dst, ref_reg: src } => {
                         def = Some(usize::from(dst.0));
                         extra_uses.push(usize::from(src.0));
@@ -2320,6 +2327,60 @@ fn compute_function_liveness(
                         def = Some(usize::from(dst.0));
                         for k in 0..u16::from(*count) {
                             extra_uses.push(usize::from(src_start.0.saturating_add(k)));
+                        }
+                    }
+                    Instruction::DebugPrint { value } => {
+                        extra_uses.push(usize::from(value.0));
+                    }
+                    Instruction::Assert { cond, .. } => {
+                        extra_uses.push(usize::from(cond.0));
+                    }
+                    Instruction::Panic { .. } => {}
+                    Instruction::PanicValue { message } => {
+                        extra_uses.push(usize::from(message.0));
+                    }
+                    Instruction::PanicAt {
+                        message,
+                        file,
+                        line,
+                        column,
+                    } => {
+                        extra_uses.push(usize::from(message.0));
+                        extra_uses.push(usize::from(file.0));
+                        extra_uses.push(usize::from(line.0));
+                        extra_uses.push(usize::from(column.0));
+                    }
+                    Instruction::TextExtended { sub_op, operands }
+                        if matches!(
+                            crate::instruction::TextSubOpcode::from_byte(*sub_op),
+                            Some(
+                                crate::instruction::TextSubOpcode::Copy
+                                    | crate::instruction::TextSubOpcode::ReleaseStorage
+                                    | crate::instruction::TextSubOpcode::ParseInt
+                                    | crate::instruction::TextSubOpcode::ParseFloat
+                                    | crate::instruction::TextSubOpcode::IntToText
+                                    | crate::instruction::TextSubOpcode::FloatToText
+                                    | crate::instruction::TextSubOpcode::UIntToText
+                                    | crate::instruction::TextSubOpcode::ByteLen
+                                    | crate::instruction::TextSubOpcode::CharLen
+                                    | crate::instruction::TextSubOpcode::IsEmpty
+                                    | crate::instruction::TextSubOpcode::IsUtf8
+                                    | crate::instruction::TextSubOpcode::AsBytes
+                                    | crate::instruction::TextSubOpcode::Capacity
+                                    | crate::instruction::TextSubOpcode::TryZeroOwned
+                            )
+                        ) =>
+                    {
+                        let mut cursor = 0usize;
+                        if let (Ok(dst), Ok(src)) = (
+                            crate::encoding::decode_reg(operands, &mut cursor),
+                            crate::encoding::decode_reg(operands, &mut cursor),
+                        ) && cursor == operands.len()
+                        {
+                            def = Some(usize::from(dst.0));
+                            extra_uses.push(usize::from(src.0));
+                        } else {
+                            use_all = true;
                         }
                     }
                     Instruction::MemExtended { sub_op, operands }
@@ -2827,6 +2888,7 @@ fn verify_loop_regions(
     let total_instrs = decoded.len();
     let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
     let mut backedges: Vec<(usize, usize)> = Vec::new();
+    let mut cold_deopt_backedges: Vec<(usize, usize)> = Vec::new();
     let mut span_allowed = osr_span_filter(|k| {
         let op = &decoded[k].2;
         is_osr_op_allowed(op) || (returns && scalar_return(op))
@@ -2845,21 +2907,19 @@ fn verify_loop_regions(
                     decoded[target_idx].2,
                     Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
                 )
-                && span_allowed(target_idx, idx)
             {
-                backedges.push((target_idx, idx));
+                if span_allowed(target_idx, idx) {
+                    backedges.push((target_idx, idx));
+                } else if idx - target_idx < MAX_JIT_INSTRUCTIONS {
+                    cold_deopt_backedges.push((target_idx, idx));
+                }
             }
         }
-    }
-    if backedges.is_empty() {
-        return results;
     }
 
     // Merge overlapping/nested pure loop intervals into disjoint outermost ranges.
     backedges.sort_unstable_by_key(|&(s, e)| (s, e));
     let mut intervals: Vec<(usize, usize)> = Vec::new();
-    let fn_live =
-        compute_function_liveness(&decoded, &pc_to_full_idx, &full_targets, usize::from(desc.register_count));
     for (s, e) in backedges {
         if let Some(last) = intervals.last_mut()
             && s <= last.1
@@ -2869,6 +2929,68 @@ fn verify_loop_regions(
             intervals.push((s, e));
         }
     }
+
+    // Also admit disjoint loops whose hot path from header to backedge uses only
+    // OSR-allowed ops while cold branches (e.g. assertion/print failures) exit to
+    // Tier-0 via recoverable deopt barriers. Never overlap or swallow pure intervals.
+    if !cold_deopt_backedges.is_empty() {
+        // Prefer innermost spans first so an outer loop with cold branches cannot
+        // swallow a smaller pure-hot-path inner loop.
+        cold_deopt_backedges.sort_unstable_by_key(|&(s, e)| (e - s, s));
+        let mut vis_buf: Vec<bool> = Vec::new();
+        let mut dfs: Vec<usize> = Vec::new();
+        for (s, e) in cold_deopt_backedges {
+            if intervals.iter().any(|&(ps, pe)| s <= pe && ps <= e) {
+                continue;
+            }
+            let len = e - s + 1;
+            vis_buf.clear();
+            vis_buf.resize(len, false);
+            dfs.clear();
+            vis_buf[0] = true;
+            dfs.push(0);
+            let mut reaches_backedge = false;
+            while let Some(rel) = dfs.pop() {
+                let full_k = s + rel;
+                let op = &decoded[full_k].2;
+                if !is_osr_op_allowed(op) {
+                    continue;
+                }
+                if full_k == e {
+                    reaches_backedge = true;
+                    break;
+                }
+                if !matches!(op, Instruction::Jmp { .. } | Instruction::Ret { .. })
+                    && rel + 1 < len
+                    && !vis_buf[rel + 1]
+                {
+                    vis_buf[rel + 1] = true;
+                    dfs.push(rel + 1);
+                }
+                if let Some(tgt) = full_targets[full_k]
+                    && tgt >= s
+                    && tgt <= e
+                {
+                    let tgt_rel = tgt - s;
+                    if !vis_buf[tgt_rel] {
+                        vis_buf[tgt_rel] = true;
+                        dfs.push(tgt_rel);
+                    }
+                }
+            }
+            if reaches_backedge {
+                intervals.push((s, e));
+            }
+        }
+        intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    }
+
+    if intervals.is_empty() {
+        return results;
+    }
+
+    let fn_live =
+        compute_function_liveness(&decoded, &pc_to_full_idx, &full_targets, usize::from(desc.register_count));
 
     let n_regs = usize::from(desc.register_count);
     let mut used_mask = List::from_elem(false, n_regs);
@@ -2895,29 +3017,22 @@ fn verify_loop_regions(
 
         let body_len = end_idx - start_idx + 1;
         // Pass 1: check every instruction in [start_idx..=end_idx] against the
-        // pure scalar + array/record-view + pure-callee OSR whitelist and resolve exit PCs.
+        // pure scalar + array/record-view + pure-callee OSR whitelist. Any
+        // non-header unsupported op (e.g. cold assertion/print/format branch)
+        // becomes a recoverable `deopt_to_tier0` exit barrier; loops whose
+        // backedge cannot be reached without hitting a deopt are rejected.
         let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
         let mut loop_native_callees: Vec<Option<VerifiedNativeCall>> = vec![None; body_len];
+        let mut loop_deopt: Vec<bool> = vec![false; body_len];
+        let mut has_cold_deopt = false;
         let mut loop_has_calls = false;
         let mut written_mask: Vec<bool> = vec![false; n_regs];
         let mut exit_pcs: List<u32> = List::new();
         let mut exit_pc_to_slot: Map<u32, usize> = Map::new();
 
-        // If the last instruction can fall through, reserve synthetic exit 0
-        // for `decoded[end_idx].next_pc` so fallthrough naturally hits it.
-        let end_falls_through = !matches!(decoded[end_idx].2, Instruction::Jmp { .. });
-        if end_falls_through {
-            let fall_pc = decoded[end_idx].1;
-            if !pc_to_full_idx.contains_key(&fall_pc) {
-                continue 'interval;
-            }
-            exit_pc_to_slot.insert(fall_pc, 0);
-            exit_pcs.push(fall_pc);
-        }
-
         for rel in 0..body_len {
             let full_idx = start_idx + rel;
-            let (_, next_pc, ref instr) = decoded[full_idx];
+            let (_, _, ref instr) = decoded[full_idx];
             let reg_ok = |r: Reg| r.0 < reg_limit;
             let valid = match instr {
                 Instruction::Ret { .. } => returns && scalar_return(instr),
@@ -3026,7 +3141,6 @@ fn verify_loop_regions(
                             }
                             CalleeResolution::Native(nc) if nc.callee_view_count == 0 => {
                                 loop_native_callees[rel] = Some(nc);
-                                loop_has_calls = true;
                                 true
                             }
                             _ => false,
@@ -3041,36 +3155,25 @@ fn verify_loop_regions(
                 _ => false,
             };
             if !valid {
-                continue 'interval;
-            }
-            if let Some(d) = osr_instr_def(instr) {
-                written_mask[usize::from(d.0)] = true;
-            }
-            if let Some(target) = branch_target(instr, next_pc) {
-                let Ok(target_pc) = u32::try_from(target) else {
+                if rel == 0 {
                     continue 'interval;
-                };
-                let Some(&target_full) = pc_to_full_idx.get(&target_pc) else {
-                    continue 'interval;
-                };
-                if target_full < start_idx || target_full > end_idx {
-                    if !exit_pc_to_slot.contains_key(&target_pc) {
-                        let slot = exit_pcs.len();
-                        exit_pc_to_slot.insert(target_pc, slot);
-                        exit_pcs.push(target_pc);
-                    }
                 }
+                loop_deopt[rel] = true;
+                has_cold_deopt = true;
+                loop_consts[rel] = None;
+                loop_native_callees[rel] = None;
+            } else if returns && scalar_return(instr) {
+                loop_deopt[rel] = true;
             }
-        }
-        if exit_pcs.is_empty() {
-            // An infinite loop with no exit cannot return control naturally;
-            // still safe (fuel bounds it), skip to focus on structured loops.
-            continue 'interval;
         }
 
-        // Compute internal CFG successors for backward liveness & entry-use BFS.
+        // Compute internal CFG successors over active (non-deopt) instructions;
+        // cold deopt barriers exit straight to Tier-0 with no native successors.
         let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; body_len];
         for rel in 0..body_len {
+            if loop_deopt[rel] {
+                continue;
+            }
             let full_idx = start_idx + rel;
             let instr = &decoded[full_idx].2;
             let mut k = 0usize;
@@ -3091,12 +3194,78 @@ fn verify_loop_regions(
             }
         }
 
-        // Standard backward liveness over [0..body_len) to find exact live-in set at header 0.
+        // Determine instructions reachable from header 0 without crossing a deopt barrier.
+        let mut reachable_from_header = vec![false; body_len];
+        reachable_from_header[0] = true;
+        let mut r_wl = vec![0usize];
+        while let Some(rel) = r_wl.pop() {
+            for &s in succs[rel].iter().flatten() {
+                if !reachable_from_header[s] {
+                    reachable_from_header[s] = true;
+                    r_wl.push(s);
+                }
+            }
+        }
+
+        // Collect clean exit PCs, written registers, and verify at least one live backedge
+        // exists on the reachable native hot path.
+        let end_falls_through = reachable_from_header[body_len - 1]
+            && !loop_deopt[body_len - 1]
+            && !matches!(decoded[end_idx].2, Instruction::Jmp { .. });
+        if end_falls_through {
+            let fall_pc = decoded[end_idx].1;
+            if !pc_to_full_idx.contains_key(&fall_pc) {
+                continue 'interval;
+            }
+            exit_pc_to_slot.insert(fall_pc, 0);
+            exit_pcs.push(fall_pc);
+        }
+        let mut live_backedge_found = false;
+        for rel in 0..body_len {
+            if !reachable_from_header[rel] || loop_deopt[rel] {
+                continue;
+            }
+            let full_idx = start_idx + rel;
+            let (pc, next_pc, ref instr) = decoded[full_idx];
+            if loop_native_callees[rel].is_some() {
+                loop_has_calls = true;
+            }
+            if let Some(d) = osr_instr_def(instr) {
+                written_mask[usize::from(d.0)] = true;
+            }
+            if let Some(target) = branch_target(instr, next_pc) {
+                let Ok(target_pc) = u32::try_from(target) else {
+                    continue 'interval;
+                };
+                let Some(&target_full) = pc_to_full_idx.get(&target_pc) else {
+                    continue 'interval;
+                };
+                if target_full < start_idx || target_full > end_idx {
+                    if !exit_pc_to_slot.contains_key(&target_pc) {
+                        let slot = exit_pcs.len();
+                        exit_pc_to_slot.insert(target_pc, slot);
+                        exit_pcs.push(target_pc);
+                    }
+                } else if target_pc <= pc {
+                    live_backedge_found = true;
+                }
+            }
+        }
+        if exit_pcs.is_empty() || !live_backedge_found {
+            continue 'interval;
+        }
+
+        // Standard backward liveness over reachable non-deopt instructions in [0..body_len)
+        // to find exact live-in set at header 0. Cold deopt instructions never execute
+        // natively so they do not pull non-scalar outer-frame operands into native live-ins.
         let mut live_in: Vec<Vec<bool>> = vec![vec![false; n_regs]; body_len];
         let mut changed = true;
         while changed {
             changed = false;
             for rel in (0..body_len).rev() {
+                if !reachable_from_header[rel] || loop_deopt[rel] {
+                    continue;
+                }
                 let instr = &decoded[start_idx + rel].2;
                 let def = osr_instr_def(instr).map(|r| usize::from(r.0));
                 used_mask.fill(false);
@@ -3169,6 +3338,9 @@ fn verify_loop_regions(
             while let Some((rel, reg)) = queue.pop() {
                 if reg == r {
                     visited_use[rel] = true;
+                }
+                if loop_deopt[rel] {
+                    continue;
                 }
                 let instr = &decoded[start_idx + rel].2;
                 let mut req: Option<OsrEntryKind> = None;
@@ -3321,6 +3493,9 @@ fn verify_loop_regions(
             fwd_vis[0] = true;
             let mut wl = vec![0usize];
             while let Some(rel) = wl.pop() {
+                if loop_deopt[rel] {
+                    continue;
+                }
                 let mut cur = fwd[rel].clone();
                 let instr = &decoded[start_idx + rel].2;
                 match instr {
@@ -3758,7 +3933,10 @@ fn verify_loop_regions(
         for rel in 0..body_len {
             let full_idx = start_idx + rel;
             let (pc, next_pc, ref instr) = decoded[full_idx];
-            let branch_target_mapped = if let Some(tgt_full) = full_targets[full_idx] {
+            let is_deopt = loop_deopt[rel] || (has_cold_deopt && !reachable_from_header[rel]);
+            let branch_target_mapped = if is_deopt {
+                None
+            } else if let Some(tgt_full) = full_targets[full_idx] {
                 let target_pc = decoded[tgt_full].0;
                 if tgt_full >= start_idx && tgt_full <= end_idx {
                     let tgt_rel = tgt_full - start_idx;
@@ -3780,9 +3958,13 @@ fn verify_loop_regions(
                 next_pc,
                 instr: instr.clone(),
                 branch_target: branch_target_mapped,
-                const_bits: loop_consts[rel],
-                deopt_to_tier0: returns && scalar_return(instr),
-                native_callee: loop_native_callees[rel],
+                const_bits: if is_deopt { None } else { loop_consts[rel] },
+                deopt_to_tier0: is_deopt,
+                native_callee: if is_deopt {
+                    None
+                } else {
+                    loop_native_callees[rel]
+                },
                 call_view_map: None,
                 resolved_field_kind: None,
                 in_slot_kinds: List::new(),
@@ -4308,8 +4490,22 @@ fn verify_loop_regions(
         }
         // The emitter lowers the entire body in bytecode order. A skipped
         // instruction has no verified inputs, even if its operands are in
-        // range. Only synthetic exits may lack a reachable predecessor.
-        if !verify_ok || visited[..body_len].contains(&false) {
+        // range. Only synthetic exits and unreachable code strictly shadowed
+        // by a cold deopt barrier (already lowered as deopt_to_tier0 stubs)
+        // may lack a reachable predecessor.
+        let has_visited_backedge = (0..body_len).any(|rel| {
+            visited[rel]
+                && !region_instrs[rel].deopt_to_tier0
+                && region_instrs[rel]
+                    .branch_target
+                    .is_some_and(|(_, _, is_back)| is_back)
+        });
+        if !verify_ok
+            || !has_visited_backedge
+            || (0..body_len).any(|rel| {
+                !visited[rel] && (!has_cold_deopt || !region_instrs[rel].deopt_to_tier0)
+            })
+        {
             continue 'interval;
         }
 
