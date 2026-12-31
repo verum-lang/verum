@@ -21,6 +21,8 @@ use verum_proof::{
     proof_checker::{Certificate, Term},
 };
 
+pub mod ordered;
+
 // Absolute telescope slots. Source parameters keep their original order.
 const D: usize = 0;
 const NONNEGATIVE: usize = 1;
@@ -37,8 +39,12 @@ fn binary(depth: usize, op: usize, x: usize, y: usize) -> Term {
     Term::app(Term::app(var(depth, op), var(depth, x)), var(depth, y))
 }
 
-fn close(intent: &Intent, mut body: Term, bind: fn(Term, Term) -> Term) -> Term {
-    for (i, (_, ty)) in intent.parameters.iter().enumerate().rev() {
+fn close(
+    parameters: &[(verum_common::Text, Primitive)],
+    mut body: Term,
+    bind: fn(Term, Term) -> Term,
+) -> Term {
+    for (i, (_, ty)) in parameters.iter().enumerate().rev() {
         let domain = match ty {
             Primitive::Int => var(INPUTS + i, D),
             Primitive::Bool => boolean(),
@@ -116,7 +122,7 @@ impl<'a> Obligation<'a> {
         if cost > admission::MAX_DEPTH.saturating_sub(40) {
             return Err(Error::Limit);
         }
-        Ok(Self { intent, statement: close(intent, goal(intent, false), Term::pi) })
+        Ok(Self { intent, statement: close(&intent.parameters, goal(intent, false), Term::pi) })
     }
 
     pub fn statement(&self) -> &Term {
@@ -217,7 +223,7 @@ impl<'a> Obligation<'a> {
             profile: admission::PROFILE.into(),
             statement: self.statement.clone(),
             certificate: Certificate {
-                term: close(i, term, Term::lam),
+                term: close(&i.parameters, term, Term::lam),
                 claimed_type: self.statement.clone(),
                 metadata: Default::default(),
             },

@@ -258,6 +258,8 @@ mod deadline;
 mod domain;
 #[path = "guard_plan/file.rs"]
 mod file;
+#[path = "guard_plan/ordered.rs"]
+mod ordered;
 
 fn renew_source(narrow: bool, inclusive: bool) -> verum_common::Text {
     let requirement = SOURCE.lines().nth(60).unwrap();
