@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/dbpage_vtab_api/write_guard/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbpage_vtab_api, write_guard
+
+mount core.database.sqlite.native.dbpage_vtab_api.write_guard.{
+    WriteVerdict, WvAllow, WvBlockReadOnly, WvBlockPageOneProtected, WvBlockActiveTxn,
+    default_guard, verdict_name, verdict_allows, evaluate,
+};
+
+@test
+fn test_dbpage_write_guard_verdicts_and_default_readonly_block() {
+    assert_eq(verdict_name(&WvAllow), "allow");
+    assert_eq(verdict_name(&WvBlockReadOnly), "readonly-schema");
+    assert_eq(verdict_name(&WvBlockPageOneProtected), "page1-protected");
+    assert_eq(verdict_name(&WvBlockActiveTxn), "active-txn");
+
+    assert(verdict_allows(&WvAllow));
+    assert(!verdict_allows(&WvBlockReadOnly));
+    assert(!verdict_allows(&WvBlockPageOneProtected));
+    assert(!verdict_allows(&WvBlockActiveTxn));
+
+    let g = default_guard();
+    let v1 = evaluate(&g, 1_i64);
+    let v2 = evaluate(&g, 2_i64);
+    assert_eq(verdict_name(&v1), "readonly-schema");
+    assert_eq(verdict_name(&v2), "readonly-schema");
+    assert(!verdict_allows(&v1));
+}

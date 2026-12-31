@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/destructor_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, destructor_api, kind
+
+mount core.database.sqlite.native.destructor_api.kind.{
+    SQLITE_STATIC, SQLITE_TRANSIENT,
+    BindDestructorKind, DStatic, DTransient, DCustom,
+    destructor_ptr, destructor_name, will_copy, will_invoke_callback, from_ptr,
+};
+
+@test
+fn test_destructor_kind_magic_pointers_and_roundtrip() {
+    assert_eq(SQLITE_STATIC, 0_i64);
+    assert_eq(SQLITE_TRANSIENT, -1_i64);
+
+    let custom = DCustom(0xCAFE_i64);
+    assert_eq(destructor_ptr(&DStatic), 0_i64);
+    assert_eq(destructor_ptr(&DTransient), -1_i64);
+    assert_eq(destructor_ptr(&custom), 0xCAFE_i64);
+
+    assert_eq(destructor_name(&DStatic), "SQLITE_STATIC");
+    assert_eq(destructor_name(&DTransient), "SQLITE_TRANSIENT");
+    assert_eq(destructor_name(&custom), "custom");
+
+    assert(!will_copy(&DStatic));
+    assert(will_copy(&DTransient));
+    assert(!will_copy(&custom));
+
+    assert(!will_invoke_callback(&DStatic));
+    assert(!will_invoke_callback(&DTransient));
+    assert(will_invoke_callback(&custom));
+
+    assert_eq(destructor_name(&from_ptr(0_i64)), "SQLITE_STATIC");
+    assert_eq(destructor_name(&from_ptr(-1_i64)), "SQLITE_TRANSIENT");
+    assert_eq(destructor_ptr(&from_ptr(0xBEEF_i64)), 0xBEEF_i64);
+}

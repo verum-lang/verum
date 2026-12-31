@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/default_value_api/current_marker/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, default_value_api, current_marker
+
+mount core.database.sqlite.native.default_value_api.current_marker.{
+    CurrentMarker, CmDate, CmTime, CmTimestamp,
+    marker_name, text_length, emits_time_part, emits_date_part,
+};
+
+@test
+fn test_default_value_current_markers_lengths_and_parts() {
+    assert_eq(marker_name(&CmDate), "CURRENT_DATE");
+    assert_eq(marker_name(&CmTime), "CURRENT_TIME");
+    assert_eq(marker_name(&CmTimestamp), "CURRENT_TIMESTAMP");
+
+    assert_eq(text_length(&CmDate), 10);
+    assert_eq(text_length(&CmTime), 8);
+    assert_eq(text_length(&CmTimestamp), 19);
+
+    assert(emits_date_part(&CmDate));
+    assert(!emits_time_part(&CmDate));
+
+    assert(!emits_date_part(&CmTime));
+    assert(emits_time_part(&CmTime));
+
+    assert(emits_date_part(&CmTimestamp));
+    assert(emits_time_part(&CmTimestamp));
+}

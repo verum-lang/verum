@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/csv_vtab_api/schema/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, csv_vtab_api, schema
+
+mount core.database.sqlite.native.csv_vtab_api.options.{
+    DsInline, default_options,
+};
+mount core.database.sqlite.native.csv_vtab_api.schema.{
+    infer_schema, effective_column_count,
+};
+
+@test
+fn test_csv_vtab_schema_inference_and_column_count() {
+    let opts = default_options(DsInline("a,b,c\n".clone()));
+    assert_eq(effective_column_count(&opts, 3), 3);
+    assert_eq(infer_schema(&opts, 3), "CREATE TABLE x(c0 TEXT, c1 TEXT, c2 TEXT)");
+
+    assert_eq(effective_column_count(&opts, 1), 1);
+    assert_eq(infer_schema(&opts, 1), "CREATE TABLE x(c0 TEXT)");
+
+    assert_eq(effective_column_count(&opts, 0), 0);
+    assert_eq(infer_schema(&opts, 0), "CREATE TABLE x()");
+}

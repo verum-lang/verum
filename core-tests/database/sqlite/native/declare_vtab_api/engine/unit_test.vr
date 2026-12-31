@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/declare_vtab_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, declare_vtab_api, engine
+
+mount core.database.sqlite.native.declare_vtab_api.engine.{
+    new_engine, outcome_is_ok,
+};
+
+@test
+fn test_declare_vtab_engine_accepts_create_and_rejects_malformed() {
+    let mut eng = new_engine();
+    assert_eq(eng.len(), 0);
+
+    let ok = eng.sqlite3_declare_vtab("series".clone(), "CREATE TABLE x(value INT)".clone(), 1_i64);
+    assert(outcome_is_ok(&ok));
+    assert_eq(eng.len(), 1);
+
+    let bad = eng.sqlite3_declare_vtab("broken".clone(), "DROP TABLE x".clone(), 2_i64);
+    assert(!outcome_is_ok(&bad));
+    assert_eq(eng.len(), 1);
+
+    let k_series = "series".clone();
+    let k_broken = "broken".clone();
+    assert_eq(eng.find_declaration(&k_series), Some(0));
+    assert(eng.find_declaration(&k_broken) is None);
+}

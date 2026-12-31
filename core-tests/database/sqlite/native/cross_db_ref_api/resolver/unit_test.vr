@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/cross_db_ref_api/resolver/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cross_db_ref_api, resolver
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.cross_db_ref_api.reference.{
+    unqualified, qualified,
+};
+mount core.database.sqlite.native.cross_db_ref_api.resolver.{
+    db, new, attach, resolve, table_exists,
+};
+
+@test
+fn test_cross_db_schema_resolver_search_order_and_qualified_lookup() {
+    let mut main_tbls: List<Text> = List.new();
+    main_tbls.push("shared".clone());
+    main_tbls.push("only_main".clone());
+
+    let mut temp_tbls: List<Text> = List.new();
+    temp_tbls.push("shared".clone());
+    temp_tbls.push("only_temp".clone());
+
+    let mut aux_tbls: List<Text> = List.new();
+    aux_tbls.push("only_aux".clone());
+
+    let mut reg = new(main_tbls, temp_tbls);
+    reg = attach(reg, db("aux".clone(), aux_tbls));
+
+    // Unqualified lookup prefers main -> temp -> attached
+    assert_eq(resolve(&reg, &unqualified("shared".clone())), Some("main".clone()));
+    assert_eq(resolve(&reg, &unqualified("only_temp".clone())), Some("temp".clone()));
+    assert_eq(resolve(&reg, &unqualified("only_aux".clone())), Some("aux".clone()));
+    assert(resolve(&reg, &unqualified("missing".clone())) is None);
+
+    // Qualified lookups target the exact schema
+    assert_eq(resolve(&reg, &qualified("temp".clone(), "shared".clone())), Some("temp".clone()));
+    assert_eq(resolve(&reg, &qualified("aux".clone(), "only_aux".clone())), Some("aux".clone()));
+    assert(resolve(&reg, &qualified("aux".clone(), "only_main".clone())) is None);
+
+    assert(table_exists(&reg, &qualified("main".clone(), "only_main".clone())));
+    assert(!table_exists(&reg, &qualified("main".clone(), "only_aux".clone())));
+}

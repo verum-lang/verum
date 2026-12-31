@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/destructor_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, destructor_api, engine
+
+mount core.database.sqlite.native.destructor_api.kind.{
+    DStatic, DTransient, DCustom,
+};
+mount core.database.sqlite.native.destructor_api.engine.{new_engine};
+
+@test
+fn test_destructor_engine_observes_and_totals_invocations() {
+    let mut eng = new_engine();
+    assert_eq(eng.total(), 0_i64);
+
+    eng.observe(&DStatic);
+    eng.observe(&DTransient);
+    eng.observe(&DTransient);
+    eng.observe(&DCustom(1234_i64));
+    assert_eq(eng.total(), 4_i64);
+}

@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/cross_db_ref_api/reference/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cross_db_ref_api, reference
+
+mount core.database.sqlite.native.cross_db_ref_api.reference.{
+    unqualified, qualified, is_qualified, names_temp, names_main,
+    is_reserved_schema,
+};
+
+@test
+fn test_cross_db_table_ref_qualification_and_reserved_schemas() {
+    let u = unqualified("users".clone());
+    assert(!is_qualified(&u));
+    assert(!names_main(&u));
+    assert(!names_temp(&u));
+    assert(!is_reserved_schema(&u));
+
+    let m = qualified("main".clone(), "users".clone());
+    assert(is_qualified(&m));
+    assert(names_main(&m));
+    assert(!names_temp(&m));
+    assert(is_reserved_schema(&m));
+
+    let t = qualified("temp".clone(), "scratch".clone());
+    assert(is_qualified(&t));
+    assert(!names_main(&t));
+    assert(names_temp(&t));
+    assert(is_reserved_schema(&t));
+
+    let a = qualified("archive".clone(), "logs".clone());
+    assert(is_qualified(&a));
+    assert(!names_main(&a));
+    assert(!names_temp(&a));
+    assert(!is_reserved_schema(&a));
+}

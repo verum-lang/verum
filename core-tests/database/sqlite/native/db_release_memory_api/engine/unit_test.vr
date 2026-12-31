@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/db_release_memory_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_release_memory_api, engine
+
+mount core.database.sqlite.native.db_release_memory_api.lookaside.{
+    new_lookaside, try_allocate,
+};
+mount core.database.sqlite.native.db_release_memory_api.engine.{new_engine};
+
+@test
+fn test_db_release_memory_engine_drains_lookaside_and_page_cache() {
+    let mut slab = new_lookaside(256, 4);
+    assert(try_allocate(&mut slab, 100));
+    assert(try_allocate(&mut slab, 200));
+    assert(try_allocate(&mut slab, 256));
+
+    let mut eng = new_engine(slab);
+    assert_eq(eng.released_bytes(), 0_i64);
+
+    eng.note_page_cache(4096_i64);
+    assert_eq(eng.sqlite3_db_release_memory(), 0);
+    // 3 slots * 256 bytes + 4096 page-cache bytes = 4864
+    assert_eq(eng.released_bytes(), 4864_i64);
+
+    // Second call with nothing releasable adds 0
+    assert_eq(eng.sqlite3_db_release_memory(), 0);
+    assert_eq(eng.released_bytes(), 4864_i64);
+
+    eng.note_page_cache(1024_i64);
+    assert_eq(eng.sqlite3_db_release_memory(), 0);
+    assert_eq(eng.released_bytes(), 5888_i64);
+}

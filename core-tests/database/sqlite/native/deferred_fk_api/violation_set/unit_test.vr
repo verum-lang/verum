@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/deferred_fk_api/violation_set/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, deferred_fk_api, violation_set
+
+mount core.database.sqlite.native.deferred_fk_api.violation_set.{
+    empty, is_empty, record_violation, resolve_violation,
+    commit_is_safe, reset_on_rollback,
+};
+
+@test
+fn test_deferred_fk_violation_set_commit_and_rollback_safety() {
+    let mut v = empty();
+    assert(is_empty(&v));
+    assert(commit_is_safe(&v));
+
+    // Resolving an empty set stays empty
+    v = resolve_violation(v);
+    assert(is_empty(&v));
+
+    v = record_violation(v);
+    v = record_violation(v);
+    assert(!is_empty(&v));
+    assert(!commit_is_safe(&v));
+
+    v = resolve_violation(v);
+    assert(!commit_is_safe(&v));
+    v = resolve_violation(v);
+    assert(commit_is_safe(&v));
+
+    v = record_violation(v);
+    assert(!commit_is_safe(&v));
+    v = reset_on_rollback(v);
+    assert(is_empty(&v));
+    assert(commit_is_safe(&v));
+}

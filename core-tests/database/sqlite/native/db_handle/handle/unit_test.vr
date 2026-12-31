@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/db_handle/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_handle, handle
+
+mount core.database.sqlite.native.db_handle.handle.{
+    main_schema, temp_schema, new_handle,
+};
+
+@test
+fn test_db_handle_schema_attachment_and_lookup() {
+    let _ = temp_schema();
+    let mut h = new_handle(42_i64, main_schema("/data/app.db".clone(), false));
+
+    let k_main = "main".clone();
+    let k_temp = "temp".clone();
+    let k_miss = "missing".clone();
+    assert_eq(h.find_by_name(&k_main), Some(0));
+    assert_eq(h.find_by_name(&k_temp), Some(1));
+    assert(h.find_by_name(&k_miss) is None);
+
+    h.attach(main_schema("/data/ro.db".clone(), true));
+    h.record_cacheflush();
+    h.set_mutex_id(99_i64);
+    assert_eq(h.find_by_name(&k_main), Some(0));
+}

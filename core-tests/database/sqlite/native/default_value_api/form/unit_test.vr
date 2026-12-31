@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/default_value_api/form/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, default_value_api, form
+
+mount core.database.sqlite.native.default_value_api.current_marker.{CmTimestamp};
+mount core.database.sqlite.native.default_value_api.form.{
+    DefaultForm, DfNull, DfIntLiteral, DfRealLiteral, DfTextLiteral,
+    DfBlobLiteral, DfCurrent, DfExpression,
+    form_name, is_literal, allowed_in_add_column,
+    is_runtime_constant, evaluated_per_insert,
+};
+
+@test
+fn test_default_value_form_classification_and_add_column_rules() {
+    let f_int = DfIntLiteral(42_i64);
+    let f_real = DfRealLiteral(3.5);
+    let f_txt = DfTextLiteral("abc".clone());
+    let f_cur = DfCurrent(CmTimestamp);
+    let f_expr = DfExpression("(a + b)".clone());
+
+    assert_eq(form_name(&DfNull), "NULL");
+    assert_eq(form_name(&f_int), "INT");
+    assert_eq(form_name(&f_real), "REAL");
+    assert_eq(form_name(&f_txt), "TEXT");
+    assert_eq(form_name(&DfBlobLiteral), "BLOB");
+    assert_eq(form_name(&f_cur), "CURRENT_*");
+    assert_eq(form_name(&f_expr), "EXPRESSION");
+
+    assert(is_literal(&f_int));
+    assert(allowed_in_add_column(&f_int));
+    assert(!is_runtime_constant(&f_int));
+    assert(!evaluated_per_insert(&f_int));
+
+    assert(is_literal(&f_cur));
+    assert(allowed_in_add_column(&f_cur));
+    assert(is_runtime_constant(&f_cur));
+    assert(evaluated_per_insert(&f_cur));
+
+    assert(!is_literal(&f_expr));
+    assert(!allowed_in_add_column(&f_expr));
+    assert(!is_runtime_constant(&f_expr));
+    assert(evaluated_per_insert(&f_expr));
+}

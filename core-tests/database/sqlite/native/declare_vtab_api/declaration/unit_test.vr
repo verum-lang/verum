@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/declare_vtab_api/declaration/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, declare_vtab_api, declaration
+
+mount core.database.sqlite.native.declare_vtab_api.declaration.{
+    new_declaration, looks_like_create_table,
+};
+
+@test
+fn test_declare_vtab_create_table_prefix_classifier() {
+    let ok_upper = new_declaration("CREATE TABLE x(a INT)".clone(), 1_i64);
+    let ok_ws_lower = new_declaration("  \t\ncreate table x(a TEXT)".clone(), 2_i64);
+    let bad_select = new_declaration("SELECT * FROM x".clone(), 3_i64);
+    let bad_short = new_declaration("CRE".clone(), 4_i64);
+    let bad_empty = new_declaration("   ".clone(), 5_i64);
+
+    assert(looks_like_create_table(&ok_upper));
+    assert(looks_like_create_table(&ok_ws_lower));
+    assert(!looks_like_create_table(&bad_select));
+    assert(!looks_like_create_table(&bad_short));
+    assert(!looks_like_create_table(&bad_empty));
+}

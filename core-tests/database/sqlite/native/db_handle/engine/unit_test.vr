@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/db_handle/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_handle, engine
+
+mount core.database.sqlite.native.db_handle.handle.{
+    main_schema, new_handle,
+};
+mount core.database.sqlite.native.db_handle.engine.{
+    sqlite3_db_filename, sqlite3_db_name, sqlite3_db_readonly,
+    sqlite3_db_mutex, sqlite3_db_cacheflush, sqlite3_db_handle_id,
+};
+
+@test
+fn test_db_handle_engine_c_api_accessors() {
+    let mut h = new_handle(77_i64, main_schema("/var/db/prod.sqlite".clone(), true));
+    assert_eq(sqlite3_db_handle_id(&h), 77_i64);
+    assert_eq(sqlite3_db_mutex(&h), 0_i64);
+
+    h.set_mutex_id(512_i64);
+    assert_eq(sqlite3_db_mutex(&h), 512_i64);
+
+    assert_eq(sqlite3_db_filename(&h, "main".clone()), "/var/db/prod.sqlite");
+    assert_eq(sqlite3_db_filename(&h, "temp".clone()), "");
+    assert_eq(sqlite3_db_filename(&h, "missing".clone()), "");
+
+    assert_eq(sqlite3_db_name(&h, 0), "main");
+    assert_eq(sqlite3_db_name(&h, 1), "temp");
+    assert_eq(sqlite3_db_name(&h, -1), "");
+    assert_eq(sqlite3_db_name(&h, 2), "");
+
+    assert_eq(sqlite3_db_readonly(&h, "main".clone()), 1);
+    assert_eq(sqlite3_db_readonly(&h, "temp".clone()), 0);
+    assert_eq(sqlite3_db_readonly(&h, "missing".clone()), -1);
+
+    sqlite3_db_cacheflush(&mut h);
+}

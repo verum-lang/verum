@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/dbpage_vtab_api/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbpage_vtab_api, row
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.dbpage_vtab_api.row.{
+    new_row, row_byte_count, is_first_page, is_null_page,
+};
+
+@test
+fn test_dbpage_row_page_one_and_null_detection() {
+    let mut header_bytes: List<u8> = List.new();
+    header_bytes.push(0x53 as u8);
+    header_bytes.push(0x51 as u8);
+    header_bytes.push(0x4C as u8);
+    let p1 = new_row(1_i64, header_bytes, "main".clone());
+    assert_eq(row_byte_count(&p1), 3);
+    assert(is_first_page(&p1));
+    assert(!is_null_page(&p1));
+
+    let empty: List<u8> = List.new();
+    let p2 = new_row(2_i64, empty, "temp".clone());
+    assert_eq(row_byte_count(&p2), 0);
+    assert(!is_first_page(&p2));
+    assert(is_null_page(&p2));
+}

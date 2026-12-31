@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/cursor_hint_codes/flag/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cursor_hint_codes, flag
+
+mount core.database.sqlite.native.cursor_hint_codes.flag.{
+    f_seek_eq, f_bulk_load, f_omit_journal, f_no_mutex,
+    is_set, set_bit, clear_bit, expects_unique_key, expects_bulk_load,
+};
+
+@test
+fn test_cursor_hint_flag_bitmask_operations() {
+    assert_eq(f_seek_eq(), 0x02_i64);
+    assert_eq(f_bulk_load(), 0x04_i64);
+    assert_eq(f_omit_journal(), 0x08_i64);
+    assert_eq(f_no_mutex(), 0x10_i64);
+
+    let mut flags: Int64 = 0_i64;
+    assert(!expects_unique_key(flags));
+    assert(!expects_bulk_load(flags));
+
+    flags = set_bit(flags, f_seek_eq());
+    flags = set_bit(flags, f_bulk_load());
+    flags = set_bit(flags, f_omit_journal());
+    assert(expects_unique_key(flags));
+    assert(expects_bulk_load(flags));
+    assert(is_set(flags, f_omit_journal()));
+    assert(!is_set(flags, f_no_mutex()));
+
+    flags = clear_bit(flags, f_seek_eq());
+    assert(!expects_unique_key(flags));
+    assert(expects_bulk_load(flags));
+}

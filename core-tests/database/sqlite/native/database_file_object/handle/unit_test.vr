@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/database_file_object/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, database_file_object, handle
+
+mount core.database.sqlite.native.database_file_object.handle.{
+    new_handle, null_handle, is_null,
+};
+
+@test
+fn test_database_file_object_handle_null_and_ptr() {
+    let nul = null_handle();
+    assert(is_null(&nul));
+    assert_eq(nul.file_ptr(), 0_i64);
+
+    let mem = new_handle("temp".clone(), 0_i64);
+    assert(is_null(&mem));
+
+    let backed = new_handle("main".clone(), 0x1234_i64);
+    assert(!is_null(&backed));
+    assert_eq(backed.file_ptr(), 0x1234_i64);
+}

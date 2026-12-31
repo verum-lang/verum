@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/cursor_hint_codes/hint/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cursor_hint_codes, hint
+
+mount core.database.sqlite.native.cursor_hint_codes.hint.{
+    CursorHint, ChRange, ChFlags,
+    hint_code, from_code, hint_name, carries_expression, carries_bitmap,
+};
+
+@test
+fn test_cursor_hint_kinds_codes_and_predicates() {
+    assert_eq(hint_code(&ChRange), 1);
+    assert_eq(hint_code(&ChFlags), 2);
+    assert_eq(hint_name(&ChRange), "BTREE_HINT_RANGE");
+    assert_eq(hint_name(&ChFlags), "BTREE_HINT_FLAGS");
+
+    assert(carries_expression(&ChRange));
+    assert(!carries_bitmap(&ChRange));
+    assert(!carries_expression(&ChFlags));
+    assert(carries_bitmap(&ChFlags));
+
+    assert(from_code(0) is None);
+    assert(from_code(3) is None);
+    match from_code(1) {
+        Some(h) => assert_eq(hint_name(&h), "BTREE_HINT_RANGE"),
+        None => panic("expected ChRange"),
+    }
+    match from_code(2) {
+        Some(h) => assert_eq(hint_name(&h), "BTREE_HINT_FLAGS"),
+        None => panic("expected ChFlags"),
+    }
+}

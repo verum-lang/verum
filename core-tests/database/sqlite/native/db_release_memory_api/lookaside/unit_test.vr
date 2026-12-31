@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/db_release_memory_api/lookaside/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_release_memory_api, lookaside
+
+mount core.database.sqlite.native.db_release_memory_api.lookaside.{
+    new_lookaside, try_allocate, release_one, drain_to_zero,
+};
+
+@test
+fn test_lookaside_slab_allocation_release_and_drain() {
+    let mut slab = new_lookaside(128, 2);
+
+    assert(!release_one(&mut slab));
+    assert(!try_allocate(&mut slab, 129)); // oversized request misses
+
+    assert(try_allocate(&mut slab, 64));
+    assert(try_allocate(&mut slab, 128));
+    assert(!try_allocate(&mut slab, 16)); // slab full
+
+    assert(release_one(&mut slab));
+    assert(try_allocate(&mut slab, 32));
+
+    assert_eq(drain_to_zero(&mut slab), 2);
+    assert_eq(drain_to_zero(&mut slab), 0);
+    assert(!release_one(&mut slab));
+}

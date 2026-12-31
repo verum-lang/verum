@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/database_file_object/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, database_file_object, registry
+
+mount core.database.sqlite.native.database_file_object.handle.{
+    new_handle, is_null,
+};
+mount core.database.sqlite.native.database_file_object.registry.{new_registry};
+
+@test
+fn test_database_file_object_registry_crud_and_lookup() {
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+
+    let k_main = "main".clone();
+    let k_aux = "aux".clone();
+    let k_miss = "missing".clone();
+
+    assert(reg.register(new_handle("main".clone(), 4096_i64)));
+    assert(!reg.register(new_handle("main".clone(), 8192_i64))); // duplicate schema
+    assert(reg.register(new_handle("aux".clone(), 8192_i64)));
+    assert_eq(reg.len(), 2);
+
+    let found_main = reg.sqlite3_database_file_object(&k_main);
+    assert(!is_null(&found_main));
+    assert_eq(found_main.file_ptr(), 4096_i64);
+
+    let not_found = reg.sqlite3_database_file_object(&k_miss);
+    assert(is_null(&not_found));
+
+    assert(!reg.unregister(&k_miss));
+    assert(reg.unregister(&k_aux));
+    assert_eq(reg.len(), 1);
+    assert(is_null(&reg.sqlite3_database_file_object(&k_aux)));
+}
