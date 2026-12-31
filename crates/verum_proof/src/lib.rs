@@ -28,6 +28,7 @@ pub mod paid_chain;
 pub mod paid_domain;
 pub mod paid_lifecycle;
 pub mod paid_prior;
+pub mod paid_provenance;
 pub mod paid_readers;
 pub mod paid_suffix;
 #[cfg(feature = "process")]

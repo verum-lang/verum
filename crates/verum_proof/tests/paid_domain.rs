@@ -269,3 +269,6 @@ fn unsupported_input_is_not_a_negative_observation() {
 
 #[path = "paid_domain/repeated.rs"]
 mod repeated;
+
+#[path = "paid_domain/provenance.rs"]
+mod provenance;
