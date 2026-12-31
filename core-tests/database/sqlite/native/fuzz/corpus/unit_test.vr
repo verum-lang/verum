@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/fuzz/corpus/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, corpus
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.mutation.{MutationKind};
+mount core.database.sqlite.native.fuzz.corpus.{corpus_new};
+
+@test
+fn test_fuzz_corpus_add_pick_crash_and_aging() {
+    let mut c = corpus_new();
+    assert_eq(c.len(), 0);
+    assert(c.pick(0) is Maybe.None);
+    assert(c.pick(-1) is Maybe.None);
+
+    let mut b1: List<Byte> = List.new();
+    b1.push(0x41_u8);
+    let id1 = c.add(b1, Maybe.None, 3);
+
+    let mut b2: List<Byte> = List.new();
+    b2.push(0x42_u8);
+    let id2 = c.add(b2, Maybe.Some(MutationKind.MkFlipBit), 0);
+
+    assert_eq(id1, 1);
+    assert_eq(id2, 2);
+    assert_eq(c.len(), 2);
+    assert(c.pick(0) is Maybe.Some(_));
+    assert(c.pick(1) is Maybe.Some(_));
+    assert(c.pick(2) is Maybe.None);
+
+    assert(c.mark_crashed(id2));
+    assert(!c.mark_crashed(999));
+
+    // One age step keeps both entries (id1 has coverage > 0, id2 crashed)
+    let dropped = c.age_step();
+    assert_eq(dropped, 0);
+    assert_eq(c.len(), 2);
+}

@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/test_vectors/varint/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_vectors, varint
+
+mount core.collections.List;
+mount core.database.sqlite.native.test_vectors.varint.{
+    vec, appendix_e1, count,
+};
+
+@test
+fn test_varint_appendix_e1_vector_table() {
+    let vecs = appendix_e1();
+    assert_eq(vecs.len(), 21);
+    assert_eq(count(), 21);
+
+    let mut b: List<Byte> = List.new();
+    b.push(0x7F_u8);
+    let _v = vec(b, 127_i64);
+}

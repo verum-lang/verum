@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/result_codes/checkpoint/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_codes, checkpoint
+
+mount core.database.sqlite.native.result_codes.checkpoint.{
+    SQLITE_CHECKPOINT_PASSIVE, SQLITE_CHECKPOINT_FULL,
+    SQLITE_CHECKPOINT_RESTART, SQLITE_CHECKPOINT_TRUNCATE,
+    CheckpointResultMode, mode_numeric, mode_name, from_numeric,
+};
+
+@test
+fn test_checkpoint_result_modes_and_roundtrip() {
+    assert_eq(mode_numeric(&CheckpointResultMode.CmPassive), SQLITE_CHECKPOINT_PASSIVE);
+    assert_eq(mode_numeric(&CheckpointResultMode.CmFull), SQLITE_CHECKPOINT_FULL);
+    assert_eq(mode_numeric(&CheckpointResultMode.CmRestart), SQLITE_CHECKPOINT_RESTART);
+    assert_eq(mode_numeric(&CheckpointResultMode.CmTruncate), SQLITE_CHECKPOINT_TRUNCATE);
+
+    assert_eq(mode_name(&CheckpointResultMode.CmPassive), "PASSIVE");
+    assert_eq(mode_name(&CheckpointResultMode.CmFull), "FULL");
+    assert_eq(mode_name(&CheckpointResultMode.CmRestart), "RESTART");
+    assert_eq(mode_name(&CheckpointResultMode.CmTruncate), "TRUNCATE");
+
+    assert_eq(mode_name(&from_numeric(0)), "PASSIVE");
+    assert_eq(mode_name(&from_numeric(1)), "FULL");
+    assert_eq(mode_name(&from_numeric(2)), "RESTART");
+    assert_eq(mode_name(&from_numeric(3)), "TRUNCATE");
+    assert_eq(mode_name(&from_numeric(99)), "PASSIVE");
+}

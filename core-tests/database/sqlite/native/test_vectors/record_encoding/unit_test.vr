@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/test_vectors/record_encoding/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_vectors, record_encoding
+
+mount core.database.sqlite.native.test_vectors.record_encoding.{
+    RecordEncodingSerialType, serial_type_code, appendix_e2, count,
+};
+
+@test
+fn test_record_encoding_serial_type_codes_and_vectors() {
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StNull), 0);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StInt8), 1);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StInt64), 6);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StReal), 7);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StZero), 8);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StOne), 9);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StBlob(4)), 20);
+    assert_eq(serial_type_code(&RecordEncodingSerialType.StText(2)), 17);
+
+    let vecs = appendix_e2();
+    assert_eq(vecs.len(), 7);
+    assert_eq(count(), 7);
+}

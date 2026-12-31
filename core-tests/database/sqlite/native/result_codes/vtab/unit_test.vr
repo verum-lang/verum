@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/result_codes/vtab/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_codes, vtab
+
+mount core.database.sqlite.native.result_codes.vtab.{
+    SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_MATCH,
+    SQLITE_INDEX_CONSTRAINT_LIKE, SQLITE_INDEX_CONSTRAINT_LIMIT,
+    SQLITE_INDEX_CONSTRAINT_FUNCTION,
+    SQLITE_VTAB_CONSTRAINT_SUPPORT, SQLITE_VTAB_USES_ALL_SCHEMAS,
+    ConstraintOpResultCode, constraint_numeric, constraint_name,
+};
+
+@test
+fn test_vtab_constraint_result_codes() {
+    assert_eq(SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+    assert_eq(SQLITE_VTAB_USES_ALL_SCHEMAS, 4);
+
+    assert_eq(constraint_numeric(&ConstraintOpResultCode.VcoEq), SQLITE_INDEX_CONSTRAINT_EQ);
+    assert_eq(constraint_name(&ConstraintOpResultCode.VcoEq), "EQ");
+
+    assert_eq(constraint_numeric(&ConstraintOpResultCode.VcoMatch), SQLITE_INDEX_CONSTRAINT_MATCH);
+    assert_eq(constraint_name(&ConstraintOpResultCode.VcoMatch), "MATCH");
+
+    assert_eq(constraint_numeric(&ConstraintOpResultCode.VcoLike), SQLITE_INDEX_CONSTRAINT_LIKE);
+    assert_eq(constraint_name(&ConstraintOpResultCode.VcoLike), "LIKE");
+
+    assert_eq(constraint_numeric(&ConstraintOpResultCode.VcoLimit), SQLITE_INDEX_CONSTRAINT_LIMIT);
+    assert_eq(constraint_name(&ConstraintOpResultCode.VcoLimit), "LIMIT");
+
+    assert_eq(constraint_numeric(&ConstraintOpResultCode.VcoFunction), SQLITE_INDEX_CONSTRAINT_FUNCTION);
+    assert_eq(constraint_name(&ConstraintOpResultCode.VcoFunction), "FUNCTION");
+}

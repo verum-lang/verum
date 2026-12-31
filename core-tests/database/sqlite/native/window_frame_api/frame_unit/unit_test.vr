@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/window_frame_api/frame_unit/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_frame_api, frame_unit
+
+mount core.database.sqlite.native.window_frame_api.frame_unit.{
+    FrameUnit, unit_name, is_physical, requires_order_by, default_unit,
+};
+
+@test
+fn test_window_frame_units() {
+    assert_eq(unit_name(&FrameUnit.FuRows), "ROWS");
+    assert_eq(unit_name(&FrameUnit.FuRange), "RANGE");
+    assert_eq(unit_name(&FrameUnit.FuGroups), "GROUPS");
+    assert_eq(unit_name(&default_unit()), "RANGE");
+
+    assert(is_physical(&FrameUnit.FuRows));
+    assert(!is_physical(&FrameUnit.FuRange));
+    assert(!is_physical(&FrameUnit.FuGroups));
+
+    assert(!requires_order_by(&FrameUnit.FuRows));
+    assert(requires_order_by(&FrameUnit.FuRange));
+    assert(requires_order_by(&FrameUnit.FuGroups));
+}

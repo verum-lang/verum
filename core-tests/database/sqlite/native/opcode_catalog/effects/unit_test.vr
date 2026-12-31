@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/opcode_catalog/effects/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, opcode_catalog, effects
+
+mount core.database.sqlite.native.opcode_catalog.metadata.{OpcodeKind};
+mount core.database.sqlite.native.opcode_catalog.effects.{
+    pure_effects, branch_effects, pager_writer, cursor_reader, yield_effects,
+    external_effect, effects_of, is_pure, is_dml, is_safe_to_hoist,
+};
+
+@test
+fn test_opcode_effect_classification_predicates() {
+    let _e0 = pure_effects();
+    let _e1 = branch_effects();
+    let _e2 = pager_writer();
+    let _e3 = cursor_reader();
+    let _e4 = yield_effects();
+    let _e5 = external_effect();
+    let _e6 = effects_of(&OpcodeKind.OpAdd);
+
+    // Pure arithmetic and literal loads
+    assert(is_pure(&OpcodeKind.OpAdd));
+    assert(is_pure(&OpcodeKind.OpInteger));
+    assert(!is_dml(&OpcodeKind.OpAdd));
+    assert(is_safe_to_hoist(&OpcodeKind.OpAdd));
+
+    // Cursor read: not pure (touches cursor), not DML, safe to hoist in catalog predicate
+    assert(!is_pure(&OpcodeKind.OpColumn));
+    assert(!is_dml(&OpcodeKind.OpColumn));
+    assert(is_safe_to_hoist(&OpcodeKind.OpColumn));
+
+    // Pager write DML opcodes
+    assert(!is_pure(&OpcodeKind.OpInsert));
+    assert(is_dml(&OpcodeKind.OpInsert));
+    assert(is_dml(&OpcodeKind.OpDelete));
+    assert(!is_safe_to_hoist(&OpcodeKind.OpInsert));
+
+    // Branches and side-effecting opcodes cannot be hoisted
+    assert(!is_pure(&OpcodeKind.OpGoto));
+    assert(!is_safe_to_hoist(&OpcodeKind.OpGoto));
+    assert(!is_pure(&OpcodeKind.OpResult));
+    assert(!is_safe_to_hoist(&OpcodeKind.OpResult));
+    assert(!is_pure(&OpcodeKind.OpCommit));
+    assert(!is_safe_to_hoist(&OpcodeKind.OpCommit));
+}

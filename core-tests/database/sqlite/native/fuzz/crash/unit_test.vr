@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/fuzz/crash/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, crash
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.crash.{
+    crash, bucket_new, signature_from_panic,
+};
+
+@test
+fn test_crash_bucket_dedup_and_signature_normalization() {
+    let s1 = signature_from_panic(&"panic at line 42: index out of bounds 0x1234");
+    let s2 = signature_from_panic(&"panic at line 99: index out of bounds 0x9999");
+    assert_eq(s1, s2);
+    assert(s1.contains("INDEXOUTOFBOUNDS"));
+
+    let mut bucket = bucket_new();
+    assert_eq(bucket.unique_count(), 0);
+    assert_eq(bucket.total_hits(), 0);
+    assert(bucket.lookup(&s1) is Maybe.None);
+
+    let mut payload: List<Byte> = List.new();
+    payload.push(0xFF_u8);
+
+    // First insert is new; second with same signature increments hit_count
+    assert(bucket.record(crash(s1.clone(), "flip_bit", payload.clone(), 1000_i64)));
+    assert(!bucket.record(crash(s2, "flip_byte", payload.clone(), 2000_i64)));
+
+    // Distinct signature creates a second bucket entry
+    assert(bucket.record(crash("DIVIDEBYZERO", "grammar", payload, 3000_i64)));
+
+    assert_eq(bucket.unique_count(), 2);
+    assert_eq(bucket.total_hits(), 3);
+    assert(bucket.lookup(&s1) == Maybe.Some(2));
+    assert(bucket.lookup(&"DIVIDEBYZERO") == Maybe.Some(1));
+}

@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/opcode_catalog/metadata/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, opcode_catalog, metadata
+
+mount core.database.sqlite.native.opcode_catalog.metadata.{
+    OpcodeKind, opcode_wire, opcode_name, opcode_from_name, opcode_count,
+};
+
+@test
+fn test_opcode_metadata_wire_names_and_lookup() {
+    assert(opcode_count() >= 170);
+
+    assert_eq(opcode_wire(&OpcodeKind.OpInit), 0);
+    assert_eq(opcode_name(&OpcodeKind.OpInit), "Init");
+
+    assert_eq(opcode_wire(&OpcodeKind.OpInteger), 16);
+    assert_eq(opcode_name(&OpcodeKind.OpInteger), "Integer");
+
+    assert_eq(opcode_wire(&OpcodeKind.OpAdd), 32);
+    assert_eq(opcode_name(&OpcodeKind.OpAdd), "Add");
+
+    assert_eq(opcode_wire(&OpcodeKind.OpOpenRead), 64);
+    assert_eq(opcode_name(&OpcodeKind.OpOpenRead), "OpenRead");
+
+    assert_eq(opcode_wire(&OpcodeKind.OpCommit), 113);
+    assert_eq(opcode_name(&OpcodeKind.OpCommit), "Commit");
+
+    assert_eq(opcode_wire(&OpcodeKind.OpSqlReset), 175);
+    assert_eq(opcode_name(&OpcodeKind.OpSqlReset), "SqlReset");
+
+    match opcode_from_name(&"SeekRowid") {
+        Maybe.Some(op) => assert_eq(opcode_wire(&op), 86),
+        Maybe.None => assert(false),
+    }
+    assert(opcode_from_name(&"NonExistentOpcode") is Maybe.None);
+}

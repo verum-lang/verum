@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/window_frame_api/frame_bound/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_frame_api, frame_bound
+
+mount core.database.sqlite.native.window_frame_api.frame_bound.{
+    FrameBound, bound_name, is_before_current, is_after_current,
+    is_anchored_current, offset_is_valid, ordering_index,
+};
+
+@test
+fn test_window_frame_bounds_order_and_validation() {
+    let up = FrameBound.FbUnboundedPreceding;
+    let pr = FrameBound.FbPreceding(3_i64);
+    let pr_bad = FrameBound.FbPreceding(-1_i64);
+    let cur = FrameBound.FbCurrentRow;
+    let fl = FrameBound.FbFollowing(2_i64);
+    let fl_bad = FrameBound.FbFollowing(-5_i64);
+    let uf = FrameBound.FbUnboundedFollowing;
+
+    assert_eq(bound_name(&up), "UNBOUNDED PRECEDING");
+    assert_eq(bound_name(&pr), "PRECEDING");
+    assert_eq(bound_name(&cur), "CURRENT ROW");
+    assert_eq(bound_name(&fl), "FOLLOWING");
+    assert_eq(bound_name(&uf), "UNBOUNDED FOLLOWING");
+
+    assert(is_before_current(&up));
+    assert(is_before_current(&pr));
+    assert(!is_before_current(&cur));
+
+    assert(is_anchored_current(&cur));
+    assert(!is_anchored_current(&pr));
+
+    assert(is_after_current(&fl));
+    assert(is_after_current(&uf));
+    assert(!is_after_current(&cur));
+
+    assert(offset_is_valid(&pr));
+    assert(!offset_is_valid(&pr_bad));
+    assert(offset_is_valid(&fl));
+    assert(!offset_is_valid(&fl_bad));
+
+    assert(ordering_index(&up) < ordering_index(&pr));
+    assert(ordering_index(&pr) < ordering_index(&cur));
+    assert(ordering_index(&cur) < ordering_index(&fl));
+    assert(ordering_index(&fl) < ordering_index(&uf));
+}

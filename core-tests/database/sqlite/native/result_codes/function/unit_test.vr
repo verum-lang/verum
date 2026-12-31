@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/result_codes/function/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_codes, function
+
+mount core.database.sqlite.native.result_codes.function.{
+    SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_SUBTYPE,
+    SQLITE_INNOCUOUS, SQLITE_RESULT_SUBTYPE,
+    new_flag_bits, has, is_deterministic, is_direct_only,
+    is_subtype_aware, is_innocuous, produces_subtype,
+};
+
+@test
+fn test_function_flag_bits_builders_and_predicates() {
+    let empty = new_flag_bits(0);
+    assert(!is_deterministic(&empty));
+    assert(!is_direct_only(&empty));
+    assert(!is_subtype_aware(&empty));
+    assert(!is_innocuous(&empty));
+    assert(!produces_subtype(&empty));
+    assert(!empty.is_pure());
+
+    let pure_fn = new_flag_bits(0).with_deterministic().with_innocuous();
+    assert(is_deterministic(&pure_fn));
+    assert(is_innocuous(&pure_fn));
+    assert(!is_direct_only(&pure_fn));
+    assert(pure_fn.is_pure());
+
+    let full = new_flag_bits(SQLITE_RESULT_SUBTYPE)
+        .with_direct_only()
+        .with_subtype_aware();
+    assert(is_direct_only(&full));
+    assert(is_subtype_aware(&full));
+    assert(produces_subtype(&full));
+    assert(has(&full, SQLITE_DIRECTONLY));
+    assert(!has(&full, SQLITE_DETERMINISTIC));
+    assert(!full.is_pure());
+}

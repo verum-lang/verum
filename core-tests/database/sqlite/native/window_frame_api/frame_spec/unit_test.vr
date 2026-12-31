@@ -1,0 +1,57 @@
+// =============================================================================
+// database/sqlite/native/window_frame_api/frame_spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_frame_api, frame_spec
+
+mount core.database.sqlite.native.window_frame_api.frame_unit.{FrameUnit};
+mount core.database.sqlite.native.window_frame_api.frame_bound.{FrameBound};
+mount core.database.sqlite.native.window_frame_api.exclude_clause.{ExcludeClause};
+mount core.database.sqlite.native.window_frame_api.frame_spec.{
+    make_default, make, make_exact,
+    is_well_formed, is_default, spans_whole_partition, render,
+};
+
+@test
+fn test_window_frame_spec_validation_and_rendering() {
+    let def = make_default();
+    assert(is_well_formed(&def));
+    assert(is_default(&def));
+    assert(!spans_whole_partition(&def));
+    assert_eq(render(&def), "RANGE BETWEEN ... AND ...");
+
+    let whole = make(
+        FrameUnit.FuRows,
+        FrameBound.FbUnboundedPreceding,
+        FrameBound.FbUnboundedFollowing,
+    );
+    assert(is_well_formed(&whole));
+    assert(!is_default(&whole));
+    assert(spans_whole_partition(&whole));
+    assert_eq(render(&whole), "ROWS BETWEEN ... AND ...");
+
+    let with_exc = make_exact(
+        FrameUnit.FuGroups,
+        FrameBound.FbUnboundedPreceding,
+        FrameBound.FbUnboundedFollowing,
+        ExcludeClause.EcCurrentRow,
+    );
+    assert(is_well_formed(&with_exc));
+    assert(!spans_whole_partition(&with_exc));
+    assert_eq(render(&with_exc), "GROUPS BETWEEN ... AND ...");
+
+    // Invalid specs: inverted bounds, negative offset, UNBOUNDED PRECEDING as end
+    let bad_order = make(FrameUnit.FuRows, FrameBound.FbFollowing(1_i64), FrameBound.FbPreceding(1_i64));
+    assert(!is_well_formed(&bad_order));
+
+    let bad_neg = make(FrameUnit.FuRows, FrameBound.FbPreceding(-2_i64), FrameBound.FbCurrentRow);
+    assert(!is_well_formed(&bad_neg));
+
+    let bad_end = make(FrameUnit.FuRange, FrameBound.FbUnboundedPreceding, FrameBound.FbUnboundedPreceding);
+    assert(!is_well_formed(&bad_end));
+
+    let bad_start = make(FrameUnit.FuRange, FrameBound.FbUnboundedFollowing, FrameBound.FbUnboundedFollowing);
+    assert(!is_well_formed(&bad_start));
+}

@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/test_vectors/btree_cell/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_vectors, btree_cell
+
+mount core.database.sqlite.native.test_vectors.btree_cell.{
+    BtreeCellShape, cell_kind_name, appendix_e4, count,
+};
+
+@test
+fn test_btree_cell_vectors_and_kind_names() {
+    assert_eq(cell_kind_name(&BtreeCellShape.BcsTableLeaf(5, 1_i64)), "table_leaf");
+    assert_eq(cell_kind_name(&BtreeCellShape.BcsTableInterior(5, 100_i64)), "table_interior");
+    assert_eq(cell_kind_name(&BtreeCellShape.BcsIndexLeaf(4)), "index_leaf");
+    assert_eq(cell_kind_name(&BtreeCellShape.BcsIndexInterior(7, 8)), "index_interior");
+
+    let vecs = appendix_e4();
+    assert_eq(vecs.len(), 6);
+    assert_eq(count(), 6);
+}

@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/opcode_catalog/operand_shape/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, opcode_catalog, operand_shape
+
+mount core.database.sqlite.native.opcode_catalog.metadata.{OpcodeKind};
+mount core.database.sqlite.native.opcode_catalog.operand_shape.{
+    OperandSlot, shape_unused, shape_of,
+};
+
+@test
+fn test_opcode_operand_shapes_across_families() {
+    let _unused = shape_unused();
+    let _s_init = shape_of(&OpcodeKind.OpInit);
+    let _s_halt = shape_of(&OpcodeKind.OpHalt);
+    let _s_int = shape_of(&OpcodeKind.OpInteger);
+    let _s_add = shape_of(&OpcodeKind.OpAdd);
+    let _s_eq = shape_of(&OpcodeKind.OpEq);
+    let _s_open = shape_of(&OpcodeKind.OpOpenRead);
+    let _s_col = shape_of(&OpcodeKind.OpColumn);
+    let _s_agg = shape_of(&OpcodeKind.OpAggStep);
+    let _s_fn = shape_of(&OpcodeKind.OpScalarFn);
+    let _s_tx = shape_of(&OpcodeKind.OpTransaction);
+    let _s_vtab = shape_of(&OpcodeKind.OpVFilter);
+    let _s_fk = shape_of(&OpcodeKind.OpFkIfZero);
+    let _s_bind = shape_of(&OpcodeKind.OpBindParam);
+
+    let slot = OperandSlot.OsRegisterRange(4);
+    assert(slot is OperandSlot.OsRegisterRange(4));
+}

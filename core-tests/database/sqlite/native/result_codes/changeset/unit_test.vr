@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/result_codes/changeset/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_codes, changeset
+
+mount core.database.sqlite.native.result_codes.changeset.{
+    SQLITE_CHANGESET_DATA, SQLITE_CHANGESET_NOTFOUND, SQLITE_CHANGESET_CONFLICT,
+    SQLITE_CHANGESET_CONSTRAINT, SQLITE_CHANGESET_FOREIGN_KEY,
+    SQLITE_CHANGESET_OMIT, SQLITE_CHANGESET_REPLACE, SQLITE_CHANGESET_ABORT,
+    ConflictKind, kind_numeric, kind_name,
+    ConflictResolution, resolution_numeric, resolution_name,
+};
+
+@test
+fn test_changeset_conflict_codes_and_resolutions() {
+    assert_eq(kind_numeric(&ConflictKind.CkData), SQLITE_CHANGESET_DATA);
+    assert_eq(kind_numeric(&ConflictKind.CkNotFound), SQLITE_CHANGESET_NOTFOUND);
+    assert_eq(kind_numeric(&ConflictKind.CkConflict), SQLITE_CHANGESET_CONFLICT);
+    assert_eq(kind_numeric(&ConflictKind.CkConstraint), SQLITE_CHANGESET_CONSTRAINT);
+    assert_eq(kind_numeric(&ConflictKind.CkForeignKey), SQLITE_CHANGESET_FOREIGN_KEY);
+
+    assert_eq(kind_name(&ConflictKind.CkData), "DATA");
+    assert_eq(kind_name(&ConflictKind.CkNotFound), "NOTFOUND");
+    assert_eq(kind_name(&ConflictKind.CkConflict), "CONFLICT");
+    assert_eq(kind_name(&ConflictKind.CkConstraint), "CONSTRAINT");
+    assert_eq(kind_name(&ConflictKind.CkForeignKey), "FOREIGN_KEY");
+
+    assert_eq(resolution_numeric(&ConflictResolution.CrOmit), SQLITE_CHANGESET_OMIT);
+    assert_eq(resolution_numeric(&ConflictResolution.CrReplace), SQLITE_CHANGESET_REPLACE);
+    assert_eq(resolution_numeric(&ConflictResolution.CrAbort), SQLITE_CHANGESET_ABORT);
+
+    assert_eq(resolution_name(&ConflictResolution.CrOmit), "OMIT");
+    assert_eq(resolution_name(&ConflictResolution.CrReplace), "REPLACE");
+    assert_eq(resolution_name(&ConflictResolution.CrAbort), "ABORT");
+}

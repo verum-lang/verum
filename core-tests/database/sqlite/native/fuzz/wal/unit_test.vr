@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/fuzz/wal/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, wal
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.wal.{
+    WalFrameBlob, wal_frame_blob, wal_mutator, mutate_wal,
+};
+
+@test
+fn test_wal_mutator_empty_and_multi_frame_sequences() {
+    let wm = wal_mutator();
+
+    let empty: List<WalFrameBlob> = List.new();
+    let _r0 = mutate_wal(&wm, 1_i64, &empty);
+
+    let mut f1: List<Byte> = List.new();
+    let mut f2: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 16 {
+        f1.push((i + 1) as Byte);
+        f2.push((i + 17) as Byte);
+        i = i + 1;
+    }
+    let mut frames: List<WalFrameBlob> = List.new();
+    frames.push(wal_frame_blob(f1, false));
+    frames.push(wal_frame_blob(f2, true));
+
+    let mut seed: Int64 = 1_i64;
+    while seed <= 12_i64 {
+        let _res = mutate_wal(&wm, seed, &frames);
+        seed = seed + 1_i64;
+    }
+}

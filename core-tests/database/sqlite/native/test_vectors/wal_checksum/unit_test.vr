@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/test_vectors/wal_checksum/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_vectors, wal_checksum
+
+mount core.collections.List;
+mount core.database.sqlite.native.test_vectors.wal_checksum.{
+    vec, appendix_e3, count,
+};
+
+@test
+fn test_wal_checksum_appendix_e3_vector_table() {
+    let vecs = appendix_e3();
+    assert_eq(vecs.len(), 4);
+    assert_eq(count(), 4);
+
+    let empty: List<Byte> = List.new();
+    let _v = vec("sample", 0_i64, 0_i64, empty, 0_i64, 0_i64);
+}

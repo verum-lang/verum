@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/fuzz/grammar/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, grammar
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.mutation.{Mutator, MutationOutput};
+mount core.database.sqlite.native.fuzz.grammar.{grammar_mutator};
+
+fn get_surface<M: Mutator>(m: &M) -> Text { m.surface() }
+fn run_mut<M: Mutator>(m: &M, seed: Int64, input: &List<Byte>) -> MutationOutput {
+    m.mutate(seed, input)
+}
+
+@test
+fn test_grammar_mutator_surface_and_sql_generation() {
+    let gm = grammar_mutator();
+    assert_eq(get_surface(&gm), "grammar");
+
+    let empty: List<Byte> = List.new();
+    let mut seed: Int64 = 1_i64;
+    while seed <= 16_i64 {
+        let _out = run_mut(&gm, seed, &empty);
+        seed = seed + 1_i64;
+    }
+}

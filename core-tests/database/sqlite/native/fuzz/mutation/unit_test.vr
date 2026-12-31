@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/fuzz/mutation/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, mutation
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.mutation.{
+    MutationKind, mutation_kind_name, surface_name, mutation_output,
+};
+
+@test
+fn test_mutation_kind_names_and_surfaces() {
+    assert_eq(mutation_kind_name(&MutationKind.MkGrammarInsert), "grammar.insert");
+    assert_eq(mutation_kind_name(&MutationKind.MkGrammarUnion), "grammar.union");
+    assert_eq(surface_name(&MutationKind.MkGrammarSelect), "grammar");
+    assert_eq(surface_name(&MutationKind.MkGrammarTrigger), "grammar");
+
+    assert_eq(mutation_kind_name(&MutationKind.MkFlipBit), "format.flip_bit");
+    assert_eq(mutation_kind_name(&MutationKind.MkTruncateFile), "format.truncate_file");
+    assert_eq(surface_name(&MutationKind.MkSwapPages), "format");
+    assert_eq(surface_name(&MutationKind.MkCorruptHeader), "format");
+
+    assert_eq(mutation_kind_name(&MutationKind.MkWalReorder), "wal.reorder");
+    assert_eq(mutation_kind_name(&MutationKind.MkWalDropCommitFrame), "wal.drop_commit");
+    assert_eq(surface_name(&MutationKind.MkWalCorruptChecksum), "wal");
+    assert_eq(surface_name(&MutationKind.MkWalEpochSkew), "wal");
+
+    let mut b: List<Byte> = List.new();
+    b.push(1_u8);
+    let _out = mutation_output(b, MutationKind.MkFlipByte, "flip");
+}

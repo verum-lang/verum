@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/fuzz/format/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fuzz, format
+
+mount core.collections.List;
+mount core.database.sqlite.native.fuzz.mutation.{Mutator, MutationOutput};
+mount core.database.sqlite.native.fuzz.format.{format_mutator};
+
+fn get_surface<M: Mutator>(m: &M) -> Text { m.surface() }
+fn run_mut<M: Mutator>(m: &M, seed: Int64, input: &List<Byte>) -> MutationOutput {
+    m.mutate(seed, input)
+}
+
+@test
+fn test_format_mutator_surface_and_seeds() {
+    let fm = format_mutator(64);
+    assert_eq(get_surface(&fm), "format");
+
+    let mut buf: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 128 {
+        buf.push((i % 251) as Byte);
+        i = i + 1;
+    }
+
+    // Exercise multiple seeds across mutation operators + empty buffer
+    let empty: List<Byte> = List.new();
+    let _e0 = run_mut(&fm, 1_i64, &empty);
+    let mut seed: Int64 = 1_i64;
+    while seed <= 16_i64 {
+        let _out = run_mut(&fm, seed, &buf);
+        seed = seed + 1_i64;
+    }
+}

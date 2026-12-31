@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/opcode_catalog/error_codes/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, opcode_catalog, error_codes
+
+mount core.database.sqlite.native.opcode_catalog.error_codes.{
+    OpcodeErrorCode, ConstraintKind, CorruptionKind, IoSubKind, OpcodeDbError,
+    primary_wire, primary_name, primary_to_dberror,
+    pack_extended, unpack_primary, unpack_subcode,
+};
+
+@test
+fn test_opcode_error_codes_pack_map_and_equality() {
+    assert_eq(primary_wire(&OpcodeErrorCode.EcOk), 0);
+    assert_eq(primary_wire(&OpcodeErrorCode.EcBusy), 5);
+    assert_eq(primary_wire(&OpcodeErrorCode.EcConstraint), 19);
+    assert_eq(primary_wire(&OpcodeErrorCode.EcRow), 100);
+    assert_eq(primary_wire(&OpcodeErrorCode.EcDone), 101);
+
+    assert_eq(primary_name(&OpcodeErrorCode.EcOk), "SQLITE_OK");
+    assert_eq(primary_name(&OpcodeErrorCode.EcBusy), "SQLITE_BUSY");
+    assert_eq(primary_name(&OpcodeErrorCode.EcConstraint), "SQLITE_CONSTRAINT");
+
+    let ext = pack_extended(&OpcodeErrorCode.EcIoErr, 3);
+    assert_eq(unpack_primary(ext), 10);
+    assert_eq(unpack_subcode(ext), 3);
+
+    assert(primary_to_dberror(&OpcodeErrorCode.EcBusy, "") == OpcodeDbError.DbeBusy);
+    assert(primary_to_dberror(&OpcodeErrorCode.EcReadOnly, "") == OpcodeDbError.DbeReadOnly);
+    assert(primary_to_dberror(&OpcodeErrorCode.EcConstraint, "uniq") == OpcodeDbError.DbeConstraint(ConstraintKind.CkCheck, "uniq"));
+    assert(primary_to_dberror(&OpcodeErrorCode.EcIoErr, "disk") == OpcodeDbError.DbeIo(IoSubKind.IokRead, "disk"));
+    assert(primary_to_dberror(&OpcodeErrorCode.EcCorrupt, "page") == OpcodeDbError.DbeCorrupt(CorruptionKind.CrkPage, "page"));
+
+    assert(OpcodeErrorCode.EcBusy == OpcodeErrorCode.EcBusy);
+    assert(OpcodeErrorCode.EcBusy != OpcodeErrorCode.EcLocked);
+    assert(ConstraintKind.CkUnique == ConstraintKind.CkUnique);
+    assert(ConstraintKind.CkUnique != ConstraintKind.CkCheck);
+    assert(CorruptionKind.CrkIndex == CorruptionKind.CrkIndex);
+    assert(CorruptionKind.CrkIndex != CorruptionKind.CrkPage);
+    assert(IoSubKind.IokFsync == IoSubKind.IokFsync);
+    assert(IoSubKind.IokFsync != IoSubKind.IokRead);
+}

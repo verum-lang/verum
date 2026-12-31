@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/window_frame_api/exclude_clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_frame_api, exclude_clause
+
+mount core.database.sqlite.native.window_frame_api.exclude_clause.{
+    ExcludeClause, exclude_name, default_exclude,
+    removes_current_row, removes_peers,
+};
+
+@test
+fn test_window_exclude_clause_semantics() {
+    assert_eq(exclude_name(&default_exclude()), "NO OTHERS");
+    assert_eq(exclude_name(&ExcludeClause.EcCurrentRow), "CURRENT ROW");
+    assert_eq(exclude_name(&ExcludeClause.EcGroup), "GROUP");
+    assert_eq(exclude_name(&ExcludeClause.EcTies), "TIES");
+
+    assert(!removes_current_row(&ExcludeClause.EcNoOthers));
+    assert(removes_current_row(&ExcludeClause.EcCurrentRow));
+    assert(removes_current_row(&ExcludeClause.EcGroup));
+    assert(!removes_current_row(&ExcludeClause.EcTies));
+
+    assert(!removes_peers(&ExcludeClause.EcNoOthers));
+    assert(!removes_peers(&ExcludeClause.EcCurrentRow));
+    assert(removes_peers(&ExcludeClause.EcGroup));
+    assert(removes_peers(&ExcludeClause.EcTies));
+}
