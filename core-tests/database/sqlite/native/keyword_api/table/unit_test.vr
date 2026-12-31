@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/keyword_api/table/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, keyword_api, table
+
+mount core.database.sqlite.native.keyword_api.table.{keywords, keyword_count};
+
+@test
+fn test_sqlite_keyword_table_shape() {
+    let kws = keywords();
+    let n = keyword_count();
+    assert_eq(kws.len(), n);
+    assert(n >= 140);
+    assert_eq(kws[0], "ABORT");
+    assert_eq(kws[n - 1], "WITHOUT");
+}

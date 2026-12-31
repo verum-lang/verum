@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/math_fn_package/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, math_fn_package, registry
+
+mount core.database.sqlite.native.math_fn_package.kind.{MathKind};
+mount core.database.sqlite.native.math_fn_package.registry.{
+    entry, registry, find, is_variadic,
+};
+
+@test
+fn test_math_fn_registry_lookup_and_variadic() {
+    let reg = registry();
+    assert_eq(reg.len(), 30);
+
+    let custom = entry("hypot".clone(), MathKind.MkPowerRoot, 2);
+    assert(!is_variadic(&custom));
+
+    match find(&"log".clone()) {
+        Maybe.Some(e) => assert(is_variadic(&e)),
+        Maybe.None => assert(false),
+    }
+    match find(&"pi".clone()) {
+        Maybe.Some(e) => assert(!is_variadic(&e)),
+        Maybe.None => assert(false),
+    }
+    assert(find(&"sin".clone()) is Maybe.Some(_));
+    assert(find(&"no_such_math".clone()) is Maybe.None);
+}

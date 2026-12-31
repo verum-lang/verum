@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/master_btree_meta/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, master_btree_meta, row
+
+mount core.database.sqlite.native.master_btree_meta.row.{
+    SchemaKind, kind_name, uses_rootpage,
+    new_table, new_index, new_view, new_trigger,
+    has_storage, is_internal_autoindex,
+};
+
+@test
+fn test_sqlite_schema_row_kinds_storage_and_autoindex() {
+    assert_eq(kind_name(&SchemaKind.SkTable), "table");
+    assert_eq(kind_name(&SchemaKind.SkIndex), "index");
+    assert_eq(kind_name(&SchemaKind.SkView), "view");
+    assert_eq(kind_name(&SchemaKind.SkTrigger), "trigger");
+
+    assert(uses_rootpage(&SchemaKind.SkTable) && uses_rootpage(&SchemaKind.SkIndex));
+    assert(!uses_rootpage(&SchemaKind.SkView) && !uses_rootpage(&SchemaKind.SkTrigger));
+
+    let t = new_table("users".clone(), 2_i64, "CREATE TABLE users(id INT)".clone());
+    let idx = new_index("sqlite_autoindex_users_1".clone(), "users".clone(), 3_i64, "".clone());
+    let v = new_view("active_users".clone(), "CREATE VIEW active_users AS SELECT 1".clone());
+    let trig = new_trigger("tr_ins".clone(), "users".clone(), "CREATE TRIGGER tr_ins ...".clone());
+
+    assert(has_storage(&t) && !is_internal_autoindex(&t));
+    assert(has_storage(&idx) && is_internal_autoindex(&idx));
+    assert(!has_storage(&v) && !has_storage(&trig));
+}

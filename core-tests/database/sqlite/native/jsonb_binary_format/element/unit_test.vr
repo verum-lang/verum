@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/jsonb_binary_format/element/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, jsonb_binary_format, element
+
+mount core.database.sqlite.native.jsonb_binary_format.element.{
+    JsonbElementType, tag_nibble, from_nibble, element_name,
+    is_container, is_scalar, is_empty_payload, well_known_count,
+};
+
+@test
+fn test_jsonb_element_nibbles_and_predicates() {
+    assert_eq(well_known_count(), 13);
+    assert(from_nibble(13) is Maybe.None);
+    assert(from_nibble(-1) is Maybe.None);
+
+    let mut i = 0;
+    while i < 13 {
+        match from_nibble(i) {
+            Maybe.Some(e) => assert_eq(tag_nibble(&e), i),
+            Maybe.None => assert(false),
+        }
+        i = i + 1;
+    }
+
+    assert_eq(element_name(&JsonbElementType.EtNull), "null");
+    assert_eq(element_name(&JsonbElementType.EtTextJ), "textj");
+    assert_eq(element_name(&JsonbElementType.EtObject), "object");
+
+    assert(is_container(&JsonbElementType.EtArray) && is_container(&JsonbElementType.EtObject));
+    assert(is_scalar(&JsonbElementType.EtInt) && !is_scalar(&JsonbElementType.EtArray));
+    assert(is_empty_payload(&JsonbElementType.EtNull));
+    assert(is_empty_payload(&JsonbElementType.EtTrue));
+    assert(is_empty_payload(&JsonbElementType.EtFalse));
+    assert(!is_empty_payload(&JsonbElementType.EtText));
+}

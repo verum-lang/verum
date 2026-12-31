@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/malloc_fault_injection/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, malloc_fault_injection, engine
+
+mount core.database.sqlite.native.malloc_fault_injection.schedule.{MallocFaultSchedule};
+mount core.database.sqlite.native.malloc_fault_injection.engine.{new_engine};
+
+@test
+fn test_malloc_fault_engine_schedules() {
+    let mut eng = new_engine();
+    assert(!eng.tick());
+
+    eng.install(MallocFaultSchedule.FsAlways);
+    assert(eng.tick());
+    assert(eng.tick());
+
+    eng.install(MallocFaultSchedule.FsAfterNth(2_i64));
+    assert(!eng.tick());
+    assert(!eng.tick());
+    assert(eng.tick());
+    assert(eng.tick());
+
+    eng.install(MallocFaultSchedule.FsEveryNth(3_i64));
+    assert(!eng.tick());
+    assert(!eng.tick());
+    assert(eng.tick());
+    assert(!eng.tick());
+    assert(!eng.tick());
+    assert(eng.tick());
+
+    eng.clear();
+    assert(!eng.tick());
+}

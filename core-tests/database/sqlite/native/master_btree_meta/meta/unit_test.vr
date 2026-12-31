@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/master_btree_meta/meta/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, master_btree_meta, meta
+
+mount core.database.sqlite.native.master_btree_meta.meta.{
+    MetaSlot, slot_index, slot_name, slot_from_index,
+    text_encoding_is_valid, schema_format_supports_without_rowid,
+};
+
+@test
+fn test_master_btree_meta_slots_and_checks() {
+    assert_eq(slot_index(&MetaSlot.MsSchemaCookie), 0);
+    assert_eq(slot_index(&MetaSlot.MsTextEncoding), 4);
+    assert_eq(slot_index(&MetaSlot.MsApplicationId), 7);
+    assert_eq(slot_index(&MetaSlot.MsVersionValidFor), 15);
+
+    assert_eq(slot_name(&MetaSlot.MsSchemaCookie), "schema_cookie");
+    assert_eq(slot_name(&MetaSlot.MsUserVersion), "user_version");
+    assert_eq(slot_name(&MetaSlot.MsVersionValidFor), "version_valid_for");
+
+    match slot_from_index(4) {
+        Maybe.Some(s) => assert_eq(slot_name(&s), "text_encoding"),
+        Maybe.None => assert(false),
+    }
+    assert(slot_from_index(12) is Maybe.None);
+
+    assert(text_encoding_is_valid(1_i64));
+    assert(text_encoding_is_valid(2_i64));
+    assert(text_encoding_is_valid(3_i64));
+    assert(!text_encoding_is_valid(0_i64));
+    assert(!text_encoding_is_valid(4_i64));
+
+    assert(!schema_format_supports_without_rowid(3_i64));
+    assert(schema_format_supports_without_rowid(4_i64));
+}

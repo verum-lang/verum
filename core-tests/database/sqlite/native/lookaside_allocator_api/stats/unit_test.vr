@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/lookaside_allocator_api/stats/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, lookaside_allocator_api, stats
+
+mount core.database.sqlite.native.lookaside_allocator_api.stats.{
+    zeroed, record_hit, record_free, record_miss_size, record_miss_full,
+    total_requests, hit_rate, is_exhausted, peak_slots_used,
+};
+
+@test
+fn test_lookaside_stats_hits_misses_and_exhaustion() {
+    let mut s = zeroed(2);
+    assert_eq(total_requests(&s), 0_i64);
+    assert_eq(hit_rate(&s), 1.0);
+    assert(!is_exhausted(&s));
+    assert_eq(peak_slots_used(&s), 0_i64);
+
+    s = record_hit(s);
+    s = record_hit(s);
+    assert(is_exhausted(&s));
+    assert_eq(peak_slots_used(&s), 2_i64);
+
+    s = record_miss_full(s);
+    s = record_miss_size(s);
+    assert_eq(total_requests(&s), 4_i64);
+    assert_eq(hit_rate(&s), 0.5);
+
+    s = record_free(s);
+    assert(!is_exhausted(&s));
+    assert_eq(peak_slots_used(&s), 1_i64);
+}

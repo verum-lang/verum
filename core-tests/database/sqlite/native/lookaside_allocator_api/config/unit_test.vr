@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/lookaside_allocator_api/config/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, lookaside_allocator_api, config
+
+mount core.database.sqlite.native.lookaside_allocator_api.config.{
+    disabled, default_config, is_enabled, total_bytes,
+    has_two_size_mode, fits_main_slot, fits_small_slot,
+};
+
+@test
+fn test_lookaside_config_defaults_and_slot_fits() {
+    let off = disabled();
+    assert(!is_enabled(&off));
+    assert_eq(total_bytes(&off), 0_i64);
+    assert(!has_two_size_mode(&off));
+    assert(!fits_main_slot(&off, 64));
+
+    let def = default_config();
+    assert(is_enabled(&def));
+    assert_eq(total_bytes(&def), 120000_i64);
+    assert(!has_two_size_mode(&def));
+    assert(fits_main_slot(&def, 1));
+    assert(fits_main_slot(&def, 1200));
+    assert(!fits_main_slot(&def, 1201));
+    assert(!fits_main_slot(&def, 0));
+    assert(!fits_small_slot(&def, 32));
+}

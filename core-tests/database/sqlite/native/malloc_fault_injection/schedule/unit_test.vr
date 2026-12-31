@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/malloc_fault_injection/schedule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, malloc_fault_injection, schedule
+
+mount core.database.sqlite.native.malloc_fault_injection.schedule.{
+    MallocFaultSchedule, schedule_name, is_active,
+};
+
+@test
+fn test_malloc_fault_schedules() {
+    let off = MallocFaultSchedule.FsDisabled;
+    let after = MallocFaultSchedule.FsAfterNth(3_i64);
+    let every = MallocFaultSchedule.FsEveryNth(5_i64);
+    let always = MallocFaultSchedule.FsAlways;
+
+    assert_eq(schedule_name(&off), "disabled");
+    assert_eq(schedule_name(&after), "after-nth");
+    assert_eq(schedule_name(&every), "every-nth");
+    assert_eq(schedule_name(&always), "always");
+
+    assert(!is_active(&off));
+    assert(is_active(&after) && is_active(&every) && is_active(&always));
+}

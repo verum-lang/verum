@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/math_fn_package/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, math_fn_package, kind
+
+mount core.database.sqlite.native.math_fn_package.kind.{
+    MathKind, kind_name, returns_integer, is_dimensionless,
+};
+
+@test
+fn test_math_fn_package_kinds() {
+    assert_eq(kind_name(&MathKind.MkTrig), "trig");
+    assert_eq(kind_name(&MathKind.MkLogExp), "log_exp");
+    assert_eq(kind_name(&MathKind.MkRound), "round");
+    assert_eq(kind_name(&MathKind.MkPowerRoot), "power_root");
+    assert_eq(kind_name(&MathKind.MkModSign), "mod_sign");
+    assert_eq(kind_name(&MathKind.MkConst), "const");
+    assert_eq(kind_name(&MathKind.MkRadDeg), "rad_deg");
+
+    assert(returns_integer(&MathKind.MkRound));
+    assert(!returns_integer(&MathKind.MkTrig));
+    assert(is_dimensionless(&MathKind.MkTrig) && is_dimensionless(&MathKind.MkRadDeg));
+    assert(!is_dimensionless(&MathKind.MkPowerRoot));
+}

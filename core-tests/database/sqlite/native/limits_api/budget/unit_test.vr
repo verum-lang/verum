@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/limits_api/budget/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, limits_api, budget
+
+mount core.database.sqlite.native.limits_api.category.{LimitCategory};
+mount core.database.sqlite.native.limits_api.budget.{new_budget};
+
+@test
+fn test_limit_budget_query_lower_and_clamp() {
+    let mut b = new_budget();
+    assert_eq(b.get(&LimitCategory.LcAttached), 125);
+    assert_eq(b.sqlite3_limit(&LimitCategory.LcAttached, -1), 125);
+
+    // Lowering returns previous value and stores new cap
+    let prev = b.sqlite3_limit(&LimitCategory.LcAttached, 10);
+    assert_eq(prev, 125);
+    assert_eq(b.get(&LimitCategory.LcAttached), 10);
+
+    // Requesting above hard max clamps back to hard max (125)
+    let prev2 = b.sqlite3_limit(&LimitCategory.LcAttached, 9999);
+    assert_eq(prev2, 10);
+    assert_eq(b.get(&LimitCategory.LcAttached), 125);
+}

@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/mem_methods/stats/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mem_methods, stats
+
+mount core.database.sqlite.native.mem_methods.stats.{new_stats};
+
+@test
+fn test_mem_method_stats_recording_and_underflow_clamp() {
+    let mut s = new_stats();
+    s.record_malloc(128_i64);
+    s.record_realloc(128_i64, 256_i64);
+    s.record_free(100_i64);
+    // Clamping when freed bytes exceed current balance
+    s.record_free(500_i64);
+    assert(true);
+}

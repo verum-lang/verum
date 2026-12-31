@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/mem_methods/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mem_methods, engine
+
+mount core.database.sqlite.native.mem_methods.vtable.{default_method_set};
+mount core.database.sqlite.native.mem_methods.engine.{
+    new_engine, default_roundup,
+};
+
+@test
+fn test_mem_methods_engine_install_and_roundup() {
+    let mut eng = new_engine();
+    assert(!eng.is_installed());
+    assert(eng.install(default_method_set()));
+    assert(eng.is_installed());
+
+    assert_eq(default_roundup(0), 0);
+    assert_eq(default_roundup(-5), 0);
+    assert_eq(default_roundup(1), 8);
+    assert_eq(default_roundup(8), 8);
+    assert_eq(default_roundup(9), 16);
+    assert_eq(default_roundup(24), 24);
+}

@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/jsonb_binary_format/header/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, jsonb_binary_format, header
+
+mount core.database.sqlite.native.jsonb_binary_format.element.{JsonbElementType};
+mount core.database.sqlite.native.jsonb_binary_format.header.{
+    decode, encode_byte, len_class_for, header_bytes, is_consistent,
+};
+
+@test
+fn test_jsonb_header_encode_decode_and_len_classes() {
+    assert_eq(len_class_for(0_i64), 0);
+    assert_eq(len_class_for(11_i64), 11);
+    assert_eq(len_class_for(12_i64), 12);
+    assert_eq(len_class_for(255_i64), 12);
+    assert_eq(len_class_for(256_i64), 13);
+    assert_eq(len_class_for(70000_i64), 14);
+    assert_eq(len_class_for(5000000000_i64), 15);
+
+    assert(decode(0x0F as u8) is Maybe.None);
+
+    let b_null = encode_byte(&JsonbElementType.EtNull, 0);
+    match decode(b_null) {
+        Maybe.Some(h) => {
+            assert_eq(header_bytes(&h), 1);
+            assert(is_consistent(&h));
+        },
+        Maybe.None => assert(false),
+    }
+
+    let b_bad_null = encode_byte(&JsonbElementType.EtNull, 3);
+    match decode(b_bad_null) {
+        Maybe.Some(h) => assert(!is_consistent(&h)),
+        Maybe.None => assert(false),
+    }
+
+    let b_ext = encode_byte(&JsonbElementType.EtText, 14);
+    match decode(b_ext) {
+        Maybe.Some(h) => {
+            assert_eq(header_bytes(&h), 5);
+            assert(is_consistent(&h));
+        },
+        Maybe.None => assert(false),
+    }
+}

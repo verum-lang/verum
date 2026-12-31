@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/keyword_conflict_table/entry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, keyword_conflict_table, entry
+
+mount core.database.sqlite.native.keyword_conflict_table.class_.{KeywordClass};
+mount core.database.sqlite.native.keyword_conflict_table.entry.{
+    entry, registry, find, total_entries,
+};
+
+@test
+fn test_keyword_conflict_registry_lookup() {
+    let r = registry();
+    assert_eq(r.len(), total_entries());
+    assert_eq(total_entries(), 13);
+
+    let _custom = entry("WINDOW".clone(), KeywordClass.KcContextReserved);
+    assert(find(&"select".clone()) is Maybe.Some(_));
+    assert(find(&"KEY".clone()) is Maybe.Some(_));
+    assert(find(&"abort".clone()) is Maybe.Some(_));
+    assert(find(&"nonexistent_kw".clone()) is Maybe.None);
+}

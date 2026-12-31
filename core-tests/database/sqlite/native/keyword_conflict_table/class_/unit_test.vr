@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/keyword_conflict_table/class_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, keyword_conflict_table, class_
+
+mount core.database.sqlite.native.keyword_conflict_table.class_.{
+    KeywordClass, class_name, usable_as_identifier,
+    requires_quoting_everywhere, context_reserved_usable_at,
+};
+
+@test
+fn test_keyword_conflict_classes_and_positions() {
+    let full = KeywordClass.KcFullReserved;
+    let ctx = KeywordClass.KcContextReserved;
+    let fb = KeywordClass.KcFallback;
+
+    assert_eq(class_name(&full), "full_reserved");
+    assert_eq(class_name(&ctx), "context_reserved");
+    assert_eq(class_name(&fb), "fallback");
+
+    assert(!usable_as_identifier(&full));
+    assert(usable_as_identifier(&ctx));
+    assert(usable_as_identifier(&fb));
+
+    assert(requires_quoting_everywhere(&full));
+    assert(!requires_quoting_everywhere(&ctx));
+    assert(!requires_quoting_everywhere(&fb));
+
+    assert(context_reserved_usable_at(1));
+    assert(!context_reserved_usable_at(2));
+    assert(!context_reserved_usable_at(3));
+    assert(context_reserved_usable_at(4));
+}
