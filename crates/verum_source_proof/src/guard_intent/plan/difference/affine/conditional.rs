@@ -11,6 +11,8 @@ use super::{
     complement, fixed_rows, wire,
 };
 
+pub mod violation;
+
 #[derive(Clone, Copy, Serialize)]
 pub enum Scope<'a> {
     All,
@@ -73,6 +75,7 @@ impl Target<'_> {
 }
 
 pub struct Split<'a> {
+    plan: &'a super::Plan,
     prefix: Manifest,
     variables: List<(&'a str, Sort)>,
     premises: Rows,
@@ -191,6 +194,7 @@ impl<'a> Split<'a> {
             Manifest::start(plan, "verum-int-affine-selection/1").map_err(Failure::Source)?;
         prefix.element(scope).map_err(Failure::Source)?;
         Ok(Self {
+            plan,
             prefix,
             variables,
             premises,

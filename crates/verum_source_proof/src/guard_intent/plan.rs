@@ -6,6 +6,7 @@ use super::{
     inspect, location, name, pair, sha256, slot, strip,
 };
 
+pub mod coverage;
 pub mod difference;
 pub mod file;
 

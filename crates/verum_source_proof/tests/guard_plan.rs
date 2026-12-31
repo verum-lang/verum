@@ -254,6 +254,10 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
 
 #[path = "guard_plan/affine.rs"]
 mod affine;
+#[path = "guard_plan/coverage.rs"]
+mod coverage;
+#[path = "guard_plan/coverage_violation.rs"]
+mod coverage_violation;
 #[path = "guard_plan/deadline.rs"]
 mod deadline;
 #[path = "guard_plan/domain.rs"]
@@ -264,6 +268,8 @@ mod file;
 mod mixed;
 #[path = "guard_plan/renew_affine.rs"]
 mod renew_affine;
+#[path = "guard_plan/violation.rs"]
+mod violation;
 #[path = "guard_plan/ordered.rs"]
 mod ordered;
 
