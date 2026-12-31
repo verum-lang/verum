@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/subjournal_api/record/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subjournal_api, record
+
+mount core.database.sqlite.native.subjournal_api.record.{
+    new, on_disk_length, offset_of, is_valid,
+};
+
+@test
+fn test_subjournal_record_sizing_and_offsets() {
+    let r = new(1 as u32, 4096);
+    let bad = new(2 as u32, 0);
+
+    assert(is_valid(&r));
+    assert(!is_valid(&bad));
+    assert_eq(on_disk_length(&r), 4100);
+    assert_eq(offset_of(0, 4096), 0_i64);
+    assert_eq(offset_of(3, 4096), 12300_i64);
+}

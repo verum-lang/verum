@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/stmt_aggregate_api/lifecycle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_aggregate_api, lifecycle
+
+mount core.database.sqlite.native.stmt_aggregate_api.lifecycle.{
+    AggregatePhase, phase_name, fresh, begin, step, step_inverse,
+    emit_value, finalize, complete, live_row_count,
+    is_window_use, is_plain_aggregate_use,
+};
+
+@test
+fn test_stmt_aggregate_lifecycle_plain_and_window() {
+    assert_eq(phase_name(&AggregatePhase.PaIdle), "idle");
+    assert_eq(phase_name(&AggregatePhase.PaAccumulating), "accumulating");
+    assert_eq(phase_name(&AggregatePhase.PaFinalizing), "finalizing");
+    assert_eq(phase_name(&AggregatePhase.PaDone), "done");
+
+    let mut plain = complete(finalize(step(step(begin(fresh())))));
+    assert_eq(live_row_count(&plain), 2_i64);
+    assert(is_plain_aggregate_use(&plain));
+    assert(!is_window_use(&plain));
+
+    let mut win = begin(fresh());
+    win = step(step(step(win)));
+    win = emit_value(win);
+    win = step_inverse(win);
+    assert_eq(live_row_count(&win), 2_i64);
+    assert(is_window_use(&win));
+    assert(!is_plain_aggregate_use(&win));
+}

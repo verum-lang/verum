@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/strcmp_api/glob/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, strcmp_api, glob
+
+mount core.database.sqlite.native.strcmp_api.glob.{sqlite3_strglob};
+
+@test
+fn test_sqlite3_strglob_patterns() {
+    assert_eq(sqlite3_strglob(&"*.vr".clone(), &"unit_test.vr".clone()), 0);
+    assert_eq(sqlite3_strglob(&"*.vr".clone(), &"unit_test.VR".clone()), 1); // case-sensitive
+    assert_eq(sqlite3_strglob(&"a?c".clone(), &"abc".clone()), 0);
+    assert_eq(sqlite3_strglob(&"a?c".clone(), &"abbc".clone()), 1);
+    assert_eq(sqlite3_strglob(&"pre*mid*end".clone(), &"pre123mid456end".clone()), 0);
+}

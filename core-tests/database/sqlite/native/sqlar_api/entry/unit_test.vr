@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/sqlar_api/entry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sqlar_api, entry
+
+mount core.database.sqlite.native.sqlar_api.entry.{
+    new_file, new_directory, is_directory, is_compressed, compression_ratio_tenths,
+};
+
+@test
+fn test_sqlar_entry_files_directories_and_ratios() {
+    let dir = new_directory("src".clone(), 0o755, 1700000000_i64);
+    let raw = new_file("a.bin".clone(), 0o644, 1700000001_i64, 1000_i64, 1000_i64);
+    let zip = new_file("b.txt".clone(), 0o644, 1700000002_i64, 1000_i64, 250_i64);
+
+    assert(is_directory(&dir));
+    assert(!is_compressed(&dir));
+    assert_eq(compression_ratio_tenths(&dir), 0);
+
+    assert(!is_directory(&raw));
+    assert(!is_compressed(&raw));
+    assert_eq(compression_ratio_tenths(&raw), 1000);
+
+    assert(!is_directory(&zip));
+    assert(is_compressed(&zip));
+    assert_eq(compression_ratio_tenths(&zip), 250);
+}

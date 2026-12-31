@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/soft_heap/pressure/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, soft_heap, pressure
+
+mount core.database.sqlite.native.soft_heap.pressure.{
+    PressureEvent, event_kind_name, PressureCallback,
+    noop_callback, fixed_release_callback,
+};
+
+@test
+fn test_soft_heap_pressure_events_and_callbacks() {
+    let e1 = PressureEvent.PeSoftThresholdCrossing(800_i64, 300_i64);
+    let e2 = PressureEvent.PeHardThresholdImminent(950_i64, 200_i64);
+    let e3 = PressureEvent.PeReleaseRequest(512_i64);
+
+    assert_eq(event_kind_name(&e1), "soft_crossing");
+    assert_eq(event_kind_name(&e2), "hard_imminent");
+    assert_eq(event_kind_name(&e3), "release_request");
+
+    let mut noop = noop_callback();
+    assert_eq(noop.name(), "noop");
+    assert_eq(noop.on_pressure(&e1), 0_i64);
+
+    let mut fixed = fixed_release_callback(256_i64);
+    assert_eq(fixed.name(), "fixed_release");
+    assert_eq(fixed.on_pressure(&e2), 256_i64);
+}

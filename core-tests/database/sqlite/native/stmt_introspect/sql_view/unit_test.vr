@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/stmt_introspect/sql_view/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_introspect, sql_view
+
+mount core.base.maybe.Maybe;
+mount core.database.sqlite.native.stmt_introspect.sql_view.{new_view};
+
+@test
+fn test_stmt_sql_view_original_expanded_and_normalized() {
+    let mut v = new_view("SELECT * FROM t WHERE id = ?".clone());
+    assert_eq(v.sqlite3_sql(), "SELECT * FROM t WHERE id = ?");
+    assert(!v.has_expansion());
+    assert(v.sqlite3_expanded_sql() is Maybe.None);
+    assert(v.sqlite3_normalized_sql() is Maybe.None);
+
+    v.record_expansion("SELECT * FROM t WHERE id = 42".clone());
+    v.record_normalization("SELECT * FROM t WHERE id=?".clone());
+    assert(v.has_expansion());
+    assert_eq(v.sqlite3_expanded_sql(), Maybe.Some("SELECT * FROM t WHERE id = 42".clone()));
+    assert_eq(v.sqlite3_normalized_sql(), Maybe.Some("SELECT * FROM t WHERE id=?".clone()));
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/snapshot_isolation_api/level/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, snapshot_isolation_api, level
+
+mount core.database.sqlite.native.snapshot_isolation_api.level.{
+    SqliteIsolationLevel, level_name, allows_nonrepeatable_read,
+    allows_phantom_read, default_in_wal_mode, strictness_rank, is_stronger_than,
+};
+
+@test
+fn test_snapshot_isolation_levels() {
+    let rc = default_in_wal_mode();
+    let rr = SqliteIsolationLevel.IlRepeatableRead;
+    let ser = SqliteIsolationLevel.IlSerializable;
+
+    assert_eq(level_name(&rc), "READ COMMITTED");
+    assert_eq(level_name(&rr), "REPEATABLE READ");
+    assert_eq(level_name(&ser), "SERIALIZABLE");
+
+    assert(allows_nonrepeatable_read(&rc));
+    assert(!allows_nonrepeatable_read(&rr));
+    assert(!allows_nonrepeatable_read(&ser));
+
+    assert(allows_phantom_read(&rc));
+    assert(allows_phantom_read(&rr));
+    assert(!allows_phantom_read(&ser));
+
+    assert_eq(strictness_rank(&rc), 0);
+    assert_eq(strictness_rank(&rr), 1);
+    assert_eq(strictness_rank(&ser), 2);
+    assert(is_stronger_than(&ser, &rr) && is_stronger_than(&rr, &rc));
+    assert(!is_stronger_than(&rc, &rr));
+}

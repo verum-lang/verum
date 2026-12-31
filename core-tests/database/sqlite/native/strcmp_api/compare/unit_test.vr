@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/strcmp_api/compare/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, strcmp_api, compare
+
+mount core.database.sqlite.native.strcmp_api.compare.{
+    sqlite3_stricmp, sqlite3_strnicmp,
+};
+
+@test
+fn test_sqlite3_stricmp_and_strnicmp() {
+    assert_eq(sqlite3_stricmp(&"Hello".clone(), &"hElLo".clone()), 0);
+    assert_eq(sqlite3_stricmp(&"abc".clone(), &"ABD".clone()), -1);
+    assert_eq(sqlite3_stricmp(&"abd".clone(), &"ABC".clone()), 1);
+    assert_eq(sqlite3_stricmp(&"ab".clone(), &"abc".clone()), -1);
+
+    assert_eq(sqlite3_strnicmp(&"HelloWorld".clone(), &"HELLO_X".clone(), 5), 0);
+    // ASCII 'W' (0x57) < '_' (0x5F)
+    assert_eq(sqlite3_strnicmp(&"HelloWorld".clone(), &"HELLO_X".clone(), 6), -1);
+    assert_eq(sqlite3_strnicmp(&"HELLO_X".clone(), &"HelloWorld".clone(), 6), 1);
+    assert_eq(sqlite3_strnicmp(&"abc".clone(), &"xyz".clone(), 0), 0);
+}

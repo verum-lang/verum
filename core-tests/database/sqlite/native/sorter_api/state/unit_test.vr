@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/sorter_api/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sorter_api, state
+
+mount core.database.sqlite.native.sorter_api.state.{
+    SorterState, state_name, is_terminal, is_writing,
+};
+
+@test
+fn test_sorter_state_classifications() {
+    let ing = SorterState.SsIngest;
+    let spl = SorterState.SsSpilling(2);
+    let mrg = SorterState.SsMerging;
+    let drn = SorterState.SsDrained;
+
+    assert_eq(state_name(&ing), "ingest");
+    assert_eq(state_name(&spl), "spilling");
+    assert_eq(state_name(&mrg), "merging");
+    assert_eq(state_name(&drn), "drained");
+
+    assert(is_writing(&ing) && is_writing(&spl));
+    assert(!is_writing(&mrg) && !is_writing(&drn));
+    assert(!is_terminal(&mrg) && is_terminal(&drn));
+}

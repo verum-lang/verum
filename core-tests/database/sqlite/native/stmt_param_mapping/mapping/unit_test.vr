@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/stmt_param_mapping/mapping/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_param_mapping, mapping
+
+mount core.database.sqlite.native.stmt_param_mapping.form.{StmtParamForm};
+mount core.database.sqlite.native.stmt_param_mapping.mapping.{
+    empty, add, slot_count, resolve_name, is_anonymous_slot, max_slot_reserved,
+};
+
+@test
+fn test_stmt_param_slot_mapping() {
+    assert_eq(max_slot_reserved(), 999);
+    let mut m = empty();
+    assert_eq(slot_count(&m), 0);
+
+    m = add(m, StmtParamForm.PfAnonymous);             // slot 1
+    m = add(m, StmtParamForm.PfColon("id".clone()));   // slot 2
+    m = add(m, StmtParamForm.PfColon("id".clone()));   // reuses slot 2
+    m = add(m, StmtParamForm.PfPositional(5));         // slot 5
+    m = add(m, StmtParamForm.PfAt("lim".clone()));     // slot 6
+
+    assert_eq(slot_count(&m), 6);
+    assert(is_anonymous_slot(&m, 1));
+    assert(!is_anonymous_slot(&m, 2));
+    assert(is_anonymous_slot(&m, 5));
+    assert(!is_anonymous_slot(&m, 0));
+
+    assert_eq(resolve_name(&m, &":id".clone()), 2);
+    assert_eq(resolve_name(&m, &"@lim".clone()), 6);
+    assert_eq(resolve_name(&m, &":missing".clone()), 0);
+}

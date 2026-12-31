@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/soft_heap/limit/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, soft_heap, limit
+
+mount core.database.sqlite.native.soft_heap.limit.{
+    limit_unset, limit_with,
+};
+
+@test
+fn test_soft_heap_limit_tracking_and_high_water() {
+    let unset = limit_unset();
+    assert(unset.is_disabled());
+    assert(!unset.would_exceed(1_000_000_i64));
+
+    let mut lim = limit_with(1000_i64);
+    assert(!lim.is_disabled());
+    lim.add(600_i64);
+    assert(!lim.would_exceed(400_i64));
+    assert(lim.would_exceed(401_i64));
+
+    lim.sub(200_i64);
+    let (thr, used, hwm) = lim.snapshot();
+    assert_eq(thr, 1000_i64);
+    assert_eq(used, 400_i64);
+    assert_eq(hwm, 600_i64);
+
+    lim.reset_high_water();
+    let (_, _, hwm2) = lim.snapshot();
+    assert_eq(hwm2, 400_i64);
+
+    let prev = lim.set_threshold(2048_i64);
+    assert_eq(prev, 1000_i64);
+}

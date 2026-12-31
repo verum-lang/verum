@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/soft_heap/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, soft_heap, engine
+
+mount core.database.sqlite.native.soft_heap.pressure.{PressureEvent};
+mount core.database.sqlite.native.soft_heap.engine.{
+    SoftHeapAllocOutcome, outcome_kind_name, is_granted, engine_new,
+};
+
+fn reclaim_500(_ev: &PressureEvent) -> Int64 { 500_i64 }
+fn reclaim_none(_ev: &PressureEvent) -> Int64 { 0_i64 }
+
+@test
+fn test_soft_heap_engine_plan_reclaim_and_hard_refusal() {
+    let mut eng = engine_new();
+    eng.set_soft_limit(1000_i64);
+    eng.set_hard_limit(1200_i64);
+
+    let g = eng.try_allocate(800_i64, reclaim_none);
+    assert(is_granted(&g));
+    assert_eq(outcome_kind_name(&g), "granted");
+    assert_eq(eng.used_bytes(), 800_i64);
+
+    assert_eq(outcome_kind_name(&eng.plan(300_i64)), "refused_soft");
+    assert_eq(outcome_kind_name(&eng.plan(500_i64)), "refused_hard");
+
+    // Reclaim 500 drops usage 800 -> 300, then +500 fits under hard limit 1200
+    let gr = eng.try_allocate(500_i64, reclaim_500);
+    assert(is_granted(&gr));
+    assert_eq(outcome_kind_name(&gr), "granted_after_reclaim");
+    assert_eq(eng.used_bytes(), 800_i64);
+
+    // No reclaim + 500 exceeds hard limit 1200 -> refused_hard
+    let hard = eng.try_allocate(500_i64, reclaim_none);
+    assert(!is_granted(&hard));
+    assert_eq(outcome_kind_name(&hard), "refused_hard");
+    assert_eq(eng.used_bytes(), 800_i64);
+}

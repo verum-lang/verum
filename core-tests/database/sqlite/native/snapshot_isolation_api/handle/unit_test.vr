@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/snapshot_isolation_api/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, snapshot_isolation_api, handle
+
+mount core.database.sqlite.native.snapshot_isolation_api.handle.{
+    new, free, is_live, compare, same_snapshot,
+};
+
+@test
+fn test_snapshot_isolation_handle_ordering_and_free() {
+    let a = new(1_i64, 5_i64, 100_i64);
+    let b = new(2_i64, 5_i64, 200_i64);
+    let c = new(3_i64, 6_i64, 50_i64);
+    let a2 = new(4_i64, 5_i64, 100_i64);
+
+    assert(is_live(&a));
+    assert_eq(compare(&a, &b), -1);
+    assert_eq(compare(&b, &a), 1);
+    assert_eq(compare(&b, &c), -1);
+    assert(same_snapshot(&a, &a2));
+    assert(!same_snapshot(&a, &b));
+
+    let freed = free(a);
+    assert(!is_live(&freed));
+}

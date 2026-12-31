@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/sorter_api/pma/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sorter_api, pma
+
+mount core.database.sqlite.native.sorter_api.pma.{
+    new_run, run_is_empty,
+};
+
+@test
+fn test_sorter_pma_run_emptiness() {
+    let nonempty = new_run(0, 0_i64, 4096_i64, 128_i64);
+    let zero_bytes = new_run(1, 4096_i64, 0_i64, 10_i64);
+    let zero_rows = new_run(2, 4096_i64, 1024_i64, 0_i64);
+
+    assert(!run_is_empty(&nonempty));
+    assert(run_is_empty(&zero_bytes));
+    assert(run_is_empty(&zero_rows));
+}

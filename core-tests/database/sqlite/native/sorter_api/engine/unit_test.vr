@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/sorter_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sorter_api, engine
+
+mount core.database.sqlite.native.sorter_api.engine.{new_engine};
+
+@test
+fn test_sorter_engine_ingest_spill_merge_and_drain() {
+    let mut eng = new_engine(100_i64);
+    assert(eng.is_pure_memory());
+    assert_eq(eng.pma_count(), 0);
+    assert(!eng.emit_row()); // cannot emit while ingesting
+
+    assert(eng.accept_row(60_i64));
+    assert(eng.is_pure_memory());
+
+    // 60 + 60 = 120 > 100 triggers auto-spill
+    assert(eng.accept_row(60_i64));
+    assert(!eng.is_pure_memory());
+    assert_eq(eng.pma_count(), 1);
+
+    eng.finalize();
+    assert(!eng.accept_row(10_i64)); // ingest rejected after finalize
+    assert(eng.emit_row());
+    assert(eng.emit_row());
+    assert(!eng.emit_row()); // drained after 2 rows
+}

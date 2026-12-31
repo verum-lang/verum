@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/sqlar_api/compress/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sqlar_api, compress
+
+mount core.database.sqlite.native.sqlar_api.compress.{
+    decision_name, should_compress, decide,
+};
+
+@test
+fn test_sqlar_compression_decisions() {
+    let small = decide(64_i64, 32_i64);
+    let store = decide(512_i64, 512_i64);
+    let worse = decide(512_i64, 600_i64);
+    let comp = decide(1024_i64, 400_i64);
+
+    assert_eq(decision_name(&small), "too-small");
+    assert_eq(decision_name(&store), "store");
+    assert_eq(decision_name(&worse), "store");
+    assert_eq(decision_name(&comp), "compress");
+
+    assert(!should_compress(&small));
+    assert(!should_compress(&store));
+    assert(should_compress(&comp));
+}

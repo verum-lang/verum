@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/stmt_param_mapping/form/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_param_mapping, form
+
+mount core.database.sqlite.native.stmt_param_mapping.form.{
+    StmtParamForm, form_name, is_named, is_positional, param_name, explicit_slot,
+};
+
+@test
+fn test_stmt_param_forms() {
+    let anon = StmtParamForm.PfAnonymous;
+    let pos = StmtParamForm.PfPositional(3);
+    let col = StmtParamForm.PfColon("uid".clone());
+    let at = StmtParamForm.PfAt("tag".clone());
+    let dol = StmtParamForm.PfDollar("val".clone());
+
+    assert_eq(form_name(&anon), "anonymous");
+    assert_eq(form_name(&pos), "positional");
+    assert_eq(form_name(&col), "colon");
+    assert_eq(form_name(&at), "at");
+    assert_eq(form_name(&dol), "dollar");
+
+    assert(is_positional(&anon) && is_positional(&pos) && !is_positional(&col));
+    assert(is_named(&col) && is_named(&at) && is_named(&dol) && !is_named(&anon));
+
+    assert_eq(param_name(&col), ":uid");
+    assert_eq(param_name(&at), "@tag");
+    assert_eq(param_name(&dol), "$val");
+    assert_eq(param_name(&anon), "");
+
+    assert_eq(explicit_slot(&pos), 3);
+    assert_eq(explicit_slot(&anon), 0);
+}

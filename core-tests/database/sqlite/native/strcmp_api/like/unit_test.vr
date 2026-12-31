@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/strcmp_api/like/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, strcmp_api, like
+
+mount core.database.sqlite.native.strcmp_api.like.{sqlite3_strlike};
+
+@test
+fn test_sqlite3_strlike_patterns_and_escape() {
+    assert_eq(sqlite3_strlike(&"foo%bar".clone(), &"FOO_123_BAR".clone(), 0), 0);
+    assert_eq(sqlite3_strlike(&"a_c".clone(), &"ABC".clone(), 0), 0);
+    assert_eq(sqlite3_strlike(&"a_c".clone(), &"ABBC".clone(), 0), 1);
+
+    // Escape '\' (ASCII 92) makes '%' literal
+    assert_eq(sqlite3_strlike(&"100\\%".clone(), &"100%".clone(), 92), 0);
+    assert_eq(sqlite3_strlike(&"100\\%".clone(), &"1000".clone(), 92), 1);
+}

@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/stmt_aggregate_api/callback/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_aggregate_api, callback
+
+mount core.database.sqlite.native.stmt_aggregate_api.callback.{
+    CallbackSlot, slot_name, is_required_for_plain,
+    is_window_specific, window_requires_all_four,
+};
+
+@test
+fn test_stmt_aggregate_callback_slots() {
+    assert_eq(slot_name(&CallbackSlot.CsStep), "xStep");
+    assert_eq(slot_name(&CallbackSlot.CsFinal), "xFinal");
+    assert_eq(slot_name(&CallbackSlot.CsValue), "xValue");
+    assert_eq(slot_name(&CallbackSlot.CsInverse), "xInverse");
+
+    assert(is_required_for_plain(&CallbackSlot.CsStep));
+    assert(is_required_for_plain(&CallbackSlot.CsFinal));
+    assert(!is_required_for_plain(&CallbackSlot.CsValue));
+
+    assert(is_window_specific(&CallbackSlot.CsValue));
+    assert(is_window_specific(&CallbackSlot.CsInverse));
+    assert(!is_window_specific(&CallbackSlot.CsStep));
+
+    assert(window_requires_all_four(true, true, true, true));
+    assert(!window_requires_all_four(true, true, true, false));
+}

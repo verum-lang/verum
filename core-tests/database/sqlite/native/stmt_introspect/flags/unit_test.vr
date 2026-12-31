@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/stmt_introspect/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_introspect, flags
+
+mount core.database.sqlite.native.stmt_introspect.flags.{
+    ExplainKind, explain_numeric, explain_is_any, new_flags,
+    sqlite3_stmt_busy_flag, sqlite3_stmt_readonly_flag,
+    sqlite3_stmt_explain_value, sqlite3_stmt_isexplain_value,
+};
+
+@test
+fn test_stmt_introspect_flags_and_explain_kinds() {
+    assert_eq(explain_numeric(&ExplainKind.ExkNotExplain), 0);
+    assert_eq(explain_numeric(&ExplainKind.ExkExplain), 1);
+    assert_eq(explain_numeric(&ExplainKind.ExkExplainQueryPlan), 2);
+    assert(!explain_is_any(&ExplainKind.ExkNotExplain));
+    assert(explain_is_any(&ExplainKind.ExkExplain));
+    assert(explain_is_any(&ExplainKind.ExkExplainQueryPlan));
+
+    let f_read = new_flags(ExplainKind.ExkNotExplain, true);
+    assert_eq(sqlite3_stmt_busy_flag(&f_read), 0);
+    assert_eq(sqlite3_stmt_readonly_flag(&f_read), 1);
+    assert_eq(sqlite3_stmt_explain_value(&f_read), 0);
+    assert_eq(sqlite3_stmt_isexplain_value(&f_read), 0);
+
+    let f_eqp = new_flags(ExplainKind.ExkExplainQueryPlan, false);
+    assert_eq(sqlite3_stmt_readonly_flag(&f_eqp), 0);
+    assert_eq(sqlite3_stmt_explain_value(&f_eqp), 2);
+    assert_eq(sqlite3_stmt_isexplain_value(&f_eqp), 1);
+}

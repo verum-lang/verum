@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/subjournal_api/mark/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subjournal_api, mark
+
+mount core.database.sqlite.native.subjournal_api.mark.{
+    open, records_to_rollback, truncate_point,
+};
+
+@test
+fn test_subjournal_savepoint_marks() {
+    let m = open("sp_outer".clone(), 12_i64);
+    assert_eq(truncate_point(&m), 12_i64);
+    assert_eq(records_to_rollback(&m, 12_i64), 0_i64);
+    assert_eq(records_to_rollback(&m, 8_i64), 0_i64);
+    assert_eq(records_to_rollback(&m, 19_i64), 7_i64);
+}

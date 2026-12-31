@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/stmt_introspect/counter/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_introspect, counter
+
+mount core.database.sqlite.native.stmt_introspect.counter.{
+    StmtCounterOp, op_numeric, new_counters, new_scan_entry,
+};
+
+@test
+fn test_stmt_introspect_counters_and_scan_entry() {
+    assert_eq(op_numeric(&StmtCounterOp.ScFullscanStep), 1);
+    assert_eq(op_numeric(&StmtCounterOp.ScSort), 2);
+    assert_eq(op_numeric(&StmtCounterOp.ScAutoindex), 3);
+    assert_eq(op_numeric(&StmtCounterOp.ScVmStep), 4);
+    assert_eq(op_numeric(&StmtCounterOp.ScReprepare), 5);
+    assert_eq(op_numeric(&StmtCounterOp.ScRun), 6);
+    assert_eq(op_numeric(&StmtCounterOp.ScFilterMiss), 7);
+    assert_eq(op_numeric(&StmtCounterOp.ScFilterHit), 8);
+    assert_eq(op_numeric(&StmtCounterOp.ScMemUsed), 99);
+
+    let mut c = new_counters();
+    assert_eq(c.read(&StmtCounterOp.ScVmStep, false), 0_i64);
+    assert_eq(c.read(&StmtCounterOp.ScRun, true), 0_i64);
+
+    let _entry = new_scan_entry(0, "t".clone(), "SCAN t".clone());
+}
