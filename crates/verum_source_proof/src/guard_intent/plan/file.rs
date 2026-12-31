@@ -11,13 +11,53 @@ pub enum Scope<'a> {
 
 /// Created only from the reviewing side's source and explicit scope.
 /// Do not derive an expected list from a worker response.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct FilePlan {
     schema: &'static str,
     source_sha256: Text,
     whole_file: bool,
     declarations: List<Text>,
     plans: List<Plan>,
+}
+
+// All scopes share one wire representation. A single-declaration client
+// still needs the complete ordered list of names and the whole-file hash.
+#[derive(Serialize)]
+struct View<'a> {
+    schema: &'static str,
+    source_sha256: &'a Text,
+    whole_file: bool,
+    declarations: &'a [Text],
+    plans: &'a [Plan],
+}
+
+impl Serialize for FilePlan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.view().serialize(serializer)
+    }
+}
+
+/// Only FilePlan can issue this source-derived selection. A caller cannot
+/// construct one from a freely editable Plan or a producer's report.
+#[derive(Clone, Copy)]
+pub struct Selection<'a> {
+    file: &'a FilePlan,
+    plan: &'a Plan,
+}
+
+impl<'a> Selection<'a> {
+    pub fn plan(self) -> &'a Plan {
+        self.plan
+    }
+
+    /// Byte-equivalent to preparing Scope::Only for this declaration.
+    pub fn single(self) -> impl Serialize + 'a {
+        View {
+            whole_file: false,
+            plans: std::slice::from_ref(self.plan),
+            ..self.file.view()
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -89,6 +129,22 @@ impl FilePlan {
             declarations,
             plans,
         })
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            schema: self.schema,
+            source_sha256: &self.source_sha256,
+            whole_file: self.whole_file,
+            declarations: self.declarations.as_slice(),
+            plans: self.plans(),
+        }
+    }
+
+    /// Traverse the approved scope without reparsing each component.
+    /// Check a separate producer report with check_inventory.
+    pub fn selections(&self) -> impl ExactSizeIterator<Item = Selection<'_>> {
+        self.plans().iter().map(|plan| Selection { file: self, plan })
     }
 
     pub fn plans(&self) -> &[Plan] {

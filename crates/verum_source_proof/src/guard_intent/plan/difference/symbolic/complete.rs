@@ -52,6 +52,17 @@ impl<'a> Complete<'a> {
     /// selection if even the last conjunct lies outside the fragment.
     pub fn prepare(source: &str, approved: &'a Plan, reported: &Plan) -> Result<Self> {
         let index = check_plan(source, approved, reported)?;
+        Self::checked(approved, index)
+    }
+
+    /// Build the receiver's own goals without consuming an external report.
+    /// Preserve all arithmetic and coverage checks.
+    pub fn from_selection(selection: crate::guard_intent::plan::file::Selection<'a>) -> Result<Self> {
+        let plan = selection.plan();
+        Self::checked(plan, super::super::integer_domain(plan)?)
+    }
+
+    fn checked(approved: &'a Plan, index: u16) -> Result<Self> {
         let common = Common::prepare(approved, index)?;
         // Each component was already charged against the planner node limit.
         let mut targets = List::new();

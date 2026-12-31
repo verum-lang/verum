@@ -258,6 +258,8 @@ mod deadline;
 mod domain;
 #[path = "guard_plan/file.rs"]
 mod file;
+#[path = "guard_plan/mixed.rs"]
+mod mixed;
 #[path = "guard_plan/ordered.rs"]
 mod ordered;
 

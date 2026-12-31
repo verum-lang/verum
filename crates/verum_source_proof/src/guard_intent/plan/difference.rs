@@ -135,8 +135,8 @@ enum Selection {
     Select { guard: Atom, yes: Term, no: Term },
 }
 
-// Both projections admit exactly the same pure expression fragment. Decode
-// both arms unconditionally, before either a point choice or a proof query.
+// This point profile requires concrete Int values for every argument.
+// Decode both arms unconditionally before choosing the active one.
 fn selection(formula: &Formula, result: u16) -> Result<Selection> {
     match formula.postfix.as_slice() {
         [rhs] => Ok(Selection::Direct(term(*rhs, result)?)),
@@ -251,14 +251,14 @@ impl Component<'_> {
 
 fn check_plan(source: &str, approved: &Plan, reported: &Plan) -> Result<u16> {
     approved.check_inventory(source, reported)?;
+    integer_domain(approved)
+}
+
+fn integer_domain(approved: &Plan) -> Result<u16> {
     let context = &approved.context;
     if approved.schema != "verum-int-plan/2"
         || context.result_type != Primitive::Int
         || context.arithmetic != "source_int_unresolved"
-        || context
-            .parameters
-            .iter()
-            .any(|(_, ty)| *ty != Primitive::Int)
     {
         return Err(Error::Unsupported);
     }
@@ -325,6 +325,13 @@ impl<'a> BoundPlan<'a> {
     ) -> Result<Self> {
         let index = check_plan(source, approved, reported)?;
         let context = &approved.context;
+        if context
+            .parameters
+            .iter()
+            .any(|(_, ty)| *ty != Primitive::Int)
+        {
+            return Err(Error::Unsupported);
+        }
         if context.parameters.len() != arguments.len() {
             return Err(Error::WrongType);
         }

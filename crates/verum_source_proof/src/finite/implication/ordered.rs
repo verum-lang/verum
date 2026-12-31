@@ -109,6 +109,20 @@ impl<'a> Obligation<'a> {
         part: usize,
     ) -> Result<Self> {
         approved.check_inventory(source, reported)?;
+        Self::checked(approved, slot, part)
+    }
+
+    /// Construct the receiver's goal without reparsing the entire file.
+    /// This does not approve any reported plan or candidate proof.
+    pub fn from_selection(
+        selection: crate::guard_intent::plan::file::Selection<'a>,
+        slot: usize,
+        part: usize,
+    ) -> Result<Self> {
+        Self::checked(selection.plan(), slot, part)
+    }
+
+    fn checked(approved: &'a Plan, slot: usize, part: usize) -> Result<Self> {
         let ctx = &approved.context;
         if ctx.result_type != Primitive::Bool {
             return Err(Error::Unsupported);

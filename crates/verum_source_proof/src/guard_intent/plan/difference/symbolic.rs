@@ -1,9 +1,10 @@
 //! One component or the entire ordered inventory over mathematical Int.
 //!
-//! No argument assignments or hidden variable bounds are added. The receiver
-//! first approves the complete source inventory and selects the scope.
-//! Domain contains only requires. A violation adds one body equation, its
-//! exact guard when applicable, and denial of that one component. Sibling
+//! No argument values or bounds on source integers are imposed. The receiver
+//! approves the complete typed inventory first. Every Bool input has an
+//! explicit, bijective 0/1 representation bound by that inventory. Domain
+//! contains these sort constraints and requires. A violation adds one body
+//! equation, the applicable guard and the denial of one component. Sibling
 //! postconditions are never premises. Guard and complement partition all
 //! integers, independently of submitted models. This is not execution of
 //! Verum Int or an assertion that a given arm is reachable.
@@ -14,8 +15,7 @@
 //! layer, including an unencodable witness, is never a logical conclusion.
 use super::{
     Atom, Conclusion, Error, List, Manifest, Op, Plan, ReplayError, Request, Result, Role, Row,
-    Selection, Serialize, Sort, Term, Text, append_requires, check_plan, comparisons, complement,
-    fixed_rows, selection, variables, wire,
+    Serialize, Sort, Term, Text, check_plan, complement, variables, wire,
 };
 use verum_proof::admission::MAX_BYTES;
 
@@ -41,6 +41,7 @@ pub enum Outcome {
     NoViolationInDomain,
 }
 
+mod clauses;
 mod complete;
 pub use complete::{Complete, CompleteError, CompleteOutcome, Selector, Submission};
 
@@ -48,15 +49,15 @@ pub use complete::{Complete, CompleteError, CompleteOutcome, Selector, Submissio
 /// the input premises and the selected body's syntax are shared by all leaves.
 struct Common<'a> {
     variables: List<(&'a str, Sort)>,
-    premises: List<(Text, Atom)>,
+    premises: clauses::Rows,
     result: Term,
-    body: Selection,
+    body: clauses::Body,
     prefix: Manifest,
 }
 
 struct Target<'a> {
     selector: Selector<'a>,
-    denied: List<(Text, Atom)>,
+    denied: clauses::Rows,
 }
 
 impl<'a> Target<'a> {
@@ -66,7 +67,6 @@ impl<'a> Target<'a> {
             .get(slot)
             .and_then(|s| s.conjuncts.get(component))
             .ok_or(Error::Missing)?;
-        let atoms = comparisons(&target.formula, index, Op::Or)?;
         let id = target.id.as_str();
         Ok(Self {
             selector: Selector {
@@ -74,7 +74,7 @@ impl<'a> Target<'a> {
                 component,
                 id,
             },
-            denied: super::deny(id, atoms.as_slice()),
+            denied: clauses::denial(target.formula.postfix.as_slice(), index, id)?,
         })
     }
 }
@@ -85,10 +85,9 @@ pub struct Symbolic<'a> {
 }
 
 impl<'a> Symbolic<'a> {
-    /// Pure Int parameters only. Requires are conjunctions of comparisons;
-    /// the selected component is a comparison or a flat disjunction. Each
-    /// operand and each arm is a parameter or literal (also result in a
-    /// postcondition). At most one comparison-controlled body selection.
+    /// Bool and Int parameters, Int result. Admit flat groups of Boolean
+    /// flags or comparisons, one optional outer postcondition implication
+    /// and at most one selection. Additions require a literal shift.
     pub fn prepare(
         source: &str,
         approved: &'a Plan,
@@ -130,21 +129,21 @@ impl<'a> Symbolic<'a> {
 
 impl<'a> Common<'a> {
     fn prepare(approved: &'a Plan, index: u16) -> Result<Self> {
-        let mut premises = List::new();
-        append_requires(approved, index, &mut premises)?;
+        let premises = clauses::premises(approved, index)?;
         Ok(Self {
             variables: variables(approved),
             premises,
             result: Term::Var(index),
-            body: selection(&approved.context.result_equals, index)?,
+            body: clauses::body(approved.context.result_equals.postfix.as_slice(), index)?,
             prefix: Manifest::start(approved, "verum-int-symbolic-component/1")?,
         })
     }
     /// The verifier selects the arm inventory and its ordering.
     fn arms(&self) -> &'static [Arm] {
-        match self.body {
-            Selection::Direct(_) => &[Arm::Direct],
-            Selection::Select { .. } => &[Arm::Then, Arm::Else],
+        if self.body.split.is_some() {
+            &[Arm::Then, Arm::Else]
+        } else {
+            &[Arm::Direct]
         }
     }
 
@@ -157,13 +156,12 @@ impl<'a> Common<'a> {
         receive: impl FnOnce(Request<'_>) -> T,
     ) -> Result<T> {
         let equation;
-        let condition;
-        let mut rows: List<_> = fixed_rows(self.premises.as_slice()).collect();
+        let mut rows: List<_> = self.premises.iter().collect();
         if let Query::Violation(arm) = query {
-            let (rhs, guard) = match (self.body, arm) {
-                (Selection::Direct(value), Arm::Direct) => (value, None),
-                (Selection::Select { guard, yes, .. }, Arm::Then) => (yes, Some(guard)),
-                (Selection::Select { guard, no, .. }, Arm::Else) => (no, Some(complement(guard))),
+            let (rhs, conditions) = match (self.body.split.as_deref(), arm) {
+                (None, Arm::Direct) => (self.body.yes, None),
+                (Some((_, positive, _)), Arm::Then) => (self.body.yes, Some(positive)),
+                (Some((no, _, negative)), Arm::Else) => (*no, Some(negative)),
                 _ => return Err(Error::Missing),
             };
             equation = [Atom::Eq(self.result, rhs)];
@@ -172,15 +170,10 @@ impl<'a> Common<'a> {
                 role: Role::Fixed,
                 any: &equation,
             });
-            if let Some(atom) = guard {
-                condition = [atom];
-                rows.push(Row {
-                    label: "body:condition",
-                    role: Role::Fixed,
-                    any: &condition,
-                });
+            if let Some(conjunction) = conditions {
+                rows.extend(conjunction.iter());
             }
-            rows.extend(fixed_rows(target.denied.as_slice()));
+            rows.extend(target.denied.iter());
         }
         let mut prefix = self.prefix.clone();
         prefix.element((target.selector.slot, target.selector.component))?;
