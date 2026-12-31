@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/unix_vfs_lock_style/decision/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unix_vfs_lock_style, decision
+
+mount core.database.sqlite.native.unix_vfs_lock_style.style.{style_name};
+mount core.database.sqlite.native.unix_vfs_lock_style.decision.{
+    default_caps, resolve, resolve_with_force, requires_fallback_from_posix,
+};
+
+@test
+fn test_unix_vfs_lock_style_decision() {
+    let caps = default_caps();
+    assert_eq(style_name(&resolve(&caps)), "POSIX");
+    assert_eq(style_name(&resolve_with_force(&caps, false)), "POSIX");
+    assert_eq(style_name(&resolve_with_force(&caps, true)), "NONE");
+    assert(!requires_fallback_from_posix(&caps));
+}

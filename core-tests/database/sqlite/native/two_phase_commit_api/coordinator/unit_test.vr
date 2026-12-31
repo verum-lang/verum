@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/two_phase_commit_api/coordinator/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, two_phase_commit_api, coordinator
+
+mount core.database.sqlite.native.two_phase_commit_api.coordinator.{
+    start, is_multi_db, advance_to_master_created, advance_to_commit,
+    record_db_commit, advance_to_drop, record_subjournal_unlink,
+    record_master_unlink, complete, abort, all_dbs_committed,
+    all_sub_journals_unlinked, needs_recovery_on_abort, can_finish,
+};
+
+@test
+fn test_two_phase_commit_coordinator_lifecycle() {
+    let mut c = start(2);
+    assert(is_multi_db(&c));
+    assert(!needs_recovery_on_abort(&c));
+    assert(!can_finish(&c));
+
+    c = advance_to_master_created(c);
+    c = advance_to_commit(c);
+    assert(needs_recovery_on_abort(&c));
+    c = record_db_commit(c);
+    assert(!all_dbs_committed(&c));
+    c = record_db_commit(c);
+    assert(all_dbs_committed(&c));
+
+    c = advance_to_drop(c);
+    c = record_subjournal_unlink(c);
+    c = record_subjournal_unlink(c);
+    assert(all_sub_journals_unlinked(&c));
+    assert(!can_finish(&c));
+
+    c = record_master_unlink(c);
+    assert(can_finish(&c));
+    c = complete(c);
+    assert(!needs_recovery_on_abort(&c));
+
+    let ab = abort(start(1));
+    assert(!is_multi_db(&ab));
+    assert(!needs_recovery_on_abort(&ab));
+}

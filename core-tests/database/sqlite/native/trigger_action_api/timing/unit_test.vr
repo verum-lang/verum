@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/trigger_action_api/timing/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trigger_action_api, timing
+
+mount core.database.sqlite.native.trigger_action_api.timing.{
+    TriggerTiming, timing_name, target_must_be_view,
+    target_must_be_table, fires_before_change, default_timing,
+};
+
+@test
+fn test_trigger_timings() {
+    let b = default_timing();
+    let a = TriggerTiming.TtAfter;
+    let io = TriggerTiming.TtInsteadOf;
+
+    assert_eq(timing_name(&b), "BEFORE");
+    assert_eq(timing_name(&a), "AFTER");
+    assert_eq(timing_name(&io), "INSTEAD OF");
+
+    assert(target_must_be_table(&b) && target_must_be_table(&a) && !target_must_be_table(&io));
+    assert(target_must_be_view(&io) && !target_must_be_view(&b));
+    assert(fires_before_change(&b) && fires_before_change(&io) && !fires_before_change(&a));
+}

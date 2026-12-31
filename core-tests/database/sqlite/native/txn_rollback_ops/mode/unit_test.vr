@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/txn_rollback_ops/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, txn_rollback_ops, mode
+
+mount core.database.sqlite.native.txn_rollback_ops.mode.{
+    BeginMode, mode_name, acquires_write_lock_immediately, locks_others_out,
+};
+
+@test
+fn test_txn_begin_modes() {
+    let d = BeginMode.BmDeferred;
+    let i = BeginMode.BmImmediate;
+    let e = BeginMode.BmExclusive;
+
+    assert_eq(mode_name(&d), "DEFERRED");
+    assert_eq(mode_name(&i), "IMMEDIATE");
+    assert_eq(mode_name(&e), "EXCLUSIVE");
+
+    assert(!acquires_write_lock_immediately(&d));
+    assert(acquires_write_lock_immediately(&i));
+    assert(acquires_write_lock_immediately(&e));
+
+    assert(!locks_others_out(&d) && !locks_others_out(&i));
+    assert(locks_others_out(&e));
+}

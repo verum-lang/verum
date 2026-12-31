@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/two_phase_commit_api/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, two_phase_commit_api, phase
+
+mount core.database.sqlite.native.two_phase_commit_api.phase.{
+    TpcPhase, phase_name, is_terminal, abort_requires_recovery,
+    is_phase_one, is_phase_two,
+};
+
+@test
+fn test_two_phase_commit_phases() {
+    assert_eq(phase_name(&TpcPhase.PhIdle), "idle");
+    assert_eq(phase_name(&TpcPhase.PhWriteSubJournals), "write_sub_journals");
+    assert_eq(phase_name(&TpcPhase.PhMasterJournalCreated), "master_journal_created");
+    assert_eq(phase_name(&TpcPhase.PhCommitEachDb), "commit_each_db");
+    assert_eq(phase_name(&TpcPhase.PhDropMasterJournal), "drop_master_journal");
+    assert_eq(phase_name(&TpcPhase.PhCompleted), "completed");
+    assert_eq(phase_name(&TpcPhase.PhAborted), "aborted");
+
+    assert(is_phase_one(&TpcPhase.PhWriteSubJournals) && is_phase_one(&TpcPhase.PhMasterJournalCreated));
+    assert(!is_phase_one(&TpcPhase.PhCommitEachDb));
+    assert(is_phase_two(&TpcPhase.PhCommitEachDb) && is_phase_two(&TpcPhase.PhDropMasterJournal));
+    assert(!is_phase_two(&TpcPhase.PhIdle));
+
+    assert(abort_requires_recovery(&TpcPhase.PhCommitEachDb));
+    assert(!abort_requires_recovery(&TpcPhase.PhWriteSubJournals));
+    assert(is_terminal(&TpcPhase.PhCompleted) && is_terminal(&TpcPhase.PhAborted));
+    assert(!is_terminal(&TpcPhase.PhDropMasterJournal));
+}

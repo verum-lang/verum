@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/trace_v2_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v2_api, engine
+
+mount core.database.sqlite.native.trace_v2_api.mask.{empty_mask, mask_of};
+mount core.database.sqlite.native.trace_v2_api.callback.{new_spec, null_spec};
+mount core.database.sqlite.native.trace_v2_api.engine.{new_engine};
+
+@test
+fn test_trace_v2_engine_delivery_and_disable() {
+    let mut eng = new_engine();
+    assert(!eng.is_enabled());
+    assert(!eng.note_event(0x01));
+    assert_eq(eng.events_dropped(), 1_i64);
+
+    eng.sqlite3_trace_v2(mask_of(0x01 | 0x08), new_spec(1_i64, 0_i64, "sink".clone()));
+    assert(eng.is_enabled());
+    assert(eng.note_event(0x01));
+    assert(!eng.note_event(0x04));
+    assert(eng.note_event(0x08));
+    assert_eq(eng.events_delivered(), 2_i64);
+    assert_eq(eng.events_dropped(), 2_i64);
+
+    // Passing null spec or empty mask disables tracing
+    eng.sqlite3_trace_v2(empty_mask(), new_spec(1_i64, 0_i64, "sink".clone()));
+    assert(!eng.is_enabled());
+    eng.sqlite3_trace_v2(mask_of(0x01), null_spec());
+    assert(!eng.is_enabled());
+}

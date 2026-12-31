@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/trace_v2_api/mask/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v2_api, mask
+
+mount core.database.sqlite.native.trace_v2_api.mask.{
+    empty_mask, mask_of, full_mask, has, is_empty,
+    wants_stmt, wants_profile, wants_row, wants_close,
+};
+
+@test
+fn test_trace_v2_event_masks() {
+    let e = empty_mask();
+    assert(is_empty(&e));
+    assert(!wants_stmt(&e) && !wants_close(&e));
+
+    let f = full_mask();
+    assert(!is_empty(&f));
+    assert(wants_stmt(&f) && wants_profile(&f) && wants_row(&f) && wants_close(&f));
+
+    let m = mask_of(0x01 | 0x04);
+    assert(has(&m, 0x01) && has(&m, 0x04));
+    assert(!has(&m, 0x02) && !has(&m, 0x08));
+}

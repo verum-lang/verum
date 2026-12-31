@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/unique_constraint_api/constraint/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unique_constraint_api, constraint
+
+mount core.database.sqlite.native.unique_constraint_api.fk_action.{UniqueFkAction};
+mount core.database.sqlite.native.unique_constraint_api.constraint.{
+    unique, primary_key, with_name, forbids_null,
+    fk, with_on_delete, with_on_update, as_deferred,
+    requires_child_update, arity_matches,
+};
+
+@test
+fn test_unique_and_foreign_key_constraints() {
+    let mut c1: List<Text> = List.new();
+    c1.push("email".clone());
+    let u = with_name(unique(c1), "uq_email".clone());
+    assert(!forbids_null(&u));
+
+    let mut c2: List<Text> = List.new();
+    c2.push("id".clone());
+    let pk = primary_key(c2);
+    assert(forbids_null(&pk));
+
+    let mut fcols: List<Text> = List.new();
+    fcols.push("user_id".clone());
+    let mut rcols: List<Text> = List.new();
+    rcols.push("id".clone());
+    let f_plain = fk(fcols, "users".clone(), rcols);
+    assert(arity_matches(&f_plain));
+    assert(!requires_child_update(&f_plain));
+
+    let mut fcols2: List<Text> = List.new();
+    fcols2.push("a".clone());
+    fcols2.push("b".clone());
+    let mut rcols2: List<Text> = List.new();
+    rcols2.push("a".clone());
+    let f_casc = as_deferred(with_on_update(
+        with_on_delete(fk(fcols2, "parent".clone(), rcols2), UniqueFkAction.FaCascade),
+        UniqueFkAction.FaRestrict,
+    ));
+    assert(requires_child_update(&f_casc));
+    assert(!arity_matches(&f_casc));
+}

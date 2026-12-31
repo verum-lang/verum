@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/update_from_api/source/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, update_from_api, source
+
+mount core.database.sqlite.native.update_from_api.source.{
+    SourceKind, source_kind_name, source_name,
+    is_materialized_implicitly, can_be_written_to_by_self_join,
+};
+
+@test
+fn test_update_from_source_kinds() {
+    let t = SourceKind.SkTable("src".clone());
+    let sq = SourceKind.SkSubquery("sub".clone());
+    let cte = SourceKind.SkCte("recent".clone());
+    let vt = SourceKind.SkVtab("json_each".clone());
+
+    assert_eq(source_kind_name(&t), "table");
+    assert_eq(source_kind_name(&sq), "subquery");
+    assert_eq(source_kind_name(&cte), "cte");
+    assert_eq(source_kind_name(&vt), "vtab");
+
+    assert_eq(source_name(&t), "src");
+    assert_eq(source_name(&cte), "recent");
+    assert(is_materialized_implicitly(&sq) && !is_materialized_implicitly(&t));
+    assert(can_be_written_to_by_self_join(&t) && !can_be_written_to_by_self_join(&vt));
+}

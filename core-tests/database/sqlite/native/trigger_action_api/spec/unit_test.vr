@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/trigger_action_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trigger_action_api, spec
+
+mount core.database.sqlite.native.trigger_action_api.timing.{TriggerTiming};
+mount core.database.sqlite.native.trigger_action_api.event.{TriggerEvent};
+mount core.database.sqlite.native.trigger_action_api.spec.{
+    new, as_temp, with_when, has_when, fires_before,
+    expects_view_target, expects_table_target,
+    can_reference_new, can_reference_old,
+};
+
+@test
+fn test_trigger_spec_builders_and_predicates() {
+    let s1 = with_when(
+        as_temp(new("trg_ins".clone(), TriggerTiming.TtBefore, TriggerEvent.TeInsert, "orders".clone())),
+        "NEW.total > 0".clone(),
+    );
+    assert(has_when(&s1));
+    assert(fires_before(&s1));
+    assert(expects_table_target(&s1) && !expects_view_target(&s1));
+    assert(can_reference_new(&s1) && !can_reference_old(&s1));
+
+    let s2 = new("trg_v".clone(), TriggerTiming.TtInsteadOf, TriggerEvent.TeDelete, "v_orders".clone());
+    assert(!has_when(&s2));
+    assert(fires_before(&s2));
+    assert(expects_view_target(&s2) && !expects_table_target(&s2));
+    assert(!can_reference_new(&s2) && can_reference_old(&s2));
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/txn_rollback_ops/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, txn_rollback_ops, op
+
+mount core.database.sqlite.native.txn_rollback_ops.mode.{BeginMode};
+mount core.database.sqlite.native.txn_rollback_ops.op.{
+    TxnOp, op_name, is_open, is_close,
+};
+
+@test
+fn test_txn_rollback_ops() {
+    let b = TxnOp.ToBegin(BeginMode.BmImmediate);
+    let c = TxnOp.ToCommit;
+    let r = TxnOp.ToRollback;
+
+    assert_eq(op_name(&b), "BEGIN");
+    assert_eq(op_name(&c), "COMMIT");
+    assert_eq(op_name(&r), "ROLLBACK");
+
+    assert(is_open(&b) && !is_close(&b));
+    assert(!is_open(&c) && is_close(&c));
+    assert(!is_open(&r) && is_close(&r));
+}

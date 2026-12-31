@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/update_from_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, update_from_api, spec
+
+mount core.database.sqlite.native.update_from_api.source.{SourceKind};
+mount core.database.sqlite.native.update_from_api.spec.{
+    new, with_alias, push_source, source_count, has_where,
+    target_appears_in_sources, is_well_formed, effective_target_ref,
+};
+
+@test
+fn test_update_from_spec_self_join_and_aliases() {
+    let mut s = new("inventory".clone(), "inventory.id = delta.id".clone());
+    assert_eq(effective_target_ref(&s), "inventory");
+    assert(has_where(&s));
+    s = with_alias(s, "inv".clone());
+    assert_eq(effective_target_ref(&s), "inv");
+
+    s = push_source(s, SourceKind.SkTable("delta".clone()));
+    assert_eq(source_count(&s), 1);
+    assert(!target_appears_in_sources(&s));
+    assert(is_well_formed(&s));
+
+    // Adding target table itself into FROM makes spec ill-formed
+    s = push_source(s, SourceKind.SkTable("inventory".clone()));
+    assert(target_appears_in_sources(&s));
+    assert(!is_well_formed(&s));
+}

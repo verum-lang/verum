@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/unique_constraint_api/fk_action/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unique_constraint_api, fk_action
+
+mount core.database.sqlite.native.unique_constraint_api.fk_action.{
+    UniqueFkAction, action_name, default_action,
+    allows_deferred_check, propagates_change, rejects_change,
+};
+
+@test
+fn test_unique_fk_actions() {
+    let na = default_action();
+    let rs = UniqueFkAction.FaRestrict;
+    let ca = UniqueFkAction.FaCascade;
+    let sn = UniqueFkAction.FaSetNull;
+    let sd = UniqueFkAction.FaSetDefault;
+
+    assert_eq(action_name(&na), "NO ACTION");
+    assert_eq(action_name(&rs), "RESTRICT");
+    assert_eq(action_name(&ca), "CASCADE");
+    assert_eq(action_name(&sn), "SET NULL");
+    assert_eq(action_name(&sd), "SET DEFAULT");
+
+    assert(allows_deferred_check(&na) && !allows_deferred_check(&rs));
+    assert(propagates_change(&ca) && propagates_change(&sn) && propagates_change(&sd));
+    assert(!propagates_change(&na));
+    assert(rejects_change(&na) && rejects_change(&rs) && !rejects_change(&ca));
+}

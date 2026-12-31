@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/trace_v1_legacy/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v1_legacy, engine
+
+mount core.database.sqlite.native.trace_v1_legacy.engine.{
+    empty_slot, is_installed, new_engine,
+};
+
+@test
+fn test_trace_v1_legacy_engine_empty_slots() {
+    let s = empty_slot();
+    assert(!is_installed(&s));
+
+    let mut eng = new_engine();
+    assert(!eng.any_installed());
+    assert(!eng.fire_begin());
+    assert(!eng.fire_end());
+
+    eng.sqlite3_trace(empty_slot());
+    eng.sqlite3_profile(empty_slot());
+    assert(!eng.any_installed());
+}

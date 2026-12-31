@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/trace_v1_legacy/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v1_legacy, kind
+
+mount core.database.sqlite.native.trace_v1_legacy.kind.{
+    LegacyHookKind, kind_name, fires_on_begin, fires_on_end,
+};
+
+@test
+fn test_trace_v1_legacy_hook_kinds() {
+    let tr = LegacyHookKind.LhkTrace;
+    let pr = LegacyHookKind.LhkProfile;
+
+    assert_eq(kind_name(&tr), "trace");
+    assert_eq(kind_name(&pr), "profile");
+    assert(fires_on_begin(&tr) && !fires_on_begin(&pr));
+    assert(!fires_on_end(&tr) && fires_on_end(&pr));
+}

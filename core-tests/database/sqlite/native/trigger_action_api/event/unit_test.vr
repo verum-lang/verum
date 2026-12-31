@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/trigger_action_api/event/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trigger_action_api, event
+
+mount core.database.sqlite.native.trigger_action_api.event.{
+    TriggerEvent, event_name, is_insert, is_delete, is_update,
+    update_watches_any_column, update_column_count, sees_new, sees_old,
+};
+
+@test
+fn test_trigger_events_insert_and_delete() {
+    let ins = TriggerEvent.TeInsert;
+    let del = TriggerEvent.TeDelete;
+
+    assert_eq(event_name(&ins), "INSERT");
+    assert_eq(event_name(&del), "DELETE");
+    assert(is_insert(&ins) && !is_delete(&ins) && !is_update(&ins));
+    assert(is_delete(&del) && !is_insert(&del) && !is_update(&del));
+    assert(!update_watches_any_column(&ins));
+    assert_eq(update_column_count(&ins), 0);
+
+    assert(sees_new(&ins) && !sees_old(&ins));
+    assert(!sees_new(&del) && sees_old(&del));
+}

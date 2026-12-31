@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/unique_constraint_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unique_constraint_api, kind
+
+mount core.database.sqlite.native.unique_constraint_api.kind.{
+    UniqueKind, kind_name, is_primary_key, implies_not_null,
+};
+
+@test
+fn test_unique_constraint_kinds() {
+    let pk = UniqueKind.UkPrimaryKey;
+    let uq = UniqueKind.UkUnique;
+
+    assert_eq(kind_name(&pk), "PRIMARY KEY");
+    assert_eq(kind_name(&uq), "UNIQUE");
+    assert(is_primary_key(&pk) && !is_primary_key(&uq));
+    assert(implies_not_null(&pk) && !implies_not_null(&uq));
+}

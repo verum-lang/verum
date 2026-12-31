@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/unlock_notify/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unlock_notify, engine
+
+mount core.database.sqlite.native.unlock_notify.request.{
+    new_request, cancel_request,
+};
+mount core.database.sqlite.native.unlock_notify.engine.{new_engine};
+
+@test
+fn test_unlock_notify_engine_deadlock_cancel_and_release() {
+    let mut eng = new_engine();
+    assert_eq(eng.pending_count(), 0);
+
+    // Self-deadlock rejected with SQLITE_LOCKED (6)
+    assert_eq(eng.sqlite3_unlock_notify(&new_request(1_i64, 1_i64, 0_i64)), 6);
+
+    // Chain: 1 waits for 2, 2 waits for 3 -> ok
+    assert_eq(eng.sqlite3_unlock_notify(&new_request(1_i64, 2_i64, 10_i64)), 0);
+    assert_eq(eng.sqlite3_unlock_notify(&new_request(2_i64, 3_i64, 20_i64)), 0);
+    assert_eq(eng.pending_count(), 2);
+
+    // Closing cycle 3 waits for 1 -> deadlock (6)
+    assert_eq(eng.sqlite3_unlock_notify(&new_request(3_i64, 1_i64, 30_i64)), 6);
+    assert_eq(eng.pending_count(), 2);
+
+    // Cancel 1 -> pending drops to 1
+    assert_eq(eng.sqlite3_unlock_notify(&cancel_request(1_i64)), 0);
+    assert_eq(eng.pending_count(), 1);
+
+    // Release blocker 3 -> fires 1 notification (for 2)
+    assert_eq(eng.blocker_released(3_i64), 1);
+    assert_eq(eng.pending_count(), 0);
+}

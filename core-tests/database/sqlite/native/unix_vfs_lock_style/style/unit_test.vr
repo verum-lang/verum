@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/unix_vfs_lock_style/style/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unix_vfs_lock_style, style
+
+mount core.database.sqlite.native.unix_vfs_lock_style.style.{
+    LockStyle, style_name, is_advisory, supports_byte_range,
+    default_style, is_readonly_filesystem_friendly, apple_only,
+};
+
+@test
+fn test_unix_vfs_lock_styles() {
+    let p = default_style();
+    let fl = LockStyle.LsFlock;
+    let df = LockStyle.LsDotfile;
+    let no = LockStyle.LsNone;
+    let pr = LockStyle.LsProxy;
+
+    assert_eq(style_name(&p), "POSIX");
+    assert_eq(style_name(&fl), "FLOCK");
+    assert_eq(style_name(&df), "DOTFILE");
+    assert_eq(style_name(&no), "NONE");
+    assert_eq(style_name(&pr), "PROXY");
+
+    assert(is_advisory(&p) && is_advisory(&fl) && is_advisory(&df));
+    assert(!is_advisory(&no) && !is_advisory(&pr));
+    assert(supports_byte_range(&p) && !supports_byte_range(&fl));
+    assert(is_readonly_filesystem_friendly(&df) && is_readonly_filesystem_friendly(&no));
+    assert(!is_readonly_filesystem_friendly(&p));
+    assert(apple_only(&pr) && !apple_only(&p));
+}

@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/trace_v2_api/callback/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v2_api, callback
+
+mount core.database.sqlite.native.trace_v2_api.callback.{
+    new_spec, null_spec, is_null,
+};
+
+@test
+fn test_trace_v2_callback_specs() {
+    let n = null_spec();
+    let live = new_spec(42_i64, 7_i64, "audit".clone());
+
+    assert(is_null(&n));
+    assert(!is_null(&live));
+}

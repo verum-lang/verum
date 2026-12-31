@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/txn_rollback_ops/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, txn_rollback_ops, outcome
+
+mount core.database.sqlite.native.txn_rollback_ops.outcome.{
+    TxnOutcome, is_ok, outcome_numeric, outcome_name,
+};
+
+@test
+fn test_txn_rollback_outcomes() {
+    let ok = TxnOutcome.ToOk;
+    let already = TxnOutcome.ToAlreadyInTxn;
+    let not_in = TxnOutcome.ToNotInTxn;
+
+    assert(is_ok(&ok));
+    assert(!is_ok(&already) && !is_ok(&not_in));
+    assert_eq(outcome_numeric(&ok), 0);
+    assert_eq(outcome_numeric(&already), 1);
+    assert_eq(outcome_numeric(&not_in), 1);
+    assert_eq(outcome_name(&ok), "ok");
+    assert_eq(outcome_name(&already), "already-in-txn");
+    assert_eq(outcome_name(&not_in), "not-in-txn");
+}
