@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/memory_stats/release/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, memory_stats, release
+
+mount core.database.sqlite.native.memory_stats.release.{
+    RelaxationTarget, new_attempt, record_release, attempt_met_quota,
+};
+
+@test
+fn test_memory_release_relaxation_attempt_quota() {
+    let mut g = new_attempt(RelaxationTarget.RtGlobal, 1024_i64);
+    assert(!attempt_met_quota(&g));
+
+    record_release(&mut g, 512_i64);
+    assert(!attempt_met_quota(&g));
+
+    record_release(&mut g, 512_i64);
+    assert(attempt_met_quota(&g));
+
+    let mut db = new_attempt(RelaxationTarget.RtDatabase(7_i64), 0_i64);
+    assert(attempt_met_quota(&db));
+    record_release(&mut db, 64_i64);
+    assert(attempt_met_quota(&db));
+}

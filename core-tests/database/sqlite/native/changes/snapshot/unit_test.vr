@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/changes/snapshot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changes, snapshot
+
+mount core.database.sqlite.native.changes.counter.{new_counter};
+mount core.database.sqlite.native.changes.snapshot.{
+    snapshot_of, advanced, total_delta,
+};
+
+@test
+fn test_change_snapshot_deltas_and_version_advance() {
+    let mut c = new_counter();
+    let s0 = snapshot_of(&c);
+    assert_eq(s0.last_statement_rows(), 0_i64);
+    assert_eq(s0.total_rows(), 0_i64);
+    assert_eq(s0.last_rowid(), 0_i64);
+    assert(!advanced(&s0, &s0));
+    assert_eq(total_delta(&s0, &s0), 0_i64);
+
+    c.record_statement_with_auxiliary(4_i64, 1_i64);
+    c.record_insert(88_i64);
+    let s1 = snapshot_of(&c);
+    assert(advanced(&s0, &s1));
+    assert(!advanced(&s1, &s0));
+    assert_eq(s1.last_statement_rows(), 4_i64);
+    assert_eq(s1.total_rows(), 5_i64);
+    assert_eq(s1.last_rowid(), 88_i64);
+    assert_eq(total_delta(&s0, &s1), 5_i64);
+    // Clamped at zero if reversed
+    assert_eq(total_delta(&s1, &s0), 0_i64);
+}

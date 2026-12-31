@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/memory_stats/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, memory_stats, engine
+
+mount core.database.sqlite.native.memory_stats.counter.{new_counter};
+mount core.database.sqlite.native.memory_stats.engine.{
+    sqlite3_memory_used, sqlite3_memory_highwater,
+    sqlite3_hard_heap_limit64, sqlite3_soft_heap_limit64,
+};
+
+@test
+fn test_memory_stats_engine_c_api_wrappers() {
+    let mut c = new_counter();
+    assert_eq(sqlite3_memory_used(&c), 0_i64);
+    assert_eq(sqlite3_memory_highwater(&mut c, false), 0_i64);
+
+    c.on_alloc(1024_i64);
+    c.on_alloc(512_i64);
+    assert_eq(sqlite3_memory_used(&c), 1536_i64);
+    assert_eq(sqlite3_memory_highwater(&mut c, false), 1536_i64);
+
+    c.on_free(1024_i64);
+    assert_eq(sqlite3_memory_used(&c), 512_i64);
+    // Highwater reset returns previous peak (1536) and resets peak to current usage (512)
+    assert_eq(sqlite3_memory_highwater(&mut c, true), 1536_i64);
+    assert_eq(sqlite3_memory_highwater(&mut c, false), 512_i64);
+
+    assert_eq(sqlite3_hard_heap_limit64(&mut c, 4096_i64), 0_i64);
+    assert_eq(sqlite3_hard_heap_limit64(&mut c, -1_i64), 4096_i64);
+    let _prev = sqlite3_soft_heap_limit64(&mut c, 2048_i64);
+    assert_eq(sqlite3_soft_heap_limit64(&mut c, -1_i64), 2048_i64);
+}

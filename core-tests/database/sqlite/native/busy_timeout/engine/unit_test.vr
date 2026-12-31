@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/busy_timeout/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, busy_timeout, engine
+
+mount core.database.sqlite.native.busy_timeout.handler.{
+    BusyDecision, decision_should_retry, decision_sleep_ns,
+};
+mount core.database.sqlite.native.busy_timeout.engine.{new_engine};
+
+fn custom_cb(attempt: Int) -> BusyDecision {
+    if attempt < 2 { BusyDecision.BdRetry(1_000_i64) } else { BusyDecision.BdGiveUp }
+}
+
+@test
+fn test_busy_engine_modes_decide_and_reset() {
+    let mut eng = new_engine();
+
+    // Default BhNone gives up immediately
+    let d0 = eng.decide(custom_cb);
+    assert(!decision_should_retry(&d0));
+
+    // Built-in timeout follows SQLite backoff schedule
+    eng.sqlite3_busy_timeout(2000);
+    let t0 = eng.decide(custom_cb);
+    let t1 = eng.decide(custom_cb);
+    let t2 = eng.decide(custom_cb);
+    assert_eq(decision_sleep_ns(&t0), 1_000_000_i64);
+    assert_eq(decision_sleep_ns(&t1), 2_000_000_i64);
+    assert_eq(decision_sleep_ns(&t2), 5_000_000_i64);
+
+    eng.reset_counter();
+    assert_eq(decision_sleep_ns(&eng.decide(custom_cb)), 1_000_000_i64);
+
+    // Custom handler replaces built-in timeout and tracks attempts
+    eng.install_custom("limit2");
+    assert(decision_should_retry(&eng.decide(custom_cb)));
+    assert(decision_should_retry(&eng.decide(custom_cb)));
+    assert(!decision_should_retry(&eng.decide(custom_cb)));
+
+    // Clearing disables retries
+    eng.clear();
+    assert(!decision_should_retry(&eng.decide(custom_cb)));
+}

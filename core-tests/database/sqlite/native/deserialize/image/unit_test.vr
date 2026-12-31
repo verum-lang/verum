@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/deserialize/image/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, deserialize, image
+
+mount core.collections.List;
+mount core.database.sqlite.native.deserialize.image.{db_image};
+
+@test
+fn test_db_image_pages_read_and_append() {
+    let empty_bytes: List<Byte> = List.new();
+    let empty_img = db_image(empty_bytes, 4);
+    assert(empty_img.is_empty());
+    assert_eq(empty_img.byte_count(), 0);
+    assert_eq(empty_img.read_page(1).len(), 0);
+
+    let mut raw: List<Byte> = List.new();
+    raw.push(1_u8); raw.push(2_u8); raw.push(3_u8); raw.push(4_u8);
+    raw.push(5_u8); raw.push(6_u8); raw.push(7_u8); raw.push(8_u8);
+
+    let mut img = db_image(raw, 4);
+    assert(!img.is_empty());
+    assert_eq(img.byte_count(), 8);
+
+    let p1 = img.read_page(1);
+    assert_eq(p1.len(), 4);
+    assert_eq(p1[0], 1_u8);
+    assert_eq(p1[3], 4_u8);
+
+    let p2 = img.read_page(2);
+    assert_eq(p2[0], 5_u8);
+    assert_eq(p2[3], 8_u8);
+    assert_eq(img.read_page(0).len(), 0);
+    assert_eq(img.read_page(3).len(), 0);
+
+    let mut p3: List<Byte> = List.new();
+    p3.push(9_u8); p3.push(10_u8); p3.push(11_u8); p3.push(12_u8);
+    img.append_page(p3);
+    assert_eq(img.byte_count(), 12);
+    assert_eq(img.read_page(3)[0], 9_u8);
+}

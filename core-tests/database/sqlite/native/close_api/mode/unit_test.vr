@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/close_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, close_api, mode
+
+mount core.database.sqlite.native.close_api.mode.{
+    CloseMode, mode_name, rejects_on_busy,
+};
+
+@test
+fn test_close_mode_names_and_busy_policy() {
+    assert_eq(mode_name(&CloseMode.CmStrict), "strict");
+    assert_eq(mode_name(&CloseMode.CmDeferred), "deferred");
+    assert(rejects_on_busy(&CloseMode.CmStrict));
+    assert(!rejects_on_busy(&CloseMode.CmDeferred));
+}

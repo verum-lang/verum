@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/deserialize/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, deserialize, flags
+
+mount core.database.sqlite.native.deserialize.flags.{
+    DESERIALIZE_FREEONCLOSE, DESERIALIZE_RESIZEABLE, DESERIALIZE_READONLY,
+    DeserializeFlag, flag_bit, flag_name, flag_set_empty,
+};
+
+@test
+fn test_deserialize_flag_bits_and_flag_set() {
+    assert_eq(flag_bit(&DeserializeFlag.DfFreeOnClose), DESERIALIZE_FREEONCLOSE);
+    assert_eq(flag_bit(&DeserializeFlag.DfResizeable), DESERIALIZE_RESIZEABLE);
+    assert_eq(flag_bit(&DeserializeFlag.DfReadOnly), DESERIALIZE_READONLY);
+
+    assert_eq(flag_name(&DeserializeFlag.DfFreeOnClose), "free_on_close");
+    assert_eq(flag_name(&DeserializeFlag.DfResizeable), "resizeable");
+    assert_eq(flag_name(&DeserializeFlag.DfReadOnly), "read_only");
+
+    let empty = flag_set_empty();
+    assert_eq(empty.raw_bits(), 0);
+    assert(empty.is_writable());
+
+    let fs = empty
+        .include(DeserializeFlag.DfFreeOnClose)
+        .include(DeserializeFlag.DfReadOnly);
+    assert(fs.has(&DeserializeFlag.DfFreeOnClose));
+    assert(fs.has(&DeserializeFlag.DfReadOnly));
+    assert(!fs.has(&DeserializeFlag.DfResizeable));
+    assert(!fs.is_writable());
+    assert_eq(fs.raw_bits(), DESERIALIZE_FREEONCLOSE | DESERIALIZE_READONLY);
+
+    let rw = fs.exclude(DeserializeFlag.DfReadOnly).include(DeserializeFlag.DfResizeable);
+    assert(rw.is_writable());
+    assert(rw.has(&DeserializeFlag.DfResizeable));
+}

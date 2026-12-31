@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/busy_timeout/timeout/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, busy_timeout, timeout
+
+mount core.database.sqlite.native.busy_timeout.handler.{kind_name};
+mount core.database.sqlite.native.busy_timeout.timeout.{
+    new_request, derive_handler, sleep_ns_for_attempt,
+};
+
+@test
+fn test_timeout_request_handler_and_backoff_schedule() {
+    let off = new_request(0);
+    assert_eq(kind_name(&derive_handler(&off)), "none");
+    assert_eq(sleep_ns_for_attempt(&off, 0), 0_i64);
+
+    let neg = new_request(-10);
+    assert_eq(kind_name(&derive_handler(&neg)), "none");
+    assert_eq(sleep_ns_for_attempt(&neg, 2), 0_i64);
+
+    let req = new_request(5000);
+    assert_eq(kind_name(&derive_handler(&req)), "builtin-timeout");
+    assert_eq(sleep_ns_for_attempt(&req, 0), 1_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 1), 2_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 2), 5_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 3), 10_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 4), 15_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 5), 20_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 6), 25_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 7), 50_000_000_i64);
+    assert_eq(sleep_ns_for_attempt(&req, 20), 50_000_000_i64);
+}

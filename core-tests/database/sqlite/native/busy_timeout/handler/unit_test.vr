@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/busy_timeout/handler/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, busy_timeout, handler
+
+mount core.database.sqlite.native.busy_timeout.handler.{
+    BusyDecision, decision_should_retry, decision_sleep_ns,
+    BusyHandlerKind, kind_name,
+};
+
+@test
+fn test_busy_decision_and_handler_kind() {
+    let retry = BusyDecision.BdRetry(5_000_000_i64);
+    let stop = BusyDecision.BdGiveUp;
+
+    assert(decision_should_retry(&retry));
+    assert_eq(decision_sleep_ns(&retry), 5_000_000_i64);
+
+    assert(!decision_should_retry(&stop));
+    assert_eq(decision_sleep_ns(&stop), 0_i64);
+
+    assert_eq(kind_name(&BusyHandlerKind.BhNone), "none");
+    assert_eq(kind_name(&BusyHandlerKind.BhCustom("backoff")), "backoff");
+    assert_eq(kind_name(&BusyHandlerKind.BhTimeout(500)), "builtin-timeout");
+}

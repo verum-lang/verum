@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/deserialize/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, deserialize, engine
+
+mount core.collections.List;
+mount core.database.sqlite.native.deserialize.flags.{DeserializeFlag, flag_set_empty};
+mount core.database.sqlite.native.deserialize.image.{db_image};
+mount core.database.sqlite.native.deserialize.engine.{
+    serialize_engine, deserialize_engine, action_kind_name, quick_deserialize,
+};
+
+@test
+fn test_serialize_and_deserialize_engine_flag_precedence() {
+    let ser = serialize_engine(4);
+    let mut pages: List<List<Byte>> = List.new();
+    let mut p1: List<Byte> = List.new();
+    p1.push(0xAA_u8);
+    p1.push(0xBB_u8);
+    pages.push(p1);
+
+    // Serialize zero-pads short page to page_size=4
+    let img = ser.serialize(pages);
+    assert_eq(img.byte_count(), 4);
+    assert_eq(img.read_page(1)[2], 0_u8);
+
+    let des = deserialize_engine();
+
+    // Empty and invalid page-size images are rejected
+    let empty_img = db_image(List.new(), 4);
+    assert_eq(action_kind_name(&des.deserialize(&empty_img, &flag_set_empty())), "reject");
+
+    let mut one: List<Byte> = List.new();
+    one.push(1_u8);
+    let zero_pg = db_image(one, 0);
+    assert_eq(action_kind_name(&des.deserialize(&zero_pg, &flag_set_empty())), "reject");
+
+    // Default flags => mount_rw
+    assert_eq(action_kind_name(&quick_deserialize(&img)), "mount_rw");
+
+    // Resizeable => mount_resizeable
+    let f_res = flag_set_empty().include(DeserializeFlag.DfResizeable);
+    assert_eq(action_kind_name(&des.deserialize(&img, &f_res)), "mount_resizeable");
+
+    // ReadOnly takes precedence over Resizeable
+    let f_both = f_res.include(DeserializeFlag.DfReadOnly);
+    assert_eq(action_kind_name(&des.deserialize(&img, &f_both)), "mount_ro");
+}

@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/errors/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, errors, engine
+
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
+mount core.database.sqlite.native.errors.message.{new_message};
+mount core.database.sqlite.native.errors.engine.{
+    sqlite3_errcode, sqlite3_extended_errcode, sqlite3_errmsg,
+    sqlite3_error_offset, sqlite3_system_errno, sqlite3_errstr,
+};
+
+@test
+fn test_errors_engine_c_api_reexports() {
+    let mut msg = new_message(extended_of(PrimaryCode.PcIoErr, 3), "write failed");
+    msg.with_offset(0);
+    msg.with_system_errno(28);
+
+    assert_eq(sqlite3_errcode(&msg), 10);
+    assert_eq(sqlite3_extended_errcode(&msg), 10 | 768);
+    assert_eq(sqlite3_errmsg(&msg), "write failed");
+    assert_eq(sqlite3_error_offset(&msg), 0);
+    assert_eq(sqlite3_system_errno(&msg), 28);
+    assert_eq(sqlite3_errstr(&PrimaryCode.PcIoErr), "disk I/O error");
+}

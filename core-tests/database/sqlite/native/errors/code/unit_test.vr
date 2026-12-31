@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/errors/code/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, errors, code
+
+mount core.database.sqlite.native.errors.code.{
+    PrimaryCode, primary_numeric, primary_mnemonic, primary_is_success,
+    extended_of, extended_numeric, extended_is_success,
+    ExtIoErrRead, ExtIoErrWrite,
+};
+
+@test
+fn test_primary_and_extended_error_codes() {
+    assert_eq(primary_numeric(&PrimaryCode.PcOk), 0);
+    assert_eq(primary_numeric(&PrimaryCode.PcBusy), 5);
+    assert_eq(primary_numeric(&PrimaryCode.PcIoErr), 10);
+    assert_eq(primary_numeric(&PrimaryCode.PcRow), 100);
+    assert_eq(primary_numeric(&PrimaryCode.PcDone), 101);
+
+    assert_eq(primary_mnemonic(&PrimaryCode.PcOk), "SQLITE_OK");
+    assert_eq(primary_mnemonic(&PrimaryCode.PcConstraint), "SQLITE_CONSTRAINT");
+    assert_eq(primary_mnemonic(&PrimaryCode.PcDone), "SQLITE_DONE");
+
+    assert(primary_is_success(&PrimaryCode.PcOk));
+    assert(primary_is_success(&PrimaryCode.PcRow));
+    assert(primary_is_success(&PrimaryCode.PcDone));
+    assert(!primary_is_success(&PrimaryCode.PcError));
+    assert(!primary_is_success(&PrimaryCode.PcBusy));
+
+    let e_ok = extended_of(PrimaryCode.PcOk, 0);
+    assert(extended_is_success(&e_ok));
+    assert_eq(extended_numeric(&e_ok), 0);
+    assert_eq(primary_numeric(e_ok.primary_code()), 0);
+
+    let e_read = ExtIoErrRead();
+    assert(!extended_is_success(&e_read));
+    assert_eq(extended_numeric(&e_read), 10 | 256);
+
+    let e_write = ExtIoErrWrite();
+    assert_eq(extended_numeric(&e_write), 10 | 768);
+}

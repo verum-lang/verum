@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/close_api/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, close_api, state
+
+mount core.database.sqlite.native.close_api.state.{
+    ConnectionState, state_name, accepts_new_stmts, is_terminal,
+};
+
+@test
+fn test_connection_state_predicates() {
+    assert_eq(state_name(&ConnectionState.CsLive), "live");
+    assert_eq(state_name(&ConnectionState.CsZombie), "zombie");
+    assert_eq(state_name(&ConnectionState.CsClosed), "closed");
+
+    assert(accepts_new_stmts(&ConnectionState.CsLive));
+    assert(!accepts_new_stmts(&ConnectionState.CsZombie));
+    assert(!accepts_new_stmts(&ConnectionState.CsClosed));
+
+    assert(!is_terminal(&ConnectionState.CsLive));
+    assert(!is_terminal(&ConnectionState.CsZombie));
+    assert(is_terminal(&ConnectionState.CsClosed));
+}

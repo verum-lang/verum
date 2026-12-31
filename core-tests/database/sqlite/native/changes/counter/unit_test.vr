@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/changes/counter/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changes, counter
+
+mount core.database.sqlite.native.changes.counter.{new_counter, is_noop};
+mount core.database.sqlite.native.changes.engine.{
+    sqlite3_changes64, sqlite3_total_changes64, sqlite3_last_insert_rowid,
+};
+
+@test
+fn test_change_counter_statements_auxiliary_and_rowid() {
+    let mut c = new_counter();
+    assert(is_noop(&c));
+    assert_eq(sqlite3_changes64(&c), 0_i64);
+    assert_eq(sqlite3_total_changes64(&c), 0_i64);
+    assert_eq(sqlite3_last_insert_rowid(&c), 0_i64);
+
+    c.record_statement(3_i64);
+    c.record_insert(42_i64);
+    assert(!is_noop(&c));
+    assert_eq(sqlite3_changes64(&c), 3_i64);
+    assert_eq(sqlite3_total_changes64(&c), 3_i64);
+    assert_eq(sqlite3_last_insert_rowid(&c), 42_i64);
+
+    // Direct 2 rows + 5 trigger/FK auxiliary rows
+    c.record_statement_with_auxiliary(2_i64, 5_i64);
+    assert_eq(sqlite3_changes64(&c), 2_i64);
+    assert_eq(sqlite3_total_changes64(&c), 10_i64);
+
+    // Zero-row update flips is_noop back to true while preserving total
+    c.record_statement(0_i64);
+    assert(is_noop(&c));
+    assert_eq(sqlite3_changes64(&c), 0_i64);
+    assert_eq(sqlite3_total_changes64(&c), 10_i64);
+
+    c.override_last_insert_rowid(999_i64);
+    assert_eq(sqlite3_last_insert_rowid(&c), 999_i64);
+}

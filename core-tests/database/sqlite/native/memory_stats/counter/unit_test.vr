@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/memory_stats/counter/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, memory_stats, counter
+
+mount core.database.sqlite.native.memory_stats.counter.{new_counter};
+
+@test
+fn test_memory_counter_limits_and_exceed_checks() {
+    let mut c = new_counter();
+    assert(!c.is_over_soft_limit());
+    assert(!c.allocation_would_exceed_hard(1024_i64));
+
+    assert_eq(c.set_hard_limit(1000_i64), 0_i64);
+    // Querying with negative value returns current hard limit without changing it
+    assert_eq(c.set_hard_limit(-1_i64), 1000_i64);
+
+    // Soft limit clamped to hard limit when set higher
+    let _prev_soft = c.set_soft_limit(500_i64);
+    c.on_alloc(400_i64);
+    assert(!c.is_over_soft_limit());
+    assert(!c.allocation_would_exceed_hard(600_i64));
+    assert(c.allocation_would_exceed_hard(601_i64));
+
+    c.on_alloc(200_i64);
+    assert(c.is_over_soft_limit());
+
+    c.on_free(300_i64);
+    assert(!c.is_over_soft_limit());
+    c.reset_highwater();
+}

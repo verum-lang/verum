@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/changes/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changes, engine
+
+mount core.database.sqlite.native.changes.counter.{new_counter};
+mount core.database.sqlite.native.changes.engine.{
+    sqlite3_changes, sqlite3_changes64,
+    sqlite3_total_changes, sqlite3_total_changes64,
+    sqlite3_last_insert_rowid, sqlite3_set_last_insert_rowid,
+};
+
+@test
+fn test_changes_engine_32_and_64_bit_accessors() {
+    let mut c = new_counter();
+    c.record_statement(12_i64);
+    assert_eq(sqlite3_changes(&c), 12);
+    assert_eq(sqlite3_changes64(&c), 12_i64);
+    assert_eq(sqlite3_total_changes(&c), 12);
+    assert_eq(sqlite3_total_changes64(&c), 12_i64);
+
+    // Count above signed 32-bit range preserved in 64-bit accessors
+    let large = 3_000_000_000_i64;
+    c.record_statement(large);
+    assert_eq(sqlite3_changes64(&c), large);
+    assert_eq(sqlite3_total_changes64(&c), large + 12_i64);
+
+    sqlite3_set_last_insert_rowid(&mut c, 777_i64);
+    assert_eq(sqlite3_last_insert_rowid(&c), 777_i64);
+}

@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/errors/message/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, errors, message
+
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
+mount core.database.sqlite.native.errors.message.{
+    ok_message, new_message,
+    sqlite3_errcode, sqlite3_extended_errcode, sqlite3_errmsg,
+    sqlite3_error_offset, sqlite3_system_errno, errstr,
+};
+
+@test
+fn test_sql_error_message_and_errstr() {
+    let ok = ok_message();
+    assert(ok.is_success());
+    assert_eq(sqlite3_errcode(&ok), 0);
+    assert_eq(sqlite3_extended_errcode(&ok), 0);
+    assert_eq(sqlite3_errmsg(&ok), "");
+    assert_eq(sqlite3_error_offset(&ok), -1);
+    assert_eq(sqlite3_system_errno(&ok), 0);
+
+    let mut err = new_message(extended_of(PrimaryCode.PcError, 2), "near FROM: syntax error");
+    err.with_offset(14);
+    err.with_system_errno(2);
+    assert(!err.is_success());
+    assert_eq(sqlite3_errcode(&err), 1);
+    assert_eq(sqlite3_extended_errcode(&err), 1 | 512);
+    assert_eq(sqlite3_errmsg(&err), "near FROM: syntax error");
+    assert_eq(sqlite3_error_offset(&err), 14);
+    assert_eq(sqlite3_system_errno(&err), 2);
+
+    assert_eq(errstr(&PrimaryCode.PcOk), "not an error");
+    assert_eq(errstr(&PrimaryCode.PcBusy), "database is locked");
+    assert_eq(errstr(&PrimaryCode.PcConstraint), "constraint failed");
+    assert_eq(errstr(&PrimaryCode.PcDone), "no more rows available");
+}
