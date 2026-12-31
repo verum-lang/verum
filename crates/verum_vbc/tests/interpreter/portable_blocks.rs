@@ -36,7 +36,7 @@ fn action_ips(block: Block<'_>) -> List<u8> {
 
 fn float() -> Scalar {
     let (module, verified) = nested(0);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let plan = Plan::lower(&module, verified).unwrap();
     let Op::CloneTyped { ty, .. } = plan.steps[5] else {
         panic!("missing typed copy")
     };
@@ -410,7 +410,7 @@ fn recovery_requires_one_immutable_source_and_no_incoming_use() {
 fn linked_actions_bind_the_full_owner_and_guard_the_exact_literal() {
     assert_eq!(size_of::<Action>(), 8);
     let (module, verified) = nested(0);
-    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mut plan = Plan::lower(&module, verified).unwrap();
     let guarded = Literal {
         value: Value::from_f64(-0.0),
         const_id: Some(401),

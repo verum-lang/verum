@@ -12,38 +12,79 @@ pub(super) const LIMIT: usize = 64;
 pub(super) const MIN_STEPS: usize = 2;
 
 impl Op {
-    // Array owners are pinned outside the scalar address space by Plan::lower.
-    // Reads of an instruction precede its destination, including self-assignments.
+    /// Bind a result operation once, whether its inputs are current slots
+    /// or versions forwarded by the linker. Owners remain physical register
+    /// numbers. A projected handle precedes its index in both paths.
+    #[inline(always)]
+    pub(super) fn bind_result(
+        self,
+        ip: u8,
+        mut read: impl FnMut(Slot) -> Source,
+    ) -> Maybe<(Slot, Action)> {
+        let unit = Source::UNIT;
+        let (dst, kind, a, b) = match self {
+            Self::BinaryI { op, dst, a, b } => (dst, ActionKind::BinaryI(op), read(a), read(b)),
+            Self::BinaryF { op, dst, a, b } => (dst, ActionKind::BinaryF(op), read(a), read(b)),
+            Self::CmpI { op, dst, a, b } => (dst, ActionKind::CmpI(op), read(a), read(b)),
+            Self::CmpF { op, dst, a, b } => (dst, ActionKind::CmpF(op), read(a), read(b)),
+            Self::UnaryI { op, dst, src } => (dst, ActionKind::UnaryI(op), read(src), unit),
+            Self::AbsF { dst, src } => (dst, ActionKind::AbsF, read(src), unit),
+            Self::GetE {
+                dst,
+                arr,
+                idx,
+                view,
+            } => {
+                let owner = u8::try_from(arr.0).ok()?;
+                (dst, ActionKind::GetE { view, owner }, read(idx), unit)
+            }
+            Self::Project { dst, obj, view } => {
+                let owner = u8::try_from(obj.0).ok()?;
+                (dst, ActionKind::Project { view, owner }, unit, unit)
+            }
+            Self::ReadProjected {
+                dst,
+                arr,
+                idx,
+                view,
+            } => (dst, ActionKind::ReadProjected(view), read(arr), read(idx)),
+            Self::Mov { .. }
+            | Self::Load { .. }
+            | Self::CloneTyped { .. }
+            | Self::DropTyped { .. }
+            | Self::Nop
+            | Self::Jump { .. }
+            | Self::Branch { .. }
+            | Self::JmpCmp { .. }
+            | Self::SetE { .. }
+            | Self::SqrtF64 { .. }
+            | Self::Exit => return None,
+        };
+        Some((dst, Action { kind, ip, a, b }))
+    }
+
+    // Recovery must use the same inputs as execution, including both operands
+    // of a projected read. Pinned owners never enter the scalar address space.
     fn scalar_reads(self, mut read: impl FnMut(Slot)) {
         match self {
-            Self::Exit
-            | Self::Nop
-            | Self::Load { .. }
-            | Self::Jump { .. }
-            | Self::Project { .. } => {}
             Self::Mov { src, .. }
             | Self::CloneTyped { src, .. }
             | Self::DropTyped { src, .. }
-            | Self::UnaryI { src, .. }
-            | Self::AbsF { src, .. }
             | Self::SqrtF64 { src, .. } => read(src),
             Self::Branch { cond, .. } => read(cond),
-            Self::BinaryI { a, b, .. }
-            | Self::BinaryF { a, b, .. }
-            | Self::CmpF { a, b, .. }
-            | Self::CmpI { a, b, .. }
-            | Self::JmpCmp { a, b, .. } => {
+            Self::JmpCmp { a, b, .. } => {
                 read(a);
                 read(b);
-            }
-            Self::GetE { idx, .. } => read(idx),
-            Self::ReadProjected { arr, idx, .. } => {
-                read(arr);
-                read(idx);
             }
             Self::SetE { idx, value, .. } => {
                 read(idx);
                 read(value);
+            }
+            _ => {
+                let _ = self.bind_result(0, |r| {
+                    read(r);
+                    Source::UNIT
+                });
             }
         }
     }
@@ -447,20 +488,7 @@ impl Piece<'_> {
                 a,
                 b: Source::UNIT,
             };
-            let binary = |kind, a, b| Action { kind, ip, a, b };
             let result = Source::result(ip);
-            // A piece has one entry, no calls, stores or publications and
-            // immutable view owners. Keep the first guard in wire order.
-            // Its result survives even if its destination gets overwritten.
-            // Compare resolved sources, including the actual field handle
-            // and the index version, never just the register numbers.
-            let reuse = |dst, kind, a, b| match prior
-                .iter()
-                .find(|p| p.kind == kind && p.a == a && p.b == b)
-            {
-                Some(p) => (dst, Source::result(p.ip), None),
-                None => (dst, result, Some(binary(kind, a, b))),
-            };
             // Resolve all operands before changing their destination. A
             // source may denote an older version of the same physical slot.
             let (dst, source, emit) = match op {
@@ -515,63 +543,29 @@ impl Piece<'_> {
                     };
                     (src, Source::UNIT, guard.map(|kind| unary(kind, a)))
                 }
-                Op::BinaryI { op, dst, a, b } => {
-                    reuse(dst, ActionKind::BinaryI(op), read(a), read(b))
+                _ => {
+                    let (dst, step) = op.bind_result(ip, read)?;
+                    if let ActionKind::GetE { view, .. } = step.kind {
+                        self.views.get(usize::from(view))?;
+                    }
+                    // Immutable views and forwarded words cannot change within a
+                    // piece. Keep the first checked read or integer operation.
+                    let reuse = matches!(
+                        step.kind,
+                        ActionKind::BinaryI(_)
+                            | ActionKind::Project { .. }
+                            | ActionKind::ReadProjected(_)
+                    );
+                    if reuse
+                        && let Some(old) = prior
+                            .iter()
+                            .find(|p| p.kind == step.kind && p.a == step.a && p.b == step.b)
+                    {
+                        (dst, Source::result(old.ip), None)
+                    } else {
+                        (dst, result, Some(step))
+                    }
                 }
-                Op::BinaryF { op, dst, a, b } => (
-                    dst,
-                    result,
-                    Some(binary(ActionKind::BinaryF(op), read(a), read(b))),
-                ),
-                Op::AbsF { dst, src } => (dst, result, Some(unary(ActionKind::AbsF, read(src)))),
-                Op::CmpF { op, dst, a, b } => (
-                    dst,
-                    result,
-                    Some(binary(ActionKind::CmpF(op), read(a), read(b))),
-                ),
-                Op::CmpI { op, dst, a, b } => (
-                    dst,
-                    result,
-                    Some(binary(ActionKind::CmpI(op), read(a), read(b))),
-                ),
-                Op::UnaryI { op, dst, src } => {
-                    (dst, result, Some(unary(ActionKind::UnaryI(op), read(src))))
-                }
-                Op::Project { dst, obj, view } => {
-                    let owner = u8::try_from(obj.0).ok()?;
-                    reuse(
-                        dst,
-                        ActionKind::Project { view, owner },
-                        Source::UNIT,
-                        Source::UNIT,
-                    )
-                }
-                Op::ReadProjected {
-                    dst,
-                    arr,
-                    idx,
-                    view,
-                } => reuse(dst, ActionKind::ReadProjected(view), read(arr), read(idx)),
-                Op::GetE {
-                    dst,
-                    idx,
-                    view,
-                    arr,
-                } => {
-                    self.views.get(usize::from(view))?;
-                    let owner = u8::try_from(arr.0).ok()?;
-                    (
-                        dst,
-                        result,
-                        Some(unary(ActionKind::GetE { view, owner }, read(idx))),
-                    )
-                }
-                Op::Jump { .. }
-                | Op::Branch { .. }
-                | Op::JmpCmp { .. }
-                | Op::SetE { .. }
-                | Op::SqrtF64 { .. }
-                | Op::Exit => return None,
             };
             if let Some(step) = emit {
                 actions.push(step);

@@ -154,7 +154,7 @@ fn seeded_frame(
     end: i64,
     seeds: &[(u16, u32)],
 ) -> (InterpreterState, Plan, [Value; 2]) {
-    let plan = Plan::lower(&m, region).expect("verified record loop");
+    let plan = Plan::lower(&m, region.clone()).expect("verified record loop");
     let mut state = InterpreterState::new(m);
     state.config.cbgr_enabled = true;
     for &(slot, generation) in seeds {
@@ -322,9 +322,9 @@ fn sqrt_loop() -> [I; 15] {
 fn sqrt_requires_the_exact_envelope_and_float_source() {
     use crate::instruction::MathSubOpcode;
     let code = sqrt_loop();
-    let (m, regions) = verify(&code);
+    let (m, mut regions) = verify(&code);
     assert_eq!(regions.len(), 1);
-    assert!(Plan::lower(&m, &regions[0]).is_some());
+    assert!(Plan::lower(&m, regions.pop().unwrap()).is_some());
     let dst = SUM.0 as u8;
     let src = ITEM.0 as u8;
     let sqrt = MathSubOpcode::SqrtF64 as u8;
@@ -348,7 +348,9 @@ fn sqrt_requires_the_exact_envelope_and_float_source() {
         };
         let (image, candidates) = verify(&variant);
         assert!(
-            candidates.iter().all(|v| Plan::lower(&image, v).is_none()),
+            candidates
+                .into_iter()
+                .all(|v| Plan::lower(&image, v).is_none()),
             "{:?}",
             variant[5]
         );
@@ -659,7 +661,7 @@ fn sqrt_preserves_the_charged_backedge_and_does_not_count_a_rejected_root() {
 #[test]
 fn a_branch_cannot_supply_a_stale_or_different_field() {
     let (m, good) = record_region(2);
-    assert!(Plan::lower(&m, &good).is_some());
+    assert!(Plan::lower(&m, good).is_some());
     for from in [4, 8] {
         // Bypass either projection. The same register can hold the result
         // from the preceding lap or from the other field on this lap.
@@ -671,7 +673,7 @@ fn a_branch_cannot_supply_a_stale_or_different_field() {
             offset: 2,
         };
         let (m, regions) = verify(&code);
-        assert!(regions.iter().all(|r| Plan::lower(&m, r).is_none()));
+        assert!(regions.into_iter().all(|r| Plan::lower(&m, r).is_none()));
     }
 }
 
@@ -930,7 +932,7 @@ fn interior_return_requires_an_exact_scalar_wire_exit_and_closed_flow() {
         raw[i] = op;
         let (m, regions) = side_graph(&raw);
         assert!(
-            regions.iter().all(|r| Plan::lower(&m, r).is_none()),
+            regions.into_iter().all(|r| Plan::lower(&m, r).is_none()),
             "{:?}",
             raw[i]
         );
@@ -938,7 +940,7 @@ fn interior_return_requires_an_exact_scalar_wire_exit_and_closed_flow() {
 
     let (m, regions) = side_graph(&code);
     let r = &regions[0];
-    assert!(Plan::lower(&m, r).is_some());
+    assert!(Plan::lower(&m, r.clone()).is_some());
     for variant in 0..5 {
         let mut forged = r.clone();
         let exit = &mut forged.region.instructions[8];
@@ -952,7 +954,7 @@ fn interior_return_requires_an_exact_scalar_wire_exit_and_closed_flow() {
                 exit.in_slot_kinds[usize::from(ITEM.0)] = crate::jit::verify::ScalarSlotKind::Bool;
             }
         }
-        assert!(Plan::lower(&m, &forged).is_none());
+        assert!(Plan::lower(&m, forged).is_none());
     }
 }
 
@@ -1113,15 +1115,15 @@ fn exits_cannot_smuggle_other_operations_or_inconsistent_metadata() {
     for at in [8, last] {
         let mut bad = region.clone();
         bad.region.instructions[at].const_bits = Some(1);
-        assert!(Plan::lower(&m, &bad).is_none());
+        assert!(Plan::lower(&m, bad).is_none());
         let mut bad = region.clone();
         let pc = bad.region.instructions[at].pc;
         bad.region.pc_to_index.remove(&pc);
-        assert!(Plan::lower(&m, &bad).is_none());
+        assert!(Plan::lower(&m, bad).is_none());
     }
     let mut bad = region.clone();
     bad.region.instructions[last].instr = I::LoadTrue { dst: SUM };
-    assert!(Plan::lower(&m, &bad).is_none());
+    assert!(Plan::lower(&m, bad).is_none());
 }
 
 #[test]
@@ -1343,5 +1345,116 @@ fn projected_side_exit_rechecks_full_cbgr_identity_before_starting() {
         assert!(run(&mut state, &plan, 100).is_none());
         assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), before);
         assert_eq!(state.pc(), plan.entry_pc);
+    }
+}
+
+// Compare one immutable graph under linked execution, one-step replay and
+// the ordinary handlers. Aliasing the result with its left operand exercises
+// read-before-write. The projected handle and index share slots with later scalars.
+#[test]
+fn linked_and_scalar_actions_match_the_wire_at_each_exit() {
+    use crate::instruction::BinaryIntOp;
+    use crate::interpreter::registers::GEN_MAX;
+    for (rhs, end, near_wrap, cap) in [
+        (0.5, 1, None, 15),
+        (-0.5, 1, None, 18),
+        (0.5, 2, None, 5),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 1, None, 7),
+        (0.5, 1, Some(ITEM), 11),
+        (0.5, 1, Some(FIELD), 12),
+    ] {
+        let template = side_loop(CompareOp::Gt);
+        let mut code: List<I> = template[..3].iter().cloned().collect();
+        code[1] = I::LoadI {
+            dst: END,
+            value: end,
+        };
+        code.extend([
+            I::JmpCmp {
+                op: CompareOp::Ge,
+                a: INDEX,
+                b: END,
+                offset: 21,
+            },
+            I::Mov {
+                dst: ITEM,
+                src: END,
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Sub,
+                dst: FIELD,
+                a: ITEM,
+                b: INDEX,
+            },
+            I::CmpI {
+                op: CompareOp::Gt,
+                dst: SUM,
+                a: FIELD,
+                b: INDEX,
+            },
+            I::GetF {
+                dst: ITEM,
+                obj: ROOT,
+                field_idx: 1,
+            },
+            I::GetE {
+                dst: SUM,
+                arr: ITEM,
+                idx: FIELD,
+            },
+            I::LoadF {
+                dst: FIELD,
+                value: rhs,
+            },
+            I::BinaryF {
+                op: BinaryFloatOp::Sub,
+                dst: SUM,
+                a: SUM,
+                b: FIELD,
+            },
+        ]);
+        code.extend(template[4..].iter().cloned());
+        code[23] = I::Jmp { offset: -20 };
+        let (module, regions) = side_graph(&code);
+        let seed = near_wrap.map(|slot| (SLOTS.len() as u16 + slot.0, GEN_MAX - 1));
+        let prepare = || seeded_frame(module.clone(), &regions[0], end, seed.as_slice());
+        let (mut wire, _, wire_fields) = prepare();
+        let snapshot = |state: &InterpreterState, fields: [Value; 2]| {
+            SLOTS.map(|slot| {
+                let word = state.get_reg(slot).to_bits();
+                // Handles are meaningful only in their own allocation domain.
+                let field = fields.iter().position(|v| v.to_bits() == word);
+                let stamp = state
+                    .registers
+                    .get_generation_epoch(state.reg_base() + u32::from(slot.0));
+                (field, if field.is_none() { word } else { 0 }, stamp)
+            })
+        };
+        // Include a full piece even when its first guard will fail.
+        for limit in 0..=19 {
+            if limit > 0 && limit <= cap {
+                wire_step(&mut wire);
+            }
+            let n = limit.min(cap);
+            let expected = snapshot(&wire, wire_fields);
+            for linked in [true, false] {
+                let (mut s, mut p, fields) = prepare();
+                assert_eq!(p.blocks.at(1).unwrap().len, 12);
+                if !linked {
+                    p.blocks = Default::default();
+                }
+                let progress = run(&mut s, &p, limit).map(|r| (r.steps, r.next_pc));
+                assert_eq!(
+                    progress,
+                    (n != 0).then_some((n, wire.pc())),
+                    "limit {limit} cap {cap} linked {linked}"
+                );
+                assert_eq!(
+                    snapshot(&s, fields),
+                    expected,
+                    "limit {limit} cap {cap} linked {linked}"
+                );
+            }
+        }
     }
 }

@@ -71,7 +71,7 @@ pub(super) fn discover(state: &mut InterpreterState, id: FunctionId) {
             if region.region.instructions.len() > MAX_NODES - *nodes {
                 continue;
             }
-            let Some(plan) = Plan::lower(module, &region) else {
+            let Some(plan) = Plan::lower(module, region) else {
                 continue;
             };
             if plan.function != id || plan.steps.len() > MAX_NODES - *nodes {

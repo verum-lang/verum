@@ -66,13 +66,14 @@ fn wire(s: &mut InterpreterState, exit: u32, limit: usize) -> usize {
 #[test]
 fn nested_stores_and_drops_match_the_wire_at_every_prefix() {
     let (module, verified) = nested(0);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let exit = verified.exit_pcs[0];
+    let plan = Plan::lower(&module, verified).unwrap();
     let module = Arc::new(module);
     for limit in 0..=51 {
         let mut actual = enter(&module, &plan, 9);
         let mut expected = enter(&module, &plan, 9);
         let owner = actual.get_reg(OWNER).to_bits();
-        let n = wire(&mut expected, verified.exit_pcs[0], limit);
+        let n = wire(&mut expected, exit, limit);
         assert_eq!(n, limit.min(50));
         let result = run(&mut actual, &plan, limit);
         #[cfg(feature = "heap_census")]
@@ -112,7 +113,7 @@ fn nested_stores_and_drops_match_the_wire_at_every_prefix() {
 #[test]
 fn block_directory_skips_control_stores_and_refused_scalar_tails() {
     let (module, verified) = nested(0);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let plan = Plan::lower(&module, verified).unwrap();
     let module = Arc::new(module);
     // Start at the inner comparison. It falls through to the four steps
     // GetE, CloneTyped, LoadK, MulF and then to the uncommitted SetE.
@@ -171,7 +172,7 @@ fn block_directory_skips_control_stores_and_refused_scalar_tails() {
 #[test]
 fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
     let (module, verified) = nested(0);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let plan = Plan::lower(&module, verified).unwrap();
     let module = Arc::new(module);
     let mut s = enter(&module, &plan, 4);
     s.set_reg(Reg(0), Value::from_bool(false));
@@ -231,13 +232,14 @@ fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
 #[test]
 fn skipped_writes_preserve_the_original_wide_handle() {
     let (module, verified) = nested(0);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let exit = verified.exit_pcs[0];
+    let plan = Plan::lower(&module, verified).unwrap();
     let mut s = enter(&Arc::new(module), &plan, 7);
     let old = Value::from_i64(MAX_SMALL_INT + 1);
     s.set_reg(TEMP, old);
     s.set_reg(Reg(0), Value::from_i64(2));
     let p = run(&mut s, &plan, 80).unwrap();
-    assert_eq!((p.steps, p.next_pc), (2, verified.exit_pcs[0]));
+    assert_eq!((p.steps, p.next_pc), (2, exit));
     assert_eq!(s.get_reg(TEMP).to_bits(), old.to_bits());
     assert_eq!(
         s.registers.get_generation(s.reg_base() + u32::from(TEMP.0)),
@@ -249,7 +251,8 @@ fn skipped_writes_preserve_the_original_wide_handle() {
 fn drop_only_slot_is_checked_when_reached_after_a_store() {
     let extra = Reg(9);
     let (module, verified) = nested_drop(0, extra, false);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let exit = verified.exit_pcs[0];
+    let plan = Plan::lower(&module, verified).unwrap();
     assert!(plan.live.iter().all(|&(r, _)| r != extra.0));
     let module = Arc::new(module);
 
@@ -266,7 +269,7 @@ fn drop_only_slot_is_checked_when_reached_after_a_store() {
         }
         let p = run(&mut s, &plan, 10).unwrap();
         if skip {
-            assert_eq!((p.steps, p.next_pc), (2, verified.exit_pcs[0]));
+            assert_eq!((p.steps, p.next_pc), (2, exit));
             assert_eq!(elements(&s), [1.0f64.to_bits(); 2]);
         } else {
             assert_eq!((p.steps, p.next_pc), (9, plan.resume[9]));
@@ -345,7 +348,7 @@ fn sparse_publication_preserves_both_ends_of_each_bank_and_drains_retirements() 
 #[test]
 fn drop_uses_the_unpublished_clone_before_the_first_store() {
     let (module, verified) = nested_drop(0, TEMP, true);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let plan = Plan::lower(&module, verified).unwrap();
     let mut s = enter(&Arc::new(module), &plan, 4);
     // CloneTyped overwrites this Bool only in the private register window.
     s.set_reg(TEMP, Value::from_bool(true));
@@ -412,8 +415,10 @@ fn multiple_retirements_in_one_segment_stop_before_boxing_or_rollover() {
     let id = m.add_function(f);
     m.header.function_table_count = 1;
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
-    let verified = verify_osr_loop_regions(&m, id, &m.typed_facts);
-    let plan = Plan::lower(&m, &verified[0]).unwrap();
+    let mut loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let exit = loops[0].exit_pcs[0];
+    let plan = Plan::lower(&m, loops.pop().unwrap()).unwrap();
     assert!(plan.views.is_empty());
     let m = Arc::new(m);
     for (generation, expected_steps, drops) in [(7, 8, 2), (GEN_MAX - 1, 7, 1)] {
@@ -423,10 +428,7 @@ fn multiple_retirements_in_one_segment_stop_before_boxing_or_rollover() {
             s.set_reg(Reg(0), Value::from_i64(MIN_SMALL_INT / 2));
         }
         let slot = actual.reg_base() + u32::from(TEMP.0);
-        assert_eq!(
-            wire(&mut expected, verified[0].exit_pcs[0], expected_steps),
-            expected_steps
-        );
+        assert_eq!(wire(&mut expected, exit, expected_steps), expected_steps);
         let p = run(&mut actual, &plan, 100).unwrap();
         assert_eq!((p.steps, p.next_pc), (expected_steps, expected.pc()));
         assert_eq!(
@@ -472,10 +474,11 @@ fn around_drop<const B: usize, const A: usize>(
     let len = encode_instructions_with_fixup(&body, &mut module.bytecode);
     module.get_function_mut(id).unwrap().bytecode_length = len as u32;
     module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
-    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    let mut loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
     assert_eq!(loops.len(), 1);
-    let plan = Plan::lower(&module, &loops[0]).unwrap();
-    (Arc::new(module), plan, loops[0].exit_pcs[0])
+    let exit = loops[0].exit_pcs[0];
+    let plan = Plan::lower(&module, loops.pop().unwrap()).unwrap();
+    (Arc::new(module), plan, exit)
 }
 
 #[test]
@@ -584,7 +587,7 @@ fn cyclic_outputs_keep_retirements_on_destinations_at_every_prefix() {
 #[test]
 fn a_successful_drop_of_unit_never_licenses_a_float_clone() {
     let (module, verified) = nested(0);
-    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mut plan = Plan::lower(&module, verified).unwrap();
     let Op::DropTyped { src, ty } = plan.steps[9] else {
         panic!("missing retirement")
     };
@@ -659,13 +662,14 @@ fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
     let len = encode_instructions_with_fixup(&body, &mut module.bytecode);
     module.get_function_mut(id).unwrap().bytecode_length = len as u32;
     module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
-    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    let mut loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
     assert_eq!(loops.len(), 1);
-    let plan = Plan::lower(&module, &loops[0]).unwrap();
-    let module = Arc::new(module);
     let store_pc = loops[0].region.instructions[9].pc;
+    let after_store = loops[0].region.instructions[9].next_pc;
     assert_eq!(module.bytecode[store_pc as usize], Opcode::SetE as u8);
     let exit = loops[0].exit_pcs[0];
+    let plan = Plan::lower(&module, loops.pop().unwrap()).unwrap();
+    let module = Arc::new(module);
 
     for loan in [false, true] {
         let second = if loan {
@@ -726,7 +730,7 @@ fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
         // Resume just the refused operation with the now published operands.
         actual.set_pc(p.next_pc);
         assert_eq!(wire(&mut actual, exit, 1), 1);
-        assert_eq!(actual.pc(), loops[0].region.instructions[9].next_pc);
+        assert_eq!(actual.pc(), after_store);
         assert_eq!(elements(&actual), [(-0.0f64).to_bits(), 0.0f64.to_bits()]);
         assert_eq!(actual.registers.get_generation(base + u32::from(TEMP.0)), 9);
     }
@@ -735,7 +739,7 @@ fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
 #[test]
 fn parallel_outputs_and_reused_arithmetic_see_the_entry_versions() {
     let (module, verified) = nested(0);
-    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mut plan = Plan::lower(&module, verified).unwrap();
     let mov = |dst, src| Op::Mov {
         dst: Slot(dst),
         src: Slot(src),
@@ -785,7 +789,7 @@ fn parallel_outputs_and_reused_arithmetic_see_the_entry_versions() {
 #[test]
 fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
     let (module, verified) = nested(0);
-    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mut plan = Plan::lower(&module, verified).unwrap();
     let drop = plan
         .steps
         .iter()
@@ -830,7 +834,7 @@ fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
 #[test]
 fn guard_actions_preserve_scratch_and_replay_the_first_refused_step() {
     let (module, verified) = nested(0);
-    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mut plan = Plan::lower(&module, verified).unwrap();
     let Op::DropTyped { src, ty } = plan.steps[9] else {
         panic!("expected retirement")
     };
@@ -900,7 +904,8 @@ fn guard_actions_preserve_scratch_and_replay_the_first_refused_step() {
 #[test]
 fn deferred_words_restore_every_prefix_and_retirement_guard() {
     let (module, verified) = nested_drop(0, TEMP, true);
-    let plan = Plan::lower(&module, &verified).unwrap();
+    let exit = verified.exit_pcs[0];
+    let plan = Plan::lower(&module, verified).unwrap();
     let block = plan.blocks.at(4).unwrap();
     assert_eq!(block.deferred, 2);
     // The temporary ends this block as Unit. The literal must retain
@@ -922,7 +927,7 @@ fn deferred_words_restore_every_prefix_and_retirement_guard() {
                 state.set_reg(Reg(7), Value::from_f64(0.0));
             }
             let n = limit.min(cap);
-            assert_eq!(wire(&mut expected, verified.exit_pcs[0], n), n);
+            assert_eq!(wire(&mut expected, exit, n), n);
             let p = run(&mut actual, &plan, limit);
             #[cfg(feature = "heap_census")]
             if n == 50 {
@@ -1080,4 +1085,103 @@ fn separate_cycles_restore_the_same_word_across_backedges_and_budgets() {
         actual.set_pc(p.next_pc);
         compare_frame(&actual, &expected, n);
     }
+}
+
+#[test]
+fn caller_input_reopens_after_independent_stores_at_every_budget() {
+    use crate::{instruction::Instruction as I, types::TypeRef};
+    // The ordinary nested loop stores a float. Read a second float from
+    // a caller loan into the same destination before the existing Drop.
+    let input = Reg(9);
+    let (module, plan, exit) = around_drop(
+        [
+            I::GetE {
+                dst: Reg(5),
+                arr: input,
+                idx: Reg(4),
+            },
+            I::CloneTyped {
+                dst: Reg(7),
+                src: Reg(5),
+                type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            },
+            I::SetE {
+                arr: OWNER,
+                idx: Reg(4),
+                value: Reg(7),
+            },
+        ],
+        [],
+    );
+    assert!(
+        plan.views
+            .iter()
+            .any(|v| v.param_idx == input.0 && !v.writable)
+    );
+    let words = [2.25, -0.5].map(Value::from_f64);
+    // At the first saturated drop both stores are visible. A short source
+    // misses its second GetE after the next ordinary store has succeeded.
+    for (len, generation, cap) in [(2, 9, 62), (2, GEN_MAX, 12), (1, 9, 21)] {
+        let prepare = || {
+            let mut s = enter(&module, &plan, generation);
+            s.config.cbgr_enabled = true;
+            let owner = alloc_list_from_values(&mut s, &words[..len]).unwrap();
+            s.registers.set(0, OWNER, owner);
+            let slot = u32::from(OWNER.0);
+            s.set_reg(
+                input,
+                Value::cbgr_regref(slot, s.registers.get_generation(slot), false),
+            );
+            (s, owner)
+        };
+        for limit in 0..=63 {
+            let (mut actual, source) = prepare();
+            let (mut expected, _) = prepare();
+            let n = limit.min(cap);
+            assert_eq!(wire(&mut expected, exit, n), n);
+            let p = run(&mut actual, &plan, limit);
+            assert_eq!(
+                p.map(|p| (p.steps, p.next_pc)),
+                (n > 0).then_some((n, expected.pc()))
+            );
+            assert_eq!(elements(&actual), elements(&expected), "prefix {n}");
+            if n == 62 {
+                assert_eq!(elements(&actual), words.map(|w| w.to_bits()));
+            }
+            let alias = actual.registers.get(0, OWNER);
+            assert_eq!(alias.to_bits(), source.to_bits());
+            let loan = DirectList::borrow(&actual, alias).unwrap();
+            for (i, word) in words[..len].iter().enumerate() {
+                assert_eq!(loan.get(i as i64).unwrap().to_bits(), word.to_bits());
+            }
+            for slot in 0..actual.registers.top() as u32 {
+                assert_eq!(
+                    actual.registers.get_generation_epoch(slot),
+                    expected.registers.get_generation_epoch(slot)
+                );
+                if slot != u32::from(OWNER.0) && slot != actual.reg_base() + u32::from(OWNER.0) {
+                    assert_eq!(
+                        actual.registers.get_absolute(slot).to_bits(),
+                        expected.registers.get_absolute(slot).to_bits(),
+                        "slot {slot}, prefix {n}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The carrier differs from the direct destination, but aliases the
+    // same storage. Refuse before charging or committing the first store.
+    let mut s = enter(&module, &plan, 9);
+    s.config.cbgr_enabled = true;
+    let owner = s.get_reg(OWNER);
+    s.registers.set(0, OWNER, owner);
+    let slot = u32::from(OWNER.0);
+    s.set_reg(
+        input,
+        Value::cbgr_regref(slot, s.registers.get_generation(slot), false),
+    );
+    let before = elements(&s);
+    assert!(run(&mut s, &plan, 62).is_none());
+    assert_eq!(elements(&s), before);
 }

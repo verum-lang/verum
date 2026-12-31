@@ -129,9 +129,21 @@ pub(in super::super) fn nested_drop(
 }
 
 #[test]
+fn lowering_keeps_the_verified_live_and_view_buffers() {
+    let (module, verified) = nested(0);
+    assert!(!verified.live_in_scalars.is_empty());
+    assert!(!verified.region.view_params.is_empty());
+    let live = verified.live_in_scalars.as_ptr();
+    let views = verified.region.view_params.as_ptr();
+    let plan = Plan::lower(&module, verified).unwrap();
+    assert_eq!(plan.live.as_ptr(), live);
+    assert_eq!(plan.views.as_ptr(), views);
+}
+
+#[test]
 fn nested_branches_keep_wire_steps_and_direct_views() {
     let (m, verified) = nested(0);
-    let plan = Plan::lower(&m, &verified).unwrap();
+    let plan = Plan::lower(&m, verified.clone()).unwrap();
     assert_eq!(plan.steps.len(), 15);
     for (i, (step, wire)) in plan
         .steps
@@ -205,7 +217,7 @@ fn compact_steps_keep_immediate_and_cached_loads_distinct() {
     assert!(size_of::<Op>() + size_of::<u32>() <= 12);
     assert!(size_of::<Literal>() <= 16);
     let (m, verified) = nested(MIN_SMALL_INT);
-    let plan = Plan::lower(&m, &verified).unwrap();
+    let plan = Plan::lower(&m, verified).unwrap();
     assert_eq!(plan.literals.len(), 2);
     for (i, constant, bits) in [
         (2, None, Value::from_i64(MIN_SMALL_INT).to_bits()),
@@ -223,26 +235,26 @@ fn compact_steps_keep_immediate_and_cached_loads_distinct() {
 #[test]
 fn reject_wide_literal_without_allocating_its_box() {
     let (m, verified) = nested(MAX_SMALL_INT + 1);
-    assert!(Plan::lower(&m, &verified).is_none());
+    assert!(Plan::lower(&m, verified).is_none());
 }
 
 #[test]
 fn reject_unresolved_edges_changed_literals_and_view_permissions() {
     let (mut m, mut verified) = nested(0);
-    assert!(Plan::lower(&m, &verified).is_some());
+    assert!(Plan::lower(&m, verified.clone()).is_some());
     let branch = verified.region.instructions[3].branch_target.take();
-    assert!(Plan::lower(&m, &verified).is_none());
+    assert!(Plan::lower(&m, verified.clone()).is_none());
     // Truncation would redirect this edge to a valid target at the same PC.
     let (index, pc, back) = branch.unwrap();
     verified.region.instructions[3].branch_target =
         Some((index + usize::from(u16::MAX) + 1, pc, back));
-    assert!(Plan::lower(&m, &verified).is_none());
+    assert!(Plan::lower(&m, verified.clone()).is_none());
     verified.region.instructions[3].branch_target = branch;
     verified.region.view_params[0].writable = false;
-    assert!(Plan::lower(&m, &verified).is_none());
+    assert!(Plan::lower(&m, verified.clone()).is_none());
     verified.region.view_params[0].writable = true;
     m.constants[0] = Constant::Float(0.0);
-    assert!(Plan::lower(&m, &verified).is_none());
+    assert!(Plan::lower(&m, verified).is_none());
 }
 
 #[test]
@@ -256,7 +268,7 @@ fn drop_is_a_write_even_without_a_native_definition() {
             type_ref: TypeRef::Concrete(TypeId::UNIT),
         };
         assert!(!verified.written_regs.contains(&src.0));
-        let plan = Plan::lower(&m, &verified);
+        let plan = Plan::lower(&m, verified.clone());
         assert_eq!(plan.is_some(), admitted);
         if let Some(plan) = plan {
             assert_eq!(plan.steps[9].destination(), Some(src));
@@ -298,14 +310,17 @@ fn compact_reads_reject_pinned_and_out_of_frame_slots_before_narrowing() {
     let registers = verified.region.register_count;
     let owner = verified.region.view_params[0].param_idx;
     assert_eq!((registers, owner), (10, 2));
-    assert!(Plan::lower(&module, &verified).is_some());
+    assert!(Plan::lower(&module, verified.clone()).is_some());
 
     // Change just the named read. Keep the original relocated branch targets
     // and first establish a positive control for each instruction shape.
     let check = |step: usize, valid: u16, make: &dyn Fn(Reg) -> I| {
         let mut control = verified.clone();
         control.region.instructions[step].instr = make(Reg(valid));
-        assert!(Plan::lower(&module, &control).is_some(), "step {step}");
+        assert!(
+            Plan::lower(&module, control.clone()).is_some(),
+            "step {step}"
+        );
         for bad in [owner, registers, 256, 257, u16::MAX] {
             let mut changed = control.clone();
             let item = &mut changed.region.instructions[step];
@@ -321,9 +336,9 @@ fn compact_reads_reject_pinned_and_out_of_frame_slots_before_narrowing() {
                 kind[i] = K::Float;
             }
             assert!(
-                Plan::lower(&module, &changed).is_none(),
+                Plan::lower(&module, changed).is_none(),
                 "step {step} accepted r{bad} in {:?}",
-                changed.region.instructions[step].instr
+                make(Reg(bad))
             );
         }
     };
@@ -412,9 +427,9 @@ fn verified_wire_reads_keep_the_highest_scalar_slot() {
     f.bytecode_length = len as u32;
     f.register_count = 256;
     module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
-    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    let mut loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
     assert_eq!(loops.len(), 1);
-    let plan = Plan::lower(&module, &loops[0]).unwrap();
+    let plan = Plan::lower(&module, loops.pop().unwrap()).unwrap();
     assert!(matches!(
         plan.steps[1],
         Op::Branch {
@@ -449,7 +464,7 @@ fn verified_array_reads_prove_the_copy_but_still_charge_typed_work() {
 
     for early in [false, true] {
         let (module, verified) = nested_drop(0, Reg(6), early);
-        let plan = Plan::lower(&module, &verified).unwrap();
+        let plan = Plan::lower(&module, verified).unwrap();
         let block = plan.blocks.at(4).unwrap();
         assert!(block.work);
         assert_eq!(block.len, if early { 5 } else { 4 });

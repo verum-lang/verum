@@ -4,7 +4,7 @@ use super::super::{
     arith_helpers::inline_int_i64,
     cbgr_helpers,
     list_storage::{self, DirectList},
-    memory_collections::{DirectRecord, direct_record},
+    memory_collections::{DirectRecord, direct_record, index_receiver},
 };
 use crate::{
     instruction::Reg,
@@ -18,6 +18,13 @@ use crate::{
 };
 use verum_common::Maybe;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Direct,
+    Caller,
+    Field,
+}
+
 struct View {
     owner_bits: u64,
     backing: usize,
@@ -25,17 +32,12 @@ struct View {
     register: Reg,
     element: ArrayElemKind,
     writable: bool,
-    from_record: bool,
+    origin: Origin,
 }
 
-// Only used during admission. Never keep the physical borrow in the plan,
-// across a store or past publication of the private register image.
-fn record_input(
-    state: &InterpreterState,
-    receiver: Value,
-    type_id: TypeId,
-    field_count: u16,
-) -> Maybe<DirectRecord<'_>> {
+// A borrowed view may follow exactly one immutable reference to a live
+// older frame. Neither register can be a destination in this window.
+fn input_owner(state: &InterpreterState, receiver: Value) -> Maybe<Value> {
     let owner = if receiver.is_cbgr_regref() {
         let slot = receiver.cbgr_regref_abs();
         if !state.config.cbgr_enabled
@@ -67,11 +69,18 @@ fn record_input(
     } else {
         receiver
     };
-    // Passing another register reference to direct_record would follow
-    // a second hop which the ordinary GetF fast path does not perform.
-    if !owner.is_regular_ptr() {
-        return None;
-    }
+    owner.is_regular_ptr().then_some(owner)
+}
+
+// Only used during admission. Never keep the physical borrow in the plan,
+// across a store or past publication of the private register image.
+fn record_input(
+    state: &InterpreterState,
+    receiver: Value,
+    type_id: TypeId,
+    field_count: u16,
+) -> Maybe<DirectRecord<'_>> {
+    let owner = input_owner(state, receiver)?;
     let record = direct_record(state, owner)?;
     let descriptor = state.module.get_type(type_id)?;
     let ptr = owner.as_ptr::<u8>();
@@ -121,7 +130,7 @@ impl View {
         // header was borrowed. Check it before reading the previous value.
         if !state.cbgr_mutable_ptrs.is_empty()
             || !state.cbgr_ref_creation_epoch.is_empty()
-            || (self.from_record && !state.source_heap_slots.is_empty())
+            || (self.origin != Origin::Direct && !state.source_heap_slots.is_empty())
         {
             let offset = slot.checked_mul(size_of::<Value>())?;
             let address = self
@@ -130,7 +139,7 @@ impl View {
                 .checked_add(offset)?;
             if state.cbgr_mutable_ptrs.contains(&address)
                 || state.cbgr_ref_creation_epoch.contains_key(&address)
-                || (self.from_record && state.source_heap_slots.contains_key(&address))
+                || (self.origin != Origin::Direct && state.source_heap_slots.contains_key(&address))
             {
                 return None;
             }
@@ -139,10 +148,10 @@ impl View {
     }
 }
 
-// A field can hold a pointer to a descriptor whose extent or backing
+// An indirect input can name a descriptor whose extent or backing
 // metadata is stale. Check the managed descriptor before borrowing its
 // three words. DirectList separately checks the buffer and its capacity.
-fn check_field_list(state: &InterpreterState, owner: Value) -> Maybe<()> {
+fn check_indirect_list(state: &InterpreterState, owner: Value) -> Maybe<()> {
     if !owner.is_regular_ptr() {
         return None;
     }
@@ -170,7 +179,7 @@ fn check_field_list(state: &InterpreterState, owner: Value) -> Maybe<()> {
 pub(super) struct Arrays<'a> {
     state: &'a mut InterpreterState,
     views: [Maybe<View>; MAX_JIT_VIEWS],
-    projected: bool,
+    borrowed: bool,
 }
 
 pub(super) struct Segment<'a> {
@@ -189,7 +198,7 @@ impl<'a> Arrays<'a> {
             return Some(Self {
                 state,
                 views,
-                projected: false,
+                borrowed: false,
             });
         }
         let frame = state.call_stack.current()?;
@@ -213,14 +222,15 @@ impl<'a> Arrays<'a> {
         if projected && params.iter().any(|p| p.writable) {
             return None;
         }
+        let mut borrowed = projected;
         let mut used = 0;
-        let mut reserve = |address: usize| {
+        let mut reserve = |address: usize, indirect: bool| {
             let data = address.checked_add(OBJECT_HEADER_SIZE)?;
             if occupied[..used].contains(&address)
                 || state.source_heap_slots.contains_key(&address)
                 || state.cbgr_ref_creation_epoch.contains_key(&address)
                 || state.cbgr_ref_creation_epoch.contains_key(&data)
-                || (projected
+                || ((projected || indirect)
                     && (state.cbgr_mutable_ptrs.contains(&address)
                         || state.cbgr_mutable_ptrs.contains(&data)
                         || state.source_heap_slots.contains_key(&data)))
@@ -237,15 +247,28 @@ impl<'a> Arrays<'a> {
                 return None;
             }
             let register = Reg(param.param_idx);
-            let (owner, elem, from_record, fixed) = match param.kind {
-                ViewKind::DynamicArray { elem } => (state.get_reg(register), elem, false, None),
+            let (owner, elem, origin, fixed) = match param.kind {
+                ViewKind::DynamicArray { elem } => {
+                    let receiver = state.get_reg(register);
+                    if receiver.is_cbgr_regref() {
+                        if param.writable {
+                            return None;
+                        }
+                        let owner = input_owner(state, receiver)?;
+                        check_indirect_list(state, owner)?;
+                        borrowed = true;
+                        (owner, elem, Origin::Caller, None)
+                    } else {
+                        (receiver, elem, Origin::Direct, None)
+                    }
+                }
                 ViewKind::Record {
                     type_id,
                     field_count,
                 } => {
                     let record =
                         record_input(state, state.get_reg(register), type_id, field_count)?;
-                    reserve(record.address())?;
+                    reserve(record.address(), true)?;
                     records[index] = Some((register, type_id, record));
                     continue;
                 }
@@ -277,8 +300,8 @@ impl<'a> Arrays<'a> {
                         return None;
                     }
                     let word = record.field(slot)?;
-                    check_field_list(state, word)?;
-                    (word, elem, true, fixed_len)
+                    check_indirect_list(state, word)?;
+                    (word, elem, Origin::Field, fixed_len)
                 }
                 _ => return None,
             };
@@ -292,8 +315,19 @@ impl<'a> Arrays<'a> {
             {
                 return None;
             }
-            reserve(owner.as_ptr::<u8>().addr())?;
-            reserve(backing)?;
+            // Require the ordinary GetE resolver to agree on this direct List.
+            // Do this after validating both allocations so a forwarded slot
+            // or a Shared carrier never initiates an extra indirection here.
+            if origin == Origin::Caller
+                && index_receiver(state, state.get_reg(register))
+                    .ok()?
+                    .to_bits()
+                    != owner.to_bits()
+            {
+                return None;
+            }
+            reserve(owner.as_ptr::<u8>().addr(), origin != Origin::Direct)?;
+            reserve(backing, origin != Origin::Direct)?;
             views[index] = Some(View {
                 owner_bits: owner.to_bits(),
                 backing,
@@ -301,13 +335,13 @@ impl<'a> Arrays<'a> {
                 register,
                 element: elem,
                 writable: param.writable,
-                from_record,
+                origin,
             });
         }
         Some(Self {
             state,
             views,
-            projected,
+            borrowed,
         })
     }
 
@@ -329,10 +363,9 @@ impl<'a> Arrays<'a> {
     // element store can occur during this exclusive borrow.
     #[inline]
     pub(super) fn registers_mut(&mut self) -> &mut RegisterFile {
-        // No mutation is possible in a projected window. Revoke all its
-        // views before granting the first mutable register access, even if
-        // the publication itself happens to leave the receiver unchanged.
-        if self.projected {
+        // A publication can replace a reference or its target without
+        // changing a generation. No borrowed view survives that boundary.
+        if self.borrowed {
             self.views.fill_with(|| None);
         }
         &mut self.state.registers
@@ -347,7 +380,7 @@ impl<'a> Arrays<'a> {
         let Some(Some(target)) = self.views.get(usize::from(view)) else {
             return false;
         };
-        if self.projected || !target.writable || !target.accepts(value) {
+        if target.origin != Origin::Direct || !target.writable || !target.accepts(value) {
             return false;
         }
         let Some(index) = target.index(self.state, arr, idx) else {
@@ -373,14 +406,15 @@ impl Segment<'_> {
     #[inline]
     pub(super) fn field(&self, view: u8, obj: Reg) -> Maybe<Value> {
         let input = self.views.get(usize::from(view))?.as_ref()?;
-        (input.register == obj && input.from_record).then(|| Value::from_bits(input.owner_bits))
+        (input.register == obj && input.origin == Origin::Field)
+            .then(|| Value::from_bits(input.owner_bits))
     }
 
     #[inline]
     pub(super) fn get_field(&mut self, view: u8, owner: Value, idx: Value) -> Maybe<Value> {
         let slot = usize::from(view);
         let input = self.views.get(slot)?.as_ref()?;
-        if !input.from_record || input.owner_bits != owner.to_bits() {
+        if input.origin != Origin::Field || input.owner_bits != owner.to_bits() {
             return None;
         }
         self.read(slot, input.register, idx, Some(owner))
@@ -394,7 +428,7 @@ impl Segment<'_> {
     #[inline]
     fn read(&mut self, slot: usize, arr: Reg, idx: Value, projected: Maybe<Value>) -> Maybe<Value> {
         let input = self.views.get(slot)?.as_ref()?;
-        if input.from_record != projected.is_some() {
+        if (input.origin == Origin::Field) != projected.is_some() {
             return None;
         }
         let index = input.index(self.state, arr, idx)?;
@@ -402,7 +436,19 @@ impl Segment<'_> {
         // owner word nor a backing key serves as a pointer to dereference.
         let loan = &mut self.lists[slot];
         if loan.is_none() {
-            let owner = projected.unwrap_or_else(|| self.state.get_reg(arr));
+            let owner = match input.origin {
+                Origin::Direct => self.state.get_reg(arr),
+                Origin::Field => projected?,
+                Origin::Caller => {
+                    // No frame change or register publication can intervene.
+                    // Reborrow from the caller after each disjoint SetE.
+                    let receiver = self.state.get_reg(arr);
+                    if !receiver.is_cbgr_regref() {
+                        return None;
+                    }
+                    input_owner(self.state, receiver)?
+                }
+            };
             if owner.to_bits() != input.owner_bits {
                 return None;
             }

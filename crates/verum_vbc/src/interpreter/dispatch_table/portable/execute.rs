@@ -202,6 +202,47 @@ impl Window {
         }
     }
 
+    // An ordinary prefix commits a successful value to its slot. A whole
+    // piece writes only to scratch until all actions and retirements pass.
+    // Guards never call the sink. Failures leave the current result unpaid.
+    #[inline(always)]
+    fn apply_action(
+        &mut self,
+        state: &InterpreterState,
+        views: &mut arrays::Segment<'_>,
+        plan: &Plan,
+        action: &blocks::Action,
+        commit: impl FnOnce(&mut Self, Value),
+    ) -> Maybe<()> {
+        let a = || self.words[action.a.index()];
+        let b = || self.words[action.b.index()];
+        let word = match action.kind {
+            ActionKind::BinaryI(op) => binary_int(op, a(), b())?,
+            ActionKind::BinaryF(op) => binary_float(op, a(), b())?,
+            ActionKind::AbsF => abs_float(a())?,
+            ActionKind::CmpF(op) => compare_float(op, a(), b())?,
+            ActionKind::UnaryI(op) => unary_int(op, a())?,
+            ActionKind::CmpI(op) => Value::from_bool(compare(op, a(), b())?),
+            ActionKind::GetE { view, owner } => views.get(view, Reg(u16::from(owner)), a())?,
+            ActionKind::Project { view, owner } => views.field(view, Reg(u16::from(owner)))?,
+            ActionKind::ReadProjected(view) => views.get_field(view, a(), b())?,
+            ActionKind::CheckLiteral(id) => {
+                return checked_literal(state, plan, u16::from(id)).map(|_| ());
+            }
+            ActionKind::CheckClone(ty) => {
+                return fits(a(), ty.id()).then_some(());
+            }
+            ActionKind::CheckDropEntry { src, ty } => {
+                return accepts_drop(self.before_drop(state, src), ty).then_some(());
+            }
+            ActionKind::CheckDropValue(ty) => {
+                return accepts_drop(a(), ty).then_some(());
+            }
+        };
+        commit(self, word);
+        Some(())
+    }
+
     // The checked graph owns the block boundaries. All actions are pure or
     // read through the current segment. A failure dirties only scratch, so
     // ordinary execution can locate the exact failing PC without undoing a
@@ -219,38 +260,11 @@ impl Window {
             return None;
         }
         debug_assert!(index + block.len <= plan.steps.len());
+
         for action in block.actions {
-            let ip = usize::from(action.ip);
-            let a = || self.words[action.a.index()];
-            let b = || self.words[action.b.index()];
-            let word = match action.kind {
-                ActionKind::BinaryI(op) => binary_int(op, a(), b())?,
-                ActionKind::BinaryF(op) => binary_float(op, a(), b())?,
-                ActionKind::AbsF => abs_float(a())?,
-                ActionKind::CmpF(op) => compare_float(op, a(), b())?,
-                ActionKind::UnaryI(op) => unary_int(op, a())?,
-                ActionKind::CmpI(op) => Value::from_bool(compare(op, a(), b())?),
-                ActionKind::GetE { view, owner } => views.get(view, Reg(u16::from(owner)), a())?,
-                ActionKind::Project { view, owner } => views.field(view, Reg(u16::from(owner)))?,
-                ActionKind::ReadProjected(view) => views.get_field(view, a(), b())?,
-                ActionKind::CheckLiteral(id) => {
-                    checked_literal(state, plan, u16::from(id))?;
-                    continue;
-                }
-                ActionKind::CheckClone(ty) => {
-                    fits(a(), ty.id()).then_some(())?;
-                    continue;
-                }
-                ActionKind::CheckDropEntry { src, ty } => {
-                    accepts_drop(self.before_drop(state, src), ty).then_some(())?;
-                    continue;
-                }
-                ActionKind::CheckDropValue(ty) => {
-                    accepts_drop(a(), ty).then_some(())?;
-                    continue;
-                }
-            };
-            self.words[blocks::RESULTS + ip] = word;
+            self.apply_action(state, views, plan, action, |window, word| {
+                window.words[blocks::RESULTS + usize::from(action.ip)] = word;
+            })?;
         }
 
         // Complete every guard before changing any live slot or retirement.
@@ -400,16 +414,6 @@ impl Window {
                     Op::Load { dst, literal } => {
                         self.write(dst, checked_literal(state, plan, literal)?);
                     }
-                    Op::BinaryI { op, dst, a, b } => {
-                        self.write(dst, binary_int(op, self.read(a), self.read(b))?);
-                    }
-                    Op::UnaryI { op, dst, src } => {
-                        self.write(dst, unary_int(op, self.read(src))?);
-                    }
-                    Op::AbsF { dst, src } => self.write(dst, abs_float(self.read(src))?),
-                    Op::CmpF { op, dst, a, b } => {
-                        self.write(dst, compare_float(op, self.read(a), self.read(b))?);
-                    }
                     Op::SqrtF64 { dst, src } => {
                         // Leave NaN payloads and invalid roots to the wire handler.
                         // Both signs of zero pass. No fallible step follows the
@@ -423,34 +427,6 @@ impl Window {
                         let result = float_arith::unary(UnaryFloatOp::Sqrt, input);
                         self.write(dst, Value::from_f64(result));
                     }
-                    Op::BinaryF { op, dst, a, b } => {
-                        self.write(dst, binary_float(op, self.read(a), self.read(b))?);
-                    }
-                    Op::CmpI { op, dst, a, b } => {
-                        self.write(
-                            dst,
-                            Value::from_bool(compare(op, self.read(a), self.read(b))?),
-                        );
-                    }
-                    Op::Project { dst, obj, view } => {
-                        self.write(dst, views.field(view, obj)?);
-                    }
-                    Op::ReadProjected {
-                        dst,
-                        arr,
-                        idx,
-                        view,
-                    } => {
-                        self.write(dst, views.get_field(view, self.read(arr), self.read(idx))?);
-                    }
-                    Op::GetE {
-                        dst,
-                        arr,
-                        idx,
-                        view,
-                    } => {
-                        self.write(dst, views.get(view, arr, self.read(idx))?);
-                    }
                     Op::CloneTyped { dst, src, ty } => {
                         // Only statically proven identity operations reach
                         // the IR. Preserve the ordinary one-node work charge.
@@ -459,6 +435,12 @@ impl Window {
                             return None;
                         }
                         self.write(dst, word);
+                    }
+                    _ => {
+                        let (dst, action) = op.bind_result(0, blocks::Source::entry)?;
+                        self.apply_action(state, &mut views, plan, &action, |window, word| {
+                            window.write(dst, word)
+                        })?;
                     }
                 }
                 #[cfg(feature = "heap_census")]

@@ -178,7 +178,7 @@ pub(super) enum Op {
 impl Plan {
     /// Consume only the verifier's result for this image. The cache owner
     /// invalidates it with the image, even when bytecode digests coincide.
-    pub(super) fn lower(module: &VbcModule, input: &VerifiedOsrLoop) -> Maybe<Self> {
+    pub(super) fn lower(module: &VbcModule, input: VerifiedOsrLoop) -> Maybe<Self> {
         let region = &input.region;
         let function = region.func_id;
         let f = module.get_function(function)?;
@@ -298,7 +298,7 @@ impl Plan {
                 {
                     return None;
                 }
-                Op::lower(module, input, item, &mut literals, slot)?
+                Op::lower(module, &input, item, &mut literals, slot)?
             } else {
                 if !item.deopt_to_tier0
                     || !matches!(item.instr, I::Nop)
@@ -324,8 +324,8 @@ impl Plan {
             steps: steps.into_boxed_slice(),
             resume: resume.into_boxed_slice(),
             literals: literals.into_boxed_slice(),
-            live: input.live_in_scalars.clone(),
-            views: region.view_params.clone(),
+            live: input.live_in_scalars,
+            views: input.region.view_params,
         })
     }
 }

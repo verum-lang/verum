@@ -827,3 +827,75 @@ fn wrapped_slot_epoch_cannot_reauthorize_an_old_record_loan() {
     state.set_reg(OWNER, root);
     assert!(Arrays::borrow(state, &params).is_some());
 }
+
+#[test]
+fn only_one_live_immutable_caller_hop_can_feed_an_indexed_read() {
+    let mut vm = frame(&[Value::from_i64(5), Value::from_i64(8)]);
+    let other = vm.alloc_list(&[Value::from_i64(21)]).unwrap();
+    let state = &mut vm.state;
+    let list = state.get_reg(OWNER);
+    let generation = state.registers.get_generation(0);
+    let receiver = Value::cbgr_regref(0, generation, false);
+    let params = [param(ArrayElemKind::Int, false)];
+    state.set_reg(INDEX, receiver);
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 6, 0, OUT)
+        .unwrap();
+    state.registers.push_frame(6);
+    state.registers.prepare_entry();
+    state.set_reg(VALUE, list);
+    let local = state.reg_base() + u32::from(VALUE.0);
+    for bad in [
+        Value::cbgr_regref(0, generation, true),
+        Value::cbgr_regref(0, crate::interpreter::registers::GEN_NO_CHECK, false),
+        Value::cbgr_regref(1, state.registers.get_generation(1), false),
+        Value::cbgr_regref(local, state.registers.get_generation(local), false),
+    ] {
+        state.set_reg(OWNER, bad);
+        assert!(Arrays::borrow(state, &params).is_none());
+    }
+    state.set_reg(OWNER, receiver);
+    assert!(Arrays::borrow(state, &[param(ArrayElemKind::Int, true)]).is_none());
+    state.config.cbgr_enabled = false;
+    assert!(Arrays::borrow(state, &params).is_none());
+    state.config.cbgr_enabled = true;
+    let (_, backing) = DirectList::borrow_frame_input(state, list, None).unwrap();
+    let second = backing + OBJECT_HEADER_SIZE + size_of::<Value>();
+    state.cbgr_mutable_ptrs.insert(second);
+    let second_index = Value::from_i64(1);
+    let first_index = Value::from_i64(0);
+    let mut arrays = Arrays::borrow(state, &params).unwrap();
+    assert_eq!(
+        arrays
+            .segment()
+            .1
+            .get(0, OWNER, first_index)
+            .unwrap()
+            .try_as_i64(),
+        Some(5)
+    );
+    assert!(arrays.segment().1.get(0, OWNER, second_index).is_none());
+    assert!(!arrays.store_word(0, OWNER, first_index, second_index));
+    state.cbgr_mutable_ptrs.remove(&second);
+    assert_eq!(read(state, 1).unwrap().try_as_i64(), Some(8));
+    let mut arrays = Arrays::borrow(state, &params).unwrap();
+    assert_eq!(
+        arrays
+            .segment()
+            .1
+            .get(0, OWNER, second_index)
+            .unwrap()
+            .try_as_i64(),
+        Some(8)
+    );
+    arrays.registers_mut().set(0, OWNER, other);
+    assert!(arrays.segment().1.get(0, OWNER, first_index).is_none());
+    assert_eq!(read(state, 0).unwrap().try_as_i64(), Some(21));
+    state.registers.bump_generation(0);
+    assert!(Arrays::borrow(state, &params).is_none());
+    assert!(matches!(
+        read(state, 0),
+        Err(InterpreterError::CbgrPanic { .. })
+    ));
+}
