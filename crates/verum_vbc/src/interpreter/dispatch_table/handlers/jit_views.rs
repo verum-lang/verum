@@ -41,7 +41,7 @@ fn resolve_live_fixed_array_object(
         return None;
     }
     let owner = value.as_ptr::<heap::ObjectHeader>();
-    if owner.is_null() || !state.heap.contains(owner) {
+    if owner.is_null() {
         return None;
     }
     if state.heap.projection_len(value).ok()?.is_some() {
@@ -50,7 +50,17 @@ fn resolve_live_fixed_array_object(
     let required_bytes = usize::try_from(expected_len)
         .ok()?
         .checked_mul(std::mem::size_of::<Value>())?;
-    // SAFETY: exact heap membership verified above.
+    // Single heap-directory probe proves both exact live membership and physical payload size.
+    let bv = state
+        .heap
+        .backing_view_for(owner.cast::<u8>(), required_bytes);
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.payload_size != Some(required_bytes)
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    // SAFETY: exact live heap membership verified by `bv.owner == Some(owner)`.
     let header = unsafe { &*owner };
     if header.type_id != TypeId::ARRAY
         || !header.is_valid()
@@ -63,13 +73,6 @@ fn resolve_live_fixed_array_object(
         return None;
     }
     if writable && (header.capabilities & Capabilities::WRITE) == 0 {
-        return None;
-    }
-    let bv = state.heap.backing_view(owner.cast::<u8>());
-    if bv.owner != Some(owner.cast::<u8>())
-        || bv.payload_size != Some(required_bytes)
-        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
-    {
         return None;
     }
     if writable
@@ -127,11 +130,21 @@ fn resolve_live_record_view(
         return None;
     }
     let owner = place.value.as_ptr::<heap::ObjectHeader>();
-    if owner.is_null() || !state.heap.contains(owner) {
+    if owner.is_null() {
         return None;
     }
     let required_bytes = usize::from(field_count).checked_mul(std::mem::size_of::<Value>())?;
-    // SAFETY: exact heap membership verified above.
+    // Single heap-directory probe proves both exact live membership and physical payload size.
+    let bv = state
+        .heap
+        .backing_view_for(owner.cast::<u8>(), required_bytes);
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.payload_size != Some(required_bytes)
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    // SAFETY: exact live heap membership verified by `bv.owner == Some(owner)`.
     let header = unsafe { &*owner };
     if header.type_id != expected_type
         || !header.is_valid()
@@ -144,13 +157,6 @@ fn resolve_live_record_view(
         return None;
     }
     if writable && (header.capabilities & Capabilities::WRITE) == 0 {
-        return None;
-    }
-    let bv = state.heap.backing_view(owner.cast::<u8>());
-    if bv.owner != Some(owner.cast::<u8>())
-        || bv.payload_size != Some(required_bytes)
-        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
-    {
         return None;
     }
     if writable
@@ -185,34 +191,34 @@ fn resolve_live_dynamic_array_view(
         return None;
     }
     let owner = value.as_ptr::<heap::ObjectHeader>();
-    if owner.is_null() || !state.heap.contains(owner) {
+    if owner.is_null() {
         return None;
     }
     if state.heap.projection_len(value).ok()?.is_some() {
         return None;
     }
-    // SAFETY: exact heap membership verified above.
+    let bv = state.heap.backing_view(owner.cast::<u8>());
+    if bv.owner != Some(owner.cast::<u8>())
+        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
+    {
+        return None;
+    }
+    // SAFETY: exact live heap membership verified by `bv.owner == Some(owner)`.
     let header = unsafe { &*owner };
     let slot_bytes = std::mem::size_of::<Value>();
+    let payload_bytes = header.size as usize;
     if header.type_id != TypeId::ARRAY
         || !header.is_valid()
         || header
             .flags
             .intersects(heap::ObjectFlags::VARIANT | heap::ObjectFlags::FREED)
-        || (header.size as usize) % slot_bytes != 0
+        || payload_bytes % slot_bytes != 0
+        || bv.payload_size != Some(payload_bytes)
         || (header.capabilities & Capabilities::READ) == 0
     {
         return None;
     }
     if writable && (header.capabilities & Capabilities::WRITE) == 0 {
-        return None;
-    }
-    let payload_bytes = header.size as usize;
-    let bv = state.heap.backing_view(owner.cast::<u8>());
-    if bv.owner != Some(owner.cast::<u8>())
-        || bv.payload_size != Some(payload_bytes)
-        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
-    {
         return None;
     }
     if writable
@@ -227,9 +233,22 @@ fn resolve_live_dynamic_array_view(
 /// Populate `out_views[0..view_params.len()]` with live CBGR-validated base
 /// pointers and element counts. Parent `Record` views always precede derived
 /// `RecordFieldArray` entries in `view_params`.
+#[inline]
 pub(crate) fn resolve_live_view_table(
     state: &InterpreterState,
     reg_base: u32,
+    view_params: &[VerifiedArrayViewParam],
+    out_views: &mut [JitArrayView],
+) -> bool {
+    resolve_live_view_table_at(state, reg_base, 0, view_params, out_views)
+}
+
+/// Same as [`resolve_live_view_table`], reading direct view arguments starting
+/// at `Reg(param_offset + vp.param_idx)` in the caller's register window (T6607).
+pub(crate) fn resolve_live_view_table_at(
+    state: &InterpreterState,
+    reg_base: u32,
+    param_offset: u16,
     view_params: &[VerifiedArrayViewParam],
     out_views: &mut [JitArrayView],
 ) -> bool {
@@ -240,22 +259,30 @@ pub(crate) fn resolve_live_view_table(
         }
         let resolved = match vp.kind {
             ViewKind::List { .. } => {
-                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                let val = state
+                    .registers
+                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
                 list_storage::resolve_live_list_view(state, val, vp.writable)
             }
             ViewKind::FixedArray { length, .. } => {
-                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                let val = state
+                    .registers
+                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
                 resolve_live_fixed_array_view(state, val, length, vp.writable)
             }
             ViewKind::DynamicArray { .. } => {
-                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                let val = state
+                    .registers
+                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
                 resolve_live_dynamic_array_view(state, val, vp.writable)
             }
             ViewKind::Record {
                 type_id,
                 field_count,
             } => {
-                let val = state.registers.get(reg_base, Reg(vp.param_idx));
+                let val = state
+                    .registers
+                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
                 resolve_live_record_view(state, val, type_id, field_count, vp.writable)
             }
             ViewKind::RecordFieldArray {

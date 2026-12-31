@@ -1029,6 +1029,129 @@ fn box_return_value(raw: i64, entry: &CompiledEntry) -> InterpreterResult<Value>
     }
 }
 
+/// Attempt zero-frame direct native invocation of a verified pure-scalar or
+/// read-only-view callee directly from `calls::enter_body` (T6607).
+///
+/// The caller has already verified unmetered/non-suspending/non-tracing/
+/// convention preconditions and passes `caller_base` and remaining register
+/// capacity `max_reg_room`. Any guard miss or non-`Returned` native exit
+/// leaves `state` unmodified and returns `Ok(false)` for lossless fallback.
+#[inline]
+pub(crate) fn try_execute_direct_call(
+    state: &mut InterpreterState,
+    caller_base: u32,
+    func_id: FunctionId,
+    args: crate::instruction::RegRange,
+    dst: Reg,
+    max_reg_room: usize,
+) -> InterpreterResult<bool> {
+    let Some(mut cache) = state.baseline_jit.take() else {
+        return Ok(false);
+    };
+
+    let ran = (|| -> Option<(Value, u64)> {
+        cache.select_metering(false);
+        let entry = cache.get_or_compile(&state.module, func_id)?;
+        if entry.has_deopt_ops
+            || entry.param_reps().len() != usize::from(args.count)
+            || entry.view_params().iter().any(|vp| vp.writable)
+            || !state
+                .call_stack
+                .can_push_frames(1 + usize::from(entry.nested_frames))
+            || usize::from(entry.register_count()) > max_reg_room
+        {
+            return None;
+        }
+
+        let param_reps = entry.param_reps();
+        let view_params = entry.view_params();
+        let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
+        if !view_params.is_empty()
+            && !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table_at(
+                state,
+                caller_base,
+                args.start.0,
+                view_params,
+                &mut stack_views,
+            )
+        {
+            return None;
+        }
+        let active_views = &stack_views[..view_params.len()];
+        let is_view_param = |p_idx: usize| -> bool {
+            view_params.iter().any(|vp| {
+                !matches!(vp.kind, verify::ViewKind::RecordFieldArray { .. })
+                    && usize::from(vp.param_idx) == p_idx
+            })
+        };
+
+        const DIRECT_FUEL: u64 = 10_000_000;
+        let mut retired = 0u64;
+        let mut run = |unboxed: &[i64]| {
+            execute_native_entry(
+                entry.entry_ptr,
+                param_reps.len(),
+                entry.register_count,
+                unboxed,
+                active_views,
+                DIRECT_FUEL,
+                &mut retired,
+            )
+        };
+        let exit = if param_reps.len() <= STACK_ARG_WINDOW {
+            let mut stack_args = [0i64; STACK_ARG_WINDOW];
+            for (idx, &rep) in param_reps.iter().enumerate() {
+                if is_view_param(idx) {
+                    stack_args[idx] = 0;
+                    continue;
+                }
+                let val = state
+                    .registers
+                    .get(caller_base, Reg(args.start.0.saturating_add(idx as u16)));
+                stack_args[idx] = unbox_arg(val, rep)?;
+            }
+            run(&stack_args[..param_reps.len()]).ok()?
+        } else {
+            let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
+            for (idx, &rep) in param_reps.iter().enumerate() {
+                if is_view_param(idx) {
+                    heap_args.push(0);
+                    continue;
+                }
+                let val = state
+                    .registers
+                    .get(caller_base, Reg(args.start.0.saturating_add(idx as u16)));
+                heap_args.push(unbox_arg(val, rep)?);
+            }
+            run(heap_args.as_slice()).ok()?
+        };
+
+        match exit {
+            NativeExit::Returned {
+                value,
+                remaining_fuel,
+            } => {
+                let boxed = box_return_value(value, entry).ok()?;
+                Some((boxed, DIRECT_FUEL.saturating_sub(remaining_fuel)))
+            }
+            NativeExit::DeoptToTier0 { .. }
+            | NativeExit::FuelExhausted { .. }
+            | NativeExit::DivisionByZero { .. } => None,
+        }
+    })();
+
+    if let Some((boxed, consumed)) = ran {
+        cache.exits.returned = cache.exits.returned.saturating_add(1);
+        state.baseline_jit = Some(cache);
+        state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+        state.set_reg(dst, boxed);
+        return Ok(true);
+    }
+
+    state.baseline_jit = Some(cache);
+    Ok(false)
+}
+
 /// Attempt to execute the freshly validated top frame `(func_id, pc == 0)` via
 /// the Verum-owned baseline JIT, materializing registers/PC back onto the live
 /// [`InterpreterState`] losslessly on any deopt exit.

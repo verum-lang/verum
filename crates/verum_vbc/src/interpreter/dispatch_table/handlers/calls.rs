@@ -640,10 +640,82 @@ fn resolve_call(
     Ok(result)
 }
 
+#[inline]
+fn try_direct_native_call(
+    state: &mut InterpreterState,
+    body: Body,
+) -> InterpreterResult<bool> {
+    use crate::interpreter::env_flags::{self, Flag};
+
+    if state.baseline_jit.is_none()
+        || state.task_may_suspend
+        || state.config.max_instructions != 0
+        || state.config.timeout_ms != 0
+        || state.config.cancel_flag.is_some()
+        || state.config.count_instructions
+        || state.grad_recording
+        || state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+        || state.pending_deref_receiver.is_some()
+        || state.pending_call_witness.is_some()
+        || state.method_profile.is_some()
+        || env_flags::dispatch_trace_mask() != 0
+        || env_flags::is_set(Flag::TrapSelfref)
+        || env_flags::is_set(Flag::TraceCalls)
+    {
+        return Ok(false);
+    }
+    let depth = state.call_stack.depth();
+    if state.transient.local_lists.check_direct_frame(depth)
+        || !state
+            .transient
+            .local_lists
+            .permits_direct_return(depth, None)
+    {
+        return Ok(false);
+    }
+    let Some(caller) = state.call_stack.current() else {
+        return Ok(false);
+    };
+    if !caller.parameter_convention_checked
+        || caller.operand_end != u32::MAX
+        || body.dst.0 >= caller.reg_count
+        || (body.args.count != 0
+            && u32::from(body.args.start.0) + u32::from(body.args.count)
+                > u32::from(caller.reg_count))
+    {
+        return Ok(false);
+    }
+    let caller_base = caller.reg_base;
+    let caller_fn = caller.function;
+    if !super::super::conventions::check_direct_call_convention(
+        state,
+        caller_fn,
+        body.target,
+        caller_base,
+        body.args,
+    ) {
+        return Ok(false);
+    }
+    let max_reg_room = crate::interpreter::registers::MAX_SIZE.saturating_sub(state.registers.top());
+    crate::jit::try_execute_direct_call(
+        state,
+        caller_base,
+        body.target,
+        body.args,
+        body.dst,
+        max_reg_room,
+    )
+}
+
 /// A prepared terminal edge can read caller arguments directly. Other
 /// calls push an unchecked frame and validate at the first instruction.
 #[inline]
 fn enter_body(state: &mut InterpreterState, body: Body) -> InterpreterResult<DispatchResult> {
+    if try_direct_native_call(state, body)? {
+        return Ok(DispatchResult::Continue);
+    }
     if super::scalar_leaf::selected_call(state, body.target, None, body.args, body.dst) {
         return Ok(DispatchResult::Continue);
     }

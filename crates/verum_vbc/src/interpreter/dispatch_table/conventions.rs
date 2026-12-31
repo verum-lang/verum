@@ -297,6 +297,34 @@ pub(super) fn validate_frame_parameter_convention(
     Ok(())
 }
 
+/// Validate a zero-frame direct native call's parameter convention against the
+/// caller's contiguous argument slice without pushing a child `CallFrame` (T6607).
+/// Returns `false` (falling back to normal frame push) on any convention error or
+/// packed-element reference requiring `validate_frame_references` granting.
+#[inline]
+pub(super) fn check_direct_call_convention(
+    state: &mut InterpreterState,
+    caller: FunctionId,
+    callee: FunctionId,
+    caller_base: u32,
+    args: crate::instruction::RegRange,
+) -> bool {
+    let Ok(plan) = state.conventions.validate(&state.module, Some(caller), callee) else {
+        return false;
+    };
+    if plan.references != 0 {
+        for k in 0..u16::from(args.count) {
+            let arg = state
+                .registers
+                .get(caller_base, Reg(args.start.0.saturating_add(k)));
+            if arg.projection_id().is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Keep the frame-entry path for value-only calls independent of the
 // reference iterator, boxed tails and per-invocation CBGR checks.
 #[inline(never)]
