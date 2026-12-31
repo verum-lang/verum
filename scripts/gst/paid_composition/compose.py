@@ -45,8 +45,8 @@ def obj(data):
     return value
 
 
-def wire(x):
-    return json.dumps(x, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+def wire(x, *, sort_keys=True):
+    return json.dumps(x, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys).encode()
 
 
 def exact(x, expected, reason):
@@ -96,6 +96,55 @@ def invoke(binary, args, stdin=b""):
     else:
         require(result.get("outcome") in (None, "frozen", "matched"), "worker_contract")
     return result
+
+
+def source_closure(source):
+    events = source["events"]
+    require(type(events) is list, "journal_scope")
+    require(len(events) <= 4096, "resource_exhausted")
+    if source["closed_pin"] is None:
+        return  # The native replay reports an explicitly open journal.
+
+    # Use the redelivery profile's Event field order, independent of the
+    # transport order in JX. Only compare to the registrar's supplied close.
+    names = ("sequence", "key", "kind", "value", "exec", "destination")
+    ordered = []
+    for event in events:
+        require(type(event) is dict and set(names[:4]) <= event.keys() <= set(names),
+                "fields")
+        ordered.append({name: event[name] for name in names if name in event})
+    payload = wire([source["root"], "closed", ordered], sort_keys=False)
+    require(len(payload) <= LIMIT, "resource_exhausted")
+    require(sha(payload) == pin(source["closed_pin"]), "close_mismatch")
+
+
+def bind_journals(ledger, source, prior, slots, keys, observations):
+    # Join the two independently approved inventories before reading E.
+    # Neither a matching row count nor repeated, equal replies identify a slot.
+    fields(ledger, "profile", "checker", "prior_blake3", "run", "closed_at", "rows")
+    fields(source, "profile", "checker", "root", "prior_blake3", "receiver_sha256",
+           "closed_pin", "receipts", "submitted", "events")
+    exact(ledger["run"], prior["run"], "run_mismatch")
+    n = len(slots)
+    require(all(type(items) is list and len(items) == n for items in
+                (ledger["rows"], source["receipts"], source["submitted"])), "journal_scope")
+    if ledger["closed_at"] is not None:
+        exact(ledger["closed_at"], 5*n, "journal_horizon")
+    for i, expected in enumerate(observations):
+        row, receipt = ledger["rows"][i], source["receipts"][i]
+        suffix, attempt = row["suffix"], prior["attempts"][i]
+        exact(dict(key=row["key"], commit=row["id"], rule=suffix["rule"],
+                   frame=suffix["frame"]), expected, "observation_approval")
+        exact([row["read_at"], row["committed_at"]], [5*i+3, 5*i+5], "journal_horizon")
+        exact(suffix["context"], attempt["context"], "context_mismatch")
+        exact([row["cost"], receipt["charged"]], [attempt["cost"]]*2, "cost_mismatch")
+        submitted = source["submitted"][i]
+        require(receipt["ticket"] == slots[i]["ticket"] and
+                receipt["key"] == submitted["key"] == submitted["execution"]["key"] ==
+                submitted["tap"]["key"] == keys[i], "source_slot_mismatch")
+        require(receipt["observed"] == [pin(suffix["observed_sha256"])] and
+                receipt["sourcePin"] == pin(suffix["source_pin_sha256"]), "receipt_mismatch")
+    source_closure(source)
 
 
 def replay(tmp, report):
@@ -180,10 +229,7 @@ def replay(tmp, report):
     source = obj(jx.read_bytes())
     require(source["root"] == root and source["receiver_sha256"] == after["receiver"]["sha256"],
             "receiver_approval")
-    require(len(ledger["rows"]) == n, "journal_scope")
-    for expected, row in zip(observations, ledger["rows"]):
-        exact(dict(key=row["key"], commit=row["id"], rule=row["suffix"]["rule"],
-                   frame=row["suffix"]["frame"]), expected, "observation_approval")
+    bind_journals(ledger, source, prior, slots, keys, observations)
     if mode == "approve":
         return "approved"
 
@@ -198,8 +244,8 @@ def replay(tmp, report):
     report["stage"] = "replay"
     apin, xpin = after["attempts"]["blake3"], after["redelivery"]["blake3"]
     ra = invoke(a, ["--replay", *args_a, ja, apin], evidence)
-    rx = invoke(x, ["--replay", *args_x, jx, xpin], evidence)
     report["attempts"] = ra
+    rx = invoke(x, ["--replay", *args_x, jx, xpin], evidence)
     report["redelivery"] = rx
     require(ra["outcome"] == "matched" and rx["outcome"] == "matched", "component_unknown")
     report["stage"] = "composition"

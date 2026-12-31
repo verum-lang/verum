@@ -1,0 +1,115 @@
+// Independent journal approvals over the existing serial fixture. No GST
+// checkout, build, network access or modifications to the fixture are needed.
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+
+const [attempts, exposure, vectors, lib] = process.argv.slice(2);
+assert.equal(process.argv.length, 6, 'node controls.mjs ATTEMPTS EXPOSURE VECTORS BLAKE3_JS');
+const adapter = fileURLToPath(new URL('./compose.py', import.meta.url));
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+assert.equal(sha(readFileSync(lib)), 'bc25a8f6c50acabf3781c44ec55cb364b00f6f3f4349d841813a1057a8af2f20');
+const {blake3} = await import(pathToFileURL(resolve(lib)).href);
+const encode = data => Buffer.from(JSON.stringify(data));
+const approve = bytes => ({sha256: sha(bytes), blake3: Buffer.from(blake3(bytes)).toString('hex')});
+const read = name => readFileSync(join(vectors, 'identical-replies', name + '.json'));
+const register = sha(read('REGISTER'));
+assert.equal(register, 'fa532de619b7f51d0766249f93d4171843e3d296dc79d0493f328fdcd35bce5a');
+assert.equal(sha(read('APPROVAL')), '58ac4d5099617f9be26529b7831928d3dda0f36eb227829e54c4ffb85cad8023');
+const fixed = JSON.parse(read('APPROVAL'));
+const evidence = read('E');
+assert.deepEqual(approve(evidence), fixed.receiver);
+assert.deepEqual(approve(read('JA')), fixed.attempts);
+assert.deepEqual(approve(read('JX')), fixed.redelivery);
+const folder = mkdtempSync(join(tmpdir(), 'paid-serial-'));
+const save = (name, bytes) => writeFileSync(join(folder, name + '.json'), bytes);
+const calls = [];
+
+function run(name, mode, approval, reason, source = 'matched') {
+  const early = reason && !['component_unknown', 'source_order'].includes(reason);
+  const proc = spawnSync('python3', ['-IB', adapter, mode, attempts, exposure, folder, register, approval],
+      {input: early ? Buffer.from('invalid receiver') : evidence, timeout: 30000});
+  if (proc.error) throw proc.error;
+  assert.equal(proc.stderr.length, 0, name);
+  const result = JSON.parse(proc.stdout);
+  assert.equal(proc.status, reason ? 1 : 0, name);
+  assert.equal(result.outcome, reason ? 'unknown' : mode === 'approve' ? 'approved' : 'matched', name);
+  assert.equal(result.reason, reason, name);
+  assert.equal(result.approval_sha256, approval, name);
+  assert.equal(result.registration_sha256, register, name);
+  assert.equal(result.execution, 'not_checked');
+  assert.equal(result.payment, 'not_checked');
+  assert.equal(result.decision, null);
+  assert.equal(result.transfer, null);
+  if (early || mode === 'approve') {
+    assert.equal(result.stage, 'approval', name);
+    for (const field of ['receiver_sha256', 'attempts', 'redelivery']) assert.ok(!(field in result), name);
+  } else {
+    assert.equal(result.receiver_sha256, fixed.receiver.sha256, name);
+    assert.equal(result.attempts.outcome, 'matched', name);
+    assert.equal(result.redelivery.reason ?? result.redelivery.outcome, source, name);
+    if (source === 'matched') {
+      assert.equal(result.redelivery.executions, 2, name);
+      assert.equal(result.redelivery.deliveries, name === 'late-retry' ? 3 : 2, name);
+    }
+  }
+  if (reason) assert.ok(!('projected' in result), name);
+  else if (mode === 'replay') assert.equal(result.projected, 2, name);
+  calls.push({name, mode, approval, result: reason ?? result.outcome});
+}
+
+function control(name, edit, {before, after, source, reclose = false} = {}) {
+  const a = JSON.parse(read('JA')), x = JSON.parse(read('JX'));
+  edit(a, x);
+  if (reclose) {
+    x.events.forEach((event, i) => { event.sequence = i; });
+    x.closed_pin = sha(encode([x.root, 'closed', x.events]));
+  }
+  const ja = encode(a), jx = encode(x);
+  const post = encode({...fixed, attempts: approve(ja), redelivery: approve(jx)});
+  save('JA', ja);
+  save('JX', jx);
+  save('APPROVAL', post);
+  run(name, 'approve', sha(post), before);
+  run(name, 'replay', sha(post), before ?? after, source);
+}
+
+try {
+  for (const name of ['REGISTER', 'PLAN', 'P']) save(name, read(name));
+  control('original', () => {});
+  // JX transport may reorder members. The independently closed source log
+  // retains the profile's canonical event order.
+  control('reordered-members', (_, x) => {
+    x.events[0] = Object.fromEntries(Object.entries(x.events[0]).reverse());
+  });
+  control('other-instance', a => { a.run.instance = 'evening'; }, {before: 'run_mismatch'});
+  control('other-context', a => { a.rows[1].suffix.context.owner = 'river'; }, {before: 'context_mismatch'});
+  control('wrong-read', a => { a.rows[1].read_at = 3; }, {before: 'journal_horizon'});
+  control('other-charge', (_, x) => { x.receipts[1].charged++; }, {before: 'cost_mismatch'});
+  control('receipts-swapped', (_, x) => x.receipts.reverse(), {before: 'source_slot_mismatch'});
+  control('tap-swapped', (_, x) => { x.submitted[0].tap = x.submitted[1].tap; }, {before: 'source_slot_mismatch'});
+  control('partial-ledger', (_, x) => x.submitted.pop(), {before: 'journal_scope'});
+  control('other-observation', (_, x) => { x.receipts[1].observed = ['0'.repeat(64)]; }, {before: 'receipt_mismatch'});
+  control('other-source', a => { a.rows[0].suffix.source_pin_sha256 = '0'.repeat(64); }, {before: 'receipt_mismatch'});
+  control('missing-close', (_, x) => { delete x.closed_pin; }, {before: 'fields'});
+  control('missing-events', (_, x) => { delete x.events; }, {before: 'fields'});
+  control('stale-close', (_, x) => x.events.pop(), {before: 'close_mismatch'});
+  control('open', (_, x) => { x.closed_pin = null; }, {after: 'component_unknown', source: 'open'});
+  control('partial-commit', (_, x) => x.events.pop(),
+          {reclose: true, after: 'component_unknown', source: 'incomplete'});
+  control('cross-slot', (_, x) => { x.events[5].destination = x.events[8].key; },
+          {reclose: true, after: 'component_unknown', source: 'wrong_delivery'});
+  // ACK before report and start before commit preserve both local orders.
+  control('early-ack', (_, x) => x.events.splice(6, 0, ...x.events.splice(8, 1)),
+          {reclose: true, after: 'source_order'});
+  control('early-start', (_, x) => x.events.splice(7, 0, ...x.events.splice(8, 3)),
+          {reclose: true, after: 'source_order'});
+  control('late-retry', (_, x) => x.events.splice(11, 0, {...x.events[5]}), {reclose: true});
+  console.log(JSON.stringify({count: calls.length, calls}));
+} finally {
+  rmSync(folder, {recursive: true});
+}
