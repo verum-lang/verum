@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/rebaser/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rebaser, outcome
+
+mount core.database.sqlite.native.rebaser.outcome.{
+    RebaseOutcome, is_ok, outcome_numeric, bytes_produced, changes_consumed,
+};
+
+@test
+fn test_rebaser_outcome_not_configured() {
+    let nc = RebaseOutcome.RoNotConfigured;
+    assert(!is_ok(&nc));
+    assert_eq(outcome_numeric(&nc), 21);
+    assert_eq(bytes_produced(&nc), 0_i64);
+    assert_eq(changes_consumed(&nc), 0_i64);
+}

@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/rebaser/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rebaser, handle
+
+mount core.database.sqlite.native.rebaser.handle.{new_rebaser};
+
+@test
+fn test_rebaser_handle_lifecycle() {
+    let mut r = new_rebaser(42_i64);
+    assert(r.is_live());
+    r.mark_configured();
+    r.note_change();
+    r.note_change();
+    assert(r.is_live());
+    r.release();
+    assert(!r.is_live());
+}

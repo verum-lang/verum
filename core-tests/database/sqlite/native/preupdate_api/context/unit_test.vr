@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/preupdate_api/context/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, preupdate_api, context
+
+mount core.database.sqlite.native.hooks_api.op.{UpdateOp};
+mount core.database.sqlite.native.preupdate_api.context.{
+    new_context, sqlite3_preupdate_count, sqlite3_preupdate_depth,
+    sqlite3_preupdate_blobwrite,
+};
+
+@test
+fn test_preupdate_context_ops_nesting_and_blobwrite() {
+    let mut ins = new_context(UpdateOp.UoInsert, 4);
+    assert_eq(sqlite3_preupdate_count(&ins), 4);
+    assert_eq(sqlite3_preupdate_depth(&ins), 0);
+    assert_eq(sqlite3_preupdate_blobwrite(&ins), -1);
+    assert(!ins.has_old_values() && ins.has_new_values());
+
+    ins.enter_nested();
+    ins.enter_nested();
+    assert_eq(sqlite3_preupdate_depth(&ins), 2);
+    ins.leave_nested();
+    assert_eq(sqlite3_preupdate_depth(&ins), 1);
+
+    ins.set_blobwrite(2);
+    assert_eq(sqlite3_preupdate_blobwrite(&ins), 2);
+    ins.clear_blobwrite();
+    assert_eq(sqlite3_preupdate_blobwrite(&ins), -1);
+
+    let upd = new_context(UpdateOp.UoUpdate, 3);
+    assert(upd.has_old_values() && upd.has_new_values());
+
+    let del = new_context(UpdateOp.UoDelete, 3);
+    assert(del.has_old_values() && !del.has_new_values());
+}

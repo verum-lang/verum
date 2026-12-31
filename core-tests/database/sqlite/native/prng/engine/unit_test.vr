@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/prng/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prng, engine
+
+mount core.database.sqlite.native.prng.engine.{
+    engine_new, engine_with_fixed_seed,
+};
+
+@test
+fn test_prng_engine_seeding_blobs_and_reseed_flag() {
+    let mut unseeded = engine_new();
+    assert(!unseeded.is_seeded());
+    assert_eq(unseeded.bytes_emitted(), 0_i64);
+
+    let mut e1 = engine_with_fixed_seed([10_u8, 20_u8, 30_u8, 40_u8]);
+    let mut e2 = engine_with_fixed_seed([10_u8, 20_u8, 30_u8, 40_u8]);
+    assert(e1.is_seeded());
+
+    let n1 = e1.random_int();
+    let n2 = e2.random_int();
+    assert_eq(n1, n2);
+    assert_eq(e1.bytes_emitted(), 8_i64);
+
+    let blob = e1.randomness(12);
+    assert_eq(blob.len(), 12);
+    assert_eq(e1.bytes_emitted(), 20_i64);
+    assert(!e1.needs_reseed(10_i64));
+    assert(e1.needs_reseed(600_i64));
+}

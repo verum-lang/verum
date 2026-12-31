@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/randomness_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, randomness_api, request
+
+mount core.database.sqlite.native.randomness_api.request.{
+    request_for, is_reseed, fill_size,
+};
+
+@test
+fn test_randomness_request_classification() {
+    let empty: List<u8> = List.new();
+    let noop = request_for(0, empty);
+    assert(!is_reseed(&noop));
+    assert_eq(fill_size(&noop), 0);
+
+    let fill = request_for(32, List.new());
+    assert(!is_reseed(&fill));
+    assert_eq(fill_size(&fill), 32);
+
+    let reseed = request_for(-1, [1 as u8, 2 as u8, 3 as u8]);
+    assert(is_reseed(&reseed));
+    assert_eq(fill_size(&reseed), 0);
+}

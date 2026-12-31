@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/prng/seed/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prng, seed
+
+mount core.database.sqlite.native.prng.seed.{
+    SeedSource, fixed_seed, counter_seed, default_policy, should_reseed,
+};
+
+@test
+fn test_prng_seed_sources_and_reseed_policy() {
+    let f = fixed_seed([1_u8, 2_u8]);
+    assert_eq(f.name(), "fixed");
+    let fb = f.fetch(5);
+    assert_eq(fb.len(), 5);
+    assert_eq(fb[0], 1_u8);
+    assert_eq(fb[1], 2_u8);
+    assert_eq(fb[4], 1_u8);
+
+    let c = counter_seed();
+    assert_eq(c.name(), "counter");
+    let cb = c.fetch(4);
+    assert_eq(cb.len(), 4);
+    assert_eq(cb[0], 0_u8);
+    assert_eq(cb[3], 3_u8);
+
+    let pol = default_policy();
+    assert(!should_reseed(&pol, 100_i64, 10_i64));
+    assert(should_reseed(&pol, 1_048_576_i64, 0_i64));
+    assert(should_reseed(&pol, 0_i64, 600_i64));
+}

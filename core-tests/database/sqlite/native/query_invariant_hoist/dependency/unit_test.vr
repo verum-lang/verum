@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/query_invariant_hoist/dependency/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, query_invariant_hoist, dependency
+
+mount core.database.sqlite.native.query_invariant_hoist.dependency.{
+    constant_dep, cursor_dep, random_dep, join, is_constant,
+    is_invariant_at_loop, depends_only_outside,
+};
+
+@test
+fn test_query_invariant_dependency_sets() {
+    let c = constant_dep();
+    let c0 = cursor_dep(0x01_i64);
+    let c1 = cursor_dep(0x02_i64);
+    let rnd = random_dep();
+
+    assert(is_constant(&c));
+    assert(!is_constant(&c0));
+    assert(!is_constant(&rnd));
+
+    assert(is_invariant_at_loop(&c0, 0x02_i64));
+    assert(!is_invariant_at_loop(&c0, 0x01_i64));
+    assert(!is_invariant_at_loop(&rnd, 0x02_i64));
+
+    let both = join(&c0, &c1);
+    assert(!is_invariant_at_loop(&both, 0x01_i64));
+    assert(is_invariant_at_loop(&both, 0x04_i64));
+    assert(depends_only_outside(&c0, 0x06_i64));
+    assert(!depends_only_outside(&both, 0x06_i64));
+}

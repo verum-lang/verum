@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/progress/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, progress, engine
+
+mount core.database.sqlite.native.progress.handler.{
+    ProgressDecision, decision_should_abort, new_handler,
+};
+mount core.database.sqlite.native.progress.engine.{new_engine};
+
+fn abort_cb() -> ProgressDecision { ProgressDecision.PdInterrupt }
+
+@test
+fn test_progress_engine_install_tick_and_consult() {
+    let mut eng = new_engine();
+    assert_eq(eng.consultations(), 0_i64);
+    assert(!decision_should_abort(&eng.consult(abort_cb)));
+
+    eng.install(Maybe.Some(new_handler("limit".clone(), 2)));
+    eng.tick();
+    assert(!decision_should_abort(&eng.consult(abort_cb)));
+    assert_eq(eng.consultations(), 0_i64);
+
+    eng.tick();
+    assert(decision_should_abort(&eng.consult(abort_cb)));
+    assert_eq(eng.consultations(), 1_i64);
+
+    eng.install(Maybe.None);
+    eng.tick();
+    eng.tick();
+    assert(!decision_should_abort(&eng.consult(abort_cb)));
+}

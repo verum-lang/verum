@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/randomness_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, randomness_api, engine
+
+mount core.database.sqlite.native.randomness_api.request.{request_for};
+mount core.database.sqlite.native.randomness_api.engine.{new_engine};
+
+@test
+fn test_randomness_engine_drive_requests() {
+    let mut eng = new_engine();
+    let r_noop = request_for(0, List.new());
+    let r_seed = request_for(-1, [7 as u8, 8 as u8, 9 as u8, 10 as u8]);
+    let r_fill = request_for(16, List.new());
+
+    assert_eq(eng.drive(&r_noop), 0);
+    assert_eq(eng.drive(&r_seed), 4);
+    assert_eq(eng.drive(&r_fill), 16);
+}

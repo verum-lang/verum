@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/pushdown_filter_api/eligibility/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pushdown_filter_api, eligibility
+
+mount core.database.sqlite.native.pushdown_filter_api.target.{PushTarget};
+mount core.database.sqlite.native.pushdown_filter_api.eligibility.{
+    PushdownFilterVerdict, zeroed, source_zeroed,
+    verdict_name, is_success, classify,
+};
+
+@test
+fn test_pushdown_filter_eligibility_verdicts() {
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdPushdown), "push");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushOuterRef), "cannot_outer_ref");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushAggregate), "cannot_aggregate");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushLimit), "cannot_limit");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushMaterializedCte), "cannot_materialized_cte");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushRecursive), "cannot_recursive");
+    assert_eq(verdict_name(&PushdownFilterVerdict.VdCannotPushNonDeterministic), "cannot_non_det");
+
+    assert(is_success(&PushdownFilterVerdict.VdPushdown));
+    assert(!is_success(&PushdownFilterVerdict.VdCannotPushLimit));
+
+    let pf = zeroed();
+    let sf = source_zeroed();
+    assert(is_success(&classify(&PushTarget.PtSubquery, &pf, &sf)));
+    assert(is_success(&classify(&PushTarget.PtCte, &pf, &sf)));
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/printf_api/conv/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, printf_api, conv
+
+mount core.database.sqlite.native.printf_api.conv.{
+    kind_name, is_sql_specific, from_byte,
+};
+
+@test
+fn test_printf_conversion_specifiers() {
+    let d = from_byte(0x64 as u8);
+    let q = from_byte(0x71 as u8);
+    let big_q = from_byte(0x51 as u8);
+    let w = from_byte(0x77 as u8);
+    let z = from_byte(0x7A as u8);
+    let pct = from_byte(0x25 as u8);
+    let s = from_byte(0x73 as u8);
+
+    assert_eq(kind_name(&d), "d");
+    assert_eq(kind_name(&q), "q");
+    assert_eq(kind_name(&big_q), "Q");
+    assert_eq(kind_name(&w), "w");
+    assert_eq(kind_name(&z), "z");
+    assert_eq(kind_name(&pct), "%");
+    assert_eq(kind_name(&s), "s");
+
+    assert(!is_sql_specific(&d));
+    assert(!is_sql_specific(&s));
+    assert(is_sql_specific(&q));
+    assert(is_sql_specific(&big_q));
+    assert(is_sql_specific(&w));
+    assert(is_sql_specific(&z));
+}

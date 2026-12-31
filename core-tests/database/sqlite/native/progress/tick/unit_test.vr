@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/progress/tick/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, progress, tick
+
+mount core.database.sqlite.native.progress.tick.{new_accumulator};
+
+@test
+fn test_progress_tick_accumulator_cadence() {
+    let mut acc = new_accumulator();
+    assert(!acc.should_consult(3));
+    assert(!acc.should_consult(0));
+
+    acc.observe_op();
+    assert(!acc.should_consult(3));
+    acc.observe_op();
+    assert(!acc.should_consult(3));
+    acc.observe_op();
+    assert(acc.should_consult(3));
+    acc.note_consultation();
+    acc.observe_op();
+    assert(!acc.should_consult(3));
+}

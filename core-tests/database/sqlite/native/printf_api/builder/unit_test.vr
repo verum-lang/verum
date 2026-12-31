@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/printf_api/builder/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, printf_api, builder
+
+mount core.database.sqlite.native.printf_api.builder.{
+    new_str, new_str_with_limit,
+};
+
+@test
+fn test_sqlite_str_builder_append_limit_and_reset() {
+    let mut s = new_str();
+    assert(s.is_healthy());
+    s.sqlite3_str_appendall(&"SELECT ".clone());
+    s.sqlite3_str_append(&"123456".clone(), 3);
+    assert_eq(s.sqlite3_str_length(), 10);
+    assert_eq(s.sqlite3_str_value(), "SELECT 123");
+    s.sqlite3_str_reset();
+    assert_eq(s.sqlite3_str_length(), 0);
+
+    let mut lim = new_str_with_limit(5);
+    lim.sqlite3_str_appendall(&"abcdefg".clone());
+    assert(!lim.is_healthy());
+    assert_eq(lim.sqlite3_str_value(), "abcde");
+    lim.sqlite3_str_reset();
+    assert(lim.is_healthy());
+}

@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/progress/handler/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, progress, handler
+
+mount core.database.sqlite.native.progress.handler.{
+    ProgressDecision, decision_should_abort, decision_name,
+    new_handler, handler_is_enabled,
+};
+
+@test
+fn test_progress_handler_decisions_and_config() {
+    assert_eq(decision_name(&ProgressDecision.PdContinue), "continue");
+    assert_eq(decision_name(&ProgressDecision.PdInterrupt), "interrupt");
+    assert(!decision_should_abort(&ProgressDecision.PdContinue));
+    assert(decision_should_abort(&ProgressDecision.PdInterrupt));
+
+    let on = new_handler("watchdog".clone(), 100);
+    let off = new_handler("disabled".clone(), 0);
+    assert(handler_is_enabled(&on));
+    assert(!handler_is_enabled(&off));
+}

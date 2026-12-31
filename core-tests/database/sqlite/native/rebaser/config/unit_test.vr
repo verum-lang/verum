@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/rebaser/config/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rebaser, config
+
+mount core.database.sqlite.native.rebaser.config.{
+    new_prior_rebase, prior_is_empty, prior_byte_len,
+};
+
+@test
+fn test_rebaser_prior_blob_config() {
+    let empty = new_prior_rebase(List.new());
+    assert(prior_is_empty(&empty));
+    assert_eq(prior_byte_len(&empty), 0);
+
+    let populated = new_prior_rebase([0xAA as u8, 0xBB as u8, 0xCC as u8]);
+    assert(!prior_is_empty(&populated));
+    assert_eq(prior_byte_len(&populated), 3);
+}

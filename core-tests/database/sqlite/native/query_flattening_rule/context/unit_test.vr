@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/query_flattening_rule/context/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, query_flattening_rule, context
+
+mount core.database.sqlite.native.query_flattening_rule.context.{
+    zeroed, first_block, can_flatten,
+};
+
+@test
+fn test_query_flattening_clean_context() {
+    let ctx = zeroed();
+    assert(first_block(&ctx) is Maybe.None);
+    assert(can_flatten(&ctx));
+}

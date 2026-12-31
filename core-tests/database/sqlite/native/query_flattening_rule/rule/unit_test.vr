@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/query_flattening_rule/rule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, query_flattening_rule, rule
+
+mount core.database.sqlite.native.query_flattening_rule.rule.{
+    Rule, rule_number, rule_name, total_rules,
+};
+
+@test
+fn test_query_flattening_rules_numbering_and_names() {
+    assert_eq(total_rules(), 19);
+    assert_eq(rule_number(&Rule.RuAggregateInner), 1);
+    assert_eq(rule_number(&Rule.RuOrderByBoth), 5);
+    assert_eq(rule_number(&Rule.RuWindowFnInner), 11);
+    assert_eq(rule_number(&Rule.RuLeftJoinWithLimit), 19);
+
+    assert_eq(rule_name(&Rule.RuAggregateInner), "aggregate-inner");
+    assert_eq(rule_name(&Rule.RuOrderByBoth), "order-by-both");
+    assert_eq(rule_name(&Rule.RuWindowFnInner), "window-fn-inner");
+    assert_eq(rule_name(&Rule.RuLeftJoinWithLimit), "left-join-with-limit");
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/query_invariant_hoist/plan/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, query_invariant_hoist, plan
+
+mount core.database.sqlite.native.query_invariant_hoist.dependency.{
+    constant_dep, cursor_dep, random_dep,
+};
+mount core.database.sqlite.native.query_invariant_hoist.plan.{
+    HoistPlan, plan_name, is_hoistable, classify,
+};
+
+@test
+fn test_query_invariant_hoist_plans() {
+    assert_eq(plan_name(&HoistPlan.HpHoistToStmtSetup), "stmt_setup");
+    assert_eq(plan_name(&HoistPlan.HpHoistToLoopEntry), "loop_entry");
+    assert_eq(plan_name(&HoistPlan.HpHoistToInnerEntry), "inner_entry");
+    assert_eq(plan_name(&HoistPlan.HpKeepInline), "inline");
+
+    assert(is_hoistable(&HoistPlan.HpHoistToStmtSetup));
+    assert(is_hoistable(&HoistPlan.HpHoistToLoopEntry));
+    assert(!is_hoistable(&HoistPlan.HpKeepInline));
+
+    let p_const = classify(&constant_dep(), 0x01_i64, 0x02_i64);
+    assert_eq(plan_name(&p_const), "stmt_setup");
+
+    let p_outer = classify(&cursor_dep(0x01_i64), 0x01_i64, 0x02_i64);
+    assert_eq(plan_name(&p_outer), "loop_entry");
+
+    let p_inner = classify(&cursor_dep(0x02_i64), 0x01_i64, 0x02_i64);
+    assert_eq(plan_name(&p_inner), "inline");
+
+    let p_rand = classify(&random_dep(), 0x01_i64, 0x02_i64);
+    assert_eq(plan_name(&p_rand), "inline");
+}

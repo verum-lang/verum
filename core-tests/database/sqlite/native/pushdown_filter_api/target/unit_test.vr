@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/pushdown_filter_api/target/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pushdown_filter_api, target
+
+mount core.database.sqlite.native.pushdown_filter_api.target.{
+    PushTarget, target_name, supports_pushdown,
+    goes_through_best_index, is_compound_target,
+};
+
+@test
+fn test_pushdown_filter_targets() {
+    assert_eq(target_name(&PushTarget.PtSubquery), "subquery");
+    assert_eq(target_name(&PushTarget.PtView), "view");
+    assert_eq(target_name(&PushTarget.PtVtab), "vtab");
+    assert_eq(target_name(&PushTarget.PtUnionBranch), "union_branch");
+    assert_eq(target_name(&PushTarget.PtCte), "cte");
+
+    assert(supports_pushdown(&PushTarget.PtSubquery));
+    assert(supports_pushdown(&PushTarget.PtView));
+    assert(supports_pushdown(&PushTarget.PtVtab));
+    assert(supports_pushdown(&PushTarget.PtUnionBranch));
+    assert(!supports_pushdown(&PushTarget.PtCte));
+
+    assert(goes_through_best_index(&PushTarget.PtVtab));
+    assert(!goes_through_best_index(&PushTarget.PtView));
+    assert(is_compound_target(&PushTarget.PtUnionBranch));
+    assert(!is_compound_target(&PushTarget.PtSubquery));
+}

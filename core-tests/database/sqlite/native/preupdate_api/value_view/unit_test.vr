@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/preupdate_api/value_view/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, preupdate_api, value_view
+
+mount core.database.sqlite.native.hooks_api.op.{UpdateOp};
+mount core.database.sqlite.native.preupdate_api.context.{new_context};
+mount core.database.sqlite.native.preupdate_api.value_view.{
+    PreupdateValueError, error_name, validate_old, validate_new, is_ok,
+};
+
+@test
+fn test_preupdate_value_view_validation() {
+    assert_eq(error_name(&PreupdateValueError.PveOutOfRange), "out-of-range");
+    assert_eq(error_name(&PreupdateValueError.PveWrongOp("x".clone())), "wrong-op");
+    assert_eq(PreupdateValueError.PveOutOfRange, PreupdateValueError.PveOutOfRange);
+
+    let ins = new_context(UpdateOp.UoInsert, 2);
+    assert(!is_ok(&validate_old(&ins, 0)));
+    assert(is_ok(&validate_new(&ins, 0)));
+    assert(is_ok(&validate_new(&ins, 1)));
+    assert(!is_ok(&validate_new(&ins, -1)));
+    assert(!is_ok(&validate_new(&ins, 2)));
+
+    let del = new_context(UpdateOp.UoDelete, 2);
+    assert(is_ok(&validate_old(&del, 1)));
+    assert(!is_ok(&validate_old(&del, 2)));
+    assert(!is_ok(&validate_new(&del, 0)));
+}
