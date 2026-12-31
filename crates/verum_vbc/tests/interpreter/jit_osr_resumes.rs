@@ -1,0 +1,311 @@
+//! Sparse OSR writeback uses the actual resume PC, including synthetic exits.
+use super::*;
+use crate::{
+    bytecode::encode_instructions_with_fixup,
+    instruction::{BinaryIntOp, CompareOp, Instruction as I, UnaryIntOp},
+    module::{FunctionDescriptor, ParamDescriptor},
+    types::{TypeId, TypeRef},
+    value::{BoxedIntegerCapacityGuard, ValueTableUsage},
+};
+use verify::{ArrayElemKind, MAX_JIT_REGISTERS, ScalarSlotKind as K, verify_osr_loop_regions};
+
+// r0 and r2 are live inputs, only r1 is live at the return. The high
+// temporary has been assigned before the fault but is dead at all exits.
+fn verified() -> VerifiedOsrLoop {
+    let mut m = VbcModule::new("osr_resumes".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("divide"));
+    f.id = FunctionId(0);
+    f.register_count = MAX_JIT_REGISTERS;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    for _ in 0..3 {
+        f.params.push(ParamDescriptor {
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    let code = [
+        I::NewList {
+            dst: Reg(4),
+            capacity_hint: 0,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: Reg(3),
+            b: Reg(0),
+            offset: 5,
+        },
+        I::LoadI {
+            dst: Reg(MAX_JIT_REGISTERS - 1),
+            value: 91,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(1),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(3),
+            src: Reg(3),
+        },
+        I::Jmp { offset: -4 },
+        I::Ret { value: Reg(1) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    loops.pop().unwrap()
+}
+
+#[test]
+fn both_backends_select_the_target_of_a_fuel_exit_and_the_faulting_instruction() {
+    let osr = verified();
+    let region = &osr.region;
+    let div = region.instructions[2].pc;
+    let jump = region.instructions[4].pc;
+    let clean = osr.exit_pcs[0];
+    assert_eq!(osr.written_regs.as_slice(), &[1, 3, MAX_JIT_REGISTERS - 1]);
+    for metered in [false, true] {
+        for emitted in [
+            aarch64::emit_region(region, metered).unwrap(),
+            x86_64::emit_region_for_abi(region, metered, X86CallingConv::SysV),
+            x86_64::emit_region_for_abi(region, metered, X86CallingConv::Win64),
+        ] {
+            let resumes = OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).unwrap();
+            let live = [OsrWrite::Int(Reg(1)), OsrWrite::Int(Reg(3))];
+            assert_eq!(resumes.at(osr.entry_pc).unwrap(), &live);
+            assert_eq!(resumes.at(div).unwrap(), &live);
+            assert_eq!(resumes.at(clean).unwrap(), &live[..1]);
+            assert!(resumes.at(jump).is_none());
+            // Backends are free to emit the two equivalent exits apart.
+            assert!(resumes.writes.len() <= 5);
+            assert_eq!(resumes.rows.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn repeated_guards_share_a_row_and_no_live_writes_differs_from_no_row() {
+    let mut osr = verified();
+    let pc = osr.exit_pcs[0];
+    let resumes = OsrResumes::compile(&mut osr.clone(), &[pc, pc]).unwrap();
+    assert_eq!(resumes.writes.as_ref(), &[OsrWrite::Int(Reg(1))]);
+    assert_eq!(resumes.rows.len(), 1);
+    assert!(resumes.at(osr.entry_pc).is_none());
+    osr.written_regs = List::from_iter([3, MAX_JIT_REGISTERS - 1]);
+    let empty = OsrResumes::compile(&mut osr.clone(), &[pc]).unwrap();
+    assert!(empty.at(pc).unwrap().is_empty());
+    let mut vm = Interpreter::new(Arc::new(VbcModule::new("empty".into())));
+    empty.restore(pc, &mut vm.state, 0, &[], &[]).unwrap();
+    assert!(matches!(
+        empty.restore(osr.entry_pc, &mut vm.state, 0, &[], &[]),
+        Err(InterpreterError::InvalidBytecode { .. })
+    ));
+    assert!(OsrResumes::compile(&mut osr, &[u32::MAX]).is_none());
+    let index = *osr.region.pc_to_index.get(&pc).unwrap();
+    osr.region.instructions[index].in_slot_kinds.clear();
+    assert!(OsrResumes::compile(&mut osr, &[pc]).is_none());
+}
+
+#[test]
+fn sparse_writes_follow_dense_frame_order_and_reuse_the_original_wide_integer() {
+    // Exercise every write kind directly against the full-frame materializer.
+    // Test rows never enter a native emitter or become executable code.
+    let mut osr = verified();
+    let pc = osr.entry_pc;
+    let array = |param_idx, source_field| K::ArrayView {
+        view_idx: 1,
+        param_idx,
+        source_field,
+        elem: ArrayElemKind::Int,
+        writable: false,
+    };
+    let record = |param_idx| K::RecordView {
+        view_idx: 0,
+        param_idx,
+        type_id: TypeId(100),
+        field_count: 2,
+        writable: false,
+    };
+    let kinds = [
+        K::Int,
+        K::Float,
+        K::Bool,
+        K::Unit,
+        array(4, None),
+        record(5),
+        array(4, None),
+        record(5),
+        array(8, Some((0, 1))),
+        array(8, None),
+        K::Unknown,
+        K::Dead,
+        K::Int,
+    ];
+    osr.written_regs = (0..kinds.len() as u16).collect();
+    for (i, kind) in kinds.into_iter().enumerate() {
+        osr.region.instructions[0].in_slot_kinds[i] = kind;
+    }
+    let map = OsrResumes::compile(&mut osr, &[pc]).unwrap();
+    assert_eq!(
+        map.at(pc).unwrap(),
+        &[
+            OsrWrite::Int(Reg(0)),
+            OsrWrite::Float(Reg(1)),
+            OsrWrite::Bool(Reg(2)),
+            OsrWrite::Unit(Reg(3)),
+            OsrWrite::Alias {
+                dst: Reg(6),
+                src: Reg(4)
+            },
+            OsrWrite::Alias {
+                dst: Reg(7),
+                src: Reg(5)
+            },
+            OsrWrite::Field {
+                dst: Reg(8),
+                owner: 0,
+                index: 1
+            },
+            OsrWrite::Alias {
+                dst: Reg(9),
+                src: Reg(8)
+            },
+            OsrWrite::Int(Reg(12)),
+        ]
+    );
+    assert!(std::mem::size_of::<OsrWrite>() <= 8);
+
+    let mut vm = Interpreter::new(Arc::new(VbcModule::new("writeback".into())));
+    let count = kinds.len() as u16;
+    let state = &mut vm.state;
+    let a = state.registers.try_push_frame(count).unwrap();
+    let b = state.registers.try_push_frame(count).unwrap();
+    let seed = Value::from_i64(i64::MAX);
+    for base in [a, b] {
+        state.registers.set(base, Reg(0), seed);
+        for i in 1..count {
+            state
+                .registers
+                .set(base, Reg(i), Value::from_i64(i64::from(i)));
+        }
+    }
+    let mut fields = [Value::unit(), Value::from_i64(771)];
+    let views = [JitArrayView {
+        data: fields.as_mut_ptr().cast(),
+        len: 2,
+    }];
+    let mut buf = [0i64; 13];
+    buf[0] = i64::MAX;
+    buf[1] = (-0.0f64).to_bits() as i64;
+    buf[2] = -1;
+    buf[12] = 77;
+    let before = ValueTableUsage::current_thread();
+    let _guard = BoxedIntegerCapacityGuard::with_max_entries(
+        before.boxed_i64.entries as u64,
+        before.boxed_i128.entries as u64,
+    );
+    for value in [771, 772] {
+        fields[1] = Value::from_i64(value);
+        map.restore(pc, state, a, &buf, &views).unwrap();
+        materialize_live_regs(state, b, count, &buf, &kinds, &views).unwrap();
+        for i in 0..count {
+            assert_eq!(
+                state.registers.get(a, Reg(i)).to_bits(),
+                state.registers.get(b, Reg(i)).to_bits(),
+                "r{i}"
+            );
+        }
+        assert_eq!(state.registers.get(a, Reg(0)).to_bits(), seed.to_bits());
+        assert_eq!(
+            state.registers.get(a, Reg(9)).to_bits(),
+            fields[1].to_bits()
+        );
+        assert_eq!(state.registers.get(a, Reg(10)).as_i64(), 10);
+        assert_eq!(state.registers.get(a, Reg(11)).as_i64(), 11);
+    }
+    assert_eq!(
+        ValueTableUsage::current_thread().boxed_i64,
+        before.boxed_i64
+    );
+}
+
+#[test]
+fn wide_resume_map_consumes_dense_rows_and_keeps_offsets_above_u16() {
+    // Exercise metadata only. A dense projection spans more than 65,535
+    // writes and two kinds of exit may share the last PC.
+    let mut osr = verified();
+    let mut template = osr.region.instructions[0].clone();
+    let count = osr.region.register_count;
+    osr.written_regs = (0..count).collect();
+    template.in_slot_kinds.fill(K::Int);
+    let mut pcs = List::new();
+    let rows = usize::from(u16::MAX) / usize::from(count) + 2;
+    let first = osr.region.instructions.len();
+    for i in 0..rows {
+        let pc = 0x8000_0000 + i as u32;
+        template.pc = pc;
+        template.in_slot_kinds[0] = if i + 1 == rows {
+            K::Float
+        } else if i % 2 == 0 {
+            K::Int
+        } else {
+            K::Bool
+        };
+        osr.region.pc_to_index.insert(pc, first + i);
+        osr.region.instructions.push(template.clone());
+        pcs.push(pc);
+    }
+    let last = *pcs.last().unwrap();
+    pcs.push(last);
+    let resumes = OsrResumes::compile(&mut osr, &pcs).unwrap();
+    assert_eq!(resumes.rows.len(), rows);
+    assert_eq!(resumes.writes.len(), rows * usize::from(count));
+    assert!(resumes.rows[&last].start > u32::from(u16::MAX));
+    assert_eq!(resumes.at(last).unwrap()[0], OsrWrite::Float(Reg(0)));
+    assert_eq!(resumes.at(pcs[0]).unwrap()[0], OsrWrite::Int(Reg(0)));
+    assert!(
+        osr.region.instructions.as_slice()[first..]
+            .iter()
+            .all(|item| item.in_slot_kinds.capacity() == 0)
+    );
+    assert_eq!(
+        osr.region.instructions[0].in_slot_kinds.len(),
+        usize::from(count)
+    );
+}
+
+#[test]
+fn distinct_guard_pcs_share_identical_recovery_programs_but_not_different_sources() {
+    let mut osr = verified();
+    let mut pcs = List::new();
+    osr.written_regs = List::from_iter([1, 3]);
+    for (i, item) in osr.region.instructions.iter_mut().enumerate() {
+        item.in_slot_kinds[1] = K::Int;
+        item.in_slot_kinds[3] = K::RecordView {
+            param_idx: if i < 3 { 0 } else { 2 },
+            view_idx: 0,
+            type_id: TypeId(100),
+            field_count: 2,
+            writable: false,
+        };
+        pcs.push(item.pc);
+    }
+    let resumes = OsrResumes::compile(&mut osr, &pcs).unwrap();
+    assert_eq!(resumes.writes.len(), 4);
+    for (i, pc) in pcs.iter().enumerate() {
+        let src = if i < 3 { Reg(0) } else { Reg(2) };
+        assert_eq!(
+            resumes.at(*pc).unwrap(),
+            &[OsrWrite::Int(Reg(1)), OsrWrite::Alias { dst: Reg(3), src }]
+        );
+    }
+}

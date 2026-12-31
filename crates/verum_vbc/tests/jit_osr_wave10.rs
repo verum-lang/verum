@@ -250,12 +250,15 @@ fn density7_from_cholesky_osr_all_four_loops_and_const_getter_metered_parity() {
             any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
         )) {
             let exits = vm_jit.state.baseline_jit().unwrap().live_frame_exits();
-            // 2 OSR loops in run_check + 4 OSR loops in from_cholesky + 4 whole-fn
-            // calls (is_hermitian, purity, integration, integration_l1, trace = 5) = 11!
-            assert!(
-                exits.returned >= 10,
-                "max_instructions={max_instructions}: expected >= 10 native/OSR returns, got {exits:?}"
-            );
+            // The first Cholesky loop calls softplus, so it can only join
+            // the second under unmetered execution. Count every original
+            // region and every real return, including the five whole calls.
+            let joined = vm_jit.state.baseline_jit().unwrap().joined_osr_exits();
+            // With a budget the first loop is interpreted and each of
+            // its seven scalar calls returns separately to the interpreter.
+            let (first_loop, expected_joins) = if max_instructions == 0 { (1, 3) } else { (7, 2) };
+            assert_eq!(exits.returned + joined, 11 + first_loop);
+            assert_eq!(joined, expected_joins);
             assert_eq!(exits.deoptimized, 0, "unexpected deopts: {exits:?}");
             if max_instructions != 0 {
                 assert_eq!(

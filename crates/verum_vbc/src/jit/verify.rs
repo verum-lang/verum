@@ -2769,9 +2769,19 @@ fn osr_chain_spans(
                 .all(|v| matches!(v.kind, ViewKind::DynamicArray { .. }))
             && osr.region.instructions.as_slice()[..count]
                 .iter()
-                .all(|i| !i.deopt_to_tier0 && !matches!(i.instr, Instruction::Call { .. }));
+                .all(|i| {
+                    // Keep a native call only in its original entry loop. The
+                    // image resolver already required a pure scalar callee
+                    // here. It cannot touch a pinned view or spend loop fuel.
+                    !i.deopt_to_tier0
+                        && (!matches!(i.instr, I::Call { .. })
+                            || i.native_callee.is_some_and(|nc| {
+                                nc.callee_view_count == 0 && !nc.callee_has_backedge
+                            }))
+                });
         if let Some((first, last, tail)) = run {
             if clean
+                && !osr.region.has_calls
                 && tail < start
                 && decoded[tail + 1..start].iter().all(|(_, _, op)| {
                     matches!(
@@ -5084,11 +5094,17 @@ fn verify_loop_regions(
             region,
         };
         if joining {
-            // Require the same live inputs, including view layout and permissions.
-            // No extra guard, field projection or move of a borrowed view may
-            // be hidden inside a connector.
-            if let Ok(head) = results.binary_search_by_key(&verified.entry_pc, |l| l.entry_pc)
-                && verified.region.view_params == results[head].region.view_params
+            // Keep scalar-only entries free of heap guards. An entry already
+            // borrowing arrays can append direct views in unused slots. The
+            // entire span has proved no writes to their registers. Require
+            // the original prefix verbatim, including types and permissions.
+            let views = verified.region.view_params.as_slice();
+            let Ok(head) = results.binary_search_by_key(&verified.entry_pc, |l| l.entry_pc) else {
+                continue;
+            };
+            let prefix = results[head].region.view_params.as_slice();
+            if (views.is_empty() || !prefix.is_empty())
+                && views.starts_with(prefix)
                 && verified.live_in_scalars == results[head].live_in_scalars
                 && verified.region.instructions.iter().all(|op| match op.instr {
                     Instruction::Mov { src, .. } => op.in_slot_kinds[usize::from(src.0)].is_live_value(),

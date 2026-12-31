@@ -286,6 +286,65 @@ mod implicit_exits {
     }
 
     #[test]
+    fn recoverable_pcs_keep_first_stub_order_across_distinct_exit_kinds() {
+        let m = image(
+            INT,
+            &[
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 0,
+                },
+                I::Nop,
+                I::BinaryI {
+                    op: BinaryIntOp::Div,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                I::BinaryI {
+                    op: BinaryIntOp::Mod,
+                    dst: Reg(2),
+                    a: Reg(2),
+                    b: Reg(1),
+                },
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(0),
+                    src: Reg(0),
+                },
+                I::JmpCmp {
+                    op: CompareOp::Lt,
+                    a: Reg(0),
+                    b: Reg(1),
+                    offset: -4,
+                },
+                I::JmpCmp {
+                    op: CompareOp::Eq,
+                    a: Reg(0),
+                    b: Reg(1),
+                    offset: -4,
+                },
+                I::Ret { value: Reg(2) },
+            ],
+        );
+        let region = verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).unwrap();
+        let pc = |idx: usize| region.instructions[idx].pc;
+        // Div and Mod guards, then two fuel exits to the Nop and the same Div.
+        // Sorting changes the first three entries. Adjacent dedup leaves four.
+        assert_eq!(region.instructions[5].branch_target, Some((1, pc(1), true)));
+        assert_eq!(region.instructions[6].branch_target, Some((2, pc(2), true)));
+        let expected = [pc(2), pc(3), pc(1)];
+        for metered in [false, true] {
+            let arm = aarch64::emit_region(&region, metered).unwrap();
+            assert_eq!(arm.deopt_pcs.as_slice(), expected);
+            for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
+                let x86 = x86_64::emit_region_for_abi(&region, metered, abi);
+                assert_eq!(x86.deopt_pcs.as_slice(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn fuel_exit_observes_the_target_before_its_first_overwrite() {
         let m = image(
             INT,

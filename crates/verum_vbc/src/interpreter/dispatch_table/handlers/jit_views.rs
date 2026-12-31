@@ -217,3 +217,45 @@ pub(crate) fn resolve_live_view_table_with_receiver(
     }
     true
 }
+
+/// Element ranges alone cannot detect a write into another List's descriptor.
+/// Check all owners, including the first loop's, before lending any view across
+/// an original return to the interpreter. A direct array owns its own payload.
+pub(crate) fn chain_owners_disjoint(
+    state: &InterpreterState,
+    reg_base: u32,
+    params: &[VerifiedArrayViewParam],
+    views: &[JitArrayView],
+) -> bool {
+    if params.len() != views.len() {
+        return false;
+    }
+    if !params.iter().any(|p| p.writable) {
+        return true;
+    }
+    params.iter().all(|p| {
+        let mut owner = state.registers.get(reg_base, Reg(p.param_idx));
+        // Only a loan from an older frame can outlive all register writes in
+        // this region. The view resolver already checked its permissions.
+        if owner.is_cbgr_regref() {
+            let Ok(Some(slot)) = cbgr_helpers::live_register_slot(state, owner) else {
+                return false;
+            };
+            if !state.registers.direct_access() || slot >= reg_base {
+                return false;
+            }
+            owner = state.registers.get_absolute(slot);
+        }
+        if !owner.is_regular_ptr() {
+            return false;
+        }
+        let base = owner.as_ptr::<u8>();
+        let payload = base.wrapping_add(heap::OBJECT_HEADER_SIZE);
+        !state.cbgr_mutable_ptrs.contains(&base.addr())
+            && params.iter().zip(views).all(|(other, view)| {
+                !other.writable
+                    || p.view_idx == other.view_idx
+                    || view.data.cast::<u8>() != payload
+            })
+    })
+}

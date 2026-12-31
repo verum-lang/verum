@@ -28,6 +28,7 @@ enum Case {
     WrongType,
     ExtraInput,
     ArrayFault(usize),
+    MoreViews { call: bool },
 }
 
 fn image(case: Case) -> Arc<VbcModule> {
@@ -43,7 +44,9 @@ fn image(case: Case) -> Arc<VbcModule> {
             ..Default::default()
         });
     }
-    if matches!(case, Case::ArrayFault(_) | Case::LaterView | Case::MoveView) {
+    let extended = matches!(case, Case::MoreViews { .. });
+    let calls = matches!(case, Case::MoreViews { call: true });
+    if extended || matches!(case, Case::ArrayFault(_) | Case::LaterView | Case::MoveView) {
         for name in ["index", "scratch", "value", "cells"] {
             f.params.push(ParamDescriptor {
                 name: m.intern_string(name),
@@ -56,9 +59,17 @@ fn image(case: Case) -> Arc<VbcModule> {
             });
         }
     }
+    if extended {
+        f.register_count = 8;
+        f.params.push(ParamDescriptor {
+            name: m.intern_string("later"),
+            type_ref: TypeRef::Concrete(TypeId::LIST),
+            ..Default::default()
+        });
+    }
     let mut code = List::from_iter([
         I::NewList {
-            dst: Reg(6),
+            dst: if extended { Reg(7) } else { Reg(6) },
             capacity_hint: 0,
         },
         I::LoadI {
@@ -136,7 +147,8 @@ fn image(case: Case) -> Arc<VbcModule> {
                 _ => I::Nop,
             };
         }
-        let array = matches!(case, Case::ArrayFault(_) | Case::MoveView)
+        let array = extended
+            || matches!(case, Case::ArrayFault(_) | Case::MoveView)
             || (phase > 0 && matches!(case, Case::LaterView));
         let body = if array { 6 } else { 4 };
         code.push(I::JmpCmp {
@@ -146,18 +158,29 @@ fn image(case: Case) -> Arc<VbcModule> {
             offset: body,
         });
         if array {
+            let arr = if extended && phase > 0 { Reg(6) } else { Reg(5) };
+            let call = calls && phase == 0;
+            let src = if call { Reg(3) } else { Reg(4) };
             code.push(I::GetE {
-                dst: Reg(4),
-                arr: Reg(5),
+                dst: src,
+                arr,
                 idx: INDEX,
             });
-            code.push(I::UnaryI {
-                op: UnaryIntOp::Inc,
-                dst: Reg(4),
-                src: Reg(4),
+            code.push(if call {
+                I::Call {
+                    dst: Reg(4),
+                    func_id: 1,
+                    args: crate::instruction::RegRange::new(src, 1),
+                }
+            } else {
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(4),
+                    src,
+                }
             });
             code.push(I::SetE {
-                arr: Reg(5),
+                arr,
                 idx: INDEX,
                 value: Reg(4),
             });
@@ -190,6 +213,31 @@ fn image(case: Case) -> Arc<VbcModule> {
     }
     m.add_function(f);
     m.header.function_table_count = 1;
+    if calls {
+        let mut child = FunctionDescriptor::new(m.intern_string("increment"));
+        child.id = FunctionId(1);
+        child.register_count = 2;
+        child.params.push(ParamDescriptor {
+            name: m.intern_string("input"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        child.return_type = TypeRef::Concrete(TypeId::INT);
+        child.bytecode_offset = m.bytecode.len() as u32;
+        child.bytecode_length = encode_instructions_with_fixup(
+            &[
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(1),
+                    src: Reg(0),
+                },
+                I::Ret { value: Reg(1) },
+            ],
+            &mut m.bytecode,
+        ) as u32;
+        m.add_function(child);
+        m.header.function_table_count = 2;
+    }
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
     Arc::new(m)
 }
@@ -302,13 +350,13 @@ fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
         let bound = chain.max_segment_steps;
         assert!(bound > first.max_segment_steps);
         assert!(std::ptr::eq(
-            first.for_budget(Some(bound - 1), 0, &[]),
+            first.for_budget(Some(bound - 1), 0, |p| chain_views_disjoint(p, &[])),
             first
         ));
-        assert!(std::ptr::eq(first.for_budget(Some(bound), 0, &[]), chain));
+        assert!(std::ptr::eq(first.for_budget(Some(bound), 0, |p| chain_views_disjoint(p, &[])), chain));
         let edge = u64::MAX - bound * (NATIVE_FUEL + 1);
-        assert!(std::ptr::eq(first.for_budget(None, edge, &[]), first));
-        assert!(std::ptr::eq(first.for_budget(None, edge - 1, &[]), chain));
+        assert!(std::ptr::eq(first.for_budget(None, edge, |p| chain_views_disjoint(p, &[])), first));
+        assert!(std::ptr::eq(first.for_budget(None, edge - 1, |p| chain_views_disjoint(p, &[])), chain));
         let run = |fuel, retired: &mut u64| {
             execute_native_entry(
                 chain.entry_ptr,
@@ -547,6 +595,154 @@ fn emission_failures_cannot_replace_original_entries() {
                 assert!(short.chain.is_none());
                 assert_eq!(short.exit_pcs, osr.exit_pcs);
                 assert_eq!(short.live_in_scalars, osr.live_in_scalars);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_head_and_later_view_recheck_aliases_on_every_entry() {
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = InterpreterImage::from_linked(image(Case::MoreViews { call: true }))
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: policy,
+                timeout_ms: 0,
+                max_instructions: 0,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let left = vm.alloc_list(&[Value::from_i64(10); 3]).unwrap();
+        let right = vm.alloc_list(&[Value::from_i64(20); 3]).unwrap();
+        for (alias, expected_left, expected_right) in [(false, 11, 22), (true, 14, 22), (false, 15, 24)] {
+            let mut args = [3, 7, 0, 0, 0, 0, 0].map(Value::from_i64);
+            args[5] = left;
+            args[6] = if alias { left } else { right };
+            let before = vm.state.baseline_jit().map(JitCache::live_frame_exits);
+            let result = vm.execute_function_with_args(ENTRY, &args).unwrap();
+            assert_eq!(result.try_as_i64(), Some(7));
+            for (cells, value) in [(left, expected_left), (right, expected_right)] {
+                let elements = vm.state.list_elements(cells).unwrap();
+                assert_eq!(elements.len(), 3);
+                assert!(elements.iter().all(|v| v.try_as_i64() == Some(value)));
+            }
+            if host_supports_native_jit() && policy == JitPolicy::AllowNative {
+                let after = vm.state.baseline_jit().unwrap().live_frame_exits();
+                let before = before.unwrap();
+                assert_eq!(after.returned - before.returned, if alias { 3 } else { 1 });
+                assert_eq!(after.deoptimized, before.deoptimized);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Both images have the same prefix up to the first loop header.
+    let scalar = image(Case::MoreViews { call: false });
+    let pc = verify::verify_osr_loop_regions(&scalar, ENTRY, &scalar.typed_facts)[0].entry_pc;
+    let m = image(Case::MoreViews { call: true });
+    let mut cache = JitCache::new(&m, 2);
+    for metered in [false, true, false] {
+        cache.select_metering(metered);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        let entry = cache.get_or_compile_osr_loop(&m, ENTRY, pc);
+        if metered {
+            // Unavailable child blocks every path to the first backedge.
+            assert!(entry.is_none());
+            continue;
+        }
+        let first = entry.unwrap();
+        let chain = first.chain.as_deref().unwrap();
+        assert_eq!((first.view_params.len(), chain.view_params.len()), (1, 2));
+        assert!(first.nested_frames > 0);
+        assert_eq!(first.nested_frames, chain.nested_frames);
+        let mut slots = [0_u64; 2];
+        let views = slots.each_mut().map(|slot| JitArrayView { data: slot, len: 1 });
+        assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views[..1])), first));
+        assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views)), chain));
+    }
+}
+
+#[test]
+fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
+    use crate::interpreter::dispatch_table::handlers::jit_views::{
+        chain_owners_disjoint, resolve_live_view_table,
+    };
+
+    let mut vm = InterpreterImage::from_linked(image(Case::MoreViews { call: false }))
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let a = vm.alloc_list(&[Value::from_i64(17); 2]).unwrap();
+    let separate = vm.alloc_list(&[Value::from_i64(23); 2]).unwrap();
+    // B's two Int cells are A's length and capacity. Both individual views
+    // resolve and their element ranges are disjoint. A store through B would
+    // invalidate A's descriptor before the next use of A in the chain.
+    let fields = [Value::from_i64(2), Value::from_i64(2), a];
+    let b = vm
+        .state
+        .heap
+        .alloc_with_init(TypeId::LIST, std::mem::size_of_val(&fields), |bytes| {
+            for (word, value) in bytes
+                .chunks_exact_mut(std::mem::size_of::<Value>())
+                .zip(fields)
+            {
+                word.copy_from_slice(&value.to_bits().to_ne_bytes());
+            }
+        })
+        .unwrap();
+    let overlap = Value::from_ptr(b.as_ptr());
+    let descriptor = a
+        .as_ptr::<u8>()
+        .wrapping_add(verum_common::layout::OBJECT_HEADER_SIZE as usize)
+        .cast::<u64>();
+    let state = &mut vm.state;
+    state.call_stack.push_frame(ENTRY, 8, 0, Reg(0)).unwrap();
+    state.registers.push_frame(8);
+    let base = state.call_stack.push_frame(ENTRY, 8, 0, Reg(0)).unwrap();
+    assert_eq!(state.registers.push_frame(8), base);
+    assert_ne!(base, 0);
+
+    // Change the registration order independently of the physical registers.
+    // Re-enter the same frame with disjoint, overlapping, then disjoint owners.
+    for registers in [[5u16, 6], [6, 5]] {
+        for a_slot in [0usize, 1] {
+            let b_slot = 1 - a_slot;
+            for a_write in [false, true] {
+                for b_write in [false, true] {
+                    let params = [0u8, 1].map(|view_idx| VerifiedArrayViewParam {
+                        param_idx: registers[usize::from(view_idx)],
+                        view_idx,
+                        kind: verify::ViewKind::DynamicArray {
+                            elem: verify::ArrayElemKind::Int,
+                        },
+                        writable: if usize::from(view_idx) == a_slot {
+                            a_write
+                        } else {
+                            b_write
+                        },
+                    });
+                    state.registers.set(base, Reg(registers[a_slot]), a);
+                    let mut views = [JitArrayView::default(); 2];
+                    for (peer, conflict) in [(separate, false), (overlap, true), (separate, false)]
+                    {
+                        state.registers.set(base, Reg(registers[b_slot]), peer);
+                        assert!(resolve_live_view_table(state, base, &params, &mut views));
+                        assert_eq!(views.map(|v| v.len), [2, 2]);
+                        assert_eq!(views[b_slot].data == descriptor, conflict);
+                        assert!(chain_views_disjoint(&params, &views));
+                        assert_eq!(
+                            chain_owners_disjoint(state, base, &params, &views),
+                            !(conflict && b_write),
+                            "registers={registers:?} A={a_slot} write=({a_write},{b_write}) overlap={conflict}"
+                        );
+                    }
+                }
             }
         }
     }

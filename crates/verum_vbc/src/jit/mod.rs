@@ -19,6 +19,10 @@ mod body_admission;
 #[path = "../../tests/interpreter/jit_osr_chain.rs"]
 mod osr_chain;
 
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_osr_resumes.rs"]
+mod osr_resumes;
+
 pub mod aarch64;
 pub mod backend;
 pub mod exec_mem;
@@ -353,8 +357,8 @@ fn execute_native_entry(
     })
 }
 
-// Both cache installers consume the verified IR after emission. Transfer
-// the selected rows once, including when several guards share a resume PC.
+// Full-frame exits consume the verified IR after emission. Transfer the
+// selected rows once, including when several guards share a resume PC.
 fn take_deopt_rows(
     region: &mut VerifiedScalarRegion,
     pcs: &[u32],
@@ -558,6 +562,141 @@ impl CompiledEntry {
     }
 }
 
+// A resume point needs neither a full register row nor the view's type metadata.
+// Preserve the verifier's write order, including aliases and record fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OsrWrite {
+    Int(Reg),
+    Float(Reg),
+    Bool(Reg),
+    Unit(Reg),
+    Alias { dst: Reg, src: Reg },
+    Field { dst: Reg, owner: u8, index: u16 },
+}
+
+impl OsrWrite {
+    fn project(dst: Reg, kind: ScalarSlotKind) -> Option<Self> {
+        use ScalarSlotKind as K;
+        match kind {
+            K::Unknown | K::Dead => None,
+            K::Int => Some(Self::Int(dst)),
+            K::Float => Some(Self::Float(dst)),
+            K::Bool => Some(Self::Bool(dst)),
+            K::Unit => Some(Self::Unit(dst)),
+            K::ArrayView {
+                source_field: Some((owner, index)),
+                ..
+            } => Some(Self::Field { dst, owner, index }),
+            K::ArrayView { param_idx, .. } | K::RecordView { param_idx, .. } => {
+                (dst.0 != param_idx).then_some(Self::Alias {
+                    dst,
+                    src: Reg(param_idx),
+                })
+            }
+        }
+    }
+}
+
+// One allocation for all writes. Distinct resume PCs can name the same
+// interval, including an empty interval when all loop writes are dead.
+struct OsrResumes {
+    rows: Map<u32, std::ops::Range<u32>>,
+    writes: Box<[OsrWrite]>,
+}
+
+impl OsrResumes {
+    // This is the last consumer of each dense verifier row. Drop it as
+    // soon as its compact writes are recorded, so wide regions do not
+    // retain both complete representations while growing the output.
+    fn compile(osr: &mut VerifiedOsrLoop, pcs: &[u32]) -> Option<Self> {
+        let region = &mut osr.region;
+        let mut rows = Map::with_capacity(pcs.len());
+        let mut writes = List::new();
+        for &pc in pcs {
+            if rows.contains_key(&pc) {
+                continue;
+            }
+            // A missing resume point must not select the whole-function summary.
+            let item = region.instructions.get_mut(*region.pc_to_index.get(&pc)?)?;
+            if item.pc != pc || item.in_slot_kinds.len() != usize::from(region.register_count) {
+                return None;
+            }
+            let start = writes.len();
+            for &r in &osr.written_regs {
+                let kind = *item.in_slot_kinds.get(usize::from(r))?;
+                if let Some(write) = OsrWrite::project(Reg(r), kind) {
+                    writes.push(write);
+                }
+            }
+            item.in_slot_kinds = List::new();
+            // Consecutive guards often require identical stores. Reuse a
+            // matching suffix without a second lookup table or a scan over
+            // older guards. Compare the full instructions, including sources.
+            let len = writes.len() - start;
+            if len <= start && writes.as_slice()[start - len..start] == writes.as_slice()[start..] {
+                writes.truncate(start);
+            }
+            let end = u32::try_from(writes.len()).ok()?;
+            rows.insert(pc, end - u32::try_from(len).ok()?..end);
+        }
+        Some(Self {
+            rows,
+            writes: writes.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn at(&self, pc: u32) -> Option<&[OsrWrite]> {
+        let row = self.rows.get(&pc)?;
+        self.writes.get(row.start as usize..row.end as usize)
+    }
+
+    fn restore(
+        &self,
+        pc: u32,
+        state: &mut InterpreterState,
+        base: u32,
+        buf: &[i64],
+        views: &[JitArrayView],
+    ) -> InterpreterResult<()> {
+        let row = self
+            .at(pc)
+            .ok_or_else(|| InterpreterError::InvalidBytecode {
+                pc: pc as usize,
+                message: format!("missing OSR resume map at bytecode PC {pc}"),
+            })?;
+        for &write in row {
+            let (dst, kind) = match write {
+                OsrWrite::Int(dst) => (dst, ScalarSlotKind::Int),
+                OsrWrite::Float(dst) => (dst, ScalarSlotKind::Float),
+                OsrWrite::Bool(dst) => (dst, ScalarSlotKind::Bool),
+                OsrWrite::Unit(dst) => (dst, ScalarSlotKind::Unit),
+                OsrWrite::Alias { dst, src } => {
+                    let value = state.registers.get(base, src);
+                    state.registers.set(base, dst, value);
+                    continue;
+                }
+                OsrWrite::Field { dst, owner, index } => {
+                    let parent = views[usize::from(owner)];
+                    debug_assert!(!parent.data.is_null() && u64::from(index) < parent.len);
+                    // SAFETY: GetF verified the field and the entry guard validated this live owner.
+                    let value = unsafe {
+                        parent
+                            .data
+                            .cast::<Value>()
+                            .add(usize::from(index))
+                            .read_unaligned()
+                    };
+                    state.registers.set(base, dst, value);
+                    continue;
+                }
+            };
+            restore_scalar(state, base, dst, buf[usize::from(dst.0)], kind)?;
+        }
+        Ok(())
+    }
+}
+
 /// Compact runtime metadata for one verified mid-function OSR loop region
 /// stored inside [`JitCache`].
 pub struct CompiledOsrLoop {
@@ -569,10 +708,10 @@ pub struct CompiledOsrLoop {
     register_count: u16,
     view_params: List<VerifiedArrayViewParam>,
     live_in_scalars: List<(u16, ScalarSlotKind)>,
-    written_regs: List<u16>,
     nested_frames: u8,
     max_segment_steps: u64,
-    deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
+    resumes: OsrResumes,
+    joined_exits: u16,
 }
 
 impl CompiledOsrLoop {
@@ -589,7 +728,16 @@ impl CompiledOsrLoop {
         if installed.len() == count {
             for long in chains {
                 if let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc) {
-                    installed[head].chain = emit(long).map(Box::new);
+                    // Count the original headers in this verified straight-line
+                    // chain. Only a clean terminal exit earns these transitions.
+                    let Some(&end) = long.exit_pcs.last() else { continue };
+                    let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
+                    let Some(skipped) = next.checked_sub(head + 1) else { continue };
+                    let Ok(joined) = u16::try_from(skipped) else { continue };
+                    if let Some(mut chain) = emit(long) {
+                        chain.joined_exits = joined;
+                        installed[head].chain = Some(Box::new(chain));
+                    }
                 }
             }
         }
@@ -597,30 +745,32 @@ impl CompiledOsrLoop {
     }
 
     #[inline]
-    fn for_budget(
-        &self,
-        allowance: Option<u64>,
-        before: u64,
-        views: &[JitArrayView],
-    ) -> &Self {
-        let Some(chain) = self.chain.as_deref() else { return self };
-        let fits = match allowance {
-            Some(available) => available >= chain.max_segment_steps,
-            None => fits_unmetered(before, chain.max_segment_steps, true),
-        };
-        if fits && chain_views_disjoint(&self.view_params, views) {
-            chain
-        } else {
-            self
+    fn fits_budget(&self, allowance: Option<u64>, before: u64) -> bool {
+        match allowance {
+            Some(available) => available >= self.max_segment_steps,
+            None => fits_unmetered(before, self.max_segment_steps, true),
         }
     }
 
     #[inline]
-    fn slot_kinds_at_pc(&self, vbc_pc: u32) -> &[ScalarSlotKind] {
-        self.deopt_slot_maps
-            .get(&vbc_pc)
-            .map(List::as_slice)
-            .unwrap_or(&[])
+    fn for_budget(
+        &self,
+        allowance: Option<u64>,
+        before: u64,
+        admit_views: impl FnOnce(&[VerifiedArrayViewParam]) -> bool,
+    ) -> &Self {
+        let Some(chain) = self.chain.as_deref() else { return self };
+        let fits = chain.fits_budget(allowance, before);
+        // The caller has checked the head's frame depth. An incomplete
+        // table (including a failed tail guard) never selects the chain.
+        if fits
+            && chain.nested_frames <= self.nested_frames
+            && admit_views(&chain.view_params)
+        {
+            chain
+        } else {
+            self
+        }
     }
 }
 
@@ -668,6 +818,7 @@ pub struct JitCache {
     slots: List<JitSlot>,
     loop_groups: List<List<CompiledOsrLoop>>,
     exits: LiveFrameExits,
+    joined_osr_exits: u64,
     #[cfg(feature = "dispatch_samples")]
     osr_samples: OsrSamples,
     metered: Option<bool>,
@@ -684,6 +835,7 @@ impl JitCache {
             slots,
             loop_groups: List::new(),
             exits: LiveFrameExits::default(),
+            joined_osr_exits: 0,
             #[cfg(feature = "dispatch_samples")]
             osr_samples: OsrSamples::default(),
             metered: None,
@@ -721,6 +873,12 @@ impl JitCache {
 
     pub fn live_frame_exits(&self) -> LiveFrameExits {
         self.exits
+    }
+
+    /// Original OSR returns avoided by fully completed loop chains.
+    /// Separate from actual transfers back to the interpreter.
+    pub fn joined_osr_exits(&self) -> u64 {
+        self.joined_osr_exits
     }
 
     pub fn arena_mapped_bytes(&self) -> usize {
@@ -850,9 +1008,9 @@ impl JitCache {
         nested_frames: u8,
     ) -> Option<CompiledOsrLoop> {
         let emitted = emit_host_region(&osr.region, metered).ok()?;
+        let resumes = OsrResumes::compile(&mut osr, &emitted.deopt_pcs)?;
         let ptr = arena.allocate(emitted.code.as_slice()).ok()?;
         let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
-        let deopt_slot_maps = take_deopt_rows(&mut osr.region, &emitted.deopt_pcs);
         Some(CompiledOsrLoop {
             chain: None,
             entry_pc: osr.entry_pc,
@@ -861,10 +1019,10 @@ impl JitCache {
             register_count: osr.region.register_count,
             view_params: osr.region.view_params,
             live_in_scalars: osr.live_in_scalars,
-            written_regs: osr.written_regs,
             nested_frames: loop_nested,
             max_segment_steps,
-            deopt_slot_maps,
+            resumes,
+            joined_exits: 0,
         })
     }
 
@@ -1591,6 +1749,7 @@ pub(crate) fn try_execute_live_osr_loop(
     };
 
     let mut clean_loop_exit = false;
+    let mut joined_exits = 0;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
@@ -1615,9 +1774,23 @@ pub(crate) fn try_execute_live_osr_loop(
         ) {
             return Ok(LiveJitStep::Skipped);
         }
-        let active_views = &stack_views[..view_params.len()];
         let before = state.global_instruction_count.saturating_sub(1);
-        let loop_entry = loop_entry.for_budget(allowance, before, active_views);
+        // Keep the head active when any extra loan or owner check fails.
+        // Only the newly appended slots need resolution. No write to the
+        // verified prefix or to the guest frame occurs before selection.
+        let loop_entry = loop_entry.for_budget(allowance, before, |params| {
+            use crate::interpreter::dispatch_table::handlers::jit_views;
+            let tail = &params[view_params.len()..];
+            let views = &mut stack_views[..params.len()];
+            (tail.is_empty()
+                || (tail.iter().all(|p| {
+                    let v = state.registers.get(reg_base, Reg(p.param_idx));
+                    v.is_regular_ptr() && !state.cbgr_mutable_ptrs.contains(&v.as_ptr::<u8>().addr())
+                }) && jit_views::resolve_live_view_table(state, reg_base, tail, views)))
+                && chain_views_disjoint(params, views)
+                && jit_views::chain_owners_disjoint(state, reg_base, params, views)
+        });
+        let active_views = &stack_views[..loop_entry.view_params.len()];
 
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
@@ -1673,50 +1846,10 @@ pub(crate) fn try_execute_live_osr_loop(
                 state.global_instruction_count.saturating_add(exit.consumed(fuel));
         }
 
-        // Materialize ONLY registers written inside the loop, leaving all other
-        // outer-frame locals, references, and heap owners completely untouched.
-        let slot_kinds = loop_entry.slot_kinds_at_pc(vbc_pc);
-        for &wr in loop_entry.written_regs.iter() {
-            let i = usize::from(wr);
-            let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
-            if let ScalarSlotKind::ArrayView {
-                param_idx,
-                source_field,
-                ..
-            } = kind
-            {
-                if let Some((owner_view_idx, field_idx)) = source_field {
-                    let parent = active_views[usize::from(owner_view_idx)];
-                    debug_assert!(!parent.data.is_null() && u64::from(field_idx) < parent.len);
-                    // SAFETY: `parent` was validated live for `parent.len` Value slots at entry.
-                    let field_val = unsafe {
-                        parent
-                            .data
-                            .cast::<Value>()
-                            .add(usize::from(field_idx))
-                            .read_unaligned()
-                    };
-                    state.registers.set(reg_base, Reg(wr), field_val);
-                } else if wr != param_idx {
-                    let orig = state.registers.get(reg_base, Reg(param_idx));
-                    state.registers.set(reg_base, Reg(wr), orig);
-                }
-                continue;
-            }
-            if let ScalarSlotKind::RecordView { param_idx, .. } = kind {
-                if wr != param_idx {
-                    let orig = state.registers.get(reg_base, Reg(param_idx));
-                    state.registers.set(reg_base, Reg(wr), orig);
-                }
-                continue;
-            }
-            if !kind.is_live_value() {
-                continue;
-            }
-            restore_scalar(state, reg_base, Reg(wr), buf[i], kind)?;
-        }
+        loop_entry.resumes.restore(vbc_pc, state, reg_base, buf, active_views)?;
         state.call_stack.set_pc(vbc_pc);
         clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
+        joined_exits = loop_entry.joined_exits;
         #[cfg(feature = "dispatch_samples")]
         cache.osr_samples.record(
             func_id,
@@ -1733,6 +1866,7 @@ pub(crate) fn try_execute_live_osr_loop(
 
     match &step_result {
         Ok(LiveJitStep::Deopted) if clean_loop_exit => {
+            cache.joined_osr_exits = cache.joined_osr_exits.saturating_add(u64::from(joined_exits));
             cache.exits.returned = cache.exits.returned.saturating_add(1);
         }
         Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard) => {

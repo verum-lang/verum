@@ -36,6 +36,11 @@ pub(crate) fn resolve_live_list_view(
     resolve_live_indexed_view(state, receiver, ViewStorage::List, writable)
 }
 
+#[inline]
+fn exposed(state: &InterpreterState, address: usize) -> bool {
+    state.heap.has_projections(address) || state.source_heap_slots.contains_key(&address)
+}
+
 /// Select the storage layout from one live owner lookup. In particular a
 /// direct array does not pass through a failing List descriptor decode.
 /// The loan and both physical allocations are checked anew on every entry.
@@ -80,11 +85,7 @@ pub(super) fn resolve_live_indexed_view(
     // A sequence projection is indexed by the container, even when its
     // payload is a separate allocation. Check the backing independently
     // below, since it may also be the root of its own projection.
-    if bytes != header.size as usize
-        || (writable
-            && (state.heap.has_projections(owner.addr())
-                || state.source_heap_slots.contains_key(&owner.addr())))
-    {
+    if bytes != header.size as usize || (writable && exposed(state, owner.addr())) {
         return None;
     }
     if header.type_id == crate::TypeId::ARRAY {
@@ -114,7 +115,8 @@ pub(super) fn resolve_live_indexed_view(
     };
     // SAFETY: the exact allocation, live header and physical extent were
     // verified above. Decode the descriptor before releasing the heap loan.
-    let storage = unsafe { Storage::from_descriptor(state, owner.cast(), extent) }.ok()?;
+    let (storage, exact_backing) =
+        unsafe { Storage::from_descriptor(state, owner.cast(), extent) }.ok()?;
     if length.is_some_and(|n| n != storage.len as u64) {
         return None;
     }
@@ -122,12 +124,8 @@ pub(super) fn resolve_live_indexed_view(
         return Some((std::ptr::null_mut(), 0));
     }
     // JIT borrows only a complete managed backing, never a payload alias.
-    // LiveRead/LiveWrite additionally support registered bridge storage.
-    let backing = storage.backing.as_ptr::<u8>();
-    if backing.wrapping_add(heap::OBJECT_HEADER_SIZE) != storage.data
-        || (writable && (state.heap.has_projections(backing.addr())
-            || state.source_heap_slots.contains_key(&backing.addr())))
-    {
+    let backing = exact_backing?;
+    if writable && exposed(state, backing) {
         return None;
     }
     Some((storage.data.cast(), storage.len as u64))
@@ -187,17 +185,24 @@ impl Storage {
             return Err(invalid("List storage requires a live List object"));
         }
         // SAFETY: contains established exact membership in the borrowed heap.
-        unsafe { Self::from_descriptor(state, owner, extent) }
+        unsafe { Self::from_descriptor(state, owner, extent) }.map(|(storage, _)| storage)
     }
 
+    /// The second result identifies an exact backing header for this lookup
+    /// only. A managed payload address can support scalar reads without
+    /// establishing that identity. Never retain it for a later invocation.
+    ///
     /// # Safety
     /// `owner` must be the start of a live allocation in `state.heap`.
     /// No mutator may run between that lookup and descriptor validation.
+    // The two callers consume different parts of the result. Specialize the
+    // native caller to managed storage and keep a single layout decoder.
+    #[inline(always)]
     unsafe fn from_descriptor(
         state: &InterpreterState,
         owner: *mut heap::ObjectHeader,
         extent: Extent,
-    ) -> InterpreterResult<Self> {
+    ) -> InterpreterResult<(Self, Option<usize>)> {
         // SAFETY: exact membership is required by the caller.
         let header = unsafe { &*owner };
         if extent.managed() && header.type_id != crate::TypeId::LIST {
@@ -248,16 +253,17 @@ impl Storage {
         } else {
             std::ptr::null_mut()
         };
+        let storage = |data| Self {
+            data,
+            encoding: header.type_id,
+            width,
+            capacity,
+            owner: owner as usize,
+            backing: backing_value,
+            len,
+        };
         if capacity == 0 && data.is_null() {
-            return Ok(Self {
-                data,
-                encoding: header.type_id,
-                width,
-                capacity,
-                owner: owner as usize,
-                backing: backing_value,
-                len,
-            });
+            return Ok((storage(data), None));
         }
         let required = capacity.checked_mul(width)
             .ok_or_else(|| invalid("List storage capacity byte extent overflow"))?;
@@ -302,15 +308,10 @@ impl Storage {
                 "List storage capacity exceeds its allocation extent",
             ));
         }
-        Ok(Self {
-            data: backing.data,
-            encoding: header.type_id,
-            width,
-            capacity,
-            owner: owner as usize,
-            backing: backing_value,
-            len,
-        })
+        // Compare the decoded address while the allocator's live base is in
+        // hand. The data pointer itself always comes from backing_view_for.
+        let exact_backing = backing.owner.filter(|&base| base == data).map(|base| base.addr());
+        Ok((storage(backing.data), exact_backing))
     }
 
     fn live_index(&self, index: Value) -> InterpreterResult<i64> {

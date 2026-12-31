@@ -430,3 +430,78 @@ fn native_write_checks_the_projection_owner_and_the_list_backing() {
     vm.state.heap.revoke_projections(address);
     assert!(field_view(&vm, Some(1), true).is_some());
 }
+
+#[test]
+fn native_backing_identity_is_recomputed_for_the_same_descriptor_and_payload() {
+    use super::super::{DirectList, ViewStorage as Shape, resolve_live_indexed_view as resolve};
+    let mut vm = writer();
+    let buffer = one_element(&mut vm, TypeId::LIST);
+    let header = Value::from_ptr(buffer.as_ptr());
+    let payload = Value::from_ptr(buffer.data_ptr());
+    let owner = list(&mut vm, TypeId::LIST, 1, 1, header);
+    let fields = vm
+        .state
+        .heap
+        .backing_view(owner.as_ptr())
+        .data
+        .cast::<Value>();
+    vm.state.set_reg(Reg(4), owner);
+    let loan = Value::cbgr_regref(4, vm.state.registers.get_generation(4), true);
+    for (word, exact) in [(header, true), (payload, false), (header, true)] {
+        // SAFETY: the fixture owns this three-slot descriptor. No prior
+        // indexed access or direct read is outstanding across this store.
+        unsafe { fields.add(2).write_unaligned(word) };
+        // The ordinary reader accepts both references to the same extent.
+        let direct = DirectList::borrow(&vm.state, owner).unwrap();
+        assert_eq!(direct.get(0).unwrap().try_as_i64(), Some(73));
+        for shape in [
+            Shape::List,
+            Shape::Array { length: None },
+            Shape::Array { length: Some(1) },
+            Shape::ArrayField { length: 1 },
+        ] {
+            for writable in [false, true] {
+                assert_eq!(
+                    resolve(&vm.state, loan, shape, writable),
+                    exact.then_some((buffer.data_ptr().cast(), 1))
+                );
+            }
+        }
+    }
+    vm.state.registers.bump_generation(4);
+    assert!(resolve_live_list_view(&vm.state, loan, false).is_none());
+    assert!(resolve_live_list_view(&vm.state, owner, true).is_some());
+}
+
+#[test]
+fn native_list_extent_preserves_exact_integer_and_empty_backing_rules() {
+    let mut vm = writer();
+    let buffer = one_element(&mut vm, TypeId::LIST);
+    let data = Value::from_ptr(buffer.as_ptr());
+    let one = Value::from_i64(1);
+    let zero = Value::from_i64(0);
+    let boxed = Value::try_from_i64_boxed(1).unwrap();
+    let wide = Value::from_u128((1u128 << 64) | 1);
+    for (fields, expected) in [
+        ([zero, zero, Value::nil()], Some((std::ptr::null_mut(), 0))),
+        (
+            [zero, one, data],
+            Some((buffer.data_ptr().cast::<u64>(), 0)),
+        ),
+        (
+            [boxed, Value::from_i128(1), data],
+            Some((buffer.data_ptr().cast(), 1)),
+        ),
+        ([wide, one, data], None),
+        ([one, wide, data], None),
+        ([one, one, Value::nil()], None),
+        ([one, one, Value::from_i64(buffer.as_ptr() as i64)], None),
+        ([one, Value::from_i64(2), data], None),
+        ([Value::from_i64(-1), one, data], None),
+    ] {
+        let owner = slots(&mut vm, TypeId::LIST, &fields);
+        for writable in [false, true] {
+            assert_eq!(resolve_live_list_view(&vm.state, owner, writable), expected);
+        }
+    }
+}

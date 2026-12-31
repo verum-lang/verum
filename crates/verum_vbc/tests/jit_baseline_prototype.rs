@@ -4032,12 +4032,13 @@ fn osr_oob_trigger(limit: Int) -> Float {
             .baseline_jit()
             .map(|c| c.live_frame_exits())
             .unwrap_or_default();
-        (res, live, exits)
+        let joined = vm.state.baseline_jit().map(|c| c.joined_osr_exits()).unwrap_or(0);
+        (res, live, (exits, joined))
     };
 
     // 1. Unmetered exact bit-for-bit parity + deterministic heap retention over 32 iterations.
     let (res_t0, live_t0, _) = run(JitPolicy::Disabled, 32, 0);
-    let (res_jit, live_jit, exits) = run(JitPolicy::AllowNative, 32, 0);
+    let (res_jit, live_jit, (exits, joined)) = run(JitPolicy::AllowNative, 32, 0);
     let val_t0 = res_t0.expect("Tier-0 bench_cholesky").as_f64();
     let val_jit = res_jit.expect("JIT OSR bench_cholesky").as_f64();
     assert!(val_t0 > 0.0 && val_t0.is_finite());
@@ -4055,14 +4056,13 @@ fn osr_oob_trigger(limit: Int) -> Float {
     any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
 ))]
     {
-        // 32 calls * (>= 3 OSR loops in from_cholesky + 2 native methods is_hermitian/purity) >= 160
-        assert!(
-            exits.returned >= 160,
-            "expected >= 160 native+OSR clean completions, got {exits:?}"
-        );
+        // Five original loop headers plus two native methods per call.
+        // Each group of two and three loops completes in one transition.
+        assert_eq!(joined, 32 * 3);
+        assert_eq!(exits.returned + joined, 32 * 7);
         assert_eq!(exits.deoptimized, 0, "expected zero unexpected deopts, got {exits:?}");
     }
-    let _ = exits;
+    let _ = (exits, joined);
 
     // 2. Metered `max_instructions` budget parity cutting right through the middle
     //    of the 7x7x7 OSR loop in `from_cholesky`.

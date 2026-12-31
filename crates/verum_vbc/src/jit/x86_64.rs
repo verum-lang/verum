@@ -5721,14 +5721,12 @@ pub fn emit_region_for_abi(
     epilogue_patches.push(fallthrough_ep);
 
     // Emit cold deopt stubs (exact recoverable VBC PC + live fuel/retired writeback).
-    let mut deopt_pcs: List<u32> = List::with_capacity(deopt_stubs.len());
+    let mut seen = pred_counts;
+    let mut deopt_pcs = List::with_capacity(deopt_stubs.len().min(seen.len()));
     for stub in deopt_stubs.iter() {
-        if !deopt_pcs.contains(&stub.vbc_pc) {
-            deopt_pcs.push(stub.vbc_pc);
-        }
         let stub_pos = asm.pos();
         asm.patch_rel32(stub.patch_off, stub_pos);
-        let sidx = *region.pc_to_index.get(&stub.vbc_pc).expect("verified exit PC");
+        let sidx = super::backend::record_deopt_pc(region, &mut seen, &mut deopt_pcs, stub.vbc_pc);
         // The common liveness pass must preserve every scalar restored at this PC.
         debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(
             |(r, kind)| !kind.is_live_value() || liveness.is_live_in(sidx, r as u16)

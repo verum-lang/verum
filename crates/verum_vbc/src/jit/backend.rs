@@ -382,6 +382,26 @@ pub(crate) fn compute_branch_pred_counts(region: &VerifiedScalarRegion) -> List<
     counts
 }
 
+/// Keep one snapshot PC per instruction in first-stub order. An earlier
+/// branch target may recur after unrelated guards, even with another status.
+/// The completed body no longer needs its dense predecessor counters. Every
+/// instruction contributes at most one branch, leaving MAX free as a marker.
+#[inline]
+pub(super) fn record_deopt_pc(
+    region: &VerifiedScalarRegion,
+    seen: &mut [u32],
+    pcs: &mut List<u32>,
+    pc: u32,
+) -> usize {
+    const _: () = assert!(super::verify::MAX_JIT_INSTRUCTIONS < u32::MAX as usize);
+    let index = *region.pc_to_index.get(&pc).expect("verified exit PC");
+    if seen[index] != u32::MAX {
+        seen[index] = u32::MAX;
+        pcs.push(pc);
+    }
+    index
+}
+
 /// Exact region-wide backward register liveness bitset shared across backends.
 pub(crate) struct RegionLiveness {
     words_per_instr: usize,
