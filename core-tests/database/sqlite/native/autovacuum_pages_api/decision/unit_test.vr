@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/autovacuum_pages_api/decision/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, autovacuum_pages_api, decision
+
+mount core.database.sqlite.native.autovacuum_pages_api.request.{new_request};
+mount core.database.sqlite.native.autovacuum_pages_api.decision.{
+    DecisionOutcome, outcome_pages, default_policy, threshold_policy,
+};
+
+@test
+fn test_autovacuum_decision_policies() {
+    assert_eq(outcome_pages(&DecisionOutcome.DoSkip), 0_i64);
+    assert_eq(outcome_pages(&DecisionOutcome.DoReclaimPages(12_i64)), 12_i64);
+
+    // Fewer than 16 free pages => default_policy returns DoSkip (0)
+    let small = new_request("main", 100_i64, 15_i64, 4096);
+    assert_eq(outcome_pages(&default_policy(&small)), 0_i64);
+
+    // 160 free of 1000 total (16.0% = 160 tenths) => 160 / 16 = 10 pages
+    let medium = new_request("main", 1000_i64, 160_i64, 4096);
+    assert_eq(outcome_pages(&default_policy(&medium)), 10_i64);
+    assert_eq(outcome_pages(&threshold_policy(&medium, 100)), 10_i64);
+    assert_eq(outcome_pages(&threshold_policy(&medium, 200)), 0_i64);
+}

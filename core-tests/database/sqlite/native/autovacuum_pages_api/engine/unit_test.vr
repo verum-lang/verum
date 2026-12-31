@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/autovacuum_pages_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, autovacuum_pages_api, engine
+
+mount core.database.sqlite.native.autovacuum_pages_api.request.{AutoVacuumRequest, new_request};
+mount core.database.sqlite.native.autovacuum_pages_api.decision.{DecisionOutcome};
+mount core.database.sqlite.native.autovacuum_pages_api.engine.{
+    empty_slot, is_installed, new_engine,
+};
+
+fn reclaim_four(_r: &AutoVacuumRequest) -> DecisionOutcome {
+    DecisionOutcome.DoReclaimPages(4_i64)
+}
+
+fn skip_all(_r: &AutoVacuumRequest) -> DecisionOutcome {
+    DecisionOutcome.DoSkip
+}
+
+@test
+fn test_autovacuum_engine_slots_and_policy_invocation() {
+    let empty = empty_slot();
+    assert(!is_installed(&empty));
+
+    let mut eng = new_engine();
+    eng.sqlite3_autovacuum_pages(empty_slot());
+
+    let req = new_request("main", 1000_i64, 320_i64, 4096);
+    assert_eq(eng.invoke(&req, reclaim_four), 4_i64);
+    assert_eq(eng.invoke(&req, skip_all), 0_i64);
+
+    eng.clear();
+    assert_eq(eng.invoke(&req, reclaim_four), 4_i64);
+}

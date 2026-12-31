@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/bind_pointer/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_pointer, handle
+
+mount core.database.sqlite.native.bind_pointer.tag.{new_tag};
+mount core.database.sqlite.native.bind_pointer.handle.{
+    new_pointer, empty_pointer, is_empty, fetch_if_match,
+};
+
+@test
+fn test_typed_pointer_tag_gated_fetch() {
+    let empty = empty_pointer();
+    assert(is_empty(&empty));
+    assert_eq(fetch_if_match(&empty, &new_tag("")), 0_i64);
+
+    let ptr = new_pointer("carray", 0x1234_i64, true);
+    assert(!is_empty(&ptr));
+    assert_eq(fetch_if_match(&ptr, &new_tag("carray")), 0x1234_i64);
+    assert_eq(fetch_if_match(&ptr, &new_tag("json")), 0_i64);
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/backup_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, backup_api, request
+
+mount core.database.sqlite.native.backup_api.request.{
+    from_n_pages, is_noop, requested_pages,
+};
+
+@test
+fn test_backup_step_request_semantics() {
+    let noop = from_n_pages(0);
+    assert(is_noop(&noop));
+    assert_eq(requested_pages(&noop, 50), 0);
+
+    let step = from_n_pages(10);
+    assert(!is_noop(&step));
+    assert_eq(requested_pages(&step, 50), 10);
+    assert_eq(requested_pages(&step, 4), 4);
+
+    let all = from_n_pages(-1);
+    assert(!is_noop(&all));
+    assert_eq(requested_pages(&all, 50), 50);
+}

@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/backup_api/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, backup_api, outcome
+
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
+mount core.database.sqlite.native.backup_api.outcome.{
+    BackupOutcome, outcome_numeric, outcome_name,
+    is_retriable, is_progress, is_terminal,
+};
+
+@test
+fn test_backup_outcome_codes_names_and_predicates() {
+    let ok = BackupOutcome.BoOk;
+    let done = BackupOutcome.BoDone;
+    let busy = BackupOutcome.BoBusy;
+    let locked = BackupOutcome.BoLocked;
+    let fail = BackupOutcome.failed(extended_of(PrimaryCode.PcIoErr, 1), "disk full");
+
+    assert_eq(outcome_numeric(&ok), 0);
+    assert_eq(outcome_numeric(&done), 101);
+    assert_eq(outcome_numeric(&busy), 5);
+    assert_eq(outcome_numeric(&locked), 6);
+    assert_eq(outcome_numeric(&fail), 10 | 256);
+
+    assert_eq(outcome_name(&ok), "ok");
+    assert_eq(outcome_name(&done), "done");
+    assert_eq(outcome_name(&busy), "busy");
+    assert_eq(outcome_name(&locked), "locked");
+    assert_eq(outcome_name(&fail), "failed");
+    assert_eq(fail.failure_message(), "disk full");
+    assert_eq(ok.failure_message(), "ok");
+
+    assert(is_retriable(&busy));
+    assert(is_retriable(&locked));
+    assert(!is_retriable(&ok));
+    assert(!is_retriable(&fail));
+
+    assert(is_progress(&ok));
+    assert(is_progress(&done));
+    assert(!is_progress(&busy));
+
+    assert(is_terminal(&done));
+    assert(is_terminal(&fail));
+    assert(!is_terminal(&ok));
+    assert(!is_terminal(&busy));
+}

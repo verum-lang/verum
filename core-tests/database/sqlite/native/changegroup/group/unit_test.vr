@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/changegroup/group/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changegroup, group
+
+mount core.database.sqlite.native.changegroup.group.{new_group};
+
+@test
+fn test_changegroup_schema_tables_and_release() {
+    let mut g = new_group(1_i64);
+    assert(!g.has_schema());
+
+    g.attach_schema(42_i64);
+    assert(g.has_schema());
+
+    g.note_table("users");
+    g.note_table("orders");
+    g.note_table("users");
+    g.note_bytes(256_i64);
+    g.note_bytes(128_i64);
+    g.release();
+}

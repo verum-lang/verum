@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/checkpoint_api/progress/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, checkpoint_api, progress
+
+mount core.database.sqlite.native.checkpoint_api.progress.{
+    new_progress, progress_ok, progress_unknown,
+    is_measured, remaining_frames,
+};
+
+@test
+fn test_checkpoint_progress_measurement_and_remaining() {
+    let ok = progress_ok();
+    assert(is_measured(&ok));
+    assert_eq(remaining_frames(&ok), 0);
+
+    let unk = progress_unknown();
+    assert(!is_measured(&unk));
+    assert_eq(remaining_frames(&unk), -1);
+
+    let partial = new_progress(50, 20);
+    assert(is_measured(&partial));
+    assert_eq(remaining_frames(&partial), 30);
+
+    let caught_up = new_progress(50, 50);
+    assert_eq(remaining_frames(&caught_up), 0);
+}

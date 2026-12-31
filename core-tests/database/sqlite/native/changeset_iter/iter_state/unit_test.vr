@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/changeset_iter/iter_state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_iter, iter_state
+
+mount core.database.sqlite.native.changeset_iter.iter_state.{
+    IteratorState, state_name, has_row, is_terminal, from_next_code,
+};
+
+@test
+fn test_changeset_iterator_states() {
+    let st_start = IteratorState.IsStart;
+    let st_row = from_next_code(100, "");
+    let st_done = from_next_code(101, "");
+    let st_fail = from_next_code(11, "corrupt");
+
+    assert_eq(state_name(&st_start), "start");
+    assert_eq(state_name(&st_row), "row");
+    assert_eq(state_name(&st_done), "done");
+    assert_eq(state_name(&st_fail), "failed");
+
+    assert(!has_row(&st_start));
+    assert(has_row(&st_row));
+    assert(!has_row(&st_done));
+    assert(!has_row(&st_fail));
+
+    assert(!is_terminal(&st_start));
+    assert(!is_terminal(&st_row));
+    assert(is_terminal(&st_done));
+    assert(is_terminal(&st_fail));
+}

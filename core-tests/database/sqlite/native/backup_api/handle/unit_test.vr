@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/backup_api/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, backup_api, handle
+
+mount core.database.sqlite.native.backup_api.handle.{
+    new_handle, progress_fraction_pct,
+};
+
+@test
+fn test_backup_handle_progress_and_finish() {
+    let empty = new_handle(1_i64, 10_i64, "main", 20_i64, "main", 0);
+    assert_eq(progress_fraction_pct(&empty), 0);
+
+    let mut h = new_handle(2_i64, 10_i64, "main", 20_i64, "main", 100);
+    assert(h.is_live());
+    assert_eq(h.page_count(), 100);
+    assert_eq(h.remaining(), 100);
+    assert_eq(progress_fraction_pct(&h), 0);
+
+    h.record_progress(0);
+    h.record_progress(-5);
+    assert_eq(h.remaining(), 100);
+
+    h.record_progress(25);
+    assert_eq(h.remaining(), 75);
+    assert_eq(progress_fraction_pct(&h), 25);
+
+    // Overshooting clamps remaining to 0
+    h.record_progress(200);
+    assert_eq(h.remaining(), 0);
+    assert_eq(progress_fraction_pct(&h), 100);
+
+    h.finish();
+    assert(!h.is_live());
+}

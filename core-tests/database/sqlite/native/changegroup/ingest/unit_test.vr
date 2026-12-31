@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/changegroup/ingest/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changegroup, ingest
+
+mount core.database.sqlite.native.changegroup.ingest.{
+    IngestKind, ingest_name, ingest_size,
+};
+
+@test
+fn test_changegroup_ingest_kinds() {
+    let buf = IngestKind.IkBuffered(4096_i64);
+    let it = IngestKind.IkIterator(9_i64);
+
+    assert_eq(ingest_name(&buf), "buffered");
+    assert_eq(ingest_size(&buf), 4096_i64);
+
+    assert_eq(ingest_name(&it), "iterator");
+    assert_eq(ingest_size(&it), 0_i64);
+}

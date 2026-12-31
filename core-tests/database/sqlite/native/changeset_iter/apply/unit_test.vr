@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/changeset_iter/apply/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_iter, apply
+
+mount core.database.sqlite.native.changeset_iter.apply.{
+    FilterVerdict, filter_numeric,
+    default_apply_flags, flags_numeric,
+    ApplyOutcome, is_ok,
+};
+
+@test
+fn test_changeset_apply_verdicts_flags_and_outcomes() {
+    assert_eq(filter_numeric(&FilterVerdict.FvInclude), 1);
+    assert_eq(filter_numeric(&FilterVerdict.FvExclude), 0);
+
+    let flags = default_apply_flags();
+    assert_eq(flags_numeric(&flags), 0);
+
+    assert(is_ok(&ApplyOutcome.AoOk));
+    assert(!is_ok(&ApplyOutcome.AoAborted("conflict")));
+}

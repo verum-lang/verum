@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/checkpoint_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, checkpoint_api, request
+
+mount core.database.sqlite.native.result_codes.checkpoint.{CheckpointResultMode};
+mount core.database.sqlite.native.checkpoint_api.request.{
+    new_request, passive_main, passive_all,
+};
+
+@test
+fn test_checkpoint_request_constructors() {
+    let _m = passive_main();
+    let _a = passive_all();
+    let _t = new_request("main", CheckpointResultMode.CmTruncate);
+    let _r = new_request("aux", CheckpointResultMode.CmRestart);
+}

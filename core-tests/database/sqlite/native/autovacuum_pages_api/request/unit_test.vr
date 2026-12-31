@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/autovacuum_pages_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, autovacuum_pages_api, request
+
+mount core.database.sqlite.native.autovacuum_pages_api.request.{
+    new_request, free_fraction_tenths,
+};
+
+@test
+fn test_autovacuum_request_free_fraction_tenths() {
+    let empty = new_request("main", 0_i64, 0_i64, 4096);
+    assert_eq(free_fraction_tenths(&empty), 0);
+
+    let r1 = new_request("main", 1000_i64, 250_i64, 4096);
+    assert_eq(free_fraction_tenths(&r1), 250);
+
+    let r2 = new_request("temp", 200_i64, 15_i64, 4096);
+    assert_eq(free_fraction_tenths(&r2), 75);
+}

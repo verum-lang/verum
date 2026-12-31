@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/changeset_iter/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_iter, op
+
+mount core.database.sqlite.native.changeset_iter.op.{
+    ChangeOp, op_numeric, op_name, from_numeric,
+    has_old_values, has_new_values, new_header,
+};
+
+@test
+fn test_changeset_ops_and_column_tables() {
+    assert_eq(op_numeric(&ChangeOp.CoInsert), 18);
+    assert_eq(op_numeric(&ChangeOp.CoUpdate), 23);
+    assert_eq(op_numeric(&ChangeOp.CoDelete), 9);
+
+    assert_eq(op_name(&ChangeOp.CoInsert), "INSERT");
+    assert_eq(op_name(&ChangeOp.CoUpdate), "UPDATE");
+    assert_eq(op_name(&ChangeOp.CoDelete), "DELETE");
+
+    assert_eq(op_name(&from_numeric(18)), "INSERT");
+    assert_eq(op_name(&from_numeric(23)), "UPDATE");
+    assert_eq(op_name(&from_numeric(9)), "DELETE");
+
+    assert(!has_old_values(&ChangeOp.CoInsert));
+    assert(has_new_values(&ChangeOp.CoInsert));
+    assert(has_old_values(&ChangeOp.CoUpdate));
+    assert(has_new_values(&ChangeOp.CoUpdate));
+    assert(has_old_values(&ChangeOp.CoDelete));
+    assert(!has_new_values(&ChangeOp.CoDelete));
+
+    let _hdr = new_header("accounts", 4, ChangeOp.CoUpdate, false);
+}

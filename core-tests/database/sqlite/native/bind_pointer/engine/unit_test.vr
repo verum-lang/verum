@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/bind_pointer/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_pointer, engine
+
+mount core.database.sqlite.native.bind_pointer.tag.{new_tag};
+mount core.database.sqlite.native.bind_pointer.handle.{new_pointer};
+mount core.database.sqlite.native.bind_pointer.engine.{new_engine};
+
+@test
+fn test_bind_pointer_engine_slots_and_clear() {
+    let mut eng = new_engine(3);
+    assert_eq(eng.slot_count(), 3);
+
+    // 1-based parameter indexing rejects 0 and > n_params
+    assert(!eng.sqlite3_bind_pointer(0, new_pointer("carray", 10_i64, false)));
+    assert(!eng.sqlite3_bind_pointer(4, new_pointer("carray", 10_i64, false)));
+
+    assert(eng.sqlite3_bind_pointer(1, new_pointer("carray", 0xCAFE_i64, true)));
+    assert(eng.sqlite3_bind_pointer(3, new_pointer("json", 0xBEEF_i64, false)));
+
+    assert_eq(eng.sqlite3_value_pointer(1, &new_tag("carray")), 0xCAFE_i64);
+    assert_eq(eng.sqlite3_value_pointer(1, &new_tag("json")), 0_i64);
+    assert_eq(eng.sqlite3_value_pointer(2, &new_tag("carray")), 0_i64);
+    assert_eq(eng.sqlite3_value_pointer(3, &new_tag("json")), 0xBEEF_i64);
+    assert_eq(eng.sqlite3_value_pointer(0, &new_tag("carray")), 0_i64);
+
+    assert(eng.clear(1));
+    assert_eq(eng.sqlite3_value_pointer(1, &new_tag("carray")), 0_i64);
+}

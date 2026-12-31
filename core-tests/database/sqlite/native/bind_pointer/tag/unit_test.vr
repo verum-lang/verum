@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/bind_pointer/tag/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_pointer, tag
+
+mount core.database.sqlite.native.bind_pointer.tag.{
+    tag_carray, tag_json, tag_regexp, tag_series,
+    new_tag, tags_match, new_registry,
+};
+
+@test
+fn test_pointer_tags_and_registry() {
+    assert_eq(tag_carray(), "carray");
+    assert_eq(tag_json(), "json");
+    assert_eq(tag_regexp(), "regexp");
+    assert_eq(tag_series(), "series");
+
+    let t1 = new_tag(tag_carray());
+    let t2 = new_tag("carray");
+    let t3 = new_tag(tag_json());
+    assert(tags_match(&t1, &t2));
+    assert(!tags_match(&t1, &t3));
+
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+    assert(reg.register("carray"));
+    assert(!reg.register("carray"));
+    assert(reg.register("custom"));
+    assert_eq(reg.len(), 2);
+    assert(reg.contains(&"carray"));
+    assert(reg.contains(&"custom"));
+    assert(!reg.contains(&"missing"));
+}

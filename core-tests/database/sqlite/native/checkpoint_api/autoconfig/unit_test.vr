@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/checkpoint_api/autoconfig/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, checkpoint_api, autoconfig
+
+mount core.database.sqlite.native.checkpoint_api.autoconfig.{
+    new_autocheckpoint, default_autocheckpoint, disabled,
+    is_disabled, should_fire,
+};
+
+@test
+fn test_wal_autocheckpoint_thresholds() {
+    let def = default_autocheckpoint();
+    assert(!is_disabled(&def));
+    assert(!should_fire(&def, 999));
+    assert(should_fire(&def, 1000));
+    assert(should_fire(&def, 2500));
+
+    let off = disabled();
+    assert(is_disabled(&off));
+    assert(!should_fire(&off, 10_000));
+
+    let custom = new_autocheckpoint(64);
+    assert(!is_disabled(&custom));
+    assert(!should_fire(&custom, 63));
+    assert(should_fire(&custom, 64));
+}

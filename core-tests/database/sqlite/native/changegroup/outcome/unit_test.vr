@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/changegroup/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changegroup, outcome
+
+mount core.database.sqlite.native.changegroup.outcome.{
+    AddOutcome, OutputOutcome,
+    add_is_ok, output_is_ok, add_numeric, output_bytes,
+};
+
+@test
+fn test_changegroup_add_and_output_outcomes() {
+    let ok = AddOutcome.AdOk;
+    let mis = AddOutcome.AdSchemaMismatch("column count differs");
+
+    assert(add_is_ok(&ok));
+    assert_eq(add_numeric(&ok), 0);
+
+    assert(!add_is_ok(&mis));
+    assert_eq(add_numeric(&mis), 20);
+
+    let empty = OutputOutcome.OoEmpty;
+    assert(output_is_ok(&empty));
+    assert_eq(output_bytes(&empty), 0_i64);
+}
