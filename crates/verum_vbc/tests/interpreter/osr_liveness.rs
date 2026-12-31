@@ -1,6 +1,7 @@
 //! Per-instruction liveness and register kinds at OSR boundaries.
 use super::{
-    MAX_JIT_REGISTERS, ScalarSlotKind as K, compute_function_liveness, verify_osr_loop_regions,
+    MAX_JIT_INSTRUCTIONS, MAX_JIT_REGISTERS, ScalarSlotKind as K, compute_function_liveness,
+    loop_header_liveness, verify_osr_loop_regions,
 };
 use crate::{
     bytecode::encode_instructions_with_fixup,
@@ -9,7 +10,7 @@ use crate::{
     typed_facts::TypedExecutionFacts,
     types::{TypeId, TypeRef},
 };
-use verum_common::Map;
+use verum_common::{List, Map};
 
 #[test]
 fn backedge_propagates_only_its_successors_across_passes() {
@@ -31,6 +32,10 @@ fn backedge_propagates_only_its_successors_across_passes() {
     ];
     let targets = [Some(3), None, None, Some(0), None];
     let live = compute_function_liveness(&decoded, &Map::new(), &targets, 4);
+    let live: List<[bool; 4]> = live
+        .iter()
+        .map(|row| std::array::from_fn(|r| row.contains(r)))
+        .collect();
     assert_eq!(live[0], [true, true, false, false]);
     assert_eq!(live[1], [false, true, false, false]);
     assert_eq!(live[2], [false, false, true, false]);
@@ -105,5 +110,214 @@ fn a_reused_temporary_has_separate_kinds_and_no_live_in() {
         assert_eq!(region.instructions[2].in_slot_kinds[high], K::Bool);
         assert_eq!(region.instructions[4].in_slot_kinds[high], K::Int);
         assert_eq!(region.slot_kinds_at_pc(plan.exit_pcs[0])[high], K::Unknown);
+    }
+}
+
+// Independent, synchronous boolean equations for the scalar CFG below.
+// Evaluate every register across every word boundary, including reads of
+// the old value at a read-modify-write. No verifier def/use helpers here.
+fn scalar_reference(
+    body: &[(u32, u32, I)],
+    succs: &[[Option<usize>; 2]],
+    deopt: &[bool],
+    width: usize,
+) -> List<List<bool>> {
+    let mut rows = List::from_elem(List::from_elem(false, width), body.len());
+    loop {
+        let prior = rows.clone();
+        for (i, (_, _, op)) in body.iter().enumerate() {
+            if deopt[i] {
+                continue;
+            }
+            for r in 0..width {
+                let reg = Reg(r as u16);
+                let (read, written) = match *op {
+                    I::Jmp { .. } => (false, false),
+                    I::JmpCmp { a, b, .. } => (reg == a || reg == b, false),
+                    I::LoadI { dst, .. } => (false, reg == dst),
+                    I::Mov { dst, src } => (reg == src, reg == dst),
+                    I::BinaryI { dst, a, b, .. } => (reg == a || reg == b, reg == dst),
+                    I::Ret { value } => (reg == value, false),
+                    _ => panic!("unexpected fixture opcode"),
+                };
+                let after = succs[i].iter().flatten().any(|&s| prior[s][r]);
+                rows[i][r] = read || (!written && after);
+            }
+        }
+        if prior == rows {
+            return rows;
+        }
+    }
+}
+
+#[test]
+fn packed_liveness_matches_boolean_fixed_point_across_word_boundaries() {
+    let succs = [
+        [Some(1), Some(6)],
+        [Some(2), None],
+        [Some(3), Some(5)],
+        [Some(4), None],
+        [Some(5), None],
+        [Some(0), None],
+        [None, None],
+    ];
+    let targets = [Some(6), None, Some(5), None, None, Some(0), None];
+    for width in [1, 4, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256] {
+        let high = Reg((width - 1) as u16);
+        let mid = Reg((width / 2) as u16);
+        let read = Reg((width / 3) as u16);
+        let body = [
+            (
+                0,
+                1,
+                I::JmpCmp {
+                    op: CompareOp::Ge,
+                    a: Reg(0),
+                    b: high,
+                    offset: 5,
+                },
+            ),
+            (1, 2, I::LoadI { dst: mid, value: 0 }),
+            (
+                2,
+                3,
+                I::JmpCmp {
+                    op: CompareOp::Ne,
+                    a: mid,
+                    b: Reg(0),
+                    offset: 2,
+                },
+            ),
+            (
+                3,
+                4,
+                I::BinaryI {
+                    op: BinaryIntOp::Add,
+                    dst: read,
+                    a: read,
+                    b: mid,
+                },
+            ),
+            (
+                4,
+                5,
+                I::Mov {
+                    src: read,
+                    dst: high,
+                },
+            ),
+            (5, 6, I::Jmp { offset: -6 }),
+            (
+                6,
+                7,
+                I::Ret {
+                    value: Reg((width - 1) as u16 / 4),
+                },
+            ),
+        ];
+        let live = compute_function_liveness(&body, &Map::new(), &targets, width);
+        let expected = scalar_reference(&body, &succs, &[false; 7], width);
+        for i in 0..body.len() {
+            for r in 0..width {
+                assert_eq!(
+                    live[i].contains(r),
+                    expected[i][r],
+                    "width {width} pc {i} r{r}"
+                );
+            }
+        }
+        for cold in [false, true] {
+            let mut deopt = [false; 7];
+            deopt[6] = true; // interpreter-only return
+            deopt[3] = cold;
+            let mut reachable = [true; 7];
+            reachable[4] = !cold;
+            let expected = scalar_reference(&body, &succs, &deopt, width);
+            let header = loop_header_liveness(&body, &succs, &reachable, &deopt, width);
+            for r in 0..width {
+                assert_eq!(
+                    header.contains(r),
+                    expected[0][r],
+                    "width {width} cold {cold} r{r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn handler_union_survives_kills_duplicates_and_late_discovery() {
+    // PC 0 is visited last in the first pass. The call overwrites r64 only
+    // on success. Both destinations are required on the exceptional path.
+    let body = [
+        (0, 1, I::Ret { value: Reg(64) }),
+        (1, 2, I::TryBegin { handler_offset: -2 }),
+        (2, 3, I::TryBegin { handler_offset: 3 }),
+        (3, 4, I::TryBegin { handler_offset: -4 }),
+        (
+            4,
+            5,
+            I::Call {
+                dst: Reg(64),
+                func_id: 1,
+                args: Default::default(),
+            },
+        ),
+        (5, 6, I::RetV),
+        (6, 7, I::Ret { value: Reg(255) }),
+    ];
+    let mut indices = Map::new();
+    indices.insert(0, 0);
+    indices.insert(6, 6);
+    let live = compute_function_liveness(&body, &indices, &[None; 7], 256);
+    for row in &live {
+        for r in 0..256 {
+            assert_eq!(row.contains(r), matches!(r, 64 | 255));
+        }
+    }
+    // An unresolvable handler keeps every slot in the window live.
+    indices.remove(&6);
+    for width in [1, 63, 64, 65, 127, 128, 129, 255, 256] {
+        let live = compute_function_liveness(&body, &indices, &[None; 7], width);
+        for row in &live {
+            for r in 0..256 {
+                assert_eq!(row.contains(r), r < width, "width {width} r{r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn maximum_body_uses_one_bounded_register_set_per_instruction() {
+    let n = MAX_JIT_INSTRUCTIONS;
+    let hi = Reg(MAX_JIT_REGISTERS - 1);
+    let mut body: List<_> = (0..n as u32).map(|pc| (pc, pc + 1, I::Nop)).collect();
+    body[n / 2].2 = I::LoadI { dst: hi, value: 7 };
+    body[n - 1].2 = I::Ret { value: hi };
+    let targets = List::from_elem(None, n);
+    let live =
+        compute_function_liveness(&body, &Map::new(), &targets, usize::from(MAX_JIT_REGISTERS));
+    assert_eq!(live.len(), n);
+    assert_eq!(std::mem::size_of_val(live.as_slice()), n * 32);
+    for (i, row) in live.iter().enumerate() {
+        assert_eq!(row.contains(usize::from(hi.0)), i > n / 2);
+        assert!(!row.contains(0));
+    }
+}
+
+#[test]
+fn pack_keeps_every_source_word_including_the_old_destination() {
+    let body = [(
+        0,
+        1,
+        I::Pack {
+            dst: Reg(128),
+            src_start: Reg(1),
+            count: 255,
+        },
+    )];
+    let live = compute_function_liveness(&body, &Map::new(), &[None], 256);
+    for r in 0..256 {
+        assert_eq!(live[0].contains(r), r != 0);
     }
 }

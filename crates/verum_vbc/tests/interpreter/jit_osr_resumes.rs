@@ -3,11 +3,187 @@ use super::*;
 use crate::{
     bytecode::encode_instructions_with_fixup,
     instruction::{BinaryIntOp, CompareOp, Instruction as I, UnaryIntOp},
-    module::{FunctionDescriptor, ParamDescriptor},
+    module::{Constant, FunctionDescriptor, ParamDescriptor},
     types::{TypeId, TypeRef},
     value::{BoxedIntegerCapacityGuard, ValueTableUsage},
 };
 use verify::{ArrayElemKind, MAX_JIT_REGISTERS, ScalarSlotKind as K, verify_osr_loop_regions};
+
+fn regions(mut module: VbcModule, code: &[I]) -> List<VerifiedOsrLoop> {
+    let mut f = FunctionDescriptor::new(module.intern_string("loops"));
+    f.id = FunctionId(0);
+    f.register_count = 4;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    f.bytecode_length = encode_instructions_with_fixup(code, &mut module.bytecode) as u32;
+    let id = module.add_function(f);
+    module.header.function_table_count = 1;
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    verify_osr_loop_regions(&module, id, &module.typed_facts)
+}
+
+// A branch bypasses the last operation on all but the last trip. A native
+// backedge exists even when the operation must be handed back to Tier 0.
+fn check_bypass(module: VbcModule, setup: I, op: I, must_exit: bool) {
+    let code = [
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 9,
+        },
+        setup,
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: Reg(0),
+            b: Reg(1),
+            offset: 5,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(0),
+            src: Reg(0),
+        },
+        I::JmpCmp {
+            op: CompareOp::Ne,
+            a: Reg(0),
+            b: Reg(1),
+            offset: 2,
+        },
+        op,
+        I::Jmp { offset: -4 },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut loops = regions(module, &code);
+    assert_eq!(loops.len(), 1);
+    let osr = loops.pop().unwrap();
+    let region = &osr.region;
+    let site = &region.instructions[3];
+    assert_eq!(site.deopt_to_tier0, must_exit, "{:?}", site.instr);
+    for emitted in [
+        aarch64::emit_region(region, true).unwrap(),
+        x86_64::emit_region_for_abi(region, true, X86CallingConv::SysV),
+    ] {
+        let map = OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).unwrap();
+        let live = [OsrWrite::Int(Reg(0))];
+        assert_eq!(map.at(site.pc), must_exit.then_some(live.as_slice()));
+        assert_eq!(map.at(osr.entry_pc).unwrap(), &live);
+        assert_eq!(map.at(osr.exit_pcs[0]).unwrap(), &live);
+    }
+}
+
+#[test]
+fn an_addressed_drop_requires_a_resume_even_when_a_branch_skips_it() {
+    for addressed in [false, true] {
+        let setup = if addressed {
+            I::Ref {
+                src: Reg(2),
+                dst: Reg(3),
+            }
+        } else {
+            I::Nop
+        };
+        let drop = I::DropTyped {
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        };
+        check_bypass(VbcModule::new("retire".into()), setup, drop, addressed);
+    }
+}
+
+#[test]
+fn a_cold_literal_preserves_the_original_fault_even_for_a_dead_destination() {
+    for (bits, must_exit) in [
+        (0x7ff8_0000_0000_0042, false),
+        (0x7ff9_0000_0000_0042, true),
+    ] {
+        let value = f64::from_bits(bits);
+        for from_pool in [false, true] {
+            let mut module = VbcModule::new("literal".into());
+            let dst = Reg(2);
+            let op = if from_pool {
+                let const_id = module.add_constant(Constant::Float(value)).0;
+                module.header.constant_pool_count = 1;
+                I::LoadK { dst, const_id }
+            } else {
+                I::LoadF { dst, value }
+            };
+            check_bypass(module, I::Nop, op, must_exit);
+        }
+    }
+}
+
+#[test]
+fn many_loops_admit_header_entries_but_exclude_either_external_source_to_an_interior_pc() {
+    let mut code = List::from_iter([
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 5,
+        },
+    ]);
+    const COUNT: usize = 768;
+    for i in 0..COUNT {
+        // The increment already has an internal predecessor at +2. An
+        // external source can be before or after that predecessor.
+        code.extend([
+            I::JmpCmp {
+                op: CompareOp::Ge,
+                a: Reg(0),
+                b: Reg(1),
+                offset: if i % 3 == 1 { 4 } else { 1 },
+            },
+            I::JmpCmp {
+                op: CompareOp::Ge,
+                a: Reg(0),
+                b: Reg(1),
+                offset: 5,
+            },
+            I::JmpCmp {
+                op: CompareOp::Ne,
+                a: Reg(0),
+                b: Reg(1),
+                offset: 2,
+            },
+            I::LoadI {
+                dst: Reg(2),
+                value: i as i64,
+            },
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(0),
+                src: Reg(0),
+            },
+            I::Jmp { offset: -4 },
+            if i % 3 == 2 {
+                I::Jmp { offset: -2 }
+            } else {
+                I::Nop
+            },
+        ]);
+    }
+    code.push(I::Ret { value: Reg(0) });
+    let loops = regions(VbcModule::new("many".into()), &code);
+    assert_eq!(loops.len(), COUNT / 3);
+    for (i, mut osr) in loops.into_iter().enumerate() {
+        assert!(matches!(
+            osr.region.instructions[2].instr,
+            I::LoadI { value, .. } if value == (i * 3) as i64
+        ));
+        let pcs = [osr.entry_pc, osr.exit_pcs[0]];
+        let map = OsrResumes::compile(&mut osr, &pcs).unwrap();
+        assert_eq!(map.writes.as_ref(), &[OsrWrite::Int(Reg(0))]);
+        assert_eq!(map.at(pcs[0]), map.at(pcs[1]));
+    }
+}
 
 // r0 and r2 are live inputs, only r1 is live at the return. The high
 // temporary has been assigned before the fault but is dead at all exits.

@@ -2174,21 +2174,33 @@ fn rep_to_osr_entry_kind(rep: ValueRep) -> Option<OsrEntryKind> {
     }
 }
 
-/// An incoming value may survive to an OSR exit without ever being read
-/// inside the region. Keep that fact separate from the kind lattice, where
-/// Unknown joined with an Int backedge would otherwise silently become Int.
-/// This is verifier scratch only. No dirty bits in the native loop.
-#[derive(Clone, Copy, Default)]
-struct EntrySlots([u64; (MAX_JIT_REGISTERS as usize).div_ceil(64)]);
+/// A verifier row for a checked register window. Liveness and inherited
+/// entry values use separate tables with the same bounded representation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RegisterSet([u64; (MAX_JIT_REGISTERS as usize).div_ceil(64)]);
 
-impl EntrySlots {
+impl RegisterSet {
+    fn all(n_regs: usize) -> Self {
+        let mut set = Self::default();
+        let words = n_regs / 64;
+        set.0[..words].fill(u64::MAX);
+        let tail = n_regs % 64;
+        if tail != 0 {
+            set.0[words] = (1u64 << tail) - 1;
+        }
+        set
+    }
+
+    fn insert(&mut self, r: usize) {
+        self.0[r / 64] |= 1 << (r % 64);
+    }
+
     fn contains(&self, r: usize) -> bool {
         self.0[r / 64] & (1 << (r % 64)) != 0
     }
 
-    fn define(&mut self, r: Reg) {
-        let i = usize::from(r.0);
-        self.0[i / 64] &= !(1 << (i % 64));
+    fn remove(&mut self, r: usize) {
+        self.0[r / 64] &= !(1 << (r % 64));
     }
 
     fn merge(&mut self, incoming: Self) -> bool {
@@ -2211,36 +2223,34 @@ fn compute_function_liveness(
     pc_to_full_idx: &Map<u32, usize>,
     full_targets: &[Option<usize>],
     n_regs: usize,
-) -> Vec<Vec<bool>> {
+) -> List<RegisterSet> {
     let total = decoded.len();
-    let mut try_handlers: Vec<usize> = Vec::new();
-    for (i, (_, next_pc, instr)) in decoded.iter().enumerate() {
+    let all = RegisterSet::all(n_regs);
+    let mut is_handler = List::from_elem(false, total);
+    for (_, next_pc, instr) in decoded {
         if let Instruction::TryBegin { handler_offset } = instr {
             let target = i64::from(*next_pc) + i64::from(*handler_offset);
             if let Ok(tpc) = u32::try_from(target)
                 && let Some(&hidx) = pc_to_full_idx.get(&tpc)
             {
-                if !try_handlers.contains(&hidx) {
-                    try_handlers.push(hidx);
-                }
+                is_handler[hidx] = true;
             } else {
                 // Unknown handler target: conservatively treat everything live.
-                return vec![vec![true; n_regs]; total];
+                return List::from_elem(all, total);
             }
         }
-        let _ = i;
     }
 
-    let mut live: Vec<Vec<bool>> = vec![vec![false; n_regs]; total];
-    // Only the rows in live survive a transfer. The next instruction may
-    // be on an unrelated path, including across fixed-point passes.
-    let mut out = List::from_elem(false, n_regs);
+    let mut live = List::from_elem(RegisterSet::default(), total);
+    // Every instruction can reach every handler under this conservative
+    // model. Rows grow monotonically, so maintain their union incrementally.
+    let mut handler_uses = RegisterSet::default();
     let mut changed = true;
     while changed {
         changed = false;
         for i in (0..total).rev() {
             let instr = &decoded[i].2;
-            out.fill(false);
+            let mut out = RegisterSet::default();
 
             // Only successful successors see the destination definition.
             let is_uncond_term = matches!(
@@ -2253,25 +2263,28 @@ fn compute_function_liveness(
                     | Instruction::RethrowException
             );
             if !is_uncond_term && i + 1 < total {
-                for r in 0..n_regs {
-                    out[r] |= live[i + 1][r];
-                }
+                out = live[i + 1];
             }
             if let Some(tgt) = full_targets[i] {
-                for r in 0..n_regs {
-                    out[r] |= live[tgt][r];
-                }
+                out.merge(live[tgt]);
             }
 
             // Apply instruction def / use transfer conservatively.
             let mut def: Option<usize> = None;
             let mut use_all = false;
-            let mut extra_uses: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+            // A method call can read the entire register window. Build
+            // the mask directly so no transfer spills a list of operands.
+            let mut uses = RegisterSet::default();
+            let mut read = |r: usize| {
+                if r < n_regs {
+                    uses.insert(r);
+                }
+            };
 
             if let Some(d) = osr_instr_def(instr) {
                 def = Some(usize::from(d.0));
                 osr_instr_uses(instr, |u| {
-                    extra_uses.push(usize::from(u.0));
+                    read(usize::from(u.0));
                 });
             } else {
                 match instr {
@@ -2296,46 +2309,46 @@ fn compute_function_liveness(
                         def = Some(usize::from(dst.0));
                     }
                     Instruction::ProgramStaticSet { value, .. } => {
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::DerefMut { ref_reg, value } => {
-                        extra_uses.push(usize::from(ref_reg.0));
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(ref_reg.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::Concat { dst, a, b }
                     | Instruction::CmpG { dst, a, b, .. } => {
                         def = Some(usize::from(dst.0));
-                        extra_uses.push(usize::from(a.0));
-                        extra_uses.push(usize::from(b.0));
+                        read(usize::from(a.0));
+                        read(usize::from(b.0));
                     }
                     Instruction::MathExtended { sub_op, operands } => {
                         if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
                             def = Some(usize::from(dst.0));
-                            extra_uses.push(usize::from(src.0));
+                            read(usize::from(src.0));
                         } else {
                             use_all = true;
                         }
                     }
                     Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
-                        extra_uses.push(usize::from(cond.0));
+                        read(usize::from(cond.0));
                     }
                     Instruction::JmpCmp { a, b, .. } => {
-                        extra_uses.push(usize::from(a.0));
-                        extra_uses.push(usize::from(b.0));
+                        read(usize::from(a.0));
+                        read(usize::from(b.0));
                     }
                     Instruction::SetE { arr, idx, value } => {
-                        extra_uses.push(usize::from(arr.0));
-                        extra_uses.push(usize::from(idx.0));
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(arr.0));
+                        read(usize::from(idx.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::DropTyped { src, type_ref } => {
                         def = Some(usize::from(src.0));
                         if !is_trivial_scalar_type_ref(type_ref) {
-                            extra_uses.push(usize::from(src.0));
+                            read(usize::from(src.0));
                         }
                     }
                     Instruction::Ret { value } | Instruction::Throw { error: value } => {
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::New { dst, .. }
                     | Instruction::NewList { dst, .. }
@@ -2345,10 +2358,10 @@ fn compute_function_liveness(
                     }
                     Instruction::GetF { dst, obj, .. } => {
                         def = Some(usize::from(dst.0));
-                        extra_uses.push(usize::from(obj.0));
+                        read(usize::from(obj.0));
                     }
                     Instruction::ChkRef { ref_reg } => {
-                        extra_uses.push(usize::from(ref_reg.0));
+                        read(usize::from(ref_reg.0));
                     }
                     Instruction::Ref { dst, src }
                     | Instruction::RefMut { dst, src }
@@ -2358,7 +2371,7 @@ fn compute_function_liveness(
                     | Instruction::RefUnsafe { dst, src, .. }
                     | Instruction::Deref { dst, ref_reg: src } => {
                         def = Some(usize::from(dst.0));
-                        extra_uses.push(usize::from(src.0));
+                        read(usize::from(src.0));
                     }
                     Instruction::SetF { obj, value, .. }
                     | Instruction::ListPush {
@@ -2370,13 +2383,13 @@ fn compute_function_liveness(
                         value,
                         ..
                     } => {
-                        extra_uses.push(usize::from(obj.0));
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(obj.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::Call { dst, args, .. } | Instruction::CallG { dst, args, .. } => {
                         def = Some(usize::from(dst.0));
                         for k in 0..u16::from(args.count) {
-                            extra_uses.push(usize::from(args.start.0.saturating_add(k)));
+                            read(usize::from(args.start.0.saturating_add(k)));
                         }
                     }
                     Instruction::CallM {
@@ -2386,9 +2399,9 @@ fn compute_function_liveness(
                         ..
                     } => {
                         def = Some(usize::from(dst.0));
-                        extra_uses.push(usize::from(receiver.0));
+                        read(usize::from(receiver.0));
                         for k in 0..u16::from(args.count) {
-                            extra_uses.push(usize::from(args.start.0.saturating_add(k)));
+                            read(usize::from(args.start.0.saturating_add(k)));
                         }
                     }
                     Instruction::Pack {
@@ -2398,18 +2411,18 @@ fn compute_function_liveness(
                     } => {
                         def = Some(usize::from(dst.0));
                         for k in 0..u16::from(*count) {
-                            extra_uses.push(usize::from(src_start.0.saturating_add(k)));
+                            read(usize::from(src_start.0.saturating_add(k)));
                         }
                     }
                     Instruction::DebugPrint { value } => {
-                        extra_uses.push(usize::from(value.0));
+                        read(usize::from(value.0));
                     }
                     Instruction::Assert { cond, .. } => {
-                        extra_uses.push(usize::from(cond.0));
+                        read(usize::from(cond.0));
                     }
                     Instruction::Panic { .. } => {}
                     Instruction::PanicValue { message } => {
-                        extra_uses.push(usize::from(message.0));
+                        read(usize::from(message.0));
                     }
                     Instruction::PanicAt {
                         message,
@@ -2417,10 +2430,10 @@ fn compute_function_liveness(
                         line,
                         column,
                     } => {
-                        extra_uses.push(usize::from(message.0));
-                        extra_uses.push(usize::from(file.0));
-                        extra_uses.push(usize::from(line.0));
-                        extra_uses.push(usize::from(column.0));
+                        read(usize::from(message.0));
+                        read(usize::from(file.0));
+                        read(usize::from(line.0));
+                        read(usize::from(column.0));
                     }
                     Instruction::TextExtended { sub_op, operands }
                         if matches!(
@@ -2450,7 +2463,7 @@ fn compute_function_liveness(
                         ) && cursor == operands.len()
                         {
                             def = Some(usize::from(dst.0));
-                            extra_uses.push(usize::from(src.0));
+                            read(usize::from(src.0));
                         } else {
                             use_all = true;
                         }
@@ -2465,15 +2478,15 @@ fn compute_function_liveness(
                             crate::encoding::decode_reg(operands, &mut cursor),
                         ) && cursor == operands.len()
                         {
-                            extra_uses.push(usize::from(list_r.0));
-                            extra_uses.push(usize::from(val_r.0));
-                            extra_uses.push(usize::from(cnt_r.0));
+                            read(usize::from(list_r.0));
+                            read(usize::from(val_r.0));
+                            read(usize::from(cnt_r.0));
                         } else {
                             use_all = true;
                         }
                     }
                     Instruction::DropRef { src } => {
-                        extra_uses.push(usize::from(src.0));
+                        read(usize::from(src.0));
                     }
                     _ => {
                         use_all = true;
@@ -2482,41 +2495,68 @@ fn compute_function_liveness(
             }
 
             if use_all {
-                for r in 0..n_regs {
-                    if !live[i][r] {
-                        live[i][r] = true;
-                        changed = true;
-                    }
-                }
+                out = all;
             } else {
                 if let Some(d) = def
                     && d < n_regs
                 {
-                    out[d] = false;
+                    out.remove(d);
                 }
-                // An exception can leave before a write (e.g. a throwing
-                // Call). A handler then sees the previous destination. Keep
-                // the existing conservative set of possible handler edges.
-                for &hidx in &try_handlers {
-                    for r in 0..n_regs {
-                        out[r] |= live[hidx][r];
-                    }
-                }
-                for u in extra_uses {
-                    if u < n_regs {
-                        out[u] = true;
-                    }
-                }
-                for r in 0..n_regs {
-                    if out[r] && !live[i][r] {
-                        live[i][r] = true;
-                        changed = true;
-                    }
+                // A throwing call can leave before writing its destination.
+                // Merge handler inputs after killing only the successful edge.
+                out.merge(handler_uses);
+                out.merge(uses);
+            }
+            if live[i].merge(out) {
+                changed = true;
+                if is_handler[i] {
+                    handler_uses.merge(live[i]);
                 }
             }
         }
     }
     live
+}
+
+/// Only the header row is needed after the native subgraph converges.
+/// Cold exits are handled by whole-function liveness at their resume PC.
+fn loop_header_liveness(
+    body: &[(u32, u32, Instruction)],
+    succs: &[[Option<usize>; 2]],
+    reachable: &[bool],
+    deopt: &[bool],
+    n_regs: usize,
+) -> RegisterSet {
+    let mut live = List::from_elem(RegisterSet::default(), body.len());
+    loop {
+        let mut changed = false;
+        for rel in (0..body.len()).rev() {
+            if !reachable[rel] || deopt[rel] {
+                continue;
+            }
+            let mut needed = RegisterSet::default();
+            for &succ in succs[rel].iter().flatten() {
+                needed.merge(live[succ]);
+            }
+            let instr = &body[rel].2;
+            if let Some(dst) = osr_instr_def(instr)
+                && usize::from(dst.0) < n_regs
+            {
+                needed.remove(usize::from(dst.0));
+            }
+            // A read-modify-write reads the old destination.
+            osr_instr_uses(instr, |u| {
+                let r = usize::from(u.0);
+                if r < n_regs {
+                    needed.insert(r);
+                }
+            });
+            changed |= live[rel].merge(needed);
+        }
+        if !changed {
+            return live[0];
+        }
+    }
 }
 
 fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
@@ -3222,11 +3262,22 @@ fn verify_loop_regions(
         return results;
     }
 
+    // For a contiguous loop, all incoming branches to a PC originate
+    // inside the loop iff the first and last sources do. Index them once
+    // so each disjoint pass only visits its own instructions.
+    let mut incoming = List::from_elem((total_instrs, 0usize), total_instrs);
+    for (source, target) in full_targets.iter().enumerate() {
+        if let Some(target) = *target {
+            let (first, last) = &mut incoming[target];
+            *first = (*first).min(source);
+            *last = source;
+        }
+    }
+
     let fn_live =
         compute_function_liveness(&decoded, &pc_to_full_idx, &full_targets, usize::from(desc.register_count));
 
     let n_regs = usize::from(desc.register_count);
-    let mut used_mask = List::from_elem(false, n_regs);
 
     let mut ranges = intervals.into_iter();
     let mut joining = false;
@@ -3258,14 +3309,11 @@ fn verify_loop_regions(
         }
         // Single-entry check: no instruction outside [start_idx..=end_idx] may
         // branch into an interior instruction (start_idx + 1 ..= end_idx).
-        for (idx, tgt) in full_targets.iter().enumerate() {
-            if (idx < start_idx || idx > end_idx)
-                && let Some(t) = *tgt
-                && t > start_idx
-                && t <= end_idx
-            {
-                continue 'interval;
-            }
+        if incoming.as_slice()[start_idx + 1..=end_idx]
+            .iter()
+            .any(|&(first, last)| first < start_idx || last > end_idx)
+        {
+            continue 'interval;
         }
 
         let body_len = end_idx - start_idx + 1;
@@ -3286,138 +3334,45 @@ fn verify_loop_regions(
         for rel in 0..body_len {
             let full_idx = start_idx + rel;
             let (_, _, ref instr) = decoded[full_idx];
-            let reg_ok = |r: Reg| r.0 < reg_limit;
+            // Cold paths must use the same admission rules as span discovery.
+            // A bypass around a faulting literal or an addressed DropTyped
+            // makes the loop eligible, but the operation still belongs to Tier 0.
             let valid = match instr {
                 Instruction::Ret { .. } => returns && scalar_return(instr),
-                Instruction::Nop => true,
-                Instruction::Mov { dst, src } => reg_ok(*dst) && reg_ok(*src),
-                Instruction::LoadI { dst, .. }
-                | Instruction::LoadSmallI { dst, .. }
-                | Instruction::LoadF { dst, .. }
-                | Instruction::LoadTrue { dst }
-                | Instruction::LoadFalse { dst }
-                | Instruction::LoadUnit { dst } => reg_ok(*dst),
-                Instruction::LoadK { dst, const_id } => {
-                    if !reg_ok(*dst) {
-                        false
-                    } else {
-                        match module.constants.get(*const_id as usize) {
-                            Some(Constant::Int(v)) => {
-                                loop_consts[rel] = Some(*v);
-                                true
-                            }
-                            Some(Constant::Float(v)) => {
-                                loop_consts[rel] = Some(v.to_bits() as i64);
-                                true
-                            }
-                            _ => false,
-                        }
-                    }
+                _ if !is_osr_op_allowed(instr) => false,
+                Instruction::LoadK { const_id, .. } => {
+                    loop_consts[rel] = match module.constants.get(*const_id as usize) {
+                        Some(Constant::Int(v)) => Some(*v),
+                        Some(Constant::Float(v)) => Some(v.to_bits() as i64),
+                        _ => None,
+                    };
+                    loop_consts[rel].is_some()
                 }
-                Instruction::DropTyped { src, type_ref } => {
-                    reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
-                }
-                Instruction::CloneTyped { dst, src, type_ref } => {
-                    reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
-                }
-                Instruction::Not { dst, src }
-                | Instruction::CvtIF { dst, src }
-                | Instruction::CvtBI { dst, src }
-                | Instruction::CvtToF { dst, src }
-                | Instruction::CvtToI { dst, src }
-                | Instruction::CvtFI { dst, src, .. }
-                | Instruction::UnaryI { dst, src, .. } => reg_ok(*dst) && reg_ok(*src),
-                Instruction::BinaryI { op, dst, a, b } => {
-                    matches!(
-                        op,
-                        BinaryIntOp::Add
-                            | BinaryIntOp::Sub
-                            | BinaryIntOp::Mul
-                            | BinaryIntOp::Div
-                            | BinaryIntOp::Mod
-                    ) && reg_ok(*dst)
-                        && reg_ok(*a)
-                        && reg_ok(*b)
-                }
-                Instruction::BinaryF { op, dst, a, b } => {
-                    matches!(
-                        op,
-                        BinaryFloatOp::Add
-                            | BinaryFloatOp::Sub
-                            | BinaryFloatOp::Mul
-                            | BinaryFloatOp::Div
-                    ) && reg_ok(*dst)
-                        && reg_ok(*a)
-                        && reg_ok(*b)
-                }
-                Instruction::UnaryF { op, dst, src } => {
-                    matches!(op, UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt)
-                        && reg_ok(*dst)
-                        && reg_ok(*src)
-                }
-                Instruction::MathExtended { sub_op, operands } => {
-                    decode_pure_unary_math_f64(*sub_op, operands)
-                        .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
-                }
-                Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
-                Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
-                    reg_ok(*dst) && reg_ok(*a) && reg_ok(*b)
-                }
-                Instruction::Len { dst, arr, .. } => reg_ok(*dst) && reg_ok(*arr),
-                Instruction::GetE { dst, arr, idx } => reg_ok(*dst) && reg_ok(*arr) && reg_ok(*idx),
-                Instruction::SetE { arr, idx, value } => {
-                    reg_ok(*arr) && reg_ok(*idx) && reg_ok(*value)
-                }
-                Instruction::GetF { dst, obj, .. } => reg_ok(*dst) && reg_ok(*obj),
-                Instruction::Call {
-                    dst,
-                    func_id: callee_raw,
-                    args,
-                } => {
+                Instruction::Call { func_id: callee_raw, args, .. } => {
                     let callee_id = FunctionId(*callee_raw);
-                    if !reg_ok(*dst)
-                        || !(0..u16::from(args.count))
-                            .all(|k| reg_ok(Reg(args.start.0.saturating_add(k))))
-                        || callee_id == func_id
-                    {
-                        false
-                    } else if let Some(cf) = facts.get(callee_id)
-                        && cf.param_reps.len() == usize::from(args.count)
-                        && is_scalar_rep(cf.return_rep)
-                        && ((cf.pure_no_alloc
-                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r)))
-                            || (!allow_returns
-                                && cf
-                                    .param_ownership
-                                    .iter()
-                                    .any(|&o| o == OwnershipFact::Borrowed)))
-                    {
-                        match safe_resolve(callee_id) {
-                            CalleeResolution::ConstGetter { bits, .. }
-                                if args.count == 0 && cf.pure_no_alloc =>
-                            {
-                                loop_consts[rel] = Some(bits);
-                                true
-                            }
-                            CalleeResolution::Native(nc)
-                                if (nc.callee_view_count == 0 && cf.pure_no_alloc)
-                                    || (!allow_returns
-                                        && nc.callee_view_count > 0
-                                        && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
-                            {
-                                loop_native_callees[rel] = Some(nc);
-                                true
-                            }
-                            _ => false,
+                    let Some(cf) = facts.get(callee_id) else {
+                        continue 'interval;
+                    };
+                    match safe_resolve(callee_id) {
+                        CalleeResolution::ConstGetter { bits, .. }
+                            if args.count == 0 && cf.pure_no_alloc =>
+                        {
+                            loop_consts[rel] = Some(bits);
+                            true
                         }
-                    } else {
-                        false
+                        CalleeResolution::Native(nc)
+                            if (nc.callee_view_count == 0 && cf.pure_no_alloc)
+                                || (!allow_returns
+                                    && nc.callee_view_count > 0
+                                    && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
+                        {
+                            loop_native_callees[rel] = Some(nc);
+                            true
+                        }
+                        _ => false,
                     }
                 }
-                Instruction::Jmp { .. } => true,
-                Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => reg_ok(*cond),
-                Instruction::JmpCmp { a, b, .. } => reg_ok(*a) && reg_ok(*b),
-                _ => false,
+                _ => true,
             };
             if !valid {
                 // Only native OSR implements arbitrary cold side exits. The
@@ -3524,52 +3479,22 @@ fn verify_loop_regions(
             continue 'interval;
         }
 
-        // Standard backward liveness over reachable non-deopt instructions in [0..body_len)
-        // to find exact live-in set at header 0. Cold deopt instructions never execute
-        // natively so they do not pull non-scalar outer-frame operands into native live-ins.
-        let mut live_in: Vec<Vec<bool>> = vec![vec![false; n_regs]; body_len];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for rel in (0..body_len).rev() {
-                if !reachable_from_header[rel] || loop_deopt[rel] {
-                    continue;
-                }
-                let instr = &decoded[start_idx + rel].2;
-                let def = osr_instr_def(instr).map(|r| usize::from(r.0));
-                used_mask.fill(false);
-                osr_instr_uses(instr, |u| {
-                    let ui = usize::from(u.0);
-                    if ui < n_regs {
-                        used_mask[ui] = true;
-                    }
-                });
-                for r in 0..n_regs {
-                    let mut needed = used_mask[r];
-                    if !needed && def != Some(r) {
-                        for s in succs[rel].iter().flatten() {
-                            if live_in[*s][r] {
-                                needed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if needed && !live_in[rel][r] {
-                        live_in[rel][r] = true;
-                        changed = true;
-                    }
-                }
-            }
-        }
+        let header_live = loop_header_liveness(
+            &decoded.as_slice()[start_idx..=end_idx],
+            &succs,
+            &reachable_from_header,
+            &loop_deopt,
+            n_regs,
+        );
 
-        // Stage 1: infer entry kind for every register in `live_in[0]` by
+        // Stage 1: infer the entry kind for each live header register by
         // tracing its first-use instructions (stopping whenever redefined).
         let mut entry_kinds: Vec<Option<OsrEntryKind>> = vec![None; n_regs];
         // Seed known borrowed array/list function parameters so loops that only
         // read/copy elements via `GetE -> CloneTyped -> SetE` (with no scalar
         // arithmetic on the element) still determine the exact `ArrayElemKind`.
         for p in 0..desc.params.len().min(n_regs) {
-            if !live_in[0][p] {
+            if !header_live.contains(p) {
                 continue;
             }
             if let Some(vp) = classify_view_param(module, desc, p, fact, 0) {
@@ -3597,17 +3522,13 @@ fn verify_loop_regions(
             }
         }
         for r in 0..n_regs {
-            if !live_in[0][r] {
+            if !header_live.contains(r) {
                 continue;
             }
-            let mut visited_use = vec![false; body_len];
             let mut queue: Vec<(usize, usize)> = vec![(0, r)]; // (rel_idx, tracked_reg)
             let mut tracked_seen: Set<(usize, usize)> = Set::new();
             tracked_seen.insert((0, r));
             while let Some((rel, reg)) = queue.pop() {
-                if reg == r {
-                    visited_use[rel] = true;
-                }
                 if loop_deopt[rel] {
                     continue;
                 }
@@ -3779,7 +3700,6 @@ fn verify_loop_regions(
                     }
                 }
             }
-            let _ = visited_use;
         }
 
         // Stage 2: resolve `elem` (`Float` or `Int`) for every live-in Array
@@ -3795,18 +3715,23 @@ fn verify_loop_regions(
             }
         }
         for _pass in 0..6 {
+            // Only a live-in array can contribute a constraint in this pass.
+            if !entry_kinds.iter().any(|k| matches!(k, Some(OsrEntryKind::Array { .. }))) {
+                break;
+            }
             let mut progress = false;
             // Forward scalar/array propagation for this pass.
             let mut fwd: Vec<Vec<Option<OsrEntryKind>>> = vec![vec![None; n_regs]; body_len];
             let mut fwd_vis = vec![false; body_len];
-            fwd[0] = entry_kinds.clone();
+            fwd[0].copy_from_slice(&entry_kinds);
             fwd_vis[0] = true;
+            let mut cur = List::from_elem(None, n_regs);
             let mut wl = vec![0usize];
             while let Some(rel) = wl.pop() {
                 if loop_deopt[rel] {
                     continue;
                 }
-                let mut cur = fwd[rel].clone();
+                cur.copy_from_slice(&fwd[rel]);
                 let instr = &decoded[start_idx + rel].2;
                 match instr {
                     Instruction::LoadI { dst, .. }
@@ -3949,7 +3874,10 @@ fn verify_loop_regions(
                                 // Conversely, if `value` is a live-in scalar whose kind
                                 // wasn't yet known, infer it from `arr`'s element kind.
                                 let vr = usize::from(value.0);
-                                if live_in[0][vr] && entry_kinds[vr].is_none() && !written_mask[vr] {
+                                if header_live.contains(vr)
+                                    && entry_kinds[vr].is_none()
+                                    && !written_mask[vr]
+                                {
                                     entry_kinds[vr] = Some(match ae {
                                         ArrayElemKind::Float => OsrEntryKind::Float,
                                         ArrayElemKind::Int => OsrEntryKind::Int,
@@ -3964,7 +3892,7 @@ fn verify_loop_regions(
                 for &s in succs[rel].iter().flatten() {
                     if !fwd_vis[s] {
                         fwd_vis[s] = true;
-                        fwd[s] = cur.clone();
+                        fwd[s].copy_from_slice(&cur);
                         wl.push(s);
                     } else {
                         let mut ch = false;
@@ -3984,6 +3912,9 @@ fn verify_loop_regions(
             // Backward consumer check on every `GetE { dst, arr, .. }` whose `arr`
             // is a live-in array still missing `elem`.
             for rel in 0..body_len {
+                if loop_deopt[rel] || !reachable_from_header[rel] {
+                    continue;
+                }
                 if let Instruction::GetE { dst, arr, .. } = &decoded[start_idx + rel].2 {
                     let arr_r = usize::from(arr.0);
                     let Some(OsrEntryKind::Array {
@@ -4003,6 +3934,9 @@ fn verify_loop_regions(
                     let mut found: Option<ArrayElemKind> = None;
                     let mut conflict = false;
                     while let Some((u_rel, u_reg)) = q.pop() {
+                        if loop_deopt[u_rel] {
+                            continue;
+                        }
                         let u_instr = &decoded[start_idx + u_rel].2;
                         let inferred_elem = match u_instr {
                             Instruction::BinaryF { a, b, .. } | Instruction::CmpF { a, b, .. }
@@ -4160,7 +4094,7 @@ fn verify_loop_regions(
         let mut live_in_scalars: List<(u16, ScalarSlotKind)> = List::new();
         let mut entry_state = List::from_elem(ScalarSlotKind::Unknown, n_regs);
         for r in 0..n_regs {
-            if !live_in[0][r] {
+            if !header_live.contains(r) {
                 continue;
             }
             let Some(ek) = entry_kinds[r] else {
@@ -4306,9 +4240,15 @@ fn verify_loop_regions(
             vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); total_region_len];
         let mut visited = vec![false; total_region_len];
         let mut in_wl = vec![false; total_region_len];
-        let mut inherited = List::from_elem(EntrySlots::default(), total_region_len);
-        inherited[0].0.fill(u64::MAX);
-        states[0] = entry_state;
+        // A register can survive from entry without being read natively.
+        // Keep that fact separate from the kind lattice, where Unknown
+        // joined with an Int backedge would otherwise silently become Int.
+        let mut inherited = List::from_elem(RegisterSet::default(), total_region_len);
+        inherited[0] = RegisterSet::all(n_regs);
+        // The transfer scratch and the preallocated input rows have the
+        // same fixed width, including when a loop revisits a successor.
+        let mut out = entry_state;
+        states[0].copy_from_slice(&out);
         visited[0] = true;
         in_wl[0] = true;
         let mut wl = vec![0usize];
@@ -4329,7 +4269,7 @@ fn verify_loop_regions(
                 }
                 continue;
             }
-            let mut out = states[idx].clone();
+            out.copy_from_slice(&states[idx]);
             let mut has_fallthrough = true;
             let mut branch_succ: Option<usize> = None;
             let req_read = |st: &[ScalarSlotKind], r: Reg, exp: ScalarSlotKind| -> bool {
@@ -4348,7 +4288,9 @@ fn verify_loop_regions(
                     let r = usize::from(src.0);
                     not_view(*src)
                         && (out[r] == ScalarSlotKind::Unknown || out[r].is_live_value())
-                        && fn_live.get(start_idx + idx + 1).is_some_and(|live| !live[r])
+                        && fn_live
+                            .get(start_idx + idx + 1)
+                            .is_some_and(|live| !live.contains(r))
                 }
                 Instruction::Mov { dst, src } => {
                     let sk = out[usize::from(src.0)];
@@ -4941,7 +4883,7 @@ fn verify_loop_regions(
             }
             let mut surviving = inherited[idx];
             if let Some(dst) = osr_instr_def(&item.instr) {
-                surviving.define(dst);
+                surviving.remove(usize::from(dst.0));
             }
             let mut prop = |succ: usize| {
                 if succ >= total_region_len {
@@ -4950,7 +4892,7 @@ fn verify_loop_regions(
                 if !visited[succ] {
                     visited[succ] = true;
                     inherited[succ] = surviving;
-                    states[succ] = out.clone();
+                    states[succ].copy_from_slice(&out);
                     if !in_wl[succ] {
                         in_wl[succ] = true;
                         wl.push(succ);
@@ -5014,8 +4956,11 @@ fn verify_loop_regions(
         for &(r, kind) in &live_in_scalars {
             seeds[usize::from(r)] = kind;
         }
-        let mut dead_resume_slots: Vec<(usize, usize)> = Vec::new();
-        for (idx, item) in region_instrs.iter().enumerate() {
+        for (idx, item) in region_instrs.iter_mut().enumerate() {
+            // Use the same guard classification as the backend. GetF of an
+            // already checked array view has no scalar unboxing guard.
+            item.resolved_field_kind = resolved_field_kinds[idx];
+            item.call_view_map = call_view_maps[idx];
             if !visited[idx] {
                 continue;
             }
@@ -5025,15 +4970,18 @@ fn verify_loop_regions(
             let full_resume_idx = if resume < body_len {
                 start_idx + resume
             } else {
-                let Some(&fi) = pc_to_full_idx.get(&region_instrs[resume].pc) else {
+                let Some(&fi) = pc_to_full_idx.get(&exit_pcs[resume - body_len]) else {
                     continue 'interval;
                 };
                 fi
             };
             for &wr in &written_regs {
                 let r = usize::from(wr);
-                if !address_taken[r] && !fn_live[full_resume_idx][r] {
-                    dead_resume_slots.push((resume, r));
+                if !address_taken[r] && !fn_live[full_resume_idx].contains(r) {
+                    // Deadness depends only on the resume PC. Filter this
+                    // row in place even if multiple branches name it. Live
+                    // slots still need the inheritance check on every edge.
+                    states[resume][r] = ScalarSlotKind::Unknown;
                     continue;
                 }
                 let kind = states[resume][r];
@@ -5052,14 +5000,9 @@ fn verify_loop_regions(
                 }
             }
         }
-        for (resume, r) in dead_resume_slots {
-            states[resume][r] = ScalarSlotKind::Unknown;
-        }
 
         let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
         for (idx, item) in region_instrs.iter_mut().enumerate() {
-            item.resolved_field_kind = resolved_field_kinds[idx];
-            item.call_view_map = call_view_maps[idx];
             if visited[idx] {
                 for r in 0..n_regs {
                     summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
