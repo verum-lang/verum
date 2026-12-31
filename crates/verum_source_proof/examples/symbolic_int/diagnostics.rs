@@ -33,7 +33,7 @@ pub(super) fn invalid(code: &'static str) -> Diagnostic {
     }
 }
 
-fn unsupported(code: &'static str) -> Diagnostic {
+pub(super) fn unsupported(code: &'static str) -> Diagnostic {
     Diagnostic {
         outcome: "unsupported",
         ..invalid(code)

@@ -52,7 +52,10 @@ fn whole_file_and_consumer_pins_are_separate() {
     assert_eq!(items[2]["component"], 1);
     assert_ne!(items[1]["id"], items[2]["id"]);
     assert_ne!(items[1]["span"], items[2]["span"]);
-    assert_eq!(f[2]["components"][0]["support"], "unsupported");
+    assert_eq!(f[2]["client"], "affine-int");
+    assert_eq!(f[2]["components"][0]["support"], "affine");
+    let extend = build_integer(SOURCE, "extend").unwrap();
+    assert_eq!(f[2]["plan_sha256"], pin(&extend).unwrap().as_str());
 }
 
 #[test]
@@ -169,7 +172,7 @@ fn exact_limit_includes_the_lf_and_source_edits_do_not_reuse_review() {
     assert_eq!(line(&"x".repeat(MAX_BYTES - 2)).unwrap_err(), "byte_limit");
     let msg = inventory(SOURCE, NAMES).unwrap();
     let outer: Value = serde_json::from_slice(msg.as_slice()).unwrap();
-    assert_eq!(outer["unsupported_count"], 1);
+    assert_eq!(outer["unsupported_count"], 0);
     assert_eq!(
         outer["functions"][0]["requires"].as_array().unwrap().len(),
         1
@@ -181,4 +184,25 @@ fn exact_limit_includes_the_lf_and_source_edits_do_not_reuse_review() {
     ] {
         assert!(review(&source, NAMES, Some(msg.as_slice())).is_err());
     }
+}
+
+#[test]
+fn a_late_non_difference_rejects_the_entire_affine_projection() {
+    let mixed = SOURCE.replace(
+        "ensures result == now + ttl",
+        "ensures result == now + ttl && result > 0",
+    );
+    let bytes = inventory(&mixed, NAMES).unwrap();
+    let parsed: Value = serde_json::from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(parsed["unsupported_count"], 2);
+    let function = &parsed["functions"][2];
+    for i in 0..2 {
+        assert_eq!(function["components"][i]["support"], "unsupported");
+    }
+    let mut other = parsed.clone();
+    other["functions"][2]["client"] = json!("affine-int");
+    assert_eq!(
+        review(&mixed, NAMES, Some(line(&other).unwrap().as_slice())).unwrap_err(),
+        "inventory_mismatch"
+    );
 }

@@ -8,8 +8,9 @@
 //! exact bytes including LF. Exit 0 means inventory equality or generation,
 //! even if some projections are unsupported. Exit 2 gives no inventory.
 //!
-//! "int" means Complete::from_selection admitted the entire function. "guard" means
-//! Obligation::from_selection built this occurrence's symbolic type. Neither implies
+//! "int" and "affine" require whole-function admission by the respective
+//! symbolic or direct affine projection. "guard" means
+//! Obligation::from_selection built this occurrence's symbolic type. None implies
 //! availability of evidence, reachability, arithmetic semantics or replay.
 //! No complete source inventory is issued for unsupported source syntax.
 //! Apply host resource limits when handling untrusted source.
@@ -30,8 +31,11 @@ use verum_source_proof::{
     guard_intent::{
         Error, Primitive,
         plan::{
-            difference::symbolic::Complete,
-            file::{FilePlan, Scope},
+            difference::{
+                affine::{Definition, Failure},
+                symbolic::Complete,
+            },
+            file::{FilePlan, Scope, Selection},
         },
     },
     sha256,
@@ -63,6 +67,29 @@ fn support<T>(
         Ok(_) => Ok(kind),
         Err(Error::Unsupported) => Ok("unsupported"),
         Err(error) => Err(cause(error)),
+    }
+}
+
+// The selected client is part of the reviewed inventory. Try a direct
+// substitution only for a shape the general difference language cannot
+// express. Exhaustion and arithmetic failures cannot select a new domain.
+fn integer_client(selection: Selection<'_>) -> Result<(&'static str, &'static str)> {
+    match Complete::from_selection(selection) {
+        Ok(_) => return Ok(("symbolic-int", "int")),
+        Err(Error::Unsupported) => {}
+        Err(error) => return Err(cause(error)),
+    }
+    let checked = Definition::from_selection(selection)
+        .and_then(|def| def.complete().map_err(|error| error.cause));
+    match checked {
+        Ok(_) => Ok(("affine-int", "affine")),
+        Err(
+            Failure::Unsupported | Failure::NotDifference | Failure::Source(Error::Unsupported),
+        ) => Ok(("symbolic-int", "unsupported")),
+        Err(Failure::Source(error)) => Err(cause(error)),
+        Err(Failure::ResourceExhausted) => Err("resource_exhausted"),
+        Err(Failure::ArithmeticRange) => Err("arithmetic_range"),
+        Err(_) => Err("incomplete_inventory"),
     }
 }
 
@@ -142,11 +169,10 @@ fn inventory(source: &str, names: &[&str]) -> Result<List<u8>> {
         let ctx = &plan.context;
         let name = ctx.owner.declaration.as_str();
         let (plan_sha256, profile, int_support) = match ctx.result_type {
-            Primitive::Int => (
-                pin(plan)?,
-                "symbolic-int",
-                Some(support(Complete::from_selection(selection), "int")?),
-            ),
+            Primitive::Int => {
+                let (client, status) = integer_client(selection)?;
+                (pin(plan)?, client, Some(status))
+            }
             Primitive::Bool => {
                 // guard-replay binds a single-name FilePlan, not a bare Plan.
                 let single = line(&selection.single())?;

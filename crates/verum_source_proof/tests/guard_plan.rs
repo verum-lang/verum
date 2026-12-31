@@ -252,6 +252,8 @@ fn denials_allow_permanent_refusal_but_the_positive_component_does_not() {
     }
 }
 
+#[path = "guard_plan/affine.rs"]
+mod affine;
 #[path = "guard_plan/deadline.rs"]
 mod deadline;
 #[path = "guard_plan/domain.rs"]

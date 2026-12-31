@@ -12,6 +12,7 @@ use verum_proof::{
     difference_branch_load as wire,
 };
 
+pub mod affine;
 mod prefix;
 pub mod symbolic;
 pub use prefix::{ComponentState, Outcome, PrefixReport};
