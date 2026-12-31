@@ -451,6 +451,7 @@ pub(super) fn elide_copies_and_moves(
             || ever_addr_taken.contains(r_tmp)
             || ever_addr_taken.contains(r_final)
             || has_any_drop(body, r_tmp)
+            || has_any_drop(body, r_final)
             || facts[pc].uses.contains(r_final)
         {
             continue;
