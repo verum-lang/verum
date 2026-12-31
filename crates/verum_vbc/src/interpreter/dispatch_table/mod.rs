@@ -1046,7 +1046,7 @@ pub(super) fn call_function_sync_preserving_throw(
     state: &mut InterpreterState,
     func_id: FunctionId,
     args: &[Value],
-    witnesses: Option<Box<[crate::types::TypeRef]>>,
+    witnesses: &std::sync::Arc<[crate::types::TypeRef]>,
     normal_glue: bool,
 ) -> InterpreterResult<SyncFrameOutcome> {
     let func = state
@@ -1064,8 +1064,10 @@ pub(super) fn call_function_sync_preserving_throw(
         for (i, value) in args.iter().enumerate() {
             state.registers.set(base, Reg(i as u16), *value);
         }
-        if let Some(witnesses) = witnesses {
-            state.call_stack.set_generic_witnesses(witnesses);
+        if !witnesses.is_empty() {
+            state.call_stack.attach_witnesses(super::stack::WitnessTable::Shared(
+                std::sync::Arc::clone(witnesses),
+            ));
         }
     })
 }

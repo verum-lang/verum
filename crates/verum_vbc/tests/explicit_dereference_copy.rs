@@ -856,7 +856,7 @@ fn owners(a: Shared<First>, b: Shared<Second>, c: Shared<dyn Report>) {}
                 panic!("{route}: expected Shared.drop")
             };
             assert_eq!(owner, *base);
-            assert_eq!(type_args.as_slice(), args.as_slice());
+            assert_eq!(type_args.as_ref(), args.as_slice());
             args[0].clone()
         };
         let (first, second, erased) = (payload(0), payload(1), payload(2));

@@ -264,6 +264,37 @@ fn probe() -> Int {
 }
 
 #[test]
+fn repeated_generic_glue_keeps_each_destructors_witness_and_order() {
+    const BODY: &str = r#"
+type Envelope<T> is { value: T };
+implement<T: Drop> Drop for Envelope<T> { fn drop(&mut self) { self.value.drop(); } }
+type Digit is { counter: &mut Int, digit: Int };
+implement Drop for Digit { fn drop(&mut self) { *self.counter = *self.counter * 10 + self.digit; } }
+fn probe() -> Int {
+    let mut drops = 0;
+    dispose<Envelope<Guard>>(Envelope { value: Guard { drops: &mut drops, marker: 41 } });
+    dispose<Envelope<Digit>>(Envelope { value: Digit { counter: &mut drops, digit: 2 } });
+    dispose<Envelope<Guard>>(Envelope { value: Guard { drops: &mut drops, marker: 43 } });
+    drops
+}
+"#;
+    for bootstrap in [false, true] {
+        let module = compile(BODY, bootstrap);
+        let entry = module.find_function_by_name("drop_runtime.probe").unwrap();
+        let dispose = module.find_function_by_name("drop_runtime.dispose").unwrap();
+        let mut interpreter = Interpreter::new(Arc::new(module));
+        for _ in 0..3 {
+            // Guard increments, Digit appends 2, Guard increments again.
+            assert_eq!(interpreter.execute_function(entry).unwrap().as_i64(), 13);
+        }
+        let missing = interpreter
+            .execute_function_with_args(dispose, &[verum_vbc::Value::from_i64(42)])
+            .expect_err("no earlier frame supplies this witness");
+        assert!(missing.to_string().contains("unresolved declaration witnesses for T0"));
+    }
+}
+
+#[test]
 fn none_and_unselected_sum_payloads_do_not_run_destructors() {
     run(
         r#"

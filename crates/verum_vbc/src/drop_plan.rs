@@ -6,6 +6,7 @@ use crate::{
     mono::TypeSubstitution,
     types::{BuiltinValueStorage, TypeId, TypeKind, TypeRef},
 };
+use std::sync::Arc;
 use verum_common::{Heap, List, Text};
 
 /// Sites that can require an executable destructor, shared by discovery and
@@ -59,8 +60,10 @@ pub enum DropPlan {
         owner_args: List<TypeRef>,
         /// Declared Drop body.
         function: FunctionId,
-        /// Witnesses in the body's declared parameter order.
-        type_args: List<TypeRef>,
+        /// Immutable witnesses in the body's declared parameter order.
+        /// A recursive destructor keeps the same evidence even if the VM
+        /// evicts this plan while a nested call is active.
+        type_args: Arc<[TypeRef]>,
     },
     /// Contiguous owned record or tuple fields.
     Record {
@@ -328,12 +331,16 @@ fn build_inner(
         if !crate::mono::unify_declared_types(receiver, &receiver_type, &mut substitution) {
             return Err("typed destruction Drop receiver belongs to another owner".into());
         }
-        let type_args = descriptor
-            .type_params
-            .iter()
-            .map(|parameter| substitution.get(parameter.id).cloned())
-            .collect::<Option<List<_>>>()
-            .ok_or_else(|| Text::from("typed destruction Drop generic evidence is incomplete"))?;
+        let type_args = if descriptor.type_params.is_empty() {
+            Arc::default()
+        } else {
+            descriptor
+                .type_params
+                .iter()
+                .map(|parameter| substitution.get(parameter.id).cloned())
+                .collect::<Option<Arc<[TypeRef]>>>()
+                .ok_or_else(|| Text::from("typed destruction Drop generic evidence is incomplete"))?
+        };
         if descriptor.bytecode_length == 0
             && descriptor
                 .instructions

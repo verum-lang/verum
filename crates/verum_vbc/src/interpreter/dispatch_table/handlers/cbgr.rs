@@ -1847,12 +1847,16 @@ fn release_drop_owner(state: &mut InterpreterState, owner: Value, generation: u3
     Ok(())
 }
 
+fn remaining_drop_work(budget: usize, count: usize) -> InterpreterResult<usize> {
+    budget.checked_sub(count).ok_or_else(|| InterpreterError::InvalidOperand {
+        message: "typed destruction exceeds its runtime work budget".into(),
+    })
+}
+
 fn reserve_drop_work(work: &mut DropStack<'_>, count: usize, budget: &mut usize)
     -> InterpreterResult<()>
 {
-    let remaining = budget.checked_sub(count).ok_or_else(|| InterpreterError::InvalidOperand {
-        message: "typed destruction exceeds its runtime work budget".into(),
-    })?;
+    let remaining = remaining_drop_work(*budget, count)?;
     work.try_reserve(count).map_err(|_| InterpreterError::InvalidOperand {
         message: "cannot allocate typed destruction workspace".into(),
     })?;
@@ -1865,6 +1869,31 @@ fn push_drop_work<'a>(work: &mut DropStack<'a>, item: DropWork<'a>, budget: &mut
 {
     reserve_drop_work(work, 1, budget)?;
     work.push(item);
+    Ok(())
+}
+
+fn validate_list_elements<'a>(
+    state: &InterpreterState,
+    work: &mut DropStack<'a>,
+    budget: &mut usize,
+    binding: &WorkPlan<'a>,
+    list: super::list_storage::OwnedElements<'_, '_>,
+) -> InterpreterResult<()> {
+    *budget = remaining_drop_work(*budget, 1)?; // final owner release
+    let values = list.values();
+    if matches!(list.element.as_ref(), CleanupPlan::Text) {
+        // Text is a leaf. Validate under the same immutable heap loan in
+        // pop order. Charge even empty words before reporting any bad one.
+        *budget = remaining_drop_work(*budget, values.len())?;
+        for value in values.rev() {
+            typed_drop_fields(state, value, list.element.as_ref())?;
+        }
+        return Ok(());
+    }
+    let element = binding.element(list.element);
+    for value in values {
+        push_drop_work(work, DropWork::Value(value, element.clone()), budget)?;
+    }
     Ok(())
 }
 
@@ -1949,14 +1978,7 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
                 });
             }
             if matches!(plan, DropPlan::Glue { .. }) { continue; }
-            budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
-                message: "typed destruction exceeds its runtime work budget".into(),
-            })?;
-            let values = list.values();
-            let element = binding.element(list.element);
-            for value in values {
-                push_drop_work(&mut work, DropWork::Value(value, element.clone()), &mut budget)?;
-            }
+            validate_list_elements(state, &mut work, &mut budget, &binding, list)?;
             continue;
         }
         if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
@@ -1969,9 +1991,7 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
                 });
             }
             // The detached table still owns a header after the final entry.
-            budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
-                message: "typed destruction exceeds its runtime work budget".into(),
-            })?;
+            budget = remaining_drop_work(budget, 1)?;
             let mut occupied = 0;
             let entry = entry.map(WorkPlan::generated);
             for pair in table.occupied() {
@@ -1988,9 +2008,7 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
         if let Some(DropFields { payload, variant, count }) = typed_drop_fields(state, value, plan)? {
             // Execution needs one final owner-release work item in addition to
             // its field visits. Refuse the same budget before consuming input.
-            budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
-                message: "typed destruction exceeds its runtime work budget".into(),
-            })?;
+            budget = remaining_drop_work(budget, 1)?;
             for index in (0..count).rev() {
                 // SAFETY: typed_drop_fields checked the complete declared extent.
                 let component = unsafe { payload.add(index).read() };
@@ -2152,7 +2170,7 @@ fn execute_drop_plan(
                 state,
                 *function,
                 &[value],
-                (!type_args.is_empty()).then(|| type_args.clone().into_boxed_slice()),
+                type_args,
                 !unwinding && first_failure.is_none(),
             );
             // The method borrows self. The owning drop retires its outer storage

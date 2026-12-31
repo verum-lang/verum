@@ -236,6 +236,19 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     }
     intact(&state);
 
+    // Preflight keeps the checked slots borrowed. Staging even these three
+    // words would spill the two-entry workspace. Execution still owns its
+    // separate queue for detachment, callbacks and exceptional cleanup.
+    let list = list_storage::OwnedElements::resolve(&state, value, &plan).unwrap().unwrap();
+    let mut validation = DropStack::new();
+    let mut left = required - 1;
+    super::validate_list_elements(
+        &state, &mut validation, &mut left, &WorkPlan::Borrowed(&plan), list,
+    ).unwrap();
+    assert_eq!(left, 0);
+    assert!(validation.is_empty() && !validation.spilled());
+    intact(&state);
+
     // Even a refusal after staging every word cannot consume the owner.
     let mut work = DropStack::new();
     let mut budget = required - 1;
@@ -279,4 +292,35 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     assert!(state.heap.read_projected_element(live).is_ok());
     assert!(state.heap.read_projected_element(element).is_err());
     assert!(state.heap.thin_ref(ticket).is_err());
+}
+
+#[test]
+fn text_sequence_validation_charges_the_prefix_before_visiting_it_backwards() {
+    use super::super::{cbgr_helpers, list_storage, text_storage};
+
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("text_preflight".into())));
+    let list = text_storage::split_checked(
+        &mut state, Value::from_small_string("a/b/c").unwrap(), Value::from_small_string("/").unwrap(),
+    ).unwrap();
+    let plan = crate::drop_plan::build(&state.module, &TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+    }).unwrap();
+    let place = cbgr_helpers::resolve_receiver_place(&state, list).unwrap();
+    // Two distinct invalid Text words expose reversed validation order.
+    let wrong = Value::from_i64(17);
+    list_storage::set_index(&mut state, &place, Value::from_i64(0), wrong).unwrap();
+    list_storage::set_index(&mut state, &place, Value::from_i64(2), list).unwrap();
+    let before = state.list_elements(list).unwrap();
+    let required = before.len() + 2;
+    state.config.typed_copy_limits.max_work = required - 1;
+    assert!(matches!(validate_typed_drop(&state, list, &plan),
+        Err(InterpreterError::InvalidOperand { message }) if message.contains("runtime work budget")));
+    state.config.typed_copy_limits.max_work = required;
+    assert!(matches!(validate_typed_drop(&state, list, &plan),
+        Err(InterpreterError::InvalidOperand { message }) if message.contains("complete declared record")));
+    assert_eq!(state.list_elements(list).unwrap(), before);
+    list_storage::set_index(&mut state, &place, Value::from_i64(2), Value::unit()).unwrap();
+    assert!(matches!(validate_typed_drop(&state, list, &plan),
+        Err(InterpreterError::InvalidOperand { message }) if message.contains("live record allocation")));
 }
