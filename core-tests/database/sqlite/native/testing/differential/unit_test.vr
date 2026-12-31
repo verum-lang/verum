@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/testing/differential/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, testing, differential
+
+mount core.database.sqlite.native.testing.differential.{
+    DiffResult, DifferentialMode, compare, is_match,
+};
+
+@test
+fn test_testing_differential_comparison_modes() {
+    let u1 = DiffResult.DrUnit;
+    let u2 = DiffResult.DrUnit;
+    let e1 = DiffResult.DrError("syntax error".clone());
+    let e2 = DiffResult.DrError("different error".clone());
+    let empty1 = DiffResult.DrRows(List.new());
+    let empty2 = DiffResult.DrRows(List.new());
+
+    assert(is_match(&compare(&u1, &u2, &DifferentialMode.MdRowsetEquality)));
+    assert(is_match(&compare(&empty1, &empty2, &DifferentialMode.MdRowsetSorted)));
+    assert(!is_match(&compare(&empty1, &e1, &DifferentialMode.MdRowsetEquality)));
+
+    // MdErrorEquivalence matches identical error messages and flags differing ones
+    let e1_dup = DiffResult.DrError("syntax error".clone());
+    assert(is_match(&compare(&e1, &e1_dup, &DifferentialMode.MdErrorEquivalence)));
+    assert(!is_match(&compare(&e1, &e2, &DifferentialMode.MdErrorEquivalence)));
+    assert(!is_match(&compare(&e1, &u1, &DifferentialMode.MdErrorEquivalence)));
+}

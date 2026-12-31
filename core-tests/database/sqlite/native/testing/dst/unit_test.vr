@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/testing/dst/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, testing, dst
+
+mount core.database.sqlite.native.testing.dst.{
+    AdvanceableClock, step_clock, MockScheduler, round_robin, seeded_scheduler,
+    FaultKind, FaultInjector, no_faults, scripted_faults, ledger_new,
+};
+
+@test
+fn test_testing_dst_clock_schedulers_faults_and_ledger() {
+    let mut clk = step_clock(1000_i64);
+    assert_eq(clk.now_ns(), 1000_i64);
+    assert_eq(clk.advance(500_i64), 1500_i64);
+
+    let mut rr = round_robin();
+    assert_eq(rr.name(), "round_robin");
+    assert_eq(rr.next_choice(3), 0);
+    assert_eq(rr.next_choice(3), 1);
+    assert_eq(rr.next_choice(3), 2);
+
+    let mut ss = seeded_scheduler(42_i64);
+    assert_eq(ss.name(), "seeded");
+    let ch = ss.next_choice(5);
+    assert(ch >= 0 && ch < 5);
+
+    let mut nf = no_faults();
+    assert_eq(nf.name(), "no_faults");
+    assert(nf.next_fault(0) is Maybe.None);
+
+    let mut sf = scripted_faults(List.new());
+    assert_eq(sf.name(), "scripted");
+    assert(sf.next_fault(0) is Maybe.None);
+
+    let mut led = ledger_new(7_i64);
+    assert(!led.was_aborted());
+    led.record_op(0, "pwrite".clone());
+    led.record_fault(1, FaultKind.FkFsyncLost);
+    led.record_advance(10_i64);
+    assert_eq(led.event_count(), 3);
+    led.abort();
+    assert(led.was_aborted());
+}

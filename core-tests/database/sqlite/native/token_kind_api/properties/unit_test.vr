@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/token_kind_api/properties/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, token_kind_api, properties
+
+mount core.database.sqlite.native.token_kind_api.kind.{TokenClass};
+mount core.database.sqlite.native.token_kind_api.properties.{
+    span, byte_length, is_zero_width, skip_in_parse, is_content_bearing,
+};
+
+@test
+fn test_token_span_properties() {
+    let kw = span(TokenClass.TcKeyword, 0, 6, 1, 1);
+    let ws = span(TokenClass.TcWhitespace, 6, 7, 1, 7);
+    let cmt = span(TokenClass.TcLineComment, 7, 15, 1, 8);
+    let empty_lit = span(TokenClass.TcStringLit, 15, 15, 1, 16);
+
+    assert_eq(byte_length(&kw), 6);
+    assert(!is_zero_width(&kw));
+    assert(is_zero_width(&empty_lit));
+    assert(!skip_in_parse(&kw));
+    assert(skip_in_parse(&ws) && skip_in_parse(&cmt));
+    assert(is_content_bearing(&kw));
+    assert(is_content_bearing(&empty_lit));
+    assert(!is_content_bearing(&cmt));
+}

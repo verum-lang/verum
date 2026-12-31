@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/token_kind_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, token_kind_api, kind
+
+mount core.database.sqlite.native.token_kind_api.kind.{
+    TokenClass, class_name, is_meaningful, is_literal, is_comment,
+};
+
+@test
+fn test_token_kind_classifications() {
+    assert_eq(class_name(&TokenClass.TcKeyword), "keyword");
+    assert_eq(class_name(&TokenClass.TcIdentifier), "identifier");
+    assert_eq(class_name(&TokenClass.TcBlobLit), "blob");
+    assert_eq(class_name(&TokenClass.TcParamBind), "param");
+    assert_eq(class_name(&TokenClass.TcLineComment), "line_comment");
+
+    assert(is_meaningful(&TokenClass.TcKeyword));
+    assert(!is_meaningful(&TokenClass.TcWhitespace));
+    assert(!is_meaningful(&TokenClass.TcBlockComment));
+    assert(!is_meaningful(&TokenClass.TcInvalid));
+
+    assert(is_literal(&TokenClass.TcIntegerLit));
+    assert(is_literal(&TokenClass.TcStringLit));
+    assert(!is_literal(&TokenClass.TcOperator));
+
+    assert(is_comment(&TokenClass.TcLineComment));
+    assert(is_comment(&TokenClass.TcBlockComment));
+    assert(!is_comment(&TokenClass.TcWhitespace));
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/threadsafe/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, threadsafe, engine
+
+mount core.database.sqlite.native.threadsafe.mode.{TsMode};
+mount core.database.sqlite.native.threadsafe.engine.{new_engine};
+
+@test
+fn test_threadsafe_engine_downgrade_only_policy() {
+    let mut ser_eng = new_engine(TsMode.TsSerialized);
+    assert_eq(ser_eng.effective_numeric(), 1);
+    assert(ser_eng.request(TsMode.TsMultiThread));
+    assert_eq(ser_eng.effective_numeric(), 2);
+    assert(ser_eng.request(TsMode.TsSingleThread));
+    assert_eq(ser_eng.effective_numeric(), 0);
+
+    // Compile-time MultiThread refuses upgrade to Serialized
+    let mut mt_eng = new_engine(TsMode.TsMultiThread);
+    assert(!mt_eng.request(TsMode.TsSerialized));
+    assert_eq(mt_eng.effective_numeric(), 2);
+    assert(mt_eng.request(TsMode.TsSingleThread));
+    assert_eq(mt_eng.effective_numeric(), 0);
+}

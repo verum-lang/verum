@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/table_metadata/column_info/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, table_metadata, column_info
+
+mount core.database.sqlite.native.table_metadata.column_info.{
+    new_info, is_consistent, affinity_hint,
+};
+
+@test
+fn test_table_metadata_column_info_consistency_and_affinity() {
+    let pk = new_info("INTEGER".clone(), "BINARY".clone(), true, true, true);
+    let bad = new_info("INTEGER".clone(), "BINARY".clone(), false, false, true);
+    let vc = new_info("varchar(64)".clone(), "NOCASE".clone(), false, false, false);
+    let fl = new_info("DOUBLE PRECISION".clone(), "BINARY".clone(), false, false, false);
+    let bl = new_info("BLOB".clone(), "BINARY".clone(), false, false, false);
+    let nm = new_info("DECIMAL(10,2)".clone(), "BINARY".clone(), false, false, false);
+
+    assert(is_consistent(&pk));
+    assert(!is_consistent(&bad));
+    assert_eq(affinity_hint(&pk), "INTEGER");
+    assert_eq(affinity_hint(&vc), "TEXT");
+    assert_eq(affinity_hint(&fl), "REAL");
+    assert_eq(affinity_hint(&bl), "BLOB");
+    assert_eq(affinity_hint(&nm), "NUMERIC");
+}

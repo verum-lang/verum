@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/threadsafe/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, threadsafe, mode
+
+mount core.database.sqlite.native.threadsafe.mode.{
+    TsMode, mode_numeric, mode_name, mode_requires_mutex,
+    mode_allows_shared_handle, from_numeric,
+};
+
+@test
+fn test_threadsafe_modes() {
+    let st = from_numeric(0);
+    let ser = from_numeric(1);
+    let mt = from_numeric(2);
+
+    assert_eq(mode_numeric(&st), 0);
+    assert_eq(mode_numeric(&ser), 1);
+    assert_eq(mode_numeric(&mt), 2);
+
+    assert_eq(mode_name(&st), "single-thread");
+    assert_eq(mode_name(&ser), "serialized");
+    assert_eq(mode_name(&mt), "multi-thread");
+
+    assert(mode_requires_mutex(&ser));
+    assert(!mode_requires_mutex(&mt));
+    assert(!mode_requires_mutex(&st));
+    assert(mode_allows_shared_handle(&ser));
+    assert(!mode_allows_shared_handle(&mt));
+}

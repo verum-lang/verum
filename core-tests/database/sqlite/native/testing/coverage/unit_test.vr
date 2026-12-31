@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/testing/coverage/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, testing, coverage
+
+mount core.database.sqlite.native.testing.coverage.{
+    CoveragePhase, CoverageStratum, tally_new, report_new, phase_quotas,
+};
+
+@test
+fn test_testing_coverage_tally_report_and_phase_quotas() {
+    let mut t = tally_new(CoverageStratum.StL0);
+    assert_eq(t.run_total(), 0);
+    assert_eq(t.pass_rate(), 0);
+    t.record_pass();
+    t.record_pass();
+    t.record_pass();
+    t.record_fail();
+    t.record_skip();
+    assert_eq(t.run_total(), 4);
+    assert_eq(t.pass_rate(), 75);
+
+    let mut rep = report_new();
+    rep.record_pass(&CoverageStratum.StL0);
+    rep.record_pass(&CoverageStratum.StL1);
+    rep.record_pass(&CoverageStratum.StL2);
+    rep.record_pass(&CoverageStratum.StDifferential);
+    assert(rep.meets_phase(&CoveragePhase.PhAlpha));
+    assert(!rep.meets_phase(&CoveragePhase.PhRelease));
+
+    let _q = phase_quotas(&CoveragePhase.PhAlpha);
+}

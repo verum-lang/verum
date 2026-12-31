@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/subprograms/recursion/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subprograms, recursion
+
+mount core.database.sqlite.native.subprograms.program.{SourceEvent, subprogram_new};
+mount core.database.sqlite.native.subprograms.registry.{registry_new};
+mount core.database.sqlite.native.subprograms.recursion.{
+    EnterDecision, guard_new,
+};
+
+@test
+fn test_subprogram_recursion_guard_deny_allow_and_depth() {
+    let mut ra = registry_new();
+    let mut rb = registry_new();
+    let mut rc = registry_new();
+    let id1_a = ra.register(subprogram_new(0, 4, "t1".clone(), SourceEvent.SeTrigger)).unwrap();
+    let id1_b = rb.register(subprogram_new(0, 4, "t1".clone(), SourceEvent.SeTrigger)).unwrap();
+    let id1_c = rc.register(subprogram_new(0, 4, "t1".clone(), SourceEvent.SeTrigger)).unwrap();
+    let id2 = ra.register(subprogram_new(0, 4, "t2".clone(), SourceEvent.SeTrigger)).unwrap();
+
+    let mut g = guard_new();
+    g.set_max_depth(2);
+    assert_eq(g.depth(), 0);
+    assert(g.enter(id1_a) is EnterDecision.RgAllow);
+    assert_eq(g.depth(), 1);
+
+    // Same id denied when recursive_triggers is OFF
+    assert(g.enter(id1_b) is EnterDecision.RgDeny);
+
+    // Enable recursion: second entry allowed, third hits max_depth=2
+    g.allow_recursion(true);
+    assert(g.enter(id1_c) is EnterDecision.RgAllow);
+    assert_eq(g.depth(), 2);
+    assert(g.enter(id2) is EnterDecision.RgDepthExceeded);
+
+    assert(g.leave() is Maybe.Some(_));
+    assert_eq(g.depth(), 1);
+    g.reset();
+    assert_eq(g.depth(), 0);
+}

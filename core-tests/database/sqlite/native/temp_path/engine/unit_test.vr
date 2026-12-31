@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/temp_path/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, temp_path, engine
+
+mount core.database.sqlite.native.temp_path.slot.{TempPathSetOutcome};
+mount core.database.sqlite.native.temp_path.engine.{new_engine};
+
+@test
+fn test_temp_path_engine_dual_slots_and_init_freeze() {
+    let mut eng = new_engine();
+    assert(!eng.temp_frozen() && !eng.data_frozen());
+    assert(eng.sqlite3_temp_directory() is Maybe.None);
+    assert(eng.sqlite3_data_directory() is Maybe.None);
+
+    assert(eng.set_temp_directory(Maybe.Some("/tmp".clone())) is TempPathSetOutcome.SoOk);
+    assert(eng.set_data_directory(Maybe.Some("/data".clone())) is TempPathSetOutcome.SoOk);
+    assert_eq(eng.sqlite3_temp_directory(), Maybe.Some("/tmp".clone()));
+    assert_eq(eng.sqlite3_data_directory(), Maybe.Some("/data".clone()));
+
+    eng.after_initialize();
+    assert(eng.temp_frozen() && eng.data_frozen());
+    assert(eng.set_temp_directory(Maybe.None) is TempPathSetOutcome.SoFrozen);
+    assert(eng.set_data_directory(Maybe.None) is TempPathSetOutcome.SoFrozen);
+}

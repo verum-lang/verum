@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/subprograms/program/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subprograms, program
+
+mount core.database.sqlite.native.subprograms.program.{
+    SourceEvent, source_event_name, subprogram_new, id_value, id_equal,
+};
+mount core.database.sqlite.native.subprograms.registry.{registry_new};
+
+@test
+fn test_subprogram_events_table_attachment_and_ids() {
+    assert_eq(source_event_name(&SourceEvent.SeTrigger), "trigger");
+    assert_eq(source_event_name(&SourceEvent.SeInsteadOfView), "instead_of_view");
+    assert_eq(source_event_name(&SourceEvent.SeRecursiveCte), "recursive_cte");
+    assert_eq(source_event_name(&SourceEvent.SeForeignKeyAction), "fk_action");
+
+    let mut sp = subprogram_new(0, 16, "trg_audit".clone(), SourceEvent.SeTrigger);
+    assert(!sp.is_attached_to(&"orders".clone()));
+    sp.attach_to_table("orders".clone());
+    sp.mark_can_abort();
+    assert(sp.is_attached_to(&"orders".clone()));
+    assert(!sp.is_attached_to(&"users".clone()));
+
+    let mut reg = registry_new();
+    let id1 = reg.register(sp).unwrap();
+    let id2 = reg.register(subprogram_new(0, 8, "fk_casc".clone(), SourceEvent.SeForeignKeyAction)).unwrap();
+    assert_eq(id_value(&id1), 1);
+    assert_eq(id_value(&id2), 2);
+    assert(id_equal(&id1, &id1));
+    assert(!id_equal(&id1, &id2));
+}

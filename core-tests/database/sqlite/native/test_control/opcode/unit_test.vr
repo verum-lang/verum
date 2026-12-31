@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/test_control/opcode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_control, opcode
+
+mount core.database.sqlite.native.test_control.opcode.{
+    TestCtrlOp, op_numeric, is_safe_in_prod,
+};
+
+@test
+fn test_test_control_opcodes_and_prod_safety() {
+    assert_eq(op_numeric(&TestCtrlOp.TcPrngSave), 5);
+    assert_eq(op_numeric(&TestCtrlOp.TcFaultInstall), 9);
+    assert_eq(op_numeric(&TestCtrlOp.TcIsKeyword), 16);
+    assert_eq(op_numeric(&TestCtrlOp.TcByteOrder), 22);
+    assert_eq(op_numeric(&TestCtrlOp.TcUseLongDouble), 34);
+    assert_eq(op_numeric(&TestCtrlOp.TcUnknown(99)), 99);
+
+    assert(is_safe_in_prod(&TestCtrlOp.TcByteOrder));
+    assert(is_safe_in_prod(&TestCtrlOp.TcIsKeyword));
+    assert(!is_safe_in_prod(&TestCtrlOp.TcFaultInstall));
+    assert(!is_safe_in_prod(&TestCtrlOp.TcImposter));
+    assert(!is_safe_in_prod(&TestCtrlOp.TcNeverCorrupt));
+}

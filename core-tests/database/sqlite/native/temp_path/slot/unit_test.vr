@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/temp_path/slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, temp_path, slot
+
+mount core.database.sqlite.native.temp_path.slot.{
+    TempPathSetOutcome, empty_slot, freeze, set_path, get_path,
+};
+
+@test
+fn test_temp_path_slot_set_get_and_freeze() {
+    let mut s = empty_slot();
+    assert(!s.is_frozen());
+    assert(get_path(&s) is Maybe.None);
+
+    assert(set_path(&mut s, Maybe.Some("/tmp/verum".clone())) is TempPathSetOutcome.SoOk);
+    assert_eq(get_path(&s), Maybe.Some("/tmp/verum".clone()));
+
+    freeze(&mut s);
+    assert(s.is_frozen());
+    assert(set_path(&mut s, Maybe.Some("/var/tmp".clone())) is TempPathSetOutcome.SoFrozen);
+    assert_eq(get_path(&s), Maybe.Some("/tmp/verum".clone()));
+}

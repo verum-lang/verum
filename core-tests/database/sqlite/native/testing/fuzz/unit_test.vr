@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/testing/fuzz/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, testing, fuzz
+
+mount core.database.sqlite.native.testing.fuzz.{
+    PropertyMutator, fuzz_rng, format_fuzzer, wal_fuzzer, grammar_fuzzer,
+};
+
+@test
+fn test_testing_fuzz_rng_and_mutators() {
+    let mut rng = fuzz_rng(12345_i64);
+    let r1 = rng.next();
+    let r2 = rng.next();
+    assert(r1 != r2);
+    let idx = rng.next_in(10, 20);
+    assert(idx >= 10 && idx < 20);
+    let _b = rng.next_byte();
+
+    let mut ff = format_fuzzer(7_i64, 2);
+    assert_eq(ff.name(), "format_fuzzer");
+    let empty_gen = ff.generate();
+    assert_eq(empty_gen.len(), 0);
+    let mut seed_buf: List<Byte> = List.new();
+    seed_buf.push(0x53 as Byte);
+    seed_buf.push(0x51 as Byte);
+    seed_buf.push(0x4C as Byte);
+    seed_buf.push(0x69 as Byte);
+    let mut_buf = ff.mutate(&seed_buf);
+    assert_eq(mut_buf.len(), 4);
+    let shrunk = ff.shrink(&mut_buf);
+    assert_eq(shrunk.len(), 2);
+
+    let mut wf = wal_fuzzer(11_i64, 8);
+    assert_eq(wf.name(), "wal_fuzzer");
+    let plan = wf.generate();
+    let plan2 = wf.mutate(&plan);
+    let _wshrunk = wf.shrink(&plan2);
+
+    let mut gf = grammar_fuzzer(19_i64);
+    assert_eq(gf.name(), "grammar_fuzzer");
+    let sql = gf.generate();
+    let sql2 = gf.mutate(&sql);
+    assert(sql2.len() > 0);
+}

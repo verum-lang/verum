@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/table_metadata/query/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, table_metadata, query
+
+mount core.database.sqlite.native.table_metadata.column_info.{new_info};
+mount core.database.sqlite.native.table_metadata.query.{
+    column_query, table_exists_query, is_existence_query,
+    QueryOutcome, is_found, outcome_numeric,
+};
+
+@test
+fn test_table_metadata_queries_and_outcomes() {
+    let cq = column_query("main".clone(), "users".clone(), "id".clone());
+    let tq = table_exists_query("main".clone(), "users".clone());
+    assert(!is_existence_query(&cq));
+    assert(is_existence_query(&tq));
+
+    let col = QueryOutcome.QoColumn(new_info("INT".clone(), "BINARY".clone(), true, true, false));
+    let tbl = QueryOutcome.QoTableOnly;
+    let ut = QueryOutcome.QoUnknownTable;
+    let uc = QueryOutcome.QoUnknownColumn;
+
+    assert(is_found(&col) && is_found(&tbl));
+    assert(!is_found(&ut) && !is_found(&uc));
+    assert_eq(outcome_numeric(&col), 0);
+    assert_eq(outcome_numeric(&tbl), 0);
+    assert_eq(outcome_numeric(&ut), 1);
+    assert_eq(outcome_numeric(&uc), 1);
+}

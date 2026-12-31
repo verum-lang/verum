@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/test_control/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, test_control, engine
+
+mount core.database.sqlite.native.test_control.opcode.{TestCtrlOp};
+mount core.database.sqlite.native.test_control.engine.{new_engine};
+
+@test
+fn test_test_control_engine_invocation() {
+    let mut eng = new_engine();
+    eng.sqlite3_test_control(&TestCtrlOp.TcByteOrder);
+    eng.sqlite3_test_control(&TestCtrlOp.TcFaultInstall);
+    eng.sqlite3_test_control(&TestCtrlOp.TcUnknown(42));
+}

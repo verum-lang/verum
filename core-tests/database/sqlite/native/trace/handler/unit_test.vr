@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/trace/handler/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace, handler
+
+mount core.database.sqlite.native.trace.event.{SqliteTraceEvent};
+mount core.database.sqlite.native.trace.payload.{
+    TracePayload, stmt_payload, row_payload, close_payload,
+};
+mount core.database.sqlite.native.trace.handler.{
+    TraceHandler, counting_handler, silent_handler, handler_observes,
+};
+
+@test
+fn test_trace_handlers_and_observation() {
+    let mut ch = counting_handler();
+    assert_eq(ch.name(), "counting");
+    assert(handler_observes(&ch.mask(), &SqliteTraceEvent.TeStmt));
+    ch.on_event(&TracePayload.TpStmt(stmt_payload("S".clone(), "S".clone(), 1_i64)));
+    ch.on_event(&TracePayload.TpRow(row_payload(1_i64, 0_i64)));
+    ch.on_event(&TracePayload.TpClose(close_payload(1_i64)));
+    assert_eq(ch.total_events(), 3);
+
+    let mut sh = silent_handler();
+    assert_eq(sh.name(), "silent");
+    assert(!handler_observes(&sh.mask(), &SqliteTraceEvent.TeStmt));
+    sh.on_event(&TracePayload.TpClose(close_payload(1_i64)));
+}

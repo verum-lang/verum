@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/tokenizer_interface_api/method/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, tokenizer_interface_api, method
+
+mount core.database.sqlite.native.tokenizer_interface_api.method.{
+    TokenizerMethod, method_name, is_required, method_count,
+};
+
+@test
+fn test_tokenizer_interface_methods() {
+    assert_eq(method_count(), 3);
+    assert_eq(method_name(&TokenizerMethod.TmCreate), "xCreate");
+    assert_eq(method_name(&TokenizerMethod.TmDelete), "xDelete");
+    assert_eq(method_name(&TokenizerMethod.TmTokenize), "xTokenize");
+
+    assert(is_required(&TokenizerMethod.TmCreate));
+    assert(is_required(&TokenizerMethod.TmTokenize));
+    assert(!is_required(&TokenizerMethod.TmDelete));
+}

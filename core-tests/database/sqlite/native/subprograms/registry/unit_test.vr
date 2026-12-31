@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/subprograms/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subprograms, registry
+
+mount core.database.sqlite.native.subprograms.program.{SourceEvent, subprogram_new};
+mount core.database.sqlite.native.subprograms.registry.{
+    SubProgramError, registry_new,
+};
+
+@test
+fn test_subprogram_registry_crud_limits_and_table_invalidation() {
+    let mut reg = registry_new();
+    assert_eq(reg.count(), 0);
+    assert_eq(reg.total_register_window(), 0);
+
+    let mut sp1 = subprogram_new(0, 12, "trg_a".clone(), SourceEvent.SeTrigger);
+    sp1.attach_to_table("t1".clone());
+    let mut sp2 = subprogram_new(0, 20, "trg_b".clone(), SourceEvent.SeTrigger);
+    sp2.attach_to_table("t2".clone());
+
+    let id1 = reg.register(sp1).unwrap();
+    let _id2 = reg.register(sp2).unwrap();
+    assert_eq(reg.count(), 2);
+    assert_eq(reg.total_register_window(), 32);
+    assert_eq(reg.names().len(), 2);
+
+    assert(reg.lookup(&id1) is Maybe.Some(_));
+    assert(reg.lookup_by_name(&"trg_b".clone()) is Maybe.Some(_));
+    assert(reg.lookup_by_name(&"missing".clone()) is Maybe.None);
+
+    // Duplicate name and oversized register window rejected
+    let dup = reg.register(subprogram_new(0, 4, "trg_a".clone(), SourceEvent.SeTrigger));
+    assert_eq(dup.err(), Maybe.Some(SubProgramError.SpDuplicateName));
+    let huge = reg.register(subprogram_new(0, 5000, "huge".clone(), SourceEvent.SeTrigger));
+    assert_eq(huge.err(), Maybe.Some(SubProgramError.SpRegisterWindowTooLarge));
+
+    assert_eq(reg.invalidate_for_table(&"t1".clone()), 1);
+    assert_eq(reg.count(), 1);
+    assert(reg.drop_named(&"trg_b".clone()));
+    assert(!reg.drop_named(&"trg_b".clone()));
+    assert_eq(reg.count(), 0);
+}

@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/testing/test_vectors/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, testing, test_vectors
+
+mount core.database.sqlite.native.testing.test_vectors.{
+    varint_vector_count, record_vector_count, wal_vector_count, btree_vector_count,
+};
+
+@test
+fn test_testing_vector_catalog_counts() {
+    assert(varint_vector_count() > 0);
+    assert(record_vector_count() > 0);
+    assert(wal_vector_count() > 0);
+    assert(btree_vector_count() > 0);
+}

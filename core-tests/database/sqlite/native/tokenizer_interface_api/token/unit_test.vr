@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/tokenizer_interface_api/token/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, tokenizer_interface_api, token
+
+mount core.database.sqlite.native.tokenizer_interface_api.token.{
+    f_query_tokenize, f_document_tokenize, f_aux_tokenize,
+    is_query_mode, is_document_mode, is_aux_mode,
+    token, as_colocated, byte_span_length, is_well_formed,
+    stream, emit, token_count,
+};
+
+@test
+fn test_tokenizer_emitted_tokens_and_modes() {
+    let q = f_query_tokenize();
+    let d = f_document_tokenize();
+    let a = f_aux_tokenize();
+    assert(is_query_mode(q) && !is_document_mode(q));
+    assert(is_document_mode(d) && !is_aux_mode(d));
+    assert(is_aux_mode(q | a));
+
+    let t1 = token("verum".clone(), 0, 5);
+    let t2 = as_colocated(token("lang".clone(), 0, 5));
+    let bad = token("".clone(), 5, 2);
+
+    assert_eq(byte_span_length(&t1), 5);
+    assert(is_well_formed(&t1) && is_well_formed(&t2));
+    assert(!is_well_formed(&bad));
+
+    let mut st = stream(d);
+    assert_eq(token_count(&st), 0);
+    st = emit(st, t1);
+    st = emit(st, t2);
+    assert_eq(token_count(&st), 2);
+}

@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/trace/payload/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace, payload
+
+mount core.database.sqlite.native.trace.payload.{
+    stmt_payload, profile_payload, row_payload, close_payload,
+    TracePayload, payload_kind_name,
+};
+
+@test
+fn test_trace_payload_variants() {
+    let s = TracePayload.TpStmt(stmt_payload("SELECT ?".clone(), "SELECT 1".clone(), 1_i64));
+    let p = TracePayload.TpProfile(profile_payload("SELECT 1".clone(), 500_i64, 1_i64));
+    let r = TracePayload.TpRow(row_payload(1_i64, 0_i64));
+    let c = TracePayload.TpClose(close_payload(7_i64));
+
+    assert_eq(payload_kind_name(&s), "stmt");
+    assert_eq(payload_kind_name(&p), "profile");
+    assert_eq(payload_kind_name(&r), "row");
+    assert_eq(payload_kind_name(&c), "close");
+}
