@@ -2160,12 +2160,15 @@ fn compute_function_liveness(
     }
 
     let mut live: Vec<Vec<bool>> = vec![vec![false; n_regs]; total];
+    // Only the rows in live survive a transfer. The next instruction may
+    // be on an unrelated path, including across fixed-point passes.
+    let mut out = List::from_elem(false, n_regs);
     let mut changed = true;
     while changed {
         changed = false;
         for i in (0..total).rev() {
             let instr = &decoded[i].2;
-            let mut out = vec![false; n_regs];
+            out.fill(false);
 
             // Only successful successors see the destination definition.
             let is_uncond_term = matches!(
@@ -2868,6 +2871,7 @@ fn verify_loop_regions(
     }
 
     let n_regs = usize::from(desc.register_count);
+    let mut used_mask = List::from_elem(false, n_regs);
 
     'interval: for (start_idx, end_idx) in intervals {
         // Header must be a comparison/loop-guard opcode matching our O(1) OSR hook.
@@ -3095,7 +3099,7 @@ fn verify_loop_regions(
             for rel in (0..body_len).rev() {
                 let instr = &decoded[start_idx + rel].2;
                 let def = osr_instr_def(instr).map(|r| usize::from(r.0));
-                let mut used_mask = vec![false; n_regs];
+                used_mask.fill(false);
                 osr_instr_uses(instr, |u| {
                     let ui = usize::from(u.0);
                     if ui < n_regs {
@@ -4383,13 +4387,14 @@ fn verify_loop_regions(
 
         let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
         for (idx, item) in region_instrs.iter_mut().enumerate() {
-            item.in_slot_kinds = states[idx].clone();
             item.resolved_field_kind = resolved_field_kinds[idx];
             if visited[idx] {
                 for r in 0..n_regs {
                     summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
                 }
             }
+            // Resume filtering and the summary have both consumed this row.
+            item.in_slot_kinds = std::mem::take(&mut states[idx]);
         }
 
         let region = VerifiedScalarRegion {
@@ -4420,3 +4425,7 @@ fn verify_loop_regions(
 
     results
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/osr_liveness.rs"]
+mod osr_liveness;
