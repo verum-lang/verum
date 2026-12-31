@@ -2,7 +2,7 @@
 use crate::{Result, Type, TypeError};
 use verum_ast::TypeDecl;
 use verum_common::{List, Map, Shared, Text};
-use verum_modules::ModuleDependencies;
+use verum_modules::{ModuleDependencies, ModuleObservations, ModuleRegistry};
 
 /// Resolving a bound can load another type while we are admitting an
 /// implementation. Its nominal declaration is needed immediately, but its
@@ -514,11 +514,24 @@ impl super::TypeChecker {
     pub(super) fn require_source_dependencies(
         &mut self, key: &Text, span: verum_ast::Span,
     ) -> Result<()> {
+        self.require_source_dependencies_in(key, span, None)
+    }
+
+    fn require_source_dependencies_in(
+        &mut self, key: &Text, span: verum_ast::Span, snapshot: Option<&ModuleRegistry>,
+    ) -> Result<()> {
         let Some(accepted) = self.source_type_registration.accepted(key) else {
             return Ok(());
         };
-        let current = self.module_registry.read().clone();
-        if let Err(reason) = accepted.dependencies.reuse_in(&current) {
+        let current;
+        let registry = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                current = self.module_registry.read().clone();
+                &current
+            }
+        };
+        if let Err(reason) = accepted.dependencies.reuse_in(registry) {
             let message: Text = format!("source dependencies changed while loading {key}: {reason}").into();
             if self.source_type_registration.depth != 0 {
                 self.source_type_registration.failure = Some(message.clone());
@@ -535,9 +548,9 @@ impl super::TypeChecker {
         &mut self,
         declaration: &TypeDecl,
         key: &Text,
+        (snapshot, reads): (ModuleRegistry, ModuleObservations),
         register: impl FnOnce(&mut Self) -> Result<T>,
     ) -> (Result<T>, Shared<ModuleDependencies>) {
-        let (snapshot, reads) = self.module_registry.read().observe_snapshot();
         let live = std::mem::replace(
             &mut self.module_registry,
             Shared::new(parking_lot::RwLock::new(snapshot)),
@@ -580,8 +593,14 @@ impl super::TypeChecker {
                 span: decl_ref.span,
             });
         }
-        self.require_source_dependencies(&key, decl_ref.span)?;
         let outermost = self.source_type_registration.depth == 0;
+        // An eager second pass replaces the completed entry on commit. Include
+        // its prior inputs in the new receipt before opening either journal.
+        // Nested loads already operate on the outer transaction's recorder.
+        let observation = outermost.then(|| self.module_registry.read().observe_snapshot());
+        self.require_source_dependencies_in(
+            &key, decl_ref.span, observation.as_ref().map(|(registry, _)| registry),
+        )?;
         if outermost {
             self.ctx.begin_type_definition_journal();
             self.unifier.begin_variant_registration_journal();
@@ -625,8 +644,8 @@ impl super::TypeChecker {
                 register(checker)
             }
         };
-        let (mut result, dependencies) = if outermost {
-            let (result, reads) = self.observe_source_registration(decl_ref, &key, register);
+        let (mut result, dependencies) = if let Some(observation) = observation {
+            let (result, reads) = self.observe_source_registration(decl_ref, &key, observation, register);
             (result, Some(reads))
         } else {
             (register(self), None)

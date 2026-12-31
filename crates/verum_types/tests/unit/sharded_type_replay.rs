@@ -133,6 +133,85 @@ mod prelude_registrations {
     }
 
     #[test]
+    fn repeated_registration_preserves_the_inherited_frozen_receipt() {
+        let data = metadata();
+        let descriptor = data.types.get(&KEY.into()).unwrap();
+        let declaration = descriptor.source_declaration.as_ref().unwrap();
+        let live = ModuleRegistry::new();
+        let mut frozen = live.clone();
+        frozen.freeze();
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_module_registry_direct(frozen.clone());
+        checker.load_metadata_source_type(descriptor).unwrap();
+        let seed = checker
+            .capture_prelude_seed(&frozen, Default::default())
+            .unwrap();
+        let mut fork = TypeChecker::fork_from_prelude_seed(&seed);
+        // The live clone is the original backing. Eager registration, unlike
+        // a metadata cache hit, commits a second transaction for the same key.
+        fork.set_current_module_path("demo.units");
+        fork.set_module_registry_direct(live);
+        fork.register_type_declaration(declaration).unwrap();
+        fork.load_metadata_source_type(descriptor).unwrap();
+        assert!(
+            fork.capture_prelude_seed(&frozen, Default::default())
+                .is_some()
+        );
+        // A third transaction imports the second's tracked receipt.
+        fork.register_type_declaration(declaration).unwrap();
+
+        // Even an identical empty catalog cannot replace an exact receipt.
+        let mut other = ModuleRegistry::new();
+        other.freeze();
+        fork.set_module_registry_direct(other.clone());
+        assert!(
+            fork.capture_prelude_seed(&other, Default::default())
+                .is_none()
+        );
+        assert!(matches!(
+            fork.load_metadata_source_type(descriptor),
+            Err(TypeError::SourceRegistration { message, .. })
+                if message.contains("frozen module registry snapshot was replaced")
+        ));
+    }
+
+    #[test]
+    fn repeated_registration_carries_forward_reads_of_the_inherited_key() {
+        let data = metadata();
+        let descriptor = data.types.get(&KEY.into()).unwrap();
+        let declaration = descriptor.source_declaration.as_ref().unwrap();
+        let mut registry = ModuleRegistry::new();
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_module_registry_direct(registry.clone());
+        checker.set_current_module_path("demo.units");
+        let key = verum_common::Text::from(KEY);
+        checker
+            .with_source_type_registration(declaration, key.clone(), |checker| {
+                assert!(checker.module_registry().read().path_aliases().is_empty());
+                checker.register_type_declaration(declaration)
+            })
+            .unwrap();
+        let seed = checker.source_type_registration.capture_seed(None).unwrap();
+        checker.source_type_registration = SourceTypeRegistration::from_seed(&seed);
+        checker.register_type_declaration(declaration).unwrap();
+        // A change outside the live read set must still permit reuse.
+        registry.set_cog_name("unrelated");
+        checker.set_module_registry_direct(registry.clone());
+        checker
+            .require_source_dependencies(&key, declaration.span)
+            .unwrap();
+        registry.register_path_alias("selected", "demo.other");
+        checker.set_module_registry_direct(registry);
+        assert!(matches!(
+            checker.require_source_dependencies(&key, declaration.span),
+            Err(TypeError::SourceRegistration { message, .. })
+                if message.contains("module alias table changed")
+        ));
+    }
+
+    #[test]
     fn refreezing_inherited_registrations_replaces_and_rechecks_the_receipt() {
         let data = metadata();
         let descriptor = data.types.get(&KEY.into()).unwrap();

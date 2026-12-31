@@ -17,6 +17,9 @@ pub(crate) struct Reads {
     pub paths: Set<Text>,
     pub aliases: Set<Text>,
     pub all: bool,
+    // A nested operation used a frozen receipt, including its parent layer.
+    // Equal module contents alone do not authorize a different backing.
+    pub exact_backing: bool,
     pub length: bool,
     pub empty: bool,
     pub mutated: bool,
@@ -217,7 +220,7 @@ impl ModuleDependencies {
     pub fn reuse_in(&self, current: &ModuleRegistry) -> Result<(), Text> {
         if self.frozen {
             if current.observations.is_some() {
-                current.observe(|reads| reads.all = true);
+                current.observe(|reads| reads.exact_backing = true);
             }
             return self.check(current);
         }
@@ -232,6 +235,7 @@ impl Reads {
         self.paths.extend(source.paths.iter().cloned());
         self.aliases.extend(source.aliases.iter().cloned());
         self.all |= source.all;
+        self.exact_backing |= source.exact_backing;
         self.length |= source.length;
         self.empty |= source.empty;
         self.mutated |= source.mutated;
@@ -258,6 +262,9 @@ impl Reads {
         // Inspect the backing data directly. An observation can itself be
         // under validation, so going through registry getters would record
         // new reads and could lock the same recorder twice.
+        if self.exact_backing {
+            return Err("the frozen module registry snapshot was replaced".into());
+        }
         if self.cog_name && before.cog_name() != current.cog_name() {
             return Err("the cog name changed".into());
         }
