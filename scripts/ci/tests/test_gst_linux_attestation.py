@@ -154,6 +154,20 @@ class Attestation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source receipt"):
             self.compare()
 
+    def test_producer_cannot_redefine_the_four_native_probes(self):
+        # The importing theorem has the same closed type but a different
+        # proof and declaration. Rebuild every producer-side request digest.
+        other = pair.judgment(importing=True)
+        self.assertEqual(other["statement"], pair.judgment()["statement"])
+        self.assertNotEqual(other["certificate"]["term"], pair.judgment()["certificate"]["term"])
+        invalid = dict(other, certificate=dict(other["certificate"], term=audit.TYPE))
+        jobs = [other, invalid, dict(other, statement=audit.TYPE), other]
+        for row, job in zip(self.rows["native"], jobs, strict=True):
+            row.update(judgment_sha256=digest(job), statement_sha256=digest(job["statement"]))
+        with patch.object(pair, "judgment", return_value=other):
+            with self.assertRaisesRegex(ValueError, "native evidence"):
+                self.compare()
+
     def test_separate_controls_are_required_in_order_and_wall_zero_cannot_launch(self):
         rows = self.rows["native"]
         rows[1], rows[2] = rows[2], rows[1]
@@ -178,6 +192,18 @@ class Attestation(unittest.TestCase):
             self.compare()
         limits["output_bytes"] = 1
         with self.assertRaisesRegex(ValueError, "child receipt size"):
+            self.compare()
+
+    def test_reordered_linux_limits_cannot_define_the_expected_worker_wire(self):
+        rows = list(self.rows["native"][:3])
+        for trace in self.rows["source"]:
+            rows.extend(trace["supervised_native"].values())
+        for row in rows:
+            worker = row["report"]["worker"]
+            caps = worker["installed"]
+            worker["installed"] = {key: caps[key] for key in reversed(caps)}
+            row["report_sha256"] = gate.sha(gate.encode(row["report"]) + b"\n")
+        with self.assertRaisesRegex(ValueError, "native evidence"):
             self.compare()
 
     def test_child_limit_counts_the_whole_receipt_but_only_supervisor_hash_includes_lf(self):

@@ -95,7 +95,13 @@ def source_cases(controls, checker):
 
 def control_cases():
     """The four separate probes of the native checker, in submission order."""
-    good = pair.judgment()
+    # Pin the identity theorem and its direct proof independently of the
+    # producer. Another valid inhabitant gives different control requests.
+    statement = pi(TYPE, 0, 1)
+    proof = {"Lam": [TYPE, {"Lam": [term(0), term(0)]}]}
+    good = dict(profile=gate.NATIVE, statement=statement,
+                certificate=dict(term=proof, claimed_type=statement,
+                                 metadata=dict(declaration="identity", profile=gate.PI)))
     bad = dict(good, certificate=dict(good["certificate"], term=TYPE))
     return [(good, "accepted", None),
             (bad, "rejected", dict(code="type_mismatch", stage="substitution",
@@ -116,7 +122,9 @@ def declared_limits(installed):
     for key, requested in limits.items():
         value = installed[key]
         require(type(value) is int and 0 < value <= gate.PROCESS[requested], f"invalid Linux {key}")
-    return installed
+    # InstalledLimits has a fixed serde field order. Never inherit the
+    # submitted order from the first receipt when rebuilding stdout.
+    return {key: installed[key] for key in limits}
 
 
 def check_job(row, judgment, checker, installed, outcome="accepted", diagnostic=None, *, disclose=False):
