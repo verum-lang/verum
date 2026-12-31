@@ -280,6 +280,26 @@ pub(crate) fn is_float_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool
     true
 }
 
+/// Encode an IEEE-754 binary64 bit pattern into AArch64's 8-bit `FMOV Dd, #imm8`
+/// immediate if representable (`(-1)^s * (16 + m) / 16 * 2^(e - 3)`, i.e.
+/// exponent in `1020..=1027` and low 48 mantissa bits zero). Covers `±1.0`,
+/// `±2.0`, `±0.5`, `±0.25`, `±0.125`, `±1.5`, `±3.0`, `±4.0`, `±8.0`, `±16.0`, etc.
+#[inline]
+pub(crate) fn encode_aarch64_fmov_imm8(bits: u64) -> Option<u8> {
+    if (bits & 0x0000_FFFF_FFFF_FFFF) != 0 {
+        return None;
+    }
+    let exp = ((bits >> 52) & 0x7FF) as u16;
+    if !(1020..=1027).contains(&exp) {
+        return None;
+    }
+    let sign = ((bits >> 63) & 1) as u8;
+    let b = u8::from(exp < 1024);
+    let cd = (exp & 3) as u8;
+    let frac4 = ((bits >> 48) & 0xF) as u8;
+    Some((sign << 7) | (b << 6) | (cd << 4) | frac4)
+}
+
 /// Returns `true` when `region` contains an active (non-deopt) unary `ExpF64`
 /// or `LogF64` instruction requiring a helper call.
 pub(crate) fn has_math_helper_calls(region: &VerifiedScalarRegion) -> bool {
@@ -562,6 +582,9 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
                     changed = true;
                 }
             }
+        }
+        if !region.has_backedge {
+            break;
         }
     }
     RegionLiveness {
@@ -1149,20 +1172,28 @@ pub(crate) fn compute_loop_reg_plan(
 }
 
 // ============================================================================
-// Target-neutral deopt-aware dead-store analysis (Wave 15, T6607)
+// Target-neutral O(N) cache-barrier store-elision analysis (Wave 16, T6607)
 // ============================================================================
 
-/// Returns `true` when `item` can deoptimize, exit, or clear the basic-block
-/// register cache (helper call / native call / `CvtFI` / `CvtToI(Float)`).
+/// Returns `true` when `item` clears the basic-block register cache or jumps
+/// unconditionally to Tier-0 without an inline guard snapshot (`Call`,
+/// `ExpF64`/`LogF64`, `deopt_to_tier0`, and on x86_64 `CvtFI`/`CvtToI(Float)`).
+///
+/// Straight-line deopt guards (`GetE`, `SetE`, `GetF`, `SetF`, `Div`, `Mod`)
+/// do NOT clear the register cache: backends capture dirty cached registers and
+/// lazy constants into the guard's cold `DeoptStub`, flushing them only when
+/// the guard actually fires (zero hot-path store cost, exact Tier-0 parity).
 #[inline]
-fn instr_is_deopt_or_cache_barrier(item: &VerifiedInstruction, idx: usize) -> bool {
-    if item.deopt_resume_index(idx).is_some() {
+fn instr_is_cache_barrier(item: &VerifiedInstruction, cvt_fi_clears_cache: bool) -> bool {
+    if item.deopt_to_tier0 {
         return true;
     }
     match &item.instr {
-        Instruction::CvtFI { .. } => true,
+        Instruction::CvtFI { .. } => cvt_fi_clears_cache,
         Instruction::CvtToI { src, .. } => {
-            item.in_slot_kinds.get(usize::from(src.0)).copied() == Some(ScalarSlotKind::Float)
+            cvt_fi_clears_cache
+                && item.in_slot_kinds.get(usize::from(src.0)).copied()
+                    == Some(ScalarSlotKind::Float)
         }
         Instruction::Call { .. } => item.native_callee.is_some(),
         Instruction::MathExtended { sub_op, operands } => !matches!(
@@ -1213,115 +1244,237 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
     }
 }
 
-/// Per-instruction store-elision plan for a [`VerifiedScalarRegion`].
+/// Per-instruction store-elision plan for a [`VerifiedScalarRegion`], computed
+/// in a single O(N) backward bitset pass.
 pub(crate) struct StoreElisionPlan {
     /// `needs_mem_store[idx] == false` proves that the register written at `idx`
-    /// cannot be observed by any deopt, call, cache-clearing helper, or other
-    /// basic block before it is overwritten or dies, so the write-through store
-    /// to `[regs + dst*8]` may be omitted (marking the cache slot `dirty` for
-    /// automatic spill-on-eviction if still live).
+    /// dies or is unconditionally overwritten before reaching any branch, branch
+    /// target, `Call`, cache-clearing helper, or `deopt_to_tier0`, so the hot-path
+    /// write-through store to `[regs + dst*8]` may be omitted. Straight-line
+    /// guards (`GetE`, `SetE`, `GetF`, `SetF`, `Div`, `Mod`) flush dirty cache
+    /// entries lazily inside their cold `DeoptStub`s, and cache evictions spill
+    /// live dirty entries automatically.
     pub needs_mem_store: List<bool>,
+    words_per_instr: usize,
+    /// Per-instruction bitset of registers that must reside in `[regs + r*8]`
+    /// upon entering instruction `idx` without passing through a `cache.clear()`.
+    need_mem_at_entry: List<u64>,
 }
 
 impl StoreElisionPlan {
-    /// Check whether a register written just before `start_idx` needs a memory
-    /// store given the straight-line basic block starting at `start_idx`.
-    pub(crate) fn reg_needs_mem_from(
-        region: &VerifiedScalarRegion,
-        pred_counts: &[u32],
-        liveness: &RegionLiveness,
-        start_idx: usize,
-        dst: u16,
-    ) -> bool {
-        let n = region.instructions.len();
-        let mut j = start_idx;
-        while j < n {
-            if j > start_idx && pred_counts[j] > 0 {
-                return liveness.is_live_in(j, dst);
+    /// O(1) check whether `reg` written immediately before entering `start_idx`
+    /// (with no cache clear at `start_idx`, e.g. a single-predecessor diamond
+    /// join) requires a memory store to `[regs + reg*8]`.
+    #[inline]
+    pub(crate) fn needs_mem_entering(&self, start_idx: usize, reg: u16) -> bool {
+        let w = usize::from(reg) / 64;
+        if w >= self.words_per_instr {
+            return true;
+        }
+        let bit = 1u64 << (usize::from(reg) & 63);
+        (self.need_mem_at_entry[start_idx * self.words_per_instr + w] & bit) != 0
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_store_elision_plan(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    liveness: &RegionLiveness,
+) -> StoreElisionPlan {
+    compute_store_elision_plan_inner(region, pred_counts, liveness, true, false)
+}
+
+/// Cold-deopt-aware store-elision plan for backends that flush dirty cached
+/// registers and lazy constants lazily inside each guard's cold `DeoptStub`:
+/// straight-line guards (`GetE`, `SetE`, `GetF`, `SetF`, `Div`, `Mod`) do NOT
+/// force hot-path write-through stores, while cache-clearing barriers (`Call`,
+/// `ExpF64`/`LogF64`, `deopt_to_tier0`, and x86_64 `CvtFI`) still do.
+pub(crate) fn compute_cold_deopt_store_elision_plan(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    liveness: &RegionLiveness,
+    cvt_fi_clears_cache: bool,
+) -> StoreElisionPlan {
+    compute_store_elision_plan_inner(region, pred_counts, liveness, false, cvt_fi_clears_cache)
+}
+
+fn compute_store_elision_plan_inner(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    liveness: &RegionLiveness,
+    guards_are_barriers: bool,
+    cvt_fi_clears_cache: bool,
+) -> StoreElisionPlan {
+    let n = region.instructions.len();
+    let words = liveness.words_per_instr;
+    let mut needs_mem_store = List::with_capacity(n);
+    needs_mem_store.resize(n, true);
+    let mut need_mem_at_entry = List::with_capacity(n * words);
+    need_mem_at_entry.resize(n * words, 0u64);
+    if n == 0 {
+        return StoreElisionPlan {
+            needs_mem_store,
+            words_per_instr: words,
+            need_mem_at_entry,
+        };
+    }
+
+    // `after[w]` holds the bitset of registers that MUST already be in memory
+    // right AFTER instruction `j` completes (i.e. entering `j + 1` via fallthrough).
+    let mut after = [0u64; 8];
+    debug_assert!(words <= after.len());
+    let mut cur = [0u64; 8];
+
+    for j in (0..n).rev() {
+        let item = &region.instructions[j];
+        let liv_base = j * words;
+
+        // 1. Does instruction `j`'s own write need a hot-path memory store?
+        if let Some(dst) = instr_unconditional_def(item) {
+            let w = usize::from(dst) / 64;
+            needs_mem_store[j] = if w < words {
+                (after[w] & (1u64 << (usize::from(dst) & 63))) != 0
+            } else {
+                true
+            };
+        } else {
+            needs_mem_store[j] = true;
+        }
+
+        // 2. Compute `cur` = registers that must be in memory upon ENTERING `j`
+        //    (without a cache clear at `j`).
+        let is_guard_barrier = guards_are_barriers
+            && matches!(
+                &item.instr,
+                Instruction::GetE { .. }
+                    | Instruction::SetE { .. }
+                    | Instruction::GetF { .. }
+                    | Instruction::SetF { .. }
+                    | Instruction::BinaryI {
+                        op: BinaryIntOp::Div | BinaryIntOp::Mod,
+                        ..
+                    }
+            );
+        if instr_is_cache_barrier(item, cvt_fi_clears_cache) || is_guard_barrier {
+            for w in 0..words {
+                cur[w] = liveness.live_in[liv_base + w];
             }
-            if !liveness.is_live_in(j, dst) {
-                return false;
-            }
-            let item = &region.instructions[j];
-            if instr_is_deopt_or_cache_barrier(item, j) {
-                return true;
-            }
+        } else {
             match &item.instr {
                 Instruction::Ret { value } => {
-                    if value.0 == dst {
-                        let kind = item
-                            .in_slot_kinds
-                            .get(usize::from(dst))
-                            .copied()
-                            .unwrap_or(ScalarSlotKind::Unknown);
-                        return !matches!(
-                            kind,
-                            ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::Float
-                        );
+                    for w in 0..words {
+                        cur[w] = 0;
                     }
-                    return false;
-                }
-                Instruction::RetV => return false,
-                Instruction::Jmp { .. } => {
-                    return item
-                        .branch_target
-                        .is_none_or(|(t, _, _)| t < n && liveness.is_live_in(t, dst));
-                }
-                Instruction::JmpIf { .. }
-                | Instruction::JmpNot { .. }
-                | Instruction::JmpCmp { .. } => {
-                    let live_target = item
-                        .branch_target
-                        .is_some_and(|(t, _, _)| t < n && liveness.is_live_in(t, dst));
-                    let live_fall = j + 1 < n && liveness.is_live_in(j + 1, dst);
-                    return live_target || live_fall;
-                }
-                Instruction::Mov { src, .. } | Instruction::CloneTyped { src, .. }
-                    if src.0 == dst =>
-                {
                     let kind = item
                         .in_slot_kinds
-                        .get(usize::from(dst))
+                        .get(usize::from(value.0))
                         .copied()
                         .unwrap_or(ScalarSlotKind::Unknown);
                     if !matches!(
                         kind,
                         ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::Float
                     ) {
-                        return true;
+                        let w = usize::from(value.0) / 64;
+                        if w < words {
+                            cur[w] |= 1u64 << (usize::from(value.0) & 63);
+                        }
                     }
                 }
-                _ => {}
+                Instruction::RetV => {
+                    for w in 0..words {
+                        cur[w] = 0;
+                    }
+                }
+                Instruction::Jmp { .. } => {
+                    if let Some((t, _, _)) = item.branch_target
+                        && t < n
+                    {
+                        let tbase = t * words;
+                        for w in 0..words {
+                            cur[w] = liveness.live_in[tbase + w];
+                        }
+                    } else {
+                        for w in 0..words {
+                            cur[w] = liveness.live_in[liv_base + w];
+                        }
+                    }
+                }
+                Instruction::JmpIf { .. }
+                | Instruction::JmpNot { .. }
+                | Instruction::JmpCmp { .. } => {
+                    for w in 0..words {
+                        let mut bits = 0u64;
+                        if let Some((t, _, _)) = item.branch_target
+                            && t < n
+                        {
+                            bits |= liveness.live_in[t * words + w];
+                        }
+                        if j + 1 < n {
+                            bits |= liveness.live_in[(j + 1) * words + w];
+                        }
+                        cur[w] = bits;
+                    }
+                }
+                _ => {
+                    for w in 0..words {
+                        cur[w] = after[w];
+                    }
+                    if let Some(d) = instr_unconditional_def(item) {
+                        let w = usize::from(d) / 64;
+                        if w < words {
+                            cur[w] &= !(1u64 << (usize::from(d) & 63));
+                        }
+                    }
+                    if let Instruction::Mov { src, .. } | Instruction::CloneTyped { src, .. } =
+                        &item.instr
+                    {
+                        let kind = item
+                            .in_slot_kinds
+                            .get(usize::from(src.0))
+                            .copied()
+                            .unwrap_or(ScalarSlotKind::Unknown);
+                        if !matches!(
+                            kind,
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::Float
+                        ) {
+                            let w = usize::from(src.0) / 64;
+                            if w < words {
+                                cur[w] |= 1u64 << (usize::from(src.0) & 63);
+                            }
+                        }
+                    }
+                }
             }
-            if instr_unconditional_def(item) == Some(dst) {
-                return false;
+            // Any register not live on entry to `j` never needs a store before `j`.
+            for w in 0..words {
+                cur[w] &= liveness.live_in[liv_base + w];
             }
-            j += 1;
         }
-        false
-    }
-}
 
-pub(crate) fn compute_store_elision_plan(
-    region: &VerifiedScalarRegion,
-    pred_counts: &[u32],
-    liveness: &RegionLiveness,
-) -> StoreElisionPlan {
-    let n = region.instructions.len();
-    let mut needs_mem_store = List::with_capacity(n);
-    for (idx, item) in region.instructions.iter().enumerate() {
-        let needs = if let Some(dst) = instr_unconditional_def(item) {
-            if idx + 1 < n && pred_counts[idx + 1] > 0 {
-                liveness.is_live_in(idx + 1, dst)
-            } else {
-                StoreElisionPlan::reg_needs_mem_from(region, pred_counts, liveness, idx + 1, dst)
+        for w in 0..words {
+            need_mem_at_entry[liv_base + w] = cur[w];
+        }
+
+        // 3. Propagate into `after` for instruction `j - 1`: if `j` is a branch
+        //    target (`pred_counts[j] > 0`), `cache.clear()` runs on entry to `j`,
+        //    so every register live-in at `j` must already be in memory.
+        if pred_counts[j] > 0 {
+            for w in 0..words {
+                after[w] = liveness.live_in[liv_base + w];
             }
         } else {
-            true
-        };
-        needs_mem_store.push(needs);
+            for w in 0..words {
+                after[w] = cur[w];
+            }
+        }
     }
-    StoreElisionPlan { needs_mem_store }
+
+    StoreElisionPlan {
+        needs_mem_store,
+        words_per_instr: words,
+        need_mem_at_entry,
+    }
 }
 
 /// Look past zero-emission instructions (`Nop`, `DropTyped`) after `CmpI`/`CmpF`

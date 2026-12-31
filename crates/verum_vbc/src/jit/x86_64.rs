@@ -20,13 +20,14 @@
 //! - Mid-function OSR loops, cold-deopt barriers, and exact `PcMapEntry` tables.
 
 use super::backend::{
-    can_strength_reduce_div_const, compute_branch_pred_counts, compute_loop_reg_plan,
-    compute_region_liveness, compute_store_elision_plan, find_fused_branch_target,
-    has_math_helper_calls, has_x86_cvt_fi_calls, is_float_fast_leaf_eligible,
-    is_fused_cmp_dst_dead, jit_f64_to_i64_ceil, jit_f64_to_i64_floor, jit_f64_to_i64_round,
-    jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic, try_match_diamond,
-    view_fixed_len, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp,
-    DiamondValue, EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness, StoreElisionPlan,
+    can_strength_reduce_div_const, compute_branch_pred_counts,
+    compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
+    find_fused_branch_target, has_math_helper_calls, has_x86_cvt_fi_calls,
+    is_float_fast_leaf_eligible, is_fused_cmp_dst_dead, jit_f64_to_i64_ceil, jit_f64_to_i64_floor,
+    jit_f64_to_i64_round, jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64,
+    signed_div_magic, try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1,
+    ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf,
+    ArmIntUnOp, DiamondCmp, DiamondValue, EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness,
     X86CallingConv, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED,
     STATUS_NORMAL_RETURN,
 };
@@ -587,6 +588,35 @@ impl X86Assembler {
         self.emit_modrm_reg(a, b);
     }
 
+    /// `XORPD xmm1, xmm2` (`66 [REX] 0F 57 /r`): 0-cycle zero-idiom for `+0.0` when `dst == src`.
+    fn emit_xorpd_rr(&mut self, dst: u8, src: u8) {
+        self.push(0x66);
+        self.emit_rex(false, dst, 0, src);
+        self.extend(&[0x0F, 0x57]);
+        self.emit_modrm_reg(dst, src);
+    }
+
+    /// `CMPSD xmm1, xmm2, imm8` (`F2 [REX] 0F C2 /r imm8`): IEEE-754 scalar
+    /// double predicate (`0 = EQ`, `4 = NEQ`), yielding all-1s or all-0s in low 64 bits.
+    fn emit_cmpsd_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.push(0xF2);
+        self.emit_rex(false, dst, 0, src);
+        self.extend(&[0x0F, 0xC2]);
+        self.emit_modrm_reg(dst, src);
+        self.push(imm8);
+    }
+
+    /// Load an arbitrary IEEE-754 binary64 bit pattern into `xd`, using 0-cycle
+    /// `XORPD xd, xd` for `+0.0` and `mov_i64 + movq` otherwise.
+    fn emit_load_f64_bits_xmm(&mut self, xd: u8, bits: u64, scratch_gpr: u8) {
+        if bits == 0 {
+            self.emit_xorpd_rr(xd, xd);
+        } else {
+            self.emit_mov_i64(scratch_gpr, bits as i64);
+            self.emit_movq_xmm_gpr(xd, scratch_gpr);
+        }
+    }
+
     fn emit_cvtsi2sd(&mut self, xmm: u8, gpr: u8) {
         self.push(0xF2);
         self.emit_rex(true, xmm, 0, gpr);
@@ -794,9 +824,29 @@ struct CheckedBound {
     idx_op: CseOperand,
 }
 
+/// Snapshot of live dirty `X86RegCache` entries and lazy constants that a cold
+/// straight-line guard `DeoptStub` must flush to `[RBX + r*8]` only if the
+/// guard actually triggers (zero hot-path store cost).
+#[derive(Default)]
+struct X86DeoptFlushState {
+    gprs: [(u16, u8); 5],
+    gprs_len: usize,
+    fps: [(u16, u8); 8],
+    fps_len: usize,
+    consts: List<(u16, i64)>,
+}
+
+impl X86DeoptFlushState {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.gprs_len == 0 && self.fps_len == 0 && self.consts.is_empty()
+    }
+}
+
 /// Basic-block GPR + XMM register cache with deopt-aware store elision
-/// (`dirty` + spill-on-eviction), local value numbering & CSE, redundant
-/// bounds-check elimination, lazy constant folding, and whole-region loop
+/// (`dirty` + spill-on-eviction + cold guard-stub materialization), O(1)
+/// epoch-based `clear()`, local value numbering & CSE, redundant bounds-check
+/// elimination, FP-constant reuse, lazy constant folding, and whole-region loop
 /// promoted registers (`R15` for hot Int; `XMM10..XMM15` on call-free SysV).
 struct X86RegCache {
     gpr_regs: &'static [u8],
@@ -805,8 +855,15 @@ struct X86RegCache {
     fp_regs: &'static [u8],
     fps: [Option<(u16, u8, bool)>; 8],
     next_fp: usize,
-    known_const: [Option<i64>; 256],
+    epoch: u32,
+    const_epoch: [u32; 256],
+    const_vals: [i64; 256],
+    const_dirty_epoch: [u32; 256],
+    dirty_const_regs: List<u16>,
+    fp_const_epoch: [u32; 256],
+    fp_const_vals: [u64; 256],
     next_vn: u32,
+    vn_epoch: [u32; 256],
     reg_vn: [u32; 256],
     bin_cse: [Option<BinCseEntry>; 12],
     bin_cse_next: usize,
@@ -839,8 +896,15 @@ impl X86RegCache {
             fp_regs,
             fps: [None; 8],
             next_fp: 0,
-            known_const: [None; 256],
+            epoch: 1,
+            const_epoch: [0; 256],
+            const_vals: [0; 256],
+            const_dirty_epoch: [0; 256],
+            dirty_const_regs: List::new(),
+            fp_const_epoch: [0; 256],
+            fp_const_vals: [0; 256],
             next_vn: 0,
+            vn_epoch: [0; 256],
             reg_vn: [0; 256],
             bin_cse: [None; 12],
             bin_cse_next: 0,
@@ -898,8 +962,9 @@ impl X86RegCache {
     fn vn_of(&mut self, vbc: u16) -> u32 {
         let idx = usize::from(vbc);
         if idx < self.reg_vn.len() {
-            if self.reg_vn[idx] == 0 {
+            if self.vn_epoch[idx] != self.epoch || self.reg_vn[idx] == 0 {
                 let v = self.fresh_vn();
+                self.vn_epoch[idx] = self.epoch;
                 self.reg_vn[idx] = v;
             }
             self.reg_vn[idx]
@@ -910,8 +975,15 @@ impl X86RegCache {
 
     #[inline]
     fn set_reg_vn(&mut self, vbc: u16, vn: u32) {
-        if let Some(s) = self.reg_vn.get_mut(usize::from(vbc)) {
-            *s = vn;
+        let idx = usize::from(vbc);
+        if idx < self.reg_vn.len() {
+            if vn == 0 {
+                self.vn_epoch[idx] = 0;
+                self.reg_vn[idx] = 0;
+            } else {
+                self.vn_epoch[idx] = self.epoch;
+                self.reg_vn[idx] = vn;
+            }
         }
     }
 
@@ -1239,10 +1311,75 @@ impl X86RegCache {
         }
     }
 
+    #[inline]
+    fn can_bind_lazy_const(&self, dst: u16) -> bool {
+        usize::from(dst) < self.const_epoch.len() && !self.is_promoted_gpr(dst)
+    }
+
+    #[inline]
+    fn set_known_const(&mut self, dst: u16, val: Option<i64>) {
+        let idx = usize::from(dst);
+        if idx < self.const_epoch.len() {
+            match val {
+                Some(v) => {
+                    self.const_epoch[idx] = self.epoch;
+                    self.const_vals[idx] = v;
+                }
+                None => {
+                    self.const_epoch[idx] = 0;
+                }
+            }
+            self.const_dirty_epoch[idx] = 0;
+        }
+    }
+
+    #[inline]
+    fn set_fp_const(&mut self, dst: u16, bits: Option<u64>) {
+        let idx = usize::from(dst);
+        if idx < self.fp_const_epoch.len() {
+            match bits {
+                Some(b) => {
+                    self.fp_const_epoch[idx] = self.epoch;
+                    self.fp_const_vals[idx] = b;
+                }
+                None => {
+                    self.fp_const_epoch[idx] = 0;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn known_fp_const_bits(&self, vbc: u16) -> Option<u64> {
+        let idx = usize::from(vbc);
+        (idx < self.fp_const_epoch.len() && self.fp_const_epoch[idx] == self.epoch)
+            .then(|| self.fp_const_vals[idx])
+    }
+
+    #[inline]
+    fn find_fp_const_hw(&self, bits: u64) -> Option<u8> {
+        for &(r, xhw, _) in self.fps[..self.fp_regs.len()].iter().flatten() {
+            if self.known_fp_const_bits(r) == Some(bits) {
+                return Some(xhw);
+            }
+        }
+        for &(r, xhw) in &self.promoted_fps[..self.promoted_fps_len] {
+            if self.known_fp_const_bits(r) == Some(bits) {
+                return Some(xhw);
+            }
+        }
+        None
+    }
+
     fn bind_lazy_const(&mut self, dst: u16, val: i64) {
+        debug_assert!(self.can_bind_lazy_const(dst));
         self.invalidate(dst);
-        if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
-            *c = Some(val);
+        let idx = usize::from(dst);
+        self.const_epoch[idx] = self.epoch;
+        self.const_vals[idx] = val;
+        self.const_dirty_epoch[idx] = self.epoch;
+        if !self.dirty_const_regs.contains(&dst) {
+            self.dirty_const_regs.push(dst);
         }
     }
 
@@ -1251,13 +1388,53 @@ impl X86RegCache {
         self.next_gpr = 0;
         self.fps = [None; 8];
         self.next_fp = 0;
-        self.known_const = [None; 256];
-        self.reg_vn = [0; 256];
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.const_epoch = [0; 256];
+            self.const_dirty_epoch = [0; 256];
+            self.fp_const_epoch = [0; 256];
+            self.vn_epoch = [0; 256];
+        }
+        self.dirty_const_regs.clear();
         self.next_vn = 0;
         self.bin_cse = [None; 12];
         self.gete_cse = [None; 8];
         self.getf_cse = [None; 8];
         self.checked_bounds = [None; 8];
+    }
+
+    /// Snapshot every live dirty cached GPR, cached XMM, and lazy constant that
+    /// must be flushed to `[RBX + r*8]` if a straight-line deopt guard at
+    /// `resume_idx` actually fires.
+    fn snapshot_dirty_for_deopt(
+        &self,
+        liveness: &RegionLiveness,
+        resume_idx: usize,
+    ) -> X86DeoptFlushState {
+        let mut out = X86DeoptFlushState::default();
+        for &(r, hw, dirty) in self.gprs[..self.gpr_regs.len()].iter().flatten() {
+            if dirty && liveness.is_live_in(resume_idx, r) {
+                out.gprs[out.gprs_len] = (r, hw);
+                out.gprs_len += 1;
+            }
+        }
+        for &(r, xhw, dirty) in self.fps[..self.fp_regs.len()].iter().flatten() {
+            if dirty && liveness.is_live_in(resume_idx, r) {
+                out.fps[out.fps_len] = (r, xhw);
+                out.fps_len += 1;
+            }
+        }
+        for &r in self.dirty_const_regs.iter() {
+            let idx = usize::from(r);
+            if idx < self.const_dirty_epoch.len()
+                && self.const_dirty_epoch[idx] == self.epoch
+                && liveness.is_live_in(resume_idx, r)
+            {
+                out.consts.push((r, self.const_vals[idx]));
+            }
+        }
+        out
     }
 
     #[inline]
@@ -1288,7 +1465,9 @@ impl X86RegCache {
 
     #[inline]
     fn known_const_val(&self, vbc: u16) -> Option<i64> {
-        self.known_const.get(usize::from(vbc)).copied().flatten()
+        let idx = usize::from(vbc);
+        (idx < self.const_epoch.len() && self.const_epoch[idx] == self.epoch)
+            .then(|| self.const_vals[idx])
     }
 
     #[inline]
@@ -1303,8 +1482,10 @@ impl X86RegCache {
                 *s = None;
             }
         }
-        if let Some(c) = self.known_const.get_mut(usize::from(vbc)) {
-            *c = None;
+        let idx = usize::from(vbc);
+        if idx < self.const_epoch.len() {
+            self.const_epoch[idx] = 0;
+            self.const_dirty_epoch[idx] = 0;
         }
     }
 
@@ -1313,6 +1494,10 @@ impl X86RegCache {
             if s.is_some_and(|(r, _, _)| r == vbc) {
                 *s = None;
             }
+        }
+        let idx = usize::from(vbc);
+        if idx < self.fp_const_epoch.len() {
+            self.fp_const_epoch[idx] = 0;
         }
     }
 
@@ -1364,6 +1549,73 @@ impl X86RegCache {
         scratch
     }
 
+    /// Read-only XMM read (never mutates cache slots; loads into `scratch_xmm` on miss).
+    fn read_float_ro(
+        &self,
+        asm: &mut X86Assembler,
+        regs_base: u8,
+        vbc: u16,
+        scratch_xmm: u8,
+    ) -> u8 {
+        if let Some(hw) = self.find_fp(vbc) {
+            return hw;
+        }
+        asm.emit_movsd_load(scratch_xmm, regs_base, i32::from(vbc) * 8);
+        scratch_xmm
+    }
+
+    /// Read a Float VBC register's raw 64-bit IEEE-754 bits directly into `dst_gpr`
+    /// without mutating cache state (for `R10`/`R11` branchless Float diamonds).
+    fn read_float_bits_to_gpr(
+        &self,
+        asm: &mut X86Assembler,
+        regs_base: u8,
+        vbc: u16,
+        dst_gpr: u8,
+    ) {
+        if let Some(xhw) = self.find_fp(vbc) {
+            asm.emit_movq_gpr_xmm(dst_gpr, xhw);
+        } else if let Some(bits) = self.known_fp_const_bits(vbc) {
+            asm.emit_mov_i64(dst_gpr, bits as i64);
+        } else {
+            asm.emit_load_i64(dst_gpr, regs_base, i32::from(vbc) * 8);
+        }
+    }
+
+    /// Load an IEEE-754 f64 constant into `dst`, exploiting basic-block FP-const
+    /// reuse (`movapd`) and 0-cycle `XORPD xd, xd` for `+0.0`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_load_float_const(
+        &mut self,
+        asm: &mut X86Assembler,
+        regs_base: u8,
+        liveness: &RegionLiveness,
+        cur_idx: usize,
+        dst: u16,
+        bits: u64,
+        need_mem: bool,
+    ) {
+        if let Some(hit_xhw) = self.find_fp_const_hw(bits) {
+            if self.find_fp(dst) == Some(hit_xhw) {
+                self.invalidate_gpr_slot_only(dst);
+                self.set_fp_const(dst, Some(bits));
+                self.finish_float_xmm_store(asm, regs_base, dst, hit_xhw, need_mem);
+                return;
+            }
+            if bits != 0 {
+                let xd = self.alloc_fp_dst(asm, regs_base, liveness, cur_idx, dst, hit_xhw, 255);
+                asm.emit_movapd_rr(xd, hit_xhw);
+                self.finish_float_xmm_store(asm, regs_base, dst, xd, need_mem);
+                self.set_fp_const(dst, Some(bits));
+                return;
+            }
+        }
+        let xd = self.alloc_fp_dst(asm, regs_base, liveness, cur_idx, dst, 255, 255);
+        asm.emit_load_f64_bits_xmm(xd, bits, R10);
+        self.finish_float_xmm_store(asm, regs_base, dst, xd, need_mem);
+        self.set_fp_const(dst, Some(bits));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn alloc_gpr_dst(
         &mut self,
@@ -1376,9 +1628,7 @@ impl X86RegCache {
         avoid_b: u8,
     ) -> u8 {
         self.invalidate_fp_slot_only(dst);
-        if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
-            *c = None;
-        }
+        self.set_known_const(dst, None);
         self.set_reg_vn(dst, 0);
         if let Some(hw) = self.find_promoted_gpr(dst) {
             self.invalidate_cse_gpr(hw);
@@ -1496,6 +1746,7 @@ impl X86RegCache {
         avoid_b: u8,
     ) -> u8 {
         self.invalidate_gpr_slot_only(dst);
+        self.set_fp_const(dst, None);
         self.set_reg_vn(dst, 0);
         if let Some(hw) = self.find_promoted_fp(dst) {
             self.invalidate_cse_fp(hw);
@@ -1604,13 +1855,9 @@ impl X86RegCache {
         self.invalidate_gpr_slot_only(dst);
         self.gprs[slot_i] = Some((dst, hw, false));
         self.finish_int_store(asm, regs_base, dst, hw, need_mem);
-        if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
-            *c = cval;
-        }
+        self.set_known_const(dst, cval);
         self.set_reg_vn(dst, src_vn);
-        if let Some(c) = self.known_const.get_mut(usize::from(src)) {
-            *c = None;
-        }
+        self.set_known_const(src, None);
         self.set_reg_vn(src, 0);
         true
     }
@@ -1642,11 +1889,14 @@ impl X86RegCache {
         };
         let xhw = self.fps[slot_i].unwrap().1;
         let src_vn = self.vn_of(src);
+        let fp_const = self.known_fp_const_bits(src);
         self.invalidate_gpr_slot_only(dst);
         self.invalidate_fp_slot_only(dst);
         self.fps[slot_i] = Some((dst, xhw, false));
         self.finish_float_xmm_store(asm, regs_base, dst, xhw, need_mem);
+        self.set_fp_const(dst, fp_const);
         self.set_reg_vn(dst, src_vn);
+        self.set_fp_const(src, None);
         self.set_reg_vn(src, 0);
         true
     }
@@ -1666,6 +1916,7 @@ impl X86RegCache {
     ) {
         if self.find_gpr(dst) == Some(hit_hw) {
             self.invalidate_fp_slot_only(dst);
+            self.set_known_const(dst, None);
             self.set_reg_vn(dst, res_vn);
             self.finish_int_store(asm, regs_base, dst, hit_hw, need_mem);
             return;
@@ -1681,9 +1932,7 @@ impl X86RegCache {
             };
             if can_claim {
                 if let Some((old_r, _, _)) = self.gprs[slot_i] {
-                    if let Some(c) = self.known_const.get_mut(usize::from(old_r)) {
-                        *c = None;
-                    }
+                    self.set_known_const(old_r, None);
                     self.set_reg_vn(old_r, 0);
                 }
                 self.invalidate_fp_slot_only(dst);
@@ -1715,6 +1964,7 @@ impl X86RegCache {
     ) {
         if self.find_fp(dst) == Some(hit_xhw) {
             self.invalidate_gpr_slot_only(dst);
+            self.set_fp_const(dst, None);
             self.set_reg_vn(dst, res_vn);
             self.finish_float_xmm_store(asm, regs_base, dst, hit_xhw, need_mem);
             return;
@@ -1730,6 +1980,7 @@ impl X86RegCache {
             };
             if can_claim {
                 if let Some((old_r, _, _)) = self.fps[slot_i] {
+                    self.set_fp_const(old_r, None);
                     self.set_reg_vn(old_r, 0);
                 }
                 self.invalidate_gpr_slot_only(dst);
@@ -1748,9 +1999,7 @@ impl X86RegCache {
 
     fn bind_gpr_exact(&mut self, dst: u16, hw: u8, const_val: Option<i64>) {
         self.invalidate(dst);
-        if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
-            *c = const_val;
-        }
+        self.set_known_const(dst, const_val);
         self.invalidate_cse_gpr(hw);
         if let Some(idx) = self.gpr_regs.iter().position(|&r| r == hw) {
             self.gprs[idx] = Some((dst, hw, false));
@@ -2000,6 +2249,205 @@ fn emit_x86_arm_int_expr(
     }
 }
 
+// ---- Branchless `CMOVcc` Float diamond lowering (`R10`/`R11` + `ucomisd`/`cmpsd`) ----
+// Works identically on SysV AMD64 and Win64 without spending any XMM cache
+// slots: evaluates each arm's 64-bit IEEE-754 representation into `R10`/`R11`
+// using ONLY `dst_gpr`, `RAX`, `scratch_xmm0`, and `scratch_xmm1`, compares
+// operands (`ucomisd` for Gt/Ge/Lt/Le; `cmpsd` + `movq` + `test` for Eq/Ne),
+// and selects exact bit patterns (preserving `-0.0`, `+0.0`, `±Inf`, `NaN`)
+// via `CMOVcc R11, R10`.
+
+fn emit_x86_float_binop_xmm(asm: &mut X86Assembler, op: ArmFloatBinOp, dst_xmm: u8, src_xmm: u8) {
+    match op {
+        ArmFloatBinOp::Add => asm.emit_addsd(dst_xmm, src_xmm),
+        ArmFloatBinOp::Sub => asm.emit_subsd(dst_xmm, src_xmm),
+        ArmFloatBinOp::Mul => asm.emit_mulsd(dst_xmm, src_xmm),
+    }
+}
+
+fn emit_x86_float_unop_gpr(asm: &mut X86Assembler, op: ArmFloatUnOp, dst_gpr: u8) {
+    debug_assert!(dst_gpr != RAX);
+    match op {
+        ArmFloatUnOp::Neg => {
+            asm.emit_mov_i64(RAX, i64::MIN);
+            asm.emit_xor_rr(dst_gpr, RAX);
+        }
+        ArmFloatUnOp::Abs => {
+            asm.emit_mov_i64(RAX, i64::MAX);
+            asm.emit_and_rr(dst_gpr, RAX);
+        }
+    }
+}
+
+fn eval_x86_float_leaf_xmm(
+    asm: &mut X86Assembler,
+    leaf: ArmFloatLeaf,
+    scratch_xmm: u8,
+    read_freg: &impl Fn(&mut X86Assembler, u16, u8) -> u8,
+) -> u8 {
+    match leaf {
+        ArmFloatLeaf::Input(r) => read_freg(asm, r, scratch_xmm),
+        ArmFloatLeaf::Const(bits) => {
+            asm.emit_load_f64_bits_xmm(scratch_xmm, bits as u64, RAX);
+            scratch_xmm
+        }
+    }
+}
+
+fn emit_x86_float_depth1_to_xmm0(
+    asm: &mut X86Assembler,
+    d1: ArmFloatDepth1,
+    dst_gpr_scratch: u8,
+    scratch_xmm0: u8,
+    scratch_xmm1: u8,
+    read_freg: &impl Fn(&mut X86Assembler, u16, u8) -> u8,
+    read_freg_gpr: &impl Fn(&mut X86Assembler, u16, u8),
+) {
+    match d1 {
+        ArmFloatDepth1::Unary(op, leaf) => {
+            match leaf {
+                ArmFloatLeaf::Input(r) => read_freg_gpr(asm, r, dst_gpr_scratch),
+                ArmFloatLeaf::Const(bits) => asm.emit_mov_i64(dst_gpr_scratch, bits),
+            }
+            emit_x86_float_unop_gpr(asm, op, dst_gpr_scratch);
+            asm.emit_movq_xmm_gpr(scratch_xmm0, dst_gpr_scratch);
+        }
+        ArmFloatDepth1::Binary(op, a, b) => {
+            let xa = eval_x86_float_leaf_xmm(asm, a, scratch_xmm0, read_freg);
+            if xa != scratch_xmm0 {
+                asm.emit_movapd_rr(scratch_xmm0, xa);
+            }
+            let xb = eval_x86_float_leaf_xmm(asm, b, scratch_xmm1, read_freg);
+            emit_x86_float_binop_xmm(asm, op, scratch_xmm0, xb);
+        }
+    }
+}
+
+fn emit_x86_arm_float_expr_to_gpr(
+    asm: &mut X86Assembler,
+    dst_gpr: u8,
+    expr: ArmFloatExpr,
+    scratch_xmm0: u8,
+    scratch_xmm1: u8,
+    read_freg: &impl Fn(&mut X86Assembler, u16, u8) -> u8,
+    read_freg_gpr: &impl Fn(&mut X86Assembler, u16, u8),
+) {
+    debug_assert!(dst_gpr != RAX && scratch_xmm0 != scratch_xmm1);
+    match expr {
+        ArmFloatExpr::Leaf(ArmFloatLeaf::Input(r)) => read_freg_gpr(asm, r, dst_gpr),
+        ArmFloatExpr::Leaf(ArmFloatLeaf::Const(bits)) => asm.emit_mov_i64(dst_gpr, bits),
+        ArmFloatExpr::Depth1(ArmFloatDepth1::Unary(op, leaf)) => {
+            match leaf {
+                ArmFloatLeaf::Input(r) => read_freg_gpr(asm, r, dst_gpr),
+                ArmFloatLeaf::Const(bits) => asm.emit_mov_i64(dst_gpr, bits),
+            }
+            emit_x86_float_unop_gpr(asm, op, dst_gpr);
+        }
+        ArmFloatExpr::Depth1(d1) => {
+            emit_x86_float_depth1_to_xmm0(
+                asm,
+                d1,
+                dst_gpr,
+                scratch_xmm0,
+                scratch_xmm1,
+                read_freg,
+                read_freg_gpr,
+            );
+            asm.emit_movq_gpr_xmm(dst_gpr, scratch_xmm0);
+        }
+        ArmFloatExpr::BinaryLeft(op, inner, b) => {
+            emit_x86_float_depth1_to_xmm0(
+                asm,
+                inner,
+                dst_gpr,
+                scratch_xmm0,
+                scratch_xmm1,
+                read_freg,
+                read_freg_gpr,
+            );
+            let xb = eval_x86_float_leaf_xmm(asm, b, scratch_xmm1, read_freg);
+            emit_x86_float_binop_xmm(asm, op, scratch_xmm0, xb);
+            asm.emit_movq_gpr_xmm(dst_gpr, scratch_xmm0);
+        }
+        ArmFloatExpr::BinaryRight(op, a, inner) => {
+            emit_x86_float_depth1_to_xmm0(
+                asm,
+                inner,
+                dst_gpr,
+                scratch_xmm0,
+                scratch_xmm1,
+                read_freg,
+                read_freg_gpr,
+            );
+            let xa = eval_x86_float_leaf_xmm(asm, a, scratch_xmm1, read_freg);
+            if xa != scratch_xmm1 {
+                asm.emit_movapd_rr(scratch_xmm1, xa);
+            }
+            emit_x86_float_binop_xmm(asm, op, scratch_xmm1, scratch_xmm0);
+            asm.emit_movq_gpr_xmm(dst_gpr, scratch_xmm1);
+        }
+        ArmFloatExpr::UnaryDepth1(op, inner) => {
+            emit_x86_float_depth1_to_xmm0(
+                asm,
+                inner,
+                dst_gpr,
+                scratch_xmm0,
+                scratch_xmm1,
+                read_freg,
+                read_freg_gpr,
+            );
+            asm.emit_movq_gpr_xmm(dst_gpr, scratch_xmm0);
+            emit_x86_float_unop_gpr(asm, op, dst_gpr);
+        }
+    }
+}
+
+/// Emit a single-flag IEEE-754 Float comparison (100% NaN-exact, including
+/// `Eq`/`Ne` via `CMPSD` + `MOVQ RAX` + `TEST RAX, RAX`). Returns the RFLAGS
+/// condition code `cc` that is true iff `op(xa, xb)` holds (`cc ^ 1` is exact
+/// logical negation). Clobbers at most `scratch_xmm0` and `RAX`.
+fn emit_x86_float_cmp_flags(
+    asm: &mut X86Assembler,
+    op: CompareOp,
+    xa: u8,
+    xb: u8,
+    scratch_xmm0: u8,
+) -> u8 {
+    debug_assert!(xb != scratch_xmm0);
+    match op {
+        CompareOp::Gt => {
+            asm.emit_ucomisd(xa, xb);
+            CC_A
+        }
+        CompareOp::Ge => {
+            asm.emit_ucomisd(xa, xb);
+            CC_AE
+        }
+        CompareOp::Lt => {
+            asm.emit_ucomisd(xb, xa);
+            CC_A
+        }
+        CompareOp::Le => {
+            asm.emit_ucomisd(xb, xa);
+            CC_AE
+        }
+        CompareOp::Eq => {
+            asm.emit_movapd_rr(scratch_xmm0, xa);
+            asm.emit_cmpsd_rri(scratch_xmm0, xb, 0);
+            asm.emit_movq_gpr_xmm(RAX, scratch_xmm0);
+            asm.emit_test_rr(RAX, RAX);
+            CC_NE
+        }
+        CompareOp::Ne => {
+            asm.emit_movapd_rr(scratch_xmm0, xa);
+            asm.emit_cmpsd_rri(scratch_xmm0, xb, 4);
+            asm.emit_movq_gpr_xmm(RAX, scratch_xmm0);
+            asm.emit_test_rr(RAX, RAX);
+            CC_NE
+        }
+    }
+}
+
 /// Flag-preserving retirement addition (`r14 += steps`) via `lea`.
 #[inline]
 fn retire(asm: &mut X86Assembler, steps: usize) {
@@ -2031,6 +2479,7 @@ struct DeoptStub {
     patch_off: usize,
     status: u32,
     vbc_pc: u32,
+    flush: X86DeoptFlushState,
 }
 
 /// True iff `region` qualifies for the compact zero-callee-save fast leaf ABI
@@ -2505,11 +2954,240 @@ fn emit_x86_64_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingConv) -> 
     }
 }
 
+/// Assign every live Float register in a Float fast leaf to volatile XMM
+/// registers via exact liveness interference coloring + copy coalescing
+/// (`XMM0..XMM13` with `XMM14`/`XMM15` scratch on SysV AMD64; `XMM0..XMM3`
+/// with `XMM4`/`XMM5` scratch on Win64) and every live Bool/Unit register to
+/// `[RCX, RDX, R8, R9]`, enabling a zero-stack register-only body.
+fn plan_float_leaf_regonly(
+    region: &VerifiedScalarRegion,
+    liveness: &RegionLiveness,
+    abi: X86CallingConv,
+) -> Option<([u8; 14], [u8; 14], u8, u8)> {
+    let rc = usize::from(region.register_count);
+    if rc > 14 {
+        return None;
+    }
+    let mut is_float = [false; 14];
+    let mut is_bool = [false; 14];
+    let mut copy_pref = [0u16; 14];
+    for slot in is_float.iter_mut().take(region.param_count) {
+        *slot = true;
+    }
+    for item in region.instructions.iter() {
+        match &item.instr {
+            Instruction::Nop | Instruction::DropTyped { .. } | Instruction::Jmp { .. } => {}
+            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                let d = usize::from(dst.0);
+                let s = usize::from(src.0);
+                match item.in_slot_kinds.get(s).copied() {
+                    Some(ScalarSlotKind::Float) => {
+                        is_float[s] = true;
+                        is_float[d] = true;
+                        if d != s {
+                            copy_pref[d] |= 1u16 << s;
+                            copy_pref[s] |= 1u16 << d;
+                        }
+                    }
+                    Some(ScalarSlotKind::Bool) => {
+                        is_bool[s] = true;
+                        is_bool[d] = true;
+                    }
+                    _ => return None,
+                }
+            }
+            Instruction::LoadF { dst, .. } | Instruction::LoadK { dst, .. } => {
+                is_float[usize::from(dst.0)] = true;
+            }
+            Instruction::LoadTrue { dst }
+            | Instruction::LoadFalse { dst }
+            | Instruction::LoadUnit { dst } => {
+                is_bool[usize::from(dst.0)] = true;
+            }
+            Instruction::Not { dst, src } => {
+                is_bool[usize::from(dst.0)] = true;
+                is_bool[usize::from(src.0)] = true;
+            }
+            Instruction::BinaryF { dst, a, b, .. } => {
+                is_float[usize::from(dst.0)] = true;
+                is_float[usize::from(a.0)] = true;
+                is_float[usize::from(b.0)] = true;
+            }
+            Instruction::UnaryF { dst, src, .. } => {
+                is_float[usize::from(dst.0)] = true;
+                is_float[usize::from(src.0)] = true;
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)?;
+                is_float[usize::from(dst.0)] = true;
+                is_float[usize::from(src.0)] = true;
+            }
+            Instruction::CmpF { dst, a, b, .. } => {
+                is_bool[usize::from(dst.0)] = true;
+                is_float[usize::from(a.0)] = true;
+                is_float[usize::from(b.0)] = true;
+            }
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                is_bool[usize::from(cond.0)] = true;
+            }
+            Instruction::Ret { value } => {
+                is_float[usize::from(value.0)] = true;
+            }
+            _ => return None,
+        }
+    }
+
+    // Build exact 14-bit interference graph from `liveness`.
+    // Float values live in XMM registers and Bool/Unit values live in GPRs, so
+    // a single VBC register reused across Float and Bool lifetimes safely owns
+    // independent XMM and GPR assignments without conflict.
+    let n = region.instructions.len();
+    let live_mask_at = |i: usize| -> u16 {
+        let mut m = 0u16;
+        for r in 0..rc {
+            if liveness.is_live_in(i, r as u16) {
+                m |= 1u16 << r;
+            }
+        }
+        m
+    };
+    let mut interfere = [0u16; 14];
+    // Params 0..param_count are all live simultaneously at function entry.
+    let param_mask = (1u16 << region.param_count).wrapping_sub(1);
+    for p in 0..region.param_count {
+        interfere[p] |= param_mask & !(1u16 << p);
+    }
+    for (i, item) in region.instructions.iter().enumerate() {
+        let lin = live_mask_at(i);
+        let mut m = lin;
+        while m != 0 {
+            let u = m.trailing_zeros() as usize;
+            interfere[u] |= lin & !(1u16 << u);
+            m &= m - 1;
+        }
+        let lout = match &item.instr {
+            Instruction::Ret { .. } | Instruction::RetV => 0u16,
+            Instruction::Jmp { .. } => item
+                .branch_target
+                .filter(|&(t, _, _)| t < n)
+                .map_or(0, |(t, _, _)| live_mask_at(t)),
+            Instruction::JmpIf { .. } | Instruction::JmpNot { .. } => {
+                let mut o = if i + 1 < n { live_mask_at(i + 1) } else { 0 };
+                if let Some((t, _, _)) = item.branch_target
+                    && t < n
+                {
+                    o |= live_mask_at(t);
+                }
+                o
+            }
+            _ => {
+                if i + 1 < n {
+                    live_mask_at(i + 1)
+                } else {
+                    0
+                }
+            }
+        };
+        if let Some(d) = super::backend::instr_unconditional_def(item) {
+            let du = usize::from(d);
+            // For `Mov dst, src`, `dst` and `src` hold identical bits after `i`,
+            // so `dst` does not interfere with `src` (enabling zero-cost coalescing).
+            let copy_src_bit = match &item.instr {
+                Instruction::Mov { src, .. } | Instruction::CloneTyped { src, .. } => {
+                    1u16 << usize::from(src.0)
+                }
+                _ => 0u16,
+            };
+            let conflict = lout & !(1u16 << du) & !copy_src_bit;
+            interfere[du] |= conflict;
+            let mut cm = conflict;
+            while cm != 0 {
+                let v = cm.trailing_zeros() as usize;
+                interfere[v] |= 1u16 << du;
+                cm &= cm - 1;
+            }
+        }
+    }
+
+    let (max_xmms, scratch_xmm0, scratch_xmm1): (u8, u8, u8) = match abi {
+        X86CallingConv::SysV => (14, 14, 15),
+        X86CallingConv::Win64 => (4, 4, 5),
+    };
+    let mut float_map = [255u8; 14];
+    let mut bool_map = [255u8; 14];
+    for (k, slot) in float_map.iter_mut().enumerate().take(region.param_count) {
+        *slot = k as u8;
+    }
+
+    for r in region.param_count..rc {
+        if !is_float[r] {
+            continue;
+        }
+        let mut used = 0u16;
+        let mut nbrs = interfere[r];
+        while nbrs != 0 {
+            let v = nbrs.trailing_zeros() as usize;
+            if float_map[v] != 255 {
+                used |= 1u16 << float_map[v];
+            }
+            nbrs &= nbrs - 1;
+        }
+        let mut chosen = None;
+        // Prefer coalescing with any already-colored copy-related register.
+        let mut prefs = copy_pref[r];
+        while prefs != 0 {
+            let p = prefs.trailing_zeros() as usize;
+            let c = float_map[p];
+            if c != 255 && (used & (1u16 << c)) == 0 {
+                chosen = Some(c);
+                break;
+            }
+            prefs &= prefs - 1;
+        }
+        if chosen.is_none() {
+            for c in 0..max_xmms {
+                if (used & (1u16 << c)) == 0 {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+        }
+        float_map[r] = chosen?;
+    }
+
+    for r in 0..rc {
+        if !is_bool[r] {
+            continue;
+        }
+        let mut used = 0u8;
+        let mut nbrs = interfere[r];
+        while nbrs != 0 {
+            let v = nbrs.trailing_zeros() as usize;
+            if let Some(ci) = FAST_LEAF_ARG_REGS.iter().position(|&hw| hw == bool_map[v]) {
+                used |= 1u8 << ci;
+            }
+            nbrs &= nbrs - 1;
+        }
+        let mut chosen = None;
+        for (ci, &hw) in FAST_LEAF_ARG_REGS.iter().enumerate() {
+            if (used & (1u8 << ci)) == 0 {
+                chosen = Some(hw);
+                break;
+            }
+        }
+        bool_map[r] = chosen?;
+    }
+
+    Some((float_map, bool_map, scratch_xmm0, scratch_xmm1))
+}
+
 /// Emit a dual-entry x86_64 buffer for a pure, deopt-free Float leaf:
 /// - Offset 0 (`entry_ptr`): compact `JitEntryFn` trampoline matching `abi`.
 /// - `fast_entry_offset`: zero-callee-save internal leaf `(xmm0..xmm3) -> xmm0`
-///   using ONLY registers volatile on BOTH SysV AMD64 and Win64 (`rax, r10,
-///   r11, xmm0..xmm3`) plus a compact stack scratch window.
+///   using ONLY registers volatile on BOTH SysV AMD64 and Win64 (`rax, rcx,
+///   rdx, r8, r9, r10, r11, xmm0..xmm5`), with zero stack frame whenever all
+///   live Float/Bool slots fit in `XMM0..XMM3` + `[RCX, RDX, R8, R9]` and
+///   branchless `R10`/`R11` + `CMOVcc` Float diamonds in both modes.
 fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingConv) -> EmittedCode {
     let mut asm = X86Assembler::new();
 
@@ -2533,21 +3211,301 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
     let fast_entry_bytes = asm.pos();
     asm.patch_rel32(call_patch, fast_entry_bytes);
 
-    let frame_bytes = (i32::from(region.register_count).max(1) * 8 + 15) & !15;
-    asm.emit_sub_imm(RSP, frame_bytes);
-    for k in 0..region.param_count {
-        asm.emit_movsd_store(RSP, (k as i32) * 8, k as u8);
-    }
-
     let pred_counts = compute_branch_pred_counts(region);
     let liveness = compute_region_liveness(region);
     let mut fused_branch: Option<(usize, u8)> = None;
     let mut instr_byte_offsets: List<usize> = List::with_capacity(region.instructions.len());
     let mut pc_map: List<PcMapEntry> = List::with_capacity(region.instructions.len());
     let mut patches: List<Patch> = List::new();
-    let mut ret_patches: List<usize> = List::new();
 
-    for (idx, item) in region.instructions.iter().enumerate() {
+    if let Some((float_map, bool_map, scratch_xmm0, scratch_xmm1)) =
+        plan_float_leaf_regonly(region, &liveness, abi)
+    {
+        // Zero-stack, interference-colored register-only Float fast leaf
+        // (SysV: `XMM0..XMM13` + `XMM14/15` scratch; Win64: `XMM0..XMM3` + `XMM4/5` scratch;
+        // Bool regs in `RCX/RDX/R8/R9` and `RAX/R10/R11` as scratch).
+        let mut idx = 0usize;
+        while idx < region.instructions.len() {
+            let item = &region.instructions[idx];
+            if pred_counts[idx] > 0 {
+                fused_branch = None;
+            }
+            instr_byte_offsets.push(asm.pos());
+            pc_map.push(PcMapEntry {
+                vbc_pc: item.pc,
+                native_offset: asm.byte_pos(),
+            });
+
+            if let Some((f_idx, cc)) = fused_branch
+                && f_idx == idx
+            {
+                fused_branch = None;
+                let (target_idx, _, _) = item.branch_target.expect("fused branch target");
+                let p = asm.emit_jcc_rel32_placeholder(cc);
+                patches.push(Patch {
+                    patch_off: p,
+                    target_instr: target_idx,
+                });
+                idx += 1;
+                continue;
+            }
+
+            if let Some(diamond) = try_match_diamond(region, &pred_counts, &liveness, idx, true)
+                && let DiamondValue::Float {
+                    then_expr,
+                    else_expr,
+                } = diamond.value
+                && let DiamondCmp::Float { op, a, b } = diamond.cmp
+            {
+                let read_freg = |_a: &mut X86Assembler, r: u16, _s: u8| -> u8 {
+                    float_map[usize::from(r)]
+                };
+                let read_freg_gpr = |a: &mut X86Assembler, r: u16, dst_gpr: u8| {
+                    a.emit_movq_gpr_xmm(dst_gpr, float_map[usize::from(r)]);
+                };
+                emit_x86_arm_float_expr_to_gpr(
+                    &mut asm,
+                    R10,
+                    then_expr,
+                    scratch_xmm0,
+                    scratch_xmm1,
+                    &read_freg,
+                    &read_freg_gpr,
+                );
+                emit_x86_arm_float_expr_to_gpr(
+                    &mut asm,
+                    R11,
+                    else_expr,
+                    scratch_xmm0,
+                    scratch_xmm1,
+                    &read_freg,
+                    &read_freg_gpr,
+                );
+                let cmp_cc = emit_x86_float_cmp_flags(
+                    &mut asm,
+                    op,
+                    float_map[usize::from(a)],
+                    float_map[usize::from(b)],
+                    scratch_xmm0,
+                );
+                let true_cc = if diamond.invert_for_then {
+                    cmp_cc ^ 1
+                } else {
+                    cmp_cc
+                };
+                asm.emit_cmovcc(true_cc, R11, R10);
+                asm.emit_movq_xmm_gpr(float_map[usize::from(diamond.out_reg)], R11);
+                if diamond.cond_reg_live_at_join
+                    && let Some(cr) = diamond.cond_reg
+                {
+                    let br = bool_map[usize::from(cr)];
+                    asm.emit_setcc_al(cmp_cc);
+                    asm.emit_movzx_r64_al(br);
+                }
+                for &u in &diamond.live_unit_outs[..diamond.live_unit_outs_len] {
+                    let br = bool_map[usize::from(u)];
+                    if br != 255 {
+                        asm.emit_mov_i64(br, 0);
+                    }
+                }
+                let after_pos = asm.pos();
+                let after_byte = asm.byte_pos();
+                for k in (idx + 1)..diamond.join_idx {
+                    instr_byte_offsets.push(after_pos);
+                    pc_map.push(PcMapEntry {
+                        vbc_pc: region.instructions[k].pc,
+                        native_offset: after_byte,
+                    });
+                }
+                idx = diamond.join_idx;
+                continue;
+            }
+
+            match &item.instr {
+                Instruction::Nop | Instruction::DropTyped { .. } => {}
+                Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                    if dst != src {
+                        let sk = item
+                            .in_slot_kinds
+                            .get(usize::from(src.0))
+                            .copied()
+                            .unwrap_or(ScalarSlotKind::Float);
+                        if sk == ScalarSlotKind::Float {
+                            asm.emit_movapd_rr(
+                                float_map[usize::from(dst.0)],
+                                float_map[usize::from(src.0)],
+                            );
+                        } else {
+                            asm.emit_mov_rr(
+                                bool_map[usize::from(dst.0)],
+                                bool_map[usize::from(src.0)],
+                            );
+                        }
+                    }
+                }
+                Instruction::LoadF { dst, value } => {
+                    asm.emit_load_f64_bits_xmm(
+                        float_map[usize::from(dst.0)],
+                        value.to_bits(),
+                        RAX,
+                    );
+                }
+                Instruction::LoadK { dst, .. } => {
+                    let bits = item.const_bits.expect("verified float LoadK bits") as u64;
+                    asm.emit_load_f64_bits_xmm(float_map[usize::from(dst.0)], bits, RAX);
+                }
+                Instruction::LoadTrue { dst } => {
+                    asm.emit_mov_i64(bool_map[usize::from(dst.0)], 1);
+                }
+                Instruction::LoadFalse { dst } | Instruction::LoadUnit { dst } => {
+                    asm.emit_mov_i64(bool_map[usize::from(dst.0)], 0);
+                }
+                Instruction::Not { dst, src } => {
+                    let rs = bool_map[usize::from(src.0)];
+                    asm.emit_test_rr(rs, rs);
+                    asm.emit_setcc_al(CC_E);
+                    asm.emit_movzx_r64_al(bool_map[usize::from(dst.0)]);
+                }
+                Instruction::BinaryF { op, dst, a, b } => {
+                    let xd = float_map[usize::from(dst.0)];
+                    let xa = float_map[usize::from(a.0)];
+                    let xb = float_map[usize::from(b.0)];
+                    if xd == xb && xd != xa {
+                        match op {
+                            BinaryFloatOp::Add => asm.emit_addsd(xd, xa),
+                            BinaryFloatOp::Mul => asm.emit_mulsd(xd, xa),
+                            BinaryFloatOp::Sub => {
+                                asm.emit_movapd_rr(scratch_xmm0, xb);
+                                asm.emit_movapd_rr(xd, xa);
+                                asm.emit_subsd(xd, scratch_xmm0);
+                            }
+                            BinaryFloatOp::Div => {
+                                asm.emit_movapd_rr(scratch_xmm0, xb);
+                                asm.emit_movapd_rr(xd, xa);
+                                asm.emit_divsd(xd, scratch_xmm0);
+                            }
+                            _ => unreachable!("float fast leaf excluded other BinaryFloatOp"),
+                        }
+                    } else {
+                        asm.emit_movapd_rr(xd, xa);
+                        match op {
+                            BinaryFloatOp::Add => asm.emit_addsd(xd, xb),
+                            BinaryFloatOp::Sub => asm.emit_subsd(xd, xb),
+                            BinaryFloatOp::Mul => asm.emit_mulsd(xd, xb),
+                            BinaryFloatOp::Div => asm.emit_divsd(xd, xb),
+                            _ => unreachable!("float fast leaf excluded other BinaryFloatOp"),
+                        }
+                    }
+                }
+                Instruction::UnaryF { op, dst, src } => {
+                    let xd = float_map[usize::from(dst.0)];
+                    let xs = float_map[usize::from(src.0)];
+                    match op {
+                        UnaryFloatOp::Sqrt => asm.emit_sqrtsd(xd, xs),
+                        UnaryFloatOp::Neg => {
+                            asm.emit_movq_gpr_xmm(RAX, xs);
+                            asm.emit_mov_i64(R10, i64::MIN);
+                            asm.emit_xor_rr(RAX, R10);
+                            asm.emit_movq_xmm_gpr(xd, RAX);
+                        }
+                        UnaryFloatOp::Abs => {
+                            asm.emit_movq_gpr_xmm(RAX, xs);
+                            asm.emit_mov_i64(R10, i64::MAX);
+                            asm.emit_and_rr(RAX, R10);
+                            asm.emit_movq_xmm_gpr(xd, RAX);
+                        }
+                        _ => unreachable!("float fast leaf excluded other UnaryFloatOp"),
+                    }
+                }
+                Instruction::MathExtended { sub_op, operands } => {
+                    let (op, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)
+                        .expect("verified float fast leaf MathExtended");
+                    let xd = float_map[usize::from(dst.0)];
+                    let xs = float_map[usize::from(src.0)];
+                    match op {
+                        MathSubOpcode::AbsF64 => {
+                            asm.emit_movq_gpr_xmm(RAX, xs);
+                            asm.emit_mov_i64(R10, i64::MAX);
+                            asm.emit_and_rr(RAX, R10);
+                            asm.emit_movq_xmm_gpr(xd, RAX);
+                        }
+                        MathSubOpcode::SqrtF64 => asm.emit_sqrtsd(xd, xs),
+                        _ => unreachable!("float fast leaf excluded helper MathExtended"),
+                    }
+                }
+                Instruction::CmpF { op, dst, a, b } => {
+                    let xa = float_map[usize::from(a.0)];
+                    let xb = float_map[usize::from(b.0)];
+                    let cc = emit_x86_float_cmp_flags(&mut asm, *op, xa, xb, scratch_xmm0);
+                    let fused = find_fused_branch_target(region, &pred_counts, idx, dst.0);
+                    let dst_dead = fused.is_some_and(|(bi, _)| {
+                        is_fused_cmp_dst_dead(region, &liveness, bi, dst.0)
+                    });
+                    if !dst_dead {
+                        asm.emit_setcc_al(cc);
+                        asm.emit_movzx_r64_al(bool_map[usize::from(dst.0)]);
+                    }
+                    fused_branch = fused.map(|(bi, inv)| (bi, if inv { cc ^ 1 } else { cc }));
+                }
+                Instruction::Jmp { .. } => {
+                    let (target_idx, _, _) = item.branch_target.expect("verified Jmp");
+                    let p = asm.emit_jmp_rel32_placeholder();
+                    patches.push(Patch {
+                        patch_off: p,
+                        target_instr: target_idx,
+                    });
+                }
+                Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                    let (target_idx, _, _) = item.branch_target.expect("verified cond branch");
+                    let cc = if matches!(item.instr, Instruction::JmpIf { .. }) {
+                        CC_NE
+                    } else {
+                        CC_E
+                    };
+                    let rc = bool_map[usize::from(cond.0)];
+                    asm.emit_test_rr(rc, rc);
+                    let p = asm.emit_jcc_rel32_placeholder(cc);
+                    patches.push(Patch {
+                        patch_off: p,
+                        target_instr: target_idx,
+                    });
+                }
+                Instruction::Ret { value } => {
+                    let xv = float_map[usize::from(value.0)];
+                    asm.emit_movapd_rr(XMM0, xv);
+                    asm.emit_ret();
+                }
+                _ => unreachable!("float fast leaf excluded other opcodes"),
+            }
+            idx += 1;
+        }
+
+        asm.emit_xorpd_rr(XMM0, XMM0);
+        asm.emit_ret();
+        for patch in patches.iter() {
+            let target_off = instr_byte_offsets[patch.target_instr];
+            asm.patch_rel32(patch.patch_off, target_off);
+        }
+        return EmittedCode {
+            code: asm.bytes,
+            pc_map,
+            deopt_pcs: List::new(),
+            fast_entry_offset: Some(fast_entry_bytes),
+        };
+    }
+
+    // Stack-window fallback for Float fast leaves with >4 Float or >4 Bool slots
+    // (still supports branchless `R10`/`R11` + `CMOVcc` Float diamonds & `XORPD`).
+    let frame_bytes = (i32::from(region.register_count).max(1) * 8 + 15) & !15;
+    asm.emit_sub_imm(RSP, frame_bytes);
+    for k in 0..region.param_count {
+        asm.emit_movsd_store(RSP, (k as i32) * 8, k as u8);
+    }
+
+    let mut ret_patches: List<usize> = List::new();
+    let mut idx = 0usize;
+    while idx < region.instructions.len() {
+        let item = &region.instructions[idx];
         if pred_counts[idx] > 0 {
             fused_branch = None;
         }
@@ -2567,6 +3525,73 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
                 patch_off: p,
                 target_instr: target_idx,
             });
+            idx += 1;
+            continue;
+        }
+
+        if let Some(diamond) = try_match_diamond(region, &pred_counts, &liveness, idx, true)
+            && let DiamondValue::Float {
+                then_expr,
+                else_expr,
+            } = diamond.value
+            && let DiamondCmp::Float { op, a, b } = diamond.cmp
+        {
+            let read_freg = |a_asm: &mut X86Assembler, r: u16, scratch: u8| -> u8 {
+                a_asm.emit_movsd_load(scratch, RSP, i32::from(r) * 8);
+                scratch
+            };
+            let read_freg_gpr = |a_asm: &mut X86Assembler, r: u16, dst_gpr: u8| {
+                a_asm.emit_load_i64(dst_gpr, RSP, i32::from(r) * 8);
+            };
+            emit_x86_arm_float_expr_to_gpr(
+                &mut asm,
+                R10,
+                then_expr,
+                XMM0,
+                XMM1,
+                &read_freg,
+                &read_freg_gpr,
+            );
+            emit_x86_arm_float_expr_to_gpr(
+                &mut asm,
+                R11,
+                else_expr,
+                XMM0,
+                XMM1,
+                &read_freg,
+                &read_freg_gpr,
+            );
+            asm.emit_movsd_load(XMM0, RSP, i32::from(a) * 8);
+            asm.emit_movsd_load(XMM1, RSP, i32::from(b) * 8);
+            let cmp_cc = emit_x86_float_cmp_flags(&mut asm, op, XMM0, XMM1, XMM0);
+            let true_cc = if diamond.invert_for_then {
+                cmp_cc ^ 1
+            } else {
+                cmp_cc
+            };
+            asm.emit_cmovcc(true_cc, R11, R10);
+            asm.emit_store_i64(RSP, i32::from(diamond.out_reg) * 8, R11);
+            if diamond.cond_reg_live_at_join
+                && let Some(cr) = diamond.cond_reg
+            {
+                asm.emit_setcc_al(cmp_cc);
+                asm.emit_movzx_r64_al(RAX);
+                asm.emit_store_i64(RSP, i32::from(cr) * 8, RAX);
+            }
+            for &u in &diamond.live_unit_outs[..diamond.live_unit_outs_len] {
+                asm.emit_mov_i64(RAX, 0);
+                asm.emit_store_i64(RSP, i32::from(u) * 8, RAX);
+            }
+            let after_pos = asm.pos();
+            let after_byte = asm.byte_pos();
+            for k in (idx + 1)..diamond.join_idx {
+                instr_byte_offsets.push(after_pos);
+                pc_map.push(PcMapEntry {
+                    vbc_pc: region.instructions[k].pc,
+                    native_offset: after_byte,
+                });
+            }
+            idx = diamond.join_idx;
             continue;
         }
 
@@ -2655,54 +3680,16 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
             Instruction::CmpF { op, dst, a, b } => {
                 asm.emit_movsd_load(XMM0, RSP, i32::from(a.0) * 8);
                 asm.emit_movsd_load(XMM1, RSP, i32::from(b.0) * 8);
+                let cc = emit_x86_float_cmp_flags(&mut asm, *op, XMM0, XMM1, XMM0);
                 let fused = find_fused_branch_target(region, &pred_counts, idx, dst.0);
                 let dst_dead = fused
                     .is_some_and(|(bi, _)| is_fused_cmp_dst_dead(region, &liveness, bi, dst.0));
-                match op {
-                    CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le => {
-                        let cc = match op {
-                            CompareOp::Gt => {
-                                asm.emit_ucomisd(XMM0, XMM1);
-                                CC_A
-                            }
-                            CompareOp::Ge => {
-                                asm.emit_ucomisd(XMM0, XMM1);
-                                CC_AE
-                            }
-                            CompareOp::Lt => {
-                                asm.emit_ucomisd(XMM1, XMM0);
-                                CC_A
-                            }
-                            CompareOp::Le => {
-                                asm.emit_ucomisd(XMM1, XMM0);
-                                CC_AE
-                            }
-                            _ => unreachable!(),
-                        };
-                        if !dst_dead {
-                            asm.emit_setcc_al(cc);
-                            asm.emit_movzx_r64_al(RAX);
-                            asm.emit_store_i64(RSP, i32::from(dst.0) * 8, RAX);
-                        }
-                        fused_branch = fused.map(|(bi, inv)| (bi, if inv { cc ^ 1 } else { cc }));
-                    }
-                    CompareOp::Eq => {
-                        asm.emit_ucomisd(XMM0, XMM1);
-                        asm.emit_setcc_al(CC_E);
-                        asm.emit_setcc_dl(CC_NP);
-                        asm.emit_and_al_dl();
-                        asm.emit_movzx_r64_al(RAX);
-                        asm.emit_store_i64(RSP, i32::from(dst.0) * 8, RAX);
-                    }
-                    CompareOp::Ne => {
-                        asm.emit_ucomisd(XMM0, XMM1);
-                        asm.emit_setcc_al(CC_NE);
-                        asm.emit_setcc_dl(CC_P);
-                        asm.emit_or_al_dl();
-                        asm.emit_movzx_r64_al(RAX);
-                        asm.emit_store_i64(RSP, i32::from(dst.0) * 8, RAX);
-                    }
+                if !dst_dead {
+                    asm.emit_setcc_al(cc);
+                    asm.emit_movzx_r64_al(RAX);
+                    asm.emit_store_i64(RSP, i32::from(dst.0) * 8, RAX);
                 }
+                fused_branch = fused.map(|(bi, inv)| (bi, if inv { cc ^ 1 } else { cc }));
             }
             Instruction::Jmp { .. } => {
                 let (target_idx, _, _) = item.branch_target.expect("verified Jmp");
@@ -2734,10 +3721,10 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
             }
             _ => unreachable!("float fast leaf excluded other opcodes"),
         }
+        idx += 1;
     }
 
-    asm.emit_mov_i64(RAX, 0);
-    asm.emit_movq_xmm_gpr(XMM0, RAX);
+    asm.emit_xorpd_rr(XMM0, XMM0);
     let epilogue_pos = asm.pos();
     asm.emit_add_imm(RSP, frame_bytes);
     asm.emit_ret();
@@ -2789,7 +3776,8 @@ pub fn emit_region_for_abi(
     let track_fuel = region.has_backedge;
     let pred_counts = compute_branch_pred_counts(region);
     let liveness = compute_region_liveness(region);
-    let store_elision = compute_store_elision_plan(region, &pred_counts, &liveness);
+    let store_elision =
+        compute_cold_deopt_store_elision_plan(region, &pred_counts, &liveness, true);
     let can_promote_sysv_fp = abi == X86CallingConv::SysV
         && region.has_backedge
         && !region.has_calls
@@ -2922,6 +3910,17 @@ pub fn emit_region_for_abi(
                 segment = idx;
             }
             if skip_clear_at != Some(idx) {
+                if idx > 0 {
+                    let prev = &region.instructions[idx - 1];
+                    if !prev.deopt_to_tier0
+                        && !matches!(
+                            prev.instr,
+                            Instruction::Jmp { .. } | Instruction::Ret { .. } | Instruction::RetV
+                        )
+                    {
+                        debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    }
+                }
                 cache.clear();
             }
             fused_branch = None;
@@ -2945,11 +3944,13 @@ pub fn emit_region_for_abi(
         }
 
         if item.deopt_to_tier0 {
+            debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
             let p = asm.emit_jmp_rel32_placeholder();
             deopt_stubs.push(DeoptStub {
                 patch_off: p,
                 status: STATUS_DEOPT_TO_TIER0,
                 vbc_pc: item.pc,
+                flush: X86DeoptFlushState::default(),
             });
             if metered {
                 segment = idx + 1;
@@ -2974,60 +3975,122 @@ pub fn emit_region_for_abi(
             continue;
         }
 
-        // Branchless `CMOVcc` if-conversion for pure single-output Int/Bool diamonds
-        // (gated on `!metered` to preserve exact per-arm metered step counts).
+        // Branchless `CMOVcc` if-conversion for pure single-output Int/Bool AND
+        // Float diamonds (`R10`/`R11` + `ucomisd`/`cmpsd`, SysV + Win64; gated on
+        // `!metered` to preserve exact per-arm metered step counts).
         if !metered
-            && let Some(diamond) = try_match_diamond(region, &pred_counts, &liveness, idx, false)
-            && let DiamondValue::Int {
-                then_expr,
-                else_expr,
-            } = diamond.value
-            && let DiamondCmp::Int { op, a, b } = diamond.cmp
+            && let Some(diamond) = try_match_diamond(region, &pred_counts, &liveness, idx, true)
         {
-            let cc = cmp_int_cc(op);
-            let true_cc = if diamond.invert_for_then { cc ^ 1 } else { cc };
             let out_need_mem = (pred_counts[diamond.join_idx] > 1
                 && liveness.is_live_in(diamond.join_idx, diamond.out_reg))
-                || StoreElisionPlan::reg_needs_mem_from(
-                    region,
-                    &pred_counts,
-                    &liveness,
-                    diamond.join_idx,
-                    diamond.out_reg,
-                );
-            let read_ro = |a_asm: &mut X86Assembler, r: u16, scratch: u8| -> u8 {
-                cache.read_int_ro(a_asm, RBX, r, scratch)
+                || store_elision.needs_mem_entering(diamond.join_idx, diamond.out_reg);
+            let emit_diamond_cmp = |asm: &mut X86Assembler, cache: &X86RegCache| -> u8 {
+                match diamond.cmp {
+                    DiamondCmp::Int { op, a, b } => {
+                        let ra = cache.read_int_ro(asm, RBX, a, RAX);
+                        if let Some(imm) = cache.const_i32(b) {
+                            asm.emit_cmp_imm(ra, imm);
+                        } else {
+                            let rb = cache.read_int_ro(asm, RBX, b, RDX);
+                            asm.emit_cmp_rr(ra, rb);
+                        }
+                        cmp_int_cc(op)
+                    }
+                    DiamondCmp::Float { op, a, b } => {
+                        let xa = cache.read_float_ro(asm, RBX, a, XMM0);
+                        let xb = cache.read_float_ro(asm, RBX, b, XMM1);
+                        emit_x86_float_cmp_flags(asm, op, xa, xb, XMM0)
+                    }
+                }
             };
-            let then_hw = emit_x86_arm_int_expr(&mut asm, R10, then_expr, &read_ro);
-            let else_hw = emit_x86_arm_int_expr(&mut asm, R11, else_expr, &read_ro);
-            let ra = cache.read_int_ro(&mut asm, RBX, a, RAX);
-            if let Some(imm) = cache.const_i32(b) {
-                asm.emit_cmp_imm(ra, imm);
-            } else {
-                let rb = cache.read_int_ro(&mut asm, RBX, b, RDX);
-                asm.emit_cmp_rr(ra, rb);
-            }
-            let cur_out = cache.find_gpr(diamond.out_reg);
-            let avoid_a = if cur_out == Some(then_hw) { 255 } else { then_hw };
-            let avoid_b = if cur_out == Some(else_hw) { 255 } else { else_hw };
-            let rd = cache.alloc_gpr_dst(
-                &mut asm,
-                RBX,
-                &liveness,
-                idx,
-                diamond.out_reg,
-                avoid_a,
-                avoid_b,
-            );
-            if rd == then_hw {
-                asm.emit_cmovcc(true_cc ^ 1, rd, else_hw);
-            } else if rd == else_hw {
-                asm.emit_cmovcc(true_cc, rd, then_hw);
-            } else {
-                asm.emit_mov_rr(rd, else_hw);
-                asm.emit_cmovcc(true_cc, rd, then_hw);
-            }
-            cache.finish_int_store(&mut asm, RBX, diamond.out_reg, rd, out_need_mem);
+            let (rd_out, cmp_cc) = match diamond.value {
+                DiamondValue::Int {
+                    then_expr,
+                    else_expr,
+                } => {
+                    let read_ro = |a_asm: &mut X86Assembler, r: u16, scratch: u8| -> u8 {
+                        cache.read_int_ro(a_asm, RBX, r, scratch)
+                    };
+                    let then_hw = emit_x86_arm_int_expr(&mut asm, R10, then_expr, &read_ro);
+                    let else_hw = emit_x86_arm_int_expr(&mut asm, R11, else_expr, &read_ro);
+                    let cmp_cc = emit_diamond_cmp(&mut asm, &cache);
+                    let true_cc = if diamond.invert_for_then {
+                        cmp_cc ^ 1
+                    } else {
+                        cmp_cc
+                    };
+                    let cur_out = cache.find_gpr(diamond.out_reg);
+                    let avoid_a = if cur_out == Some(then_hw) { 255 } else { then_hw };
+                    let avoid_b = if cur_out == Some(else_hw) { 255 } else { else_hw };
+                    let rd = cache.alloc_gpr_dst(
+                        &mut asm,
+                        RBX,
+                        &liveness,
+                        idx,
+                        diamond.out_reg,
+                        avoid_a,
+                        avoid_b,
+                    );
+                    if rd == then_hw {
+                        asm.emit_cmovcc(true_cc ^ 1, rd, else_hw);
+                    } else if rd == else_hw {
+                        asm.emit_cmovcc(true_cc, rd, then_hw);
+                    } else {
+                        asm.emit_mov_rr(rd, else_hw);
+                        asm.emit_cmovcc(true_cc, rd, then_hw);
+                    }
+                    cache.finish_int_store(&mut asm, RBX, diamond.out_reg, rd, out_need_mem);
+                    (Some(rd), cmp_cc)
+                }
+                DiamondValue::Float {
+                    then_expr,
+                    else_expr,
+                } => {
+                    let read_freg = |a_asm: &mut X86Assembler, r: u16, scratch: u8| -> u8 {
+                        cache.read_float_ro(a_asm, RBX, r, scratch)
+                    };
+                    let read_freg_gpr = |a_asm: &mut X86Assembler, r: u16, dst_gpr: u8| {
+                        cache.read_float_bits_to_gpr(a_asm, RBX, r, dst_gpr);
+                    };
+                    emit_x86_arm_float_expr_to_gpr(
+                        &mut asm,
+                        R10,
+                        then_expr,
+                        XMM0,
+                        XMM1,
+                        &read_freg,
+                        &read_freg_gpr,
+                    );
+                    emit_x86_arm_float_expr_to_gpr(
+                        &mut asm,
+                        R11,
+                        else_expr,
+                        XMM0,
+                        XMM1,
+                        &read_freg,
+                        &read_freg_gpr,
+                    );
+                    let cmp_cc = emit_diamond_cmp(&mut asm, &cache);
+                    let true_cc = if diamond.invert_for_then {
+                        cmp_cc ^ 1
+                    } else {
+                        cmp_cc
+                    };
+                    asm.emit_cmovcc(true_cc, R11, R10);
+                    let xd = cache.alloc_fp_dst(
+                        &mut asm,
+                        RBX,
+                        &liveness,
+                        idx,
+                        diamond.out_reg,
+                        255,
+                        255,
+                    );
+                    asm.emit_movq_xmm_gpr(xd, R11);
+                    cache.finish_float_gpr_store(&mut asm, RBX, diamond.out_reg, R11, out_need_mem);
+                    (None, cmp_cc)
+                }
+            };
             for &d in &diamond.arm_defs[..diamond.arm_defs_len] {
                 if d != diamond.out_reg {
                     cache.invalidate(d);
@@ -3038,15 +4101,10 @@ pub fn emit_region_for_abi(
             {
                 let cr_need_mem = (pred_counts[diamond.join_idx] > 1
                     && liveness.is_live_in(diamond.join_idx, cr))
-                    || StoreElisionPlan::reg_needs_mem_from(
-                        region,
-                        &pred_counts,
-                        &liveness,
-                        diamond.join_idx,
-                        cr,
-                    );
-                let rcond = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, cr, rd, 255);
-                asm.emit_setcc_al(cc);
+                    || store_elision.needs_mem_entering(diamond.join_idx, cr);
+                let rcond =
+                    cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, cr, rd_out.unwrap_or(255), 255);
+                asm.emit_setcc_al(cmp_cc);
                 asm.emit_movzx_r64_al(rcond);
                 cache.finish_int_store(&mut asm, RBX, cr, rcond, cr_need_mem);
             } else if let Some(cr) = diamond.cond_reg
@@ -3088,7 +4146,7 @@ pub fn emit_region_for_abi(
                     if matches!(kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) {
                         if let Some(cval) = cache.known_const_val(src.0)
                             && !need_mem
-                            && !cache.is_promoted_gpr(dst.0)
+                            && cache.can_bind_lazy_const(dst.0)
                         {
                             cache.bind_lazy_const(dst.0, cval);
                         } else if !cache.try_rename_dead_gpr_slot(
@@ -3107,9 +4165,7 @@ pub fn emit_region_for_abi(
                             let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, rs, 255);
                             asm.emit_mov_rr(rd, rs);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                            if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                                *c = cval;
-                            }
+                            cache.set_known_const(dst.0, cval);
                             cache.set_reg_vn(dst.0, src_vn);
                         }
                     } else if kind == ScalarSlotKind::Float {
@@ -3124,10 +4180,12 @@ pub fn emit_region_for_abi(
                             need_mem,
                         ) {
                             let src_vn = cache.vn_of(src.0);
+                            let fp_const = cache.known_fp_const_bits(src.0);
                             let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                             let xd = cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, xs, 255);
                             asm.emit_movapd_rr(xd, xs);
                             cache.finish_float_xmm_store(&mut asm, RBX, dst.0, xd, need_mem);
+                            cache.set_fp_const(dst.0, fp_const);
                             cache.set_reg_vn(dst.0, src_vn);
                         }
                     } else {
@@ -3138,36 +4196,36 @@ pub fn emit_region_for_abi(
                 }
             }
             Instruction::LoadI { dst, value } => {
-                if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                if !need_mem && cache.can_bind_lazy_const(dst.0) {
                     cache.bind_lazy_const(dst.0, *value);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     asm.emit_mov_i64(rd, *value);
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                    if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                        *c = Some(*value);
-                    }
+                    cache.set_known_const(dst.0, Some(*value));
                 }
             }
             Instruction::LoadSmallI { dst, value } => {
                 let v = i64::from(*value);
-                if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                if !need_mem && cache.can_bind_lazy_const(dst.0) {
                     cache.bind_lazy_const(dst.0, v);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     asm.emit_mov_i64(rd, v);
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                    if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                        *c = Some(v);
-                    }
+                    cache.set_known_const(dst.0, Some(v));
                 }
             }
             Instruction::LoadF { dst, value } => {
-                let bits = value.to_bits() as i64;
-                let xd = cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
-                asm.emit_mov_i64(R10, bits);
-                asm.emit_movq_xmm_gpr(xd, R10);
-                cache.finish_float_gpr_store(&mut asm, RBX, dst.0, R10, need_mem);
+                cache.emit_load_float_const(
+                    &mut asm,
+                    RBX,
+                    &liveness,
+                    idx,
+                    dst.0,
+                    value.to_bits(),
+                    need_mem,
+                );
             }
             Instruction::LoadK { dst, .. } => {
                 let bits = item.const_bits.expect("verified LoadK constant bits");
@@ -3177,19 +4235,22 @@ pub fn emit_region_for_abi(
                     .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
                     .is_some_and(|k| *k == ScalarSlotKind::Float);
                 if is_float {
-                    let xd = cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
-                    asm.emit_mov_i64(R10, bits);
-                    asm.emit_movq_xmm_gpr(xd, R10);
-                    cache.finish_float_gpr_store(&mut asm, RBX, dst.0, R10, need_mem);
-                } else if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                    cache.emit_load_float_const(
+                        &mut asm,
+                        RBX,
+                        &liveness,
+                        idx,
+                        dst.0,
+                        bits as u64,
+                        need_mem,
+                    );
+                } else if !need_mem && cache.can_bind_lazy_const(dst.0) {
                     cache.bind_lazy_const(dst.0, bits);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     asm.emit_mov_i64(rd, bits);
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                    if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                        *c = Some(bits);
-                    }
+                    cache.set_known_const(dst.0, Some(bits));
                 }
             }
             Instruction::LoadUnit { dst } => {
@@ -3198,27 +4259,23 @@ pub fn emit_region_for_abi(
                 asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
             }
             Instruction::LoadTrue { dst } => {
-                if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                if !need_mem && cache.can_bind_lazy_const(dst.0) {
                     cache.bind_lazy_const(dst.0, 1);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     asm.emit_mov_i64(rd, 1);
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                    if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                        *c = Some(1);
-                    }
+                    cache.set_known_const(dst.0, Some(1));
                 }
             }
             Instruction::LoadFalse { dst } => {
-                if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                if !need_mem && cache.can_bind_lazy_const(dst.0) {
                     cache.bind_lazy_const(dst.0, 0);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     asm.emit_mov_i64(rd, 0);
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                    if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                        *c = Some(0);
-                    }
+                    cache.set_known_const(dst.0, Some(0));
                 }
             }
             Instruction::Not { dst, src } => {
@@ -3244,6 +4301,7 @@ pub fn emit_region_for_abi(
                 cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
             }
             Instruction::CvtFI { mode, dst, src } => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                 let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                 match mode {
                     FloatToIntMode::Trunc => {
@@ -3309,11 +4367,13 @@ pub fn emit_region_for_abi(
                             )
                         {
                             let src_vn = cache.vn_of(src.0);
+                            let fp_const = cache.known_fp_const_bits(src.0);
                             let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                             let xd =
                                 cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, xs, 255);
                             asm.emit_movapd_rr(xd, xs);
                             cache.finish_float_xmm_store(&mut asm, RBX, dst.0, xd, need_mem);
+                            cache.set_fp_const(dst.0, fp_const);
                             cache.set_reg_vn(dst.0, src_vn);
                         }
                     }
@@ -3327,7 +4387,7 @@ pub fn emit_region_for_abi(
                         if dst != src {
                             if let Some(cval) = cache.known_const_val(src.0)
                                 && !need_mem
-                                && !cache.is_promoted_gpr(dst.0)
+                                && cache.can_bind_lazy_const(dst.0)
                             {
                                 cache.bind_lazy_const(dst.0, cval);
                             } else if !cache.try_rename_dead_gpr_slot(
@@ -3354,9 +4414,7 @@ pub fn emit_region_for_abi(
                                 );
                                 asm.emit_mov_rr(rd, rs);
                                 cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                                if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                                    *c = cval;
-                                }
+                                cache.set_known_const(dst.0, cval);
                                 cache.set_reg_vn(dst.0, src_vn);
                             }
                         }
@@ -3370,6 +4428,7 @@ pub fn emit_region_for_abi(
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
                     }
                     ScalarSlotKind::Float => {
+                        debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                         let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                         asm.emit_cvttsd2si(RAX, xs);
                         asm.emit_mov_i64(R10, i64::MIN);
@@ -3588,6 +4647,7 @@ pub fn emit_region_for_abi(
                             patch_off: div0_patch,
                             status: STATUS_DIVISION_BY_ZERO,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         // Guard `rb == -1` to prevent x86_64 `#DE` SIGFPE on `i64::MIN / -1`
                         // and `i64::MIN % -1`, matching Tier-0 wrapping_div / wrapping_rem.
@@ -3788,6 +4848,7 @@ pub fn emit_region_for_abi(
                         cache.finish_float_xmm_store(&mut asm, RBX, dst.0, xd, need_mem);
                     }
                     MathSubOpcode::ExpF64 | MathSubOpcode::LogF64 => {
+                        debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                         asm.emit_movapd_rr(XMM0, xs);
                         let helper = match op {
                             MathSubOpcode::ExpF64 => jit_math_exp_f64 as *const () as usize,
@@ -3880,15 +4941,13 @@ pub fn emit_region_for_abi(
                 if let Some(n) = view_fixed_len(region, view_idx)
                     && let Ok(ni) = i64::try_from(n)
                 {
-                    if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                    if !need_mem && cache.can_bind_lazy_const(dst.0) {
                         cache.bind_lazy_const(dst.0, ni);
                     } else {
                         let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                         asm.emit_mov_i64(rd, ni);
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                        if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                            *c = Some(ni);
-                        }
+                        cache.set_known_const(dst.0, Some(ni));
                     }
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
@@ -3951,6 +5010,7 @@ pub fn emit_region_for_abi(
                             patch_off: oob_patch,
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         cache.record_bound_checked(view_idx, fixed_len, idx_op);
                     }
@@ -3963,6 +5023,7 @@ pub fn emit_region_for_abi(
                                 patch_off: tag_patch,
                                 status: STATUS_DEOPT_TO_TIER0,
                                 vbc_pc: item.pc,
+                                flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                             });
                             let xd =
                                 cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
@@ -3981,6 +5042,7 @@ pub fn emit_region_for_abi(
                                 patch_off: tag_patch,
                                 status: STATUS_DEOPT_TO_TIER0,
                                 vbc_pc: item.pc,
+                                flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                             });
                             asm.emit_shl_imm(RAX, 16);
                             asm.emit_sar_imm(RAX, 16);
@@ -4024,6 +5086,7 @@ pub fn emit_region_for_abi(
                         patch_off: oob_patch,
                         status: STATUS_DEOPT_TO_TIER0,
                         vbc_pc: item.pc,
+                        flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                     });
                     cache.record_bound_checked(view_idx, fixed_len, idx_op);
                 }
@@ -4039,6 +5102,7 @@ pub fn emit_region_for_abi(
                             patch_off: nan_patch,
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         let data_hw = pinned.load_view_data(&mut asm, view_idx, R11);
                         asm.emit_store_sib8(data_hw, ridx, RAX);
@@ -4054,6 +5118,7 @@ pub fn emit_region_for_abi(
                             patch_off: box_patch,
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         asm.emit_mov_rr(RAX, rval);
                         asm.emit_mov_i64(RCX, 0x0000_FFFF_FFFF_FFFFu64 as i64);
@@ -4105,6 +5170,7 @@ pub fn emit_region_for_abi(
                                 patch_off: nan_patch,
                                 status: STATUS_DEOPT_TO_TIER0,
                                 vbc_pc: item.pc,
+                                flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                             });
                             let xd =
                                 cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
@@ -4147,6 +5213,7 @@ pub fn emit_region_for_abi(
                                 patch_off: tag_patch,
                                 status: STATUS_DEOPT_TO_TIER0,
                                 vbc_pc: item.pc,
+                                flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                             });
                             asm.emit_shl_imm(RAX, 16);
                             asm.emit_sar_imm(RAX, 16);
@@ -4191,6 +5258,7 @@ pub fn emit_region_for_abi(
                                 patch_off: tag_patch,
                                 status: STATUS_DEOPT_TO_TIER0,
                                 vbc_pc: item.pc,
+                                flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                             });
                             let rd =
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
@@ -4236,6 +5304,7 @@ pub fn emit_region_for_abi(
                             patch_off: nan_patch,
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
                         asm.emit_store_i64(data_hw, field_off, RAX);
@@ -4251,6 +5320,7 @@ pub fn emit_region_for_abi(
                             patch_off: box_patch,
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
+                            flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
                         asm.emit_mov_rr(RAX, rval);
                         asm.emit_mov_i64(R10, 0x0000_FFFF_FFFF_FFFFu64 as i64);
@@ -4278,12 +5348,14 @@ pub fn emit_region_for_abi(
                 let (target_idx, target_pc, is_backedge) =
                     item.branch_target.expect("verified Jmp target");
                 if is_backedge {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, target_idx).is_empty());
                     asm.emit_test_rr(R13, R13);
                     let fuel_patch = asm.emit_jcc_rel32_placeholder(CC_E);
                     deopt_stubs.push(DeoptStub {
                         patch_off: fuel_patch,
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
+                        flush: X86DeoptFlushState::default(),
                     });
                     asm.emit_sub_imm(R13, 1);
                 }
@@ -4307,6 +5379,7 @@ pub fn emit_region_for_abi(
                         target_instr: target_idx,
                     });
                 } else {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, target_idx).is_empty());
                     let skip_cc = if take_on_nonzero { CC_E } else { CC_NE };
                     let skip_patch = asm.emit_jcc_rel32_placeholder(skip_cc);
                     asm.emit_test_rr(R13, R13);
@@ -4315,6 +5388,7 @@ pub fn emit_region_for_abi(
                         patch_off: fuel_patch,
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
+                        flush: X86DeoptFlushState::default(),
                     });
                     asm.emit_sub_imm(R13, 1);
                     let p = asm.emit_jmp_rel32_placeholder();
@@ -4344,6 +5418,7 @@ pub fn emit_region_for_abi(
                         target_instr: target_idx,
                     });
                 } else {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, target_idx).is_empty());
                     let skip_patch = asm.emit_jcc_rel32_placeholder(cc ^ 1);
                     asm.emit_test_rr(R13, R13);
                     let fuel_patch = asm.emit_jcc_rel32_placeholder(CC_E);
@@ -4351,6 +5426,7 @@ pub fn emit_region_for_abi(
                         patch_off: fuel_patch,
                         status: STATUS_FUEL_EXHAUSTED,
                         vbc_pc: target_pc,
+                        flush: X86DeoptFlushState::default(),
                     });
                     asm.emit_sub_imm(R13, 1);
                     let p = asm.emit_jmp_rel32_placeholder();
@@ -4375,24 +5451,28 @@ pub fn emit_region_for_abi(
                         .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
                         .is_some_and(|k| *k == ScalarSlotKind::Float);
                     if is_float {
-                        let xd = cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
-                        asm.emit_mov_i64(R10, const_bits);
-                        asm.emit_movq_xmm_gpr(xd, R10);
-                        cache.finish_float_gpr_store(&mut asm, RBX, dst.0, R10, need_mem);
-                    } else if !need_mem && !cache.is_promoted_gpr(dst.0) {
+                        cache.emit_load_float_const(
+                            &mut asm,
+                            RBX,
+                            &liveness,
+                            idx,
+                            dst.0,
+                            const_bits as u64,
+                            need_mem,
+                        );
+                    } else if !need_mem && cache.can_bind_lazy_const(dst.0) {
                         cache.bind_lazy_const(dst.0, const_bits);
                     } else {
                         let rd =
                             cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                         asm.emit_mov_i64(rd, const_bits);
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                        if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
-                            *c = Some(const_bits);
-                        }
+                        cache.set_known_const(dst.0, Some(const_bits));
                     }
                     idx += 1;
                     continue;
                 }
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                 let nc = item.native_callee.expect("verified native callee");
                 if let Some(fast_ptr) = nc.fast_entry_ptr {
                     if nc.callee_return_kind == ScalarSlotKind::Float {
@@ -4548,6 +5628,7 @@ pub fn emit_region_for_abi(
                         patch_off: deopt_patch,
                         status: STATUS_DEOPT_TO_TIER0,
                         vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
                     });
                     if let Some(phw) = cache.find_promoted_gpr(dst.0) {
                         asm.emit_mov_rr(phw, R10);
@@ -4652,6 +5733,18 @@ pub fn emit_region_for_abi(
         debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(
             |(r, kind)| !kind.is_live_value() || liveness.is_live_in(sidx, r as u16)
         ));
+        // Materialize live dirty cached registers and lazy constants onto
+        // `[RBX + r*8]` only on this cold guard-exit path.
+        for &(vbc_reg, hw) in &stub.flush.gprs[..stub.flush.gprs_len] {
+            asm.emit_store_i64(RBX, i32::from(vbc_reg) * 8, hw);
+        }
+        for &(vbc_reg, xhw) in &stub.flush.fps[..stub.flush.fps_len] {
+            asm.emit_movsd_store(RBX, i32::from(vbc_reg) * 8, xhw);
+        }
+        for &(vbc_reg, val) in stub.flush.consts.iter() {
+            asm.emit_mov_i64(R10, val);
+            asm.emit_store_i64(RBX, i32::from(vbc_reg) * 8, R10);
+        }
         if track_fuel {
             asm.emit_load_i64(R11, RBP, fuel_slot);
             asm.emit_store_i64(R11, 0, R13);
