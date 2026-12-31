@@ -689,6 +689,7 @@ fn plan_retention_bounds_include_empty_variants_and_witness_width() {
     assert!(!prepared.reusable());
     prepared.plan = DropPlan::Record {
         owner: RECORD,
+        standard_record: None,
         owner_args: Default::default(),
         fields: [DropPlan::Ignore].into_iter().collect(),
     };

@@ -244,6 +244,7 @@ pub(super) fn certify(
         owner: base,
         owner_args,
         fields,
+        ..
     } = drop_plan::build(module, &cursor).ok()?
     else {
         return None;

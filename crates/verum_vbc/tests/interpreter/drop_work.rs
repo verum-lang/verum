@@ -9,6 +9,7 @@ use std::sync::Arc;
 fn choice() -> CleanupPlan {
     let item = CleanupPlan::Record {
         owner: TypeId::TUPLE,
+        standard_record: None,
         owner_args: Default::default(),
         fields: [CleanupPlan::Ignore, CleanupPlan::Text]
             .into_iter()

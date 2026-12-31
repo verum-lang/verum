@@ -195,6 +195,9 @@ pub(super) fn cell_drop_payload(
     plan: &crate::drop_plan::DropPlan,
 ) -> InterpreterResult<Option<(Value, crate::drop_plan::DropPlan)>> {
     use crate::interpreter::InterpreterError;
+    if state.cbgr_allocations.is_empty() {
+        return Ok(None);
+    }
     let Some(args) = plan.standard_record_arguments(&state.module, WellKnownType::Heap) else {
         return Ok(None);
     };

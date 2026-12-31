@@ -202,6 +202,7 @@ pub(super) fn local_cleanup(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -
             owner,
             owner_args,
             fields,
+            ..
         },
     ) = (ty, plan)
     else {

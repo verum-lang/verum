@@ -15,6 +15,7 @@ pub(super) fn flat_work(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> Ma
         owner,
         owner_args,
         fields,
+        ..
     } = plan
     else {
         return None;

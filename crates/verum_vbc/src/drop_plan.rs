@@ -56,6 +56,9 @@ pub enum DropPlan {
     Glue {
         /// Exact nominal receiver.
         owner: TypeId,
+        /// Pre-resolved standard record identity (`List`, `Map`, `Heap`, ...) when
+        /// `owner` declares a `TypeKind::Record` in the standard library (T6604).
+        standard_record: Option<verum_common::well_known_types::WellKnownType>,
         /// Concrete arguments of the declaring receiver, in declaration order.
         owner_args: List<TypeRef>,
         /// Declared Drop body.
@@ -69,6 +72,9 @@ pub enum DropPlan {
     Record {
         /// Exact nominal record, or the canonical structural tuple carrier.
         owner: TypeId,
+        /// Pre-resolved standard record identity (`List`, `Map`, `Heap`, ...) when
+        /// `owner` declares a `TypeKind::Record` in the standard library (T6604).
+        standard_record: Option<verum_common::well_known_types::WellKnownType>,
         /// Concrete arguments of the declaration (empty for a structural tuple).
         owner_args: List<TypeRef>,
         /// Payload slots in declaration order.
@@ -100,30 +106,26 @@ impl DropPlan {
 
     /// Generic arguments of this exact, source-declared standard record.
     /// A runtime representation may interpret them only after checking its own storage.
+    #[inline]
     pub(crate) fn standard_record_arguments(
         &self,
-        module: &VbcModule,
+        _module: &VbcModule,
         expected: verum_common::well_known_types::WellKnownType,
     ) -> Option<&[TypeRef]> {
-        let (owner, arguments) = match self {
+        let (standard_record, arguments) = match self {
             Self::Glue {
-                owner, owner_args, ..
+                standard_record,
+                owner_args,
+                ..
             }
             | Self::Record {
-                owner, owner_args, ..
-            } => (*owner, owner_args.as_slice()),
+                standard_record,
+                owner_args,
+                ..
+            } => (*standard_record, owner_args.as_slice()),
             _ => return None,
         };
-        let declaration = module.get_type(owner)?;
-        let origin = declaration
-            .origin_module
-            .and_then(|id| module.get_string(id))
-            .unwrap_or(&module.name);
-        let kind = verum_common::well_known_types::WellKnownType::from_declaration(
-            module.get_string(declaration.name)?,
-            origin,
-        )?;
-        (declaration.kind == TypeKind::Record && kind == expected).then_some(arguments)
+        (standard_record == Some(expected)).then_some(arguments)
     }
 
     /// Generic destructor bodies required by this concrete plan.
@@ -198,6 +200,23 @@ pub fn build(module: &VbcModule, ty: &TypeRef) -> Result<DropPlan, Text> {
     build_inner(module, &root, &mut List::new(), &mut 4096)
 }
 
+fn standard_record_kind(
+    module: &VbcModule,
+    declaration: &crate::types::TypeDescriptor,
+) -> Option<verum_common::well_known_types::WellKnownType> {
+    if declaration.kind != TypeKind::Record {
+        return None;
+    }
+    let origin = declaration
+        .origin_module
+        .and_then(|id| module.get_string(id))
+        .unwrap_or(&module.name);
+    verum_common::well_known_types::WellKnownType::from_declaration(
+        module.get_string(declaration.name)?,
+        origin,
+    )
+}
+
 fn build_inner(
     module: &VbcModule,
     ty: &TypeRef,
@@ -253,6 +272,7 @@ fn build_inner(
             active.pop();
             return fields.map(|fields| DropPlan::Record {
                 owner: TypeId::TUPLE,
+                standard_record: None,
                 owner_args: List::new(),
                 fields,
             });
@@ -349,8 +369,10 @@ fn build_inner(
         {
             return Err("typed destruction Drop body is unavailable".into());
         }
+        let standard_record = standard_record_kind(module, declaration);
         return Ok(DropPlan::Glue {
             owner,
+            standard_record,
             owner_args: match receiver_type.as_ref() {
                 TypeRef::Instantiated { args, .. } => args.iter().cloned().collect(),
                 _ => List::new(),
@@ -399,11 +421,15 @@ fn build_inner(
                 .map_err(|error| Text::from(error.to_string()))?;
             build_inner(module, &target, active, budget)
         }
-        TypeKind::Record => fields(&declaration.fields).map(|fields| DropPlan::Record {
-            owner,
-            owner_args: args.iter().cloned().collect(),
-            fields,
-        }),
+        TypeKind::Record => {
+            let standard_record = standard_record_kind(module, declaration);
+            fields(&declaration.fields).map(|fields| DropPlan::Record {
+                owner,
+                standard_record,
+                owner_args: args.iter().cloned().collect(),
+                fields,
+            })
+        }
         TypeKind::Sum => declaration
             .variants
             .iter()
