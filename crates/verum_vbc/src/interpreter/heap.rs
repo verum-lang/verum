@@ -673,7 +673,7 @@ bitflags! {
 /// pointer-aligned.  Without `align(8)` the struct's natural
 /// alignment is 4 (max of u32 fields), and every per-object
 /// field-access GEP silently bypasses an 8-byte alignment
-/// invariant assumed by Tier-1 codegen.  The `_padding: u32`
+/// invariant assumed by Tier-1 codegen.  The `list_link: u32`
 /// field below already brings the size to 24 (a multiple of 8),
 /// so adding `align(8)` does not grow the struct.
 #[repr(C, align(8))]
@@ -701,10 +701,11 @@ pub struct ObjectHeader {
     /// CBGR capabilities (16-bit) - read/write/delegate permissions.
     pub capabilities: u16,
 
-    /// Padding to round the struct to 24 bytes (a `POINTER_SIZE`
-    /// multiple).  Required by the cross-tier drift contract
-    /// against `verum_common::layout::OBJECT_HEADER_SIZE`.
-    _padding: u32,
+    /// For a paired List, the descriptor holds the projection export
+    /// stamp and the backing holds its descriptor generation. A backing
+    /// without a producer has generation zero here. New allocations clear
+    /// this word, which occupies the previous padding in the 24-byte ABI.
+    list_link: u32,
 }
 
 /// Default capabilities for new objects (READ + WRITE).
@@ -737,7 +738,7 @@ impl ObjectHeader {
             size,
             epoch,
             capabilities: DEFAULT_CAPS,
-            _padding: 0,
+            list_link: 0,
         }
     }
 
@@ -985,7 +986,7 @@ impl ObjectHeader {
             size: 0,
             epoch: 0,
             capabilities: 0,
-            _padding: 0,
+            list_link: 0,
         };
         &STUB
     }
@@ -1015,6 +1016,34 @@ impl Object {
     /// The pointer must point to valid ObjectHeader followed by data.
     pub unsafe fn from_raw(ptr: *mut ObjectHeader) -> Option<Self> {
         NonNull::new(ptr).map(|ptr| Self { ptr })
+    }
+
+    /// Associate a newly initialized backing with its unpublished descriptor.
+    /// Copying the descriptor payload cannot transfer this identity.
+    ///
+    /// # Safety
+    /// Both objects must be distinct live allocations on the same heap.
+    /// Both headers must be exclusively writable.
+    pub(in crate::interpreter) unsafe fn bind_list_owner(&mut self, owner: &mut Object, heap: &Heap) {
+        if self.epoch() == owner.epoch()
+            && let Some(stamp) = heap.projection_export_stamp().and_then(|s| u32::try_from(s).ok())
+        {
+            // SAFETY: both headers are exclusively held by the producer.
+            unsafe {
+                self.header_mut().list_link = owner.generation();
+                owner.header_mut().list_link = stamp;
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn issued_to_list(&self, owner: &ObjectHeader, heap: &Heap) -> bool {
+        let h = self.header();
+        h.list_link != 0
+            && h.list_link == owner.generation
+            && h.epoch == owner.epoch
+            && u64::from(h.epoch) == heap.epoch()
+            // A raw element address survives revocation of its ticket.
+            && heap.projection_export_stamp() == Some(u64::from(owner.list_link))
     }
 
     /// Returns a pointer to the header.

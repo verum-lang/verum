@@ -1322,6 +1322,86 @@ fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
 }
 
 #[test]
+fn structural_split_drop_distinguishes_private_and_exported_backings() {
+    use verum_vbc::module::Constant;
+    for export in [false, true] {
+        let mut m = VbcModule::new("split_entry".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("run"));
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        let text = m.intern_string("a/b");
+        let sep = m.intern_string("/");
+        let text = m.add_constant(Constant::String(text));
+        let sep = m.add_constant(Constant::String(sep));
+        append(
+            &mut m,
+            f,
+            &[
+                I::LoadK {
+                    dst: Reg(1),
+                    const_id: text.0,
+                },
+                I::LoadK {
+                    dst: Reg(2),
+                    const_id: sep.0,
+                },
+                I::TextExtended {
+                    sub_op: TextSubOpcode::Split as u8,
+                    operands: vec![5, 1, 2],
+                },
+                I::Mov {
+                    dst: Reg(6),
+                    src: Reg(5),
+                },
+                if export {
+                    I::GetF {
+                        dst: Reg(3),
+                        obj: Reg(6),
+                        field_idx: 2,
+                    }
+                } else {
+                    I::Len {
+                        dst: Reg(3),
+                        arr: Reg(6),
+                        type_hint: 1,
+                    }
+                },
+                I::DropTyped {
+                    src: Reg(6),
+                    type_ref: TypeRef::Instantiated {
+                        base: TypeId::LIST,
+                        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+                    },
+                },
+                I::Ret { value: Reg(3) },
+            ],
+        );
+        m.header.function_table_count = m.functions.len() as u32;
+        let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap();
+        vm.run_global_ctors().unwrap();
+        let mut saved = List::new();
+        for _ in 0..3 {
+            let count = vm.state.heap.object_count();
+            let result = vm.execute_function(FunctionId(0)).unwrap();
+            if export {
+                let ptr = result.as_i64() as *mut u8;
+                let backing = vm.state.heap.get_object(ptr).expect("exported backing");
+                saved.push((ptr, backing.generation(), backing.epoch()));
+                for &(addr, generation, epoch) in &saved {
+                    let live = vm.state.heap.get_object(addr).expect("still live");
+                    assert_eq!((live.generation(), live.epoch()), (generation, epoch));
+                }
+            } else {
+                assert_eq!(result.as_i64(), 2);
+            }
+            assert_eq!(vm.state.heap.object_count(), count + usize::from(export));
+        }
+    }
+}
+
+#[test]
 fn repeated_verified_entries_reclaim_only_the_current_buffer() {
     let mut vm = fixture(Mode::Private, true);
     let bytes = vm.state.heap.allocated();

@@ -1128,6 +1128,13 @@ impl Locals {
 }
 
 impl Locals {
+    pub(in crate::interpreter) fn checked_list_cleanup(
+        state: &mut InterpreterState,
+        function: FunctionId,
+    ) -> Maybe<()> {
+        state.transient.local_lists.detach.cleanup(&state.module, function)
+    }
+
     // Called immediately after publishing a fully initialized Text split.
     // Use the same ledger as append results, including actual call selection,
     // suspension across sibling glue and the checked zero-capacity resize.

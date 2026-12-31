@@ -582,6 +582,95 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
     }
 }
 
+/// Return only a producer-issued, unexported, complete Value buffer.
+/// Structural destruction owns the initialized prefix. That alone does
+/// not establish ownership of the allocation containing it.
+fn private_list_buffer(state: &InterpreterState, storage: &Storage) -> Option<heap::Object> {
+    use crate::types::TypeId;
+    if storage.encoding != TypeId::LIST || !storage.backing.is_regular_ptr() {
+        return None;
+    }
+    let buffer = state.heap.get_object(storage.data)?;
+    let address = buffer.as_ptr().addr();
+    let ptr = state.heap.get_live_header(storage.owner)?;
+    // SAFETY: exact live membership under the same immutable heap borrow.
+    let owner = unsafe { ptr.as_ref() };
+    if address != storage.backing.as_ptr::<u8>().addr()
+        || !buffer.issued_to_list(owner, &state.heap)
+        || buffer.type_id() != TypeId::UNIT
+        || !buffer.header().has_unit_slots()
+        || !buffer.header().is_plain_storage()
+        || buffer.size() as usize != storage.capacity.checked_mul(size_of::<Value>())?
+        || buffer.refcount() != 1
+        || owner.refcount != 1
+        || !owner.is_plain_storage()
+        || owner.capabilities & Capabilities::WRITE == 0
+        || buffer.capabilities() & Capabilities::WRITE == 0
+        || state.heap.has_projections(address)
+        || state.source_heap_slots.contains_key(&address)
+        || state.cbgr_bridge_extents.contains_key(&storage.data.addr())
+    {
+        return None;
+    }
+    let range = address..=storage.data.addr().checked_add(buffer.size() as usize)?;
+    if state.cbgr_mutable_ptrs.iter().any(|p| range.contains(p))
+        || state.cbgr_ref_creation_epoch.keys().any(|p| range.contains(p))
+    {
+        return None;
+    }
+    Some(buffer)
+}
+
+/// The List destructor may reenter the VM. Carry only identity and shape
+/// across the call, then re-resolve both allocations before retirement.
+pub(super) struct PendingBuffer {
+    storage: Storage,
+    generation: u32,
+}
+
+impl PendingBuffer {
+    pub(super) fn capture(
+        state: &mut InterpreterState,
+        value: Value,
+        function: crate::module::FunctionId,
+    ) -> Option<Self> {
+        let ptr = state.heap.get_live_header(value.as_ptr::<u8>().addr())?;
+        // SAFETY: exact live membership under the heap borrow.
+        if unsafe { ptr.as_ref() }.type_id != crate::TypeId::LIST {
+            return None;
+        }
+        let storage = Storage::from_owner(state, value, Extent::ManagedWrite).ok()?;
+        let generation = private_list_buffer(state, &storage)?.generation();
+        super::memory_collections::Locals::checked_list_cleanup(state, function)?;
+        Some(Self { storage, generation })
+    }
+
+    pub(super) fn finish(self, state: &mut InterpreterState) {
+        let Some(buffer) = private_list_buffer(state, &self.storage) else { return };
+        if buffer.generation() != self.generation {
+            return;
+        }
+        let Some(owner) = state.heap.get_live_header(self.storage.owner) else { return };
+        // SAFETY: the caller revalidated the owner's generation. The
+        // exact descriptor extent is checked before the three reads.
+        let header = unsafe { owner.as_ref() };
+        if header.type_id != crate::TypeId::LIST || header.size as usize != 3 * size_of::<Value>() {
+            return;
+        }
+        let fields = owner.as_ptr().wrapping_add(1).cast::<Value>();
+        // SAFETY: the allocation contains the three aligned fields above.
+        let [len, cap, data] = unsafe { fields.cast::<[Value; 3]>().read() };
+        if len.try_as_i64() != Some(0) || cap.try_as_i64() != Some(0)
+            || data.to_bits() != Value::from_ptr(std::ptr::null_mut::<()>()).to_bits()
+        {
+            return;
+        }
+        // SAFETY: a verified cleanup returned normally with storage
+        // detached. Both identities and the export stamp still match.
+        unsafe { state.heap.free(buffer) };
+    }
+}
+
 /// Queue the checked prefix directly while borrowing the heap. No guest
 /// code can run here. A refusal leaves the descriptor, its projections and
 /// its backing unchanged. The caller must discard its private queue then.
@@ -599,6 +688,7 @@ pub(super) fn take_owned_elements(
     };
     let owner = list.owner;
     let backing = list.storage.data as usize;
+    let private = private_list_buffer(state, &list.storage);
     // SAFETY: resolve checked the exact live List header and its extent.
     let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
     queue(generation, list)?;
@@ -610,8 +700,12 @@ pub(super) fn take_owned_elements(
         owner.add(2).write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
     }
     state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
-    // VM backing uses the same ownership transfer as resize. Bridge storage is explicit.
-    if state.cbgr_bridge_extents.contains_key(&backing) {
+    if let Some(buffer) = private {
+        // SAFETY: the exact producer-bound allocation has no exported
+        // address. All elements have been staged and its sole descriptor
+        // has just been detached. No guest code ran during that transfer.
+        unsafe { state.heap.free(buffer) };
+    } else if state.cbgr_bridge_extents.contains_key(&backing) {
         super::ffi_extended::cbgr_user_deallocate(state, backing as i64);
     }
     Ok(true)

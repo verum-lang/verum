@@ -375,3 +375,180 @@ fn text_sequence_validation_charges_the_prefix_before_visiting_it_backwards() {
     assert!(matches!(validate_typed_drop(&state, list, &plan),
         Err(InterpreterError::InvalidOperand { message }) if message.contains("live record allocation")));
 }
+
+fn split_text_plan(state: &InterpreterState) -> CleanupPlan {
+    crate::drop_plan::build(
+        &state.module,
+        &TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+        },
+    )
+    .unwrap()
+}
+
+fn split_list_fields(state: &InterpreterState, list: Value) -> *mut Value {
+    let descriptor = state.heap.backing_view(list.as_ptr());
+    assert_eq!(descriptor.owner, Some(list.as_ptr()));
+    assert_eq!(descriptor.payload_size, Some(3 * size_of::<Value>()));
+    descriptor.data.cast()
+}
+
+fn split_backing(state: &InterpreterState, list: Value) -> Value {
+    let fields = split_list_fields(state, list);
+    // SAFETY: the live, exact three-word descriptor came from Text.split.
+    let buffer = unsafe { fields.add(2).read_unaligned() };
+    assert!(buffer.is_regular_ptr() && state.heap.contains(buffer.as_ptr()));
+    buffer
+}
+
+#[test]
+fn split_typed_drop_releases_backing_across_calls() {
+    use super::super::text_storage;
+    use crate::value::Capabilities;
+
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("split_return".into())));
+    let plan = split_text_plan(&state);
+    let source = state
+        .heap
+        .alloc_text(b"alpha//a long middle field/beta/")
+        .unwrap();
+    let source = Value::from_ptr(source.as_ptr());
+    let slash = Value::from_small_string("/").unwrap();
+    let small = Value::from_small_string("a//z").unwrap();
+    let baseline = (state.heap.object_count(), state.heap.allocated());
+    let mut stale = None;
+    for i in 0..129 {
+        let input = if i % 2 == 0 { small } else { source };
+        let list = text_storage::split_checked(&mut state, input, slash).unwrap();
+        let buffer = split_backing(&state, list);
+        if let Some(ticket) = stale {
+            assert!(state.heap.thin_ref(ticket).is_err());
+        }
+        let words = state.list_elements(list).unwrap();
+        let expected: &[&str] = if i % 2 == 0 {
+            &["a", "", "z"]
+        } else {
+            &["alpha", "", "a long middle field", "beta", ""]
+        };
+        assert_eq!(words.len(), expected.len());
+        for (&word, &text) in words.iter().zip(expected) {
+            assert_eq!(state.read_text(word).as_deref(), Some(text));
+        }
+        let ticket = state
+            .heap
+            .project_object_field(list.as_ptr::<u8>().addr(), 0, Capabilities::READ_ONLY)
+            .unwrap();
+        state.config.typed_copy_limits.max_work = words.len() + 1;
+        let frees = state.heap.stats().total_frees;
+        for denied in [
+            validate_typed_drop(&state, list, &plan),
+            execute_typed_drop(&mut state, list, &plan),
+        ] {
+            assert!(
+                matches!(denied, Err(InterpreterError::InvalidOperand { message })
+                if message.contains("runtime work budget"))
+            );
+        }
+        assert_eq!(state.heap.stats().total_frees, frees);
+        assert!(state.heap.thin_ref(ticket).is_ok());
+        assert_eq!(split_backing(&state, list), buffer);
+        state.config.typed_copy_limits.max_work += 1;
+        validate_typed_drop(&state, list, &plan).unwrap();
+        execute_typed_drop(&mut state, list, &plan).unwrap();
+        assert!(state.heap.thin_ref(ticket).is_err());
+        stale = Some(ticket);
+        assert!(!state.heap.contains(list.as_ptr()));
+        assert!(!state.heap.contains(buffer.as_ptr()));
+        assert!(state.heap.contains(source.as_ptr()));
+        assert_eq!(
+            (state.heap.object_count(), state.heap.allocated()),
+            baseline
+        );
+    }
+}
+
+#[test]
+fn split_typed_drop_rejects_substituted_backing_and_false_owner() {
+    use super::super::text_storage;
+
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("split_owner".into())));
+    let plan = split_text_plan(&state);
+    let slash = Value::from_small_string("/").unwrap();
+    let owner = text_storage::split_checked(
+        &mut state,
+        Value::from_small_string("a/b/c").unwrap(),
+        slash,
+    )
+    .unwrap();
+    let buffer = split_backing(&state, owner);
+    let expected = state.list_elements(owner).unwrap();
+    assert!(expected.iter().all(|word| word.is_small_string()));
+
+    // First copy only the three descriptor words. Then substitute the
+    // backing on a second real split with the same length and capacity.
+    // Neither can acquire authority over the first allocation.
+    let fake = state.heap.alloc_array(TypeId::LIST, 3).unwrap();
+    let fake = Value::from_ptr(fake.as_ptr());
+    let original = split_list_fields(&state, owner);
+    let copy = split_list_fields(&state, fake);
+    // SAFETY: disjoint three-word allocations, all source words initialized.
+    unsafe { original.copy_to_nonoverlapping(copy, 3) };
+    let other = text_storage::split_checked(
+        &mut state,
+        Value::from_small_string("x/y/z").unwrap(),
+        slash,
+    )
+    .unwrap();
+    assert_ne!(split_backing(&state, other), buffer);
+    let fields = split_list_fields(&state, other);
+    // SAFETY: the sole descriptor has three words. Both backing arrays
+    // contain three live inline values, so no owning element is shared.
+    unsafe { fields.add(2).write_unaligned(buffer) };
+    for claimant in [fake, other] {
+        validate_typed_drop(&state, claimant, &plan).unwrap();
+        execute_typed_drop(&mut state, claimant, &plan).unwrap();
+        assert!(!state.heap.contains(claimant.as_ptr()));
+        assert!(state.heap.contains(owner.as_ptr()));
+        assert_eq!(split_backing(&state, owner), buffer);
+        assert_eq!(state.list_elements(owner).unwrap(), expected);
+    }
+    validate_typed_drop(&state, owner, &plan).unwrap();
+    execute_typed_drop(&mut state, owner, &plan).unwrap();
+    assert!(!state.heap.contains(buffer.as_ptr()));
+    assert!(!state.heap.contains(owner.as_ptr()));
+}
+
+#[test]
+fn split_buffer_retirement_requires_unexported_addresses_and_the_issuing_epoch() {
+    use super::super::text_storage;
+    use crate::interpreter::heap::ProjectionEncoding;
+    use crate::value::Capabilities;
+
+    for export in [false, true] {
+        let mut state = InterpreterState::new(Arc::new(VbcModule::new("split_epoch".into())));
+        let plan = split_text_plan(&state);
+        let owner = text_storage::split_checked(
+            &mut state,
+            Value::from_small_string("a/b").unwrap(),
+            Value::from_small_string("/").unwrap(),
+        ).unwrap();
+        let buffer = split_backing(&state, owner);
+        let data = state.heap.backing_view(buffer.as_ptr()).data;
+        if export {
+            let view = state.heap.project_sequence(
+                owner.as_ptr::<u8>().addr(), 2, buffer, data, None, 2,
+                ProjectionEncoding::Value, Capabilities::READ_ONLY,
+            ).unwrap();
+            let item = state.heap.project_sequence_element(view, 0, Capabilities::READ_ONLY).unwrap();
+            let _export = state.heap.thin_ref(item).unwrap();
+            state.heap.revoke_projections(owner.as_ptr::<u8>().addr());
+        } else {
+            state.heap.advance_epoch();
+        }
+        validate_typed_drop(&state, owner, &plan).unwrap();
+        execute_typed_drop(&mut state, owner, &plan).unwrap();
+        assert!(!state.heap.contains(owner.as_ptr()));
+        assert!(state.heap.contains(buffer.as_ptr()));
+    }
+}

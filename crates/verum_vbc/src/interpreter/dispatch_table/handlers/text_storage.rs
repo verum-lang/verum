@@ -647,8 +647,8 @@ impl<'a> SplitOutput<'a> {
     }
 
     fn publish(mut self) -> InterpreterResult<Value> {
-        let backing = self.backing.as_ref().expect("unpublished split");
-        let list = self.list.as_ref().expect("allocated split descriptor");
+        let backing = self.backing.as_mut().expect("unpublished split");
+        let list = self.list.as_mut().expect("allocated split descriptor");
         if self.initialized != backing.size() as usize / size_of::<Value>() {
             return Err(invalid("Text split did not fill its checked extent"));
         }
@@ -661,6 +661,8 @@ impl<'a> SplitOutput<'a> {
             fields.add(1).write(count);
             fields.add(2).write(Value::from_ptr(backing.as_ptr()));
         }
+        // SAFETY: the two distinct allocations have not escaped SplitOutput.
+        unsafe { backing.bind_list_owner(list, &self.state.heap) };
         let value = Value::from_ptr(list.as_ptr());
         self.backing = None;
         self.list = None;

@@ -2198,6 +2198,7 @@ fn execute_drop_plan(
             typed_drop_fields(state, value, plan)?;
             // SAFETY: the declared receiver and its complete extent were validated above.
             let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
+            let pending = super::list_storage::PendingBuffer::capture(state, value, *function);
             let result = super::super::call_function_sync_preserving_throw(
                 state,
                 *function,
@@ -2209,6 +2210,13 @@ fn execute_drop_plan(
             // after the call, including when the destructor raises an exception.
             let detached = matches!(&result, Ok(super::super::SyncFrameOutcome::Returned(_)))
                 && super::memory_collections::Locals::detached_header(state, value);
+            if !detached
+                && let Some(buffer) = pending
+                && matches!(&result, Ok(super::super::SyncFrameOutcome::Returned(_)))
+            {
+                live_drop_owner(state, value, generation)?;
+                buffer.finish(state);
+            }
             release_drop_owner(state, value, generation)?;
             super::memory_collections::Locals::complete_detach(state, value, detached);
             match result {
