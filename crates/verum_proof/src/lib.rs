@@ -9,6 +9,7 @@ pub mod difference;
 pub mod difference_branch;
 pub mod difference_branch_load;
 pub mod functional_dependency;
+pub mod graph_bases;
 pub mod graph_provenance;
 pub mod ground;
 pub mod lean_export;

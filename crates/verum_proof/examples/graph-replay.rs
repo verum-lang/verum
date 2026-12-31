@@ -4,17 +4,23 @@
 #[path = "graph_replay/wire.rs"]
 mod wire;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
     process::ExitCode,
 };
-use verum_proof::graph_provenance::{Failure, Outcome, PROFILE, checker_identity};
+use verum_proof::graph_provenance::{Failure, Outcome, PROFILE, checker_identity, replay};
+use wire::{INPUT_LIMIT, Object};
 
-// Allow two independently encoded descriptions of the graph plus evidence.
-// Each decoded input is also subject to the checker's node and byte limits.
-const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    profile: String,
+    checker: String,
+    goal: wire::Goal,
+    evidence: Object<wire::Evidence>,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +34,22 @@ enum Reject {
     Replay(Failure),
 }
 
+fn check(bytes: &[u8]) -> Result<Outcome, Reject> {
+    let Object(request): Object<Request> =
+        serde_json::from_slice(bytes).map_err(|_| Reject::Malformed)?;
+    if request.profile != PROFILE {
+        return Err(Reject::ProfileMismatch);
+    }
+    if request.checker != checker_identity().to_hex().as_str() {
+        return Err(Reject::CheckerMismatch);
+    }
+    wire::with_query(request.goal, request.evidence.0, |goal, evidence| {
+        replay(goal, evidence)
+            .map(|checked| checked.outcome())
+            .map_err(Reject::Replay)
+    })
+}
+
 fn process(reader: impl Read) -> (u8, Value) {
     let mut frame = Vec::new();
     let mut digest = None;
@@ -36,7 +58,7 @@ fn process(reader: impl Read) -> (u8, Value) {
         Ok(size) if size as u64 > INPUT_LIMIT => Err(Reject::ResourceExhausted),
         Ok(_) => {
             digest = Some(blake3::hash(&frame).to_hex().to_string());
-            wire::check(&frame)
+            check(&frame)
         }
     };
     let (outcome, end, reason) = match result {

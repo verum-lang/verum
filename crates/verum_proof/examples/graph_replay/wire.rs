@@ -1,6 +1,5 @@
 //! Decode the two graph descriptions independently. Keep field order free,
 //! preserving every source ordinal and the distinction between absence and null.
-use super::Reject;
 use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
@@ -8,10 +7,14 @@ use serde::{
 use std::{fmt, marker::PhantomData};
 use verum_proof::{admission::MAX_NODES, graph_provenance as graph};
 
+// One envelope or the combined bytes of approval and evidence. Decoded
+// inputs must also independently pass the graph checker's bounds.
+pub(super) const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
+
 // A derived struct also accepts a positional sequence. Force objects at
 // every record boundary and pass the original map directly to the derive
 // so duplicate keys (even differently escaped ones) remain observable.
-struct Object<T>(T);
+pub(super) struct Object<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -57,16 +60,7 @@ fn bounded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T
     d.deserialize_seq(Items::<T>(PhantomData))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    profile: String,
-    checker: String,
-    goal: Goal,
-    evidence: Object<Evidence>,
-}
-
-enum Goal {
+pub(super) enum Goal {
     Finite(Input),
     SourceProjection,
     AllGraphs,
@@ -103,7 +97,7 @@ impl<'de> Deserialize<'de> for Goal {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub(super) struct Input {
     scope: String,
     revision: String,
     projection: String,
@@ -166,7 +160,7 @@ impl Input {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Evidence {
+pub(super) struct Evidence {
     input: Object<Input>,
     proof: Proof,
 }
@@ -178,31 +172,23 @@ enum Proof {
     Cut(#[serde(deserialize_with = "bounded")] Vec<usize>),
 }
 
-pub(super) fn check(bytes: &[u8]) -> Result<graph::Outcome, Reject> {
-    let Object(request): Object<Request> =
-        serde_json::from_slice(bytes).map_err(|_| Reject::Malformed)?;
-    if request.profile != graph::PROFILE {
-        return Err(Reject::ProfileMismatch);
-    }
-    if request.checker != graph::checker_identity().to_hex().as_str() {
-        return Err(Reject::CheckerMismatch);
-    }
-    let evidence = request.evidence.0;
+pub(super) fn with_query<T>(
+    goal: Goal,
+    evidence: Evidence,
+    replay: impl FnOnce(graph::Goal<'_>, &graph::Evidence<'_>) -> T,
+) -> T {
     let proof = match &evidence.proof {
         Proof::Path(steps) => graph::Proof::Path(steps),
         Proof::Cut(side) => graph::Proof::Cut(side),
     };
     evidence.input.0.with_input(|input| {
         let evidence = graph::Evidence { input, proof };
-        let replay = |goal: graph::Goal<'_>| {
-            graph::replay(goal, &evidence)
-                .map(|checked| checked.outcome())
-                .map_err(Reject::Replay)
-        };
-        match request.goal {
-            Goal::Finite(target) => target.with_input(|g| replay(graph::Goal::Finite(g))),
-            Goal::SourceProjection => replay(graph::Goal::SourceProjection),
-            Goal::AllGraphs => replay(graph::Goal::AllGraphs),
+        match goal {
+            Goal::Finite(target) => {
+                target.with_input(|g| replay(graph::Goal::Finite(g), &evidence))
+            }
+            Goal::SourceProjection => replay(graph::Goal::SourceProjection, &evidence),
+            Goal::AllGraphs => replay(graph::Goal::AllGraphs, &evidence),
         }
     })
 }
