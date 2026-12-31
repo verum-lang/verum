@@ -466,10 +466,21 @@ impl Locals {
                 || leaf && self.returned.suspends_constructor(state, depth, args, dst))
     }
 
-    // The first backing is normally live while overwriting an older owner.
-    // Do not move the fill across a retirement or text handoff.
+    // A constructor that may retire a prior loan requires a separate peak
+    // bound. Text handoff always stays on the ordinary allocation path.
     pub(super) fn independent_constructor(&self, depth: usize) -> bool {
         depth != self.borrow_depth && !(depth == 1 && self.text.departing(1))
+    }
+
+    // Keep the original retirement at overwriting(), after construction.
+    // This only identifies a loan whose root the new list will replace.
+    pub(super) fn replaces_loan(&self, depth: usize, dst: Reg) -> bool {
+        depth == self.borrow_depth
+            && !self.awaiting_numeric
+            && !(depth == 1 && self.text.departing(1))
+            && self.borrowed.as_ref().is_some_and(|b| {
+                b.local.dropped && b.local.producer.list == dst
+            })
     }
 
     pub(in crate::interpreter) fn overwriting(

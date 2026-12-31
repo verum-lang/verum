@@ -2695,6 +2695,36 @@ fn a_read_only_call_allows_retirement_at_the_next_constructor_and_exit() {
 }
 
 #[test]
+fn repeated_loan_fill_preserves_peak_and_skips_only_covered_reservations() {
+    for covered in [false, true] {
+        for mut vm in borrowed_loop(BorrowUse::Read).into_iter().skip(1) {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+            if covered {
+                let padding = vm.state.heap.alloc(TypeId::UNIT, 4096).unwrap();
+                // SAFETY: fresh private bytes never published to the guest.
+                unsafe { vm.state.heap.free(padding) };
+            }
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.allocated();
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+            let after = vm.state.heap.stats();
+            assert_eq!(after.total_allocs - before.total_allocs, 12);
+            assert_eq!(after.total_frees - before.total_frees, 12);
+            assert_eq!(after.peak_bytes, before.peak_bytes);
+            assert_eq!(vm.state.heap.allocated(), live);
+            // The first fill has no predecessor. The remaining two keep
+            // their initial backing whenever overlap would set a new peak.
+            assert_eq!(
+                after.elided_allocs - before.elided_allocs,
+                if covered { 6 } else { 4 }
+            );
+        }
+    }
+}
+
+#[test]
 fn interruption_after_the_read_and_drop_revokes_the_overwrite_grant() {
     for (index, mut vm) in borrowed_loop(BorrowUse::Read).into_iter().enumerate() {
         let before = vm.state.heap.stats().total_frees;

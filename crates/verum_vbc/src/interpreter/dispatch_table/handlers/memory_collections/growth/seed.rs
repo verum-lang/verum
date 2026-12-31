@@ -14,7 +14,7 @@ pub(super) struct Seed {
 }
 
 impl Seed {
-    fn new(state: &InterpreterState, initial: usize) -> Maybe<Self> {
+    fn new(state: &InterpreterState, list: Reg, initial: usize, overlap: bool) -> Maybe<Self> {
         // Even an interrupt between NewList and the first push can expose
         // the original 16-slot (or hinted) backing. Keep those on the wire.
         // Installing the descriptor may clear the frame's last mapped
@@ -25,10 +25,14 @@ impl Seed {
             || state.config.count_instructions
             || state.config.typed_copy_limits.max_work == 0
             || live_jit_poll_window(state).is_some()
-            || !state
+        {
+            return None;
+        }
+        if overlap
+            && !state
                 .transient
                 .local_lists
-                .independent_constructor(state.call_stack.depth())
+                .replaces_loan(state.call_stack.depth(), list)
         {
             return None;
         }
@@ -113,7 +117,11 @@ impl Growth {
         list: Reg,
         initial: usize,
     ) -> InterpreterResult<()> {
-        let mut seed = Seed::new(state, initial);
+        let overlap = !state
+            .transient
+            .local_lists
+            .independent_constructor(state.call_stack.depth());
+        let mut seed = Seed::new(state, list, initial, overlap);
         let mut start = seed
             .as_mut()
             .and_then(|prefix| Self::prepare(state, list, initial, Some(prefix)));
@@ -127,6 +135,18 @@ impl Growth {
                     return None;
                 }
                 let len = fill.len;
+                if overlap {
+                    // The old pair normally retires after the initial reservation.
+                    // Keep it live through allocation of the final backing only
+                    // when the entire overlap fits a previously observed peak.
+                    // The last two geometric capacities are below len and 2*len.
+                    let extra = len
+                        .checked_mul(3 * size_of::<Value>())?
+                        .checked_add(2 * super::OBJECT_HEADER_SIZE)?;
+                    if state.heap.allocated().checked_add(extra)? > state.heap.stats().peak_bytes {
+                        return None;
+                    }
+                }
                 let (backing, capacity) = state.heap.counted_growth(initial, len, value, None)?;
                 complete = Some((capacity, fill));
                 Some((backing, capacity, len))
@@ -137,7 +157,7 @@ impl Growth {
         let retired = Locals::overwriting(state, list);
         state.set_reg(list, Value::from_ptr(owner.as_ptr().cast::<u8>()));
         state.transient.growth = None;
-        if seed.is_none() {
+        if complete.is_none() && (seed.is_none() || overlap) {
             // Overwriting a previous owner may change live slot generations.
             start = Self::prepare(state, list, initial, None);
         }
