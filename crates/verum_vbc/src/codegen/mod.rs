@@ -51,6 +51,7 @@
 //! ```
 
 pub mod context;
+mod copy_elision;
 pub mod error;
 pub mod registers;
 mod scalar_capture;
@@ -25371,6 +25372,26 @@ impl VbcCodegen {
                     func_id_remap.get(&id.0).copied().map(FunctionId)
                 })
             });
+            // Prepare sealed value_uses (after temporary_loans) before CFG copy/move elision.
+            let mut value_uses = module.functions[index]
+                .value_uses
+                .take()
+                .filter(|plan| {
+                    plan.matches_body(&func.instructions)
+                        && plan.matches_signature(&func.descriptor)
+                })
+                .and_then(|mut plan| {
+                    if let Some(expansion) = &expansion {
+                        expansion.uses(&mut plan, &module.functions[index])?;
+                    }
+                    Some(plan)
+                });
+            let copy_elision_map = copy_elision::elide_copies_and_moves(
+                &mut module,
+                index,
+                &self.ctx.constants,
+                value_uses.as_ref(),
+            );
             let body = module.functions[index].instructions.as_deref().expect("relocated body");
             let start = module.bytecode.len();
             if !layout.append(body, &mut module.bytecode) {
@@ -25383,14 +25404,17 @@ impl VbcCodegen {
             let descriptor = &mut module.functions[index];
             descriptor.bytecode_offset = start as u32;
             descriptor.bytecode_length = bytecode.len() as u32;
-            descriptor.value_uses = descriptor.value_uses.take()
-                .filter(|plan| plan.matches_body(&func.instructions)
-                    && plan.matches_signature(&func.descriptor))
-                .and_then(|mut plan| {
-                    if let Some(expansion) = &expansion { expansion.uses(&mut plan, descriptor)?; }
-                    plan.body_hash = *blake3::hash(bytecode).as_bytes();
+            if let Some(elision) = &copy_elision_map {
+                let body = descriptor.instructions.as_deref().expect("relocated body");
+                value_uses = value_uses.and_then(|mut plan| {
+                    elision.remap_value_uses(&mut plan, descriptor, body)?;
                     Some(plan)
                 });
+            }
+            descriptor.value_uses = value_uses.map(|mut plan| {
+                plan.body_hash = *blake3::hash(bytecode).as_bytes();
+                plan
+            });
         }
 
         // Add constants, remapping string IDs through the same map
