@@ -80,6 +80,143 @@ fn exits(vm: &Interpreter) -> LiveFrameExits {
 }
 
 #[test]
+fn callm_loop_exhaustion_keeps_the_borrow_and_commits_each_store_once() {
+    use JitPolicy::{AllowNative, Disabled};
+    use verum_vbc::Reg;
+
+    let source = SOURCE.replace(
+        "self.total = self.total + delta;\n        self.writes = self.writes + 1;",
+        r#"let mut i = 0;
+        while i < delta {
+            self.total = self.total + 2;
+            self.writes = self.writes + 1;
+            i = i + 1;
+        }"#,
+    );
+    let ast = Parser::new(&source).parse_module().unwrap();
+    let mut module = VbcCodegen::new().compile_module(&ast).unwrap();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let bytes = serialize_interpreter_cache(&mut module).unwrap();
+    let mut oracle = instantiate(&bytes, Disabled);
+    let mut vm = instantiate(&bytes, AllowNative);
+    let m = vm.state.module();
+    let factory = m.find_function_by_name("make_tally").unwrap();
+    let driver = m.find_function_by_name("drive").unwrap();
+    let method = m
+        .functions
+        .iter()
+        .find(|f| {
+            f.bytecode_length != 0
+                && m.get_string(f.name)
+                    .is_some_and(|s| s.ends_with(".advance_by"))
+        })
+        .unwrap()
+        .id;
+    let f = m.get_function(driver).unwrap();
+    let start = f.bytecode_offset as usize;
+    let ops = decode_instructions(&m.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+    // Bound dispatch retires the receiver binding and its CallM together.
+    let prefix = ops
+        .iter()
+        .position(|op| matches!(op, Instruction::CallM { .. }))
+        .unwrap();
+
+    assert!(matches!(ops[prefix - 1], Instruction::BindMethodReceiver { .. }));
+
+    // This driver uses a dynamic call. The budget disables the frameless
+    // shortcut. Verify that the callee itself has one writable record view.
+    let compiled = match CompiledScalarRegion::compile(AllowNative, m, method, &m.typed_facts) {
+        Ok(compiled) => compiled,
+        Err(JitCompileError::ExecMem(
+            ExecMemError::UnsupportedTarget(_) | ExecMemError::HostPermissionDenied(_),
+        )) => return,
+        Err(e) => panic!("unexpected loop rejection: {e:?}"),
+    };
+    let region = compiled.region();
+    assert_eq!(region.view_params.len(), 1);
+    assert_eq!(region.view_params[0].param_idx, 0);
+    assert!(region.view_params[0].writable);
+    assert!(!region.has_calls);
+    let mut edges = region
+        .instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            let (header, pc, true) = op.branch_target? else {
+                return None;
+            };
+            Some((header, pc, i, op.pc))
+        });
+    let (header, target_pc, back, jump_pc) = edges.next().unwrap();
+    assert!(edges.next().is_none());
+
+    // One native segment fits. The first paid backedge returns to Tier 0,
+    // which can finish two stores on turn two. The cuts differ only by
+    // whether its trailing jump was charged.
+    let through_two = header + 2 * (back + 1 - header);
+    let size = region.instructions.len();
+    assert!(size < through_two && through_two < 2 * size);
+    let reference = oracle.execute_function(factory).unwrap();
+    let owner = vm.execute_function(factory).unwrap();
+    let mut expected = [5, 0];
+    for (allowance, pc, trips) in [
+        (through_two - 1, jump_pc, 2),
+        (through_two, target_pc, 2),
+        (through_two, target_pc, 3),
+    ] {
+        let budget = (prefix + allowance) as u64;
+        let partial = [expected[0] + 4, expected[1] + 2];
+        expected = [expected[0] + trips * 2, expected[1] + trips];
+        let before = exits(&vm);
+        vm.state.config.jit_policy = AllowNative;
+        let stop = |machine: &mut Interpreter, tally: Value| {
+            let limit = machine.state.global_instruction_count + budget;
+            machine.state.config.max_instructions = limit;
+            let err = machine
+                .execute_function_with_args(driver, &[tally, Value::from_i64(trips)])
+                .unwrap_err();
+            assert!(
+                matches!(err, InterpreterError::InstructionLimitExceeded { count, limit: cap }
+                if cap == limit && count == limit + 1),
+                "{err:?}"
+            );
+            assert_eq!(machine.state.global_instruction_count, limit + 1);
+            assert_eq!(machine.state.call_stack.depth(), 2);
+            let frame = machine.state.call_stack.current().unwrap();
+            assert_eq!((frame.function, frame.pc), (method, pc));
+            let registers = &machine.state.registers;
+            let receiver = registers.get(frame.reg_base, Reg(0));
+            assert!(receiver.is_cbgr_regref() && receiver.cbgr_regref_is_mut());
+            let slot = receiver.cbgr_regref_abs();
+            assert!(slot < frame.reg_base);
+            assert_eq!(registers.get_absolute(slot).to_bits(), tally.to_bits());
+            let stamp = registers.get_generation_epoch(slot);
+            assert_eq!(
+                receiver.to_bits(),
+                Value::cbgr_regref(slot, stamp.0, true).to_bits()
+            );
+            assert_eq!(fields(machine, tally), partial);
+            (frame.return_pc, frame.return_reg, slot, stamp)
+        };
+        assert_eq!(stop(&mut vm, owner), stop(&mut oracle, reference));
+        let paused = exits(&vm);
+        assert_eq!(paused.deoptimized, before.deoptimized + 1);
+        assert_eq!(paused.returned, before.returned);
+
+        vm.state.config.jit_policy = Disabled;
+        let finish = |machine: &mut Interpreter, tally: Value| {
+            machine.state.config.max_instructions = 0;
+            let start = machine.state.global_instruction_count;
+            let result = dispatch_loop_table(&mut machine.state).unwrap();
+            complete(machine, tally, expected, result);
+            machine.state.global_instruction_count - start
+        };
+        assert_eq!(finish(&mut vm, owner), finish(&mut oracle, reference));
+        assert_eq!(exits(&vm), paused);
+    }
+}
+
+#[test]
 fn callm_revocation_and_every_fuel_cut_preserve_receiver_writes() {
     use JitPolicy::{AllowNative, Disabled};
 
@@ -243,4 +380,39 @@ fn callm_revocation_and_every_fuel_cut_preserve_receiver_writes() {
         [expected[0] - 3, expected[1] + 1],
     );
     assert_eq!(exits(&vm).returned, before.returned + u64::from(native));
+}
+
+#[test]
+fn callm_return_allocation_failure_does_not_replay_writes() {
+    use verum_vbc::value::{BoxedIntegerCapacityGuard, MAX_SMALL_INT};
+
+    // Only the return value needs a wide slot. The receiver fields and both
+    // arguments remain representable, so the method runs both stores first.
+    let source = SOURCE
+        .replace("self.total + delta;", "self.total + 1;")
+        .replace("        self.total\n", "        self.total + delta\n");
+    let ast = Parser::new(&source).parse_module().unwrap();
+    let mut module = VbcCodegen::new().compile_module(&ast).unwrap();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let bytes = serialize_interpreter_cache(&mut module).unwrap();
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = instantiate(&bytes, policy);
+        let factory = vm
+            .state
+            .module()
+            .find_function_by_name("make_tally")
+            .unwrap();
+        let driver = vm.state.module().find_function_by_name("drive").unwrap();
+        let owner = vm.execute_function(factory).unwrap();
+        let error = {
+            let _cap = BoxedIntegerCapacityGuard::with_max_entries(0, 0);
+            vm.execute_function_with_args(driver, &[owner, Value::from_i64(MAX_SMALL_INT)])
+                .unwrap_err()
+        };
+        assert_eq!(fields(&vm, owner), [6, 1], "{policy:?}: {error:?}");
+        assert!(
+            matches!(error, InterpreterError::OutOfMemory { .. }),
+            "{error:?}"
+        );
+    }
 }

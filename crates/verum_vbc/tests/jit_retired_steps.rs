@@ -166,18 +166,22 @@ fn metered_loops_respect_finite_and_representable_step_limits() {
         (0, 303, true),
         (u64::MAX - 302, u64::MAX, false),
         (u64::MAX - 303, u64::MAX, true),
+        // A zero user limit still permits exactly the representable suffix.
+        (u64::MAX - 302, 0, false),
+        (u64::MAX - 303, 0, true),
     ] {
         let mut vm = metered(&loop_body(100), limit, false);
         vm.state.global_instruction_count = start;
         let result = vm.execute_function(FunctionId(0));
         let count = start.saturating_add(303);
+        let ceiling = if limit == 0 { u64::MAX } else { limit };
         if succeeds {
             assert_eq!(result.unwrap().as_i64(), 100);
         } else {
             assert!(matches!(
                 result,
                 Err(InterpreterError::InstructionLimitExceeded { count: n, limit: m })
-                    if (n, m) == (count, limit)
+                    if (n, m) == (count, ceiling)
             ));
             assert_eq!(vm.state.get_reg(Reg(0)).try_as_i64(), Some(100));
             assert!(matches!(pending_op(&vm), I::Ret { value: Reg(0) }));

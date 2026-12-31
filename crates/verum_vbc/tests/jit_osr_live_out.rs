@@ -471,3 +471,35 @@ fn metering_rebuilds_distinct_osr_groups_after_deopt_and_policy_changes() {
         }
     }
 }
+
+// T6929. LoadI, NewList and the OSR header exhaust the counter.
+// The body cannot publish an increment or jump to the exit.
+#[test]
+fn counter_ceiling_stops_osr_before_the_first_loop_write() {
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        for limit in [u64::MAX, 0] {
+            let mut vm = machine(Update::Increment, policy);
+            vm.state.config.max_instructions = limit;
+            vm.state.global_instruction_count = u64::MAX - 3;
+            let args = [4, 73, 0].map(Value::from_i64);
+            let result = vm.execute_function_with_args(ENTRY, &args);
+            assert!(
+                matches!(
+                    result,
+                    Err(InterpreterError::InstructionLimitExceeded {
+                        count: u64::MAX,
+                        limit: u64::MAX
+                    })
+                ),
+                "{policy:?} {limit}: {result:?}"
+            );
+            assert_eq!(vm.state.global_instruction_count, u64::MAX);
+            assert_eq!(vm.state.get_reg(OUTPUT).try_as_i64(), Some(73));
+            assert_eq!(vm.state.get_reg(INDEX).try_as_i64(), Some(0));
+            let mut pc = vm.state.call_stack.current().unwrap().pc as usize;
+            let op = verum_vbc::bytecode::decode_instruction(&vm.state.module.bytecode, &mut pc)
+                .unwrap();
+            assert!(matches!(op, I::Nop), "{op:?}");
+        }
+    }
+}

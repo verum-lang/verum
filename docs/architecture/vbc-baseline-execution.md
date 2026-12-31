@@ -32,7 +32,9 @@ records the verified function range before dispatch adds wrappers.
 * [Dispatch](../../crates/verum_vbc/src/interpreter/dispatch_table/mod.rs)
   can try native code at PC zero after validating the frame. An unmetered
   [direct call](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/calls.rs)
-  can bypass the callee frame for eligible scalars and read-only views.
+  can bypass the callee frame for eligible scalars and checked views.
+  Ordinary calls and resolved methods share the admission check. Tracing,
+  recording CBGR diagnostics and exact metering require normal dispatch.
   Only a rejected whole-function slot permits on-stack replacement (OSR)
   at a verified loop header. OSR restores the written registers and
   resumes Tier 0 at the exit PC. If a site fails verification or code
@@ -55,6 +57,30 @@ loop groups occupy the separate dense list. A change of metering mode
 clears the decisions and groups before releasing their executable arena.
 Revoking native permission on a live VM stops native entry and retains
 the previous counters for inspection.
+
+### Native handoff and recovery
+
+Each native activation has a bounded register window. The verifier
+classifies each parameter as a scalar or a view. At entry the VM validates
+the views and writes scalar arguments directly into the initialized
+prefix of the window. The same native calling convention serves direct
+calls, existing frames and loop entries. Exits borrow that window until
+the live registers have been restored. The explicit region execution API
+returns an owned snapshot to callers that outlive the activation.
+
+A guard that declines before entry leaves the instruction to Tier 0.
+A read-only direct call can restart after a speculative exit. A direct
+call with a writable view must resume from the recorded bytecode offset
+using the slot map for that offset. If converting a completed result to
+a VM value fails, the VM propagates the error. Restarting such a method
+could repeat a write that the caller can already observe.
+
+The VM bounds each native segment including nested calls. Near the end
+of the instruction counter's range it reserves the remaining representable
+steps even when no user limit is configured. The tests cover
+[method writes and resumption](../../crates/verum_vbc/tests/jit_method_policy.rs),
+[argument windows](../../crates/verum_vbc/tests/jit_call_parity.rs) and
+[the final representable step](../../crates/verum_vbc/tests/jit_retired_steps.rs).
 
 ### Measuring native execution
 

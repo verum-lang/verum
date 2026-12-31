@@ -49,8 +49,22 @@ const MAX_CALLEE_COMPILE_DEPTH: usize = 4;
 /// Inline stack window for zero-allocation native execution (`<= MAX_JIT_REGISTERS`).
 const STACK_REG_WINDOW: usize = verify::MAX_JIT_REGISTERS as usize;
 
-/// Inline stack window for zero-allocation argument unboxing (`<= 64` params).
-const STACK_ARG_WINDOW: usize = 64;
+type RegisterWindow = [std::mem::MaybeUninit<i64>; STACK_REG_WINDOW];
+const EMPTY_WINDOW: RegisterWindow = [std::mem::MaybeUninit::uninit(); STACK_REG_WINDOW];
+
+/// Only initialize the verified prefix. Native code and every materializer
+/// share this slice, including on guard failure or an exhausted backedge.
+#[inline]
+fn register_window(storage: &mut RegisterWindow, count: u16) -> InterpreterResult<&mut [i64]> {
+    let len = usize::from(count).max(1);
+    let Some(prefix) = storage.get_mut(..len) else {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: 0,
+            message: format!("JIT register count {count} exceeds {STACK_REG_WINDOW}"),
+        });
+    };
+    Ok(prefix.write_copy_of_slice(&[0; STACK_REG_WINDOW][..len]))
+}
 
 /// Execution policy controlling whether native JIT compilation is permitted.
 /// Always defaults to [`JitPolicy::Disabled`] — never default-on.
@@ -269,10 +283,8 @@ impl CompiledScalarRegion {
     }
 }
 
-/// Low-level zero-allocation native entry invocation shared by
-/// [`CompiledScalarRegion`] and [`CompiledEntry`]. Uses an inline stack buffer
-/// when `register_count <= STACK_REG_WINDOW` and only materializes a heap
-/// `List<i64>` snapshot on a deopt exit.
+/// The explicit execution API hands snapshots to its caller. Live transitions
+/// instead consume the borrowed window directly and allocate no snapshot.
 fn execute_native_entry(
     entry_ptr: usize,
     param_count: usize,
@@ -290,103 +302,85 @@ fn execute_native_entry(
             ),
         });
     }
-    let reg_count = usize::from(register_count).max(args.len()).max(1);
-    let retired_ptr = std::ptr::from_mut(retired);
-    let mut rem_fuel = fuel;
-    let mut out_val: i64 = 0;
-    let mut deopt_pc: u32 = 0;
-    let views_ptr = if views.is_empty() {
-        std::ptr::null()
-    } else {
-        views.as_ptr()
-    };
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let run_slice = |buf: &mut [i64],
-                     rem_fuel: &mut u64,
-                     out_val: &mut i64,
-                     deopt_pc: &mut u32|
-     -> u32 {
-        // SAFETY: `entry_ptr` points to verified W^X-sealed native code matching
-        // `JitEntryFn`, `buf` holds `reg_count` i64 slots covering every verified register,
-        // and `views_ptr` covers every verified `view_idx` in the region.
-        let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
-        // SAFETY: the additional output uniquely borrows a live u64 for
-        // this call. Unmetered code ignores it.
-        unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc, views_ptr, retired_ptr) }
-    };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let run_slice = |_buf: &mut [i64],
-                     _rem_fuel: &mut u64,
-                     _out_val: &mut i64,
-                     _deopt_pc: &mut u32|
-     -> u32 {
-        let _ = (entry_ptr, views_ptr, retired_ptr);
-        unreachable!("native JIT code is only mapped on aarch64 or x86_64");
-    };
-
-    if reg_count <= STACK_REG_WINDOW {
-        let mut stack_regs = [0i64; STACK_REG_WINDOW];
-        stack_regs[..args.len()].copy_from_slice(args);
-        let status = run_slice(
-            &mut stack_regs[..reg_count],
-            &mut rem_fuel,
-            &mut out_val,
-            &mut deopt_pc,
-        );
-        match status {
-            STATUS_NORMAL_RETURN => Ok(NativeExit::Returned {
-                value: out_val,
-                remaining_fuel: rem_fuel,
-            }),
-            STATUS_FUEL_EXHAUSTED => Ok(NativeExit::FuelExhausted {
-                vbc_pc: deopt_pc,
-                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
-            }),
-            STATUS_DIVISION_BY_ZERO => Ok(NativeExit::DivisionByZero {
-                vbc_pc: deopt_pc,
-                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
-            }),
-            STATUS_DEOPT_TO_TIER0 => Ok(NativeExit::DeoptToTier0 {
-                vbc_pc: deopt_pc,
-                regs: List::from_iter(stack_regs[..reg_count].iter().copied()),
-                remaining_fuel: rem_fuel,
-            }),
-            other => Err(InterpreterError::InvalidBytecode {
-                pc: deopt_pc as usize,
-                message: format!("unexpected JIT exit status {other}"),
-            }),
-        }
-    } else {
-        let mut regs: List<i64> = List::from_elem(0i64, reg_count);
-        for (i, &arg) in args.iter().enumerate() {
-            regs[i] = arg;
-        }
-        let status = run_slice(regs.as_mut_slice(), &mut rem_fuel, &mut out_val, &mut deopt_pc);
-        match status {
-            STATUS_NORMAL_RETURN => Ok(NativeExit::Returned {
-                value: out_val,
-                remaining_fuel: rem_fuel,
-            }),
-            STATUS_FUEL_EXHAUSTED => Ok(NativeExit::FuelExhausted {
-                vbc_pc: deopt_pc,
-                regs,
-            }),
-            STATUS_DIVISION_BY_ZERO => Ok(NativeExit::DivisionByZero {
-                vbc_pc: deopt_pc,
-                regs,
-            }),
-            STATUS_DEOPT_TO_TIER0 => Ok(NativeExit::DeoptToTier0 {
-                vbc_pc: deopt_pc,
-                regs,
-                remaining_fuel: rem_fuel,
-            }),
-            other => Err(InterpreterError::InvalidBytecode {
-                pc: deopt_pc as usize,
-                message: format!("unexpected JIT exit status {other}"),
-            }),
-        }
+    let mut storage = EMPTY_WINDOW;
+    let regs = register_window(&mut storage, register_count)?;
+    if args.len() > regs.len() {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: 0,
+            message: "JIT arguments exceed the register window".into(),
+        });
     }
+    regs[..args.len()].copy_from_slice(args);
+    let exit = run_native_window(entry_ptr, regs, views, fuel, retired)?;
+    let WindowExit { status, value, vbc_pc, remaining_fuel } = exit;
+    let snapshot = || List::from_iter(regs.iter().copied());
+    Ok(match status {
+        STATUS_NORMAL_RETURN => NativeExit::Returned { value, remaining_fuel },
+        STATUS_FUEL_EXHAUSTED => NativeExit::FuelExhausted { vbc_pc, regs: snapshot() },
+        STATUS_DIVISION_BY_ZERO => NativeExit::DivisionByZero { vbc_pc, regs: snapshot() },
+        STATUS_DEOPT_TO_TIER0 => NativeExit::DeoptToTier0 {
+            vbc_pc,
+            regs: snapshot(),
+            remaining_fuel,
+        },
+        _ => unreachable!("run_native_window validates the status"),
+    })
+}
+
+// A backedge-free segment can visit each instruction once, including
+// the work of linked callees and both instructions of a folded getter.
+fn segment_bound(region: &VerifiedScalarRegion) -> u64 {
+    region
+        .instructions
+        .iter()
+        .fold(region.instructions.len() as u64, |acc, instr| {
+            match instr.native_callee {
+                Some(nc) => acc.saturating_add(nc.callee_max_segment_steps),
+                None if matches!(instr.instr, crate::instruction::Instruction::Call { .. })
+                    && instr.const_bits.is_some() =>
+                {
+                    acc.saturating_add(2)
+                }
+                None => acc,
+            }
+        })
+        .max(1)
+}
+
+const NATIVE_FUEL: u64 = 10_000_000;
+
+// An ordinary entry can spend at most NATIVE_FUEL counter ticks. In the
+// final such window switch to exact retirement even without a user limit.
+// A direct call must materialize its child through normal dispatch here.
+#[inline]
+fn needs_exact_counter(charged: u64) -> bool {
+    charged >= u64::MAX - NATIVE_FUEL
+}
+
+#[inline]
+fn live_allowance(state: &InterpreterState, limit: u64) -> Option<u64> {
+    let charged = state.global_instruction_count;
+    let poll = crate::interpreter::dispatch_table::live_jit_poll_window(state);
+    if limit == 0 && poll.is_none() && !needs_exact_counter(charged) {
+        return None;
+    }
+    let end = if limit == 0 { u64::MAX } else { limit };
+    // The dispatch loop charged the instruction at the entry PC already.
+    let available = end.saturating_sub(charged.saturating_sub(1));
+    Some(available.min(poll.unwrap_or(u64::MAX)))
+}
+
+// Check before entering code that can write through a borrowed view.
+// The first segment runs even with zero fuel. Child backedges consume
+// the same fuel as the caller. A saturated bound cannot grant admission.
+#[inline]
+fn fits_unmetered(charged: u64, segment: u64, backedge: bool) -> bool {
+    let steps = if backedge {
+        segment.saturating_mul(NATIVE_FUEL + 1)
+    } else {
+        segment
+    };
+    steps < u64::MAX - charged
 }
 
 /// Compact runtime metadata for one baseline-compiled function inside
@@ -737,20 +731,7 @@ impl JitCache {
                         .insert(pc, osr.region.instructions[instr_idx].in_slot_kinds.clone());
                 }
             }
-            let const_getter_steps: u64 = osr
-                .region
-                .instructions
-                .iter()
-                .filter(|item| {
-                    matches!(item.instr, crate::instruction::Instruction::Call { .. })
-                        && item.native_callee.is_none()
-                        && item.const_bits.is_some()
-                })
-                .count() as u64
-                * 2;
-            let max_segment_steps = (osr.region.instructions.len() as u64)
-                .saturating_add(const_getter_steps)
-                .max(1);
+            let max_segment_steps = segment_bound(&osr.region);
             let loop_nested = if osr.region.has_calls { nested_frames } else { 0 };
             compiled.push(CompiledOsrLoop {
                 entry_pc: osr.entry_pc,
@@ -937,21 +918,7 @@ impl JitCache {
                 .instructions
                 .iter()
                 .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
-        let max_segment_steps = region
-            .instructions
-            .iter()
-            .fold(region.instructions.len() as u64, |acc, instr| {
-                match instr.native_callee {
-                    Some(nc) => acc.saturating_add(nc.callee_max_segment_steps),
-                    None if matches!(instr.instr, crate::instruction::Instruction::Call { .. })
-                        && instr.const_bits.is_some() =>
-                    {
-                        acc.saturating_add(2)
-                    }
-                    None => acc,
-                }
-            })
-            .max(1);
+        let max_segment_steps = segment_bound(&region);
 
         let entry_ptr = ptr.as_ptr() as usize;
         let fast_entry_ptr = emitted
@@ -993,13 +960,26 @@ pub(crate) enum LiveJitStep {
     Deopted,
 }
 
-fn unbox_arg(val: Value, rep: ValueRep) -> Option<i64> {
-    match rep {
-        ValueRep::UnboxedI64 => val.try_as_u64_bits().map(|bits| bits as i64),
-        ValueRep::UnboxedF64 => val.is_float().then(|| val.as_f64().to_bits() as i64),
-        ValueRep::UnboxedBool => val.is_bool().then(|| i64::from(val.as_bool())),
-        _ => None,
+fn load_parameters(
+    regs: &mut [i64],
+    reps: &[ValueRep],
+    read: impl Fn(usize) -> Value,
+) -> bool {
+    let Some(params) = regs.get_mut(..reps.len()) else {
+        return false;
+    };
+    // The verifier classifies every non-scalar parameter as a view. The
+    // caller has already validated the view table, including derived fields.
+    // A view's zero register is a placeholder, never a raw guest pointer.
+    for (idx, (slot, &rep)) in params.iter_mut().zip(reps).enumerate() {
+        if verify::is_scalar_rep(rep) {
+            let Some(raw) = unbox_slot_kind(read(idx), verify::rep_to_slot_kind(rep)) else {
+                return false;
+            };
+            *slot = raw;
+        }
     }
+    true
 }
 
 fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
@@ -1074,6 +1054,9 @@ pub(crate) fn try_execute_direct_call(
     resume_pc: u32,
     max_reg_room: usize,
 ) -> InterpreterResult<bool> {
+    if needs_exact_counter(state.global_instruction_count) {
+        return Ok(false);
+    }
     let Some(mut cache) = state.take_active_baseline_jit() else {
         return Ok(false);
     };
@@ -1089,39 +1072,34 @@ pub(crate) fn try_execute_direct_call(
 
     enum DirectOutcome {
         Fallback,
-        Returned {
-            boxed: Value,
-            consumed: u64,
-        },
-        WritableDeopt {
-            reg_count: u16,
-            vbc_pc: u32,
-            regs: List<i64>,
-            slot_kinds: List<ScalarSlotKind>,
-            active_views: [JitArrayView; MAX_JIT_VIEWS],
-            view_len: usize,
-            consumed: u64,
-        },
+        Returned,
+        WritableDeopt,
     }
 
-    let outcome = (|| -> DirectOutcome {
+    // Only the pre-entry guards and read-only deopts may restart at pc 0.
+    // Every error after a writable entry is terminal for this invocation.
+    let outcome = (|| -> InterpreterResult<DirectOutcome> {
         cache.select_metering(false);
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
-            return DirectOutcome::Fallback;
+            return Ok(DirectOutcome::Fallback);
         };
         if entry.has_deopt_ops
+            || !fits_unmetered(
+                state.global_instruction_count,
+                entry.max_segment_steps,
+                entry.has_backedge,
+            )
             || entry.param_reps().len() != total_args
             || !state
                 .call_stack
                 .can_push_frames(1 + usize::from(entry.nested_frames))
             || usize::from(entry.register_count()) > max_reg_room
         {
-            return DirectOutcome::Fallback;
+            return Ok(DirectOutcome::Fallback);
         }
 
         let param_reps = entry.param_reps();
         let view_params = entry.view_params();
-        let has_writable_view = view_params.iter().any(|vp| vp.writable);
         let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
         if !view_params.is_empty()
             && !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table_with_receiver(
@@ -1133,175 +1111,70 @@ pub(crate) fn try_execute_direct_call(
                 &mut stack_views,
             )
         {
-            return DirectOutcome::Fallback;
+            return Ok(DirectOutcome::Fallback);
         }
         let active_views = &stack_views[..view_params.len()];
-        let is_view_param = |p_idx: usize| -> bool {
-            view_params.iter().any(|vp| {
-                !matches!(vp.kind, verify::ViewKind::RecordFieldArray { .. })
-                    && usize::from(vp.param_idx) == p_idx
-            })
-        };
-
-        const DIRECT_FUEL: u64 = 10_000_000;
-        let mut retired = 0u64;
-        let mut run = |unboxed: &[i64]| {
-            execute_native_entry(
-                entry.entry_ptr,
-                param_reps.len(),
-                entry.register_count,
-                unboxed,
-                active_views,
-                DIRECT_FUEL,
-                &mut retired,
-            )
-        };
-        let exit = if param_reps.len() <= STACK_ARG_WINDOW {
-            let mut stack_args = [0i64; STACK_ARG_WINDOW];
-            for (idx, &rep) in param_reps.iter().enumerate() {
-                if is_view_param(idx) {
-                    stack_args[idx] = 0;
-                    continue;
-                }
-                let val = read_arg(&state.registers, idx);
-                let Some(raw) = unbox_arg(val, rep) else {
-                    return DirectOutcome::Fallback;
-                };
-                stack_args[idx] = raw;
-            }
-            let Ok(ex) = run(&stack_args[..param_reps.len()]) else {
-                return DirectOutcome::Fallback;
-            };
-            ex
-        } else {
-            let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
-            for (idx, &rep) in param_reps.iter().enumerate() {
-                if is_view_param(idx) {
-                    heap_args.push(0);
-                    continue;
-                }
-                let val = read_arg(&state.registers, idx);
-                let Some(raw) = unbox_arg(val, rep) else {
-                    return DirectOutcome::Fallback;
-                };
-                heap_args.push(raw);
-            }
-            let Ok(ex) = run(heap_args.as_slice()) else {
-                return DirectOutcome::Fallback;
-            };
-            ex
-        };
-
-        match exit {
-            NativeExit::Returned {
-                value,
-                remaining_fuel,
-            } => {
-                let Ok(boxed) = box_return_value(value, entry) else {
-                    return DirectOutcome::Fallback;
-                };
-                DirectOutcome::Returned {
-                    boxed,
-                    consumed: DIRECT_FUEL.saturating_sub(remaining_fuel),
-                }
-            }
-            NativeExit::DeoptToTier0 {
-                vbc_pc,
-                regs,
-                remaining_fuel,
-            } if has_writable_view => DirectOutcome::WritableDeopt {
-                reg_count: entry.register_count(),
-                vbc_pc,
-                regs,
-                slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
-                active_views: stack_views,
-                view_len: view_params.len(),
-                consumed: DIRECT_FUEL.saturating_sub(remaining_fuel),
-            },
-            NativeExit::FuelExhausted { vbc_pc, regs } if has_writable_view => {
-                DirectOutcome::WritableDeopt {
-                    reg_count: entry.register_count(),
-                    vbc_pc,
-                    regs,
-                    slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
-                    active_views: stack_views,
-                    view_len: view_params.len(),
-                    consumed: DIRECT_FUEL,
-                }
-            }
-            NativeExit::DivisionByZero { vbc_pc, regs } if has_writable_view => {
-                DirectOutcome::WritableDeopt {
-                    reg_count: entry.register_count(),
-                    vbc_pc,
-                    regs,
-                    slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
-                    active_views: stack_views,
-                    view_len: view_params.len(),
-                    consumed: 0,
-                }
-            }
-            NativeExit::DeoptToTier0 { .. }
-            | NativeExit::FuelExhausted { .. }
-            | NativeExit::DivisionByZero { .. } => DirectOutcome::Fallback,
+        let mut storage = EMPTY_WINDOW;
+        let reg_count = entry.register_count();
+        let regs = register_window(&mut storage, reg_count)?;
+        if !load_parameters(regs, param_reps, |idx| read_arg(&state.registers, idx)) {
+            return Ok(DirectOutcome::Fallback);
         }
+
+        let exit = run_native_window(entry.entry_ptr, regs, active_views, NATIVE_FUEL, &mut 0)?;
+        if exit.status != STATUS_NORMAL_RETURN && !view_params.iter().any(|vp| vp.writable) {
+            return Ok(DirectOutcome::Fallback);
+        }
+        state.global_instruction_count = state
+            .global_instruction_count
+            .saturating_add(exit.consumed(NATIVE_FUEL));
+        if exit.status == STATUS_NORMAL_RETURN {
+            let boxed = box_return_value(exit.value, entry)?;
+            state.set_reg(dst, boxed);
+            return Ok(DirectOutcome::Returned);
+        }
+
+        // Earlier guest stores are visible. Borrow the slot map and register
+        // window until the exact suspended frame has been restored.
+        let new_base = state.call_stack.push_frame(func_id, reg_count, resume_pc, dst)?;
+        if let Err(new_top) = state.registers.try_push_frame(reg_count) {
+            let _ = state.call_stack.pop_frame();
+            return Err(InterpreterError::StackOverflow {
+                depth: new_top,
+                max_depth: new_top,
+            });
+        }
+        for idx in 0..total_args {
+            let val = read_arg(&state.registers, idx);
+            state.registers.set(new_base, Reg(idx as u16), val);
+        }
+        if let Some(frame) = state.call_stack.current_mut() {
+            frame.parameter_convention_checked = true;
+        }
+        state.record_call();
+        state.call_stack.set_pc(exit.vbc_pc);
+        materialize_live_regs(
+            state,
+            new_base,
+            reg_count,
+            regs,
+            entry.slot_kinds_at_pc(exit.vbc_pc),
+            active_views,
+        )?;
+        Ok(DirectOutcome::WritableDeopt)
     })();
 
-    match outcome {
-        DirectOutcome::Returned { boxed, consumed } => {
+    match &outcome {
+        Ok(DirectOutcome::Returned) => {
             cache.exits.returned = cache.exits.returned.saturating_add(1);
-            state.baseline_jit = Some(cache);
-            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
-            state.set_reg(dst, boxed);
-            Ok(true)
         }
-        DirectOutcome::WritableDeopt {
-            reg_count,
-            vbc_pc,
-            regs,
-            slot_kinds,
-            active_views,
-            view_len,
-            consumed,
-        } => {
-            // Lazily materialize the callee frame at exact `(vbc_pc, regs)` so any
-            // heap writes performed before the deopt are preserved without replay.
-            let new_base = state.call_stack.push_frame(func_id, reg_count, resume_pc, dst)?;
-            if let Err(new_top) = state.registers.try_push_frame(reg_count) {
-                let _ = state.call_stack.pop_frame();
-                state.baseline_jit = Some(cache);
-                return Err(InterpreterError::StackOverflow {
-                    depth: new_top,
-                    max_depth: new_top,
-                });
-            }
-            for idx in 0..total_args {
-                let val = read_arg(&state.registers, idx);
-                state.registers.set(new_base, Reg(idx as u16), val);
-            }
-            if let Some(frame) = state.call_stack.current_mut() {
-                frame.parameter_convention_checked = true;
-            }
-            state.record_call();
-            let res = materialize_live_regs(
-                state,
-                new_base,
-                reg_count,
-                &regs,
-                slot_kinds.as_slice(),
-                &active_views[..view_len],
-            );
-            state.call_stack.set_pc(vbc_pc);
-            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+        Ok(DirectOutcome::WritableDeopt) => {
             cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
-            state.baseline_jit = Some(cache);
-            res?;
-            Ok(true)
         }
-        DirectOutcome::Fallback => {
-            state.baseline_jit = Some(cache);
-            Ok(false)
-        }
+        Ok(DirectOutcome::Fallback) | Err(_) => {}
     }
+    state.baseline_jit = Some(cache);
+    Ok(!matches!(outcome?, DirectOutcome::Fallback))
 }
 
 /// Attempt to execute the freshly validated top frame `(func_id, pc == 0)` via
@@ -1337,8 +1210,8 @@ pub(crate) fn try_execute_live_frame(
     };
 
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
-        let poll = crate::interpreter::dispatch_table::live_jit_poll_window(state);
-        let metered = max_instructions != 0 || poll.is_some();
+        let allowance = live_allowance(state, max_instructions);
+        let metered = allowance.is_some();
         cache.select_metering(metered);
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
             return Ok(LiveJitStep::Skipped);
@@ -1365,82 +1238,37 @@ pub(crate) fn try_execute_live_frame(
             return Ok(LiveJitStep::Skipped);
         }
         let active_views = &stack_views[..view_params.len()];
-        let is_view_param = |p_idx: usize| -> bool {
-            view_params.iter().any(|vp| {
-                !matches!(vp.kind, verify::ViewKind::RecordFieldArray { .. })
-                    && usize::from(vp.param_idx) == p_idx
-            })
-        };
-
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
-            10_000_000
+            NATIVE_FUEL
         };
         let before = state.global_instruction_count.saturating_sub(1);
-        if metered {
-            // Each paid backedge permits one more segment. Even with zero
-            // fuel the first segment may execute through its final branch.
-            let available = if max_instructions == 0 {
-                u64::MAX
-            } else {
-                max_instructions.saturating_sub(before)
-            }.min(poll.unwrap_or(u64::MAX));
+        if let Some(available) = allowance {
             let segments = available / entry.max_segment_steps;
             if segments == 0 {
                 return Ok(LiveJitStep::Skipped);
             }
             fuel = fuel.min(segments - 1);
+        } else if !fits_unmetered(before, entry.max_segment_steps, entry.has_backedge) {
+            return Ok(LiveJitStep::Skipped);
         }
 
+        let mut storage = EMPTY_WINDOW;
+        let regs = register_window(&mut storage, entry.register_count)?;
+        if !load_parameters(regs, param_reps, |idx| {
+            state.registers.get(reg_base, Reg(idx as u16))
+        }) {
+            return Ok(LiveJitStep::Skipped);
+        }
         let mut retired = 0;
-        let mut run = |args: &[i64]| {
-            execute_native_entry(
-                entry.entry_ptr,
-                param_reps.len(),
-                entry.register_count,
-                args,
-                active_views,
-                fuel,
-                &mut retired,
-            )
-        };
-        let exit = if param_reps.len() <= STACK_ARG_WINDOW {
-            let mut stack_args = [0i64; STACK_ARG_WINDOW];
-            for (idx, &rep) in param_reps.iter().enumerate() {
-                if is_view_param(idx) {
-                    stack_args[idx] = 0;
-                    continue;
-                }
-                let val = state.registers.get(reg_base, Reg(idx as u16));
-                let Some(raw) = unbox_arg(val, rep) else {
-                    return Ok(LiveJitStep::Skipped);
-                };
-                stack_args[idx] = raw;
-            }
-            run(&stack_args[..param_reps.len()])?
-        } else {
-            let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
-            for (idx, &rep) in param_reps.iter().enumerate() {
-                if is_view_param(idx) {
-                    heap_args.push(0);
-                    continue;
-                }
-                let val = state.registers.get(reg_base, Reg(idx as u16));
-                let Some(raw) = unbox_arg(val, rep) else {
-                    return Ok(LiveJitStep::Skipped);
-                };
-                heap_args.push(raw);
-            }
-            run(heap_args.as_slice())?
-        };
+        let exit = run_native_window(entry.entry_ptr, regs, active_views, fuel, &mut retired)?;
 
         if metered {
-            if retired == 0 && matches!(
-                &exit,
-                NativeExit::DeoptToTier0 { vbc_pc: 0, .. }
-                    | NativeExit::DivisionByZero { vbc_pc: 0, .. }
-            ) {
+            if retired == 0
+                && exit.vbc_pc == 0
+                && matches!(exit.status, STATUS_DEOPT_TO_TIER0 | STATUS_DIVISION_BY_ZERO)
+            {
                 // No native effects or writes. Keep the original parameter
                 // carriers, first-step charge and any completed poll.
                 return Ok(LiveJitStep::EntryGuard);
@@ -1449,36 +1277,22 @@ pub(crate) fn try_execute_live_frame(
             // unexecuted command. An exhausted backedge resumes at its target.
             state.global_instruction_count = before + retired;
         } else {
-            let consumed = match &exit {
-                NativeExit::Returned { remaining_fuel, .. }
-                | NativeExit::DeoptToTier0 { remaining_fuel, .. } => {
-                    fuel.saturating_sub(*remaining_fuel)
-                }
-                NativeExit::FuelExhausted { .. } => fuel,
-                NativeExit::DivisionByZero { .. } => 0,
-            };
-            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+            state.global_instruction_count =
+                state.global_instruction_count.saturating_add(exit.consumed(fuel));
         }
-        match exit {
-            NativeExit::Returned { value, .. } => {
-                let boxed = box_return_value(value, entry)?;
-                Ok(LiveJitStep::ReturnedValue(boxed))
-            }
-            NativeExit::DeoptToTier0 { vbc_pc, regs, .. }
-            | NativeExit::FuelExhausted { vbc_pc, regs }
-            | NativeExit::DivisionByZero { vbc_pc, regs } => {
-                materialize_live_regs(
-                    state,
-                    reg_base,
-                    frame_reg_count,
-                    &regs,
-                    entry.slot_kinds_at_pc(vbc_pc),
-                    active_views,
-                )?;
-                state.call_stack.set_pc(vbc_pc);
-                Ok(LiveJitStep::Deopted)
-            }
+        if exit.status == STATUS_NORMAL_RETURN {
+            return Ok(LiveJitStep::ReturnedValue(box_return_value(exit.value, entry)?));
         }
+        materialize_live_regs(
+            state,
+            reg_base,
+            frame_reg_count,
+            regs,
+            entry.slot_kinds_at_pc(exit.vbc_pc),
+            active_views,
+        )?;
+        state.call_stack.set_pc(exit.vbc_pc);
+        Ok(LiveJitStep::Deopted)
     })();
 
     // Account once per completed transition, outside the native loop and
@@ -1506,13 +1320,32 @@ fn unbox_slot_kind(val: Value, kind: ScalarSlotKind) -> Option<i64> {
     }
 }
 
+/// Native return metadata. Resumable values stay in the caller's window.
+struct WindowExit {
+    status: u32,
+    value: i64,
+    vbc_pc: u32,
+    remaining_fuel: u64,
+}
+
+impl WindowExit {
+    #[inline]
+    fn consumed(&self, fuel: u64) -> u64 {
+        match self.status {
+            STATUS_FUEL_EXHAUSTED => fuel,
+            STATUS_DIVISION_BY_ZERO => 0,
+            _ => fuel.saturating_sub(self.remaining_fuel),
+        }
+    }
+}
+
 fn run_native_window(
     entry_ptr: usize,
     buf: &mut [i64],
     views: &[JitArrayView],
     fuel: u64,
     retired: &mut u64,
-) -> (u32, u32, u64) {
+) -> InterpreterResult<WindowExit> {
     #[allow(unused_mut)]
     let mut rem_fuel = fuel;
     let mut out_val: i64 = 0;
@@ -1526,15 +1359,41 @@ fn run_native_window(
     let retired_ptr = std::ptr::from_mut(retired);
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let status = {
+        // SAFETY: the selected entry is W^X-sealed code emitted for this ABI.
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
-        unsafe { entry(buf.as_mut_ptr(), &mut rem_fuel, &mut out_val, &mut deopt_pc, views_ptr, retired_ptr) }
+        // SAFETY: the initialized window spans all verified registers. The
+        // output cells are disjoint and the resolved views outlive this call.
+        unsafe {
+            entry(
+                buf.as_mut_ptr(),
+                &mut rem_fuel,
+                &mut out_val,
+                &mut deopt_pc,
+                views_ptr,
+                retired_ptr,
+            )
+        }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let status = {
         let _ = (entry_ptr, buf, views_ptr, retired_ptr, &mut out_val);
         STATUS_DEOPT_TO_TIER0
     };
-    (status, deopt_pc, rem_fuel)
+    if !matches!(
+        status,
+        STATUS_NORMAL_RETURN | STATUS_FUEL_EXHAUSTED | STATUS_DIVISION_BY_ZERO | STATUS_DEOPT_TO_TIER0
+    ) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: deopt_pc as usize,
+            message: format!("unexpected JIT exit status {status}"),
+        });
+    }
+    Ok(WindowExit {
+        status,
+        value: out_val,
+        vbc_pc: deopt_pc,
+        remaining_fuel: rem_fuel,
+    })
 }
 
 /// Attempt mid-function on-stack replacement (OSR) for a verified pure
@@ -1567,8 +1426,8 @@ pub(crate) fn try_execute_live_osr_loop(
 
     let mut clean_loop_exit = false;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
-        let poll = crate::interpreter::dispatch_table::live_jit_poll_window(state);
-        let metered = max_instructions != 0 || poll.is_some();
+        let allowance = live_allowance(state, max_instructions);
+        let metered = allowance.is_some();
         cache.select_metering(metered);
         let Some(loop_entry) = cache.get_or_compile_osr_loop(&state.module, func_id, entry_pc)
         else {
@@ -1595,32 +1454,21 @@ pub(crate) fn try_execute_live_osr_loop(
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
-            10_000_000
+            NATIVE_FUEL
         };
         let before = state.global_instruction_count.saturating_sub(1);
-        if metered {
-            let available = if max_instructions == 0 {
-                u64::MAX
-            } else {
-                max_instructions.saturating_sub(before)
-            }
-            .min(poll.unwrap_or(u64::MAX));
+        if let Some(available) = allowance {
             let segments = available / loop_entry.max_segment_steps;
             if segments == 0 {
                 return Ok(LiveJitStep::Skipped);
             }
             fuel = fuel.min(segments - 1);
+        } else if !fits_unmetered(before, loop_entry.max_segment_steps, true) {
+            return Ok(LiveJitStep::Skipped);
         }
 
-        let reg_count = usize::from(loop_entry.register_count).max(1);
-        let mut stack_regs = [0i64; STACK_REG_WINDOW];
-        let mut heap_regs: List<i64>;
-        let buf: &mut [i64] = if reg_count <= STACK_REG_WINDOW {
-            &mut stack_regs[..reg_count]
-        } else {
-            heap_regs = List::from_elem(0i64, reg_count);
-            heap_regs.as_mut_slice()
-        };
+        let mut storage = EMPTY_WINDOW;
+        let buf = register_window(&mut storage, loop_entry.register_count)?;
 
         // Strictly validate and unbox every live-in scalar register.
         for &(reg_idx, kind) in loop_entry.live_in_scalars.iter() {
@@ -1632,8 +1480,8 @@ pub(crate) fn try_execute_live_osr_loop(
         }
 
         let mut retired = 0u64;
-        let (status, vbc_pc, rem_fuel) =
-            run_native_window(loop_entry.entry_ptr, buf, active_views, fuel, &mut retired);
+        let exit = run_native_window(loop_entry.entry_ptr, buf, active_views, fuel, &mut retired)?;
+        let WindowExit { status, vbc_pc, .. } = exit;
         if !matches!(
             status,
             STATUS_DEOPT_TO_TIER0 | STATUS_FUEL_EXHAUSTED | STATUS_DIVISION_BY_ZERO
@@ -1654,12 +1502,8 @@ pub(crate) fn try_execute_live_osr_loop(
             }
             state.global_instruction_count = before + retired;
         } else {
-            let consumed = match status {
-                STATUS_DEOPT_TO_TIER0 => fuel.saturating_sub(rem_fuel),
-                STATUS_FUEL_EXHAUSTED => fuel,
-                _ => 0,
-            };
-            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+            state.global_instruction_count =
+                state.global_instruction_count.saturating_add(exit.consumed(fuel));
         }
 
         // Materialize ONLY registers written inside the loop, leaving all other

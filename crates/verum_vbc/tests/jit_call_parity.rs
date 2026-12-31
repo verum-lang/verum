@@ -206,6 +206,138 @@ fn metered_calls_charge_only_the_selected_route() {
     }
 }
 
+// A Call encodes at most 255 arguments. Its first source here is r1,
+// so the last argument can be in r255. The outer descriptor deliberately
+// exceeds the native window, isolating the child's live and direct paths.
+fn window_image(arity: u8, width: u16) -> InterpreterImage {
+    use verum_vbc::jit::verify::MAX_JIT_REGISTERS;
+    let mut m = VbcModule::new("wide_window".into());
+    let n = u16::from(arity);
+    for (id, name, params, registers) in [
+        (ENTRY, "wide", n, width),
+        (FunctionId(1), "outer", n + 1, MAX_JIT_REGISTERS + 1),
+    ] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = id;
+        f.register_count = registers;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        for i in 0..params {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(&format!("p{i}")),
+                type_ref: f.return_type.clone(),
+                ..Default::default()
+            });
+        }
+        let dst = Reg(registers - 1);
+        let mut emit = |op| encode_instruction(&op, &mut m.bytecode);
+        if id == ENTRY {
+            emit(I::BinaryI {
+                op: BinaryIntOp::Sub,
+                dst: ARG,
+                a: ARG,
+                b: Reg(63),
+            });
+            emit(I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: ARG,
+                a: ARG,
+                b: Reg(64),
+            });
+            emit(I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst,
+                a: ARG,
+                b: Reg(n - 1),
+            });
+        } else {
+            emit(I::Call {
+                dst,
+                func_id: ENTRY.0,
+                args: RegRange::new(Reg(1), arity),
+            });
+        }
+        emit(I::Ret { value: dst });
+        f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+        assert_eq!(m.add_function(f), id);
+    }
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    InterpreterImage::from_linked(Arc::new(m)).unwrap()
+}
+
+#[test]
+fn wide_argument_windows_agree_at_live_direct_and_metered_entries() {
+    use verum_common::List;
+    use verum_vbc::jit::{
+        CompiledScalarRegion, JitCompileError, NativeExit,
+        exec_mem::ExecMemError,
+        verify::{JitRejectReason, MAX_JIT_REGISTERS as MAX},
+    };
+    for (arity, width) in [(65, 65), (65, MAX), (u8::MAX, MAX), (u8::MAX, MAX + 1)] {
+        let mut machine = vm(window_image(arity, width), JitPolicy::AllowNative, 0);
+        let m = machine.state.module();
+        let code =
+            match CompiledScalarRegion::compile(JitPolicy::AllowNative, m, ENTRY, &m.typed_facts) {
+                Ok(code) if width <= MAX => Some(code),
+                Err(JitCompileError::Rejected(JitRejectReason::RegisterWindowTooLarge {
+                    register_count,
+                    limit: MAX,
+                })) if register_count == width && width > MAX => None,
+                Err(JitCompileError::ExecMem(
+                    ExecMemError::UnsupportedTarget(_) | ExecMemError::HostPermissionDenied(_),
+                )) if width <= MAX => None,
+                Ok(_) => panic!("admitted oversized window of {width} words"),
+                Err(e) => panic!("unexpected rejection at {arity}/{width}: {e:?}"),
+            };
+        let mut oracle = vm(window_image(arity, width), JitPolicy::Disabled, 0);
+        for sign in [1_i64, -3] {
+            let raw = List::from_iter((0..arity).map(|i| sign * (11 + i64::from(i))));
+            let want = (raw[0] - raw[63]) * raw[64] + raw[usize::from(arity) - 1];
+            if let Some(code) = &code {
+                assert!(matches!(
+                    code.execute(&raw.as_slice()[1..], 0),
+                    Err(InterpreterError::InvalidOperand { .. })
+                ));
+                assert!(
+                    matches!(code.execute(raw.as_slice(),0).unwrap(),NativeExit::Returned { value,.. } if value == want)
+                );
+            }
+            let mut args = List::from(vec![Value::from_i64(-9999)]);
+            args.extend(raw.iter().copied().map(Value::from_i64));
+            for (id, input, cost) in [
+                (ENTRY, &args.as_slice()[1..], 4),
+                (FunctionId(1), args.as_slice(), 6),
+            ] {
+                let expected = oracle.execute_function_with_args(id, input).unwrap();
+                assert_eq!(expected.try_as_i64(), Some(want));
+                for metered in [false, true] {
+                    let before = exits(&machine);
+                    let start = machine.state.global_instruction_count;
+                    machine.state.config.max_instructions = if metered { start + cost } else { 0 };
+                    let actual = machine.execute_function_with_args(id, input).unwrap();
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                    assert_eq!(machine.state.call_stack.depth(), 0);
+                    assert_eq!(machine.state.registers.top(), 0);
+                    let after = exits(&machine);
+                    assert_eq!(after.returned, before.returned + u64::from(code.is_some()));
+                    assert_eq!(after.deoptimized, before.deoptimized);
+                    // Unmetered direct entry charges only the caller's Call
+                    // and Ret. A pushed native frame would add one charge.
+                    let charged = if metered || code.is_none() {
+                        cost
+                    } else if id == ENTRY {
+                        1
+                    } else {
+                        2
+                    };
+                    assert_eq!(machine.state.global_instruction_count - start, charged);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn tracing_must_observe_the_ordinary_call_even_with_jit_enabled() {
     // Trace flags are read once per process. Isolate this check from the
@@ -359,4 +491,49 @@ fn revoking_native_permission_blocks_cold_and_warm_entries() {
     never_admitted.state.config.jit_policy = JitPolicy::AllowNative;
     assert_eq!(never_admitted.execute_function(ENTRY).unwrap().try_as_i64(), Some(97));
     assert!(never_admitted.state.baseline_jit().is_none());
+}
+
+// T6929. The last two representable steps are LoadI and Call.
+// Even without a configured limit the child must stop before its Ret.
+#[test]
+fn counter_ceiling_stops_frame_and_direct_call_at_the_child_entry() {
+    for child_only in [false, true] {
+        let mut module = Arc::clone(image(ORDINARY, Some(97), RESULT, false).module());
+        if child_only {
+            let m = Arc::make_mut(&mut module);
+            let child = m.typed_facts.get(FunctionId(1)).unwrap().clone();
+            m.typed_facts = TypedExecutionFacts::new();
+            m.typed_facts.insert(child).unwrap();
+        }
+        for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+            for limit in [u64::MAX, 0] {
+                let mut machine = vm(
+                    InterpreterImage::from_linked(module.clone()).unwrap(),
+                    policy,
+                    limit,
+                );
+                machine.state.global_instruction_count = u64::MAX - 2;
+                let result = machine.execute_function(ENTRY);
+                assert!(
+                    matches!(
+                        result,
+                        Err(InterpreterError::InstructionLimitExceeded {
+                            count: u64::MAX,
+                            limit: u64::MAX
+                        })
+                    ),
+                    "{policy:?} {limit} {child_only}: {result:?}"
+                );
+                assert_eq!(machine.state.global_instruction_count, u64::MAX);
+                let stack = &machine.state.call_stack;
+                let frame = stack.current().unwrap();
+                assert_eq!(
+                    (stack.depth(), frame.function, frame.pc),
+                    (2, FunctionId(1), 0)
+                );
+                assert_eq!(machine.state.get_reg(ARG).try_as_i64(), Some(97));
+                assert_eq!(exits(&machine).returned, 0);
+            }
+        }
+    }
 }
