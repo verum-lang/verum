@@ -51,6 +51,8 @@ struct Plan {
     // Invariant roots only. A plan owns register numbers, never addresses.
     reads: List<Reg>,
     typed_copy: bool,
+    #[cfg(feature = "portable_loops")]
+    skips_arm: bool,
     count: u8,
     // Solved once for the whole cyclic dataflow, never for a sampled input.
     words: Maybe<words::Layout>,
@@ -310,6 +312,10 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                     return None;
                 }
                 let exit = if target < end {
+                    #[cfg(feature = "portable_loops")]
+                    {
+                        b.plan.skips_arm = true;
+                    }
                     pc = target;
                     if op == Opcode::JmpIf {
                         Opcode::JmpNot
@@ -541,6 +547,7 @@ pub(super) fn repeat(
     {
         return None;
     }
+    let base = frame.reg_base;
     let sites = &mut state.transient.numeric_loops.sites;
     if sites.is_empty() {
         sites.resize_with(SITES, || None);
@@ -557,12 +564,15 @@ pub(super) fn repeat(
         plan: prepare(&state.module, code, head, end, frame.reg_count).map(Heap::new),
     });
     #[cfg(feature = "portable_loops")]
-    if fresh && site.plan.is_none() {
-        // A taken backedge in a verified local body warrants looking for
-        // enclosing multi-block loops. Cold comparisons do not.
+    let site = if fresh && site.plan.as_ref().is_none_or(|plan| plan.skips_arm) {
+        // A forward branch inside this cycle compiled only its taken arm.
+        // Discover a full graph on the first actual backedge, retaining the
+        // path-local plan for this round and later guard failures.
         super::super::portable::discover(state, id);
-        return None;
-    }
+        state.transient.numeric_loops.sites[index].as_mut()?
+    } else {
+        site
+    };
     let plan = site.plan.as_ref()?;
     let count = state.global_instruction_count;
     let mut budget = POLL_MASK - (count & POLL_MASK);
@@ -580,7 +590,6 @@ pub(super) fn repeat(
     {
         return None;
     }
-    let base = frame.reg_base;
     // Lend the whole state exclusively to the checked storage window.
     // The executor cannot reenter dispatch, change images or evict a site.
     let plan = site.plan.take()?;

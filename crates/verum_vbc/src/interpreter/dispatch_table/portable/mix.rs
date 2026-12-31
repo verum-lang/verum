@@ -41,7 +41,9 @@ impl Mix {
             Op::Nop => &mut self.nops,
             Op::Mov { .. } => &mut self.moves,
             Op::Load { .. } => &mut self.loads,
-            Op::UnaryI { .. } | Op::BinaryI { .. } | Op::BinaryF { .. } => &mut self.arithmetic,
+            Op::UnaryI { .. } | Op::BinaryI { .. } | Op::BinaryF { .. } | Op::SqrtF64 { .. } => {
+                &mut self.arithmetic
+            }
             Op::CmpI { .. } => &mut self.comparisons,
             Op::Branch { .. } | Op::Jump { .. } | Op::JmpCmp { .. } => &mut self.branches,
             Op::GetE { .. } | Op::Project { .. } | Op::ReadProjected { .. } => &mut self.reads,

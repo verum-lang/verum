@@ -281,6 +281,213 @@ fn assert_projected_prefixes(
     assert_eq!(state.get_reg(SUM).to_bits(), expected.to_bits());
 }
 
+fn sqrt_loop() -> [I; 15] {
+    let mut code = body(2);
+    code[4] = I::Mov {
+        dst: ITEM,
+        src: SUM,
+    };
+    let mut operands = Default::default();
+    crate::encoding::encode_reg(SUM, &mut operands);
+    crate::encoding::encode_reg(ITEM, &mut operands);
+    code[5] = I::MathExtended {
+        sub_op: crate::instruction::MathSubOpcode::SqrtF64 as u8,
+        operands,
+    };
+    code[6] = I::DropTyped {
+        src: ITEM,
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    code[7] = I::Nop;
+    code
+}
+
+#[test]
+fn sqrt_requires_the_exact_envelope_and_float_source() {
+    use crate::instruction::MathSubOpcode;
+    let code = sqrt_loop();
+    let (m, regions) = verify(&code);
+    assert_eq!(regions.len(), 1);
+    assert!(Plan::lower(&m, &regions[0]).is_some());
+    let dst = SUM.0 as u8;
+    let src = ITEM.0 as u8;
+    let sqrt = MathSubOpcode::SqrtF64 as u8;
+    for (sub_op, payload) in [
+        (MathSubOpcode::AbsF64 as u8, vec![dst, src]),
+        (MathSubOpcode::SqrtF32 as u8, vec![dst, src]),
+        (0xff, vec![dst, src]),
+        (sqrt, vec![dst]),
+        (sqrt, vec![dst, 0x80]),
+        (sqrt, vec![dst, src, 0]),
+        (sqrt, vec![dst, 0x80, src]),
+        (sqrt, vec![0x81, dst, src]),
+        (sqrt, vec![dst, SLOTS.len() as u8]),
+        (sqrt, vec![dst, INDEX.0 as u8]),
+        (sqrt, vec![ROOT.0 as u8, src]),
+    ] {
+        let mut variant = code.clone();
+        variant[5] = I::MathExtended {
+            sub_op,
+            operands: payload,
+        };
+        let (image, candidates) = verify(&variant);
+        assert!(
+            candidates.iter().all(|v| Plan::lower(&image, v).is_none()),
+            "{:?}",
+            variant[5]
+        );
+    }
+}
+
+#[test]
+fn sqrt_matches_the_wire_on_both_sides_of_a_fuel_stop_and_retirement() {
+    let (module, regions) = verify(&sqrt_loop());
+    for x in [-0.0, 0.0, 2.0, f64::INFINITY] {
+        for budget in 1..=5 {
+            let (mut fast, plan, _) = frame(module.clone(), &regions[0], 2);
+            let (mut wire, _, _) = frame(module.clone(), &regions[0], 2);
+            fast.set_reg(SUM, Value::from_f64(x));
+            wire.set_reg(SUM, Value::from_f64(x));
+            let progress = run(&mut fast, &plan, budget).unwrap();
+            for _ in 0..budget {
+                wire_step(&mut wire);
+            }
+            assert_eq!((progress.steps, progress.next_pc), (budget, wire.pc()));
+            for reg in [SUM, INDEX, END, ITEM] {
+                let read = |state: &InterpreterState| {
+                    (
+                        state.get_reg(reg).to_bits(),
+                        state
+                            .registers
+                            .get_generation_epoch(state.reg_base() + u32::from(reg.0)),
+                    )
+                };
+                assert_eq!(
+                    read(&fast),
+                    read(&wire),
+                    "input {x}, fuel {budget}, {reg:?}"
+                );
+            }
+            if x == 0.0 {
+                assert_eq!(fast.get_reg(SUM).to_bits(), x.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_sqrt_stops_before_the_coercion_and_resumes_at_the_math_opcode() {
+    let (module, regions) = verify(&sqrt_loop());
+    // A signalling NaN is a raw floating word. A boxed quiet NaN and
+    // non-floating values must decline at entry before touching any slot.
+    for input in [
+        Value::from_f64(-1.0),
+        Value::from_f64(f64::from_bits(0x7ff0_0000_0000_0001)),
+    ] {
+        let (mut state, plan, _) = frame(module.clone(), &regions[0], 2);
+        state.set_reg(SUM, input);
+        let progress = run(&mut state, &plan, 100).unwrap();
+        assert_eq!((progress.steps, progress.next_pc), (2, plan.resume[2]));
+        assert_eq!(state.get_reg(ITEM).to_bits(), input.to_bits());
+        assert_eq!(state.get_reg(SUM).to_bits(), input.to_bits());
+        state.set_pc(progress.next_pc);
+        wire_step(&mut state);
+        assert!(state.get_reg(SUM).try_as_f64().unwrap().is_nan());
+        assert_eq!(state.pc(), plan.resume[3]);
+    }
+    for input in [
+        Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0001)),
+        Value::from_bool(false),
+    ] {
+        let (mut state, plan, _) = frame(module.clone(), &regions[0], 2);
+        state.set_reg(SUM, input);
+        let before = SLOTS.map(|r| state.get_reg(r).to_bits());
+        assert!(run(&mut state, &plan, 100).is_none());
+        assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), before);
+    }
+}
+
+#[test]
+fn a_short_numeric_path_does_not_hide_a_projected_sqrt_on_the_other_arm() {
+    use crate::interpreter::dispatch_table::handlers::scalar_run;
+    let mut code = body(2);
+    code[3] = I::CmpI {
+        op: CompareOp::Lt,
+        dst: FIELD,
+        a: INDEX,
+        b: END,
+    };
+    code[4] = I::JmpNot {
+        cond: FIELD,
+        offset: 10,
+    };
+    code[5] = I::LoadI {
+        dst: ITEM,
+        value: 1,
+    };
+    code[6] = I::CmpI {
+        op: CompareOp::Lt,
+        dst: FIELD,
+        a: INDEX,
+        b: ITEM,
+    };
+    code[7] = I::JmpIf {
+        cond: FIELD,
+        offset: 5,
+    };
+    code[8] = I::GetF {
+        obj: ROOT,
+        dst: FIELD,
+        field_idx: 0,
+    };
+    code[9] = I::GetE {
+        dst: ITEM,
+        arr: FIELD,
+        idx: INDEX,
+    };
+    code[10] = I::MathExtended {
+        sub_op: crate::instruction::MathSubOpcode::SqrtF64 as u8,
+        operands: vec![ITEM.0 as u8, ITEM.0 as u8],
+    };
+    let (module, regions) = verify(&code);
+    assert_eq!(regions.len(), 1);
+    let (mut state, plan, _) = frame(module.clone(), &regions[0], 2);
+    state.transient.admit(&module, 1);
+    assert!(!state.transient.enter(0, &module));
+    state.config.count_instructions = false;
+    // The closing jump is already charged. The numeric plan executes just
+    // the first iteration, then the full graph must handle the other arm.
+    let jump = plan.resume[plan.steps.len() - 2];
+    state.set_pc(jump);
+    state.global_instruction_count = 1;
+    assert!(scalar_run::run(&mut state, &module.bytecode, jump as usize));
+    assert_eq!(
+        (state.pc(), state.global_instruction_count),
+        (plan.entry_pc, 8)
+    );
+    assert_eq!(state.get_reg(INDEX).try_as_i64(), Some(1));
+    assert!(
+        state
+            .transient
+            .portable
+            .plans
+            .contains_key(&(plan.function, plan.entry_pc))
+    );
+    state.global_instruction_count += 1;
+    assert!(super::super::run(
+        &mut state,
+        plan.function,
+        &module.bytecode,
+        plan.entry_pc
+    ));
+    assert_eq!(
+        (state.pc(), state.global_instruction_count),
+        (regions[0].exit_pcs[0], 21)
+    );
+    assert_eq!(state.get_reg(SUM).to_bits(), 2.0_f64.sqrt().to_bits());
+    state.transient.leave(false);
+}
+
 #[test]
 fn failed_projected_index_keeps_the_new_handle_and_previous_scalar() {
     let (mut state, plan, fields) = enter(3);
@@ -307,12 +514,130 @@ fn failed_projected_index_keeps_the_new_handle_and_previous_scalar() {
 }
 
 #[test]
+fn sqrt_poll_stops_on_the_first_unpaid_opcode_on_either_side_of_the_root() {
+    use crate::interpreter::dispatch_table::{BudgetStop, POLL_MASK, charge_step};
+    use std::sync::atomic::AtomicBool;
+
+    let (module, regions) = verify(&sqrt_loop());
+    for done in [2usize, 3] {
+        let (mut state, plan, _) = frame(module.clone(), &regions[0], 2);
+        state.transient.admit(&module, 1);
+        assert!(!state.transient.enter(0, &module));
+        state.config.count_instructions = false;
+        state.config.max_instructions = 0;
+        state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+        state.set_reg(SUM, Value::from_f64(9.0));
+        super::super::discover(&mut state, plan.function);
+        // The header has been paid. Put the next poll on SqrtF64 or on
+        // its successor, the typed retirement of its original input.
+        state.global_instruction_count = POLL_MASK + 1 - done as u64;
+        assert!(super::super::run(
+            &mut state,
+            plan.function,
+            &module.bytecode,
+            plan.entry_pc
+        ));
+        assert_eq!(
+            (state.pc(), state.global_instruction_count),
+            (plan.resume[done], POLL_MASK)
+        );
+        assert!(matches!(
+            charge_step(&mut state, 0, None),
+            Some(BudgetStop::Cancel)
+        ));
+        assert_eq!(state.pc(), plan.resume[done]);
+        assert_eq!(
+            state.get_reg(SUM).to_bits(),
+            if done == 2 { 9.0_f64 } else { 3.0_f64 }.to_bits()
+        );
+        assert_eq!(state.get_reg(ITEM).to_bits(), 9.0_f64.to_bits());
+        state.transient.leave(false);
+    }
+}
+
+#[test]
 fn stale_receiver_declines_before_publication() {
     let (mut state, plan, _) = enter(2);
     let before = SLOTS.map(|r| state.get_reg(r).to_bits());
     state.registers.bump_generation(0);
     assert!(run(&mut state, &plan, 100).is_none());
     assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), before);
+}
+
+#[test]
+fn sqrt_preserves_the_charged_backedge_and_does_not_count_a_rejected_root() {
+    let (module, regions) = verify(&sqrt_loop());
+    let (mut state, plan, _) = frame(module.clone(), &regions[0], 2);
+    let id = plan.function;
+    let header = plan.entry_pc;
+    let bytes = module.bytecode.as_slice();
+    let lap = (plan.steps.len() - 1) as u64;
+    state.transient.admit(&module, 1);
+    assert!(!state.transient.enter(0, &module));
+    state.config.count_instructions = false;
+    state.config.max_instructions = lap;
+    state.global_instruction_count = 1;
+    state.set_reg(SUM, Value::from_f64(9.0));
+    super::super::discover(&mut state, id);
+    let enter = |s: &mut InterpreterState, body: &[u8]| super::super::run(s, id, body, header);
+
+    #[cfg(feature = "heap_census")]
+    let counts = |s: &InterpreterState| {
+        let report = s.heap.census();
+        assert_eq!(report.iteration_losses, 0);
+        [
+            "portable_visits",
+            "portable_steps",
+            "portable_branch",
+            "portable_arithmetic",
+            "portable_drop",
+        ]
+        .map(|reason| {
+            report
+                .iteration_probes
+                .iter()
+                .filter(|(p, _)| {
+                    p.caller == id && p.header == header && p.target == id && p.reason == reason
+                })
+                .map(|(_, n)| *n)
+                .sum::<u64>()
+        })
+    };
+
+    let before = SLOTS.map(|r| state.get_reg(r).to_bits());
+    assert!(!enter(&mut state, &bytes.to_owned()));
+    state.config.trace_enabled = true;
+    assert!(!enter(&mut state, bytes));
+    state.config.trace_enabled = false;
+    state.grad_recording = true;
+    assert!(!enter(&mut state, bytes));
+    state.grad_recording = false;
+    assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), before);
+    assert_eq!((state.pc(), state.global_instruction_count), (header, 1));
+    #[cfg(feature = "heap_census")]
+    assert_eq!(counts(&state), [0; 5]);
+
+    // Pay through the closing Jump, leaving the next guard uncharged.
+    assert!(enter(&mut state, bytes));
+    assert_eq!((state.pc(), state.global_instruction_count), (header, lap));
+    assert_eq!(state.get_reg(INDEX).try_as_i64(), Some(1));
+    assert_eq!(state.get_reg(SUM).to_bits(), 11.0_f64.to_bits());
+    #[cfg(feature = "heap_census")]
+    assert_eq!(counts(&state), [1, lap, 2, 3, 1]); // sqrt, add, increment
+
+    // Next guard and move commit. The root and the retirement stay pending.
+    state.config.max_instructions = 0;
+    state.global_instruction_count += 1;
+    state.set_reg(SUM, Value::from_f64(-1.0));
+    assert!(enter(&mut state, bytes));
+    assert_eq!(
+        (state.pc(), state.global_instruction_count),
+        (plan.resume[2], lap + 2)
+    );
+    assert_eq!(state.get_reg(ITEM).to_bits(), (-1.0_f64).to_bits());
+    #[cfg(feature = "heap_census")]
+    assert_eq!(counts(&state), [2, lap + 2, 3, 3, 1]);
+    state.transient.leave(false);
 }
 
 #[test]

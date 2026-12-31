@@ -5,11 +5,12 @@ use crate::{
     copy_plan::{self, CopyNode},
     drop_plan,
     instruction::{
-        BinaryFloatOp, BinaryIntOp, CompareOp, Instruction as I, Opcode, Reg, UnaryIntOp,
+        BinaryFloatOp, BinaryIntOp, CompareOp, Instruction as I, MathSubOpcode, Opcode, Reg,
+        UnaryIntOp,
     },
     jit::verify::{
         MAX_JIT_REGISTERS, MAX_JIT_VIEWS, ScalarSlotKind as K, VerifiedArrayViewParam,
-        VerifiedInstruction, VerifiedOsrLoop, ViewKind,
+        VerifiedInstruction, VerifiedOsrLoop, ViewKind, decode_pure_unary_math_f64,
     },
     module::{ConstId, Constant, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
@@ -100,6 +101,10 @@ pub(super) enum Op {
     },
     UnaryI {
         op: Opcode,
+        dst: Slot,
+        src: Slot,
+    },
+    SqrtF64 {
         dst: Slot,
         src: Slot,
     },
@@ -282,6 +287,7 @@ impl Op {
             | Self::BinaryI { dst, .. }
             | Self::BinaryF { dst, .. }
             | Self::UnaryI { dst, .. }
+            | Self::SqrtF64 { dst, .. }
             | Self::CmpI { dst, .. }
             | Self::Project { dst, .. }
             | Self::ReadProjected { dst, .. }
@@ -413,6 +419,28 @@ impl Op {
                     dst: slot(dst)?,
                     a: slot(a)?,
                     b: slot(b)?,
+                }
+            }
+            I::MathExtended {
+                sub_op,
+                ref operands,
+            } => {
+                let (MathSubOpcode::SqrtF64, dst, src) =
+                    decode_pure_unary_math_f64(sub_op, operands)?
+                else {
+                    return None;
+                };
+                // Exactly two canonical registers and a one-byte payload length.
+                // The bytecode verifier already checked the enclosing graph.
+                if operands.len() != crate::encoding::reg_size(dst) + crate::encoding::reg_size(src)
+                    || item.next_pc.checked_sub(item.pc)? != 3 + operands.len() as u32
+                    || kind(src)? != K::Float
+                {
+                    return None;
+                }
+                Self::SqrtF64 {
+                    dst: slot(dst)?,
+                    src: slot(src)?,
                 }
             }
             I::UnaryI { op, dst, src } => {

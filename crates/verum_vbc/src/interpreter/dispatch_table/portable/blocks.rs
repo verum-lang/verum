@@ -24,7 +24,8 @@ impl Op {
             Self::Mov { src, .. }
             | Self::CloneTyped { src, .. }
             | Self::DropTyped { src, .. }
-            | Self::UnaryI { src, .. } => read(src),
+            | Self::UnaryI { src, .. }
+            | Self::SqrtF64 { src, .. } => read(src),
             Self::Branch { cond, .. } => read(cond),
             Self::BinaryI { a, b, .. }
             | Self::BinaryF { a, b, .. }
@@ -56,6 +57,8 @@ impl Op {
                 | Self::Branch { .. }
                 | Self::JmpCmp { .. }
                 | Self::SetE { .. }
+                // MathExtended accounts for its input coercion exactly once.
+                | Self::SqrtF64 { .. }
         )
     }
 }
@@ -557,6 +560,7 @@ impl Piece<'_> {
                 | Op::Branch { .. }
                 | Op::JmpCmp { .. }
                 | Op::SetE { .. }
+                | Op::SqrtF64 { .. }
                 | Op::Exit => return None,
             };
             if let Some(step) = emit {

@@ -8,7 +8,7 @@ use super::{
     plan::{Op, Plan, Scalar, Slot, fits},
 };
 use crate::{
-    instruction::{Opcode, Reg},
+    instruction::{Opcode, Reg, UnaryFloatOp},
     interpreter::{InterpreterState, RegisterFile, registers::GEN_MAX},
     jit::verify::{MAX_JIT_REGISTERS, ScalarSlotKind as Kind},
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
@@ -379,6 +379,19 @@ impl Window {
                     }
                     Op::UnaryI { op, dst, src } => {
                         self.write(dst, unary_int(op, self.read(src))?);
+                    }
+                    Op::SqrtF64 { dst, src } => {
+                        // Leave NaN payloads and invalid roots to the wire handler.
+                        // Both signs of zero pass. No fallible step follows the
+                        // MathExtended coercion, even for an in-place destination.
+                        let word = self.read(src);
+                        let x = float_arith::direct_operand(word)?;
+                        if x.is_nan() || x < 0.0 {
+                            return None;
+                        }
+                        let input = crate::interpreter::lenient::f64_or_zero(word);
+                        let result = float_arith::unary(UnaryFloatOp::Sqrt, input);
+                        self.write(dst, Value::from_f64(result));
                     }
                     Op::BinaryF { op, dst, a, b } => {
                         self.write(dst, binary_float(op, self.read(a), self.read(b))?);
