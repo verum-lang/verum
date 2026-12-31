@@ -183,6 +183,7 @@ impl VerifiedInstruction {
             || match self.instr {
                 Instruction::GetE { .. }
                 | Instruction::SetE { .. }
+                | Instruction::MemExtended { .. }
                 | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
                 Instruction::GetF { .. } => {
                     !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
@@ -194,6 +195,27 @@ impl VerifiedInstruction {
             return Some(idx);
         }
         self.branch_target.and_then(|(target, _, backedge)| backedge.then_some(target))
+    }
+
+    /// Visits every instruction index at which this instruction may exit to
+    /// Tier 0. `MemExtended::ListFill` can exit at both `idx` (pre-effect /
+    /// error) and `idx + 1` (post-effect view re-validation failure).
+    pub(super) fn for_each_deopt_resume_index(
+        &self,
+        idx: usize,
+        region_len: usize,
+        mut on_resume: impl FnMut(usize),
+    ) {
+        if let Some(primary) = self.deopt_resume_index(idx) {
+            on_resume(primary);
+        }
+        if !self.deopt_to_tier0
+            && matches!(&self.instr, Instruction::MemExtended { sub_op, operands }
+                if super::backend::decode_list_fill(*sub_op, operands).is_some())
+            && idx + 1 < region_len
+        {
+            on_resume(idx + 1);
+        }
     }
 }
 
@@ -269,6 +291,9 @@ pub struct VerifiedScalarRegion {
     pub has_backedge: bool,
     pub has_calls: bool,
     pub has_deopt_ops: bool,
+    /// True iff this region lowers at least one typed non-scalar runtime bridge
+    /// operation (e.g. `MemExtended::ListFill`) via `JitRuntimeContext` (T6963).
+    pub has_runtime_ops: bool,
     /// Best-effort summary slot kinds (used by standalone helpers that do not
     /// pass a PC); live Tier-0 deopt always uses [`Self::slot_kinds_at_pc`].
     pub slot_kinds: List<ScalarSlotKind>,
@@ -886,6 +911,7 @@ pub(super) fn verify_resolved_region(
     let mut pc_to_index: Map<u32, usize> = Map::new();
     let mut has_calls = false;
     let mut has_deopt_ops = false;
+    let mut has_runtime_ops = false;
     // Only an impure, parameterless Unit entry needs a loop before deopt.
     // Before its first reachable backward edge all paths run strictly forward.
     let mut forward_targets = allow_cold_deopt.then(Set::<i64>::new);
@@ -1069,6 +1095,27 @@ pub(super) fn verify_resolved_region(
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
                         detail: format!("MathExtended sub_op=0x{sub_op:02x}").into(),
+                    });
+                }
+            }
+            Instruction::MemExtended { sub_op, operands } => {
+                if has_views
+                    && module.header.version_minor >= crate::format::LIST_FILL_VERSION
+                    && let Some((list_r, val_r, count_r)) =
+                        super::backend::decode_list_fill(*sub_op, operands)
+                {
+                    check_reg(pc, list_r)?;
+                    check_reg(pc, val_r)?;
+                    check_reg(pc, count_r)?;
+                    has_runtime_ops = true;
+                    has_deopt_ops = true;
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("MemExtended sub_op=0x{sub_op:02x}").into(),
                     });
                 }
             }
@@ -1480,6 +1527,55 @@ pub(super) fn verify_resolved_region(
                     ArrayElemKind::Int => ScalarSlotKind::Int,
                 };
                 require_read(pc, &out, *value, expected_val)?;
+            }
+            Instruction::MemExtended { sub_op, operands } => {
+                let Some((list_r, val_r, count_r)) =
+                    super::backend::decode_list_fill(*sub_op, operands)
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("MemExtended sub_op=0x{sub_op:02x}").into(),
+                    });
+                };
+                if idx + 1 >= instructions.len() || instructions[idx + 1].pc != instructions[idx].next_pc {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "ListFill requires an in-region successor PC".into(),
+                    });
+                }
+                let ScalarSlotKind::ArrayView {
+                    view_idx,
+                    source_field: None,
+                    elem,
+                    writable: true,
+                    ..
+                } = out[usize::from(list_r.0)]
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "ListFill requires verified writable List ArrayView in r{}",
+                            list_r.0
+                        )
+                        .into(),
+                    });
+                };
+                if !matches!(
+                    view_params.get(usize::from(view_idx)).map(|vp| vp.kind),
+                    Some(ViewKind::List { .. } | ViewKind::DynamicArray { .. })
+                ) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("ListFill requires List storage for view #{view_idx}")
+                            .into(),
+                    });
+                }
+                require_read(pc, &out, count_r, ScalarSlotKind::Int)?;
+                let expected_val = match elem {
+                    ArrayElemKind::Float => ScalarSlotKind::Float,
+                    ArrayElemKind::Int => ScalarSlotKind::Int,
+                };
+                require_read(pc, &out, val_r, expected_val)?;
             }
             Instruction::GetF {
                 dst,
@@ -2123,6 +2219,7 @@ pub(super) fn verify_resolved_region(
         has_backedge,
         has_calls,
         has_deopt_ops,
+        has_runtime_ops,
         slot_kinds: summary_kinds,
         bytecode_digest: actual_digest,
         bytecode_len: body.len(),
@@ -2614,6 +2711,15 @@ fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
                 on_use(src);
             }
         }
+        Instruction::MemExtended { sub_op, operands } => {
+            if let Some((list_r, val_r, count_r)) =
+                super::backend::decode_list_fill(*sub_op, operands)
+            {
+                on_use(list_r);
+                on_use(val_r);
+                on_use(count_r);
+            }
+        }
         Instruction::BinaryI { a, b, .. }
         | Instruction::BinaryF { a, b, .. }
         | Instruction::CmpI { a, b, .. }
@@ -2822,6 +2928,7 @@ fn osr_chain_spans(
         if let Some((first, last, tail)) = run {
             if clean
                 && !osr.region.has_calls
+                && !osr.region.has_runtime_ops
                 && tail < start
                 && decoded[tail + 1..start].iter().all(|(_, _, op)| {
                     matches!(
@@ -3068,6 +3175,14 @@ fn verify_loop_regions(
             Instruction::MathExtended { sub_op, operands } => {
                 decode_pure_unary_math_f64(*sub_op, operands)
                     .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
+            }
+            Instruction::MemExtended { sub_op, operands } => {
+                module.header.version_minor >= crate::format::LIST_FILL_VERSION
+                    && super::backend::decode_list_fill(*sub_op, operands).is_some_and(
+                        |(list_r, val_r, count_r)| {
+                            reg_ok(list_r) && reg_ok(val_r) && reg_ok(count_r)
+                        },
+                    )
             }
             Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
             Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
@@ -3327,6 +3442,7 @@ fn verify_loop_regions(
         let mut loop_deopt: Vec<bool> = vec![false; body_len];
         let mut has_cold_deopt = false;
         let mut loop_has_calls = false;
+        let mut loop_has_runtime_ops = false;
         let mut written_mask: Vec<bool> = vec![false; n_regs];
         let mut exit_pcs: List<u32> = List::new();
         let mut exit_pc_to_slot: Map<u32, usize> = Map::new();
@@ -3453,6 +3569,11 @@ fn verify_loop_regions(
             let (pc, next_pc, ref instr) = decoded[full_idx];
             if loop_native_callees[rel].is_some() {
                 loop_has_calls = true;
+            }
+            if matches!(instr, Instruction::MemExtended { sub_op, operands }
+                if super::backend::decode_list_fill(*sub_op, operands).is_some())
+            {
+                loop_has_runtime_ops = true;
             }
             if let Some(d) = osr_instr_def(instr) {
                 written_mask[usize::from(d.0)] = true;
@@ -3673,6 +3794,23 @@ fn verify_loop_regions(
                             continue 'interval;
                         }
                     }
+                    Instruction::MemExtended { sub_op, operands } => {
+                        if let Some((list_r, _, count_r)) =
+                            super::backend::decode_list_fill(*sub_op, operands)
+                        {
+                            if usize::from(list_r.0) == reg {
+                                req = Some(OsrEntryKind::Array {
+                                    elem: None,
+                                    writable: true,
+                                });
+                            }
+                            if usize::from(count_r.0) == reg
+                                && !osr_merge_entry_kind(&mut entry_kinds[r], OsrEntryKind::Int)
+                            {
+                                continue 'interval;
+                            }
+                        }
+                    }
                     Instruction::Mov { dst, src }
                     | Instruction::CloneTyped { dst, src, .. } => {
                         if usize::from(src.0) == reg {
@@ -3887,6 +4025,45 @@ fn verify_loop_regions(
                             }
                         }
                     }
+                    Instruction::MemExtended { sub_op, operands } => {
+                        if let Some((list_r, val_r, _)) =
+                            super::backend::decode_list_fill(*sub_op, operands)
+                        {
+                            let arr_r = usize::from(list_r.0);
+                            let val_k = cur[usize::from(val_r.0)];
+                            if let Some(OsrEntryKind::Array { elem, writable }) = entry_kinds[arr_r]
+                            {
+                                let val_elem = match val_k {
+                                    Some(OsrEntryKind::Float) => Some(ArrayElemKind::Float),
+                                    Some(OsrEntryKind::Int) => Some(ArrayElemKind::Int),
+                                    _ => None,
+                                };
+                                if let Some(ve) = val_elem {
+                                    if elem.is_none() {
+                                        entry_kinds[arr_r] = Some(OsrEntryKind::Array {
+                                            elem: Some(ve),
+                                            writable,
+                                        });
+                                        progress = true;
+                                    } else if elem != Some(ve) {
+                                        continue 'interval;
+                                    }
+                                } else if let Some(ae) = elem {
+                                    let vr = usize::from(val_r.0);
+                                    if header_live.contains(vr)
+                                        && entry_kinds[vr].is_none()
+                                        && !written_mask[vr]
+                                    {
+                                        entry_kinds[vr] = Some(match ae {
+                                            ArrayElemKind::Float => OsrEntryKind::Float,
+                                            ArrayElemKind::Int => OsrEntryKind::Int,
+                                        });
+                                        progress = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 for &s in succs[rel].iter().flatten() {
@@ -4020,6 +4197,24 @@ fn verify_loop_regions(
                                 match entry_kinds[usize::from(dst_arr.0)] {
                                     Some(OsrEntryKind::Array { elem, .. }) => elem,
                                     _ => None,
+                                }
+                            }
+                            Instruction::MemExtended { sub_op, operands } => {
+                                if let Some((list_r, val_r, count_r)) =
+                                    super::backend::decode_list_fill(*sub_op, operands)
+                                {
+                                    if usize::from(count_r.0) == u_reg {
+                                        Some(ArrayElemKind::Int)
+                                    } else if usize::from(val_r.0) == u_reg {
+                                        match entry_kinds[usize::from(list_r.0)] {
+                                            Some(OsrEntryKind::Array { elem, .. }) => elem,
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
                                 }
                             }
                             Instruction::Mov { dst: md, src: ms }
@@ -4543,6 +4738,33 @@ fn verify_loop_regions(
                         false
                     }
                 }
+                Instruction::MemExtended { sub_op, operands } => {
+                    if let Some((list_r, val_r, count_r)) =
+                        super::backend::decode_list_fill(*sub_op, operands)
+                        && idx + 1 < region_instrs.len()
+                        && region_instrs[idx + 1].pc == item.next_pc
+                        && req_read(&out, count_r, ScalarSlotKind::Int)
+                        && let ScalarSlotKind::ArrayView {
+                            view_idx,
+                            source_field: None,
+                            elem,
+                            writable: true,
+                            ..
+                        } = out[usize::from(list_r.0)]
+                        && matches!(
+                            view_params.get(usize::from(view_idx)).map(|vp| vp.kind),
+                            Some(ViewKind::List { .. } | ViewKind::DynamicArray { .. })
+                        )
+                    {
+                        let exp = match elem {
+                            ArrayElemKind::Float => ScalarSlotKind::Float,
+                            ArrayElemKind::Int => ScalarSlotKind::Int,
+                        };
+                        req_read(&out, val_r, exp)
+                    } else {
+                        false
+                    }
+                }
                 Instruction::GetF {
                     dst,
                     obj,
@@ -4956,6 +5178,8 @@ fn verify_loop_regions(
         for &(r, kind) in &live_in_scalars {
             seeds[usize::from(r)] = kind;
         }
+        let region_total = region_instrs.len();
+        let mut resume_indices = [0usize; 2];
         for (idx, item) in region_instrs.iter_mut().enumerate() {
             // Use the same guard classification as the backend. GetF of an
             // already checked array view has no scalar unboxing guard.
@@ -4964,39 +5188,45 @@ fn verify_loop_regions(
             if !visited[idx] {
                 continue;
             }
-            let Some(resume) = item.deopt_resume_index(idx) else {
-                continue;
-            };
-            let full_resume_idx = if resume < body_len {
-                start_idx + resume
-            } else {
-                let Some(&fi) = pc_to_full_idx.get(&exit_pcs[resume - body_len]) else {
-                    continue 'interval;
+            let mut resume_len = 0usize;
+            item.for_each_deopt_resume_index(idx, region_total, |r| {
+                if resume_len < resume_indices.len() {
+                    resume_indices[resume_len] = r;
+                    resume_len += 1;
+                }
+            });
+            for &resume in &resume_indices[..resume_len] {
+                let full_resume_idx = if resume < body_len {
+                    start_idx + resume
+                } else {
+                    let Some(&fi) = pc_to_full_idx.get(&exit_pcs[resume - body_len]) else {
+                        continue 'interval;
+                    };
+                    fi
                 };
-                fi
-            };
-            for &wr in &written_regs {
-                let r = usize::from(wr);
-                if !address_taken[r] && !fn_live[full_resume_idx].contains(r) {
-                    // Deadness depends only on the resume PC. Filter this
-                    // row in place even if multiple branches name it. Live
-                    // slots still need the inheritance check on every edge.
-                    states[resume][r] = ScalarSlotKind::Unknown;
-                    continue;
-                }
-                let kind = states[resume][r];
-                if kind == ScalarSlotKind::Dead {
-                    continue 'interval;
-                }
-                if kind == ScalarSlotKind::Unknown || !inherited[idx].contains(r) {
-                    continue;
-                }
-                if !kind.is_live_value() || ScalarSlotKind::join(seeds[r], kind) != kind {
-                    continue 'interval;
-                }
-                if seeds[r] == ScalarSlotKind::Unknown {
-                    seeds[r] = kind;
-                    live_in_scalars.push((wr, kind));
+                for &wr in &written_regs {
+                    let r = usize::from(wr);
+                    if !address_taken[r] && !fn_live[full_resume_idx].contains(r) {
+                        // Deadness depends only on the resume PC. Filter this
+                        // row in place even if multiple branches name it. Live
+                        // slots still need the inheritance check on every edge.
+                        states[resume][r] = ScalarSlotKind::Unknown;
+                        continue;
+                    }
+                    let kind = states[resume][r];
+                    if kind == ScalarSlotKind::Dead {
+                        continue 'interval;
+                    }
+                    if kind == ScalarSlotKind::Unknown || !inherited[idx].contains(r) {
+                        continue;
+                    }
+                    if !kind.is_live_value() || ScalarSlotKind::join(seeds[r], kind) != kind {
+                        continue 'interval;
+                    }
+                    if seeds[r] == ScalarSlotKind::Unknown {
+                        seeds[r] = kind;
+                        live_in_scalars.push((wr, kind));
+                    }
                 }
             }
         }
@@ -5023,6 +5253,7 @@ fn verify_loop_regions(
             has_backedge: true,
             has_calls: loop_has_calls,
             has_deopt_ops: true,
+            has_runtime_ops: loop_has_runtime_ops,
             slot_kinds: summary_kinds,
             bytecode_digest: fact.bytecode_digest,
             bytecode_len: body.len(),

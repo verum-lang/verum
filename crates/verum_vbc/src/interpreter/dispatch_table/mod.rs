@@ -1762,6 +1762,9 @@ fn dispatch_until_return_inner(
                                 crate::jit::LiveJitStep::Skipped
                                 | crate::jit::LiveJitStep::EntryGuard => {}
                                 crate::jit::LiveJitStep::Deopted => continue 'step,
+                                crate::jit::LiveJitStep::RuntimeError { pc, opcode, error } => {
+                                    break 'dispatch (pc as usize, opcode, Err(error));
+                                }
                                 crate::jit::LiveJitStep::ReturnedValue(val) => {
                                     let result = do_return(state, val);
                                     break 'dispatch (
@@ -1909,6 +1912,9 @@ fn dispatch_until_return_inner(
                         timeout_deadline,
                     )? {
                         crate::jit::LiveJitStep::Deopted => continue 'step,
+                        crate::jit::LiveJitStep::RuntimeError { pc, opcode, error } => {
+                            break 'dispatch (pc as usize, opcode, Err(error));
+                        }
                         crate::jit::LiveJitStep::Skipped
                         | crate::jit::LiveJitStep::EntryGuard
                         | crate::jit::LiveJitStep::ReturnedValue(_) => {}

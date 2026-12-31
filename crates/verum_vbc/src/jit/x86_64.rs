@@ -22,14 +22,17 @@
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
-    find_fused_branch_target, has_math_helper_calls, has_x86_cvt_fi_calls,
+    decode_list_fill, find_fused_branch_target, has_math_helper_calls, has_x86_cvt_fi_calls,
     is_float_fast_leaf_eligible, is_fused_cmp_dst_dead, jit_f64_to_i64_ceil, jit_f64_to_i64_floor,
     jit_f64_to_i64_round, jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64,
     signed_div_magic, try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1,
     ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf,
     ArmIntUnOp, DiamondCmp, DiamondValue, EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness,
     X86CallingConv, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED,
-    STATUS_NORMAL_RETURN,
+    STATUS_NORMAL_RETURN, STATUS_RUNTIME_ERROR,
+};
+use super::runtime_bridge::{
+    jit_rt_list_fill, pack_list_fill_meta, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -2490,6 +2493,7 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
     if region.has_calls
         || region.has_backedge
         || region.has_deopt_ops
+        || region.has_runtime_ops
         || !region.view_params.is_empty()
         || region.returns_unit
         || region.param_count > 4
@@ -3781,6 +3785,7 @@ pub fn emit_region_for_abi(
     let can_promote_sysv_fp = abi == X86CallingConv::SysV
         && region.has_backedge
         && !region.has_calls
+        && !region.has_runtime_ops
         && !has_math_helper_calls(region)
         && !has_x86_cvt_fi_calls(region);
     let max_loop_fps = if can_promote_sysv_fp {
@@ -3932,14 +3937,27 @@ pub fn emit_region_for_abi(
             native_offset: asm.byte_pos(),
         });
 
+        let is_runtime_list_fill = !item.deopt_to_tier0
+            && matches!(
+                &item.instr,
+                Instruction::MemExtended { sub_op, operands }
+                    if decode_list_fill(*sub_op, operands).is_some()
+            );
+
         if metered {
-            unpaid_prefix.push(idx - segment);
-            if !item.deopt_to_tier0
-                && (item.branch_target.is_some()
-                    || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV))
-            {
-                retire(&mut asm, idx + 1 - segment);
+            if is_runtime_list_fill {
+                retire(&mut asm, idx - segment);
                 segment = idx + 1;
+                unpaid_prefix.push(0);
+            } else {
+                unpaid_prefix.push(idx - segment);
+                if !item.deopt_to_tier0
+                    && (item.branch_target.is_some()
+                        || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV))
+                {
+                    retire(&mut asm, idx + 1 - segment);
+                    segment = idx + 1;
+                }
             }
         }
 
@@ -4869,6 +4887,114 @@ pub fn emit_region_for_abi(
                     _ => unreachable!("verified MathExtended unary f64"),
                 }
             }
+            Instruction::MemExtended { sub_op, operands } => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                let (list_r, val_r, count_r) =
+                    decode_list_fill(*sub_op, operands).expect("verified MemExtended::ListFill");
+                let ScalarSlotKind::ArrayView {
+                    param_idx: list_param_reg,
+                    ..
+                } = item
+                    .in_slot_kinds
+                    .get(usize::from(list_r.0))
+                    .copied()
+                    .unwrap_or(ScalarSlotKind::Unknown)
+                else {
+                    unreachable!("verified ListFill ArrayView");
+                };
+                let elem_kind = item
+                    .in_slot_kinds
+                    .get(usize::from(val_r.0))
+                    .copied()
+                    .unwrap_or(ScalarSlotKind::Unknown);
+                let packed_meta =
+                    pack_list_fill_meta(list_param_reg, val_r.0, elem_kind, item.pc)
+                        .expect("verified ListFill registers fit u8");
+
+                // 1. Read unboxed `elem_raw` -> R10 and `count_raw` -> R11.
+                if elem_kind == ScalarSlotKind::Float {
+                    if let Some(xw) = cache.find_fp(val_r.0) {
+                        asm.emit_movq_gpr_xmm(R10, xw);
+                    } else {
+                        asm.emit_load_i64(R10, RBX, i32::from(val_r.0) * 8);
+                    }
+                } else {
+                    let rv = cache.read_int(&mut asm, RBX, val_r.0, R10);
+                    if rv != R10 {
+                        asm.emit_mov_rr(R10, rv);
+                    }
+                }
+                let rc = cache.read_int(&mut asm, RBX, count_r.0, R11);
+                if rc != R11 {
+                    asm.emit_mov_rr(R11, rc);
+                }
+
+                if metered {
+                    // Publish live retired count for pre-effect budget verification.
+                    asm.emit_load_i64(RAX, RBP, retired_slot);
+                    asm.emit_store_i64(RAX, 0, R14);
+                }
+
+                // 2. Populate 4-register arguments for SysV AMD64 or Microsoft x64 ABI:
+                //    `jit_rt_list_fill(ctx, packed_meta, elem_raw, count_raw) -> u32`
+                match abi {
+                    X86CallingConv::SysV => {
+                        // 7th JitEntryFn arg (`ctx`) sits at [rbp + 16].
+                        asm.emit_load_i64(RDI, RBP, 16);
+                        asm.emit_mov_i64(RSI, packed_meta as i64);
+                        asm.emit_mov_rr(RDX, R10);
+                        asm.emit_mov_rr(RCX, R11);
+                    }
+                    X86CallingConv::Win64 => {
+                        // 7th JitEntryFn arg (`ctx`) sits at [rbp + 64].
+                        asm.emit_load_i64(RCX, RBP, 64);
+                        asm.emit_mov_i64(RDX, packed_meta as i64);
+                        asm.emit_mov_rr(R8, R10);
+                        asm.emit_mov_rr(R9, R11);
+                    }
+                }
+                emit_helper_call(&mut asm, abi, jit_rt_list_fill as *const () as usize);
+                cache.clear();
+
+                // 3. Branch on 4-outcome bridge status in RAX (zero-extended u32):
+                asm.emit_test_rr(RAX, RAX);
+                let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+
+                asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                deopt_stubs.push(DeoptStub {
+                    patch_off: err_patch,
+                    status: STATUS_RUNTIME_ERROR,
+                    vbc_pc: item.pc,
+                    flush: X86DeoptFlushState::default(),
+                });
+
+                asm.emit_cmp_imm(RAX, BRIDGE_DEOPT_AT_PC as i32);
+                let at_pc_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                deopt_stubs.push(DeoptStub {
+                    patch_off: at_pc_patch,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                    flush: X86DeoptFlushState::default(),
+                });
+
+                if metered {
+                    retire(&mut asm, 1);
+                }
+                let next_pc_patch = asm.emit_jmp_rel32_placeholder();
+                deopt_stubs.push(DeoptStub {
+                    patch_off: next_pc_patch,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.next_pc,
+                    flush: X86DeoptFlushState::default(),
+                });
+
+                let ok_pos = asm.pos();
+                asm.patch_rel32(ok_patch, ok_pos);
+                if metered {
+                    retire(&mut asm, 1);
+                }
+            }
             Instruction::CmpF { op, dst, a, b } => {
                 let xa = cache.read_float(&mut asm, RBX, a.0, 255);
                 let xb = cache.read_float(&mut asm, RBX, b.0, xa);
@@ -5748,7 +5874,9 @@ pub fn emit_region_for_abi(
             asm.emit_store_i64(R11, 0, R13);
         }
         if metered {
-            if stub.status != STATUS_FUEL_EXHAUSTED {
+            if stub.status == STATUS_RUNTIME_ERROR {
+                retire(&mut asm, unpaid_prefix[sidx] + 1);
+            } else if stub.status != STATUS_FUEL_EXHAUSTED {
                 retire(&mut asm, unpaid_prefix[sidx]);
             }
             asm.emit_load_i64(R11, RBP, retired_slot);

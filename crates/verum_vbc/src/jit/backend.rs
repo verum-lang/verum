@@ -13,8 +13,8 @@ use super::verify::{
     VerifiedScalarRegion, ViewKind,
 };
 use crate::instruction::{
-    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, Instruction, MathSubOpcode, UnaryFloatOp,
-    UnaryIntOp,
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, Instruction, MathSubOpcode, MemSubOpcode,
+    Reg, UnaryFloatOp, UnaryIntOp,
 };
 use crate::typed_facts::ValueRep;
 use verum_common::List;
@@ -24,6 +24,25 @@ pub const STATUS_NORMAL_RETURN: u32 = 0;
 pub const STATUS_FUEL_EXHAUSTED: u32 = 1;
 pub const STATUS_DIVISION_BY_ZERO: u32 = 2;
 pub const STATUS_DEOPT_TO_TIER0: u32 = 3;
+/// Runtime bridge call raised a typed `InterpreterError` stored in
+/// `JitRuntimeContext::pending_error` (`handle_dispatch_error` / `try/recover`).
+pub const STATUS_RUNTIME_ERROR: u32 = 4;
+
+/// Decode `MemExtended::ListFill` (0x3C) with exact `[list, val, count]`
+/// register operands, failing closed on trailing bytes or other sub-opcodes.
+pub(crate) fn decode_list_fill(sub_op: u8, operands: &[u8]) -> Option<(Reg, Reg, Reg)> {
+    if sub_op != MemSubOpcode::ListFill.to_byte() {
+        return None;
+    }
+    let mut cursor = 0usize;
+    let list_reg = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+    let val_reg = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+    let count_reg = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+    if cursor != operands.len() {
+        return None;
+    }
+    Some((list_reg, val_reg, count_reg))
+}
 
 /// Supported native baseline JIT CPU architectures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,6 +218,7 @@ pub(crate) fn is_float_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool
     if region.has_calls
         || region.has_backedge
         || region.has_deopt_ops
+        || region.has_runtime_ops
         || !region.view_params.is_empty()
         || region.returns_unit
         || region.param_count > 4
@@ -460,6 +480,17 @@ pub(crate) fn instr_uses_defs(
                 }
             }
         }
+        Instruction::MemExtended { sub_op, operands } => {
+            if let Some((list_r, val_r, count_r)) = decode_list_fill(*sub_op, operands) {
+                on_use(list_r.0);
+                on_use(val_r.0);
+                on_use(count_r.0);
+            } else {
+                for r in 0..reg_count {
+                    on_use(r);
+                }
+            }
+        }
         Instruction::LoadI { dst, .. }
         | Instruction::LoadSmallI { dst, .. }
         | Instruction::LoadF { dst, .. }
@@ -544,12 +575,14 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
         // other scalar the verifier requires Tier 0 to restore. Seed uses at
         // the resume PC so ordinary def/use propagation still kills values
         // overwritten earlier, including across branches and register reuse.
-        if !item.deopt_to_tier0 && let Some(resume) = item.deopt_resume_index(i) {
-            for (r, kind) in region.instructions[resume].in_slot_kinds.iter().enumerate() {
-                if kind.is_live_value() {
-                    uses[resume * words + r / 64] |= 1u64 << (r & 63);
+        if !item.deopt_to_tier0 {
+            item.for_each_deopt_resume_index(i, n, |resume| {
+                for (r, kind) in region.instructions[resume].in_slot_kinds.iter().enumerate() {
+                    if kind.is_live_value() {
+                        uses[resume * words + r / 64] |= 1u64 << (r & 63);
+                    }
                 }
-            }
+            });
         }
         instr_uses_defs(
             item,
@@ -1094,6 +1127,19 @@ pub(crate) fn compute_loop_reg_plan(
                     disqualify_all(&mut int_ok, &mut float_ok);
                 }
             }
+            Instruction::MemExtended { sub_op, operands } => {
+                if let Some((list_r, val_r, count_r)) = decode_list_fill(*sub_op, operands) {
+                    disq!(list_r.0);
+                    use_int!(count_r.0);
+                    match kind_of(val_r.0) {
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(val_r.0),
+                        ScalarSlotKind::Float => use_float!(val_r.0),
+                        _ => disq!(val_r.0),
+                    }
+                } else {
+                    disqualify_all(&mut int_ok, &mut float_ok);
+                }
+            }
             Instruction::Ret { value } => match kind_of(value.0) {
                 ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(value.0),
                 ScalarSlotKind::Float => use_float!(value.0),
@@ -1132,6 +1178,19 @@ pub(crate) fn compute_loop_reg_plan(
             }
         }
         for v in 0..num_views {
+            if region.has_runtime_ops
+                && matches!(
+                    region.view_params[v].kind,
+                    ViewKind::List { .. }
+                        | ViewKind::DynamicArray { .. }
+                        | ViewKind::RecordFieldArray { fixed_len: None, .. }
+                )
+            {
+                // Resizable views can be reallocated or resized in place by a
+                // runtime bridge op (e.g. `MemExtended::ListFill`), so never
+                // hoist their data/len fields into loop-invariant GPRs.
+                continue;
+            }
             if view_data_score[v] >= 8 {
                 let score = view_data_score[v].saturating_mul(2);
                 gpr_cands.push((score, 1, v as u16, LoopGprAlloc::ViewData(v as u8)));
@@ -1207,6 +1266,7 @@ fn instr_is_cache_barrier(item: &VerifiedInstruction, cvt_fi_clears_cache: bool)
             decode_pure_unary_math_f64(*sub_op, operands),
             Some((MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64, _, _))
         ),
+        Instruction::MemExtended { .. } => true,
         _ => false,
     }
 }

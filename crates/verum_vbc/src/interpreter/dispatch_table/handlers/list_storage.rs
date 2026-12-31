@@ -1556,13 +1556,26 @@ pub(super) fn resize(state: &mut InterpreterState) -> InterpreterResult<Dispatch
     Ok(DispatchResult::Continue)
 }
 
+/// Outcome summary returned by [`fill_scalar_values`] so both Tier-0 dispatch
+/// and the T6963 native JIT runtime bridge share one canonical implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListFillOutcome {
+    pub relocated: bool,
+    pub allocated_bytes: u64,
+}
+
 /// Checked bulk fill of an empty Value-slot `List` with `count` copies of a
-/// trivial scalar (`MemSubOpcode::ListFill`, 0x3C, VBC 2.166) (T6610).
+/// trivial scalar (`MemSubOpcode::ListFill`, 0x3C, VBC 2.166) (T6610/T6963).
 ///
-/// Validates list ownership, CBGR write permissions, `len == 0`, Value-slot
-/// width, trivial scalar element, and non-negative bounded count before
-/// writing any memory.
-pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+/// Validates VBC version, list ownership, CBGR write permissions, `len == 0`,
+/// Value-slot width, trivial scalar element, and non-negative bounded count
+/// before writing any memory.
+pub(crate) fn fill_scalar_values(
+    state: &mut InterpreterState,
+    list_val: Value,
+    elem_val: Value,
+    count_val: Value,
+) -> InterpreterResult<ListFillOutcome> {
     if state.module.header.version_minor < crate::format::LIST_FILL_VERSION {
         return Err(InterpreterError::InvalidOperand {
             message: format!(
@@ -1571,15 +1584,7 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
             ),
         });
     }
-    let list_reg = read_reg(state)?;
-    let val_reg = read_reg(state)?;
-    let count_reg = read_reg(state)?;
-    super::super::super::autodiff_record::reject_hessian_store(state, val_reg);
-
-    let list_val = state.get_reg(list_reg);
-    let elem_val = state.get_reg(val_reg);
-    let count_i64 = state
-        .get_reg(count_reg)
+    let count_i64 = count_val
         .try_as_i64()
         .ok_or_else(|| invalid("ListFill count is not Int"))?;
 
@@ -1609,14 +1614,17 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
         return Err(invalid("ListFill requires an empty List"));
     }
     if count == 0 {
-        return Ok(DispatchResult::Continue);
+        return Ok(ListFillOutcome {
+            relocated: false,
+            allocated_bytes: 0,
+        });
     }
 
     let owner = place.value.as_ptr::<heap::ObjectHeader>();
     // SAFETY: Storage::from_owner proved the exact live owner and 3-Value field extent.
     let fields = unsafe { (owner as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-    let data_ptr = if count <= storage.capacity && !storage.data.is_null() {
-        storage.data.cast::<Value>()
+    let (data_ptr, relocated, allocated_bytes) = if count <= storage.capacity && !storage.data.is_null() {
+        (storage.data.cast::<Value>(), false, 0u64)
     } else {
         let managed_owner = state.heap.backing_view(storage.data).owner;
         let managed = managed_owner.is_some();
@@ -1630,6 +1638,7 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
             .heap
             .alloc_array(crate::types::TypeId::UNIT, count)?;
         state.record_allocation();
+        let alloc_bytes = (count as u64).saturating_mul(width as u64);
         if !storage.data.is_null() {
             if bridge && !managed {
                 super::ffi_extended::cbgr_user_deallocate(state, storage.data as i64);
@@ -1668,7 +1677,11 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
             fields.add(1).write_unaligned(Value::from_i64(count as i64));
         }
         // SAFETY: allocation holds `count` Value slots immediately after ObjectHeader.
-        unsafe { (allocation.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE).cast::<Value>() }
+        (
+            unsafe { (allocation.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE).cast::<Value>() },
+            true,
+            alloc_bytes,
+        )
     };
 
     if data_ptr.is_aligned() {
@@ -1682,6 +1695,36 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
     }
     // SAFETY: exact 3-Value list header fields owned exclusively.
     unsafe { fields.write_unaligned(Value::from_i64(count as i64)) };
+    Ok(ListFillOutcome {
+        relocated,
+        allocated_bytes,
+    })
+}
+
+/// Checked bulk fill of an empty Value-slot `List` with `count` copies of a
+/// trivial scalar (`MemSubOpcode::ListFill`, 0x3C, VBC 2.166) (T6610).
+///
+/// Validates list ownership, CBGR write permissions, `len == 0`, Value-slot
+/// width, trivial scalar element, and non-negative bounded count before
+/// writing any memory.
+pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    if state.module.header.version_minor < crate::format::LIST_FILL_VERSION {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "ListFill requires VBC 2.{}",
+                crate::format::LIST_FILL_VERSION
+            ),
+        });
+    }
+    let list_reg = read_reg(state)?;
+    let val_reg = read_reg(state)?;
+    let count_reg = read_reg(state)?;
+    super::super::super::autodiff_record::reject_hessian_store(state, val_reg);
+
+    let list_val = state.get_reg(list_reg);
+    let elem_val = state.get_reg(val_reg);
+    let count_val = state.get_reg(count_reg);
+    let _ = fill_scalar_values(state, list_val, elem_val, count_val)?;
     Ok(DispatchResult::Continue)
 }
 

@@ -25,7 +25,7 @@ use super::JitCompileError;
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
-    encode_aarch64_fmov_imm8, find_fused_branch_target, has_math_helper_calls,
+    decode_list_fill, encode_aarch64_fmov_imm8, find_fused_branch_target, has_math_helper_calls,
     is_float_fast_leaf_eligible, is_fused_cmp_dst_dead, jit_math_exp_f64, jit_math_ln_f64,
     signed_div_magic, try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1,
     ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf,
@@ -33,7 +33,10 @@ use super::backend::{
 };
 pub use super::backend::{
     EmittedCode as EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
-    STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
+    STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, STATUS_RUNTIME_ERROR,
+};
+use super::runtime_bridge::{
+    jit_rt_list_fill, pack_list_fill_meta, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -2360,6 +2363,7 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
     if region.has_calls
         || region.has_backedge
         || region.has_deopt_ops
+        || region.has_runtime_ops
         || !region.view_params.is_empty()
         || region.returns_unit
         || region.param_count > 4
@@ -3113,7 +3117,11 @@ pub(super) fn emit_region(
     // && !has_math_calls) need zero stack frame and zero callee-saved spills.
     let has_views = !region.view_params.is_empty();
     let has_math_calls = has_math_helper_calls(region);
-    let is_leaf = !region.has_calls && !region.has_backedge && !has_views && !has_math_calls;
+    let is_leaf = !region.has_calls
+        && !region.has_backedge
+        && !has_views
+        && !has_math_calls
+        && !region.has_runtime_ops;
     let track_fuel = region.has_backedge;
     let save_x23_x24 = track_fuel || has_views;
     let regs_reg = if is_leaf { X0 } else { X19 };
@@ -3178,6 +3186,13 @@ pub(super) fn emit_region(
     };
     let fp_base_off = frame_off;
     frame_off += (fp_pairs as i32) * 16;
+    let ctx_off = if region.has_runtime_ops {
+        let o = frame_off;
+        frame_off += 16;
+        o
+    } else {
+        0
+    };
     let frame_size: i32 = frame_off;
 
     if !is_leaf {
@@ -3206,7 +3221,12 @@ pub(super) fn emit_region(
             asm.emit_ldr_x(X23, X20, 0); // x23 = *fuel (callee-saved!)
         }
         if has_views {
-            asm.emit_mov_reg(X24, X4); // x24 = views: *const JitArrayView (callee-saved!)
+            asm.emit_mov_reg(X24, X4); // x24 = views: *mut JitArrayView (callee-saved!)
+        }
+        if region.has_runtime_ops {
+            // Preserve 7th ABI parameter (`ctx: *mut JitRuntimeContext` in X6)
+            // before metered code zeros X6 as the step accumulator.
+            asm.emit_str_x(X6, SP, (ctx_off / 8) as u16);
         }
         // Populate loop-pinned view fields and promoted callee-saved registers once.
         for &(view_idx, hw) in &pinned.data_regs[..pinned.data_len] {
@@ -3270,16 +3290,31 @@ pub(super) fn emit_region(
             native_offset: asm.byte_pos()?,
         });
 
+        let is_runtime_list_fill = !item.deopt_to_tier0
+            && matches!(
+                &item.instr,
+                Instruction::MemExtended { sub_op, operands }
+                    if decode_list_fill(*sub_op, operands).is_some()
+            );
+
         if metered {
             // A guard leaves the failing instruction to Tier 0. An actual
             // branch (including an exhausted backedge) retires the branch.
-            unpaid_prefix.push(idx - segment);
-            if !item.deopt_to_tier0
-                && (item.branch_target.is_some()
-                    || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV))
-            {
-                retire(&mut asm, idx + 1 - segment);
+            // Runtime bridge ops flush `idx - segment` inline before calling
+            // into Rust and account for their own +1 step on completion/error.
+            if is_runtime_list_fill {
+                retire(&mut asm, idx - segment);
                 segment = idx + 1;
+                unpaid_prefix.push(0);
+            } else {
+                unpaid_prefix.push(idx - segment);
+                if !item.deopt_to_tier0
+                    && (item.branch_target.is_some()
+                        || matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV))
+                {
+                    retire(&mut asm, idx + 1 - segment);
+                    segment = idx + 1;
+                }
             }
         }
 
@@ -4200,6 +4235,118 @@ pub(super) fn emit_region(
                     _ => unreachable!("verified MathExtended unary f64"),
                 }
             }
+            Instruction::MemExtended { sub_op, operands } => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                let (list_r, val_r, count_r) =
+                    decode_list_fill(*sub_op, operands).expect("verified MemExtended::ListFill");
+                let ScalarSlotKind::ArrayView {
+                    param_idx: list_param_reg,
+                    ..
+                } = item
+                    .in_slot_kinds
+                    .get(usize::from(list_r.0))
+                    .copied()
+                    .unwrap_or(ScalarSlotKind::Unknown)
+                else {
+                    unreachable!("verified ListFill ArrayView");
+                };
+                let elem_kind = item
+                    .in_slot_kinds
+                    .get(usize::from(val_r.0))
+                    .copied()
+                    .unwrap_or(ScalarSlotKind::Unknown);
+                let packed_meta =
+                    pack_list_fill_meta(list_param_reg, val_r.0, elem_kind, item.pc)
+                        .expect("verified ListFill registers fit u8");
+
+                // 1. Read unboxed `elem_raw` -> X10 and `count_raw` -> X11 before populating X0..X3.
+                if elem_kind == ScalarSlotKind::Float {
+                    if let Some(dhw) = cache.find_fp_hw(val_r.0) {
+                        asm.emit_fmov_xd(X10, dhw);
+                    } else if let Some(bits) = cache.known_fp_const_bits(val_r.0) {
+                        asm.emit_mov_i64(X10, bits as i64);
+                    } else {
+                        asm.emit_ldr_x(X10, regs_reg, val_r.0);
+                    }
+                } else {
+                    let rv = cache.read_int(&mut asm, regs_reg, val_r.0, X10);
+                    if rv != X10 {
+                        asm.emit_mov_reg(X10, rv);
+                    }
+                }
+                let rc = cache.read_int(&mut asm, regs_reg, count_r.0, X11);
+                if rc != X11 {
+                    asm.emit_mov_reg(X11, rc);
+                }
+
+                // 2. Load 4-register AAPCS64 arguments (before SP adjustment in metered mode).
+                asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                asm.emit_mov_i64(X1, packed_meta as i64);
+                asm.emit_mov_reg(X2, X10);
+                asm.emit_mov_reg(X3, X11);
+
+                if metered {
+                    // Publish live retired count for pre-effect budget verification.
+                    asm.emit_str_x(X6, X5, 0);
+                    asm.emit_stp_pre(X5, X6, SP, -16);
+                }
+                asm.emit_mov_i64(X12, jit_rt_list_fill as *const () as usize as i64);
+                asm.emit_blr(X12);
+                if metered {
+                    asm.emit_ldp_post(X5, X6, SP, 16);
+                }
+                cache.clear();
+
+                // 3. Branch on 4-outcome bridge status in X0:
+                //    0 = BRIDGE_OK -> retire +1 and continue natively at next_pc
+                //    2 = BRIDGE_ERROR -> STATUS_RUNTIME_ERROR at item.pc (+1)
+                //    3 = BRIDGE_DEOPT_AT_PC -> STATUS_DEOPT_TO_TIER0 at item.pc (+0)
+                //    1 = BRIDGE_DEOPT_NEXT_PC -> STATUS_DEOPT_TO_TIER0 at item.next_pc (+1)
+                asm.emit_cmp_imm(X0, 0);
+                let ok_branch = asm.pos();
+                asm.emit(0);
+
+                asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                let err_branch = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: err_branch,
+                    branch_kind: PatchKind::BCond(COND_EQ),
+                    status: STATUS_RUNTIME_ERROR,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+
+                asm.emit_cmp_imm(X0, BRIDGE_DEOPT_AT_PC);
+                let at_pc_branch = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: at_pc_branch,
+                    branch_kind: PatchKind::BCond(COND_EQ),
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+
+                if metered {
+                    retire(&mut asm, 1);
+                }
+                let next_pc_branch = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: next_pc_branch,
+                    branch_kind: PatchKind::B,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.next_pc,
+                    flush: DeoptFlushState::default(),
+                });
+
+                let ok_pos = asm.pos();
+                asm.patch_branch(ok_branch, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                if metered {
+                    retire(&mut asm, 1);
+                }
+            }
             Instruction::CmpF { op, dst, a, b } => {
                 let eff_op = if cache.known_fp_const_bits(b.0).is_some_and(is_ieee_zero) {
                     let da = cache.read_float_cached(&mut asm, regs_reg, &liveness, idx, a.0, 31);
@@ -5094,7 +5241,9 @@ pub(super) fn emit_region(
             asm.emit_str_x(X23, X20, 0);
         }
         if metered {
-            if stub.status != STATUS_FUEL_EXHAUSTED {
+            if stub.status == STATUS_RUNTIME_ERROR {
+                retire(&mut asm, unpaid_prefix[sidx] + 1);
+            } else if stub.status != STATUS_FUEL_EXHAUSTED {
                 retire(&mut asm, unpaid_prefix[sidx]);
             }
             asm.emit_str_x(X6, X5, 0);
