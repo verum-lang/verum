@@ -1896,7 +1896,7 @@ fn dispatch_until_return_inner(
                     continue 'step;
                 }
                 if baseline_jit
-                    && comparison
+                    && (comparison || opcode_byte == crate::instruction::Opcode::Len as u8)
                     && !state.task_may_suspend
                     && state.call_stack.current_generic_witnesses().is_none()
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)

@@ -307,12 +307,16 @@ pub(super) fn check_direct_call_convention(
     caller: FunctionId,
     callee: FunctionId,
     caller_base: u32,
+    receiver: Option<crate::value::Value>,
     args: crate::instruction::RegRange,
 ) -> bool {
     let Ok(plan) = state.conventions.validate(&state.module, Some(caller), callee) else {
         return false;
     };
     if plan.references != 0 {
+        if receiver.is_some_and(|r| r.projection_id().is_some()) {
+            return false;
+        }
         for k in 0..u16::from(args.count) {
             let arg = state
                 .registers

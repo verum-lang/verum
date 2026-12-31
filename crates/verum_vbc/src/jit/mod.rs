@@ -716,9 +716,7 @@ impl JitCache {
                     return CalleeResolution::Unavailable;
                 }
                 match self.compile_callee(module, callee_id, 1, &mut nested_frames) {
-                    CalleeResolution::Native(nc) if nc.callee_view_count == 0 => {
-                        CalleeResolution::Native(nc)
-                    }
+                    CalleeResolution::Native(nc) => CalleeResolution::Native(nc),
                     _ => CalleeResolution::Unavailable,
                 }
             },
@@ -1051,53 +1049,91 @@ fn box_return_value(raw: i64, entry: &CompiledEntry) -> InterpreterResult<Value>
     }
 }
 
-/// Attempt zero-frame direct native invocation of a verified pure-scalar or
-/// read-only-view callee directly from `calls::enter_body` (T6607).
+/// Attempt zero-frame direct native invocation of a verified scalar or view
+/// callee directly from `calls::enter_body` (`Call`) or `calls::enter_method_body`
+/// (`CallM`) (T6607).
 ///
 /// The caller has already verified unmetered/non-suspending/non-tracing/
-/// convention preconditions and passes `caller_base` and remaining register
-/// capacity `max_reg_room`. Any guard miss or non-`Returned` native exit
-/// leaves `state` unmodified and returns `Ok(false)` for lossless fallback.
+/// convention preconditions and passes `caller_base`, optional method `receiver`,
+/// caller `resume_pc`, and remaining register capacity `max_reg_room`.
+///
+/// - On normal return: completes in zero frames (`Ok(true)`).
+/// - On deopt of a strictly read-only callee: leaves `state` untouched and
+///   returns `Ok(false)` so Tier-0 enters normally from `pc = 0`.
+/// - On deopt of a writable (`&mut` view) callee: lazily materializes the callee
+///   frame at exact `(vbc_pc, regs)` so earlier writes are NEVER replayed, and
+///   returns `Ok(true)` so Tier-0 resumes cleanly at `vbc_pc`.
 #[inline]
 pub(crate) fn try_execute_direct_call(
     state: &mut InterpreterState,
     caller_base: u32,
     func_id: FunctionId,
+    receiver: Option<Value>,
     args: crate::instruction::RegRange,
     dst: Reg,
+    resume_pc: u32,
     max_reg_room: usize,
 ) -> InterpreterResult<bool> {
     let Some(mut cache) = state.take_active_baseline_jit() else {
         return Ok(false);
     };
 
-    let ran = (|| -> Option<(Value, u64)> {
+    let total_args = usize::from(args.count) + usize::from(receiver.is_some());
+    let read_arg = |registers: &crate::interpreter::RegisterFile, idx: usize| -> Value {
+        match receiver {
+            Some(recv) if idx == 0 => recv,
+            Some(_) => registers.get(caller_base, Reg(args.start.0.saturating_add((idx - 1) as u16))),
+            None => registers.get(caller_base, Reg(args.start.0.saturating_add(idx as u16))),
+        }
+    };
+
+    enum DirectOutcome {
+        Fallback,
+        Returned {
+            boxed: Value,
+            consumed: u64,
+        },
+        WritableDeopt {
+            reg_count: u16,
+            vbc_pc: u32,
+            regs: List<i64>,
+            slot_kinds: List<ScalarSlotKind>,
+            active_views: [JitArrayView; MAX_JIT_VIEWS],
+            view_len: usize,
+            consumed: u64,
+        },
+    }
+
+    let outcome = (|| -> DirectOutcome {
         cache.select_metering(false);
-        let entry = cache.get_or_compile(&state.module, func_id)?;
+        let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
+            return DirectOutcome::Fallback;
+        };
         if entry.has_deopt_ops
-            || entry.param_reps().len() != usize::from(args.count)
-            || entry.view_params().iter().any(|vp| vp.writable)
+            || entry.param_reps().len() != total_args
             || !state
                 .call_stack
                 .can_push_frames(1 + usize::from(entry.nested_frames))
             || usize::from(entry.register_count()) > max_reg_room
         {
-            return None;
+            return DirectOutcome::Fallback;
         }
 
         let param_reps = entry.param_reps();
         let view_params = entry.view_params();
+        let has_writable_view = view_params.iter().any(|vp| vp.writable);
         let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
         if !view_params.is_empty()
-            && !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table_at(
+            && !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table_with_receiver(
                 state,
                 caller_base,
+                receiver,
                 args.start.0,
                 view_params,
                 &mut stack_views,
             )
         {
-            return None;
+            return DirectOutcome::Fallback;
         }
         let active_views = &stack_views[..view_params.len()];
         let is_view_param = |p_idx: usize| -> bool {
@@ -1127,12 +1163,16 @@ pub(crate) fn try_execute_direct_call(
                     stack_args[idx] = 0;
                     continue;
                 }
-                let val = state
-                    .registers
-                    .get(caller_base, Reg(args.start.0.saturating_add(idx as u16)));
-                stack_args[idx] = unbox_arg(val, rep)?;
+                let val = read_arg(&state.registers, idx);
+                let Some(raw) = unbox_arg(val, rep) else {
+                    return DirectOutcome::Fallback;
+                };
+                stack_args[idx] = raw;
             }
-            run(&stack_args[..param_reps.len()]).ok()?
+            let Ok(ex) = run(&stack_args[..param_reps.len()]) else {
+                return DirectOutcome::Fallback;
+            };
+            ex
         } else {
             let mut heap_args: List<i64> = List::with_capacity(param_reps.len());
             for (idx, &rep) in param_reps.iter().enumerate() {
@@ -1140,12 +1180,16 @@ pub(crate) fn try_execute_direct_call(
                     heap_args.push(0);
                     continue;
                 }
-                let val = state
-                    .registers
-                    .get(caller_base, Reg(args.start.0.saturating_add(idx as u16)));
-                heap_args.push(unbox_arg(val, rep)?);
+                let val = read_arg(&state.registers, idx);
+                let Some(raw) = unbox_arg(val, rep) else {
+                    return DirectOutcome::Fallback;
+                };
+                heap_args.push(raw);
             }
-            run(heap_args.as_slice()).ok()?
+            let Ok(ex) = run(heap_args.as_slice()) else {
+                return DirectOutcome::Fallback;
+            };
+            ex
         };
 
         match exit {
@@ -1153,25 +1197,111 @@ pub(crate) fn try_execute_direct_call(
                 value,
                 remaining_fuel,
             } => {
-                let boxed = box_return_value(value, entry).ok()?;
-                Some((boxed, DIRECT_FUEL.saturating_sub(remaining_fuel)))
+                let Ok(boxed) = box_return_value(value, entry) else {
+                    return DirectOutcome::Fallback;
+                };
+                DirectOutcome::Returned {
+                    boxed,
+                    consumed: DIRECT_FUEL.saturating_sub(remaining_fuel),
+                }
+            }
+            NativeExit::DeoptToTier0 {
+                vbc_pc,
+                regs,
+                remaining_fuel,
+            } if has_writable_view => DirectOutcome::WritableDeopt {
+                reg_count: entry.register_count(),
+                vbc_pc,
+                regs,
+                slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
+                active_views: stack_views,
+                view_len: view_params.len(),
+                consumed: DIRECT_FUEL.saturating_sub(remaining_fuel),
+            },
+            NativeExit::FuelExhausted { vbc_pc, regs } if has_writable_view => {
+                DirectOutcome::WritableDeopt {
+                    reg_count: entry.register_count(),
+                    vbc_pc,
+                    regs,
+                    slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
+                    active_views: stack_views,
+                    view_len: view_params.len(),
+                    consumed: DIRECT_FUEL,
+                }
+            }
+            NativeExit::DivisionByZero { vbc_pc, regs } if has_writable_view => {
+                DirectOutcome::WritableDeopt {
+                    reg_count: entry.register_count(),
+                    vbc_pc,
+                    regs,
+                    slot_kinds: List::from_iter(entry.slot_kinds_at_pc(vbc_pc).iter().copied()),
+                    active_views: stack_views,
+                    view_len: view_params.len(),
+                    consumed: 0,
+                }
             }
             NativeExit::DeoptToTier0 { .. }
             | NativeExit::FuelExhausted { .. }
-            | NativeExit::DivisionByZero { .. } => None,
+            | NativeExit::DivisionByZero { .. } => DirectOutcome::Fallback,
         }
     })();
 
-    if let Some((boxed, consumed)) = ran {
-        cache.exits.returned = cache.exits.returned.saturating_add(1);
-        state.baseline_jit = Some(cache);
-        state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
-        state.set_reg(dst, boxed);
-        return Ok(true);
+    match outcome {
+        DirectOutcome::Returned { boxed, consumed } => {
+            cache.exits.returned = cache.exits.returned.saturating_add(1);
+            state.baseline_jit = Some(cache);
+            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+            state.set_reg(dst, boxed);
+            Ok(true)
+        }
+        DirectOutcome::WritableDeopt {
+            reg_count,
+            vbc_pc,
+            regs,
+            slot_kinds,
+            active_views,
+            view_len,
+            consumed,
+        } => {
+            // Lazily materialize the callee frame at exact `(vbc_pc, regs)` so any
+            // heap writes performed before the deopt are preserved without replay.
+            let new_base = state.call_stack.push_frame(func_id, reg_count, resume_pc, dst)?;
+            if let Err(new_top) = state.registers.try_push_frame(reg_count) {
+                let _ = state.call_stack.pop_frame();
+                state.baseline_jit = Some(cache);
+                return Err(InterpreterError::StackOverflow {
+                    depth: new_top,
+                    max_depth: new_top,
+                });
+            }
+            for idx in 0..total_args {
+                let val = read_arg(&state.registers, idx);
+                state.registers.set(new_base, Reg(idx as u16), val);
+            }
+            if let Some(frame) = state.call_stack.current_mut() {
+                frame.parameter_convention_checked = true;
+            }
+            state.record_call();
+            let res = materialize_live_regs(
+                state,
+                new_base,
+                reg_count,
+                &regs,
+                slot_kinds.as_slice(),
+                &active_views[..view_len],
+            );
+            state.call_stack.set_pc(vbc_pc);
+            state.global_instruction_count = state.global_instruction_count.saturating_add(consumed);
+            cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
+            state.baseline_jit = Some(cache);
+            res?;
+            Ok(true)
+        }
+        DirectOutcome::Fallback => {
+            state.baseline_jit = Some(cache);
+            Ok(false)
+        }
     }
-
-    state.baseline_jit = Some(cache);
-    Ok(false)
 }
 
 /// Attempt to execute the freshly validated top frame `(func_id, pc == 0)` via

@@ -134,6 +134,8 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
         .call_stack
         .current()
         .expect("dispatch requires a current frame");
+    let func_id = frame.function;
+    let has_jit = state.baseline_jit.is_some();
     let bound = frame.operand_end as usize;
     let code = &bytes[..bound.min(bytes.len())];
     let slots = frame.reg_count;
@@ -147,6 +149,37 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
         let Some(op) = Opcode::from_byte(byte) else {
             break;
         };
+        // Yield straight-line scalar batching right before a verified baseline
+        // JIT OSR loop header so iteration 0 enters native OSR directly instead
+        // of being absorbed by Tier-0 `scalar_run` / `indexed_reads`.
+        if has_jit
+            && completed > 0
+            && matches!(
+                op,
+                Opcode::EqI
+                    | Opcode::NeI
+                    | Opcode::LtI
+                    | Opcode::LeI
+                    | Opcode::GtI
+                    | Opcode::GeI
+                    | Opcode::EqF
+                    | Opcode::NeF
+                    | Opcode::LtF
+                    | Opcode::LeF
+                    | Opcode::GtF
+                    | Opcode::GeF
+                    | Opcode::JmpEq
+                    | Opcode::JmpNe
+                    | Opcode::JmpLt
+                    | Opcode::JmpLe
+                    | Opcode::JmpGt
+                    | Opcode::JmpGe
+                    | Opcode::Len
+            )
+            && state.baseline_jit_may_osr(func_id, cursor as u32)
+        {
+            break;
+        }
         match op {
             Opcode::GetF => {
                 // A short-wire admission hint only. The region decoder still
@@ -359,7 +392,9 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     state.set_pc(cursor as u32);
     state.global_instruction_count += completed - 1;
     if let Some(end) = backedge {
-        loop_region::repeat(state, code, cursor, end);
+        if !(has_jit && state.baseline_jit_may_osr(func_id, cursor as u32)) {
+            loop_region::repeat(state, code, cursor, end);
+        }
     } else if let Some(end) = conditional_end {
         crate::interpreter::transient::conditional_edge(state, end as u32, cursor as u32);
     }

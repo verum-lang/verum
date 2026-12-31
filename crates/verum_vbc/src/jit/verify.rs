@@ -2400,6 +2400,9 @@ fn compute_function_liveness(
                             use_all = true;
                         }
                     }
+                    Instruction::DropRef { src } => {
+                        extra_uses.push(usize::from(src.0));
+                    }
                     _ => {
                         use_all = true;
                     }
@@ -2568,6 +2571,25 @@ fn osr_merge_entry_kind(slot: &mut Option<OsrEntryKind>, req: OsrEntryKind) -> b
             });
             true
         }
+        (
+            Some(OsrEntryKind::Record {
+                type_id: t1,
+                field_count: f1,
+                writable: w1,
+            }),
+            OsrEntryKind::Record {
+                type_id: t2,
+                field_count: f2,
+                writable: w2,
+            },
+        ) if t1 == t2 && f1 == f2 => {
+            *slot = Some(OsrEntryKind::Record {
+                type_id: t1,
+                field_count: f1,
+                writable: w1 || w2,
+            });
+            true
+        }
         _ => false,
     }
 }
@@ -2657,7 +2679,11 @@ fn verify_loop_regions(
                 CalleeResolution::Unavailable
             }
             CalleeResolution::Native(ref nc)
-                if nc.callee_view_count != 0
+                if (usize::from(nc.callee_view_count) > MAX_JIT_VIEWS)
+                    || nc.callee_view_params[..usize::from(nc.callee_view_count)]
+                        .iter()
+                        .flatten()
+                        .any(|vp| vp.writable)
                     || !module
                         .get_function(callee)
                         .is_some_and(|f| permits_native_body(module, f)) =>
@@ -2828,10 +2854,22 @@ fn verify_loop_regions(
                         .all(|k| reg_ok(Reg(args.start.0.saturating_add(k))))
                     && callee_id != func_id
                     && facts.get(callee_id).is_some_and(|cf| {
-                        cf.pure_no_alloc
-                            && cf.param_reps.len() == usize::from(args.count)
+                        cf.param_reps.len() == usize::from(args.count)
                             && is_scalar_rep(cf.return_rep)
-                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                            && ((cf.pure_no_alloc
+                                && cf.param_reps.iter().all(|&r| is_scalar_rep(r)))
+                                || (!allow_returns
+                                    && cf
+                                        .param_ownership
+                                        .iter()
+                                        .any(|&o| o == OwnershipFact::Borrowed)
+                                    && cf.param_reps.iter().all(|&r| {
+                                        is_scalar_rep(r)
+                                            || matches!(
+                                                r,
+                                                ValueRep::TaggedValue | ValueRep::HeapObject(_)
+                                            )
+                                    })))
                     })
             }
             Instruction::Jmp { .. } => true,
@@ -2903,10 +2941,10 @@ fn verify_loop_regions(
             };
             full_targets[idx] = Some(target_idx);
             if target_idx <= idx
-                && matches!(
+                && (matches!(
                     decoded[target_idx].2,
                     Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
-                )
+                ) || (!allow_returns && matches!(decoded[target_idx].2, Instruction::Len { .. })))
             {
                 if span_allowed(target_idx, idx) {
                     backedges.push((target_idx, idx));
@@ -2996,11 +3034,13 @@ fn verify_loop_regions(
     let mut used_mask = List::from_elem(false, n_regs);
 
     'interval: for (start_idx, end_idx) in intervals {
-        // Header must be a comparison/loop-guard opcode matching our O(1) OSR hook.
-        if !matches!(
+        // Header must be a comparison/loop-guard opcode (or `Len` for native OSR)
+        // matching our O(1) OSR hook.
+        if !(matches!(
             decoded[start_idx].2,
             Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
-        ) {
+        ) || (!allow_returns && matches!(decoded[start_idx].2, Instruction::Len { .. })))
+        {
             continue 'interval;
         }
         // Single-entry check: no instruction outside [start_idx..=end_idx] may
@@ -3129,17 +3169,29 @@ fn verify_loop_regions(
                     {
                         false
                     } else if let Some(cf) = facts.get(callee_id)
-                        && cf.pure_no_alloc
                         && cf.param_reps.len() == usize::from(args.count)
                         && is_scalar_rep(cf.return_rep)
-                        && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                        && ((cf.pure_no_alloc
+                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r)))
+                            || (!allow_returns
+                                && cf
+                                    .param_ownership
+                                    .iter()
+                                    .any(|&o| o == OwnershipFact::Borrowed)))
                     {
                         match safe_resolve(callee_id) {
-                            CalleeResolution::ConstGetter { bits, .. } if args.count == 0 => {
+                            CalleeResolution::ConstGetter { bits, .. }
+                                if args.count == 0 && cf.pure_no_alloc =>
+                            {
                                 loop_consts[rel] = Some(bits);
                                 true
                             }
-                            CalleeResolution::Native(nc) if nc.callee_view_count == 0 => {
+                            CalleeResolution::Native(nc)
+                                if (nc.callee_view_count == 0 && cf.pure_no_alloc)
+                                    || (!allow_returns
+                                        && nc.callee_view_count > 0
+                                        && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
+                            {
                                 loop_native_callees[rel] = Some(nc);
                                 true
                             }
@@ -3391,9 +3443,50 @@ fn verify_loop_regions(
                         ..
                     } => {
                         if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
+                            let nc_opt = loop_native_callees[rel];
                             for k in 0..u16::from(args.count) {
-                                if usize::from(args.start.0.saturating_add(k)) == reg
-                                    && let Some(&rep) = cf.param_reps.get(usize::from(k))
+                                if usize::from(args.start.0.saturating_add(k)) != reg {
+                                    continue;
+                                }
+                                if let Some(nc) = nc_opt
+                                    && nc.callee_view_count > 0
+                                    && let Some(cvp) = nc.callee_view_params
+                                        [..usize::from(nc.callee_view_count)]
+                                        .iter()
+                                        .flatten()
+                                        .find(|vp| {
+                                            !matches!(vp.kind, ViewKind::RecordFieldArray { .. })
+                                                && vp.param_idx == k
+                                        })
+                                        .copied()
+                                {
+                                    let view_ek = match cvp.kind {
+                                        ViewKind::Record {
+                                            type_id,
+                                            field_count,
+                                        } => Some(OsrEntryKind::Record {
+                                            type_id,
+                                            field_count,
+                                            writable: false,
+                                        }),
+                                        ViewKind::List { elem }
+                                        | ViewKind::FixedArray { elem, .. }
+                                        | ViewKind::DynamicArray { elem } => {
+                                            Some(OsrEntryKind::Array {
+                                                elem: Some(elem),
+                                                writable: false,
+                                            })
+                                        }
+                                        ViewKind::RecordFieldArray { .. } => None,
+                                    };
+                                    if let Some(ek) = view_ek
+                                        && !osr_merge_entry_kind(&mut entry_kinds[r], ek)
+                                    {
+                                        continue 'interval;
+                                    }
+                                    continue;
+                                }
+                                if let Some(&rep) = cf.param_reps.get(usize::from(k))
                                     && let Some(ek) = rep_to_osr_entry_kind(rep)
                                     && !osr_merge_entry_kind(&mut entry_kinds[r], ek)
                                 {
@@ -4008,6 +4101,8 @@ fn verify_loop_regions(
         let mut wl = vec![0usize];
         let pinned_views: List<u16> = view_params.iter().map(|vp| vp.param_idx).collect();
         let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = vec![None; total_region_len];
+        let mut call_view_maps: Vec<Option<([u8; MAX_JIT_VIEWS], u8)>> =
+            vec![None; total_region_len];
 
         let mut verify_ok = true;
         while let Some(idx) = wl.pop() {
@@ -4415,19 +4510,196 @@ fn verify_loop_regions(
                             false
                         }
                     } else if let Some(nc) = item.native_callee
-                        && nc.callee_view_count == 0
                         && let Some(cf) = facts.get(FunctionId(*callee_raw))
                         && cf.param_reps.len() == usize::from(args.count)
                     {
-                        let args_ok = (0..u16::from(args.count)).all(|k| {
-                            let arg_reg = Reg(args.start.0.saturating_add(k));
-                            req_read(&out, arg_reg, rep_to_slot_kind(cf.param_reps[usize::from(k)]))
-                        });
-                        if args_ok {
-                            out[usize::from(dst.0)] = nc.callee_return_kind;
-                            true
+                        let cv_count = usize::from(nc.callee_view_count);
+                        if cv_count == 0 {
+                            let args_ok = (0..u16::from(args.count)).all(|k| {
+                                let arg_reg = Reg(args.start.0.saturating_add(k));
+                                req_read(
+                                    &out,
+                                    arg_reg,
+                                    rep_to_slot_kind(cf.param_reps[usize::from(k)]),
+                                )
+                            });
+                            if args_ok {
+                                out[usize::from(dst.0)] = nc.callee_return_kind;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
+                            let mut map = [0u8; MAX_JIT_VIEWS];
+                            let mut mapped = [false; MAX_JIT_VIEWS];
+                            let mut ok = true;
+                            for k in 0..u16::from(args.count) {
+                                let arg_reg = Reg(args.start.0.saturating_add(k));
+                                let rep = cf.param_reps[usize::from(k)];
+                                let direct_cv = nc.callee_view_params[..cv_count]
+                                    .iter()
+                                    .flatten()
+                                    .find(|vp| {
+                                        !matches!(vp.kind, ViewKind::RecordFieldArray { .. })
+                                            && vp.param_idx == k
+                                    })
+                                    .copied();
+                                let Some(cvp) = direct_cv else {
+                                    if !is_scalar_rep(rep)
+                                        || !req_read(&out, arg_reg, rep_to_slot_kind(rep))
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let cv_slot = usize::from(cvp.view_idx);
+                                if cvp.writable || cv_slot >= cv_count {
+                                    ok = false;
+                                    break;
+                                }
+                                let caller_slot_kind = out[usize::from(arg_reg.0)];
+                                let matched_v = match (cvp.kind, caller_slot_kind) {
+                                    (
+                                        ViewKind::Record {
+                                            type_id,
+                                            field_count,
+                                        },
+                                        ScalarSlotKind::RecordView {
+                                            view_idx: caller_v,
+                                            type_id: c_tid,
+                                            field_count: c_fc,
+                                            ..
+                                        },
+                                    ) if c_tid == type_id && c_fc == field_count => Some(caller_v),
+                                    (
+                                        ViewKind::List { elem },
+                                        ScalarSlotKind::ArrayView {
+                                            view_idx: caller_v,
+                                            elem: c_elem,
+                                            ..
+                                        },
+                                    ) if c_elem == elem
+                                        && matches!(
+                                            view_params
+                                                .get(usize::from(caller_v))
+                                                .map(|vp| vp.kind),
+                                            Some(
+                                                ViewKind::List { .. }
+                                                    | ViewKind::RecordFieldArray {
+                                                        fixed_len: None,
+                                                        ..
+                                                    }
+                                            )
+                                        ) =>
+                                    {
+                                        Some(caller_v)
+                                    }
+                                    (
+                                        ViewKind::FixedArray { elem, length },
+                                        ScalarSlotKind::ArrayView {
+                                            view_idx: caller_v,
+                                            elem: c_elem,
+                                            ..
+                                        },
+                                    ) if c_elem == elem
+                                        && matches!(
+                                            view_params
+                                                .get(usize::from(caller_v))
+                                                .map(|vp| vp.kind),
+                                            Some(ViewKind::FixedArray { length: cl, .. })
+                                                | Some(ViewKind::RecordFieldArray {
+                                                    fixed_len: Some(cl),
+                                                    ..
+                                                }) if cl == length
+                                        ) =>
+                                    {
+                                        Some(caller_v)
+                                    }
+                                    _ => None,
+                                };
+                                let Some(caller_v) = matched_v else {
+                                    ok = false;
+                                    break;
+                                };
+                                map[cv_slot] = caller_v;
+                                mapped[cv_slot] = true;
+                            }
+                            if ok {
+                                // Map or auto-derive child `RecordFieldArray` views needed by callee.
+                                for cv in 0..cv_count {
+                                    if mapped[cv] {
+                                        continue;
+                                    }
+                                    let Some(cvp) = nc.callee_view_params[cv] else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let ViewKind::RecordFieldArray {
+                                        owner_view_idx,
+                                        field_idx,
+                                        elem,
+                                        fixed_len,
+                                    } = cvp.kind
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let parent_cv = usize::from(owner_view_idx);
+                                    if cvp.writable || parent_cv >= cv || !mapped[parent_cv] {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let caller_owner_v = map[parent_cv];
+                                    let Some(caller_parent) =
+                                        view_params.get(usize::from(caller_owner_v)).copied()
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if !matches!(caller_parent.kind, ViewKind::Record { .. }) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let desired_kind = ViewKind::RecordFieldArray {
+                                        owner_view_idx: caller_owner_v,
+                                        field_idx,
+                                        elem,
+                                        fixed_len,
+                                    };
+                                    let derived_v = if let Some(existing) = view_params
+                                        .iter()
+                                        .find(|vp| vp.kind == desired_kind && !vp.writable)
+                                    {
+                                        existing.view_idx
+                                    } else if view_params.len() < MAX_JIT_VIEWS {
+                                        let next_idx = view_params.len() as u8;
+                                        view_params.push(VerifiedArrayViewParam {
+                                            param_idx: caller_parent.param_idx,
+                                            view_idx: next_idx,
+                                            kind: desired_kind,
+                                            writable: false,
+                                        });
+                                        next_idx
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    map[cv] = derived_v;
+                                    mapped[cv] = true;
+                                }
+                            }
+                            if ok
+                                && mapped[..cv_count].iter().all(|&m| m)
+                                && call_view_maps[idx]
+                                    .is_none_or(|prev| prev == (map, cv_count as u8))
+                            {
+                                call_view_maps[idx] = Some((map, cv_count as u8));
+                                out[usize::from(dst.0)] = nc.callee_return_kind;
+                                true
+                            } else {
+                                false
+                            }
                         }
                     } else {
                         false
@@ -4588,6 +4860,7 @@ fn verify_loop_regions(
         let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
         for (idx, item) in region_instrs.iter_mut().enumerate() {
             item.resolved_field_kind = resolved_field_kinds[idx];
+            item.call_view_map = call_view_maps[idx];
             if visited[idx] {
                 for r in 0..n_regs {
                     summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);

@@ -694,6 +694,7 @@ fn try_direct_native_call(
         caller_fn,
         body.target,
         caller_base,
+        None,
         body.args,
     ) {
         return Ok(false);
@@ -703,8 +704,86 @@ fn try_direct_native_call(
         state,
         caller_base,
         body.target,
+        None,
         body.args,
         body.dst,
+        body.resume,
+        max_reg_room,
+    )
+}
+
+#[inline]
+fn try_direct_native_method_call(
+    state: &mut InterpreterState,
+    target: FunctionId,
+    dst: Reg,
+    args: RegRange,
+    receiver: Maybe<Value>,
+) -> InterpreterResult<bool> {
+    use crate::interpreter::env_flags::{self, Flag};
+
+    if state.baseline_jit.is_none()
+        || state.task_may_suspend
+        || state.config.max_instructions != 0
+        || state.config.timeout_ms != 0
+        || state.config.cancel_flag.is_some()
+        || state.config.count_instructions
+        || state.grad_recording
+        || state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+        || state.pending_deref_receiver.is_some()
+        || state.pending_call_witness.is_some()
+        || state.method_profile.is_some()
+        || env_flags::dispatch_trace_mask() != 0
+        || env_flags::is_set(Flag::TrapSelfref)
+        || env_flags::is_set(Flag::TraceCalls)
+    {
+        return Ok(false);
+    }
+    let depth = state.call_stack.depth();
+    if state.transient.local_lists.check_direct_frame(depth)
+        || !state
+            .transient
+            .local_lists
+            .permits_direct_return(depth, None)
+    {
+        return Ok(false);
+    }
+    let Some(caller) = state.call_stack.current() else {
+        return Ok(false);
+    };
+    if !caller.parameter_convention_checked
+        || caller.operand_end != u32::MAX
+        || dst.0 >= caller.reg_count
+        || (args.count != 0
+            && u32::from(args.start.0) + u32::from(args.count) > u32::from(caller.reg_count))
+    {
+        return Ok(false);
+    }
+    let caller_base = caller.reg_base;
+    let caller_fn = caller.function;
+    let resume_pc = state.pc();
+    let recv_opt: Option<Value> = receiver.into();
+    if !super::super::conventions::check_direct_call_convention(
+        state,
+        caller_fn,
+        target,
+        caller_base,
+        recv_opt,
+        args,
+    ) {
+        return Ok(false);
+    }
+    let max_reg_room = crate::interpreter::registers::MAX_SIZE.saturating_sub(state.registers.top());
+    crate::jit::try_execute_direct_call(
+        state,
+        caller_base,
+        target,
+        recv_opt,
+        args,
+        dst,
+        resume_pc,
         max_reg_room,
     )
 }
@@ -773,6 +852,9 @@ pub(super) fn enter_method_body(
     receiver: Maybe<Value>,
     witnesses: Maybe<WitnessTable>,
 ) -> InterpreterResult<DispatchResult> {
+    if witnesses.is_none() && try_direct_native_method_call(state, target, dst, args, receiver)? {
+        return Ok(DispatchResult::Continue);
+    }
     let caller = state.reg_base();
     let callee = state.call_stack.push_frame(target, registers, state.pc(), dst)?;
     if state.grad_recording

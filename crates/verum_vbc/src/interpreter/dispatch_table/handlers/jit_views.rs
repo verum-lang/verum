@@ -245,6 +245,7 @@ pub(crate) fn resolve_live_view_table(
 
 /// Same as [`resolve_live_view_table`], reading direct view arguments starting
 /// at `Reg(param_offset + vp.param_idx)` in the caller's register window (T6607).
+#[allow(dead_code)]
 pub(crate) fn resolve_live_view_table_at(
     state: &InterpreterState,
     reg_base: u32,
@@ -252,6 +253,31 @@ pub(crate) fn resolve_live_view_table_at(
     view_params: &[VerifiedArrayViewParam],
     out_views: &mut [JitArrayView],
 ) -> bool {
+    resolve_live_view_table_with_receiver(state, reg_base, None, param_offset, view_params, out_views)
+}
+
+/// Resolve verified view parameters for either a direct `Call` (`receiver: None`,
+/// reading `Reg(param_offset + vp.param_idx)`) or a `CallM` method call
+/// (`receiver: Some(recv)` at `param_idx == 0`, followed by `Reg(param_offset + vp.param_idx - 1)`).
+pub(crate) fn resolve_live_view_table_with_receiver(
+    state: &InterpreterState,
+    reg_base: u32,
+    receiver: Option<Value>,
+    param_offset: u16,
+    view_params: &[VerifiedArrayViewParam],
+    out_views: &mut [JitArrayView],
+) -> bool {
+    let read_param = |param_idx: u16| -> Value {
+        match receiver {
+            Some(recv) if param_idx == 0 => recv,
+            Some(_) => state
+                .registers
+                .get(reg_base, Reg(param_offset.saturating_add(param_idx - 1))),
+            None => state
+                .registers
+                .get(reg_base, Reg(param_offset.saturating_add(param_idx))),
+        }
+    };
     for vp in view_params {
         let slot = usize::from(vp.view_idx);
         if slot >= out_views.len() {
@@ -259,30 +285,22 @@ pub(crate) fn resolve_live_view_table_at(
         }
         let resolved = match vp.kind {
             ViewKind::List { .. } => {
-                let val = state
-                    .registers
-                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
+                let val = read_param(vp.param_idx);
                 list_storage::resolve_live_list_view(state, val, vp.writable)
             }
             ViewKind::FixedArray { length, .. } => {
-                let val = state
-                    .registers
-                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
+                let val = read_param(vp.param_idx);
                 resolve_live_fixed_array_view(state, val, length, vp.writable)
             }
             ViewKind::DynamicArray { .. } => {
-                let val = state
-                    .registers
-                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
+                let val = read_param(vp.param_idx);
                 resolve_live_dynamic_array_view(state, val, vp.writable)
             }
             ViewKind::Record {
                 type_id,
                 field_count,
             } => {
-                let val = state
-                    .registers
-                    .get(reg_base, Reg(param_offset.saturating_add(vp.param_idx)));
+                let val = read_param(vp.param_idx);
                 resolve_live_record_view(state, val, type_id, field_count, vp.writable)
             }
             ViewKind::RecordFieldArray {
