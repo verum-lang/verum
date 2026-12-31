@@ -2,25 +2,21 @@
 //! entire wire, including earlier slot lifetimes, back edges and handlers.
 //! No inference from the declared parameter or result type alone.
 use super::{
-    Body, FunctionId, I, InterpreterState, ListPlan, Maybe, Reg, TypeRef, VbcModule,
-    decode_instruction, direct_calls,
+    Body, FunctionId, I, InterpreterState, ListPlan, Maybe, ReaderGuard, Reg, TypeRef, VbcModule,
+    call_guard, decode_instruction,
 };
 use crate::types::{CbgrTier, Mutability};
 
 pub(super) struct Reader {
     pub(super) argument: Reg,
     pub(super) after_cleanup: Maybe<u32>,
-    caller_sites: [u16; 48],
+    caller: FunctionId,
+    guard: ReaderGuard,
 }
 
 impl Reader {
     pub(super) fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
-        // The outer handoff itself must still have been observed.
-        self.caller_sites
-            .iter()
-            .copied()
-            .take_while(|pc| *pc != 0)
-            .all(|pc| direct_calls::Sites::reads_only_arguments(state, caller, pc))
+        self.caller == caller && self.guard.permitted(state)
     }
 }
 
@@ -43,6 +39,7 @@ pub(in crate::interpreter::transient::consumer) fn calls<const N: usize>(body: &
 
 pub(super) fn prove(
     module: &VbcModule,
+    caller: FunctionId,
     body: &Body<'_>,
     root: Reg,
     after_push: u32,
@@ -117,6 +114,7 @@ pub(super) fn prove(
     let I::Mov { src, dst: argument } = decode_instruction(body.wire, &mut pc).ok()? else {
         return None;
     };
+    let handoff = (pc + 1).try_into().ok()?;
     let I::Call { dst, args, func_id } = decode_instruction(body.wire, &mut pc).ok()? else {
         return None;
     };
@@ -192,7 +190,8 @@ pub(super) fn prove(
         borrowed: Some(Box::new(Reader {
             argument,
             after_cleanup: body.terminal_cleanup(root),
-            caller_sites: calls(body, true)?,
+            caller,
+            guard: call_guard(module, caller, body, &calls::<48>(body, true)?, Some(handoff))?,
         })),
     })
 }

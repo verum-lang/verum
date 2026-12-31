@@ -158,7 +158,7 @@ fn unary_math_reads_only_the_projected_element() {
 }
 
 #[test]
-fn unary_math_has_bounded_operands_only_in_the_record_vocabulary() {
+fn unary_math_has_bounded_operands_only_in_the_aggregate_vocabularies() {
     use crate::instruction::MathSubOpcode;
     use crate::iteration_step::flow::{Step, Vocabulary};
 
@@ -170,11 +170,19 @@ fn unary_math_has_bounded_operands_only_in_the_record_vocabulary() {
         Step::decode(0, 3 + bytes.len(), &op, u16::MAX, kind)
     };
     let bytes = [0x80, 128, 0xbf, 0xff];
-    let step = decode(Vocabulary::Record, &bytes).unwrap();
-    assert_eq!(step.writes, Some(Reg(128)));
-    assert!(step.reads_explicitly(Reg(Reg::MAX)));
-    assert!(decode(Vocabulary::Record, &[0xc0, 0, 3]).is_none());
-    assert!(decode(Vocabulary::Record, &[4, 0xc0, 0]).is_none());
+    for kind in [
+        Vocabulary::Record,
+        Vocabulary::RecordCaller,
+        Vocabulary::ArrayOwner,
+    ] {
+        let step = decode(kind, &bytes).unwrap();
+        assert_eq!(step.writes, Some(Reg(128)));
+        assert!(step.reads_explicitly(Reg(Reg::MAX)));
+        assert!(decode(kind, &[0xc0, 0, 3]).is_none());
+        assert!(decode(kind, &[4, 0xc0, 0]).is_none());
+        assert!(decode(kind, &[0x80, 4, 3]).is_none());
+        assert!(decode(kind, &[4, 3, 0]).is_none());
+    }
     for kind in [
         Vocabulary::Ordinary,
         Vocabulary::Views,

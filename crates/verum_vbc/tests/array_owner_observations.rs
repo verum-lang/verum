@@ -2397,6 +2397,7 @@ enum BorrowUse {
     IncomingSlot,
     NestedArray,
     ColdHelper { intercepted: bool },
+    CallerMath { alias: bool, intercepted: bool },
     CalleeAlias,
     CallerAlias,
     Handler,
@@ -2474,6 +2475,30 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
             value: Reg(8),
         },
     ]);
+    if let BorrowUse::CallerMath { alias, .. } = usage {
+        // Execute the exact unary operation. Also inspect a skipped
+        // alternate and a direct site which cannot populate the cache.
+        ops.extend([
+            I::LoadF {
+                dst: Reg(10),
+                value: 3.0,
+            },
+            I::MathExtended {
+                sub_op: verum_vbc::instruction::MathSubOpcode::LogF64 as u8,
+                operands: vec![10, 10],
+            },
+            I::Jmp { offset: 3 },
+            I::MathExtended {
+                sub_op: verum_vbc::instruction::MathSubOpcode::LogF64 as u8,
+                operands: vec![10, if alias { 5 } else { 10 }],
+            },
+            I::Call {
+                dst: Reg(10),
+                func_id: 2,
+                args: RegRange::new(Reg(8), 1),
+            },
+        ]);
+    }
     if matches!(usage, BorrowUse::Handler | BorrowUse::Rethrow) {
         // Handler reads the call temporary via Mov. Rethrow exits without
         // reading that register. Normal execution is identical in both.
@@ -2722,7 +2747,7 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
     encode_instructions_with_fixup(&read, &mut module.bytecode);
     reader.bytecode_length = module.bytecode.len() as u32 - reader.bytecode_offset;
     module.add_function(reader);
-    if let BorrowUse::ColdHelper { intercepted } = usage {
+    if let BorrowUse::ColdHelper { intercepted } | BorrowUse::CallerMath { intercepted, .. } = usage {
         let name = if intercepted {
             "foreign.Char.make_ascii_uppercase"
         } else {
@@ -2862,6 +2887,63 @@ fn a_read_only_call_allows_retirement_at_the_next_constructor_and_exit() {
                 if index != 0 && !cold {
                     assert_eq!(heap.allocated(), live);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn returning_an_array_across_scalar_math_still_requires_exclusive_operands() {
+    use verum_vbc::instruction::MathSubOpcode::{LogF64, SinF64};
+    for (case, op, kept) in [
+        (ReturnedArray::ViaLocal, LogF64, 0),
+        (ReturnedArray::CallerAlias, LogF64, 6),
+        (ReturnedArray::ViaLocal, SinF64, 6),
+    ] {
+        let prefix = [
+            I::LoadF {
+                dst: Reg(7),
+                value: 3.0,
+            },
+            I::MathExtended {
+                sub_op: op as u8,
+                operands: vec![8, 7],
+            },
+        ];
+        for mut vm in module_machines(returned_module(case, &prefix, &[]))
+            .into_iter()
+            .skip(1)
+        {
+            for _ in 0..2 {
+                let before = vm.state.heap.object_count();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                assert_eq!(
+                    vm.state.heap.object_count(),
+                    before + kept,
+                    "{case:?} {op:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_array_guards_separate_math_operands_and_unvisited_call_sites() {
+    // Neither an unreachable read of the binding nor an opaque helper
+    // has a confinement proof. A cold positional helper needs no history.
+    for (alias, intercepted) in [(false, false), (true, false), (false, true)] {
+        let usage = BorrowUse::CallerMath { alias, intercepted };
+        for mut vm in borrowed_loop(usage).into_iter().skip(1) {
+            for cold in [true, false, false] {
+                let before = vm.state.heap.object_count();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+                // The first actual handoff still requires its own witness.
+                let kept = if alias || intercepted {
+                    6
+                } else {
+                    2 * usize::from(cold)
+                };
+                assert_eq!(vm.state.heap.object_count(), before + kept, "{usage:?}");
             }
         }
     }

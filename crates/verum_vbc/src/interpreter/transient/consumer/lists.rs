@@ -7,7 +7,7 @@ use super::{
     receiver_cleanup,
     record_readers::{ReaderGuard, RecordReaders, positional_target},
 };
-use crate::interpreter::{InterpreterState, dispatch_table::handlers::direct_calls};
+use crate::interpreter::InterpreterState;
 pub(super) mod borrowed;
 mod returns;
 pub(in crate::interpreter) use returns::ReturnPlan;
@@ -19,6 +19,13 @@ pub(in crate::interpreter) struct ListPlan {
     borrowed: Maybe<Box<borrowed::Reader>>,
 }
 
+// A caller may hold a local array, an outstanding loan and an array
+// returned into a second binding. Use identical operand and CFG boundaries
+// for those proofs, even on cold paths outside the individual lifetimes.
+fn owner_body<'a>(module: &'a VbcModule, f: &super::Function) -> Maybe<Body<'a>> {
+    Body::read_with(module, f, super::Vocabulary::ArrayOwner, None)
+}
+
 // An OSR loop can execute a nested Call without ever visiting its table
 // handler. Use the same positional ABI proof as a record reader. Unresolved
 // routes still require an observed selection at the exact operand PC.
@@ -27,8 +34,8 @@ fn private_calls(module: &VbcModule, function: FunctionId, body: &Body<'_>) -> M
     call_guard(module, function, body, &sites, None)
 }
 
-// The handoff PC, when supplied, is the actual call returning an owned
-// array. It must occur in the selected history and retain its runtime check.
+// The handoff PC, when supplied, is the call borrowing the binding or
+// returning the owned array. It always retains its runtime check.
 fn call_guard(
     module: &VbcModule,
     function: FunctionId,
@@ -86,10 +93,10 @@ impl ListPlan {
         after_push: u32,
     ) -> Maybe<Self> {
         let f = module.get_function(function)?;
-        let body = Body::read(module, f)?;
+        let body = owner_body(module, f)?;
         let start = body.index(after_push as usize)?;
         Self::frame_local(module, function, &body, root, start, after_push)
-            .or_else(|| borrowed::prove(module, &body, root, after_push))
+            .or_else(|| borrowed::prove(module, function, &body, root, after_push))
     }
 
     fn frame_local(

@@ -35,6 +35,7 @@ pub(crate) enum Prefix {
 pub(crate) enum Vocabulary {
     Ordinary,
     RecordCaller,
+    ArrayOwner,
     Record,
     Views,
     Detached,
@@ -128,11 +129,13 @@ impl Step {
             I::MathExtended {
                 sub_op,
                 ref operands,
-            } if matches!(vocabulary, Vocabulary::Record | Vocabulary::RecordCaller) => {
-                // A record caller or reader may compute a pure unary scalar
-                // math operation (sqrt/abs/exp/ln) without borrowing or
-                // escaping any address. Preserve its exact input so borrowing
-                // the record or array here fails.
+            } if matches!(
+                vocabulary,
+                Vocabulary::Record | Vocabulary::RecordCaller | Vocabulary::ArrayOwner
+            ) => {
+                // Scalar math cannot lend or publish an address. Preserve
+                // both explicit registers so a use of a protected owner,
+                // binding or argument still goes through its own proof.
                 let (_, dst, src) =
                     crate::jit::verify::decode_pure_unary_math_f64(sub_op, operands)?;
                 if dst.0 > Reg::MAX

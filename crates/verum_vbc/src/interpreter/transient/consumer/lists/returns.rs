@@ -50,7 +50,7 @@ impl ReturnPlan {
         let make = Body::read(module, f)?;
         let (after_ret, producer_local) = produced(&make, root, after_new, ty)?;
         let parent = module.get_function(caller)?;
-        let consume = Body::read(module, parent)?;
+        let consume = super::owner_body(module, parent)?;
         let start = consume.index(resume as usize)?;
         let call = consume.steps.get(start.checked_sub(1)?)?;
         let mut pc = call.pc;
