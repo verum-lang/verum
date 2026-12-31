@@ -29,6 +29,10 @@ enum Update {
 }
 
 fn module(update: Update) -> VbcModule {
+    module_with_exit(update, false)
+}
+
+fn module_with_exit(update: Update, indirect: bool) -> VbcModule {
     let mut m = VbcModule::new("osr_live_out".into());
     let mut f = FunctionDescriptor::new(m.intern_string("loop_result"));
     f.id = ENTRY;
@@ -41,9 +45,9 @@ fn module(update: Update) -> VbcModule {
             ..Default::default()
         });
     }
-    // NewList excludes whole-frame compilation. There are no callees,
+    // NewList and Ref exclude whole-frame compilation. There are no callees,
     // so only an OSR loop can account for a successful native return.
-    let body = [
+    let mut body = verum_common::List::from_iter([
         I::LoadI {
             dst: INDEX,
             value: 0,
@@ -92,7 +96,18 @@ fn module(update: Update) -> VbcModule {
         },
         I::Jmp { offset: -4 },
         I::Ret { value: OUTPUT },
-    ];
+    ]);
+    if indirect {
+        body[1] = I::Ref {
+            dst: Reg(4),
+            src: OUTPUT,
+        };
+        body[7] = I::Deref {
+            dst: WRITE_AT,
+            ref_reg: Reg(4),
+        };
+        body.push(I::Ret { value: WRITE_AT });
+    }
     f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
     m.add_function(f);
     m.header.function_table_count = 1;
@@ -132,7 +147,11 @@ fn a_backedge_does_not_initialize_the_first_exit() {
 }
 
 fn machine(update: Update, policy: JitPolicy) -> Interpreter {
-    InterpreterImage::from_linked(module(update).into())
+    machine_for(module(update), policy)
+}
+
+fn machine_for(module: VbcModule, policy: JitPolicy) -> Interpreter {
+    InterpreterImage::from_linked(module.into())
         .unwrap()
         .instantiate(InterpreterConfig {
             jit_policy: policy,
@@ -169,6 +188,16 @@ fn check(update: Update, cases: &[(i64, i64, i64, i64)]) {
             }
         }
     }
+}
+
+#[test]
+fn standalone_osr_requires_an_ordinary_entry() {
+    let mut m = module(Update::Increment);
+    assert_eq!(verify_osr_loop_regions(&m, ENTRY, &m.typed_facts).len(), 1);
+    m.functions[0].name = m.intern_string("Heap.into_raw");
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    assert!(m.typed_facts.get(ENTRY).is_some());
+    assert!(verify_osr_loop_regions(&m, ENTRY, &m.typed_facts).is_empty());
 }
 
 #[test]
@@ -246,9 +275,117 @@ fn failing_conditional_division_keeps_the_old_destination() {
 }
 
 #[test]
+fn a_throwing_call_on_the_exit_edge_preserves_the_loops_last_write() {
+    use verum_vbc::instruction::RegRange;
+
+    // TryBegin targets GetException. The first instruction outside the
+    // loop writes OUTPUT only if the callee actually returns.
+    let caller = [
+        I::LoadI { dst: LIMIT, value: 4 },
+        I::LoadI { dst: OUTPUT, value: 13 },
+        I::LoadI { dst: INDEX, value: 0 },
+        I::TryBegin { handler_offset: 8 },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: LIMIT,
+            offset: 4,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: OUTPUT,
+            src: OUTPUT,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: INDEX,
+            src: INDEX,
+        },
+        I::Jmp { offset: -3 },
+        I::Call {
+            dst: OUTPUT,
+            func_id: 1,
+            args: RegRange::default(),
+        },
+        I::TryEnd,
+        I::Ret { value: OUTPUT },
+        I::GetException { dst: Reg(2) },
+        I::Ret { value: OUTPUT },
+    ];
+    let thrower = [
+        I::LoadI { dst: Reg(0), value: 73 },
+        I::Throw { error: Reg(0) },
+    ];
+    let mut m = VbcModule::new("osr_unwind".into());
+    for (name, body) in [("outer", caller.as_slice()), ("thrower", thrower.as_slice())] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 4;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(body, &mut m.bytecode) as u32;
+        m.add_function(f);
+    }
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let loops = verify_osr_loop_regions(&m, ENTRY, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let plan = &loops[0];
+    assert_eq!(plan.exit_pcs.len(), 1);
+    let exit = plan.region.slot_kinds_at_pc(plan.exit_pcs[0]);
+    assert_eq!(exit[usize::from(OUTPUT.0)], ScalarSlotKind::Int);
+
+    let module = std::sync::Arc::new(m);
+    for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = InterpreterImage::from_linked(module.clone()).unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                timeout_ms: 0,
+                max_instructions: 0,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let value = vm.execute_function(ENTRY).unwrap();
+        assert_eq!(value.try_as_i64(), Some(17));
+        if cfg!(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))
+            && jit_policy == JitPolicy::AllowNative
+        {
+            assert_eq!(vm.state.baseline_jit().unwrap().live_frame_exits().returned, 1);
+        }
+    }
+}
+
+#[test]
 fn explicit_loop_carried_input_remains_native() {
     check(
         Update::Increment,
         &[(0, 73, 0, 73), (1, 73, 0, 74), (5, -9, 0, -4)],
     );
+}
+
+#[test]
+fn an_indirect_live_out_survives_the_native_exit() {
+    let m = module_with_exit(Update::Increment, true);
+    let plans = verify_osr_loop_regions(&m, ENTRY, &m.typed_facts);
+    // Only the alias occurs after the loop.
+    // A conservative refusal is safe. If accepted, the OSR transition must
+    // publish the incremented slot before the dereference.
+    for plan in plans {
+        assert!(plan.written_regs.contains(&OUTPUT.0));
+        for &exit in &plan.exit_pcs {
+            assert_eq!(
+                plan.region.slot_kinds_at_pc(exit)[usize::from(OUTPUT.0)],
+                ScalarSlotKind::Int
+            );
+        }
+    }
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = machine_for(m.clone(), policy);
+        for turns in [3, 0, 1, 5] {
+            let args = [turns, 100, 0].map(Value::from_i64);
+            let result = vm.execute_function_with_args(ENTRY, &args).unwrap();
+            assert_eq!(result.try_as_i64(), Some(100 + turns), "{policy:?}");
+        }
+    }
 }

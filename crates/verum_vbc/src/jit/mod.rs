@@ -13,10 +13,14 @@
 
 pub mod aarch64;
 pub mod exec_mem;
+#[cfg(feature = "dispatch_samples")]
+mod osr_samples;
 pub mod verify;
 
+#[cfg(feature = "dispatch_samples")]
+pub use osr_samples::{OsrExits, OsrSample, OsrSamples};
+
 use crate::instruction::Reg;
-use crate::interpreter::dispatch_table::handlers::permits_native_body;
 use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult, InterpreterState};
 use crate::module::{FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, ValueRep};
@@ -553,6 +557,8 @@ pub struct JitCache {
     slots: List<JitSlot>,
     osr_slots: List<OsrCacheSlot>,
     exits: LiveFrameExits,
+    #[cfg(feature = "dispatch_samples")]
+    osr_samples: OsrSamples,
     metered: Option<bool>,
 }
 
@@ -571,6 +577,8 @@ impl JitCache {
             slots,
             osr_slots,
             exits: LiveFrameExits::default(),
+            #[cfg(feature = "dispatch_samples")]
+            osr_samples: OsrSamples::default(),
             metered: None,
         }
     }
@@ -670,13 +678,6 @@ impl JitCache {
     fn compile_osr_slot(&mut self, module: &VbcModule, func_id: FunctionId) {
         let idx = func_id.0 as usize;
         if idx >= self.verified_functions || !matches!(self.osr_slots[idx], OsrCacheSlot::Unseen) {
-            return;
-        }
-        if !module
-            .get_function(func_id)
-            .is_some_and(|d| permits_native_body(module, d))
-        {
-            self.osr_slots[idx] = OsrCacheSlot::None;
             return;
         }
         let metered = *self.metered.get_or_insert(false);
@@ -816,17 +817,10 @@ impl JitCache {
         if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Unseen) {
             return CompileSlotOutcome::Rejected;
         }
-        if !module
-            .get_function(func_id)
-            .is_some_and(|d| permits_native_body(module, d))
-        {
-            self.slots[idx] = JitSlot::Rejected;
-            return CompileSlotOutcome::Rejected;
-        }
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
         let mut nested_frames = 0;
-        let verified = verify_scalar_region_with_callees(
+        let verified = verify::verify_resolved_region(
             module,
             func_id,
             &module.typed_facts,
@@ -835,9 +829,15 @@ impl JitCache {
                 if depth >= MAX_CALLEE_COMPILE_DEPTH {
                     return CalleeResolution::DepthExceeded;
                 }
+                if callee_id.0 as usize >= self.verified_functions {
+                    return CalleeResolution::Unavailable;
+                }
                 if let Some((kind, bits)) =
                     verify::classify_const_getter(module, callee_id, &module.typed_facts)
                 {
+                    // Eliminating the native frame does not eliminate the
+                    // guest Call or its StackOverflow point.
+                    nested_frames = nested_frames.max(1);
                     return CalleeResolution::ConstGetter { bits, kind };
                 }
                 if metered {
@@ -1331,6 +1331,10 @@ pub(crate) fn try_execute_live_osr_loop(
 
         if metered {
             if retired == 0 && vbc_pc == entry_pc {
+                #[cfg(feature = "dispatch_samples")]
+                cache
+                    .osr_samples
+                    .record(func_id, entry_pc, vbc_pc, osr_samples::Exit::EntryGuard);
                 return Ok(LiveJitStep::EntryGuard);
             }
             state.global_instruction_count = before + retired;
@@ -1363,6 +1367,17 @@ pub(crate) fn try_execute_live_osr_loop(
         }
         state.call_stack.set_pc(vbc_pc);
         clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
+        #[cfg(feature = "dispatch_samples")]
+        cache.osr_samples.record(
+            func_id,
+            entry_pc,
+            vbc_pc,
+            if clean_loop_exit {
+                osr_samples::Exit::Clean
+            } else {
+                osr_samples::Exit::Deoptimized
+            },
+        );
         Ok(LiveJitStep::Deopted)
     })();
 

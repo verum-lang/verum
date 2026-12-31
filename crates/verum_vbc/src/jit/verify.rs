@@ -13,6 +13,7 @@ use crate::instruction::{
     BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, MathSubOpcode,
     Reg, UnaryFloatOp, UnaryIntOp,
 };
+use crate::interpreter::dispatch_table::handlers::permits_native_body;
 use crate::module::{Constant, FunctionId, VbcModule};
 use crate::typed_facts::{OwnershipFact, TypedExecutionFacts, TypedFactsError, ValueRep};
 use crate::types::{TypeId, TypeRef};
@@ -516,6 +517,12 @@ fn classify_view_ref_type(module: &VbcModule, ty: &TypeRef) -> Option<(ViewKind,
     Some((kind, writable))
 }
 
+// Tier 0 rejects a literal whose exact NaN payload collides with VM tags.
+// Even a dead destination must preserve this fault at the original load.
+fn exact_float_literal(value: f64) -> bool {
+    crate::value::Value::try_from_f64_bits(value.to_bits()).is_some()
+}
+
 /// Recognize a verified, pure, zero-argument 2-instruction constant getter
 /// (`Load{K,I,SmallI,F,True,False} r; Ret r`) in the same module. Because it
 /// performs zero branches, zero allocations, zero faults, and retires exactly
@@ -531,12 +538,11 @@ pub(crate) fn classify_const_getter(
         return None;
     }
     let desc = module.get_function(callee_id)?;
-    if desc.params.len() != 0
+    if desc.id != callee_id
+        || !desc.params.is_empty()
+        || !fact.param_ownership.is_empty()
         || desc.register_count == 0
-        || desc.bytecode_length == 0
-        || desc.is_generator
-        || !desc.contexts.is_empty()
-        || desc.closure_capture_count.is_some()
+        || !permits_native_body(module, desc)
         || desc.requires_intrinsic_implementation()
     {
         return None;
@@ -561,12 +567,16 @@ pub(crate) fn classify_const_getter(
     let (dst, kind, bits) = match first {
         Instruction::LoadK { dst, const_id } => match module.constants.get(const_id as usize)? {
             Constant::Int(v) => (dst, ScalarSlotKind::Int, *v),
-            Constant::Float(v) => (dst, ScalarSlotKind::Float, v.to_bits() as i64),
+            Constant::Float(v) if exact_float_literal(*v) => {
+                (dst, ScalarSlotKind::Float, v.to_bits() as i64)
+            }
             _ => return None,
         },
         Instruction::LoadI { dst, value } => (dst, ScalarSlotKind::Int, value),
         Instruction::LoadSmallI { dst, value } => (dst, ScalarSlotKind::Int, i64::from(value)),
-        Instruction::LoadF { dst, value } => (dst, ScalarSlotKind::Float, value.to_bits() as i64),
+        Instruction::LoadF { dst, value } if exact_float_literal(value) => {
+            (dst, ScalarSlotKind::Float, value.to_bits() as i64)
+        }
         Instruction::LoadTrue { dst } => (dst, ScalarSlotKind::Bool, 1),
         Instruction::LoadFalse { dst } => (dst, ScalarSlotKind::Bool, 0),
         _ => return None,
@@ -667,7 +677,7 @@ pub fn verify_scalar_region(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
-    verify_scalar_region_with_callees(module, func_id, facts, false, &mut |callee_id| {
+    verify_resolved_region(module, func_id, facts, false, &mut |callee_id| {
         if let Some((kind, bits)) = classify_const_getter(module, callee_id, facts) {
             CalleeResolution::ConstGetter { bits, kind }
         } else {
@@ -699,6 +709,36 @@ pub fn verify_scalar_region_with_callees(
     allow_entry_cold_deopt: bool,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
+    // An external resolver nominates a target. It must not replace the
+    // module's getter with a different value, kind or implementation.
+    verify_resolved_region(module, func_id, facts, allow_entry_cold_deopt, &mut |callee| {
+        let candidate = resolve_callee(callee);
+        match candidate {
+            CalleeResolution::ConstGetter { bits, kind }
+                if classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
+            {
+                CalleeResolution::Unavailable
+            }
+            CalleeResolution::Native(_) if !module
+                .get_function(callee)
+                .is_some_and(|f| permits_native_body(module, f)) =>
+            {
+                CalleeResolution::Unavailable
+            }
+            _ => candidate,
+        }
+    })
+}
+
+// The image cache and standalone getter resolver have already classified
+// each callee against this immutable module. Do not decode it a second time.
+pub(super) fn verify_resolved_region(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+    allow_entry_cold_deopt: bool,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+) -> Result<VerifiedScalarRegion, JitRejectReason> {
     let fact = facts
         .get(func_id)
         .ok_or(JitRejectReason::MissingTypedFacts(func_id))?;
@@ -709,6 +749,12 @@ pub fn verify_scalar_region_with_callees(
         .ok_or(JitRejectReason::InvalidTypedFacts(
             TypedFactsError::FunctionNotFound(func_id),
         ))?;
+    if !permits_native_body(module, desc) {
+        return Err(JitRejectReason::UnsupportedInstruction {
+            pc: 0,
+            detail: "direct call route does not permit this native body".into(),
+        });
+    }
     if desc.params.len() != fact.param_reps.len() {
         return Err(JitRejectReason::InvalidTypedFacts(
             TypedFactsError::ArityMismatch {
@@ -839,9 +885,9 @@ pub fn verify_scalar_region_with_callees(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
             }
+            Instruction::LoadF { dst, value } if exact_float_literal(*value) => check_reg(pc, *dst)?,
             Instruction::LoadI { dst, .. }
             | Instruction::LoadSmallI { dst, .. }
-            | Instruction::LoadF { dst, .. }
             | Instruction::LoadTrue { dst }
             | Instruction::LoadFalse { dst }
             | Instruction::LoadUnit { dst } => {
@@ -851,7 +897,9 @@ pub fn verify_scalar_region_with_callees(
                 check_reg(pc, *dst)?;
                 match module.constants.get(*const_id as usize) {
                     Some(Constant::Int(v)) => const_bits = Some(*v),
-                    Some(Constant::Float(v)) => const_bits = Some(v.to_bits() as i64),
+                    Some(Constant::Float(v)) if exact_float_literal(*v) => {
+                        const_bits = Some(v.to_bits() as i64)
+                    }
                     _ if allow_cold_deopt => {
                         deopt_to_tier0 = true;
                         has_deopt_ops = true;
@@ -859,7 +907,7 @@ pub fn verify_scalar_region_with_callees(
                     _ => {
                         return Err(JitRejectReason::UnsupportedInstruction {
                             pc,
-                            detail: format!("LoadK non-scalar constant #{const_id}").into(),
+                            detail: format!("LoadK unsupported constant #{const_id}").into(),
                         });
                     }
                 }
@@ -2122,8 +2170,7 @@ fn compute_function_liveness(
             let instr = &decoded[i].2;
             let mut out = vec![false; n_regs];
 
-            // Union successors: fallthrough (unless unconditional terminator), branch target,
-            // and conservatively any TryBegin handler in the function.
+            // Only successful successors see the destination definition.
             let is_uncond_term = matches!(
                 instr,
                 Instruction::Jmp { .. }
@@ -2141,11 +2188,6 @@ fn compute_function_liveness(
             if let Some(tgt) = full_targets[i] {
                 for r in 0..n_regs {
                     out[r] |= live[tgt][r];
-                }
-            }
-            for &hidx in &try_handlers {
-                for r in 0..n_regs {
-                    out[r] |= live[hidx][r];
                 }
             }
 
@@ -2300,6 +2342,14 @@ fn compute_function_liveness(
                     && d < n_regs
                 {
                     out[d] = false;
+                }
+                // An exception can leave before a write (e.g. a throwing
+                // Call). A handler then sees the previous destination. Keep
+                // the existing conservative set of possible handler edges.
+                for &hidx in &try_handlers {
+                    for r in 0..n_regs {
+                        out[r] |= live[hidx][r];
+                    }
                 }
                 for u in extra_uses {
                     if u < n_regs {
@@ -2465,7 +2515,8 @@ pub fn verify_osr_loop_regions(
     let Some(desc) = module.get_function(func_id) else {
         return results;
     };
-    if desc.register_count == 0
+    if !permits_native_body(module, desc)
+        || desc.register_count == 0
         || desc.register_count > MAX_JIT_REGISTERS
         || desc.bytecode_length == 0
     {
@@ -2488,6 +2539,10 @@ pub fn verify_osr_loop_regions(
     // Decode the entire function linearly to validate every jump boundary.
     let mut decoded: List<(u32, u32, Instruction)> = List::new();
     let mut pc_to_full_idx: Map<u32, usize> = Map::new();
+    // A reference may reach a slot indirectly through a later Deref or a
+    // call. Until the last alias can be proved dead, a direct-use analysis
+    // alone cannot discard the value, even after copying the reference.
+    let mut address_taken = [false; MAX_JIT_REGISTERS as usize];
     let mut offset = 0usize;
     while offset < body.len() {
         if decoded.len() >= MAX_JIT_INSTRUCTIONS {
@@ -2497,6 +2552,20 @@ pub fn verify_osr_loop_regions(
         let Ok(instr) = decode_instruction(body, &mut offset) else {
             return results;
         };
+        match &instr {
+            Instruction::Ref { src, .. }
+            | Instruction::RefMut { src, .. }
+            | Instruction::RefLocal { src, .. }
+            | Instruction::RefObj { src, .. }
+            | Instruction::RefChecked { src, .. }
+            | Instruction::RefUnsafe { src, .. } => {
+                let Some(slot) = address_taken.get_mut(usize::from(src.0)) else {
+                    return results;
+                };
+                *slot = true;
+            }
+            _ => {}
+        }
         let next_pc = offset as u32;
         pc_to_full_idx.insert(pc, decoded.len());
         decoded.push((pc, next_pc, instr));
@@ -2517,21 +2586,25 @@ pub fn verify_osr_loop_regions(
         match instr {
             Instruction::Nop => true,
             Instruction::Mov { dst, src } => reg_ok(*dst) && reg_ok(*src),
+            Instruction::LoadF { dst, value } => reg_ok(*dst) && exact_float_literal(*value),
             Instruction::LoadI { dst, .. }
             | Instruction::LoadSmallI { dst, .. }
-            | Instruction::LoadF { dst, .. }
             | Instruction::LoadTrue { dst }
             | Instruction::LoadFalse { dst }
             | Instruction::LoadUnit { dst } => reg_ok(*dst),
             Instruction::LoadK { dst, const_id } => {
                 reg_ok(*dst)
-                    && matches!(
-                        module.constants.get(*const_id as usize),
-                        Some(Constant::Int(_) | Constant::Float(_))
-                    )
+                    && match module.constants.get(*const_id as usize) {
+                        Some(Constant::Int(_)) => true,
+                        Some(Constant::Float(v)) => exact_float_literal(*v),
+                        _ => false,
+                    }
             }
             Instruction::DropTyped { src, type_ref } => {
-                reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+                // The native scalar drop does not revoke a CBGR slot.
+                reg_ok(*src)
+                    && !address_taken[usize::from(src.0)]
+                    && is_trivial_scalar_type_ref(type_ref)
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
@@ -3779,7 +3852,7 @@ pub fn verify_osr_loop_regions(
             };
             for &wr in &written_regs {
                 let r = usize::from(wr);
-                if !fn_live[full_resume_idx][r] {
+                if !address_taken[r] && !fn_live[full_resume_idx][r] {
                     dead_resume_slots.push((resume, r));
                     continue;
                 }
