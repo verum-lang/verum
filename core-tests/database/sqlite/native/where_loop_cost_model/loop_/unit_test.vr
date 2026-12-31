@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/where_loop_cost_model/loop_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, where_loop_cost_model, loop_
+
+mount core.database.sqlite.native.where_loop_cost_model.loop_.{
+    new, total_cost, output_cardinality, dominates,
+    free_scan_of, pick_cheaper,
+};
+
+@test
+fn test_where_loop_cost_dominance_and_selection() {
+    let idx = new(0, 10, 5);
+    let scan = new(0, 50, 50);
+
+    assert(dominates(&idx, &scan));
+    assert(!dominates(&scan, &idx));
+    assert(!dominates(&idx, &idx));
+
+    assert_eq(output_cardinality(&idx, 20), 25);
+    let free_l = free_scan_of(8_i64);
+    assert_eq(output_cardinality(&free_l, 10), 40);
+
+    let chosen = pick_cheaper(idx, scan, 20);
+    assert(total_cost(&chosen, 20) < 50);
+}

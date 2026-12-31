@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/xfilter_argv_api/frame/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, xfilter_argv_api, frame
+
+mount core.database.sqlite.native.xfilter_argv_api.slot.{SlotSource};
+mount core.database.sqlite.native.xfilter_argv_api.frame.{
+    new, push_slot, argc, has_idx_str,
+    constraint_count, pushdown_count, is_well_formed,
+};
+
+@test
+fn test_xfilter_argv_frame_counts_and_well_formedness() {
+    let mut f = new(1, "idx_key".clone());
+    assert_eq(argc(&f), 0);
+    assert(has_idx_str(&f));
+
+    f = push_slot(f, SlotSource.SsConstraint(0));
+    f = push_slot(f, SlotSource.SsConstraint(1));
+    f = push_slot(f, SlotSource.SsLimit);
+    f = push_slot(f, SlotSource.SsOffset);
+
+    assert_eq(argc(&f), 4);
+    assert_eq(constraint_count(&f), 2);
+    assert_eq(pushdown_count(&f), 2);
+    assert(is_well_formed(&f));
+
+    // Second LIMIT makes frame ill-formed
+    f = push_slot(f, SlotSource.SsLimit);
+    assert(!is_well_formed(&f));
+}

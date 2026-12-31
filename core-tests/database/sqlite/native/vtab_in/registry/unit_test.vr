@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/vtab_in/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_in, registry
+
+mount core.database.sqlite.native.vtab_in.mode.{RequestMode};
+mount core.database.sqlite.native.vtab_in.registry.{
+    new_state, new_registry,
+};
+
+@test
+fn test_vtab_in_registry_query_commit_and_revert() {
+    let mut reg = new_registry();
+    reg.register(new_state(0, true));
+    reg.register(new_state(1, false));
+
+    assert(!reg.any_handled());
+    assert_eq(reg.sqlite3_vtab_in(0, &RequestMode.RmQuery), 1);
+    assert_eq(reg.sqlite3_vtab_in(1, &RequestMode.RmQuery), 0);
+    assert_eq(reg.sqlite3_vtab_in(9, &RequestMode.RmQuery), 0);
+
+    assert_eq(reg.sqlite3_vtab_in(0, &RequestMode.RmCommit), 1);
+    assert(reg.any_handled());
+    assert_eq(reg.sqlite3_vtab_in(1, &RequestMode.RmCommit), 0);
+
+    assert_eq(reg.sqlite3_vtab_in(0, &RequestMode.RmRevert), 1);
+    assert(!reg.any_handled());
+}

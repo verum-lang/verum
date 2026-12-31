@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/virtual_column_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, virtual_column_api, kind
+
+mount core.database.sqlite.native.virtual_column_api.kind.{
+    VtabColumnKind, kind_name, is_hidden, is_generated,
+    is_stored, in_star_expansion, is_indexable,
+};
+
+@test
+fn test_virtual_column_kinds() {
+    let n = VtabColumnKind.VckNormal;
+    let h = VtabColumnKind.VckHidden;
+    let gv = VtabColumnKind.VckGeneratedVirtual;
+    let gs = VtabColumnKind.VckGeneratedStored;
+
+    assert_eq(kind_name(&n), "normal");
+    assert_eq(kind_name(&h), "hidden");
+    assert_eq(kind_name(&gv), "generated_virtual");
+    assert_eq(kind_name(&gs), "generated_stored");
+
+    assert(is_hidden(&h) && !is_hidden(&n));
+    assert(is_generated(&gv) && is_generated(&gs) && !is_generated(&n));
+    assert(is_stored(&n) && is_stored(&gs) && !is_stored(&gv));
+    assert(in_star_expansion(&n) && !in_star_expansion(&h));
+    assert(is_indexable(&gv) && is_indexable(&gs));
+}

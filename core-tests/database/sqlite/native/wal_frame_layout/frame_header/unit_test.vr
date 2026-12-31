@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/wal_frame_layout/frame_header/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_frame_layout, frame_header
+
+mount core.database.sqlite.native.wal_frame_layout.frame_header.{
+    new, size_on_disk, is_commit_frame, is_non_commit_frame, salts_match,
+};
+
+@test
+fn test_wal_frame_header_commit_and_salts() {
+    assert_eq(size_on_disk(), 24);
+    let data_f = new(2 as u32, 0 as u32, 11 as u32, 22 as u32, 33 as u32, 44 as u32);
+    let commit_f = new(3 as u32, 5 as u32, 11 as u32, 22 as u32, 55 as u32, 66 as u32);
+
+    assert(is_non_commit_frame(&data_f) && !is_commit_frame(&data_f));
+    assert(is_commit_frame(&commit_f) && !is_non_commit_frame(&commit_f));
+    assert(salts_match(&commit_f, 11 as u32, 22 as u32));
+    assert(!salts_match(&commit_f, 11 as u32, 99 as u32));
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/walblock/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, walblock, mode
+
+mount core.database.sqlite.native.walblock.mode.{
+    CheckpointMode, mode_code, mode_name, parse_mode,
+    waits_for_writers, waits_for_readers, restarts_wal, truncates_wal,
+};
+
+@test
+fn test_walblock_checkpoint_modes() {
+    let p = CheckpointMode.CmPassive;
+    let f = CheckpointMode.CmFull;
+    let r = CheckpointMode.CmRestart;
+    let t = CheckpointMode.CmTruncate;
+
+    assert_eq(mode_code(&p), 0);
+    assert_eq(mode_code(&f), 1);
+    assert_eq(mode_code(&r), 2);
+    assert_eq(mode_code(&t), 3);
+
+    assert_eq(mode_name(&p), "passive");
+    assert_eq(mode_name(&t), "truncate");
+    assert(parse_mode(&"restart".clone()) is Maybe.Some(_));
+    assert(parse_mode(&"bogus".clone()) is Maybe.None);
+
+    assert(!waits_for_writers(&p) && waits_for_writers(&f));
+    assert(!waits_for_readers(&f) && waits_for_readers(&r));
+    assert(restarts_wal(&r) && restarts_wal(&t) && !restarts_wal(&f));
+    assert(truncates_wal(&t) && !truncates_wal(&r));
+}

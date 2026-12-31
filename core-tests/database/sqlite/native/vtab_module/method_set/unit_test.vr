@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/vtab_module/method_set/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_module, method_set
+
+mount core.database.sqlite.native.vtab_module.method_set.{
+    minimal_read_only_set, supports_write, supports_transactions,
+    supports_savepoints, is_eponymous, missing_required, is_viable,
+};
+
+@test
+fn test_vtab_module_minimal_read_only_set() {
+    let s = minimal_read_only_set();
+    assert(is_viable(&s));
+    assert_eq(missing_required(&s), "");
+    assert(is_eponymous(&s));
+    assert(!supports_write(&s));
+    assert(!supports_transactions(&s));
+    assert(!supports_savepoints(&s));
+}

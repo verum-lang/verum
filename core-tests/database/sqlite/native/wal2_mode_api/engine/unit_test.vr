@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/wal2_mode_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal2_mode_api, engine
+
+mount core.database.sqlite.native.wal2_mode_api.slot.{WalSlot, slot_name, role_name};
+mount core.database.sqlite.native.wal2_mode_api.engine.{
+    fresh, role_of, has_single_writer, active_slot,
+    rotate, mark_idle, can_start_checkpoint,
+};
+
+@test
+fn test_wal2_engine_rotation_and_checkpointing() {
+    let mut e = fresh();
+    assert(has_single_writer(&e));
+    assert_eq(slot_name(&active_slot(&e)), "wal-0");
+    assert(!can_start_checkpoint(&e));
+
+    e = rotate(e);
+    assert(has_single_writer(&e));
+    assert_eq(slot_name(&active_slot(&e)), "wal-1");
+    assert_eq(role_name(&role_of(&e, &WalSlot.WsZero)), "checkpointing");
+    assert_eq(role_name(&role_of(&e, &WalSlot.WsOne)), "active");
+    assert(can_start_checkpoint(&e));
+
+    e = mark_idle(e, &WalSlot.WsZero);
+    assert(!can_start_checkpoint(&e));
+    assert_eq(role_name(&role_of(&e, &WalSlot.WsZero)), "idle");
+}

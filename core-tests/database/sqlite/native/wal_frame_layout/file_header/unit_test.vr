@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/wal_frame_layout/file_header/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_frame_layout, file_header
+
+mount core.database.sqlite.native.wal_frame_layout.constants.{
+    magic_little, magic_big, current_format_version,
+};
+mount core.database.sqlite.native.wal_frame_layout.file_header.{
+    new, size_on_disk, is_little_endian, is_big_endian,
+    has_valid_magic, has_valid_page_size, is_freshly_initialized,
+};
+
+@test
+fn test_wal_file_header_validation() {
+    assert_eq(size_on_disk(), 32);
+    let h_le = new(magic_little(), current_format_version(), 4096, 0 as u32, 1 as u32, 2 as u32, 3 as u32, 4 as u32);
+    assert(is_little_endian(&h_le) && !is_big_endian(&h_le));
+    assert(has_valid_magic(&h_le) && has_valid_page_size(&h_le));
+    assert(is_freshly_initialized(&h_le));
+
+    let h_be = new(magic_big(), current_format_version(), 3000, 5 as u32, 1 as u32, 2 as u32, 3 as u32, 4 as u32);
+    assert(is_big_endian(&h_be) && !has_valid_page_size(&h_be));
+    assert(!is_freshly_initialized(&h_be));
+}

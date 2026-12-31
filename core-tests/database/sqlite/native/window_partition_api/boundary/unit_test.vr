@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/window_partition_api/boundary/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_partition_api, boundary
+
+mount core.database.sqlite.native.window_partition_api.boundary.{
+    verdict_name, needs_reset, compare_keys, first_row_verdict,
+};
+
+@test
+fn test_window_partition_boundaries() {
+    let first = first_row_verdict();
+    assert_eq(verdict_name(&first), "first");
+    assert(!needs_reset(&first));
+
+    let mut k1: List<Text> = List.new();
+    k1.push("dept_a".clone());
+    let mut k1_same: List<Text> = List.new();
+    k1_same.push("dept_a".clone());
+    let mut k2: List<Text> = List.new();
+    k2.push("dept_b".clone());
+
+    let same = compare_keys(&k1, &k1_same);
+    let diff = compare_keys(&k1, &k2);
+    assert_eq(verdict_name(&same), "continue");
+    assert(!needs_reset(&same));
+    assert_eq(verdict_name(&diff), "boundary");
+    assert(needs_reset(&diff));
+}

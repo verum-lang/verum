@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/virtual_column_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, virtual_column_api, spec
+
+mount core.database.sqlite.native.virtual_column_api.spec.{
+    normal, hidden, generated_virtual, generated_stored,
+    with_primary_key, with_unique, eligible_for_star,
+    stored_on_disk, can_participate_in_pk,
+};
+
+@test
+fn test_virtual_column_specs() {
+    let c_norm = with_primary_key(normal("id".clone(), "INTEGER".clone()));
+    let c_hid = hidden("rank".clone(), "REAL".clone());
+    let c_gv = generated_virtual("full_name".clone(), "TEXT".clone());
+    let c_gs = with_unique(generated_stored("slug".clone(), "TEXT".clone()));
+
+    assert(eligible_for_star(&c_norm) && !eligible_for_star(&c_hid));
+    assert(stored_on_disk(&c_norm) && stored_on_disk(&c_gs) && !stored_on_disk(&c_gv));
+    assert(can_participate_in_pk(&c_norm) && can_participate_in_pk(&c_gs));
+    assert(!can_participate_in_pk(&c_hid) && !can_participate_in_pk(&c_gv));
+}

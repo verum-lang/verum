@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/where_loop_cost_model/logest/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, where_loop_cost_model, logest
+
+mount core.database.sqlite.native.where_loop_cost_model.logest.{
+    logest_zero, from_int, mul, div, add, is_cheaper_than, same_cost,
+};
+
+@test
+fn test_where_loop_logest_arithmetic() {
+    assert_eq(logest_zero(), 0);
+    assert_eq(from_int(0_i64), 0);
+    assert_eq(from_int(1_i64), 0);
+    assert_eq(from_int(2_i64), 10);
+    assert_eq(from_int(8_i64), 30);
+    assert_eq(from_int(1024_i64), 100);
+
+    assert_eq(mul(20, 30), 50);
+    assert_eq(div(50, 20), 30);
+    assert_eq(add(100, 10), 100); // diff >= 40 -> hi dominates
+    assert(add(50, 50) > 50);
+
+    assert(is_cheaper_than(10, 20));
+    assert(same_cost(30, 30));
+}

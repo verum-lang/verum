@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/vtab_collation/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_collation, engine
+
+mount core.database.sqlite.native.vtab_collation.lookup.{entry, new_table};
+mount core.database.sqlite.native.vtab_collation.engine.{
+    sqlite3_vtab_collation, sqlite3_vtab_collation_or_binary,
+};
+
+@test
+fn test_vtab_collation_engine_accessors() {
+    let mut t = new_table();
+    t.push(entry(1, "NOCASE".clone()));
+
+    assert_eq(sqlite3_vtab_collation(&t, 1), Maybe.Some("NOCASE".clone()));
+    assert(sqlite3_vtab_collation(&t, 0) is Maybe.None);
+    assert_eq(sqlite3_vtab_collation_or_binary(&t, 1), "NOCASE");
+    assert_eq(sqlite3_vtab_collation_or_binary(&t, 0), "BINARY");
+}

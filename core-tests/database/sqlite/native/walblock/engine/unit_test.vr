@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/walblock/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, walblock, engine
+
+mount core.database.sqlite.native.walblock.mode.{CheckpointMode};
+mount core.database.sqlite.native.walblock.engine.{
+    CheckpointStep, step_kind_name, plan_for,
+};
+
+@test
+fn test_walblock_checkpoint_plans() {
+    assert_eq(step_kind_name(&CheckpointStep.CsCopyFramesToDb), "copy_frames");
+    assert_eq(step_kind_name(&CheckpointStep.CsTruncateWalFile), "truncate_wal");
+
+    let p_passive = plan_for(CheckpointMode.CmPassive);
+    assert_eq(p_passive.step_count(), 2);
+    assert(p_passive.includes_step(&CheckpointStep.CsCopyFramesToDb));
+    assert(!p_passive.includes_step(&CheckpointStep.CsAcquireWriterLock));
+
+    let p_trunc = plan_for(CheckpointMode.CmTruncate);
+    assert_eq(p_trunc.step_count(), 8);
+    assert(p_trunc.includes_step(&CheckpointStep.CsAcquireReaderBarrier));
+    assert(p_trunc.includes_step(&CheckpointStep.CsResetWalHeader));
+    assert(p_trunc.includes_step(&CheckpointStep.CsTruncateWalFile));
+}

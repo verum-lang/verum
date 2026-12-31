@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/where_clause_term_api/clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, where_clause_term_api, clause
+
+mount core.database.sqlite.native.where_clause_term_api.operator.{TermOp};
+mount core.database.sqlite.native.where_clause_term_api.term.{simple};
+mount core.database.sqlite.native.where_clause_term_api.clause.{
+    new, push, len, is_empty, count_sargable,
+    count_join_equalities, terms_touching,
+};
+
+@test
+fn test_where_clause_term_collection() {
+    let mut c = new();
+    assert(is_empty(&c));
+    assert_eq(len(&c), 0);
+
+    c = push(c, simple(TermOp.ToEquality, 3_i64)); // sargable + join eq
+    c = push(c, simple(TermOp.ToRangeLT, 1_i64));  // sargable
+    c = push(c, simple(TermOp.ToOr, 2_i64));       // non-sargable
+
+    assert(!is_empty(&c));
+    assert_eq(len(&c), 3);
+    assert_eq(count_sargable(&c), 2);
+    assert_eq(count_join_equalities(&c), 1);
+    assert_eq(terms_touching(&c, 1_i64), 2);
+    assert_eq(terms_touching(&c, 2_i64), 2);
+}

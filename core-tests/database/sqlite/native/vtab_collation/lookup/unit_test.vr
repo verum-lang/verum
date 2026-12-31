@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/vtab_collation/lookup/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_collation, lookup
+
+mount core.database.sqlite.native.vtab_collation.lookup.{
+    entry, new_table,
+};
+
+@test
+fn test_vtab_collation_table_lookup() {
+    let mut t = new_table();
+    assert_eq(t.len(), 0);
+    assert(t.lookup(0) is Maybe.None);
+
+    t.push(entry(0, "NOCASE".clone()));
+    t.push(entry(2, "RTRIM".clone()));
+    assert_eq(t.len(), 2);
+    assert_eq(t.lookup(0), Maybe.Some("NOCASE".clone()));
+    assert_eq(t.lookup(2), Maybe.Some("RTRIM".clone()));
+    assert(t.lookup(1) is Maybe.None);
+}

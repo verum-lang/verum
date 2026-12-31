@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/window_partition_api/runner/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, window_partition_api, runner
+
+mount core.database.sqlite.native.window_partition_api.boundary.{verdict_name};
+mount core.database.sqlite.native.window_partition_api.runner.{
+    fresh, feed, rows_in_current, partition_count,
+};
+
+@test
+fn test_window_partition_runner_state_progression() {
+    let r0 = fresh();
+    assert_eq(partition_count(&r0), 0_i64);
+
+    let mut a1: List<Text> = List.new();
+    a1.push("A".clone());
+    let (r1, v1) = feed(r0, a1);
+    assert_eq(verdict_name(&v1), "first");
+    assert_eq(partition_count(&r1), 1_i64);
+    assert_eq(rows_in_current(&r1), 1_i64);
+
+    let mut a2: List<Text> = List.new();
+    a2.push("A".clone());
+    let (r2, v2) = feed(r1, a2);
+    assert_eq(verdict_name(&v2), "continue");
+    assert_eq(partition_count(&r2), 1_i64);
+    assert_eq(rows_in_current(&r2), 2_i64);
+
+    let mut b1: List<Text> = List.new();
+    b1.push("B".clone());
+    let (r3, v3) = feed(r2, b1);
+    assert_eq(verdict_name(&v3), "boundary");
+    assert_eq(partition_count(&r3), 2_i64);
+    assert_eq(rows_in_current(&r3), 1_i64);
+}

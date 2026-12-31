@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/win32_vfs_paths/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, win32_vfs_paths, kind
+
+mount core.database.sqlite.native.win32_vfs_paths.kind.{
+    PathKind, kind_name, is_absolute, needs_long_path_prefix,
+    supports_unicode_api,
+};
+
+@test
+fn test_win32_vfs_path_kinds() {
+    let da = PathKind.PkDriveAbsolute;
+    let dr = PathKind.PkDriveRelative;
+    let unc = PathKind.PkUnc;
+    let rel = PathKind.PkRelative;
+    let dev = PathKind.PkDevice;
+    let emp = PathKind.PkEmpty;
+
+    assert_eq(kind_name(&da), "drive_absolute");
+    assert_eq(kind_name(&unc), "unc");
+    assert_eq(kind_name(&dev), "device");
+    assert_eq(kind_name(&emp), "empty");
+
+    assert(is_absolute(&da) && is_absolute(&unc) && is_absolute(&dev));
+    assert(!is_absolute(&dr) && !is_absolute(&rel) && !is_absolute(&emp));
+
+    assert(!needs_long_path_prefix(&da, 260));
+    assert(needs_long_path_prefix(&da, 261));
+    assert(needs_long_path_prefix(&unc, 300));
+    assert(!needs_long_path_prefix(&dev, 400));
+    assert(supports_unicode_api(&da));
+}

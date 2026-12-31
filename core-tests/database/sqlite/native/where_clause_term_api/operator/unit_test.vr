@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/where_clause_term_api/operator/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, where_clause_term_api, operator
+
+mount core.database.sqlite.native.where_clause_term_api.operator.{
+    TermOp, op_name, is_equality, is_range, is_sargable,
+};
+
+@test
+fn test_where_clause_term_operators() {
+    assert_eq(op_name(&TermOp.ToEquality), "eq");
+    assert_eq(op_name(&TermOp.ToInList), "in");
+    assert_eq(op_name(&TermOp.ToRangeLT), "lt");
+    assert_eq(op_name(&TermOp.ToStringPattern), "pattern");
+    assert_eq(op_name(&TermOp.ToExists), "exists");
+
+    assert(is_equality(&TermOp.ToEquality) && is_equality(&TermOp.ToInList) && is_equality(&TermOp.ToIsNull));
+    assert(!is_equality(&TermOp.ToRangeLT));
+    assert(is_range(&TermOp.ToRangeLT) && is_range(&TermOp.ToRangeGT) && !is_range(&TermOp.ToEquality));
+    assert(is_sargable(&TermOp.ToStringPattern) && !is_sargable(&TermOp.ToOr) && !is_sargable(&TermOp.ToExists));
+}

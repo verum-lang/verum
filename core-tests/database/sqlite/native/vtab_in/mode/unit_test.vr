@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/vtab_in/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_in, mode
+
+mount core.database.sqlite.native.vtab_in.mode.{
+    mode_name, from_bhandle,
+};
+
+@test
+fn test_vtab_in_request_modes() {
+    assert_eq(mode_name(&from_bhandle(0)), "query");
+    assert_eq(mode_name(&from_bhandle(1)), "commit");
+    assert_eq(mode_name(&from_bhandle(-1)), "revert");
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/xfilter_argv_api/slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, xfilter_argv_api, slot
+
+mount core.database.sqlite.native.xfilter_argv_api.slot.{
+    SlotSource, source_name, constraint_index,
+    is_pushdown_slot, is_constraint,
+};
+
+@test
+fn test_xfilter_argv_slots() {
+    let c = SlotSource.SsConstraint(3);
+    let r = SlotSource.SsRowid;
+    let l = SlotSource.SsLimit;
+    let o = SlotSource.SsOffset;
+
+    assert_eq(source_name(&c), "constraint");
+    assert_eq(source_name(&r), "rowid");
+    assert_eq(source_name(&l), "limit");
+    assert_eq(source_name(&o), "offset");
+
+    assert_eq(constraint_index(&c), 3);
+    assert_eq(constraint_index(&r), -1);
+    assert(is_constraint(&c) && !is_constraint(&r));
+    assert(is_pushdown_slot(&l) && is_pushdown_slot(&o) && !is_pushdown_slot(&c));
+}

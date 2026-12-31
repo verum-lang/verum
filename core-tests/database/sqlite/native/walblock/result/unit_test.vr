@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/walblock/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, walblock, result
+
+mount core.database.sqlite.native.walblock.result.{
+    checkpoint_result, empty_result,
+};
+
+@test
+fn test_walblock_checkpoint_results() {
+    let empty = empty_result();
+    assert(empty.is_fully_caught_up());
+    assert_eq(empty.frames_remaining(), 0);
+
+    let partial = checkpoint_result(10, 6, false);
+    assert(!partial.is_fully_caught_up());
+    assert_eq(partial.frames_remaining(), 4);
+
+    let done = checkpoint_result(8, 8, true);
+    assert(done.is_fully_caught_up());
+    assert_eq(done.frames_remaining(), 0);
+}

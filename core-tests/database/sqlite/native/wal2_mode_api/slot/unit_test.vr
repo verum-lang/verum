@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/wal2_mode_api/slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal2_mode_api, slot
+
+mount core.database.sqlite.native.wal2_mode_api.slot.{
+    WalSlot, slot_name, other, SlotRole, role_name,
+    writers_allowed, readers_allowed,
+};
+
+@test
+fn test_wal2_slots_and_roles() {
+    assert_eq(slot_name(&WalSlot.WsZero), "wal-0");
+    assert_eq(slot_name(&WalSlot.WsOne), "wal-1");
+    assert_eq(slot_name(&other(&WalSlot.WsZero)), "wal-1");
+    assert_eq(slot_name(&other(&WalSlot.WsOne)), "wal-0");
+
+    assert_eq(role_name(&SlotRole.SrActive), "active");
+    assert_eq(role_name(&SlotRole.SrCheckpointing), "checkpointing");
+    assert_eq(role_name(&SlotRole.SrIdle), "idle");
+
+    assert(writers_allowed(&SlotRole.SrActive));
+    assert(!writers_allowed(&SlotRole.SrCheckpointing));
+    assert(readers_allowed(&SlotRole.SrActive) && readers_allowed(&SlotRole.SrCheckpointing));
+    assert(!readers_allowed(&SlotRole.SrIdle));
+}

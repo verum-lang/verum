@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/where_clause_term_api/term/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, where_clause_term_api, term
+
+mount core.database.sqlite.native.where_clause_term_api.operator.{TermOp};
+mount core.database.sqlite.native.where_clause_term_api.term.{
+    simple, as_virtual, with_cost_hint, can_push_to_index,
+    touches_cursor, applies_in_scope, is_join_equality,
+};
+
+@test
+fn test_where_clause_terms_and_join_equalities() {
+    let single = with_cost_hint(simple(TermOp.ToRangeGT, 1_i64), 10);
+    assert(can_push_to_index(&single));
+    assert(touches_cursor(&single, 1_i64) && !touches_cursor(&single, 2_i64));
+    assert(applies_in_scope(&single, 1_i64) && applies_in_scope(&single, 3_i64));
+    assert(!is_join_equality(&single));
+
+    let join_eq = as_virtual(simple(TermOp.ToEquality, 3_i64)); // cursors 0 and 1
+    assert(is_join_equality(&join_eq));
+    assert(!applies_in_scope(&join_eq, 1_i64));
+    assert(applies_in_scope(&join_eq, 3_i64));
+}

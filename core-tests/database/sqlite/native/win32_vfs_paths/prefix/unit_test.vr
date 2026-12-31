@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/win32_vfs_paths/prefix/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, win32_vfs_paths, prefix
+
+mount core.database.sqlite.native.win32_vfs_paths.kind.{PathKind};
+mount core.database.sqlite.native.win32_vfs_paths.prefix.{
+    long_path_prefix, unc_long_prefix, decision_name, decide,
+    results_in_longer_path,
+};
+
+@test
+fn test_win32_vfs_long_path_prefix_decisions() {
+    assert_eq(long_path_prefix().len(), 4);
+    assert_eq(unc_long_prefix().len(), 8);
+
+    let d_emp = decide(&PathKind.PkEmpty, 0);
+    let d_short = decide(&PathKind.PkDriveAbsolute, 120);
+    let d_long = decide(&PathKind.PkDriveAbsolute, 300);
+    let d_unc = decide(&PathKind.PkUnc, 300);
+
+    assert_eq(decision_name(&d_emp), "reject");
+    assert_eq(decision_name(&d_short), "keep");
+    assert_eq(decision_name(&d_long), "add_long");
+    assert_eq(decision_name(&d_unc), "add_unc_long");
+
+    assert(!results_in_longer_path(&d_short));
+    assert(results_in_longer_path(&d_long) && results_in_longer_path(&d_unc));
+}
