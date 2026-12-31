@@ -1170,9 +1170,9 @@ fn a_cached_projection_never_skips_publication_across_a_limit_or_a_poll() {
 }
 
 #[test]
-fn another_consumer_or_a_boxed_payload_keeps_the_real_result_after_a_fold() {
+fn boxed_return_forwards_the_stored_word_only_with_a_complete_single_use() {
     use crate::{interpreter::dispatch_table::DISPATCH_TABLE, value::MAX_SMALL_INT};
-    for twice in [false, true] {
+    for (twice, limited) in [(false, false), (false, true), (true, false)] {
         let mut vm = returning_frame(Reg(1));
         let s = &mut vm.state;
         enter(s, 7);
@@ -1191,12 +1191,38 @@ fn another_consumer_or_a_boxed_payload_keeps_the_real_result_after_a_fold() {
             }
             s.call_stack.current_mut().unwrap().return_pc = (pc - offset) as u32;
         }
+        // The private projection finishes at 17. One step less must publish
+        // the real wrapper even when this return was folded on the last visit.
+        if limited {
+            s.config.max_instructions = 16;
+        }
         let before = s.heap.stats().clone();
         assert!(matches!(
             run(s, ID),
             Some((_, Opcode::Extended, Ok(DispatchResult::Continue)))
         ));
+        if !twice && !limited {
+            assert_eq!(s.global_instruction_count, 17);
+            assert_eq!(s.call_stack.depth(), 1);
+            assert!(matches!(next(s), I::Ret { value: Reg(2) }));
+            assert_eq!(s.get_reg(Reg(1)), Value::unit());
+            let result = s.get_reg(Reg(2));
+            assert!(result.is_boxed_int());
+            assert_eq!(result.try_as_i64(), Some(left + 2));
+            let stored = super::memory_collections::direct_record(s, record)
+                .unwrap()
+                .field(0)
+                .unwrap();
+            assert_eq!(result.bits(), stored.bits());
+            assert_eq!(s.heap.stats().total_allocs, before.total_allocs + 1);
+            assert_eq!(s.heap.stats().total_frees, before.total_frees + 1);
+            assert_eq!(s.heap.stats().elided_allocs, before.elided_allocs + 1);
+            continue;
+        }
         assert_eq!(s.global_instruction_count, 9);
+        assert_eq!(s.heap.stats().total_allocs, before.total_allocs + 1);
+        assert_eq!(s.heap.stats().total_frees, before.total_frees);
+        s.config.max_instructions = 0;
         assert_eq!(s.heap.stats().elided_allocs, before.elided_allocs);
         assert_eq!(s.call_stack.depth(), 2);
         let updated = s.get_reg(Reg(1));
