@@ -393,3 +393,84 @@ fn slot_handles_are_heap_local_and_can_never_be_extracted_as_raw_pointers() {
     super::super::flat_map::borrow_slot(&mut state, map, slot, Capabilities::READ_ONLY).unwrap();
     assert!(state.heap.thin_ref(exclusive).is_err());
 }
+
+#[test]
+fn get_or_insert_retires_old_buckets_and_rejects_a_detached_map() {
+    use super::super::flat_map::{self, FlatMap};
+    use super::{FunctionId, Reg, RegRange, Storage, dispatch_primitive_method};
+    use crate::value::Capabilities;
+    for storage in [Storage::Map, Storage::MethodMap] {
+        let mut state = state();
+        state
+            .call_stack
+            .push_frame(FunctionId(0), 2, 0, Reg(0))
+            .unwrap();
+        let base = state.registers.push_frame(2);
+        let (owner, old) = storage.allocate(&mut state, 4).unwrap();
+        let map = Value::from_ptr(owner.as_ptr());
+        let call = |state: &mut InterpreterState, key: i64, default: i64| {
+            state.registers.set(base, Reg(0), Value::from_i64(key));
+            state.registers.set(base, Reg(1), Value::from_i64(default));
+            dispatch_primitive_method(
+                state,
+                &map,
+                "get_or_insert",
+                &RegRange::new(Reg(0), 2),
+                None,
+                None,
+            )
+        };
+        for key in 0..2 {
+            assert_eq!(
+                call(&mut state, key, key + 10).unwrap(),
+                Some(Value::from_i64(key + 10))
+            );
+        }
+        // A hit and a miss at half capacity must each revoke a live projection
+        // without relying on a rehash. Only the miss increments the length.
+        for (key, default, expected, len) in [(1, 90, 11, 2), (2, 12, 12, 3)] {
+            let [_, slot] = map_entry_slots(&state, map, Value::from_i64(1))
+                .unwrap()
+                .unwrap();
+            let grant = flat_map::borrow_slot(&mut state, map, slot, Capabilities::READ_ONLY)
+                .unwrap();
+            assert!(state.heap.thin_ref(grant).is_ok());
+            assert_eq!(
+                call(&mut state, key, default).unwrap(),
+                Some(Value::from_i64(expected))
+            );
+            assert!(state.heap.thin_ref(grant).is_err());
+            let table = FlatMap::checked(&state, map).unwrap();
+            assert_eq!((table.len, table.capacity), (len, 4));
+            assert_eq!(table.occupied().count(), len);
+            assert_eq!(table.backing_address(), Some(old.as_ptr() as usize));
+        }
+        let count = state.heap.object_count();
+        let frees = state.heap.stats().total_frees;
+        assert!(state.heap.contains(old.as_ptr()));
+        // This method grows even on a hit at three-quarter occupancy.
+        assert_eq!(call(&mut state, 2, 90).unwrap(), Some(Value::from_i64(12)));
+        assert_eq!(state.heap.object_count(), count);
+        assert_eq!(state.heap.stats().total_frees, frees + 1);
+        assert!(!state.heap.contains(old.as_ptr()));
+        let table = FlatMap::checked(&state, map).unwrap();
+        assert_eq!((table.len, table.capacity), (3, 8));
+        for key in 0..3 {
+            assert_eq!(
+                call(&mut state, key, 90).unwrap(),
+                Some(Value::from_i64(key + 10))
+            );
+        }
+        let mut pending = None;
+        flat_map::take_entries(&mut state, map, |receipt, _| {
+            pending = Some(receipt);
+            Ok(())
+        })
+        .unwrap();
+        let allocations = state.heap.stats().total_allocs;
+        assert!(call(&mut state, 8, 80).is_err());
+        assert_eq!(state.heap.stats().total_allocs, allocations);
+        pending.unwrap().retire(&mut state).unwrap();
+        assert!(!state.heap.contains(owner.as_ptr()));
+    }
+}

@@ -497,6 +497,47 @@ fn long_active_path_and_repeated_subtree_use_bounded_work_on_ordinary_stack() {
 }
 
 #[test]
+fn inline_copy_journal_respects_the_preflight_bound_and_unwinds_both_owners() {
+    let mut vm = Interpreter::new(VbcModule::new("copy_journal".into()).into());
+    let source = vm.state.heap.alloc_text(b"retained").unwrap();
+    let value = Value::from_ptr(source.as_ptr().cast::<u8>());
+    let mut budget = Budget::new(copy_plan::DEFAULT_COPY_LIMITS);
+    let (operation, count) = text(&vm.state, value, &mut budget).unwrap();
+    assert_eq!(count, 2);
+    let live = (vm.state.heap.allocated(), vm.state.heap.object_count());
+    let bridges = vm.state.cbgr_bridge_extents.len();
+
+    for limit in [0, 1, count, count + 1] {
+        let before = vm.state.heap.stats().total_allocs;
+        let failure = transact(&mut vm.state, limit, |tx, state| {
+            assert_eq!(tx.entries.spilled(), limit > count);
+            tx.prepare(state, &operation)?;
+            assert_eq!(state.cbgr_bridge_extents.len(), bridges + 1);
+            if limit > count {
+                tx.managed(state, TypeId::TEXT, heap::TEXT_RECORD_SIZE)?;
+            }
+            assert_eq!(tx.entries.len(), limit);
+            // Force a refusal before publication. Spare inline slots must
+            // never authorize an allocation omitted by preflight.
+            tx.room()
+        })
+        .unwrap_err();
+        assert!(
+            failure.to_string().contains("reserved journal"),
+            "{failure}"
+        );
+        let expected = u64::from(limit > 0) + u64::from(limit > count);
+        assert_eq!(vm.state.heap.stats().total_allocs - before, expected);
+        assert_eq!(
+            (vm.state.heap.allocated(), vm.state.heap.object_count()),
+            live
+        );
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges);
+        assert_eq!(vm.read_text(value).as_deref(), Some("retained"));
+    }
+}
+
+#[test]
 fn workspace_refusal_uses_the_shared_allocation_failure_category() {
     let error = match Transaction::new(usize::MAX) {
         Ok(_) => panic!("impossible journal reservation succeeded"),

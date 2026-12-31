@@ -7978,7 +7978,7 @@ fn dispatch_primitive_method(
                         super::flat_map::insert(state, *receiver, key, value, method != "insert_if_absent");
                     if method == "insert_if_absent" {
                         let (tag, payload) = match insertion? {
-                            Insertion::Occupied => {
+                            Insertion::Occupied(_) => {
                                 (verum_common::well_known_types::result_error_tag(), value)
                             }
                             Insertion::Inserted(slot) => (
@@ -8004,7 +8004,7 @@ fn dispatch_primitive_method(
                     let previous = match inserted {
                         Insertion::Inserted(_) => make_none_value(state),
                         Insertion::Replaced(old) => make_some_value(state, old),
-                        Insertion::Occupied => unreachable!("occupied entries are replaced"),
+                        Insertion::Occupied(_) => unreachable!("occupied entries are replaced"),
                     }?;
                     if method == "try_insert" {
                         return Ok(Some(make_result_variant(
@@ -8206,86 +8206,20 @@ fn dispatch_primitive_method(
                     return Ok(Some(Value::from_bool(count == 0)));
                 }
                 "get_or_insert" if is_map => {
-                    state.heap.revoke_projections(ptr as usize);
-                    // Map.get_or_insert(key, default_value) -> V
-                    // Returns existing value if key present, else inserts default and returns it
                     let caller_base = state.reg_base();
                     let key = state.registers.get(caller_base, Reg(args.start.0));
                     let default_value = state.registers.get(caller_base, Reg(args.start.0 + 1));
-                    let header_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-                    let mut count = unsafe { (*header_ptr).as_i64() } as usize;
-                    let mut capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-                    let mut entries_data = map_entries_data(header_ptr, capacity);
-
-                    // Resize if load factor >= 75%
-                    if count * 4 >= capacity * 3 {
-                        // MAP-NULL-ENTRIES-1 (T1198): `capacity * 2` is 0 for a
-                        // map that has never grown, and `0 >= 0` makes this the
-                        // arm a fresh `Map.new()` takes. A zero-width table then
-                        // divides by zero on `hash % capacity`. `insert` already
-                        // bootstraps to 16 in that state and says so; this arm
-                        // did not, so `get_or_insert` on a fresh map was a
-                        // different failure of the same cause.
-                        let new_cap = if capacity == 0 { 16 } else { capacity * 2 };
-                        let new_entries = state.heap.alloc_hash_buckets(new_cap)?;
-                        state.record_allocation();
-                        let new_entries_ptr = new_entries.as_ptr() as *mut u8;
-                        let new_entries_data =
-                            unsafe { new_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-                        for i in 0..capacity {
-                            let old_key = unsafe { *entries_data.add(i * 2) };
-                            if !old_key.is_vacant_hash_key() {
-                                let old_val = unsafe { *entries_data.add(i * 2 + 1) };
-                                let h = value_hash(old_key, state);
-                                let mut ni = h % new_cap;
-                                loop {
-                                    if unsafe { (*new_entries_data.add(ni * 2)).is_vacant_hash_key() } {
-                                        unsafe {
-                                            *new_entries_data.add(ni * 2) = old_key;
-                                            *new_entries_data.add(ni * 2 + 1) = old_val;
-                                        }
-                                        break;
-                                    }
-                                    ni = (ni + 1) % new_cap;
-                                }
-                            }
-                        }
-                        capacity = new_cap;
-                        entries_data = new_entries_data;
-                        unsafe {
-                            *header_ptr.add(1) = Value::from_i64(new_cap as i64);
-                            *header_ptr.add(2) = Value::from_ptr(new_entries_ptr);
-                        }
-                    }
-
-                    let hash = value_hash(key, state);
-                    let mut idx = hash % capacity;
-                    let start = idx;
-                    loop {
-                        let entry_key = unsafe { *entries_data.add(idx * 2) };
-                        if entry_key.is_vacant_hash_key() {
-                            // Not found - insert default
-                            unsafe {
-                                *entries_data.add(idx * 2) = key;
-                                *entries_data.add(idx * 2 + 1) = default_value;
-                            }
-                            count += 1;
-                            unsafe {
-                                *header_ptr = Value::from_i64(count as i64);
-                            }
-                            return Ok(Some(default_value));
-                        }
-                        if value_eq(entry_key, key, state) {
-                            // Found - return existing value
-                            let existing = unsafe { *entries_data.add(idx * 2 + 1) };
-                            return Ok(Some(existing));
-                        }
-                        idx = (idx + 1) % capacity;
-                        if idx == start {
-                            // Table full (shouldn't happen with resize)
-                            return Ok(Some(default_value));
-                        }
-                    }
+                    // Preserve growth before probing, even on a hit. Only the
+                    // checked resize path may replace and release the backing.
+                    super::flat_map::ensure_capacity(state, *receiver)?;
+                    state.heap.revoke_projections(ptr as usize);
+                    use super::flat_map::Insertion;
+                    let result = super::flat_map::insert(state, *receiver, key, default_value, false)?;
+                    return Ok(Some(match result {
+                        Insertion::Inserted(_) => default_value,
+                        Insertion::Occupied(current) => current,
+                        Insertion::Replaced(_) => unreachable!("get_or_insert preserves existing entries"),
+                    }));
                 }
                 "remove" if is_set => {
                     // Set.remove(element) -> Bool

@@ -1486,9 +1486,10 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     }
     let resolved = state.resolve_generic_witness(&ty)?;
     if !closed {
-        if crate::drop_plan::has_trivial_cleanup(&resolved)
-            && (state.config.typed_copy_limits.max_work != 0
-                || matches!(resolved, crate::types::TypeRef::Reference { .. }))
+        // Only a lexical reference bypasses the root charge. A generic
+        // witness still owes the visit even when it resolves to a reference.
+        if state.config.typed_copy_limits.max_work != 0
+            && crate::drop_plan::has_trivial_cleanup(&resolved)
         {
             retire_typed_slot(state, src);
             return Ok(DispatchResult::Continue);
@@ -1814,6 +1815,7 @@ enum DropWork<'a> {
     Value(Value, WorkPlan<'a>),
     Field { owner: Value, generation: u32, offset: usize, plan: WorkPlan<'a> },
     Free { owner: Value, generation: u32 },
+    FreeMap(super::flat_map::PendingDrop),
 }
 
 fn live_drop_owner(state: &InterpreterState, owner: Value, generation: u32)
@@ -1930,6 +1932,17 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
         }
         if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
             let table = super::flat_map::FlatMap::checked(state, value)?;
+            if !cells.insert(value.as_ptr::<u8>() as usize)
+                || table.backing_address().is_some_and(|address| !cells.insert(address))
+            {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "two exclusive owners refer to one Map allocation".into(),
+                });
+            }
+            // The detached table still owns a header after the final entry.
+            budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "typed destruction exceeds its runtime work budget".into(),
+            })?;
             let mut occupied = 0;
             let entry = entry.map(WorkPlan::generated);
             for pair in table.occupied() {
@@ -2042,6 +2055,10 @@ fn execute_drop_plan(
                 release_drop_owner(state, owner, generation)?;
                 continue;
             }
+            DropWork::FreeMap(receipt) => {
+                receipt.retire(state)?;
+                continue;
+            }
         };
         let plan = binding.plan();
         if empty_drop(value, plan) { continue; }
@@ -2089,13 +2106,18 @@ fn execute_drop_plan(
         }
         if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
             let retain = entry.iter().any(|plan| !matches!(plan, DropPlan::Ignore));
-            let entries = super::flat_map::take_entries(state, value, retain)?;
-            let entry = entry.map(WorkPlan::generated);
-            for pair in entries.into_iter().rev() {
-                for (element, declared) in pair.into_iter().zip(entry.iter()).rev() {
-                    push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
+            super::flat_map::take_entries(state, value, |receipt, table| {
+                push_drop_work(&mut work, DropWork::FreeMap(receipt), &mut budget)?;
+                if retain {
+                    let entry = entry.map(WorkPlan::generated);
+                    for pair in table.occupied().rev() {
+                        for (element, declared) in pair.into_iter().zip(entry.iter()).rev() {
+                            push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })?;
             continue;
         }
         if let DropPlan::Glue { owner, function, type_args, .. } = plan {

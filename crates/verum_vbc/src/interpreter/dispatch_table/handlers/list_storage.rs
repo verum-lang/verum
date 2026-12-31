@@ -435,6 +435,14 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
                 "List destruction requires an owned backing allocation",
             ));
         }
+        if let Some(base) = backing.owner {
+            // SAFETY: backing_view supplied the exact live allocation header.
+            // A matching byte extent cannot transfer ownership of hash buckets.
+            let allocation = unsafe { &*base.cast::<heap::ObjectHeader>() };
+            if allocation.flags.contains(heap::ObjectFlags::HASH_BUCKETS) {
+                return Err(invalid("List destruction cannot own hash buckets"));
+            }
+        }
         // SAFETY: the owner extent was checked and storage resolution validated the backing.
         let owner = unsafe {
             value

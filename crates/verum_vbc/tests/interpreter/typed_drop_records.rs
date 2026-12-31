@@ -99,6 +99,413 @@ fn budget_error(result: InterpreterResult<()>) {
     );
 }
 
+fn declared_map(f: &mut Fixture, value: TypeRef) -> TypeRef {
+    let module = Arc::make_mut(&mut f.state.module);
+    let mut map = TypeDescriptor {
+        id: RECORD,
+        name: module.intern_string("Map"),
+        origin_module: Some(module.intern_string("core.collections.map")),
+        kind: TypeKind::Record,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        ..Default::default()
+    };
+    for (id, name) in [(0, "K"), (1, "V")] {
+        map.type_params.push(TypeParamDescriptor {
+            id: TypeParamId(id),
+            name: module.intern_string(name),
+            ..Default::default()
+        });
+    }
+    module.types.push(map);
+    TypeRef::Instantiated {
+        base: RECORD,
+        args: [INT, value].into(),
+    }
+}
+
+#[test]
+fn flat_map_queues_its_own_header_after_the_last_payload() {
+    use super::super::{empty_collection::Storage, flat_map};
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, TypeRef::Concrete(TypeId::TEXT));
+    f.prepare_typed_drop(Value::unit(), map);
+    let baseline = (f.state.heap.object_count(), f.state.heap.allocated());
+    for storage in [Storage::Map, Storage::MethodMap] {
+        for populated in [false, true] {
+            let (owner, backing) = storage.allocate(&mut f.state, 4).unwrap();
+            let value = Value::from_ptr(owner.as_ptr());
+            let key = Value::from_i64(7);
+            let mut work = 2;
+            if populated {
+                let text = f.state.heap.alloc_text(b"owned by the map").unwrap();
+                let payload = Value::from_ptr(text.as_ptr());
+                let flat_map::Insertion::Inserted(slot) =
+                    flat_map::insert(&mut f.state, value, key, payload, true).unwrap()
+                else {
+                    panic!("fresh bucket")
+                };
+                flat_map::borrow_slot(
+                    &mut f.state,
+                    value,
+                    slot,
+                    crate::value::Capabilities::READ_ONLY,
+                )
+                .unwrap();
+                work += 2;
+            }
+            let address = owner.as_ptr() as usize;
+            f.state.current_exception =
+                populated.then(|| PendingException::Thrown(Value::from_i64(73)));
+            budget_error(run(&mut f, value, work - 1));
+            assert!(f.state.heap.contains(owner.as_ptr()));
+            assert!(f.state.heap.contains(backing.as_ptr()));
+            assert_eq!(f.state.heap.has_projections(address), populated);
+            run(&mut f, value, work).unwrap();
+            assert!(!f.state.heap.contains(owner.as_ptr()));
+            assert!(!f.state.heap.contains(backing.as_ptr()));
+            assert!(!f.state.heap.has_projections(address));
+            assert_eq!(
+                (f.state.heap.object_count(), f.state.heap.allocated()),
+                baseline
+            );
+            f.state.current_exception = None;
+        }
+    }
+}
+
+#[test]
+fn flat_map_repeated_typed_text_copies_release_only_their_own_storage() {
+    use super::super::{copy_typed, empty_collection::Storage, flat_map};
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, TypeRef::Concrete(TypeId::TEXT));
+    f.prepare_typed_drop(Value::unit(), map.clone());
+    let live = |f: &Fixture| {
+        (
+            f.state.heap.object_count(),
+            f.state.heap.allocated(),
+            f.state.cbgr_bridge_extents.len(),
+        )
+    };
+    let baseline = live(&f);
+    let source = Storage::Map.construct(&mut f.state, 4).unwrap();
+    let text = f.state.heap.alloc_text(b"original payload").unwrap();
+    let payload = Value::from_ptr(text.as_ptr());
+    let flat_map::Insertion::Inserted(slot) =
+        flat_map::insert(&mut f.state, source, Value::from_i64(7), payload, true).unwrap()
+    else {
+        panic!("fresh bucket")
+    };
+    flat_map::borrow_slot(
+        &mut f.state,
+        source,
+        slot,
+        crate::value::Capabilities::READ_ONLY,
+    )
+    .unwrap();
+    let populated = live(&f);
+    let work = f.state.config.typed_copy_limits.max_work;
+    for _ in 0..8 {
+        let copy = copy_typed::copy_declared(&mut f.state, source, &map).unwrap();
+        assert_ne!(copy, source);
+        assert_eq!(live(&f).2, populated.2 + 1);
+        run(&mut f, copy, work).unwrap();
+        assert_eq!(live(&f), populated);
+        assert!(f.state.heap.has_projections(source.as_ptr::<u8>() as usize));
+        assert!(f.state.heap.contains(text.as_ptr()));
+        assert_eq!(
+            f.state.read_text(payload).as_deref(),
+            Some("original payload")
+        );
+    }
+    run(&mut f, source, work).unwrap();
+    assert_eq!(live(&f), baseline);
+}
+
+#[test]
+fn map_payload_destructor_cannot_recursively_consume_its_parent() {
+    use super::super::{empty_collection::Storage, flat_map, panic_runtime};
+    use crate::{
+        bytecode::encode_instruction,
+        instruction::Instruction,
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+    };
+
+    const PAYLOAD: TypeId = TypeId(TypeId::FIRST_USER + 1);
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, TypeRef::Concrete(PAYLOAD));
+    f.prepare_typed_drop(Value::unit(), map.clone());
+    let module = Arc::make_mut(&mut f.state.module);
+    let mut payload = TypeDescriptor {
+        id: PAYLOAD,
+        name: module.intern_string("Payload"),
+        kind: TypeKind::Record,
+        size: VALUE_BYTES as u32,
+        alignment: VALUE_BYTES as u32,
+        drop_fn: Some(1),
+        ..Default::default()
+    };
+    payload.fields.push(FieldDescriptor {
+        name: module.intern_string("parent"),
+        type_ref: map.clone(),
+        declaration_type: Some(map.clone()),
+        ..Default::default()
+    });
+    module.types.push(payload);
+    let receiver = TypeRef::reference(
+        TypeRef::Concrete(PAYLOAD),
+        Mutability::Mutable,
+        CbgrTier::Tier0,
+    );
+    let mut destructor = FunctionDescriptor::new(module.intern_string("Payload.drop"));
+    destructor.id = FunctionId(1);
+    destructor.register_count = 2;
+    destructor.params.push(ParamDescriptor {
+        type_ref: receiver.clone(),
+        ..Default::default()
+    });
+    destructor.semantic_params = Some([Some(receiver)].into_iter().collect());
+    destructor.bytecode_offset = module.bytecode.len() as u32;
+    // Deliberately forge a second owner in the payload. The callback runs
+    // under a fresh DropTyped validation after its parent detached the table.
+    for op in [
+        Instruction::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        Instruction::DropTyped {
+            src: Reg(1),
+            type_ref: map,
+        },
+        Instruction::RetV,
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    destructor.bytecode_length = module.bytecode.len() as u32 - destructor.bytecode_offset;
+    module.add_function(destructor);
+
+    for storage in [Storage::Map, Storage::MethodMap] {
+        let (owner, buckets) = storage.allocate(&mut f.state, 4).unwrap();
+        let value = Value::from_ptr(owner.as_ptr());
+        let element = f.object(PAYLOAD, &[value]);
+        flat_map::insert(
+            &mut f.state,
+            value,
+            Value::from_i64(3),
+            Value::from_ptr(element.as_ptr()),
+            true,
+        )
+        .unwrap();
+        f.state.set_pc(2);
+        f.state.set_reg(Reg(0), value);
+        let generation = f.state.registers.get_generation(0);
+        let depth = f.state.call_stack.depth();
+        let Err(error) = handle_drop_typed(&mut f.state) else {
+            panic!("the payload destructor must not take ownership twice")
+        };
+        assert!(
+            panic_runtime::panic_class_message(&error)
+                .is_some_and(|message| message.contains("Map destruction already in progress")),
+            "{error:?}"
+        );
+        assert_eq!(f.state.call_stack.depth(), depth);
+        assert!(f.state.get_reg(Reg(0)).is_unit());
+        assert_eq!(f.state.registers.get_generation(0), generation + 1);
+        for object in [&owner, &buckets, &element] {
+            assert!(!f.state.heap.contains(object.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn flat_map_detached_for_payload_drop_rejects_reentry_and_a_changed_owner() {
+    use super::super::{empty_collection::Storage, flat_map};
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, INT);
+    f.prepare_typed_drop(Value::unit(), map);
+    for change in ["none", "epoch", "replaced"] {
+        let (owner, backing) = Storage::Map.allocate(&mut f.state, 4).unwrap();
+        let value = Value::from_ptr(owner.as_ptr());
+        let mut queued = None;
+        flat_map::take_entries(&mut f.state, value, |receipt, _| {
+            queued = Some(receipt);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!f.state.heap.contains(backing.as_ptr()));
+        // Re-enter through the actual DropTyped handler before the pending
+        // release runs. The second path must leave the owner and slot intact.
+        assert!(run(&mut f, value, 16).is_err());
+        assert!(
+            flat_map::insert(
+                &mut f.state,
+                value,
+                Value::from_i64(7),
+                Value::from_i64(8),
+                true
+            )
+            .is_err()
+        );
+        assert!(f.state.heap.contains(owner.as_ptr()));
+        let receipt = queued.unwrap();
+        if change == "none" {
+            // Advancing the issuer does not change the surviving allocation.
+            f.state.heap.advance_epoch();
+            receipt.retire(&mut f.state).unwrap();
+            assert!(!f.state.heap.contains(owner.as_ptr()));
+        } else {
+            if change == "epoch" {
+                // SAFETY: simulate address and generation reuse in another
+                // epoch without waiting for the allocator counter to wrap.
+                unsafe {
+                    (*owner.as_ptr()).epoch = owner.epoch().wrapping_add(1);
+                }
+            } else {
+                // SAFETY: install a live replacement table in our three-slot
+                // test descriptor, without changing its issuing generation.
+                let fresh = f.state.heap.alloc_hash_buckets(4).unwrap();
+                let fields = owner.data_ptr().cast::<Value>();
+                unsafe {
+                    fields.add(1).write(Value::from_i64(4));
+                    fields.add(2).write(Value::from_ptr(fresh.as_ptr()));
+                }
+            }
+            let live = f.state.heap.object_count();
+            assert!(receipt.retire(&mut f.state).is_err());
+            assert_eq!(f.state.heap.object_count(), live);
+            assert!(f.state.heap.contains(owner.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn flat_map_rejects_a_second_owner_before_detaching_any_bucket() {
+    use super::super::empty_collection::Storage;
+    for same_header in [true, false] {
+        let mut f = Fixture::new();
+        let map = declared_map(&mut f, INT);
+        f.prepare_typed_drop(Value::unit(), TypeRef::Tuple([map.clone(), map].into()));
+        let (owner, backing) = Storage::Map.allocate(&mut f.state, 4).unwrap();
+        let first = Value::from_ptr(owner.as_ptr());
+        let second = if same_header {
+            first
+        } else {
+            Value::from_ptr(
+                f.object(
+                    TypeId::MAP,
+                    &[
+                        Value::from_i64(0),
+                        Value::from_i64(4),
+                        Value::from_ptr(backing.as_ptr()),
+                    ],
+                )
+                .as_ptr(),
+            )
+        };
+        let tuple = f.object(TypeId::TUPLE, &[first, second]);
+        let failure = run(&mut f, Value::from_ptr(tuple.as_ptr()), 16).unwrap_err();
+        assert!(
+            matches!(failure, InterpreterError::InvalidOperand { message } if message.contains("two exclusive owners"))
+        );
+        for object in [first, second, Value::from_ptr(backing.as_ptr())] {
+            assert!(f.state.heap.contains(object.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn nested_list_map_drop_charges_each_owner_and_payload_before_consuming() {
+    use super::super::{empty_collection::Storage, flat_map};
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, INT);
+    let list = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [map].into(),
+    };
+    f.prepare_typed_drop(Value::unit(), TypeRef::Tuple([list].into()));
+    let live = |f: &Fixture| {
+        (
+            f.state.heap.object_count(),
+            f.state.heap.allocated(),
+            f.state.cbgr_bridge_extents.len(),
+        )
+    };
+    let baseline = live(&f);
+    for storage in [Storage::Map, Storage::MethodMap] {
+        let (owner, buckets) = storage.allocate(&mut f.state, 4).unwrap();
+        let map = Value::from_ptr(owner.as_ptr());
+        flat_map::insert(
+            &mut f.state,
+            map,
+            Value::from_i64(7),
+            Value::from_i64(91),
+            true,
+        )
+        .unwrap();
+        let address = super::cbgr_user_allocate(&mut f.state, VALUE_BYTES as i64, 8);
+        assert!(address > 0);
+        // SAFETY: the bridge registered a live, aligned Value-sized element.
+        unsafe { (address as *mut Value).write(map) };
+        let list = f.object(
+            TypeId::LIST,
+            &[
+                Value::from_i64(1),
+                Value::from_i64(1),
+                Value::from_i64(address),
+            ],
+        );
+        let tuple = f.object(TypeId::TUPLE, &[Value::from_ptr(list.as_ptr())]);
+        let value = Value::from_ptr(tuple.as_ptr());
+        let before = live(&f);
+        // Tuple, List, Map each require a visit and release, plus two scalar
+        // operands in the sole occupied bucket, even for ignored leaves.
+        budget_error(run(&mut f, value, 7));
+        assert_eq!(live(&f), before);
+        assert!(f.state.heap.contains(buckets.as_ptr()));
+        run(&mut f, value, 8).unwrap();
+        assert_eq!(live(&f), baseline);
+    }
+}
+
+#[test]
+fn owned_list_may_not_claim_a_map_bucket_array_in_either_field_order() {
+    use super::super::empty_collection::Storage;
+    for map_first in [true, false] {
+        let mut f = Fixture::new();
+        let map = declared_map(&mut f, INT);
+        let list = TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: [INT].into(),
+        };
+        let fields = if map_first { [map, list] } else { [list, map] };
+        f.prepare_typed_drop(Value::unit(), TypeRef::Tuple(fields.into()));
+        let (owner, buckets) = Storage::Map.allocate(&mut f.state, 4).unwrap();
+        let list = f.object(
+            TypeId::LIST,
+            &[
+                Value::from_i64(0),
+                Value::from_i64(8),
+                Value::from_ptr(buckets.as_ptr()),
+            ],
+        );
+        let mut values = [
+            Value::from_ptr(owner.as_ptr()),
+            Value::from_ptr(list.as_ptr()),
+        ];
+        if !map_first {
+            values.reverse();
+        }
+        let tuple = f.object(TypeId::TUPLE, &values);
+        let error = run(&mut f, Value::from_ptr(tuple.as_ptr()), 16).unwrap_err();
+        assert!(
+            matches!(error, InterpreterError::Panic { message } if message.contains("hash buckets"))
+        );
+        for object in [&owner, &buckets, &list, &tuple] {
+            assert!(f.state.heap.contains(object.as_ptr()));
+        }
+    }
+}
+
 #[test]
 fn three_ignored_fields_charge_root_and_release_on_every_visit() {
     let mut fixture = record(INT);

@@ -22,6 +22,14 @@ pub(super) struct FlatMap<'heap> {
     backing: Option<Value>,
 }
 
+fn is_flat_header(header: &heap::ObjectHeader) -> bool {
+    let word = std::mem::size_of::<Value>();
+    header.type_id == TypeId::MAP
+        && header.is_valid()
+        && !header.flags.contains(heap::ObjectFlags::VARIANT)
+        && (header.size as usize == 3 * word || header.size as usize == 4 * word)
+}
+
 impl<'heap> FlatMap<'heap> {
     pub(super) fn is_carrier(state: &InterpreterState, value: Value) -> bool {
         if !value.is_regular_ptr() || value.is_nil() || !state.heap.contains(value.as_ptr()) {
@@ -47,11 +55,7 @@ impl<'heap> FlatMap<'heap> {
         // SAFETY: exact heap membership establishes a live ObjectHeader.
         let header = unsafe { &*receiver.as_ptr::<heap::ObjectHeader>() };
         let value_size = std::mem::size_of::<Value>();
-        if header.type_id != TypeId::MAP
-            || !header.is_valid()
-            || header.flags.contains(heap::ObjectFlags::VARIANT)
-            || (header.size as usize != 3 * value_size && header.size as usize != 4 * value_size)
-        {
+        if !is_flat_header(header) {
             return Err(invalid("receiver does not have a flat Map header"));
         }
         // SAFETY: both supported runtime headers contain these three Value slots.
@@ -72,6 +76,9 @@ impl<'heap> FlatMap<'heap> {
             return Err(invalid("length exceeds capacity"));
         }
         if capacity == 0 {
+            if backing.is_unit() {
+                return Err(invalid("Map destruction already in progress"));
+            }
             // The source constructor uses integer zero; runtime constructors may
             // use nil. Neither authorizes a header read from an absent allocation.
             if backing.is_nil() || (backing.is_int() && backing.as_i64() == 0) {
@@ -129,6 +136,10 @@ impl<'heap> FlatMap<'heap> {
         })
     }
 
+    pub(super) fn backing_address(&self) -> Option<usize> {
+        self.backing.map(|value| value.as_ptr::<u8>() as usize)
+    }
+
     fn insertion_growth(&self) -> Option<usize> {
         if self.capacity == 0 {
             Some(16)
@@ -182,7 +193,7 @@ impl<'heap> FlatMap<'heap> {
 
     /// The checked allocation contains exactly two Values per bucket. Consume
     /// this view before executing user code that can mutate or release storage.
-    pub(super) fn occupied(&self) -> impl Iterator<Item = [Value; 2]> + '_ {
+    pub(super) fn occupied(&self) -> impl DoubleEndedIterator<Item = [Value; 2]> + '_ {
         (0..self.capacity).filter_map(|index| {
             // SAFETY: checked() validated both allocation extents.
             let pair = unsafe { *self.entries.add(index * 2).cast::<[Value; 2]>() };
@@ -257,7 +268,7 @@ pub(super) fn ensure_capacity(
 pub(super) enum Insertion {
     Inserted(*mut Value),
     Replaced(Value),
-    Occupied,
+    Occupied(Value),
 }
 
 /// Probe before growing: replacing an existing value and rejecting an occupied
@@ -273,7 +284,10 @@ pub(super) fn insert(
     let probe = table.probe(key, state);
     if let Some((index, true)) = probe {
         if !replace {
-            return Ok(Insertion::Occupied);
+            // SAFETY: this occupied bucket is in the checked backing. No
+            // allocation or guest operation intervened after the probe.
+            let current = unsafe { *table.pair(index)[1] };
+            return Ok(Insertion::Occupied(current));
         }
         let slot = table.pair(index)[1];
         state
@@ -362,34 +376,78 @@ pub(super) fn borrow_slot(
     )
 }
 
-/// Move the entries out of an exclusively borrowed map. No raw pointer crosses
-/// a destructor callback. Trivial keys and values require no staging allocation.
+/// A detached table stays visible to payload destructors until their last
+/// work item completes. Only this queued receipt can release its header.
+pub(super) struct PendingDrop {
+    address: usize,
+    generation: u32,
+    epoch: u16,
+}
+
+impl PendingDrop {
+    pub(super) fn retire(self, state: &mut InterpreterState) -> InterpreterResult<()> {
+        let changed = || InterpreterError::Panic {
+            message: "Map owner changed during entry cleanup".into(),
+        };
+        let pointer = state
+            .heap
+            .get_live_header(self.address)
+            .ok_or_else(changed)?;
+        // SAFETY: exact membership yielded the live header. No guest code
+        // can run between the identity checks and release.
+        let object = unsafe { heap::Object::from_raw(pointer.as_ptr()) }.ok_or_else(changed)?;
+        if object.generation() != self.generation
+            || object.epoch() != self.epoch
+            || !is_flat_header(object.header())
+        {
+            return Err(changed());
+        }
+        let fields = object.data_ptr().cast::<Value>();
+        // SAFETY: either validated header contains all three initialized
+        // slots. A replacement backing must remain with its current owner.
+        let detached = unsafe {
+            (*fields).try_as_i64() == Some(0)
+                && (*fields.add(1)).try_as_i64() == Some(0)
+                && (*fields.add(2)).is_unit()
+        };
+        if !detached {
+            return Err(changed());
+        }
+        // SAFETY: this receipt still owns the detached descriptor alone.
+        unsafe { state.heap.free(object) };
+        Ok(())
+    }
+}
+
+/// Queue all owner work before detaching anything. The callback may only
+/// populate the private drop stack. It cannot access the VM or run guest code.
 pub(super) fn take_entries(
     state: &mut InterpreterState,
     value: Value,
-    retain: bool,
-) -> InterpreterResult<Vec<[Value; 2]>> {
-    state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
+    queue: impl FnOnce(PendingDrop, &FlatMap<'_>) -> InterpreterResult<()>,
+) -> InterpreterResult<()> {
     let table = FlatMap::checked(state, value)?;
-    let mut entries = Vec::new();
-    if retain {
-        entries.reserve(table.len);
-        entries.extend(table.occupied());
-    }
-    // SAFETY: checked() validated both extents. No other heap operation or
-    // callback can intervene during the exclusive state borrow. Invalidate the
-    // backing pointer before freeing it so aliases see the empty map.
-    let allocation = unsafe {
-        *table.header = Value::from_i64(0);
-        *table.header.add(1) = Value::from_i64(0);
-        *table.header.add(2) = Value::nil();
-        table
-            .backing
-            .and_then(|backing| heap::Object::from_raw(backing.as_ptr()))
+    // SAFETY: checked established live membership of the exact header.
+    let owner = unsafe { &*value.as_ptr::<heap::ObjectHeader>() };
+    let receipt = PendingDrop {
+        address: value.as_ptr::<u8>() as usize,
+        generation: owner.generation,
+        epoch: owner.epoch,
     };
-    if let Some(allocation) = allocation {
-        // SAFETY: the receiver was detached above, before any user callback.
-        unsafe { state.heap.free(allocation) };
+    queue(receipt, &table)?;
+    let (header, backing) = (table.header, table.backing);
+    state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
+    // SAFETY: no callbacks or heap changes have intervened. Detach the
+    // checked backing before any payload destructor observes the owner.
+    unsafe {
+        *header = Value::from_i64(0);
+        *header.add(1) = Value::from_i64(0);
+        // Nil and integer zero are valid empty constructors. Unit marks
+        // a consumed backing while an entry destructor can still re-enter.
+        *header.add(2) = Value::unit();
+        if let Some(backing) = backing {
+            state.heap.free(heap::Object::from_raw(backing.as_ptr()).expect("checked map backing"));
+        }
     }
-    Ok(entries)
+    Ok(())
 }

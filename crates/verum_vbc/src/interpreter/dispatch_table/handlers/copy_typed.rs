@@ -860,18 +860,22 @@ enum Entry {
     Vacant,
 }
 struct Transaction {
-    entries: List<Entry>,
+    // A Text or a flat container needs a descriptor and at most one backing.
+    // Keep both receipts inline. Larger plans still reserve before any write.
+    entries: smallvec::SmallVec<[Entry; 2]>,
+    limit: usize,
 }
 impl Transaction {
-    fn new(capacity: usize) -> InterpreterResult<Self> {
-        let mut entries = List::new();
+    fn new(limit: usize) -> InterpreterResult<Self> {
+        let mut entries = smallvec::SmallVec::new();
         entries
-            .try_reserve_exact(capacity)
+            .try_reserve_exact(limit)
             .map_err(|_| failed(CopyFailure::AllocationFailure))?;
-        Ok(Self { entries })
+        Ok(Self { entries, limit })
     }
     fn room(&self) -> InterpreterResult<()> {
-        if self.entries.len() < self.entries.capacity() {
+        // Only preflight grants room, even when inline storage has spare slots.
+        if self.entries.len() < self.limit {
             Ok(())
         } else {
             Err(invalid(
