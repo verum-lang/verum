@@ -169,8 +169,8 @@ fn check(update: Update, cases: &[(i64, i64, i64, i64)]) {
         let require_native = update == Update::Increment
             && policy == JitPolicy::AllowNative
             && cfg!(all(
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
             ));
         // Reuse the same VM and compiled loop, including across different seeds.
         for &(limit, seed, write_at, expected) in cases {
@@ -348,7 +348,10 @@ fn a_throwing_call_on_the_exit_edge_preserves_the_loops_last_write() {
             .unwrap();
         let value = vm.execute_function(ENTRY).unwrap();
         assert_eq!(value.try_as_i64(), Some(17));
-        if cfg!(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))
+        if cfg!(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
+        ))
             && jit_policy == JitPolicy::AllowNative
         {
             assert_eq!(vm.state.baseline_jit().unwrap().live_frame_exits().returned, 1);

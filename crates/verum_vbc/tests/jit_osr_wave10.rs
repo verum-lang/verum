@@ -246,8 +246,8 @@ fn density7_from_cholesky_osr_all_four_loops_and_const_getter_metered_parity() {
             "max_instructions={max_instructions}: t0={v_t0} jit={v_jit}"
         );
         if cfg!(all(
-            target_arch = "aarch64",
-            any(target_os = "linux", target_os = "macos")
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
         )) {
             let exits = vm_jit.state.baseline_jit().unwrap().live_frame_exits();
             // 2 OSR loops in run_check + 4 OSR loops in from_cholesky + 4 whole-fn

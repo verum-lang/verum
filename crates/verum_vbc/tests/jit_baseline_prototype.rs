@@ -248,7 +248,10 @@ fn divisors_kernel_exact_parity_pc_map_and_timing_comparison() {
     let tier0_ns = t0_start.elapsed().as_nanos();
     assert_eq!(tier0_val, expected);
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let compiled =
             CompiledScalarRegion::compile(JitPolicy::AllowNative, &module, fid, &facts).unwrap();
@@ -286,7 +289,10 @@ fn divisors_kernel_exact_parity_pc_map_and_timing_comparison() {
 
 #[test]
 fn fuel_exhaustion_deopts_at_exact_pc_and_resumes_losslessly_in_tier0() {
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let (module, fid, facts) = build_sum_divisors_module();
         let limit = 400i64;
@@ -389,7 +395,10 @@ fn division_by_zero_deopts_at_exact_pc_matching_tier0_error() {
         Err(InterpreterError::DivisionByZero)
     ));
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let compiled =
             CompiledScalarRegion::compile(JitPolicy::AllowNative, &module, fid, &facts).unwrap();
@@ -457,7 +466,10 @@ fn scalar_bitwise_unary_and_compare_ops_match_tier0() {
         .unwrap();
     let module = Arc::new(module);
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let compiled =
             CompiledScalarRegion::compile(JitPolicy::AllowNative, &module, fid, &facts).unwrap();
@@ -675,7 +687,10 @@ fn oscillator_binary64_kernel_exact_parity_fuel_deopt_and_nan_compares() {
     let tier0_ns = t0.elapsed().as_nanos();
     assert_eq!(tier0_val.to_bits(), expected.to_bits());
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let compiled =
             CompiledScalarRegion::compile(JitPolicy::AllowNative, &module, fid, &facts).unwrap();
@@ -1095,7 +1110,10 @@ fn flow_sensitive_verifier_allows_disjoint_temp_reuse_and_rejects_mismatched_rea
     assert_eq!(f64::from_bits(value as u64), 5.0);
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1183,7 +1201,10 @@ fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
     assert!(big_cache.arena_mapped_bytes() <= 128 * 1024);
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn jit_cache_depth_cutoff_does_not_poison_deeper_callees() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1341,7 +1362,10 @@ fn live_interpreter_max_instructions_budget_parity_with_baseline_jit() {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1431,7 +1455,10 @@ fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     assert!(matches!(exit, NativeExit::DeoptToTier0 { .. }));
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn fast_leaf_register_abi_and_cmp_branch_fusion_match_tier0() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
@@ -1612,7 +1639,10 @@ fn list_ref_type(elem: verum_vbc::types::TypeId, mutable: bool) -> verum_vbc::ty
 }
 
 const NATIVE_LIST_HOST: bool =
-    cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")));
+    cfg!(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+    ));
 
 // A compiled entry can still decline the receiver, deopt before its first
 // store or return via native code. Compare outcomes on every host, including
@@ -3161,7 +3191,10 @@ fn view_forwarding_native_call_vbc_and_fuel_deopt_parity() {
         cache.get_or_compile(&arc_m, FunctionId(3)).is_none(),
         "caller of writable &mut view callee must fail closed"
     );
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let entry = cache
             .get_or_compile(&arc_m, FunctionId(1))
@@ -3386,7 +3419,10 @@ fn make_density() -> Density7 {
     //    `integration_l1 -> f_sqrt`, `is_hermitian -> f_abs + eps`, AND mutable
     //    caller `mutate_then_read(&mut self)` calling read-only `self.purity()`)
     //    MUST compile cleanly and return natively with zero deopts and bit-exact parity!
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         for (name, fid) in [
             ("trace", trace_id),
@@ -3461,7 +3497,10 @@ fn make_density() -> Density7 {
     assert_eq!(jit.7.to_bits(), t0.7.to_bits(), "mutate_then_read parity");
     assert_eq!(jit.8.to_bits(), t0.8.to_bits(), "calls_mut_callee fallback parity");
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         // All 8 read-only/mut-to-ro methods returned directly from native JIT,
         // plus calls_mut_callee ran cleanly on Tier-0 (calling native bump_diag + purity).
@@ -3516,7 +3555,10 @@ fn intercepted_runtime_bridge_and_wrapper_names_fail_closed_in_jit() {
         cache.get_or_compile(&arc_m, FunctionId(2)).is_none(),
         "core.io.stdio.println_empty must not bypass stdio intercept via JIT"
     );
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     assert!(
         cache.get_or_compile(&arc_m, FunctionId(3)).is_some(),
         "ordinary pure scalar function must still compile natively"
@@ -3677,7 +3719,10 @@ fn run_loop(n: Int) -> Float {
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         let arc_m = Arc::new(module.clone());
         let mut cache = JitCache::new(&arc_m, arc_m.functions.len());
@@ -3741,7 +3786,10 @@ fn run_loop(n: Int) -> Float {
         live_jit, live_t0,
         "JIT mode must preserve Tier-0 RecordPlan deterministic retirement (live_jit={live_jit} vs live_t0={live_t0})"
     );
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         assert!(exits.returned >= 300, "expected >= 300 native returns, got {exits:?}");
         assert_eq!(exits.deoptimized, 0, "expected zero deopts, got {exits:?}");
@@ -3934,7 +3982,10 @@ fn osr_oob_trigger(limit: Int) -> Float {
         live_jit, live_t0,
         "OSR JIT must preserve exact Tier-0 heap retirement (live_jit={live_jit} vs live_t0={live_t0})"
     );
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
     {
         // 32 calls * (>= 3 OSR loops in from_cholesky + 2 native methods is_hermitian/purity) >= 160
         assert!(

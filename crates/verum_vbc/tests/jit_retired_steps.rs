@@ -1,5 +1,8 @@
 //! T6848. Machine entry, exact logical budget and native-to-VM recovery.
-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#![cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

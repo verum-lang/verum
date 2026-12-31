@@ -2211,6 +2211,7 @@ fn retire(asm: &mut AArch64Assembler, mut steps: usize) {
     }
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedAArch64 {
     // X5 and X6 are caller-saved. A metered child uses a fresh VM frame.
     assert!(!metered || !region.has_calls);

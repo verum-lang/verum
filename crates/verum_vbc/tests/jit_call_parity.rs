@@ -20,8 +20,8 @@ const RESULT: Reg = Reg(1);
 const ORDINARY: &str = "foreign.identity";
 const UPPER: &str = "foreign.Char.make_ascii_uppercase";
 const NATIVE: bool = cfg!(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
 ));
 
 fn image(name: &str, input: Maybe<i64>, output: Reg, trap_before_call: bool) -> InterpreterImage {
@@ -297,4 +297,58 @@ fn process_tracing_observes_each_decline() {
         2,
         "{text}"
     );
+}
+
+#[test]
+fn revoking_native_permission_blocks_cold_and_warm_entries() {
+    use verum_vbc::jit::{CompiledScalarRegion, JitCompileError, exec_mem::ExecMemError};
+
+    for callee_only in [false, true] {
+        let mut program = image(ORDINARY, Some(97), RESULT, false);
+        if callee_only {
+            // Leave the parent in Tier 0 to exercise the zero-frame Call route.
+            let mut module = Arc::clone(program.module());
+            let m = Arc::make_mut(&mut module);
+            let child = m.typed_facts.get(FunctionId(1)).unwrap().clone();
+            m.typed_facts = TypedExecutionFacts::new();
+            m.typed_facts.insert(child).unwrap();
+            program = InterpreterImage::from_linked(module).unwrap();
+        }
+        let mut machine = vm(program, JitPolicy::AllowNative, 0);
+        let execute = |machine: &mut Interpreter| {
+            assert_eq!(machine.execute_function(ENTRY).unwrap().try_as_i64(), Some(97));
+        };
+        let bytes = |machine: &Interpreter| machine.state.baseline_jit().unwrap().arena_code_bytes();
+
+        machine.state.config.jit_policy = JitPolicy::Disabled;
+        execute(&mut machine);
+        assert_eq!(bytes(&machine), 0);
+        assert_eq!(exits(&machine), LiveFrameExits::default());
+
+        machine.state.config.jit_policy = JitPolicy::AllowNative;
+        execute(&mut machine);
+        let warm = exits(&machine);
+        let compiled = bytes(&machine);
+        if warm.returned == 0 {
+            let m = machine.state.module();
+            assert!(matches!(
+                CompiledScalarRegion::compile(
+                    JitPolicy::AllowNative, m, FunctionId(1), &m.typed_facts,
+                ),
+                Err(JitCompileError::ExecMem(
+                    ExecMemError::UnsupportedTarget(_) | ExecMemError::HostPermissionDenied(_)
+                ))
+            ));
+        }
+
+        machine.state.config.jit_policy = JitPolicy::Disabled;
+        execute(&mut machine);
+        assert_eq!(exits(&machine), warm);
+        assert_eq!(bytes(&machine), compiled);
+    }
+
+    let mut never_admitted = vm(image(ORDINARY, Some(97), RESULT, false), JitPolicy::Disabled, 0);
+    never_admitted.state.config.jit_policy = JitPolicy::AllowNative;
+    assert_eq!(never_admitted.execute_function(ENTRY).unwrap().try_as_i64(), Some(97));
+    assert!(never_admitted.state.baseline_jit().is_none());
 }

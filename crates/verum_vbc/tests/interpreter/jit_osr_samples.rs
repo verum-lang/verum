@@ -32,7 +32,10 @@ fn bounded_rows_keep_existing_sites_and_reconcile_overflow() {
     );
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
+))]
 mod live {
     use super::*;
     use crate::{

@@ -46,7 +46,10 @@ fn machine(jit_policy: JitPolicy) -> Interpreter {
         .unwrap()
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn compiled_call_cannot_authorize_last_use_before_ordinary_entry_or_after_reset() {
     use crate::jit::LiveFrameExits;

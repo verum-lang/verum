@@ -17,6 +17,7 @@ pub mod exec_mem;
 #[cfg(feature = "dispatch_samples")]
 mod osr_samples;
 pub mod verify;
+pub mod x86_64;
 
 pub use backend::{
     host_native_arch, host_supports_native_jit, EmittedCode, NativeArch, PcMapEntry, X86CallingConv,
@@ -151,7 +152,11 @@ fn emit_host_region(
     {
         Ok(aarch64::emit_region(region, metered))
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok(x86_64::emit_region(region, metered))
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = (region, metered);
         Err(ExecMemError::UnsupportedTarget(
@@ -296,28 +301,28 @@ fn execute_native_entry(
         views.as_ptr()
     };
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let run_slice = |buf: &mut [i64],
                      rem_fuel: &mut u64,
                      out_val: &mut i64,
                      deopt_pc: &mut u32|
      -> u32 {
-        // SAFETY: `entry_ptr` points to verified W^X-sealed AArch64 code matching
+        // SAFETY: `entry_ptr` points to verified W^X-sealed native code matching
         // `JitEntryFn`, `buf` holds `reg_count` i64 slots covering every verified register,
         // and `views_ptr` covers every verified `view_idx` in the region.
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
         // SAFETY: the additional output uniquely borrows a live u64 for
-        // this call. Unmetered code ignores it and may use X5 as scratch.
+        // this call. Unmetered code ignores it.
         unsafe { entry(buf.as_mut_ptr(), rem_fuel, out_val, deopt_pc, views_ptr, retired_ptr) }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let run_slice = |_buf: &mut [i64],
                      _rem_fuel: &mut u64,
                      _out_val: &mut i64,
                      _deopt_pc: &mut u32|
      -> u32 {
         let _ = (entry_ptr, views_ptr, retired_ptr);
-        unreachable!("native JIT code is only mapped on aarch64");
+        unreachable!("native JIT code is only mapped on aarch64 or x86_64");
     };
 
     if reg_count <= STACK_REG_WINDOW {
@@ -537,18 +542,20 @@ impl CompiledOsrLoop {
     }
 }
 
-enum OsrCacheSlot {
-    Unseen,
-    Loops(List<CompiledOsrLoop>),
-    None,
-}
-
+/// Each function owns exactly one routing decision. A native entry and an
+/// OSR group cannot coexist: after a full-function deopt we resume in Tier 0.
+/// Only functions with executable loops index the image's dense group list.
 enum JitSlot {
     Unseen,
     Compiling,
     Compiled(Box<CompiledEntry>),
-    Rejected,
+    CheckLoops,
+    Loops(usize),
+    Interpreted,
 }
+
+// Keep the per-function cost independent of the size of a loop descriptor.
+const _: () = assert!(size_of::<JitSlot>() <= 2 * size_of::<usize>());
 
 enum CompileSlotOutcome {
     Compiled,
@@ -577,7 +584,7 @@ pub struct JitCache {
     verified_functions: usize,
     arena: ExecCodeArena,
     slots: List<JitSlot>,
-    osr_slots: List<OsrCacheSlot>,
+    loop_groups: List<List<CompiledOsrLoop>>,
     exits: LiveFrameExits,
     #[cfg(feature = "dispatch_samples")]
     osr_samples: OsrSamples,
@@ -587,17 +594,13 @@ pub struct JitCache {
 impl JitCache {
     pub fn new(module: &Arc<VbcModule>, verified_functions: usize) -> Self {
         let mut slots = List::with_capacity(verified_functions);
-        let mut osr_slots = List::with_capacity(verified_functions);
-        for _ in 0..verified_functions {
-            slots.push(JitSlot::Unseen);
-            osr_slots.push(OsrCacheSlot::Unseen);
-        }
+        slots.resize_with(verified_functions, || JitSlot::Unseen);
         Self {
             owner: Arc::downgrade(module),
             verified_functions,
             arena: ExecCodeArena::new(),
             slots,
-            osr_slots,
+            loop_groups: List::new(),
             exits: LiveFrameExits::default(),
             #[cfg(feature = "dispatch_samples")]
             osr_samples: OsrSamples::default(),
@@ -614,9 +617,7 @@ impl JitCache {
             for slot in self.slots.iter_mut() {
                 *slot = JitSlot::Unseen;
             }
-            for osr in self.osr_slots.iter_mut() {
-                *osr = OsrCacheSlot::Unseen;
-            }
+            self.loop_groups.clear();
             self.arena = ExecCodeArena::new();
         }
     }
@@ -648,10 +649,16 @@ impl JitCache {
         self.arena.slab_count()
     }
 
-    /// Cheap O(1) read-only check before taking the JIT cache on a loop header.
-    /// Only functions rejected from whole-function JIT (`JitSlot::Rejected`)
-    /// use mid-function loop OSR so a whole-function deopt resumes purely in
-    /// Tier-0 without compiling a redundant loop copy.
+    /// Portable execution may take over only after both native routes
+    /// declined the function for the bound image and current metering mode.
+    #[cfg(feature = "portable_loops")]
+    #[inline]
+    pub(crate) fn declined_function(&self, module: &Arc<VbcModule>, id: FunctionId) -> bool {
+        self.is_bound_to(module)
+            && matches!(self.slots.get(id.0 as usize), Some(JitSlot::Interpreted))
+    }
+
+    /// Probe an already compiled loop or request one lazy verification.
     #[inline]
     pub fn may_have_osr_at(
         &self,
@@ -662,13 +669,9 @@ impl JitCache {
         if !self.is_bound_to(module) {
             return false;
         }
-        let idx = func_id.0 as usize;
-        if !matches!(self.slots.get(idx), Some(JitSlot::Rejected)) {
-            return false;
-        }
-        match self.osr_slots.get(idx) {
-            Some(OsrCacheSlot::Unseen) => true,
-            Some(OsrCacheSlot::Loops(loops)) => loops.iter().any(|l| l.entry_pc == pc),
+        match self.slots.get(func_id.0 as usize) {
+            Some(JitSlot::CheckLoops) => true,
+            Some(JitSlot::Loops(group)) => self.loop_groups[*group].iter().any(|l| l.entry_pc == pc),
             _ => false,
         }
     }
@@ -685,23 +688,18 @@ impl JitCache {
             return None;
         }
         let idx = func_id.0 as usize;
-        if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Rejected) {
-            return None;
-        }
-        if matches!(self.osr_slots[idx], OsrCacheSlot::Unseen) {
+        if matches!(self.slots.get(idx)?, JitSlot::CheckLoops) {
             self.compile_osr_slot(module.as_ref(), func_id);
         }
-        match &self.osr_slots[idx] {
-            OsrCacheSlot::Loops(loops) => loops.iter().find(|l| l.entry_pc == entry_pc),
+        match self.slots[idx] {
+            JitSlot::Loops(group) => self.loop_groups[group].iter().find(|l| l.entry_pc == entry_pc),
             _ => None,
         }
     }
 
     fn compile_osr_slot(&mut self, module: &VbcModule, func_id: FunctionId) {
         let idx = func_id.0 as usize;
-        if idx >= self.verified_functions || !matches!(self.osr_slots[idx], OsrCacheSlot::Unseen) {
-            return;
-        }
+        debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops));
         let metered = *self.metered.get_or_insert(false);
         let mut nested_frames = 0u8;
         let verified_loops: List<VerifiedOsrLoop> = verify_osr_loop_regions_with_callees(
@@ -725,10 +723,6 @@ impl JitCache {
                 }
             },
         );
-        if verified_loops.is_empty() {
-            self.osr_slots[idx] = OsrCacheSlot::None;
-            return;
-        }
         let mut compiled: List<CompiledOsrLoop> = List::with_capacity(verified_loops.len());
         for osr in verified_loops {
             let Ok(emitted) = emit_host_region(&osr.region, metered) else {
@@ -773,10 +767,12 @@ impl JitCache {
                 deopt_slot_maps,
             });
         }
-        self.osr_slots[idx] = if compiled.is_empty() {
-            OsrCacheSlot::None
+        self.slots[idx] = if compiled.is_empty() {
+            JitSlot::Interpreted
         } else {
-            OsrCacheSlot::Loops(compiled)
+            let group = self.loop_groups.len();
+            self.loop_groups.push(compiled);
+            JitSlot::Loops(group)
         };
     }
 
@@ -917,17 +913,17 @@ impl JitCache {
                 return CompileSlotOutcome::DepthExceeded;
             }
             Err(_) => {
-                self.slots[idx] = JitSlot::Rejected;
+                self.slots[idx] = JitSlot::CheckLoops;
                 return CompileSlotOutcome::Rejected;
             }
         };
 
         let Ok(emitted) = emit_host_region(&region, metered) else {
-            self.slots[idx] = JitSlot::Rejected;
+            self.slots[idx] = JitSlot::CheckLoops;
             return CompileSlotOutcome::Rejected;
         };
         let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
-            self.slots[idx] = JitSlot::Rejected;
+            self.slots[idx] = JitSlot::CheckLoops;
             return CompileSlotOutcome::Rejected;
         };
 
@@ -1398,12 +1394,12 @@ fn run_native_window(
         views.as_ptr()
     };
     let retired_ptr = std::ptr::from_mut(retired);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let status = {
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
         unsafe { entry(buf.as_mut_ptr(), &mut rem_fuel, &mut out_val, &mut deopt_pc, views_ptr, retired_ptr) }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let status = {
         let _ = (entry_ptr, buf, views_ptr, retired_ptr, &mut out_val);
         STATUS_DEOPT_TO_TIER0

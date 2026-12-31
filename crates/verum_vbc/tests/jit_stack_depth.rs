@@ -102,8 +102,8 @@ fn exact_fit(vm: &mut Interpreter, root: u32, policy: JitPolicy) {
     let value = vm.execute_function(FunctionId(root)).unwrap();
     assert_eq!(value.try_as_i64(), Some(100 + i64::from(LEAF - root)));
     let native = cfg!(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "macos")
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
     )) && policy == JitPolicy::AllowNative;
     let after = exits(vm);
     assert_eq!(
@@ -169,8 +169,8 @@ fn two_folded_getters_fit_two_frames_and_retire_exactly_seven_ops() {
                 // Interpreting the caller and compiling each getter instead
                 // would return twice, not once.
                 let native = cfg!(all(
-                    target_arch = "aarch64",
-                    any(target_os = "linux", target_os = "macos")
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
+                    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
                 )) && jit_policy == JitPolicy::AllowNative;
                 assert_eq!(exits(&vm).returned, u64::from(native));
                 assert_eq!(exits(&vm).deoptimized, 0);
@@ -188,7 +188,10 @@ fn four_direct_edges_fit_five_live_frames() {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")
+))]
 #[test]
 fn bottom_up_compilation_cannot_hide_a_fifth_native_edge() {
     let module = chain();

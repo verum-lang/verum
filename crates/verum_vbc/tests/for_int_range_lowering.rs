@@ -281,7 +281,7 @@ fn run_density7_for() -> Float {
     let (jit_bits, exits) = run(JitPolicy::AllowNative);
     let (t0_bits, _) = run(JitPolicy::Disabled);
     assert_eq!(jit_bits, t0_bits);
-    #[cfg(all(target_arch = "aarch64", unix))]
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(unix, windows)))]
     assert_eq!(
         exits,
         verum_vbc::jit::LiveFrameExits {

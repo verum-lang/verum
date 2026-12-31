@@ -80,7 +80,7 @@ pub const fn host_native_arch() -> Option<NativeArch> {
 #[inline]
 pub const fn host_supports_native_jit() -> bool {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(
             target_os = "macos",
             target_os = "linux",
@@ -92,7 +92,7 @@ pub const fn host_supports_native_jit() -> bool {
         true
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(
             target_os = "macos",
             target_os = "linux",

@@ -248,7 +248,7 @@ fn softplus_compiles_whole_function_with_exp_ln_and_exact_metered_parity() {
                 "metered softplus instruction count must match Tier-0 exactly"
             );
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             let exits = vm_jit.state.baseline_jit().expect("jit").live_frame_exits();
             assert!(
@@ -370,7 +370,7 @@ fn density7_osr_admits_all_five_from_cholesky_loops_sigma_copy_multiply_and_zero
         res_t0.as_f64()
     );
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let exits = vm_jit.state.baseline_jit().expect("jit").live_frame_exits();
         assert!(
