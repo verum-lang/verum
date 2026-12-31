@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/dbstat/foreign_key_info/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstat, foreign_key_info
+
+mount core.database.sqlite.native.dbstat.foreign_key_info.{
+    DbstatFkAction, fk_action_text, FkMatch, fk_match_text,
+    foreign_key_row, fk_list_set,
+};
+
+@test
+fn test_fk_action_and_match_text() {
+    assert_eq(fk_action_text(&DbstatFkAction.FaNoAction), "NO ACTION");
+    assert_eq(fk_action_text(&DbstatFkAction.FaRestrict), "RESTRICT");
+    assert_eq(fk_action_text(&DbstatFkAction.FaSetNull), "SET NULL");
+    assert_eq(fk_action_text(&DbstatFkAction.FaSetDefault), "SET DEFAULT");
+    assert_eq(fk_action_text(&DbstatFkAction.FaCascade), "CASCADE");
+
+    assert_eq(fk_match_text(&FkMatch.FmNone), "NONE");
+    assert_eq(fk_match_text(&FkMatch.FmPartial), "PARTIAL");
+    assert_eq(fk_match_text(&FkMatch.FmFull), "FULL");
+}
+
+@test
+fn test_fk_list_set_and_group_count() {
+    let mut set = fk_list_set("orders");
+    assert_eq(set.len(), 0);
+    assert_eq(set.fk_group_count(), 0);
+
+    // Composite FK id=0 with two columns (seq=0, seq=1)
+    set.add(foreign_key_row(
+        0, 0, "accounts", "tenant_id", "tenant_id",
+        DbstatFkAction.FaNoAction, DbstatFkAction.FaCascade, FkMatch.FmNone,
+    ));
+    set.add(foreign_key_row(
+        0, 1, "accounts", "account_id", "id",
+        DbstatFkAction.FaNoAction, DbstatFkAction.FaCascade, FkMatch.FmNone,
+    ));
+    // Distinct single-column FK id=1
+    set.add(foreign_key_row(
+        1, 0, "currencies", "currency", "code",
+        DbstatFkAction.FaRestrict, DbstatFkAction.FaSetNull, FkMatch.FmFull,
+    ));
+
+    assert_eq(set.len(), 3);
+    assert_eq(set.fk_group_count(), 2);
+}

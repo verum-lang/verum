@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/dbstat/page_stat/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstat, page_stat
+
+mount core.database.sqlite.native.dbstat.page_stat.{
+    PageType, page_type_text, dbstat_row, dbstat_table_new,
+};
+
+@test
+fn test_page_type_row_metrics_and_table_totals() {
+    assert_eq(page_type_text(&PageType.PtInternal), "internal");
+    assert_eq(page_type_text(&PageType.PtLeaf), "leaf");
+    assert_eq(page_type_text(&PageType.PtOverflow), "overflow");
+
+    let zero_pg = dbstat_row("t", "/0", 1_i64, PageType.PtLeaf, 0, 0, 0, 0, 0_i64, 0);
+    assert_eq(zero_pg.fill_ratio(), 0.0_f64);
+    assert_eq(zero_pg.overhead(), 0);
+
+    let r1 = dbstat_row("users", "/0", 2_i64, PageType.PtInternal, 4, 2048, 1024, 512, 4096_i64, 4096);
+    assert_eq(r1.fill_ratio(), 0.5_f64);
+    assert_eq(r1.overhead(), 1024);
+
+    let r2 = dbstat_row("users", "/0/0", 3_i64, PageType.PtLeaf, 20, 3000, 500, 200, 8192_i64, 4096);
+    assert_eq(r2.overhead(), 596);
+
+    let r3 = dbstat_row("users", "/0/1", 4_i64, PageType.PtLeaf, 10, 1000, 200, 150, 12288_i64, 4096);
+    let r4 = dbstat_row("blobs", "/0/0+", 5_i64, PageType.PtOverflow, 1, 4092, 0, 4092, 16384_i64, 4096);
+
+    let mut tbl = dbstat_table_new();
+    assert_eq(tbl.len(), 0);
+    tbl.add(r1);
+    tbl.add(r2);
+    tbl.add(r3);
+    tbl.add(r4);
+
+    assert_eq(tbl.len(), 4);
+    assert_eq(tbl.total_payload(), 10140_i64);
+    assert_eq(tbl.total_unused(), 1724_i64);
+    assert_eq(tbl.page_count_for_kind(&PageType.PtInternal), 1);
+    assert_eq(tbl.page_count_for_kind(&PageType.PtLeaf), 2);
+    assert_eq(tbl.page_count_for_kind(&PageType.PtOverflow), 1);
+}

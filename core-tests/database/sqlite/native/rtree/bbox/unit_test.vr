@@ -1,0 +1,62 @@
+// =============================================================================
+// database/sqlite/native/rtree/bbox/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree, bbox
+
+mount core.collections.List;
+mount core.database.sqlite.native.rtree.bbox.{bbox_new, bbox};
+
+fn make_box2(x0: Float64, y0: Float64, x1: Float64, y1: Float64) -> core.database.sqlite.native.rtree.bbox.BoundingBox {
+    let mut lo: List<Float64> = List.new();
+    lo.push(x0);
+    lo.push(y0);
+    let mut hi: List<Float64> = List.new();
+    hi.push(x1);
+    hi.push(y1);
+    bbox(lo, hi)
+}
+
+@test
+fn test_bbox_geometry_and_predicates() {
+    let empty = bbox_new(0);
+    assert_eq(empty.dimension(), 0);
+    assert_eq(empty.area(), 0.0_f64);
+
+    let zero2 = bbox_new(2);
+    assert_eq(zero2.dimension(), 2);
+    assert_eq(zero2.area(), 0.0_f64);
+
+    let a = make_box2(0.0_f64, 0.0_f64, 4.0_f64, 3.0_f64);
+    let b = make_box2(2.0_f64, 1.0_f64, 6.0_f64, 4.0_f64);
+    let c = make_box2(1.0_f64, 1.0_f64, 2.0_f64, 2.0_f64);
+    let far = make_box2(10.0_f64, 10.0_f64, 12.0_f64, 12.0_f64);
+
+    assert_eq(a.area(), 12.0_f64);
+    assert(a.intersects(&b));
+    assert(!a.intersects(&far));
+    assert(a.covers(&c));
+    assert(!c.covers(&a));
+
+    let mut pt_in: List<Float64> = List.new();
+    pt_in.push(2.0_f64);
+    pt_in.push(1.5_f64);
+    assert(a.contains_point(&pt_in));
+
+    let mut pt_out: List<Float64> = List.new();
+    pt_out.push(5.0_f64);
+    pt_out.push(1.5_f64);
+    assert(!a.contains_point(&pt_out));
+
+    // Enlarged box covering a [0..4, 0..3] and b [2..6, 1..4] is [0..6, 0..4] => area 24
+    let merged = a.enlarged_to(&b);
+    assert_eq(merged.area(), 24.0_f64);
+    assert_eq(a.enlargement(&b), 12.0_f64);
+    assert_eq(a.enlargement(&c), 0.0_f64);
+
+    // Clone preserves geometry
+    let cloned = a.clone();
+    assert_eq(cloned.area(), 12.0_f64);
+}

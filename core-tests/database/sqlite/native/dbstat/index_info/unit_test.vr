@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/dbstat/index_info/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstat, index_info
+
+mount core.database.sqlite.native.dbstat.index_info.{
+    IndexOrigin, origin_text,
+    index_list_row, index_info_row, index_info_set, index_list_set,
+};
+
+@test
+fn test_index_origin_and_sets() {
+    assert_eq(origin_text(&IndexOrigin.IoCreated), "c");
+    assert_eq(origin_text(&IndexOrigin.IoUnique), "u");
+    assert_eq(origin_text(&IndexOrigin.IoPrimaryKey), "pk");
+
+    let mut info = index_info_set("idx_users_email");
+    assert_eq(info.len(), 0);
+    info.add(index_info_row(0, 2, "email"));
+    info.add(index_info_row(1, 0, "id"));
+    assert_eq(info.len(), 2);
+
+    let mut list = index_list_set("users");
+    assert_eq(list.len(), 0);
+    assert_eq(list.unique_count(), 0);
+
+    list.add(index_list_row(0, "sqlite_autoindex_users_1", true, IndexOrigin.IoPrimaryKey, false));
+    list.add(index_list_row(1, "idx_users_email", true, IndexOrigin.IoUnique, false));
+    list.add(index_list_row(2, "idx_users_active", false, IndexOrigin.IoCreated, true));
+
+    assert_eq(list.len(), 3);
+    assert_eq(list.unique_count(), 2);
+}

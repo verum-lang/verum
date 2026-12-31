@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/vtab_helpers/nochange/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_helpers, nochange
+
+mount core.database.sqlite.native.vtab_helpers.nochange.{
+    signal_on, signal_off, is_active, as_int,
+};
+
+@test
+fn test_nochange_signal_on_and_off() {
+    let on = signal_on(3);
+    assert(is_active(&on, 3));
+    assert_eq(as_int(&on, 3), 1);
+    assert(!is_active(&on, 2));
+    assert_eq(as_int(&on, 2), 0);
+
+    let off = signal_off();
+    assert(!is_active(&off, -1));
+    assert(!is_active(&off, 0));
+    assert_eq(as_int(&off, 0), 0);
+}

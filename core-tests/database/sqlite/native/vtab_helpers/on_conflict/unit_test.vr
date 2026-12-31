@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/vtab_helpers/on_conflict/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_helpers, on_conflict
+
+mount core.database.sqlite.native.vtab_helpers.on_conflict.{
+    OnConflictAction, action_numeric, action_name, from_numeric,
+};
+
+@test
+fn test_on_conflict_actions_and_roundtrip() {
+    assert_eq(action_numeric(&OnConflictAction.CaRollback), 1);
+    assert_eq(action_numeric(&OnConflictAction.CaIgnore), 2);
+    assert_eq(action_numeric(&OnConflictAction.CaFail), 3);
+    assert_eq(action_numeric(&OnConflictAction.CaAbort), 4);
+    assert_eq(action_numeric(&OnConflictAction.CaReplace), 5);
+
+    assert_eq(action_name(&OnConflictAction.CaRollback), "ROLLBACK");
+    assert_eq(action_name(&OnConflictAction.CaIgnore), "IGNORE");
+    assert_eq(action_name(&OnConflictAction.CaFail), "FAIL");
+    assert_eq(action_name(&OnConflictAction.CaAbort), "ABORT");
+    assert_eq(action_name(&OnConflictAction.CaReplace), "REPLACE");
+
+    assert_eq(action_name(&from_numeric(1)), "ROLLBACK");
+    assert_eq(action_name(&from_numeric(2)), "IGNORE");
+    assert_eq(action_name(&from_numeric(3)), "FAIL");
+    assert_eq(action_name(&from_numeric(4)), "ABORT");
+    assert_eq(action_name(&from_numeric(5)), "REPLACE");
+    assert_eq(action_name(&from_numeric(99)), "ABORT");
+}

@@ -1,0 +1,52 @@
+// =============================================================================
+// database/sqlite/native/rtree/split/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree, split
+
+mount core.collections.List;
+mount core.database.sqlite.native.rtree.bbox.{BoundingBox, bbox};
+mount core.database.sqlite.native.rtree.split.{empty_groups, quadratic_split};
+
+fn box2(x0: Float64, y0: Float64, x1: Float64, y1: Float64) -> BoundingBox {
+    let mut lo: List<Float64> = List.new();
+    lo.push(x0);
+    lo.push(y0);
+    let mut hi: List<Float64> = List.new();
+    hi.push(x1);
+    hi.push(y1);
+    bbox(lo, hi)
+}
+
+@test
+fn test_quadratic_split_clusters_and_edge_cases() {
+    let empty = empty_groups();
+    let (ea, eb) = empty.partitions();
+    assert_eq(ea.len(), 0);
+    assert_eq(eb.len(), 0);
+
+    // Fewer than 2 boxes returns empty groups
+    let mut single: List<BoundingBox> = List.new();
+    single.push(box2(0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64));
+    let sp1 = quadratic_split(&single, 1);
+    let (s1a, s1b) = sp1.partitions();
+    assert_eq(s1a.len(), 0);
+    assert_eq(s1b.len(), 0);
+
+    // Two clearly separated clusters: near origin vs near (100, 100)
+    let mut boxes: List<BoundingBox> = List.new();
+    boxes.push(box2(0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64));
+    boxes.push(box2(1.0_f64, 0.0_f64, 2.0_f64, 1.0_f64));
+    boxes.push(box2(0.0_f64, 1.0_f64, 1.0_f64, 2.0_f64));
+    boxes.push(box2(100.0_f64, 100.0_f64, 101.0_f64, 101.0_f64));
+    boxes.push(box2(101.0_f64, 100.0_f64, 102.0_f64, 101.0_f64));
+    boxes.push(box2(100.0_f64, 101.0_f64, 101.0_f64, 102.0_f64));
+
+    let groups = quadratic_split(&boxes, 2);
+    let (ga, gb) = groups.partitions();
+    assert_eq(ga.len(), 3);
+    assert_eq(gb.len(), 3);
+    assert_eq(ga.len() + gb.len(), 6);
+}

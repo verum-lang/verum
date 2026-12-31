@@ -1,0 +1,55 @@
+// =============================================================================
+// database/sqlite/native/dbstat/series/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstat, series
+
+mount core.database.sqlite.native.dbstat.series.{
+    SeriesCursor, series_params, series_default_step, cursor_open, estimate_row_count,
+};
+
+@test
+fn test_series_forward_reverse_zero_step_and_empty() {
+    assert_eq(series_default_step(), 1_i64);
+
+    let p_asc = series_params(1_i64, 9_i64, 2_i64);
+    assert_eq(estimate_row_count(&p_asc), 5_i64);
+    let asc = SeriesCursor.collect(cursor_open(p_asc), 16);
+    assert_eq(asc.len(), 5);
+    assert_eq(asc[0], 1_i64);
+    assert_eq(asc[4], 9_i64);
+
+    // Zero step normalizes to +1
+    let p_zero = series_params(3_i64, 5_i64, 0_i64);
+    assert_eq(estimate_row_count(&p_zero), 3_i64);
+    let mut cur = cursor_open(p_zero);
+    assert(!cur.at_eof());
+    assert_eq(cur.current_value(), 3_i64);
+    cur.next();
+    assert_eq(cur.current_value(), 4_i64);
+    cur.next();
+    assert_eq(cur.current_value(), 5_i64);
+    cur.next();
+    assert(cur.at_eof());
+
+    // Negative step descending
+    let p_desc = series_params(10_i64, 4_i64, -3_i64);
+    assert_eq(estimate_row_count(&p_desc), 3_i64);
+    let desc = SeriesCursor.collect(cursor_open(p_desc), 16);
+    assert_eq(desc.len(), 3);
+    assert_eq(desc[0], 10_i64);
+    assert_eq(desc[1], 7_i64);
+    assert_eq(desc[2], 4_i64);
+
+    // Empty ranges
+    let p_empty = series_params(10_i64, 5_i64, 1_i64);
+    assert_eq(estimate_row_count(&p_empty), 0_i64);
+    assert(cursor_open(p_empty).at_eof());
+
+    // Cap bounds collection
+    let capped = SeriesCursor.collect(cursor_open(series_params(0_i64, 100_i64, 1_i64)), 4);
+    assert_eq(capped.len(), 4);
+    assert_eq(capped[3], 3_i64);
+}

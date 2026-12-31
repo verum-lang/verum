@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/config/value/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, config, value
+
+mount core.database.sqlite.native.config.value.{
+    ConfigValue, value_kind_name, as_bool, as_int,
+};
+
+@test
+fn test_config_value_variants_and_coercions() {
+    let vt = ConfigValue.CvBool(true);
+    let vf = ConfigValue.CvBool(false);
+    let vi0 = ConfigValue.CvInt(0);
+    let vi7 = ConfigValue.CvInt(7);
+    let v64 = ConfigValue.CvInt64(42_i64);
+    let v64z = ConfigValue.CvInt64(0_i64);
+    let vtxt = ConfigValue.CvText("wal");
+    let vabs = ConfigValue.CvAbsent;
+
+    assert_eq(value_kind_name(&vt), "bool");
+    assert_eq(value_kind_name(&vi7), "int");
+    assert_eq(value_kind_name(&v64), "int64");
+    assert_eq(value_kind_name(&vtxt), "text");
+    assert_eq(value_kind_name(&vabs), "absent");
+
+    assert(as_bool(&vt));
+    assert(!as_bool(&vf));
+    assert(!as_bool(&vi0));
+    assert(as_bool(&vi7));
+    assert(as_bool(&v64));
+    assert(!as_bool(&v64z));
+    assert(!as_bool(&vtxt));
+    assert(!as_bool(&vabs));
+
+    assert_eq(as_int(&vt), 1);
+    assert_eq(as_int(&vf), 0);
+    assert_eq(as_int(&vi7), 7);
+    assert_eq(as_int(&v64), 42);
+    assert_eq(as_int(&vtxt), 0);
+    assert_eq(as_int(&vabs), 0);
+}

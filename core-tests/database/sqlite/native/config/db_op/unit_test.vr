@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/config/db_op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, config, db_op
+
+mount core.database.sqlite.native.config.db_op.{
+    DbConfigOp, op_numeric, op_name,
+};
+
+@test
+fn test_db_config_op_codes_and_names() {
+    assert_eq(op_numeric(&DbConfigOp.DbcMainDbName), 1000);
+    assert_eq(op_name(&DbConfigOp.DbcMainDbName), "SQLITE_DBCONFIG_MAINDBNAME");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcEnableFkey), 1002);
+    assert_eq(op_name(&DbConfigOp.DbcEnableFkey), "SQLITE_DBCONFIG_ENABLE_FKEY");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcEnableLoadExtension), 1005);
+    assert_eq(op_name(&DbConfigOp.DbcEnableLoadExtension), "SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcDefensive), 1010);
+    assert_eq(op_name(&DbConfigOp.DbcDefensive), "SQLITE_DBCONFIG_DEFENSIVE");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcTrustedSchema), 1017);
+    assert_eq(op_name(&DbConfigOp.DbcTrustedSchema), "SQLITE_DBCONFIG_TRUSTED_SCHEMA");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcReverseScanOrder), 1019);
+    assert_eq(op_name(&DbConfigOp.DbcReverseScanOrder), "SQLITE_DBCONFIG_REVERSE_SCANORDER");
+
+    assert_eq(op_numeric(&DbConfigOp.DbcUnknown(1999)), 1999);
+    assert_eq(op_name(&DbConfigOp.DbcUnknown(1999)), "SQLITE_DBCONFIG_UNKNOWN");
+}

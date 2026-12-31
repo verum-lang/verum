@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/rtree/tree/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree, tree
+
+mount core.collections.List;
+mount core.database.sqlite.native.rtree.bbox.{BoundingBox, bbox};
+mount core.database.sqlite.native.rtree.tree.{rtree_new};
+
+fn box2(x0: Float64, y0: Float64, x1: Float64, y1: Float64) -> BoundingBox {
+    let mut lo: List<Float64> = List.new();
+    lo.push(x0);
+    lo.push(y0);
+    let mut hi: List<Float64> = List.new();
+    hi.push(x1);
+    hi.push(y1);
+    bbox(lo, hi)
+}
+
+@test
+fn test_rtree_insert_search_and_delete() {
+    let mut tree = rtree_new(2, 4);
+    assert_eq(tree.node_count(), 1);
+
+    tree.insert(101_i64, box2(0.0_f64, 0.0_f64, 2.0_f64, 2.0_f64));
+    tree.insert(102_i64, box2(1.0_f64, 1.0_f64, 3.0_f64, 3.0_f64));
+    tree.insert(103_i64, box2(10.0_f64, 10.0_f64, 12.0_f64, 12.0_f64));
+
+    let hits = tree.search(&box2(1.5_f64, 1.5_f64, 2.5_f64, 2.5_f64));
+    assert_eq(hits.len(), 2);
+    assert_eq(hits[0], 101_i64);
+    assert_eq(hits[1], 102_i64);
+
+    assert(tree.delete(101_i64));
+    assert(!tree.delete(999_i64));
+
+    let after = tree.search(&box2(0.0_f64, 0.0_f64, 2.5_f64, 2.5_f64));
+    assert_eq(after.len(), 1);
+    assert_eq(after[0], 102_i64);
+}

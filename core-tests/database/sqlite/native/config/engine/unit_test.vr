@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/config/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, config, engine
+
+mount core.database.sqlite.native.config.engine.{new_engine};
+
+@test
+fn test_config_engine_phase_gates() {
+    let mut eng = new_engine();
+
+    // Pre-init accepts both global and per-db config
+    assert(eng.accept_global());
+    assert(eng.accept_db());
+
+    // After initialize: global is rejected, per-db remains accepted
+    eng.mark_initialized();
+    assert(!eng.accept_global());
+    assert(eng.accept_db());
+
+    // During shutdown: both global and per-db are rejected
+    eng.mark_shutting_down();
+    assert(!eng.accept_global());
+    assert(!eng.accept_db());
+}

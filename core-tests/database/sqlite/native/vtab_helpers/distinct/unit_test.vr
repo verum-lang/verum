@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/vtab_helpers/distinct/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_helpers, distinct
+
+mount core.database.sqlite.native.vtab_helpers.distinct.{
+    DistinctHint, hint_numeric, hint_name, hint_permits_skip, from_numeric,
+};
+
+@test
+fn test_distinct_hint_codes_names_and_roundtrip() {
+    assert_eq(hint_numeric(&DistinctHint.DhNone), 0);
+    assert_eq(hint_numeric(&DistinctHint.DhRows), 1);
+    assert_eq(hint_numeric(&DistinctHint.DhGrouping), 2);
+    assert_eq(hint_numeric(&DistinctHint.DhOrdered), 3);
+
+    assert_eq(hint_name(&DistinctHint.DhNone), "none");
+    assert_eq(hint_name(&DistinctHint.DhRows), "rows");
+    assert_eq(hint_name(&DistinctHint.DhGrouping), "grouping");
+    assert_eq(hint_name(&DistinctHint.DhOrdered), "ordered");
+
+    assert(!hint_permits_skip(&DistinctHint.DhNone));
+    assert(!hint_permits_skip(&DistinctHint.DhRows));
+    assert(hint_permits_skip(&DistinctHint.DhGrouping));
+    assert(hint_permits_skip(&DistinctHint.DhOrdered));
+
+    assert_eq(hint_numeric(&from_numeric(0)), 0);
+    assert_eq(hint_numeric(&from_numeric(1)), 1);
+    assert_eq(hint_numeric(&from_numeric(2)), 2);
+    assert_eq(hint_numeric(&from_numeric(3)), 3);
+    assert_eq(hint_numeric(&from_numeric(99)), 0);
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/config/global_op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, config, global_op
+
+mount core.database.sqlite.native.config.global_op.{
+    GlobalConfigOp, op_numeric, op_name,
+};
+
+@test
+fn test_global_config_op_codes_and_names() {
+    assert_eq(op_numeric(&GlobalConfigOp.CgSingleThread), 1);
+    assert_eq(op_name(&GlobalConfigOp.CgSingleThread), "SQLITE_CONFIG_SINGLETHREAD");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgMultiThread), 2);
+    assert_eq(op_name(&GlobalConfigOp.CgMultiThread), "SQLITE_CONFIG_MULTITHREAD");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgSerialized), 3);
+    assert_eq(op_name(&GlobalConfigOp.CgSerialized), "SQLITE_CONFIG_SERIALIZED");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgLog), 16);
+    assert_eq(op_name(&GlobalConfigOp.CgLog), "SQLITE_CONFIG_LOG");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgUri), 17);
+    assert_eq(op_name(&GlobalConfigOp.CgUri), "SQLITE_CONFIG_URI");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgMmapSize), 22);
+    assert_eq(op_name(&GlobalConfigOp.CgMmapSize), "SQLITE_CONFIG_MMAP_SIZE");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgRowidInView), 30);
+    assert_eq(op_name(&GlobalConfigOp.CgRowidInView), "SQLITE_CONFIG_ROWID_IN_VIEW");
+
+    assert_eq(op_numeric(&GlobalConfigOp.CgUnknown(777)), 777);
+    assert_eq(op_name(&GlobalConfigOp.CgUnknown(777)), "SQLITE_CONFIG_UNKNOWN");
+}

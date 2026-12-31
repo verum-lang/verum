@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/vtab_helpers/overload/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_helpers, overload
+
+mount core.database.sqlite.native.vtab_helpers.overload.{
+    new_decl, new_registry,
+};
+
+@test
+fn test_overload_registry_exact_and_variadic() {
+    let _d = new_decl("match", 2);
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+    assert(!reg.contains(&"snippet", 2));
+
+    reg.overload("snippet", 2);
+    reg.overload("bm25", -1);
+    assert_eq(reg.len(), 2);
+
+    assert(reg.contains(&"snippet", 2));
+    assert(!reg.contains(&"snippet", 3));
+    assert(reg.contains(&"bm25", 1));
+    assert(reg.contains(&"bm25", 5));
+    assert(!reg.contains(&"other", 1));
+}

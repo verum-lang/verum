@@ -1,0 +1,60 @@
+// =============================================================================
+// database/sqlite/native/rtree/query/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree, query
+
+mount core.collections.List;
+mount core.database.sqlite.native.rtree.bbox.{BoundingBox, bbox};
+mount core.database.sqlite.native.rtree.tree.{rtree_new};
+mount core.database.sqlite.native.rtree.query.{
+    QueryMode, mode_name, DimBound, dim_bound, build_range_query, run_range_query,
+};
+
+fn box2(x0: Float64, y0: Float64, x1: Float64, y1: Float64) -> BoundingBox {
+    let mut lo: List<Float64> = List.new();
+    lo.push(x0);
+    lo.push(y0);
+    let mut hi: List<Float64> = List.new();
+    hi.push(x1);
+    hi.push(y1);
+    bbox(lo, hi)
+}
+
+@test
+fn test_range_query_modes_and_execution() {
+    assert_eq(mode_name(&QueryMode.QmIntersect), "intersect");
+    assert_eq(mode_name(&QueryMode.QmCovers), "covers");
+    assert_eq(mode_name(&QueryMode.QmContainedIn), "contained_in");
+
+    let mut tree = rtree_new(2, 8);
+    // id=1: completely inside query [0..10, 0..10]
+    tree.insert(1_i64, box2(2.0_f64, 2.0_f64, 4.0_f64, 4.0_f64));
+    // id=2: partially overlaps query
+    tree.insert(2_i64, box2(8.0_f64, 8.0_f64, 15.0_f64, 15.0_f64));
+    // id=3: completely surrounds query [-5..20, -5..20]
+    tree.insert(3_i64, box2(-5.0_f64, -5.0_f64, 20.0_f64, 20.0_f64));
+    // id=4: disjoint
+    tree.insert(4_i64, box2(50.0_f64, 50.0_f64, 60.0_f64, 60.0_f64));
+
+    let mut dims: List<DimBound> = List.new();
+    dims.push(dim_bound(0.0_f64, 10.0_f64));
+    dims.push(dim_bound(0.0_f64, 10.0_f64));
+
+    let q_inter = build_range_query(&dims, QueryMode.QmIntersect);
+    assert_eq(q_inter.bounds().area(), 100.0_f64);
+    let r_inter = run_range_query(&tree, &q_inter);
+    assert_eq(r_inter.len(), 3);
+
+    let q_cov = build_range_query(&dims, QueryMode.QmCovers);
+    let r_cov = run_range_query(&tree, &q_cov);
+    assert_eq(r_cov.len(), 1);
+    assert_eq(r_cov[0], 1_i64);
+
+    let q_in = build_range_query(&dims, QueryMode.QmContainedIn);
+    let r_in = run_range_query(&tree, &q_in);
+    assert_eq(r_in.len(), 1);
+    assert_eq(r_in[0], 3_i64);
+}

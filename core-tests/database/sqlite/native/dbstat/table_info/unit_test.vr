@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/dbstat/table_info/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstat, table_info
+
+mount core.database.sqlite.native.dbstat.table_info.{
+    table_info_row, table_info_set,
+};
+
+@test
+fn test_table_info_row_and_set_lookup() {
+    let r0 = table_info_row(0, "tenant_id", "INTEGER", true, Maybe.None, 1);
+    assert(r0.is_pk_column());
+    assert_eq(r0.not_null_int(), 1);
+
+    let r1 = table_info_row(1, "id", "INTEGER", true, Maybe.None, 2);
+    let r2 = table_info_row(2, "status", "TEXT", false, Maybe.Some("active"), 0);
+    assert(!r2.is_pk_column());
+    assert_eq(r2.not_null_int(), 0);
+
+    let mut set = table_info_set("items");
+    assert_eq(set.len(), 0);
+    set.add(r0);
+    set.add(r1);
+    set.add(r2);
+
+    assert_eq(set.len(), 3);
+    let pks = set.primary_key_columns();
+    assert_eq(pks.len(), 2);
+    assert_eq(pks[0], 0);
+    assert_eq(pks[1], 1);
+
+    let found = set.lookup(&"status");
+    assert(found is Maybe.Some(_));
+    match found {
+        Maybe.Some(col) => {
+            assert(!col.is_pk_column());
+            assert_eq(col.not_null_int(), 0);
+        }
+        Maybe.None => assert(false),
+    }
+
+    assert(set.lookup(&"nonexistent") is Maybe.None);
+}

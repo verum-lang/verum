@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/rtree/node/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree, node
+
+mount core.collections.List;
+mount core.database.sqlite.native.rtree.bbox.{BoundingBox, bbox};
+mount core.database.sqlite.native.rtree.node.{
+    RNode, RtreeNodeLeafEntry, InteriorEntry,
+    leaf_entry, interior_entry, node_id, entry_count, is_leaf, cover_mbb,
+};
+
+fn box2(x0: Float64, y0: Float64, x1: Float64, y1: Float64) -> BoundingBox {
+    let mut lo: List<Float64> = List.new();
+    lo.push(x0);
+    lo.push(y0);
+    let mut hi: List<Float64> = List.new();
+    hi.push(x1);
+    hi.push(y1);
+    bbox(lo, hi)
+}
+
+@test
+fn test_rnode_leaf_and_interior_cover_mbb() {
+    let empty_leaf = RNode.RnLeaf(1_i64, List.new());
+    assert_eq(node_id(&empty_leaf), 1_i64);
+    assert_eq(entry_count(&empty_leaf), 0);
+    assert(is_leaf(&empty_leaf));
+    assert_eq(cover_mbb(&empty_leaf).dimension(), 0);
+
+    let mut leaf_entries: List<RtreeNodeLeafEntry> = List.new();
+    leaf_entries.push(leaf_entry(10_i64, box2(0.0_f64, 0.0_f64, 2.0_f64, 2.0_f64)));
+    leaf_entries.push(leaf_entry(11_i64, box2(3.0_f64, 1.0_f64, 5.0_f64, 4.0_f64)));
+    let leaf = RNode.RnLeaf(2_i64, leaf_entries);
+    assert_eq(node_id(&leaf), 2_i64);
+    assert_eq(entry_count(&leaf), 2);
+    assert(is_leaf(&leaf));
+    // Cover [0..5, 0..4] => area 20
+    assert_eq(cover_mbb(&leaf).area(), 20.0_f64);
+
+    let mut int_entries: List<InteriorEntry> = List.new();
+    int_entries.push(interior_entry(2_i64, box2(0.0_f64, 0.0_f64, 5.0_f64, 4.0_f64)));
+    int_entries.push(interior_entry(3_i64, box2(-1.0_f64, 0.0_f64, 2.0_f64, 5.0_f64)));
+    let interior = RNode.RnInterior(1_i64, int_entries);
+    assert_eq(node_id(&interior), 1_i64);
+    assert_eq(entry_count(&interior), 2);
+    assert(!is_leaf(&interior));
+    // Cover [-1..5, 0..5] => 6 * 5 = 30
+    assert_eq(cover_mbb(&interior).area(), 30.0_f64);
+}
