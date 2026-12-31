@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/mutex_class_api/classes/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex_class_api, classes
+
+mount core.database.sqlite.native.mutex_class_api.classes.{
+    fast_code, recursive_code, static_master_code, static_vfs3_code,
+    well_known_class_count, from_code, to_code, class_name,
+    kind_for, kind_name, is_recursive, free_is_noop,
+};
+
+@test
+fn test_mutex_classes_codes_kinds_and_free_semantics() {
+    assert_eq(well_known_class_count(), 14);
+    assert_eq(fast_code(), 0);
+    assert_eq(recursive_code(), 1);
+    assert_eq(static_master_code(), 2);
+    assert_eq(static_vfs3_code(), 13);
+
+    let mut c = 0;
+    while c < 14 {
+        let cls = from_code(c);
+        assert_eq(to_code(&cls), c);
+        c = c + 1;
+    }
+
+    let fast = from_code(0);
+    let rec = from_code(1);
+    let st = from_code(2);
+    let unk = from_code(99);
+
+    assert_eq(class_name(&fast), "fast");
+    assert_eq(class_name(&rec), "recursive");
+    assert_eq(class_name(&st), "static_master");
+    assert_eq(class_name(&unk), "unknown");
+    assert_eq(to_code(&unk), -1);
+
+    assert_eq(kind_name(&kind_for(&fast)), "alloc");
+    assert_eq(kind_name(&kind_for(&rec)), "alloc");
+    assert_eq(kind_name(&kind_for(&st)), "static");
+    assert_eq(kind_name(&kind_for(&unk)), "unknown");
+
+    assert(is_recursive(&rec));
+    assert(!is_recursive(&fast));
+    assert(!free_is_noop(&fast));
+    assert(free_is_noop(&st));
+    assert(!free_is_noop(&unk));
+}

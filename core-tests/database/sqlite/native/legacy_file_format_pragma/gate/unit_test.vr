@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/legacy_file_format_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, legacy_file_format_pragma, gate
+
+mount core.database.sqlite.native.legacy_file_format_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    write_format_for, read_format_min_for, read_format_max_for,
+    supports_descending_index, is_deprecated,
+};
+
+@test
+fn test_legacy_file_format_pragma_schema_versions() {
+    let m = default_mode();
+    assert_eq(mode_name(&m), "modern");
+    assert_eq(to_pragma_value(&m), 0);
+    assert_eq(write_format_for(&m), 4);
+    assert_eq(read_format_min_for(&m), 1);
+    assert_eq(read_format_max_for(&m), 4);
+    assert(supports_descending_index(&m));
+    assert(is_deprecated(&m));
+
+    let leg = from_pragma_value(1);
+    assert_eq(mode_name(&leg), "legacy");
+    assert_eq(to_pragma_value(&leg), 1);
+    assert_eq(write_format_for(&leg), 1);
+    assert_eq(read_format_min_for(&leg), 1);
+    assert_eq(read_format_max_for(&leg), 4);
+    assert(!supports_descending_index(&leg));
+    assert(is_deprecated(&leg));
+}

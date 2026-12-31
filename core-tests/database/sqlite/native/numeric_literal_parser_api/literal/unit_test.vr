@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/numeric_literal_parser_api/literal/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, numeric_literal_parser_api, literal
+
+mount core.database.sqlite.native.numeric_literal_parser_api.literal.{
+    classify, form_name, is_integer, is_valid,
+};
+
+@test
+fn test_numeric_literal_parser_forms_and_validation() {
+    let f_dec = classify(&"1_000_000".clone());
+    assert_eq(form_name(&f_dec), "decimal_int");
+    assert(is_integer(&f_dec));
+    assert(is_valid(&f_dec));
+
+    let f_hex = classify(&"0xCAFE09".clone());
+    assert_eq(form_name(&f_hex), "hex_int");
+    assert(is_integer(&f_hex));
+
+    let f_bin = classify(&"0b10101".clone());
+    assert_eq(form_name(&f_bin), "binary_int");
+    assert(is_integer(&f_bin));
+
+    let f_real = classify(&"3.14159".clone());
+    let f_sci = classify(&"1.5e-10".clone());
+    assert_eq(form_name(&f_real), "real");
+    assert_eq(form_name(&f_sci), "real");
+    assert(!is_integer(&f_real));
+    assert(is_valid(&f_sci));
+
+    let f_emp = classify(&"".clone());
+    let f_bad_hex = classify(&"0xGG".clone());
+    let f_bad_bin = classify(&"0b102".clone());
+    let f_bad_dot = classify(&"1.2.3".clone());
+    assert_eq(form_name(&f_emp), "invalid");
+    assert(!is_valid(&f_emp));
+    assert(!is_valid(&f_bad_hex));
+    assert(!is_valid(&f_bad_bin));
+    assert(!is_valid(&f_bad_dot));
+}

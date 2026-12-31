@@ -1,0 +1,52 @@
+// =============================================================================
+// database/sqlite/native/json_tree_vtab_api/walker/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_tree_vtab_api, walker
+
+mount core.database.sqlite.native.json_tree_vtab_api.walker.{
+    Variant, VtJsonEach, VtJsonTree, variant_name, is_recursive,
+    well_known_column_count, column_name,
+    JsonType, JtNull, JtTrue, JtFalse, JtInteger, JtReal, JtText, JtArray, JtObject,
+    json_type_text, well_known_type_count, has_children, has_atom,
+    walk_mode_for, walk_mode_name, estimate_rows,
+};
+
+@test
+fn test_json_tree_vtab_columns_types_and_walk_modes() {
+    assert_eq(variant_name(&VtJsonEach), "json_each");
+    assert_eq(variant_name(&VtJsonTree), "json_tree");
+    assert(!is_recursive(&VtJsonEach));
+    assert(is_recursive(&VtJsonTree));
+
+    assert_eq(well_known_column_count(), 8);
+    assert_eq(column_name(0), "key");
+    assert_eq(column_name(3), "atom");
+    assert_eq(column_name(6), "fullkey");
+    assert_eq(column_name(7), "path");
+    assert_eq(column_name(8), "");
+
+    assert_eq(well_known_type_count(), 8);
+    assert_eq(json_type_text(&JtNull), "null");
+    assert_eq(json_type_text(&JtTrue), "true");
+    assert_eq(json_type_text(&JtFalse), "false");
+    assert_eq(json_type_text(&JtInteger), "integer");
+    assert_eq(json_type_text(&JtReal), "real");
+    assert_eq(json_type_text(&JtText), "text");
+    assert_eq(json_type_text(&JtArray), "array");
+    assert_eq(json_type_text(&JtObject), "object");
+
+    assert(has_children(&JtArray));
+    assert(has_children(&JtObject));
+    assert(!has_children(&JtText));
+    assert(!has_atom(&JtArray));
+    assert(!has_atom(&JtObject));
+    assert(has_atom(&JtInteger));
+
+    assert_eq(walk_mode_name(&walk_mode_for(&VtJsonEach)), "top_only");
+    assert_eq(walk_mode_name(&walk_mode_for(&VtJsonTree)), "depth_first");
+    assert_eq(estimate_rows(&VtJsonEach, 3_i64, 15_i64), 3_i64);
+    assert_eq(estimate_rows(&VtJsonTree, 3_i64, 15_i64), 15_i64);
+}

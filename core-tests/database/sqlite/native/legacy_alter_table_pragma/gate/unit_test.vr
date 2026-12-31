@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/legacy_alter_table_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, legacy_alter_table_pragma, gate
+
+mount core.database.sqlite.native.legacy_alter_table_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    rewrites_dependent_objects, behavior, behavior_name, legacy_warning,
+};
+
+@test
+fn test_legacy_alter_table_pragma_modes_and_rename_behavior() {
+    let mod_def = default_mode();
+    assert_eq(mode_name(&mod_def), "modern");
+    assert_eq(to_pragma_value(&mod_def), 0);
+    assert(rewrites_dependent_objects(&mod_def));
+    assert_eq(behavior_name(&behavior(&mod_def)), "update_refs");
+    assert(!legacy_warning(&mod_def));
+
+    let leg = from_pragma_value(1);
+    assert_eq(mode_name(&leg), "legacy");
+    assert_eq(to_pragma_value(&leg), 1);
+    assert(!rewrites_dependent_objects(&leg));
+    assert_eq(behavior_name(&behavior(&leg)), "name_only");
+    assert(legacy_warning(&leg));
+
+    assert_eq(mode_name(&from_pragma_value(0)), "modern");
+    assert_eq(mode_name(&from_pragma_value(9)), "legacy");
+}

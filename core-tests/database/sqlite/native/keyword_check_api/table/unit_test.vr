@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/keyword_check_api/table/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, keyword_check_api, table
+
+mount core.database.sqlite.native.keyword_check_api.table.{
+    keyword_count, hardness_of, hardness_name, check, check_int, check_name,
+    is_valid_index, quoting_for, quote_name,
+};
+
+@test
+fn test_keyword_check_hardness_indices_and_quoting() {
+    assert_eq(keyword_count(), 147);
+    assert(is_valid_index(0));
+    assert(is_valid_index(146));
+    assert(!is_valid_index(-1));
+    assert(!is_valid_index(147));
+
+    assert_eq(hardness_name(&hardness_of("select".clone())), "always");
+    assert_eq(hardness_name(&hardness_of("rowid".clone())), "fallback");
+    assert_eq(hardness_name(&hardness_of("match".clone())), "fallback");
+
+    let c_sel = check("select".clone());
+    assert_eq(check_int(&c_sel), 1);
+    assert_eq(check_name(&c_sel), "is_keyword");
+
+    let c_user = check("customers".clone());
+    assert_eq(check_int(&c_user), 0);
+    assert_eq(check_name(&c_user), "not_keyword");
+
+    assert_eq(quote_name(&quoting_for("where".clone())), "double_quote");
+    assert_eq(quote_name(&quoting_for("customers".clone())), "unquoted");
+}

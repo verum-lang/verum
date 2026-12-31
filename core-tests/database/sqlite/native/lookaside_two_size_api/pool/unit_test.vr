@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/lookaside_two_size_api/pool/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, lookaside_two_size_api, pool
+
+mount core.database.sqlite.native.lookaside_two_size_api.pool.{
+    default_config, is_well_formed, total_bytes, slot_count,
+    pick_slot, slot_name, uses_lookaside,
+    empty_stats, record_hit, record_miss_full, record_miss_size, high_water_used,
+};
+
+@test
+fn test_lookaside_two_size_config_routing_and_stats() {
+    let cfg = default_config();
+    assert(is_well_formed(&cfg));
+    assert_eq(slot_count(&cfg), 600);
+    assert_eq(total_bytes(&cfg), 128_i64 * 500_i64 + 1024_i64 * 100_i64);
+
+    let sk_s = pick_slot(&cfg, 64);
+    let sk_l = pick_slot(&cfg, 512);
+    let sk_h = pick_slot(&cfg, 2048);
+    assert_eq(slot_name(&sk_s), "small");
+    assert_eq(slot_name(&sk_l), "large");
+    assert_eq(slot_name(&sk_h), "heap");
+    assert(uses_lookaside(&sk_s));
+    assert(uses_lookaside(&sk_l));
+    assert(!uses_lookaside(&sk_h));
+
+    let st0 = empty_stats();
+    assert_eq(high_water_used(&st0), 0);
+    let st1 = record_hit(st0, &sk_s);
+    let st2 = record_hit(st1, &sk_l);
+    let st3 = record_miss_full(st2);
+    let st4 = record_miss_size(st3);
+    assert_eq(high_water_used(&st4), 2);
+}

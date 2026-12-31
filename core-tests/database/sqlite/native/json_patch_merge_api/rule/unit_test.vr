@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/json_patch_merge_api/rule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_patch_merge_api, rule
+
+mount core.database.sqlite.native.json_patch_merge_api.rule.{
+    PatchValueShape, PvsNull, PvsObject, PvsScalarOrArray,
+    shape_name, action_for, action_name, is_destructive,
+    root_verdict, preserves_unmentioned_keys,
+};
+
+@test
+fn test_json_patch_merge_actions_and_root_verdicts() {
+    assert_eq(shape_name(&PvsNull), "null");
+    assert_eq(shape_name(&PvsObject), "object");
+    assert_eq(shape_name(&PvsScalarOrArray), "scalar_or_array");
+
+    let a_del = action_for(&PvsNull);
+    let a_rec = action_for(&PvsObject);
+    let a_rep = action_for(&PvsScalarOrArray);
+    assert_eq(action_name(&a_del), "delete");
+    assert_eq(action_name(&a_rec), "recurse");
+    assert_eq(action_name(&a_rep), "replace");
+
+    assert(is_destructive(&a_del));
+    assert(!is_destructive(&a_rec));
+    assert(is_destructive(&a_rep));
+
+    assert(preserves_unmentioned_keys(&root_verdict(&PvsObject)));
+    assert(!preserves_unmentioned_keys(&root_verdict(&PvsNull)));
+    assert(!preserves_unmentioned_keys(&root_verdict(&PvsScalarOrArray)));
+}

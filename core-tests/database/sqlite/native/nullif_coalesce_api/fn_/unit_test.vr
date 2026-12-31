@@ -1,0 +1,55 @@
+// =============================================================================
+// database/sqlite/native/nullif_coalesce_api/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, nullif_coalesce_api, fn_
+
+mount core.base.maybe.{Maybe};
+mount core.collections.list.{List};
+mount core.database.sqlite.native.nullif_coalesce_api.fn_.{
+    NullHandlerFn, NhNullif, NhCoalesce, NhIfnull, fn_name,
+    min_arity, max_arity, is_variadic, accepts_arity,
+    nullif, coalesce, ifnull, may_return_null,
+};
+
+@test
+fn test_nullif_coalesce_ifnull_arities_and_evaluation() {
+    assert_eq(fn_name(&NhNullif), "NULLIF");
+    assert_eq(fn_name(&NhCoalesce), "COALESCE");
+    assert_eq(fn_name(&NhIfnull), "IFNULL");
+
+    assert_eq(min_arity(&NhNullif), 2);
+    assert_eq(max_arity(&NhNullif), 2);
+    assert(!is_variadic(&NhNullif));
+    assert(is_variadic(&NhCoalesce));
+    assert(!accepts_arity(&NhCoalesce, 1));
+    assert(accepts_arity(&NhCoalesce, 5));
+    assert(!accepts_arity(&NhIfnull, 3));
+    assert(may_return_null(&NhNullif));
+    assert(may_return_null(&NhCoalesce));
+
+    let a = Maybe.Some("x".clone());
+    let b = Maybe.Some("y".clone());
+    let n: Maybe<Text> = Maybe.None;
+
+    assert(nullif(&a, &a) is Maybe.None);
+    assert_eq(nullif(&a, &b), Maybe.Some("x".clone()));
+    assert_eq(nullif(&a, &n), Maybe.Some("x".clone()));
+    assert(nullif(&n, &a) is Maybe.None);
+
+    assert_eq(ifnull(&a, &b), Maybe.Some("x".clone()));
+    assert_eq(ifnull(&n, &b), Maybe.Some("y".clone()));
+    assert(ifnull(&n, &n) is Maybe.None);
+
+    let mut args: List<Maybe<Text>> = List.new();
+    args.push(Maybe.None);
+    args.push(Maybe.Some("second".clone()));
+    args.push(Maybe.Some("third".clone()));
+    assert_eq(coalesce(&args), Maybe.Some("second".clone()));
+
+    let mut all_null: List<Maybe<Text>> = List.new();
+    all_null.push(Maybe.None);
+    assert(coalesce(&all_null) is Maybe.None);
+}

@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/like_escape_clause_api/clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, like_escape_clause_api, clause
+
+mount core.database.sqlite.native.like_escape_clause_api.clause.{
+    no_escape, with_escape, escapes_char, verdict_name, is_accepted,
+    classify, default_for_like, glob_supports_escape,
+};
+
+@test
+fn test_like_escape_clause_validation_and_char_matching() {
+    let none = default_for_like();
+    assert(!escapes_char(&none, 0x5C as u8));
+    assert(!escapes_char(&no_escape(), 0x00 as u8));
+
+    let bs = with_escape(0x5C as u8);
+    assert(escapes_char(&bs, 0x5C as u8));
+    assert(!escapes_char(&bs, 0x2F as u8));
+
+    let ok_s = "\\".clone();
+    let v_ok = classify(&ok_s);
+    assert_eq(verdict_name(&v_ok), "ok");
+    assert(is_accepted(&v_ok));
+
+    let emp = "".clone();
+    let v_emp = classify(&emp);
+    assert_eq(verdict_name(&v_emp), "empty_escape");
+    assert(!is_accepted(&v_emp));
+
+    let two = "\\\\".clone();
+    let v_two = classify(&two);
+    assert_eq(verdict_name(&v_two), "multi_byte");
+    assert(!is_accepted(&v_two));
+
+    let pct = "%".clone();
+    let v_amb = classify(&pct);
+    assert_eq(verdict_name(&v_amb), "ambiguous_choice");
+    assert(is_accepted(&v_amb));
+
+    assert(!glob_supports_escape());
+}

@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/null_safe_compare_op_api/ops/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, null_safe_compare_op_api, ops
+
+mount core.database.sqlite.native.null_safe_compare_op_api.ops.{
+    NullSafeCompareOp, OpDistinctFrom, OpNotDistinctFrom, op_name,
+    NullSafeCmpValue, VNull, VInt, VText, null_safe_equal, evaluate,
+    equivalent_to_is, equivalent_to_is_not, classify_result, class_name,
+    is_sargable, well_known_arity,
+};
+
+@test
+fn test_null_safe_compare_distinct_from_semantics() {
+    assert_eq(well_known_arity(), 2);
+    assert_eq(op_name(&OpDistinctFrom), "is_distinct_from");
+    assert_eq(op_name(&OpNotDistinctFrom), "is_not_distinct_from");
+    assert(equivalent_to_is(&OpNotDistinctFrom));
+    assert(!equivalent_to_is(&OpDistinctFrom));
+    assert(equivalent_to_is_not(&OpDistinctFrom));
+    assert(is_sargable(&OpDistinctFrom));
+
+    let i1 = VInt(10_i64);
+    let i2 = VInt(20_i64);
+    let t1 = VText("a".clone());
+    let t2 = VText("a".clone());
+
+    assert(null_safe_equal(&VNull, &VNull));
+    assert(!null_safe_equal(&VNull, &i1));
+    assert(null_safe_equal(&i1, &i1));
+    assert(!null_safe_equal(&i1, &i2));
+    assert(null_safe_equal(&t1, &t2));
+    assert(!null_safe_equal(&i1, &t1));
+
+    assert_eq(evaluate(&OpDistinctFrom, &VNull, &VNull), 0);
+    assert_eq(evaluate(&OpDistinctFrom, &VNull, &i1), 1);
+    assert_eq(evaluate(&OpNotDistinctFrom, &VNull, &VNull), 1);
+    assert_eq(evaluate(&OpNotDistinctFrom, &i1, &i2), 0);
+
+    assert_eq(class_name(&classify_result(&VNull, &VNull)), "equal");
+    assert_eq(class_name(&classify_result(&i1, &i2)), "different");
+}

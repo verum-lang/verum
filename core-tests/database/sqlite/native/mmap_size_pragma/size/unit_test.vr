@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/mmap_size_pragma/size/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mmap_size_pragma, size
+
+mount core.database.sqlite.native.mmap_size_pragma.size.{
+    default_value, hard_max_value, new, default_setting, from_pragma_value,
+    to_pragma_value, is_disabled, is_unbounded, mode_name, pages_mappable,
+    min_with,
+};
+
+@test
+fn test_mmap_size_pragma_clamping_modes_and_pages() {
+    assert_eq(default_value(), 0_i64);
+    let d = default_setting();
+    assert(is_disabled(&d));
+    assert_eq(mode_name(&d), "disabled");
+    assert_eq(pages_mappable(&d, 4096_i64), 0_i64);
+
+    // Negative clamps to 0.
+    let neg = from_pragma_value(-100_i64);
+    assert(is_disabled(&neg));
+    assert_eq(to_pragma_value(&neg), 0_i64);
+
+    let bounded = new(65536_i64);
+    assert_eq(mode_name(&bounded), "bounded");
+    assert_eq(pages_mappable(&bounded, 4096_i64), 16_i64);
+    assert_eq(pages_mappable(&bounded, 0_i64), 0_i64);
+
+    // Above hard max clamps to hard_max_value().
+    let cap = hard_max_value();
+    let over = new(cap + 999_i64);
+    assert(is_unbounded(&over));
+    assert_eq(mode_name(&over), "unbounded");
+    assert_eq(to_pragma_value(&over), cap);
+
+    let smaller = min_with(over, bounded);
+    assert_eq(to_pragma_value(&smaller), 65536_i64);
+}

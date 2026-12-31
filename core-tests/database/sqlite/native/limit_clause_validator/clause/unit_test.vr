@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/limit_clause_validator/clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, limit_clause_validator, clause
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.limit_clause_validator.clause.{
+    unbounded, resolve, is_unbounded, emits_zero_rows, applies_offset,
+    int64_max, offset_overflows_after_n,
+};
+
+@test
+fn test_limit_clause_resolution_zero_rows_and_overflow() {
+    let u = unbounded();
+    assert(is_unbounded(&u));
+    assert(!emits_zero_rows(&u));
+    assert(!applies_offset(&u));
+
+    let neg_lim = Maybe.Some(-5_i64);
+    let neg_off = Maybe.Some(-2_i64);
+    let c_neg = resolve(&neg_lim, &neg_off);
+    assert(is_unbounded(&c_neg));
+    assert(!applies_offset(&c_neg));
+
+    let zero_lim = Maybe.Some(0_i64);
+    let pos_off = Maybe.Some(10_i64);
+    let c_zero = resolve(&zero_lim, &pos_off);
+    assert(!is_unbounded(&c_zero));
+    assert(emits_zero_rows(&c_zero));
+    assert(applies_offset(&c_zero));
+
+    let lim10 = Maybe.Some(10_i64);
+    let c_norm = resolve(&lim10, &pos_off);
+    assert(!emits_zero_rows(&c_norm));
+    assert(!offset_overflows_after_n(&c_norm, 100_i64));
+    assert(offset_overflows_after_n(&c_norm, int64_max() - 5_i64));
+}

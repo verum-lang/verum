@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/null_op_api/ops/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, null_op_api, ops
+
+mount core.database.sqlite.native.null_op_api.ops.{
+    NullOp, OpIsNull, OpIsNotNull, OpIs, OpIsNot, op_name,
+    NullOpValue, VNull, VInt, is_null_value, eval_unary, eval_binary,
+    arity, arity_name, is_sargable,
+};
+
+@test
+fn test_null_ops_unary_binary_arity_and_sargability() {
+    assert_eq(op_name(&OpIsNull), "is_null");
+    assert_eq(op_name(&OpIsNotNull), "is_not_null");
+    assert_eq(op_name(&OpIs), "is");
+    assert_eq(op_name(&OpIsNot), "is_not");
+
+    let v5 = VInt(5_i64);
+    let v7 = VInt(7_i64);
+    assert(is_null_value(&VNull));
+    assert(!is_null_value(&v5));
+
+    assert_eq(eval_unary(&OpIsNull, &VNull), 1);
+    assert_eq(eval_unary(&OpIsNull, &v5), 0);
+    assert_eq(eval_unary(&OpIsNotNull, &VNull), 0);
+    assert_eq(eval_unary(&OpIsNotNull, &v5), 1);
+
+    // IS treats NULL = NULL as true (1), never NULL.
+    assert_eq(eval_binary(&OpIs, &VNull, &VNull), 1);
+    assert_eq(eval_binary(&OpIs, &VNull, &v5), 0);
+    assert_eq(eval_binary(&OpIs, &v5, &v5), 1);
+    assert_eq(eval_binary(&OpIs, &v5, &v7), 0);
+    assert_eq(eval_binary(&OpIsNot, &VNull, &VNull), 0);
+    assert_eq(eval_binary(&OpIsNot, &v5, &v7), 1);
+
+    assert_eq(arity_name(&arity(&OpIsNull)), "unary");
+    assert_eq(arity_name(&arity(&OpIs)), "binary");
+    assert(is_sargable(&OpIsNull));
+    assert(!is_sargable(&OpIsNotNull));
+    assert(is_sargable(&OpIs));
+    assert(!is_sargable(&OpIsNot));
+}

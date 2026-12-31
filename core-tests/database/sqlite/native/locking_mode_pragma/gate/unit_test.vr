@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/locking_mode_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, locking_mode_pragma, gate
+
+mount core.database.sqlite.native.locking_mode_pragma.gate.{
+    LockingPragmaMode, LmNormal, LmExclusive, default_mode, from_text,
+    mode_name, retains_locks_across_txns, allows_walwithout_shm,
+    effect_of_switch, effect_name, is_immediate,
+};
+
+@test
+fn test_locking_mode_pragma_transitions_and_wal_shm() {
+    let d = default_mode();
+    assert_eq(mode_name(&d), "normal");
+    assert(!retains_locks_across_txns(&d));
+    assert(!allows_walwithout_shm(&d));
+
+    let ex = from_text("exclusive".clone());
+    assert_eq(mode_name(&ex), "exclusive");
+    assert(retains_locks_across_txns(&ex));
+    assert(allows_walwithout_shm(&ex));
+    assert_eq(mode_name(&from_text("other".clone())), "normal");
+
+    let n_to_ex = effect_of_switch(&LmNormal, &LmExclusive);
+    assert_eq(effect_name(&n_to_ex), "lazy");
+    assert(!is_immediate(&n_to_ex));
+
+    let ex_to_n = effect_of_switch(&LmExclusive, &LmNormal);
+    assert_eq(effect_name(&ex_to_n), "immediate");
+    assert(is_immediate(&ex_to_n));
+
+    assert(is_immediate(&effect_of_switch(&LmNormal, &LmNormal)));
+    assert(is_immediate(&effect_of_switch(&LmExclusive, &LmExclusive)));
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/online_backup_rate/pacing/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, online_backup_rate, pacing
+
+mount core.database.sqlite.native.online_backup_rate.pacing.{
+    new, is_bulk_mode, is_paced, record_step, remaining_pages,
+    progress_fraction, is_done, eta_ms,
+};
+
+@test
+fn test_online_backup_pacing_progress_and_eta() {
+    let bulk = new(-1, 50_i64, 100_i64);
+    assert(is_bulk_mode(&bulk));
+    assert(!is_paced(&bulk));
+    assert_eq(eta_ms(&bulk), 0_i64);
+
+    let p0 = new(25, 10_i64, 100_i64);
+    assert(!is_bulk_mode(&p0));
+    assert(is_paced(&p0));
+    assert_eq(remaining_pages(&p0), 100_i64);
+    assert(!is_done(&p0));
+    assert_eq(eta_ms(&p0), 40_i64);
+
+    let p1 = record_step(p0, 30_i64);
+    assert_eq(remaining_pages(&p1), 70_i64);
+    assert_eq(eta_ms(&p1), 30_i64); // ceil(70/25)=3 steps * 10ms
+
+    let p2 = record_step(p1, 90_i64);
+    assert_eq(remaining_pages(&p2), 0_i64);
+    assert(is_done(&p2));
+    assert_eq(progress_fraction(&p2), 1.0);
+    assert_eq(eta_ms(&p2), 0_i64);
+}

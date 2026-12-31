@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/octet_length_fn/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, octet_length_fn, fn_
+
+mount core.database.sqlite.native.octet_length_fn.fn_.{
+    ValueKind, VkNull, VkInt, VkFloat, VkText, VkBlob,
+    result_is_null, result_bytes, integer_serial_width, evaluate,
+    length_minus_octet_length_text, arity_is_well_known,
+};
+
+@test
+fn test_octet_length_serial_widths_and_int64_min_guard() {
+    assert(arity_is_well_known(1));
+    assert(!arity_is_well_known(2));
+
+    assert_eq(integer_serial_width(0_i64), 0);
+    assert_eq(integer_serial_width(127_i64), 1);
+    assert_eq(integer_serial_width(-128_i64), 1);
+    assert_eq(integer_serial_width(32767_i64), 2);
+    assert_eq(integer_serial_width(8388607_i64), 3);
+    assert_eq(integer_serial_width(2147483647_i64), 4);
+    assert_eq(integer_serial_width(140737488355327_i64), 6);
+    assert_eq(integer_serial_width(140737488355328_i64), 8);
+    // Regression guard: Int64.MIN must encode as 8 bytes, not 1.
+    let i64_min = -9_223_372_036_854_775_807_i64 - 1_i64;
+    assert_eq(integer_serial_width(i64_min), 8);
+
+    let r_null = evaluate(&VkNull);
+    assert(result_is_null(&r_null));
+    assert_eq(result_bytes(&r_null), 0);
+    assert_eq(result_bytes(&evaluate(&VkInt(42_i64))), 1);
+    assert_eq(result_bytes(&evaluate(&VkFloat)), 8);
+    assert_eq(result_bytes(&evaluate(&VkText(12))), 12);
+    assert_eq(result_bytes(&evaluate(&VkBlob(256))), 256);
+
+    assert_eq(length_minus_octet_length_text(10, 4), 6);
+}

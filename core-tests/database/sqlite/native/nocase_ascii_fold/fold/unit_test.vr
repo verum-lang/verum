@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/nocase_ascii_fold/fold/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, nocase_ascii_fold, fold
+
+mount core.database.sqlite.native.nocase_ascii_fold.fold.{
+    to_lower, to_upper, eq_nocase, is_ascii_alpha, is_ascii_digit,
+    is_ascii_alnum, is_case_folded, round_trip_identity,
+};
+
+@test
+fn test_nocase_ascii_folding_and_character_classes() {
+    assert_eq(to_lower(0x41 as u8), 0x61 as u8);
+    assert_eq(to_lower(0x5A as u8), 0x7A as u8);
+    assert_eq(to_lower(0x35 as u8), 0x35 as u8);
+
+    assert_eq(to_upper(0x61 as u8), 0x41 as u8);
+    assert_eq(to_upper(0x7A as u8), 0x5A as u8);
+    assert_eq(to_upper(0x35 as u8), 0x35 as u8);
+
+    assert(eq_nocase(0x41 as u8, 0x61 as u8));
+    assert(!eq_nocase(0x41 as u8, 0x42 as u8));
+    assert(eq_nocase(0xC0 as u8, 0xC0 as u8));
+    assert(!eq_nocase(0xC0 as u8, 0xE0 as u8));
+
+    assert(is_ascii_alpha(0x4D as u8));
+    assert(is_ascii_alpha(0x6D as u8));
+    assert(!is_ascii_alpha(0x30 as u8));
+    assert(is_ascii_digit(0x39 as u8));
+    assert(!is_ascii_digit(0x41 as u8));
+    assert(is_ascii_alnum(0x39 as u8));
+    assert(is_ascii_alnum(0x61 as u8));
+    assert(!is_ascii_alnum(0x2D as u8));
+
+    assert(is_case_folded(0x5A as u8));
+    assert(!is_case_folded(0x39 as u8));
+    assert(round_trip_identity(0x41 as u8));
+    assert(round_trip_identity(0x7A as u8));
+    assert(round_trip_identity(0x2F as u8));
+}

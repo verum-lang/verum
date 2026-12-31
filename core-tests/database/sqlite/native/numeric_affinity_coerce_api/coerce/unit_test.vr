@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/numeric_affinity_coerce_api/coerce/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, numeric_affinity_coerce_api, coerce
+
+mount core.database.sqlite.native.numeric_affinity_coerce_api.coerce.{
+    InputKind, IkNull, IkInt, IkReal, IkText, IkBlob,
+    input_kind_name, classify, result_name, converted, kept_as_text, is_lossy,
+};
+
+@test
+fn test_numeric_affinity_coercion_classification() {
+    assert_eq(input_kind_name(&IkNull), "null");
+    assert_eq(input_kind_name(&IkInt), "int");
+    assert_eq(input_kind_name(&IkReal), "real");
+    assert_eq(input_kind_name(&IkText), "text");
+    assert_eq(input_kind_name(&IkBlob), "blob");
+
+    assert_eq(result_name(&classify(&IkNull, false, false)), "keep_null");
+    assert_eq(result_name(&classify(&IkInt, false, false)), "keep_int");
+    assert_eq(result_name(&classify(&IkReal, false, false)), "keep_real");
+    assert_eq(result_name(&classify(&IkBlob, false, false)), "keep_blob");
+
+    let t_int = classify(&IkText, true, true);
+    let t_real = classify(&IkText, false, true);
+    let t_keep = classify(&IkText, false, false);
+
+    assert_eq(result_name(&t_int), "text_to_int");
+    assert(converted(&t_int));
+    assert(!kept_as_text(&t_int));
+    assert(!is_lossy(&t_int));
+
+    assert_eq(result_name(&t_real), "text_to_real");
+    assert(converted(&t_real));
+    assert(!is_lossy(&t_real));
+
+    assert_eq(result_name(&t_keep), "keep_text");
+    assert(!converted(&t_keep));
+    assert(kept_as_text(&t_keep));
+}

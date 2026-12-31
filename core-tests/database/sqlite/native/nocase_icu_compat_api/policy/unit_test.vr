@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/nocase_icu_compat_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, nocase_icu_compat_api, policy
+
+mount core.database.sqlite.native.nocase_icu_compat_api.policy.{
+    FoldPolicy, FpAsciiOnly, FpIcuLocale, policy_name, default_policy,
+    folds_unicode, requires_icu_build, known_unfolded_codepoint_count,
+    ascii_fold_letter_count, nocase_compares_as_binary_outside_ascii,
+};
+
+@test
+fn test_nocase_icu_compat_fold_policies() {
+    let def = default_policy();
+    assert_eq(policy_name(&def), "ascii_only");
+    assert(!folds_unicode(&def));
+    assert(!requires_icu_build(&def));
+    assert(nocase_compares_as_binary_outside_ascii(&def));
+
+    assert_eq(policy_name(&FpIcuLocale), "icu_locale");
+    assert(folds_unicode(&FpIcuLocale));
+    assert(requires_icu_build(&FpIcuLocale));
+    assert(!nocase_compares_as_binary_outside_ascii(&FpIcuLocale));
+
+    assert_eq(known_unfolded_codepoint_count(), 6);
+    assert_eq(ascii_fold_letter_count(), 26);
+}
