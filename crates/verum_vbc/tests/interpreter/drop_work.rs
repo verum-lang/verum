@@ -520,6 +520,136 @@ fn split_typed_drop_rejects_substituted_backing_and_false_owner() {
 }
 
 #[test]
+fn split_buffer_remains_private_across_disjoint_writes() {
+    use super::super::{
+        ffi_extended::{cbgr_user_allocate, cbgr_user_deallocate},
+        text_storage,
+    };
+    use crate::{
+        Reg,
+        bytecode::{encode_instruction, encode_type_ref},
+        instruction::{Instruction as I, MemSubOpcode},
+        interpreter::Interpreter,
+        module::{FunctionDescriptor, FunctionId},
+        types::{FieldDescriptor, TypeDescriptor, TypeKind},
+    };
+
+    let mut module = VbcModule::new("split_transfer".into());
+    let ty = TypeId(TypeId::FIRST_USER);
+    let mut pair = TypeDescriptor {
+        id: ty,
+        name: module.intern_string("Pair"),
+        kind: TypeKind::Record,
+        size: 16,
+        alignment: 8,
+        ..Default::default()
+    };
+    for (offset, name) in [(0, "left"), (8, "right")] {
+        pair.fields.push(FieldDescriptor {
+            name: module.intern_string(name),
+            offset,
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    module.types.push(pair);
+
+    let mut f = FunctionDescriptor::new(module.intern_string("transfer"));
+    f.id = FunctionId(0);
+    f.register_count = 6;
+    let mut operands = vec![0, 1];
+    encode_type_ref(&TypeRef::Concrete(ty), &mut operands);
+    encode_instruction(
+        &I::MemExtended {
+            sub_op: MemSubOpcode::PtrWriteRecord as u8,
+            operands,
+        },
+        &mut module.bytecode,
+    );
+    encode_instruction(
+        &I::RefLocal {
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        &mut module.bytecode,
+    );
+    encode_instruction(
+        &I::MemExtended {
+            sub_op: MemSubOpcode::Replace as u8,
+            operands: vec![5, 4, 3],
+        },
+        &mut module.bytecode,
+    );
+    encode_instruction(&I::Ret { value: Reg(5) }, &mut module.bytecode);
+    f.bytecode_length = module.bytecode.len() as u32;
+    module.functions.push(f);
+    let mut vm = Interpreter::new(module.into());
+    let plan = split_text_plan(&vm.state);
+    let slots = cbgr_user_allocate(&mut vm.state, 32, 8);
+    assert_ne!(slots, 0);
+    let managed = vm.state.heap.alloc(ty, 16).unwrap();
+    let mut foreign = [Value::unit(); 2];
+    let address = foreign.as_mut_ptr() as usize;
+    vm.state.cbgr_bridge_extents.insert(address, 16);
+
+    // Same VM, direct and interior writes. A generic barrier before a
+    // separate transfer must remain a barrier. A managed write stays opaque.
+    for (address, barrier, released) in [
+        (slots, false, true),
+        (slots + 16, false, true),
+        (slots, true, false),
+        (managed.data_ptr() as i64, false, false),
+        (address as i64, false, false),
+        (slots + 16, false, true),
+    ] {
+        let owner = text_storage::split_checked(
+            &mut vm.state,
+            Value::from_small_string("a/b").unwrap(),
+            Value::from_small_string("/").unwrap(),
+        )
+        .unwrap();
+        let buffer = split_backing(&vm.state, owner);
+        if barrier {
+            vm.state.heap.advance_epoch();
+        }
+        let epoch = vm.state.heap.epoch();
+        let record = vm
+            .state
+            .heap
+            .alloc_with_init(ty, 16, |data| {
+                data[..8].copy_from_slice(&Value::from_i64(42).to_bits().to_ne_bytes());
+                data[8..].copy_from_slice(&Value::from_i64(13).to_bits().to_ne_bytes());
+            })
+            .unwrap();
+        let old = Value::from_small_string("old").unwrap();
+        let replaced = vm
+            .execute_function_with_args(
+                FunctionId(0),
+                &[
+                    Value::from_i64(address),
+                    Value::from_ptr(record.as_ptr()),
+                    old,
+                    Value::from_small_string("new").unwrap(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(replaced, old);
+        assert_eq!(vm.state.heap.epoch(), epoch + 2);
+        assert!(!vm.state.heap.contains(record.as_ptr()));
+        // SAFETY: all destinations are live, aligned allocations of at
+        // least two words, and the transfer just initialized both words.
+        let transferred = unsafe { (address as *const [Value; 2]).read() };
+        assert_eq!(transferred.map(|v| v.try_as_i64()), [Some(42), Some(13)]);
+        validate_typed_drop(&vm.state, owner, &plan).unwrap();
+        execute_typed_drop(&mut vm.state, owner, &plan).unwrap();
+        assert!(!vm.state.heap.contains(owner.as_ptr()));
+        assert_eq!(!vm.state.heap.contains(buffer.as_ptr()), released);
+    }
+    vm.state.cbgr_bridge_extents.remove(&address);
+    cbgr_user_deallocate(&mut vm.state, slots);
+}
+
+#[test]
 fn split_buffer_retirement_requires_unexported_addresses_and_the_issuing_epoch() {
     use super::super::text_storage;
     use crate::interpreter::heap::ProjectionEncoding;

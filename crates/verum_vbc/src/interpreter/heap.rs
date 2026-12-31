@@ -1041,7 +1041,7 @@ impl Object {
         h.list_link != 0
             && h.list_link == owner.generation
             && h.epoch == owner.epoch
-            && u64::from(h.epoch) == heap.epoch()
+            && (heap.list_epoch_floor..=heap.epoch()).contains(&u64::from(h.epoch))
             // A raw element address survives revocation of its ticket.
             && heap.projection_export_stamp() == Some(u64::from(owner.list_link))
     }
@@ -1183,6 +1183,10 @@ pub struct Heap {
     /// Clock shared by allocations and reference operations in this interpreter.
     epoch: u64,
 
+    /// Oldest epoch with an uninterrupted List ownership proof. The
+    /// guest clock can advance on writes to separate storage.
+    list_epoch_floor: u64,
+
     /// Current generation counter.
     generation: u32,
 
@@ -1262,6 +1266,7 @@ impl Heap {
             #[cfg(feature = "heap_census")]
             census_origin: None,
             epoch: 1,
+            list_epoch_floor: 1,
             generation: 1,
             objects: pages::Objects::default(),
             callables: Default::default(),
@@ -2056,7 +2061,19 @@ impl Heap {
 
     /// Advance the issuing clock used by subsequent allocations and references.
     pub fn advance_epoch(&mut self) -> u64 {
+        self.advance_mutation_clock(false)
+    }
+
+    /// The caller must prove the entire write is disjoint from managed
+    /// List descriptors and their slot arrays. Unclassified operations,
+    /// explicit changes and generation rollover always end earlier proofs.
+    pub(super) fn advance_mutation_clock(&mut self, disjoint_storage: bool) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
+        // Once the full clock no longer fits, a header cannot distinguish
+        // incarnations. No later tick can restore authority before reset.
+        if self.epoch > u64::from(u16::MAX) || !disjoint_storage {
+            self.list_epoch_floor = self.list_epoch_floor.max(self.epoch);
+        }
         self.epoch
     }
 
@@ -2084,6 +2101,7 @@ impl Heap {
         self.allocated = 0;
         self.generation = 1;
         self.epoch = 1;
+        self.list_epoch_floor = 1;
     }
 
     /// A view can start inside the bytes of its live source. Neither the

@@ -279,7 +279,8 @@ fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> Interpre
     if !unaligned && !destination.cast::<Value>().is_aligned() {
         return Err(invalid("ptr_write destination is not aligned for record slots"));
     }
-    if super::cbgr::bridge_extent_room(state, destination as usize).is_some_and(|room| room < size) {
+    let bridge = super::cbgr::bridge_extent(state, destination.addr());
+    if bridge.is_some_and(|(base, len)| len - (destination.addr() - base) < size) {
         return Err(invalid("ptr_write destination is shorter than the record"));
     }
     let end = (destination as usize).checked_add(size)
@@ -292,6 +293,15 @@ fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> Interpre
     if backing.owner.is_some() && (destination != backing.data || backing.payload_size.is_none_or(|room| room < size)) {
         return Err(invalid("ptr_write destination does not cover the record in object storage"));
     }
+    // The extent proves the full write fits, including interior slots.
+    // Only the allocator's separate live block proves disjointness from
+    // managed storage. A foreign range or a raw pointer alone cannot.
+    let disjoint_storage = backing.owner.is_none()
+        && !matches!(object.type_id(), TypeId::LIST | TypeId::UNIT)
+        && bridge.is_some_and(|(base, _)| {
+            super::ffi_extended::cbgr_user_header_generation(state, base as i64)
+                .is_some_and(|(generation, _)| generation != verum_common::cbgr::GEN_UNALLOCATED)
+        });
     // SAFETY: both extents are disjoint. An untracked raw destination is the
     // caller's unsafe pointer contract. The record now lives in the destination,
     // so only its previous allocation is released, without running Drop glue.
@@ -300,7 +310,7 @@ fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> Interpre
         state.heap.free(object);
     }
     state.set_reg(owner_reg, Value::unit());
-    state.heap.advance_epoch();
+    state.heap.advance_mutation_clock(disjoint_storage);
     Ok(DispatchResult::Continue)
 }
 

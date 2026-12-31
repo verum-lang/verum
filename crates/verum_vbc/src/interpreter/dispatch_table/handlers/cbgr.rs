@@ -1200,9 +1200,10 @@ pub(super) fn store_referent(
     if let Some(abs_index) = super::cbgr_helpers::live_register_slot(state, ref_val)? {
         state.registers.set_absolute(abs_index, value);
         autodiff_record::store_register_origin(state, abs_index, origin);
-        // CBGR epoch advancement: mutation through reference advances the epoch
-        // This enables temporal ordering detection for stale references
-        state.heap.advance_epoch();
+        // The validated slot and its scalar cell belong to the register
+        // file. Replacing its word cannot write a managed descriptor or
+        // its backing. The guest-visible mutation still ticks the clock.
+        state.heap.advance_mutation_clock(true);
     } else if ref_val.is_ptr() && !ref_val.is_nil() {
         // Heap pointer deref-mut: write value at pointer location.
         let base_ptr = ref_val.as_ptr::<u8>();
