@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/shutdown/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shutdown, phase
+
+mount core.database.sqlite.native.shutdown.subsystem.{ShutdownSubsystem};
+mount core.database.sqlite.native.shutdown.phase.{
+    ShutdownPhase, phase_name, is_terminal, working_on,
+};
+
+@test
+fn test_shutdown_phase_predicates() {
+    let p_init = ShutdownPhase.SpInit;
+    let p_drain = ShutdownPhase.SpDraining(ShutdownSubsystem.SsHeap);
+    let p_close = ShutdownPhase.SpClosing(ShutdownSubsystem.SsPcache);
+    let p_done = ShutdownPhase.SpDone;
+    let p_fail = ShutdownPhase.SpFailed("busy".clone());
+
+    assert_eq(phase_name(&p_init), "init");
+    assert_eq(phase_name(&p_drain), "draining");
+    assert_eq(phase_name(&p_close), "closing");
+    assert_eq(phase_name(&p_done), "done");
+    assert_eq(phase_name(&p_fail), "failed");
+
+    assert(!is_terminal(&p_init) && !is_terminal(&p_drain));
+    assert(is_terminal(&p_done) && is_terminal(&p_fail));
+
+    assert(working_on(&p_drain, &ShutdownSubsystem.SsHeap));
+    assert(!working_on(&p_drain, &ShutdownSubsystem.SsMutex));
+    assert(working_on(&p_close, &ShutdownSubsystem.SsPcache));
+    assert(!working_on(&p_done, &ShutdownSubsystem.SsHeap));
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/session_attach_api/session/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, session_attach_api, session
+
+mount core.database.sqlite.native.session_attach_api.mode.{AttachMode};
+mount core.database.sqlite.native.session_attach_api.session.{
+    new, apply, records_table, attached_count, is_attach_all,
+};
+
+@test
+fn test_session_attach_recording_rules() {
+    let mut s = new();
+    assert_eq(attached_count(&s), 0);
+    assert(!is_attach_all(&s));
+
+    s = apply(s, &AttachMode.AmSpecific("t1".clone()));
+    s = apply(s, &AttachMode.AmSpecific("t1".clone())); // deduped
+    assert_eq(attached_count(&s), 1);
+    assert(records_table(&s, &"t1".clone(), true, false, false));
+    assert(!records_table(&s, &"t2".clone(), true, false, false));
+    assert(!records_table(&s, &"t1".clone(), true, true, true)); // virtual skipped
+
+    let all = apply(new(), &AttachMode.AmAll);
+    assert(is_attach_all(&all));
+    assert(records_table(&all, &"any".clone(), true, false, false));
+    assert(!records_table(&all, &"wr".clone(), false, false, false));
+
+    let flt = apply(new(), &AttachMode.AmFilter);
+    assert(records_table(&flt, &"x".clone(), false, false, true));
+    assert(!records_table(&flt, &"x".clone(), true, false, false));
+}

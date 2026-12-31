@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/shadow_vtab_meta_api/fts5_family/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shadow_vtab_meta_api, fts5_family
+
+mount core.database.sqlite.native.shadow_vtab_meta_api.fts5_family.{
+    Fts5Shadow, suffix, table_name, always_created, only_when_external_content,
+};
+
+@test
+fn test_fts5_shadow_table_taxonomy() {
+    assert_eq(suffix(&Fts5Shadow.F5Data), "_data");
+    assert_eq(suffix(&Fts5Shadow.F5Config), "_config");
+    assert_eq(suffix(&Fts5Shadow.F5DocSize), "_docsize");
+    assert_eq(suffix(&Fts5Shadow.F5Content), "_content");
+    assert_eq(suffix(&Fts5Shadow.F5Idx), "_idx");
+    assert_eq(suffix(&Fts5Shadow.F5VocabRow), "_v");
+
+    assert_eq(table_name(&"docs".clone(), &Fts5Shadow.F5Data), "docs_data");
+    assert_eq(table_name(&"docs".clone(), &Fts5Shadow.F5Content), "docs_content");
+
+    assert(always_created(&Fts5Shadow.F5Data));
+    assert(always_created(&Fts5Shadow.F5Idx));
+    assert(always_created(&Fts5Shadow.F5DocSize));
+    assert(always_created(&Fts5Shadow.F5Config));
+    assert(!always_created(&Fts5Shadow.F5Content));
+    assert(!always_created(&Fts5Shadow.F5VocabRow));
+
+    assert(only_when_external_content(&Fts5Shadow.F5Content));
+    assert(!only_when_external_content(&Fts5Shadow.F5Data));
+}

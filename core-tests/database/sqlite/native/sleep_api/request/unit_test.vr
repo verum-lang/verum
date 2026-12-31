@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/sleep_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sleep_api, request
+
+mount core.database.sqlite.native.sleep_api.request.{
+    new_request, is_noop, to_ns,
+};
+
+@test
+fn test_sleep_api_requests() {
+    let z = new_request(0);
+    let neg = new_request(-10);
+    let pos = new_request(25);
+
+    assert(is_noop(&z) && is_noop(&neg));
+    assert(!is_noop(&pos));
+    assert_eq(to_ns(&z), 0_i64);
+    assert_eq(to_ns(&neg), 0_i64);
+    assert_eq(to_ns(&pos), 25_000_000_i64);
+}

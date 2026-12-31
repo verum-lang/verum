@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/schema_migration_state/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, schema_migration_state, phase
+
+mount core.database.sqlite.native.schema_migration_state.phase.{
+    Phase, phase_name, is_terminal, requires_write_lock, next_phase, numeric_index,
+};
+
+@test
+fn test_schema_migration_phases_and_transitions() {
+    let p0 = Phase.PhInit;
+    let p1 = next_phase(&p0);
+    let p2 = next_phase(&p1);
+    let p3 = next_phase(&p2);
+    let p4 = next_phase(&p3);
+    let p5 = next_phase(&p4);
+    let pf = Phase.PhFailed;
+
+    assert_eq(phase_name(&p0), "init");
+    assert_eq(phase_name(&p1), "create_shadow");
+    assert_eq(phase_name(&p2), "copy_rows");
+    assert_eq(phase_name(&p3), "rewire_schema");
+    assert_eq(phase_name(&p4), "reindex");
+    assert_eq(phase_name(&p5), "done");
+    assert_eq(phase_name(&pf), "failed");
+
+    assert_eq(numeric_index(&p0), 0);
+    assert_eq(numeric_index(&p5), 5);
+    assert_eq(numeric_index(&pf), -1);
+
+    assert(!requires_write_lock(&p0));
+    assert(requires_write_lock(&p1) && requires_write_lock(&p2));
+    assert(requires_write_lock(&p3) && requires_write_lock(&p4));
+    assert(!requires_write_lock(&p5) && !requires_write_lock(&pf));
+
+    assert(!is_terminal(&p4));
+    assert(is_terminal(&p5) && is_terminal(&pf));
+    assert_eq(phase_name(&next_phase(&p5)), "done");
+    assert_eq(phase_name(&next_phase(&pf)), "failed");
+}

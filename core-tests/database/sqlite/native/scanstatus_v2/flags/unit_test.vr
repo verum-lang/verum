@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/scanstatus_v2/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, scanstatus_v2, flags
+
+mount core.database.sqlite.native.scanstatus_v2.flags.{
+    ScanField, field_numeric, field_name, field_is_numeric,
+};
+
+@test
+fn test_scanstatus_v2_fields_and_classifications() {
+    assert_eq(field_numeric(&ScanField.SfNLoop), 0);
+    assert_eq(field_numeric(&ScanField.SfNVisit), 1);
+    assert_eq(field_numeric(&ScanField.SfEst), 2);
+    assert_eq(field_numeric(&ScanField.SfName), 3);
+    assert_eq(field_numeric(&ScanField.SfExplain), 4);
+    assert_eq(field_numeric(&ScanField.SfSelectId), 5);
+    assert_eq(field_numeric(&ScanField.SfParentId), 6);
+    assert_eq(field_numeric(&ScanField.SfNCycle), 7);
+
+    assert_eq(field_name(&ScanField.SfNLoop), "nLoop");
+    assert_eq(field_name(&ScanField.SfExplain), "zExplain");
+    assert_eq(field_name(&ScanField.SfNCycle), "nCycle");
+
+    assert(field_is_numeric(&ScanField.SfNLoop));
+    assert(field_is_numeric(&ScanField.SfNCycle));
+    assert(!field_is_numeric(&ScanField.SfName));
+    assert(!field_is_numeric(&ScanField.SfExplain));
+}

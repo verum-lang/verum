@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/session_api/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, session_api, op
+
+mount core.database.sqlite.native.session_api.op.{
+    SessionOp, op_name, is_producing, is_mutating,
+};
+
+@test
+fn test_session_op_classifications() {
+    assert_eq(op_name(&SessionOp.SoCreate), "session_create");
+    assert_eq(op_name(&SessionOp.SoChangeset), "session_changeset");
+    assert_eq(op_name(&SessionOp.SoPatchset), "session_patchset");
+    assert_eq(op_name(&SessionOp.SoDiff), "session_diff");
+    assert_eq(op_name(&SessionOp.SoConfigObjectConfig), "session_object_config");
+
+    assert(is_producing(&SessionOp.SoChangeset));
+    assert(is_producing(&SessionOp.SoPatchset));
+    assert(is_producing(&SessionOp.SoDiff));
+    assert(!is_producing(&SessionOp.SoAttach));
+
+    assert(is_mutating(&SessionOp.SoAttach));
+    assert(is_mutating(&SessionOp.SoDelete));
+    assert(!is_mutating(&SessionOp.SoIsEmpty));
+    assert(!is_mutating(&SessionOp.SoChangeset));
+}

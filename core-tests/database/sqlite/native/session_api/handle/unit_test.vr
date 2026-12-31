@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/session_api/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, session_api, handle
+
+mount core.database.sqlite.native.session_api.handle.{new_session};
+
+@test
+fn test_session_handle_attach_dedup_and_lifecycle() {
+    let mut s = new_session(1_i64, "main".clone());
+    assert(s.is_empty());
+    assert(!s.has_table(&"users".clone()));
+
+    assert(s.attach("users".clone()));
+    assert(!s.attach("users".clone())); // duplicate rejected
+    assert(s.attach("orders".clone()));
+    assert(!s.is_empty());
+    assert(s.has_table(&"users".clone()));
+    assert(s.has_table(&"orders".clone()));
+
+    s.enable(false);
+    s.set_indirect(true);
+    s.release();
+}

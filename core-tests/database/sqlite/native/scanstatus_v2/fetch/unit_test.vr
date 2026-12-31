@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/scanstatus_v2/fetch/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, scanstatus_v2, fetch
+
+mount core.database.sqlite.native.scanstatus_v2.flags.{ScanField};
+mount core.database.sqlite.native.scanstatus_v2.fetch.{
+    new_request, with_complex, wants_complex,
+    ScanValue, is_numeric, value_matches_field,
+};
+
+@test
+fn test_scanstatus_v2_fetch_request_and_value_matching() {
+    let mut req = new_request(0, ScanField.SfNVisit);
+    assert(!wants_complex(&req));
+    with_complex(&mut req);
+    assert(wants_complex(&req));
+
+    let num = ScanValue.SvInt64(42_i64);
+    let txt = ScanValue.SvText("SCAN t".clone());
+    let unk = ScanValue.SvUnknown;
+
+    assert(is_numeric(&num));
+    assert(!is_numeric(&txt));
+    assert(!is_numeric(&unk));
+
+    assert(value_matches_field(&num, &ScanField.SfNVisit));
+    assert(!value_matches_field(&num, &ScanField.SfExplain));
+    assert(value_matches_field(&txt, &ScanField.SfExplain));
+    assert(!value_matches_field(&txt, &ScanField.SfNLoop));
+    assert(!value_matches_field(&unk, &ScanField.SfNLoop));
+}

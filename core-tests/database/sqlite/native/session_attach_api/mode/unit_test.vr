@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/session_attach_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, session_attach_api, mode
+
+mount core.database.sqlite.native.session_attach_api.mode.{
+    AttachMode, mode_name, names_all_tables, targets_one_table,
+    uses_callback, target_name, table_eligible_when_all,
+};
+
+@test
+fn test_session_attach_modes() {
+    let all = AttachMode.AmAll;
+    let one = AttachMode.AmSpecific("invoices".clone());
+    let flt = AttachMode.AmFilter;
+
+    assert_eq(mode_name(&all), "all");
+    assert_eq(mode_name(&one), "specific");
+    assert_eq(mode_name(&flt), "filter");
+
+    assert(names_all_tables(&all) && !names_all_tables(&one));
+    assert(targets_one_table(&one) && !targets_one_table(&flt));
+    assert(uses_callback(&flt) && !uses_callback(&all));
+    assert_eq(target_name(&one), "invoices");
+    assert_eq(target_name(&all), "");
+
+    assert(table_eligible_when_all(true, false));
+    assert(!table_eligible_when_all(false, false));
+    assert(!table_eligible_when_all(true, true));
+}

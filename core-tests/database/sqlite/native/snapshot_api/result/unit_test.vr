@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/snapshot_api/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, snapshot_api, result
+
+mount core.database.sqlite.native.snapshot_api.result.{
+    SnapshotOrder, order_numeric, order_from_int,
+    SnapshotResult, is_ok, result_code, result_reason,
+};
+
+@test
+fn test_snapshot_order_and_result_ok() {
+    assert_eq(order_numeric(&order_from_int(-7)), -1);
+    assert_eq(order_numeric(&order_from_int(0)), 0);
+    assert_eq(order_numeric(&order_from_int(9)), 1);
+    assert_eq(order_numeric(&SnapshotOrder.OrBefore), -1);
+    assert_eq(order_numeric(&SnapshotOrder.OrEqual), 0);
+    assert_eq(order_numeric(&SnapshotOrder.OrAfter), 1);
+
+    let ok = SnapshotResult.SrOk;
+    assert(is_ok(&ok));
+    assert_eq(result_code(&ok), 0);
+    assert_eq(result_reason(&ok), "");
+}

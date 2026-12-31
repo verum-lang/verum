@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/schema_version_api/counters/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, schema_version_api, counters
+
+mount core.database.sqlite.native.schema_version_api.counters.{
+    fresh_counters, is_known_appid,
+};
+
+@test
+fn test_schema_version_header_counters_and_known_appids() {
+    let c = fresh_counters();
+    assert_eq(c.schema_version(), 0);
+    assert_eq(c.user_version(), 0);
+    assert_eq(c.application_id(), 0);
+
+    assert(is_known_appid(0x53514C41)); // SQLAR
+    assert(is_known_appid(0x4D504D4E)); // MBTiles
+    assert(is_known_appid(0x46444F20)); // FDO
+    assert(is_known_appid(0x47504B47)); // GeoPackage
+    assert(!is_known_appid(0));
+    assert(!is_known_appid(0x12345678));
+}

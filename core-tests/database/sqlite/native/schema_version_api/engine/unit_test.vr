@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/schema_version_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, schema_version_api, engine
+
+mount core.database.sqlite.native.schema_version_api.engine.{
+    SchemaVersionSetOutcome, new_engine,
+};
+
+@test
+fn test_schema_version_engine_readonly_and_writable() {
+    let mut eng = new_engine(true);
+    assert_eq(eng.bump_schema_version(), 0);
+    assert_eq(eng.ddl_commits(), 0_i64);
+    assert(eng.set_user_version(7) is SchemaVersionSetOutcome.SoReadOnly);
+    assert(eng.set_application_id(0x47504B47) is SchemaVersionSetOutcome.SoReadOnly);
+
+    eng.upgrade_writable();
+    assert_eq(eng.bump_schema_version(), 1);
+    assert_eq(eng.bump_schema_version(), 2);
+    assert_eq(eng.ddl_commits(), 2_i64);
+    assert(eng.set_user_version(42) is SchemaVersionSetOutcome.SoOk);
+    assert(eng.set_application_id(0x47504B47) is SchemaVersionSetOutcome.SoOk);
+    assert_eq(eng.schema_version(), 2);
+    assert_eq(eng.user_version(), 42);
+    assert_eq(eng.application_id(), 0x47504B47);
+
+    eng.downgrade_readonly();
+    assert(eng.set_user_version(99) is SchemaVersionSetOutcome.SoReadOnly);
+    assert_eq(eng.user_version(), 42);
+}

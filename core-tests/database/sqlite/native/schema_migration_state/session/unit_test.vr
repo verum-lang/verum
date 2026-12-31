@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/schema_migration_state/session/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, schema_migration_state, session
+
+mount core.database.sqlite.native.schema_migration_state.session.{
+    start, advance, record_row, record_index, fail,
+    is_done, needs_write_lock, copy_progress, index_progress,
+};
+
+@test
+fn test_schema_migration_session_lifecycle() {
+    let mut s = start("orders".clone(), 4_i64, 2_i64);
+    assert(!is_done(&s));
+    assert(!needs_write_lock(&s));
+    assert_eq(copy_progress(&s), 0.0);
+    assert_eq(index_progress(&s), 0.0);
+
+    s = advance(s); // PhCreateShadow
+    assert(needs_write_lock(&s));
+    s = advance(s); // PhCopyRows
+    s = record_row(s);
+    s = record_row(s);
+    assert_eq(copy_progress(&s), 0.5);
+
+    s = advance(s); // PhRewireSchema
+    s = advance(s); // PhReindex
+    s = record_index(s);
+    s = record_index(s);
+    assert_eq(index_progress(&s), 1.0);
+
+    s = advance(s); // PhDone
+    assert(is_done(&s));
+    assert(!needs_write_lock(&s));
+
+    let failed = fail(start("bad".clone(), 0_i64, 0_i64), "disk full".clone());
+    assert(is_done(&failed));
+    assert_eq(index_progress(&failed), 1.0);
+}

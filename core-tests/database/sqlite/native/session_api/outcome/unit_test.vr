@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/session_api/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, session_api, outcome
+
+mount core.database.sqlite.native.session_api.outcome.{
+    SessionOutcome, is_ok, outcome_numeric, outcome_reason,
+};
+
+@test
+fn test_session_outcomes() {
+    let ok = SessionOutcome.SoOk;
+    let empty = SessionOutcome.SoEmpty;
+    let na = SessionOutcome.SoNotAttached("missing_tbl".clone());
+
+    assert(is_ok(&ok));
+    assert(is_ok(&empty));
+    assert(!is_ok(&na));
+
+    assert_eq(outcome_numeric(&ok), 0);
+    assert_eq(outcome_numeric(&empty), 0);
+    assert_eq(outcome_numeric(&na), 1);
+
+    assert_eq(outcome_reason(&ok), "");
+    assert_eq(outcome_reason(&empty), "");
+    assert_eq(outcome_reason(&na), "missing_tbl");
+}

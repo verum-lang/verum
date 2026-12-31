@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/snapshot_api/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, snapshot_api, handle
+
+mount core.database.sqlite.native.snapshot_api.handle.{
+    new_handle, cmp,
+};
+
+@test
+fn test_snapshot_handle_ordering_and_free() {
+    let mut a = new_handle(1_i64, "main".clone(), 10_i64);
+    let b = new_handle(2_i64, "main".clone(), 20_i64);
+    let c = new_handle(3_i64, "main".clone(), 10_i64);
+
+    assert(a.is_live());
+    assert_eq(cmp(&a, &b), -1);
+    assert_eq(cmp(&b, &a), 1);
+    assert_eq(cmp(&a, &c), 0);
+
+    a.free();
+    assert(!a.is_live());
+}

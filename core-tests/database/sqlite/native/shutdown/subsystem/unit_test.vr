@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/shutdown/subsystem/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shutdown, subsystem
+
+mount core.database.sqlite.native.shutdown.subsystem.{
+    ShutdownSubsystem, subsystem_name, init_order, shutdown_order, precedes,
+};
+
+@test
+fn test_shutdown_subsystem_init_and_reverse_order() {
+    let init = init_order();
+    let down = shutdown_order();
+    assert_eq(init.len(), 5);
+    assert_eq(down.len(), 5);
+
+    assert_eq(subsystem_name(&init[0]), "mutex");
+    assert_eq(subsystem_name(&init[4]), "heap");
+    assert_eq(subsystem_name(&down[0]), "heap");
+    assert_eq(subsystem_name(&down[4]), "mutex");
+
+    assert(precedes(&ShutdownSubsystem.SsMutex, &ShutdownSubsystem.SsMem));
+    assert(precedes(&ShutdownSubsystem.SsPage, &ShutdownSubsystem.SsPcache));
+    assert(!precedes(&ShutdownSubsystem.SsHeap, &ShutdownSubsystem.SsMutex));
+}

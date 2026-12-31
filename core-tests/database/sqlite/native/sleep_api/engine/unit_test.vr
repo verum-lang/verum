@@ -1,0 +1,19 @@
+// =============================================================================
+// database/sqlite/native/sleep_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sleep_api, engine
+
+mount core.database.sqlite.native.sleep_api.request.{new_request};
+mount core.database.sqlite.native.sleep_api.engine.{new_engine};
+
+@test
+fn test_sleep_api_engine_floor_clamping() {
+    let mut eng = new_engine(10);
+    assert_eq(eng.sqlite3_sleep(&new_request(0)), 0);
+    assert_eq(eng.sqlite3_sleep(&new_request(-5)), 0);
+    assert_eq(eng.sqlite3_sleep(&new_request(3)), 10);
+    assert_eq(eng.sqlite3_sleep(&new_request(50)), 50);
+}

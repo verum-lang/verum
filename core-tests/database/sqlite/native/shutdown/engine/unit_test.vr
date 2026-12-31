@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/shutdown/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shutdown, engine
+
+mount core.database.sqlite.native.shutdown.phase.{phase_name};
+mount core.database.sqlite.native.shutdown.engine.{engine_new};
+
+@test
+fn test_shutdown_engine_drive_and_fail() {
+    let mut eng = engine_new();
+    assert(!eng.is_done());
+    assert_eq(phase_name(&eng.current_phase()), "init");
+
+    // 5 subsystems × 2 transitions (init->draining, draining->closing) + final closing->done = 11 steps
+    let steps = eng.drive_to_completion(32);
+    assert_eq(steps, 11);
+    assert(eng.is_done());
+    assert_eq(phase_name(&eng.current_phase()), "done");
+
+    let mut failing = engine_new();
+    failing.advance();
+    assert_eq(phase_name(&failing.current_phase()), "draining");
+    failing.fail("active connection".clone());
+    assert(failing.is_done());
+    assert_eq(phase_name(&failing.current_phase()), "failed");
+}

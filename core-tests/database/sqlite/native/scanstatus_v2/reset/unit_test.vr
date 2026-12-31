@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/scanstatus_v2/reset/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, scanstatus_v2, reset
+
+mount core.database.sqlite.native.scanstatus_v2.reset.{
+    ResetScope, new_engine,
+};
+
+@test
+fn test_scanstatus_v2_reset_engine_accounting() {
+    let mut eng = new_engine();
+    assert_eq(eng.total_resets(), 0_i64);
+
+    eng.sqlite3_stmt_scanstatus_reset(&ResetScope.RsAll);
+    eng.sqlite3_stmt_scanstatus_reset(&ResetScope.RsOp(0));
+    eng.sqlite3_stmt_scanstatus_reset(&ResetScope.RsOp(2));
+    assert_eq(eng.total_resets(), 3_i64);
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/shadow_vtab_meta_api/rtree_family/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shadow_vtab_meta_api, rtree_family
+
+mount core.database.sqlite.native.shadow_vtab_meta_api.rtree_family.{
+    RtreeShadow, suffix, table_name, always_created, shadow_count,
+};
+
+@test
+fn test_rtree_shadow_table_taxonomy() {
+    assert_eq(shadow_count(), 3);
+    assert_eq(suffix(&RtreeShadow.RsNode), "_node");
+    assert_eq(suffix(&RtreeShadow.RsRowid), "_rowid");
+    assert_eq(suffix(&RtreeShadow.RsParent), "_parent");
+
+    assert_eq(table_name(&"geo".clone(), &RtreeShadow.RsNode), "geo_node");
+    assert_eq(table_name(&"geo".clone(), &RtreeShadow.RsRowid), "geo_rowid");
+    assert_eq(table_name(&"geo".clone(), &RtreeShadow.RsParent), "geo_parent");
+
+    assert(always_created(&RtreeShadow.RsNode));
+    assert(always_created(&RtreeShadow.RsRowid));
+    assert(always_created(&RtreeShadow.RsParent));
+}
