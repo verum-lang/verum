@@ -319,6 +319,74 @@ fn fuel_exhaustion_deopts_at_exact_pc_and_resumes_losslessly_in_tier0() {
     }
 }
 
+/// A fused Cmp writes the branch condition before either arm. An arm
+/// reading that same VBC register cannot use its pre-comparison value.
+#[test]
+fn diamond_arm_uses_the_new_comparison_not_the_previous_boolean() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    let mut m = VbcModule::new("diamond_condition".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("branch_value"));
+    f.id = FunctionId(0);
+    f.params
+        .extend([ParamDescriptor::default(), ParamDescriptor::default()]);
+    f.register_count = 4;
+    let body = [
+        I::LoadFalse { dst: Reg(2) },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 3,
+        },
+        I::CvtBI {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::Jmp { offset: 2 },
+        I::LoadI {
+            dst: Reg(3),
+            value: 42,
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut facts = TypedExecutionFacts::new();
+    facts
+        .insert(FunctionExecutionFact {
+            function_id: id,
+            param_reps: List::from_iter([ValueRep::UnboxedI64; 2]),
+            param_ownership: List::from_iter([OwnershipFact::UniqueOwned; 2]),
+            return_rep: ValueRep::UnboxedI64,
+            return_ownership: OwnershipFact::UniqueOwned,
+            pure_no_alloc: true,
+            may_throw: false,
+            bytecode_digest: TypedExecutionFacts::function_bytecode_digest(&m, id).unwrap(),
+        })
+        .unwrap();
+    let m = Arc::new(m);
+    let native = verum_vbc::jit::host_supports_native_jit()
+        .then(|| CompiledScalarRegion::compile(JitPolicy::AllowNative, &m, id, &facts).unwrap());
+    for (args, expected) in [([1, 2], 1), ([2, 1], 42), ([2, 2], 42)] {
+        let reference = execute_tier0_with_args(Arc::clone(&m), id, &args).unwrap();
+        assert_eq!(reference.try_as_i64(), Some(expected));
+        if let Some(code) = &native {
+            assert_eq!(
+                code.execute(&args, 100).unwrap(),
+                NativeExit::Returned {
+                    value: expected,
+                    remaining_fuel: 100
+                }
+            );
+        }
+    }
+}
+
 #[test]
 fn division_by_zero_deopts_at_exact_pc_matching_tier0_error() {
     let mut module = VbcModule::new("jit_divzero".to_string());

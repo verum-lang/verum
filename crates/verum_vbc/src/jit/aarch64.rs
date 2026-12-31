@@ -1671,14 +1671,22 @@ fn try_match_diamond(
         .copied()
         .unwrap_or(ScalarSlotKind::Unknown);
 
-    let pre_kinds = &region.instructions[idx].in_slot_kinds;
+    // Both arms are evaluated before the fused comparison. An input
+    // defined by that comparison cannot be read from the incoming frame,
+    // even when the old condition register has the expected scalar kind.
+    let arm_input = |r: u16| {
+        if Some(r) == cond_reg {
+            return None;
+        }
+        region.instructions[idx].in_slot_kinds.get(usize::from(r)).copied()
+    };
     let value = match join_kind {
         ScalarSlotKind::Int | ScalarSlotKind::Bool => {
             let then_expr = eval_int_arm(region, then_range, out_reg)?;
             let else_expr = eval_int_arm(region, else_range, out_reg)?;
             let valid_in = |r: u16| {
                 matches!(
-                    pre_kinds.get(usize::from(r)).copied(),
+                    arm_input(r),
                     Some(ScalarSlotKind::Int | ScalarSlotKind::Bool)
                 )
             };
@@ -1695,7 +1703,7 @@ fn try_match_diamond(
             let else_expr = eval_float_arm(region, else_range, out_reg)?;
             let valid_in = |r: u16| {
                 matches!(
-                    pre_kinds.get(usize::from(r)).copied(),
+                    arm_input(r),
                     Some(ScalarSlotKind::Float)
                 )
             };
