@@ -309,3 +309,82 @@ fn mixed_approval_session_fails_before_evidence_in_both_modes() {
         }
     }
 }
+
+// Synthetic complete domain, unrelated to any external extraction. Slots
+// address the original arrays, even when canonical row order differs on
+// each side. The witness establishes only the selected two-step crossing.
+fn permuted_credit() -> (Value, Value) {
+    let model = json!({
+        "source_manifest_sha256":"ab".repeat(32),
+        "revision":"synthetic-permuted-1",
+        "coverage":"closed",
+        "states":[["mid","α","ω"],["one","z","a"],["two","a","z"]],
+        "inputs":[["second","h","Ω","act"],["first","h","a","act"]],
+        "replies":[["nil",null],["literal","Null"]],
+        "tables":[
+            {"owner":"left","session":"s","unit":"work","initial":2,
+             "cells":[[1,1,2],null,[1,7,1],null,null,[0,0,0]]},
+            {"owner":"right","session":"s","unit":"work","initial":1,
+             "cells":[[1,3,1],null,null,[0,0,0],[1,7,2],null]}
+        ],
+        "plan":{"credit":1,"flags":[],"operations":[[1,null],[0,null]]},
+        "goal":{"kind":"first_over","through":2,"end":[2,1],"debt":2}
+    });
+    let approval = json!({
+        "profile":PROFILE,"checker":credit::checker_identity().to_hex().as_str(),
+        "ground_checker":ground::checker_identity().to_hex().as_str(),"model":model
+    });
+    let evidence = json!({
+        "approval_blake3":digest(&approval),"input_blake3":producer_digest(&model),
+        "model":model,"proof":{"initial":[2,1],"steps":[
+            [[2,1],[0,0],0,1,0,[0,0],0],
+            [[0,0],[2,1],0,0,1,[1,3],2]
+        ]}
+    });
+    (approval, evidence)
+}
+
+#[test]
+fn permuted_slots_keep_null_reply_distinct_from_absence_and_literal_null() {
+    let (mut a, mut e) = permuted_credit();
+    // Independent compact serde preimage (4171 bytes), BLAKE3 derive-key
+    // context "Verum Horn reviewed input v1".
+    let expected = "3025cb2376668243e2910712b936f64737198ca00c54712dcd8b041f2563f552";
+    let (code, r) = process(Ok(bytes(&a).as_slice()), &digest(&a), None::<Unread>);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(r["input_blake3"], expected);
+    assert_eq!(check(&a, &e, None)["input_blake3"], expected);
+
+    // The first move costs zero and emits Null. The second emits Symbol("Null").
+    for (step, reply) in [(0usize, 1), (1, 0)] {
+        let mut bad = e.clone();
+        bad["proof"]["steps"][step][4] = json!(reply);
+        check(&a, &bad, Some("invalid_proof"));
+    }
+
+    // Reapprove an absent left transition instead of [0,0,0]. The input
+    // itself is still complete. Only a real step replay can reject the path.
+    a["model"]["tables"][0]["cells"][5] = Value::Null;
+    e["approval_blake3"] = json!(digest(&a));
+    e["model"] = a["model"].clone();
+    e["input_blake3"] = json!(producer_digest(&a["model"]));
+    assert_ne!(e["input_blake3"], expected);
+    check(&a, &e, Some("invalid_proof"));
+}
+
+#[test]
+fn permuted_slots_bind_the_price_of_an_unreachable_self_loop() {
+    let (mut a, mut e) = permuted_credit();
+    // Left state 1 has no incoming transition from 2 or 0 under either
+    // input. Its price is still part of the complete approved inventory.
+    e["model"]["tables"][0]["cells"][2][1] = json!(8);
+    e["input_blake3"] = json!(producer_digest(&e["model"]));
+    assert_eq!(
+        e["input_blake3"],
+        "d39bb8a2953bd5dda21d72df4eab10efc3b5cf7764833e913f885c413de8202c"
+    );
+    check(&a, &e, Some("input_mismatch"));
+    a["model"]["tables"][0]["cells"][2][1] = json!(8);
+    e["approval_blake3"] = json!(digest(&a));
+    check(&a, &e, None);
+}
