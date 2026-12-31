@@ -7,6 +7,7 @@
 #[cfg(feature = "heap_census")]
 use super::heap::census::VariantRefusal as Refusal;
 
+mod choice;
 mod consumer;
 mod deferred;
 mod observers;
@@ -153,7 +154,10 @@ pub(super) struct MethodCycle {
 struct Plan {
     #[cfg(feature = "heap_census")]
     no_window: Refusal,
+    // Only a static producer may be lent to a repeated cursor. A choice
+    // has no fixed payload and its distance excludes the variable suffix.
     payload: Maybe<Reg>,
+    choice: Maybe<choice::Choice>,
     after_use: u32,
     distance: u64,
     direct_operands: DirectOperands,
@@ -430,7 +434,7 @@ pub(super) fn prepare(
     owner: TypeId,
     tag: u32,
     arity: u32,
-    read: impl FnOnce(&InterpreterState, Reg) -> Value,
+    read: impl Fn(&InterpreterState, Reg) -> Value,
 ) -> Maybe<Candidate> {
     #[cfg(feature = "heap_census")]
     state.heap.variant_begin();
@@ -517,7 +521,19 @@ pub(super) fn prepare(
     }
     // The producer may still hold the latest version in a private scalar
     // binding. Use the same value for admission and for the caller's read.
-    let payload = if let Some(src) = plan.payload {
+    let (source, distance) = if let Some(choice) = &plan.choice {
+        // A lowered producer may still hold the condition and either
+        // operand in private bindings. Read every input through its view.
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::Projection);
+        let (source, steps) = choice.select(|reg| {
+            (reg.0 < frame.reg_count).then(|| read(state, reg))
+        })?;
+        (Some(source), plan.distance.checked_add(steps)?)
+    } else {
+        (plan.payload, plan.distance)
+    };
+    let payload = if let Some(src) = source {
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(Refusal::PayloadRegister);
         if src.0 >= frame.reg_count {
@@ -543,7 +559,7 @@ pub(super) fn prepare(
     Some(Candidate {
         slot,
         payload,
-        due: state.global_instruction_count.checked_add(plan.distance)?,
+        due: state.global_instruction_count.checked_add(distance)?,
         base: parent.reg_base,
     })
 }
@@ -734,7 +750,8 @@ fn checked_frame<'a, const PAYLOAD: bool>(
 ) -> Maybe<(&'a Plan, u16)> {
     let parent = state.call_stack.current()?;
     let (_, plan) = state.transient.selected(slot)?;
-    if plan.payload.is_some() != PAYLOAD
+    if plan.choice.is_some()
+        || plan.payload.is_some() != PAYLOAD
         || !parent.parameter_convention_checked
         || parent.operand_end != u32::MAX
         || call.dst.0 >= parent.reg_count
@@ -1210,8 +1227,8 @@ fn prove(
         caller_slots: caller.register_count,
         ..Window::default()
     });
-    // The one payload store must be the first instruction and use a
-    // different slot. Thereafter the shell can only move or be returned.
+    // A straight-line payload store starts the suffix. A leading branch
+    // needs a separate proof of every path through the returned shell.
     for distance in 1..=16u64 {
         match decode_instruction(body, &mut pc).ok()? {
             Instruction::SetVariantData {
@@ -1248,9 +1265,23 @@ fn prove(
                 });
             }
             Instruction::Jmp { offset } if offset >= 0 => pc = pc.checked_add(offset as usize)?,
-            Instruction::Ret { value }
-                if value == last && payload.is_some() == (site.arity == 1) =>
-            {
+            end @ (Instruction::Ret { .. }
+            | Instruction::JmpIf { .. }
+            | Instruction::JmpNot { .. }) => {
+                let (distance, choice) = match end {
+                    Instruction::Ret { value }
+                        if value == last && payload.is_some() == (site.arity == 1) =>
+                    {
+                        (distance, None)
+                    }
+                    Instruction::JmpIf { .. } | Instruction::JmpNot { .. }
+                        if distance == 1 && site.arity == 1 =>
+                    {
+                        let start = site.after_make as usize;
+                        (0, Some(choice::Choice::lower(body, start, site.dst)?))
+                    }
+                    _ => return None,
+                };
                 #[cfg(feature = "heap_census")]
                 reached_consumer();
                 let mut usage = consumer::last_use(
@@ -1262,6 +1293,12 @@ fn prove(
                     site.tag,
                     site.arity as usize,
                 )?;
+                // The choice has an exact cost only at the active Make.
+                // Keep deferred observations and speculative method replay
+                // on their existing path until they can carry that proof.
+                if choice.is_some() && (!usage.foldable || usage.numeric.is_some()) {
+                    return None;
+                }
                 // A method cycle belongs to the complete owner preflight
                 // only. In particular it cannot become an ordinary Window
                 // edge, even if the observer linker subsequently declines.
@@ -1287,6 +1324,7 @@ fn prove(
                         reads, module, site, &usage, window.as_ref(), observed,
                     ),
                     payload,
+                    choice,
                     after_use: usage.end,
                     distance: distance + usage.reads,
                     direct_operands: usage.direct_operands,

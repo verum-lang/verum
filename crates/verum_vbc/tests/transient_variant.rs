@@ -21,6 +21,8 @@ const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
 
 #[path = "transient_variant/borrowed_pair.rs"]
 mod borrowed_pair;
+#[path = "transient_variant/choice.rs"]
+mod choice;
 #[path = "transient_variant/empty_arm.rs"]
 mod empty_arm;
 #[path = "transient_variant/numeric.rs"]

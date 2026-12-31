@@ -118,7 +118,7 @@ pub(super) fn make_variant_with(
     type_id: crate::types::TypeId,
     tag: u32,
     field_count: u32,
-    read: impl FnOnce(&InterpreterState, Reg) -> Value,
+    read: impl Fn(&InterpreterState, Reg) -> Value,
     publish: impl FnOnce(&mut InterpreterState, Maybe<&transient::Committed>),
 ) -> InterpreterResult<DispatchResult> {
     if let Err(error) = validate_make_variant_typed(&state.module, type_id, tag, field_count) {
