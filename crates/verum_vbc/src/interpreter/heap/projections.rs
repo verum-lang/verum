@@ -1162,6 +1162,20 @@ impl Heap {
         Ok(())
     }
 
+    /// Resolve only a live header. The directory also accepts payload
+    /// addresses, so verify the exact base and the allocator's byte limit
+    /// before any field access, even when reusing a cached ticket.
+    fn projection_header(&self, address: usize) -> Option<&ObjectHeader> {
+        let (ptr, physical) = self.objects.backing(address, 0)?;
+        if ptr.as_ptr().addr() != address {
+            return None;
+        }
+        // SAFETY: the allocator supplied the live, aligned header. Its
+        // lifetime is bounded by the shared borrow of this heap.
+        let header = unsafe { ptr.as_ref() };
+        (header.is_valid() && header.size as usize <= physical).then_some(header)
+    }
+
     fn resolve_slot(&self, slot: HeapSlotRef) -> InterpreterResult<ThinRef> {
         let stale = || InterpreterError::CbgrViolation {
             kind: CbgrViolationKind::UseAfterFree,
@@ -1172,17 +1186,12 @@ impl Heap {
         let alignment = encoding.width();
         let mut capabilities = slot.caps;
         if let Some(link) = slot.container {
-            if !self.contains(link.owner as *const ObjectHeader) {
-                return Err(stale());
-            }
-            // SAFETY: exact membership precedes the retained owner snapshot check.
-            let owner = unsafe { &*(link.owner as *const ObjectHeader) };
+            let owner = self.projection_header(link.owner).ok_or_else(stale)?;
             let field_offset = link
                 .backing_field
                 .checked_mul(std::mem::size_of::<Value>())
                 .ok_or_else(stale)?;
-            if !owner.is_valid()
-                || owner.generation != link.generation
+            if owner.generation != link.generation
                 || owner.epoch != link.epoch
                 || field_offset
                     .checked_add(std::mem::size_of::<Value>())
@@ -1220,17 +1229,12 @@ impl Heap {
                 epoch,
             } => (backing, backing_field, generation, epoch),
         };
-        if !self.contains(slot.owner as *const ObjectHeader)
-            || !self.contains(backing as *const ObjectHeader)
-        {
-            return Err(stale());
-        }
-        // SAFETY: both bases belong to this heap. No heap mutation or callback
-        // occurs between this extent check and the caller's immediate access.
-        let owner = unsafe { &*(slot.owner as *const ObjectHeader) };
-        if !owner.is_valid() {
-            return Err(stale());
-        }
+        let owner = self.projection_header(slot.owner).ok_or_else(stale)?;
+        let header = if backing == slot.owner {
+            owner
+        } else {
+            self.projection_header(backing).ok_or_else(stale)?
+        };
         if let Some(backing_field) = backing_field {
             let field_offset = backing_field
                 .checked_mul(std::mem::size_of::<Value>())
@@ -1253,10 +1257,8 @@ impl Heap {
                 return Err(stale());
             }
         }
-        let header = unsafe { &*(backing as *const ObjectHeader) };
         if header.generation != generation
             || header.epoch != epoch
-            || !header.is_valid()
             || slot.offset % alignment != 0
             || slot
                 .offset
@@ -1265,6 +1267,7 @@ impl Heap {
         {
             return Err(stale());
         }
+        // SAFETY: the exact live backing covers the complete checked lane.
         let ptr = unsafe { (backing as *mut u8).add(OBJECT_HEADER_SIZE + slot.offset) };
         Ok(ThinRef::new(
             ptr,

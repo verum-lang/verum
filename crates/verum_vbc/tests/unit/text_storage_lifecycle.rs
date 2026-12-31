@@ -816,3 +816,102 @@ fn split_unwind_retires_both_page_and_standalone_text_fields() {
         assert_storage(&vm, value, bytes, bytes.len());
     }
 }
+
+#[test]
+fn large_split_fields_survive_source_drop_and_remain_independently_owned() {
+    let mut vm = vm();
+    let bytes = b" mixed\0\xfe ";
+    let input = b" mixed\0\xfe /".repeat(2048);
+    let sep = Value::from_small_string("/").unwrap();
+    let source = owned(&mut vm, &input, input.len());
+    let base = vm.state.heap.stats().clone();
+    let list = split_checked(&mut vm.state, source, sep).unwrap();
+    assert_eq!(vm.state.heap.stats().total_allocs - base.total_allocs, 2050);
+    TextStorage::checked(&vm.state, source)
+        .unwrap()
+        .destroy(&mut vm.state)
+        .unwrap();
+    let elements = vm.state.list_elements(list).unwrap();
+    assert_eq!(elements.len(), 2049);
+    assert_eq!(elements[2048], Value::from_small_string("").unwrap());
+    let mut addresses = verum_common::Set::new();
+    for &text in &elements[..2048] {
+        assert!(addresses.insert(text.to_bits()));
+        assert_eq!(
+            CheckedTextBytes::resolve(&vm.state, text)
+                .unwrap()
+                .as_slice(),
+            bytes
+        );
+    }
+    let register = vm.state.registers.push_frame(1);
+    for idx in [256, 257, 256] {
+        super::super::list_storage::get_index(
+            &mut vm.state,
+            crate::Reg(0),
+            list,
+            Value::from_i64(idx),
+        )
+        .unwrap();
+        let row = vm.state.registers.get_absolute(register);
+        assert_eq!(row.to_bits(), elements[idx as usize].to_bits());
+        let trimmed = trim_checked(&mut vm.state, row, Value::from_i64(0)).unwrap();
+        assert_ne!(trimmed.to_bits(), row.to_bits());
+        assert_eq!(
+            CheckedTextBytes::resolve(&vm.state, trimmed)
+                .unwrap()
+                .as_slice(),
+            b"mixed\0\xfe"
+        );
+        TextStorage::checked(&vm.state, trimmed)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+        assert_eq!(
+            CheckedTextBytes::resolve(&vm.state, row)
+                .unwrap()
+                .as_slice(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn large_split_partial_prefix_is_retired_on_error_and_unwind() {
+    let mut vm = vm();
+    let bytes = b"a\0b mixed";
+    let source = owned(&mut vm, bytes, bytes.len());
+    let live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    for interrupt in [true, false] {
+        let before = vm.state.heap.stats().clone();
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let input = CheckedTextBytes::resolve(&vm.state, source).unwrap();
+            let mut out = SplitOutput::new(&mut vm.state, 2048).unwrap();
+            for _ in 0..700 {
+                out.push(&input, 0, bytes.len()).unwrap();
+            }
+            if interrupt {
+                panic!("unwind with live split pages");
+            }
+            out.push(&input, 0, bytes.len() + 1)
+        }));
+        if interrupt {
+            assert!(end.is_err());
+        } else {
+            assert!(matches!(
+                end.unwrap(),
+                Err(InterpreterError::InvalidOperand { .. })
+            ));
+        }
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 702);
+        assert_eq!(after.total_frees - before.total_frees, 702);
+        assert_eq!(
+            (vm.state.heap.object_count(), vm.state.heap.allocated()),
+            live
+        );
+        assert_storage(&vm, source, bytes, bytes.len());
+        #[cfg(feature = "heap_census")]
+        assert!(vm.state.heap.census().complete);
+    }
+}

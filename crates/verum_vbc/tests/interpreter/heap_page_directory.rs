@@ -568,3 +568,305 @@ fn sparse_medium_owners_have_a_page_budget_and_reuse_vacancies() {
     assert_eq!(heap.object_count(), 0);
     assert!(heap.objects.standalone.is_empty());
 }
+
+#[test]
+fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
+    use super::{super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, MIN_ALIGNMENT, OBJECT_HEADER_SIZE};
+    use crate::value::Capabilities;
+    use verum_common::List;
+
+    let mut heap = Heap::new();
+    let fields = FRAGMENT_MIN_FIELDS;
+    let bytes = b"abcde\0\xffgh";
+    let size = TEXT_RECORD_SIZE + bytes.len();
+    let charge = OBJECT_HEADER_SIZE + size;
+    let stride = charge.next_multiple_of(MIN_ALIGNMENT);
+    let per_page = PAGE_BYTES / stride;
+    let warm = (PAGE_BYTES / 4).div_ceil(charge);
+    let total = warm + per_page + 1;
+    let mut live = List::new();
+    for _ in 0..total {
+        live.push(heap.alloc_split_text(bytes, fields).unwrap());
+    }
+    assert_eq!(heap.objects.fragment_pages, 2);
+    assert_eq!(heap.objects.standalone.len(), warm);
+    assert_eq!(heap.stats().total_allocs, total as u64);
+    assert_eq!(heap.allocated(), total * charge);
+    let base = live[warm].as_ptr();
+    let neighbor = live[warm + 1].as_ptr();
+    assert_eq!(neighbor.addr() - base.addr(), stride);
+    let old = (live[warm].generation(), live[warm].epoch());
+    let loan = heap
+        .project_object_field(base.addr(), 0, Capabilities::READ_ONLY)
+        .unwrap();
+    let other = heap
+        .project_object_field(neighbor.addr(), 0, Capabilities::READ_ONLY)
+        .unwrap();
+    let data = live[warm].data_ptr();
+    let text = data.wrapping_add(TEXT_RECORD_SIZE);
+    // A forged header must never expose any alignment padding.
+    // SAFETY: exclusively change the size word of this live test object.
+    unsafe { live[warm].header_mut().size = (stride - OBJECT_HEADER_SIZE) as u32 };
+    assert_eq!(
+        heap.backing_view_for(data, usize::MAX).payload_size,
+        Some(size)
+    );
+    assert!(heap.covers_byte_view(text, bytes.len()));
+    assert!(!heap.covers_byte_view(text, bytes.len() + 1));
+    for off in charge..stride {
+        let tail = base.cast::<u8>().wrapping_add(off);
+        assert!(!heap.contains(tail.cast()));
+        assert!(heap.objects.backing(tail.addr(), 0).is_none());
+        assert!(!heap.covers_byte_view(tail, 1));
+    }
+    // SAFETY: restore the only changed word before transferring ownership.
+    unsafe { live[warm].header_mut().size = size as u32 };
+    let retired = live.remove(warm);
+    // SAFETY: both loans are opaque tickets, neither is dereferenced here.
+    unsafe { heap.free(retired) };
+    assert!(heap.thin_ref(loan).is_err());
+    assert!(heap.thin_ref(other).is_ok());
+    assert_eq!(heap.allocated(), (total - 1) * charge);
+
+    let replacement = heap.alloc_split_text(b"123456789", fields).unwrap();
+    assert_eq!(replacement.as_ptr(), base);
+    assert!(heap.validate_reference(&replacement, old.0, old.1).is_err());
+    assert!(heap.thin_ref(loan).is_err());
+    assert!(heap.thin_ref(other).is_ok());
+    assert_eq!(&replacement.data_slice()[TEXT_RECORD_SIZE..], b"123456789");
+    assert_eq!(&live[warm].data_slice()[TEXT_RECORD_SIZE..], bytes);
+    // SAFETY: every handle is removed once. Removing the first page
+    // relocates metadata for the live slot on the second page.
+    unsafe { heap.free(replacement) };
+    for owner in live.drain(warm..warm + per_page - 1) {
+        // SAFETY: drain transfers the remaining first-page owners exclusively.
+        unsafe { heap.free(owner) };
+    }
+    assert!(heap.thin_ref(other).is_err());
+    assert_eq!(heap.objects.fragment_pages, 1);
+    assert!(heap.contains(live[warm].as_ptr()));
+    assert_eq!(heap.allocated(), (warm + 1) * charge);
+    #[cfg(feature = "heap_census")]
+    {
+        let c = heap.census();
+        assert!(c.complete);
+        assert_eq!(
+            (c.live_objects, c.live_bytes),
+            (warm + 1, (warm + 1) * charge)
+        );
+    }
+    for owner in live {
+        // SAFETY: only these remaining owners are live.
+        unsafe { heap.free(owner) };
+    }
+    assert_eq!(heap.objects.fragment_pages, 0);
+    assert_eq!(heap.allocated(), 0);
+    assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
+    assert_eq!(heap.stats().total_bytes, ((total + 1) * charge) as u64);
+    #[cfg(feature = "heap_census")]
+    assert!(heap.census().complete);
+}
+
+#[test]
+fn fragment_policy_never_changes_ordinary_or_transient_slot_selection() {
+    use super::{
+        super::TEXT_RECORD_SIZE, CLASSES, FRAGMENT_MAX, FRAGMENT_MIN_FIELDS, OBJECT_HEADER_SIZE,
+    };
+
+    let mut heap = Heap::new();
+    for size in 0..=FRAGMENT_MAX + 1 {
+        let class = SizeClass::fragment(size);
+        assert_eq!(
+            class.is_some(),
+            size > TEXT_RECORD_SIZE && size <= FRAGMENT_MAX && SizeClass::exact(size).is_none()
+        );
+        if let Some(class) = class {
+            assert_eq!(class.bytes(), size);
+            assert_eq!(class.index(), CLASSES + size - TEXT_RECORD_SIZE - 1);
+            assert!(class.medium().is_none());
+        }
+    }
+    let bytes = b"unaligned";
+    let size = TEXT_RECORD_SIZE + bytes.len();
+    let fields = FRAGMENT_MIN_FIELDS;
+    let charge = OBJECT_HEADER_SIZE + size;
+    let warm = (PAGE_BYTES / 4).div_ceil(charge);
+    for _ in 0..warm {
+        let small = heap.alloc_split_text(bytes, fields - 1).unwrap();
+        let ordinary = heap.alloc_text(bytes).unwrap();
+        // SAFETY: both test allocations are distinct and exclusive.
+        unsafe {
+            heap.free(small);
+            heap.free(ordinary);
+        }
+    }
+    assert!(heap.objects.available.fragments.is_empty());
+    for _ in 0..warm {
+        let prior = heap.alloc_split_text(bytes, fields).unwrap();
+        // SAFETY: one fresh standalone warm-up extent.
+        unsafe { heap.free(prior) };
+    }
+    heap.objects.deny_next_page = true;
+    let fallback = heap.alloc_split_text(bytes, fields).unwrap();
+    assert!(!heap.objects.deny_next_page);
+    assert_eq!(heap.objects.standalone.len(), 1);
+    assert_eq!(heap.objects.fragment_pages, 0);
+    let first = heap.alloc_split_text(bytes, fields).unwrap();
+    assert_eq!(heap.objects.fragment_pages, 1);
+    let ordinary = heap.alloc_text(bytes).unwrap();
+    assert_eq!(heap.objects.standalone.len(), 2);
+    assert!(heap.objects.private_slot(size).is_none());
+    let ordinal = heap.generation;
+    assert!(heap.transient_text(bytes.len(), |_| false).is_none());
+    assert_eq!(heap.generation, ordinal);
+    let second = heap.alloc_split_text(bytes, fields).unwrap();
+    let stride = charge.next_multiple_of(super::MIN_ALIGNMENT);
+    assert_eq!(second.as_ptr().addr(), first.as_ptr().addr() + stride);
+    assert_eq!(second.generation(), ordinal);
+    assert_eq!(heap.allocated(), 4 * charge);
+    for owner in [fallback, first, ordinary, second] {
+        // SAFETY: the test still owns one live handle per object.
+        unsafe { heap.free(owner) };
+    }
+    assert_eq!(heap.allocated(), 0);
+    assert_eq!(heap.objects.fragment_pages, 0);
+}
+
+#[test]
+fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor() {
+    use super::{
+        super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, FRAGMENT_PAGE_LIMIT, MIN_ALIGNMENT,
+        OBJECT_HEADER_SIZE,
+    };
+    use crate::value::Capabilities;
+    use verum_common::List;
+
+    // The last page has 66 slots. Its survivor occupies the second bitmap word.
+    let lengths = [203usize, 193, 227];
+    let bytes = [b'x'; 227];
+    let charge = |len: usize| OBJECT_HEADER_SIZE + TEXT_RECORD_SIZE + len;
+    let mut heap = Heap::new();
+    let mut pages = List::new();
+    let mut overflow = List::new();
+    let mut live_bytes = 0usize;
+    for len in lengths {
+        for _ in 0..(PAGE_BYTES / 4).div_ceil(charge(len)) {
+            let field = heap
+                .alloc_split_text(&bytes[..len], FRAGMENT_MIN_FIELDS)
+                .unwrap();
+            // SAFETY: discard this unique warm-up owner immediately.
+            unsafe { heap.free(field) };
+        }
+    }
+
+    for index in 0..FRAGMENT_PAGE_LIMIT {
+        let len = lengths[index % lengths.len()];
+        let capacity = PAGE_BYTES / charge(len).next_multiple_of(MIN_ALIGNMENT);
+        let mut fields = List::with_capacity(capacity);
+        for _ in 0..capacity {
+            fields.push(
+                heap.alloc_split_text(&bytes[..len], FRAGMENT_MIN_FIELDS)
+                    .unwrap(),
+            );
+        }
+        live_bytes += capacity * charge(len);
+        let page = &heap.objects.pages[index];
+        assert_eq!(page.count, capacity);
+        for (i, &word) in page.live.iter().enumerate() {
+            let used = capacity.saturating_sub(i * 64).min(64);
+            assert_eq!(word, u64::MAX.checked_shr((64 - used) as u32).unwrap_or(0));
+        }
+        pages.push(fields);
+    }
+    assert_eq!(heap.objects.fragment_pages, FRAGMENT_PAGE_LIMIT);
+    assert_eq!(heap.objects.pages.len() * PAGE_BYTES, 8 * 1024 * 1024);
+    assert!(heap.objects.standalone.is_empty());
+    for len in lengths {
+        for _ in 0..128 {
+            let field = heap
+                .alloc_split_text(&bytes[..len], FRAGMENT_MIN_FIELDS)
+                .unwrap();
+            assert_eq!(heap.objects.page_index(field.as_ptr().addr()), None);
+            assert!(heap.objects.standalone.contains_key(&field.as_ptr().addr()));
+            live_bytes += charge(len);
+            overflow.push(field);
+        }
+    }
+    assert_eq!(heap.allocated(), live_bytes);
+    assert_eq!(heap.objects.standalone.len(), overflow.len());
+    assert_eq!(heap.objects.fragment_pages, FRAGMENT_PAGE_LIMIT);
+
+    // Refill the only vacancy at the global limit before opening all pages.
+    let last = FRAGMENT_PAGE_LIMIT - 1;
+    let len = lengths[last % lengths.len()];
+    let retired = pages[last].pop().unwrap();
+    let address = retired.as_ptr().addr();
+    let old = (retired.generation(), retired.epoch());
+    // SAFETY: the removed slot is uniquely owned by retired.
+    unsafe { heap.free(retired) };
+    let kept = heap
+        .alloc_split_text(&bytes[..len], FRAGMENT_MIN_FIELDS)
+        .unwrap();
+    assert_eq!(kept.as_ptr().addr(), address);
+    assert!(heap.validate_reference(&kept, old.0, old.1).is_err());
+    let loan = heap
+        .project_object_field(address, 0, Capabilities::READ_ONLY)
+        .unwrap();
+    let number = address / PAGE_BYTES;
+    assert_eq!(heap.objects.hints[Objects::line(number)] as usize, last + 1);
+    for fields in &mut pages {
+        // SAFETY: pop removes each uniquely owned last field from this page.
+        unsafe { heap.free(fields.pop().unwrap()) };
+    }
+    // Empty the first page first. Both the page and availability directories
+    // must repair moved indices without disturbing the last page's hint.
+    for fields in pages {
+        for field in fields {
+            // SAFETY: all remaining owners except kept are consumed once.
+            unsafe { heap.free(field) };
+        }
+    }
+    assert_eq!(heap.objects.fragment_pages, 1);
+    assert_eq!(heap.objects.pages.len(), 1);
+    assert_eq!(heap.objects.hints[Objects::line(number)], 1);
+    assert_eq!(heap.objects.index.get(&number), Some(&0));
+    let page = &heap.objects.pages[0];
+    assert_eq!(page.count, 1);
+    assert_eq!(page.locate(address), Some(65));
+    assert_eq!(page.live[1], 2);
+    assert_eq!(page.iter().count(), 1);
+    assert_eq!(heap.objects.available[page.class.index()].as_slice(), &[0]);
+    assert!(heap.thin_ref(loan).is_ok());
+    assert_eq!(&kept.data_slice()[TEXT_RECORD_SIZE..], &bytes[..len]);
+
+    // Returning pages must restore capacity independently of live spillovers.
+    let fresh = heap.alloc_split_text(&bytes, FRAGMENT_MIN_FIELDS).unwrap();
+    assert_eq!(heap.objects.fragment_pages, 2);
+    assert_eq!(heap.objects.page_index(fresh.as_ptr().addr()), Some(1));
+    // SAFETY: fresh is the unique field on this newly acquired page.
+    unsafe { heap.free(fresh) };
+    for field in overflow {
+        assert!(heap.contains(field.as_ptr()));
+        // SAFETY: these are the mutually disjoint standalone owners.
+        unsafe { heap.free(field) };
+    }
+    assert!(heap.objects.byte_ends.is_empty());
+    assert_eq!(heap.allocated(), charge(len));
+    assert_eq!(heap.object_count(), 1);
+    assert!(heap.thin_ref(loan).is_ok());
+    // SAFETY: the sole surviving owner is retired with no active readers.
+    unsafe { heap.free(kept) };
+    assert!(heap.thin_ref(loan).is_err());
+    assert!(heap.objects.pages.is_empty());
+    assert!(heap.objects.index.is_empty());
+    assert_eq!(heap.objects.hints, [0; HINTS]);
+    assert_eq!(heap.objects.fragment_pages, 0);
+    assert_eq!(heap.allocated(), 0);
+    assert_eq!(heap.object_count(), 0);
+    assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
+    #[cfg(feature = "heap_census")]
+    {
+        assert_eq!(heap.objects.issue_slots, 0);
+        assert!(heap.census().complete);
+    }
+}

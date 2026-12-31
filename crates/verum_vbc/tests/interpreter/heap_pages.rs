@@ -3,6 +3,47 @@ use super::*;
 use verum_common::List;
 
 #[test]
+fn object_projection_rechecks_the_allocator_limit_for_new_and_cached_loans() {
+    use crate::value::Capabilities;
+    let word = size_of::<Value>();
+    for size in [word + 1, word * 2] {
+        let mut heap = Heap::new();
+        let mut owner = heap.alloc(TypeId::U8, size).unwrap();
+        let address = owner.as_ptr().addr();
+        let cached = heap
+            .project_object_field(address, 0, Capabilities::READ_ONLY)
+            .unwrap();
+        assert!(heap.thin_ref(cached).is_ok());
+        let extra = size / word * word;
+        assert!(
+            heap.project_object_field(address, extra, Capabilities::READ_ONLY)
+                .is_err()
+        );
+        // SAFETY: the fixture mutates the live header only. Tickets are
+        // checked without reading any bytes outside the allocation.
+        unsafe { owner.header_mut().size = (extra + word) as u32 };
+        assert!(
+            heap.project_object_field(address, extra, Capabilities::READ_ONLY)
+                .is_err()
+        );
+        assert!(heap.thin_ref(cached).is_err());
+        // SAFETY: a shorter logical extent is valid within this allocation.
+        unsafe { owner.header_mut().size = word as u32 };
+        assert!(heap.thin_ref(cached).is_ok());
+        assert!(
+            heap.project_object_field(address, word, Capabilities::READ_ONLY)
+                .is_err()
+        );
+        // SAFETY: the fixture owns this allocation. Retire the loan with it.
+        unsafe {
+            owner.header_mut().size = size as u32;
+            heap.free(owner);
+        }
+        assert!(heap.thin_ref(cached).is_err());
+    }
+}
+
+#[test]
 fn only_exact_live_slots_grant_access_including_empty_payloads() {
     let mut heap = Heap::new();
     let mut foreign = Heap::new();
@@ -244,7 +285,7 @@ fn an_interrupted_payload_writer_never_exposes_a_partial_slot() {
             // SAFETY: the writer only stores the first byte of this nonempty
             // payload and unconditionally unwinds before returning.
             unsafe {
-                let _ = heap.alloc_initialized(TypeId::TEXT, size, |dst| {
+                let _ = heap.alloc_initialized(TypeId::TEXT, size, false, |dst| {
                     dst.write(0xad);
                     panic!("aborted payload");
                 });

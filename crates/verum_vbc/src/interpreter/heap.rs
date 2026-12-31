@@ -1288,7 +1288,7 @@ impl Heap {
         // SAFETY: zero the entire reserved payload before forming a byte
         // slice. The public initializer still sees zeros even on slot reuse.
         unsafe {
-            self.alloc_initialized(type_id, size, |data| {
+            self.alloc_initialized(type_id, size, false, |data| {
                 data.write_bytes(0, size);
                 init(std::slice::from_raw_parts_mut(data, size));
             })
@@ -1307,6 +1307,7 @@ impl Heap {
         &mut self,
         type_id: TypeId,
         size: usize,
+        fragment: bool,
         write: impl FnOnce(*mut u8),
     ) -> InterpreterResult<Object> {
         // Guard against unbounded allocation (DoS prevention)
@@ -1342,7 +1343,12 @@ impl Heap {
             self.threshold = self.threshold.saturating_mul(2).max(required);
         }
 
-        let vacancy = self.objects.reserve(layout).ok_or(InterpreterError::OutOfMemory {
+        let vacancy = if fragment {
+            self.objects.reserve_fragment(layout)
+        } else {
+            self.objects.reserve(layout)
+        }
+        .ok_or(InterpreterError::OutOfMemory {
             requested: total_size,
             available: 0,
         })?;
@@ -1680,6 +1686,19 @@ impl Heap {
     #[inline]
     #[cfg_attr(feature = "heap_census", track_caller)]
     pub(super) fn alloc_text_pair(&mut self, a: &[u8], b: &[u8]) -> InterpreterResult<Object> {
+        self.alloc_text_bytes(a, b, false)
+    }
+
+    /// Only a large batch may opt into the extra exact-size directory.
+    /// A segment has its own immutable bytes, allocation identity and Drop.
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(super) fn alloc_split_text(&mut self, bytes: &[u8], fields: usize) -> InterpreterResult<Object> {
+        self.alloc_text_bytes(bytes, &[], fields >= pages::FRAGMENT_MIN_FIELDS)
+    }
+
+    #[inline]
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    fn alloc_text_bytes(&mut self, a: &[u8], b: &[u8], fragment: bool) -> InterpreterResult<Object> {
         let size = TEXT_RECORD_SIZE.checked_add(a.len()).and_then(|n| n.checked_add(b.len()))
             .ok_or(InterpreterError::AllocationTooLarge {
                 requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE,
@@ -1691,7 +1710,7 @@ impl Heap {
         // slot, even if they overlap each other. No spare capacity or
         // terminator is exposed by an immutable inline Text.
         let mut obj = unsafe {
-            self.alloc_initialized(TypeId::TEXT, size, |data| {
+            self.alloc_initialized(TypeId::TEXT, size, fragment, |data| {
                 let bytes = data.add(TEXT_RECORD_SIZE);
                 let ptr = if len == 0 { empty_byte_slice_ptr() } else { bytes };
                 data.cast::<[Value; 3]>().write([

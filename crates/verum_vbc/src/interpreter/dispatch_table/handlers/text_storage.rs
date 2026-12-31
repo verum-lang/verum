@@ -304,15 +304,20 @@ fn materialize_text_subslice(
     state: &mut InterpreterState,
     bytes: &[u8],
 ) -> InterpreterResult<Value> {
-    if bytes.len() <= 6
-        && let Ok(text) = std::str::from_utf8(bytes)
-        && let Some(small) = Value::from_small_string(text)
-    {
+    if let Some(small) = small_subslice(bytes) {
         return Ok(small);
     }
     let obj = state.heap.alloc_text(bytes)?;
     state.record_allocation();
     Ok(Value::from_ptr(obj.as_ptr().cast::<u8>()))
+}
+
+#[inline]
+fn small_subslice(bytes: &[u8]) -> Maybe<Value> {
+    if bytes.len() > 6 {
+        return None;
+    }
+    Value::from_small_string(std::str::from_utf8(bytes).ok()?)
 }
 
 #[inline]
@@ -546,8 +551,8 @@ struct SplitOutput<'a> {
 impl<'a> SplitOutput<'a> {
     fn new(state: &'a mut InterpreterState, count: usize) -> InterpreterResult<Self> {
         let backing = state.heap.alloc_array(TypeId::UNIT, count)?;
-        state.record_allocation();
         let mut out = Self { state, backing: Some(backing), list: None, initialized: 0 };
+        out.state.record_allocation();
         out.list = Some(out.state.heap.alloc(TypeId::LIST, 3 * size_of::<Value>())?);
         out.state.record_allocation();
         Ok(out)
@@ -555,17 +560,25 @@ impl<'a> SplitOutput<'a> {
 
     fn push(&mut self, source: &CheckedTextBytes, start: usize, end: usize) -> InterpreterResult<()> {
         let backing = self.backing.as_ref().expect("unpublished split");
-        if self.initialized >= backing.size() as usize / size_of::<Value>()
+        let fields = backing.size() as usize / size_of::<Value>();
+        if self.initialized >= fields
             || start > end || end > source.as_slice().len()
         {
             return Err(invalid("Text split exceeded its checked extent"));
         }
         // The validated source remains live. Allocation neither calls guest
         // code nor moves existing objects in this heap.
-        let text = materialize_text_subslice(self.state, &source.as_slice()[start..end])?;
+        let bytes = &source.as_slice()[start..end];
+        let text = if let Some(small) = small_subslice(bytes) {
+            small
+        } else {
+            Value::from_ptr(self.state.heap.alloc_split_text(bytes, fields)?.as_ptr())
+        };
         // SAFETY: the exact slot array is exclusive and the next index fits.
         unsafe { backing.data_ptr().cast::<Value>().add(self.initialized).write(text) };
         self.initialized += 1;
+        // The prefix owns the new value before any instrumentation runs.
+        if !text.is_small_string() { self.state.record_allocation(); }
         Ok(())
     }
 
