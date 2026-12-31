@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/stmt_readonly_api/classify/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_readonly_api, classify
+
+mount core.database.sqlite.native.stmt_readonly_api.classify.{
+    StmtShape, SsSelect, SsExplain, SsPragmaRead, SsTxnControl,
+    SsDml, SsDdl, SsPragmaWrite, SsVacuum,
+    shape_name, is_readonly, may_hold_write_lock, is_txn_ctrl,
+    runnable_on_readonly_db, is_explain,
+};
+
+@test
+fn test_stmt_readonly_classification_and_write_locks() {
+    assert_eq(shape_name(&SsSelect), "select");
+    assert_eq(shape_name(&SsExplain), "explain");
+    assert_eq(shape_name(&SsPragmaRead), "pragma_read");
+    assert_eq(shape_name(&SsTxnControl), "txn_control");
+    assert_eq(shape_name(&SsDml), "dml");
+    assert_eq(shape_name(&SsDdl), "ddl");
+    assert_eq(shape_name(&SsPragmaWrite), "pragma_write");
+    assert_eq(shape_name(&SsVacuum), "vacuum");
+
+    assert(is_readonly(&SsSelect));
+    assert(is_readonly(&SsExplain));
+    assert(is_readonly(&SsPragmaRead));
+    assert(is_readonly(&SsTxnControl));
+    assert(!is_readonly(&SsDml));
+    assert(!is_readonly(&SsDdl));
+    assert(!is_readonly(&SsPragmaWrite));
+    assert(!is_readonly(&SsVacuum));
+
+    assert(may_hold_write_lock(&SsDml));
+    assert(may_hold_write_lock(&SsVacuum));
+    assert(!may_hold_write_lock(&SsSelect));
+    assert(is_txn_ctrl(&SsTxnControl));
+    assert(!is_txn_ctrl(&SsSelect));
+    assert(runnable_on_readonly_db(&SsSelect));
+    assert(!runnable_on_readonly_db(&SsDml));
+    assert(is_explain(&SsExplain));
+    assert(!is_explain(&SsSelect));
+}

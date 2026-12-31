@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/stmt_isexplain_api/probe/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_isexplain_api, probe
+
+mount core.database.sqlite.native.stmt_isexplain_api.probe.{
+    from_code, to_code, mode_name, is_explain, is_opcode_dump,
+    is_query_plan, result_column_count, first_column_name,
+};
+
+@test
+fn test_stmt_isexplain_modes_columns_and_headers() {
+    let m0 = from_code(0);
+    let m1 = from_code(1);
+    let m2 = from_code(2);
+
+    assert_eq(to_code(&m0), 0);
+    assert_eq(to_code(&m1), 1);
+    assert_eq(to_code(&m2), 2);
+    assert_eq(mode_name(&m0), "not_explain");
+    assert_eq(mode_name(&m1), "explain");
+    assert_eq(mode_name(&m2), "query_plan");
+
+    assert(!is_explain(&m0));
+    assert(is_explain(&m1));
+    assert(is_explain(&m2));
+    assert(is_opcode_dump(&m1));
+    assert(!is_opcode_dump(&m2));
+    assert(is_query_plan(&m2));
+
+    assert_eq(result_column_count(&m0), 0);
+    assert_eq(result_column_count(&m1), 8);
+    assert_eq(result_column_count(&m2), 4);
+    assert_eq(first_column_name(&m0), "");
+    assert_eq(first_column_name(&m1), "addr");
+    assert_eq(first_column_name(&m2), "id");
+}

@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/stmt_status_op_codes/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_status_op_codes, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.stmt_status_op_codes.op.{
+    StmtStatusOp, SsFullscanStep, SsSort, SsAutoIndex, SsVmStep,
+    SsFilterMiss, SsFilterHit, SsMemUsed,
+    op_code, from_code, op_name, is_performance_warning,
+    is_bloom_filter_counter, well_known_count,
+};
+
+@test
+fn test_stmt_status_op_codes_roundtrip_and_categories() {
+    assert_eq(well_known_count(), 9);
+    assert_eq(op_code(&SsFullscanStep), 1);
+    assert_eq(op_code(&SsMemUsed), 99);
+    assert_eq(op_name(&SsFullscanStep), "FULLSCAN_STEP");
+    assert_eq(op_name(&SsFilterHit), "FILTER_HIT");
+    assert_eq(op_name(&SsMemUsed), "MEMUSED");
+
+    assert(is_performance_warning(&SsFullscanStep));
+    assert(is_performance_warning(&SsSort));
+    assert(is_performance_warning(&SsAutoIndex));
+    assert(!is_performance_warning(&SsVmStep));
+
+    assert(is_bloom_filter_counter(&SsFilterHit));
+    assert(is_bloom_filter_counter(&SsFilterMiss));
+    assert(!is_bloom_filter_counter(&SsMemUsed));
+
+    let mut c = 1;
+    while c <= 8 {
+        match from_code(c) {
+            Maybe.Some(op) => assert_eq(op_code(&op), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    match from_code(99) {
+        Maybe.Some(op) => assert_eq(op_name(&op), "MEMUSED"),
+        Maybe.None => assert(false),
+    }
+    assert(from_code(0) is Maybe.None);
+    assert(from_code(9) is Maybe.None);
+}

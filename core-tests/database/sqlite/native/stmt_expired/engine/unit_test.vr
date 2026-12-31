@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/stmt_expired/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_expired, engine
+
+mount core.database.sqlite.native.stmt_expired.engine.{
+    fresh_flag, mark_schema_changed, clear_after_reprepare, sqlite3_expired,
+};
+
+@test
+fn test_stmt_expired_lifecycle_transitions() {
+    let mut f = fresh_flag();
+    assert_eq(sqlite3_expired(&mut f), 0);
+
+    mark_schema_changed(&mut f);
+    assert_eq(sqlite3_expired(&mut f), 1);
+
+    clear_after_reprepare(&mut f);
+    assert_eq(sqlite3_expired(&mut f), 0);
+}

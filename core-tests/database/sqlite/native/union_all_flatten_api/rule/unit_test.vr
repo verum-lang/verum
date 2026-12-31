@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/union_all_flatten_api/rule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, union_all_flatten_api, rule
+
+mount core.database.sqlite.native.union_all_flatten_api.rule.{
+    Compound, CpUnionAll, CpUnion, CpIntersect, CpExcept,
+    compound_name, is_flatten_candidate, empty_check, arm_eligible,
+    FlattenVerdict, FvFlatten, FvBlockedNotUnionAll, FvBlockedColumnMismatch,
+    FvBlockedOrderByOnArm, FvBlockedLimitOnArm,
+    classify, verdict_name, flattens, well_known_block_count,
+};
+
+@test
+fn test_union_all_flatten_candidates_and_verdicts() {
+    assert_eq(well_known_block_count(), 4);
+    assert_eq(compound_name(&CpUnionAll), "union_all");
+    assert_eq(compound_name(&CpUnion), "union");
+    assert_eq(compound_name(&CpIntersect), "intersect");
+    assert_eq(compound_name(&CpExcept), "except");
+
+    assert(is_flatten_candidate(&CpUnionAll));
+    assert(!is_flatten_candidate(&CpUnion));
+    assert(!is_flatten_candidate(&CpIntersect));
+    assert(!is_flatten_candidate(&CpExcept));
+
+    let arm = empty_check();
+    assert(arm_eligible(&arm));
+
+    let v_ok = classify(&CpUnionAll, &arm);
+    assert_eq(verdict_name(&v_ok), "flatten");
+    assert(flattens(&v_ok));
+
+    let v_u = classify(&CpUnion, &arm);
+    assert_eq(verdict_name(&v_u), "blocked_not_union_all");
+    assert(!flattens(&v_u));
+
+    assert_eq(verdict_name(&FvBlockedColumnMismatch), "blocked_column_mismatch");
+    assert_eq(verdict_name(&FvBlockedOrderByOnArm), "blocked_order_by");
+    assert_eq(verdict_name(&FvBlockedLimitOnArm), "blocked_limit");
+    assert(flattens(&FvFlatten));
+    assert(!flattens(&FvBlockedLimitOnArm));
+}

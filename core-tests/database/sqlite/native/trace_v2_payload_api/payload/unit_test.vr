@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/trace_v2_payload_api/payload/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trace_v2_payload_api, payload
+
+mount core.database.sqlite.native.trace_v2_payload_api.payload.{
+    f_stmt, f_profile, f_row, f_close,
+    TraceV2Event, TeRow, TeClose, event_name, event_mask_bit,
+    carries_sql, carries_elapsed, is_terminal_event, is_enabled, event_count,
+};
+
+@test
+fn test_trace_v2_payload_masks_and_events() {
+    assert_eq(event_count(), 4);
+    assert_eq(f_stmt(), 1_i64);
+    assert_eq(f_profile(), 2_i64);
+    assert_eq(f_row(), 4_i64);
+    assert_eq(f_close(), 8_i64);
+
+    assert_eq(event_name(&TeRow), "ROW");
+    assert_eq(event_name(&TeClose), "CLOSE");
+    assert_eq(event_mask_bit(&TeRow), f_row());
+    assert_eq(event_mask_bit(&TeClose), f_close());
+
+    assert(!carries_sql(&TeRow));
+    assert(!carries_elapsed(&TeRow));
+    assert(!is_terminal_event(&TeRow));
+    assert(is_terminal_event(&TeClose));
+
+    let mask = f_stmt() | f_close();
+    assert(!is_enabled(&TeRow, mask));
+    assert(is_enabled(&TeClose, mask));
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/temp_store_pragma/store/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, temp_store_pragma, store
+
+mount core.database.sqlite.native.temp_store_pragma.store.{
+    compile_default, from_pragma_value, to_pragma_value, store_name,
+    effective, is_in_memory, allocates_disk_file,
+};
+
+@test
+fn test_temp_store_pragma_effective_backing() {
+    assert_eq(store_name(&compile_default()), "memory");
+
+    let def = from_pragma_value(0);
+    let file = from_pragma_value(1);
+    let mem = from_pragma_value(2);
+
+    assert_eq(to_pragma_value(&def), 0);
+    assert_eq(to_pragma_value(&file), 1);
+    assert_eq(to_pragma_value(&mem), 2);
+    assert_eq(store_name(&def), "default");
+    assert_eq(store_name(&file), "file");
+    assert_eq(store_name(&mem), "memory");
+
+    assert_eq(store_name(&effective(&def)), "memory");
+    assert(is_in_memory(&def));
+    assert(!allocates_disk_file(&def));
+
+    assert(!is_in_memory(&file));
+    assert(allocates_disk_file(&file));
+
+    assert(is_in_memory(&mem));
+    assert(!allocates_disk_file(&mem));
+}

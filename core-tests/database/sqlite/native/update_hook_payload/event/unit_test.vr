@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/update_hook_payload/event/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, update_hook_payload, event
+
+mount core.database.sqlite.native.hooks_api.op.{
+    UoInsert, UoUpdate, UoDelete, op_name,
+};
+mount core.database.sqlite.native.update_hook_payload.event.{
+    op_code, is_insert, is_update, is_delete, event, is_main_db, is_temp_db,
+    is_attached_db, is_direct_user_change,
+};
+
+@test
+fn test_update_hook_payload_ops_and_db_scopes() {
+    assert(is_insert(&UoInsert));
+    assert(!is_insert(&UoUpdate));
+    assert(is_update(&UoUpdate));
+    assert(is_delete(&UoDelete));
+    assert_eq(op_code(&UoInsert), 18);
+    assert_eq(op_code(&UoUpdate), 23);
+    assert_eq(op_code(&UoDelete), 9);
+    assert(op_name(&UoInsert).len() > 0);
+
+    let e_main = event(UoInsert, "main".clone(), "items".clone(), 1_i64);
+    let e_temp = event(UoUpdate, "temp".clone(), "scratch".clone(), 2_i64);
+    let e_aux = event(UoDelete, "archive".clone(), "logs".clone(), 3_i64);
+
+    assert(is_main_db(&e_main));
+    assert(!is_temp_db(&e_main));
+    assert(!is_attached_db(&e_main));
+    assert(is_direct_user_change(&e_main));
+
+    assert(is_temp_db(&e_temp));
+    assert(!is_attached_db(&e_temp));
+
+    assert(!is_main_db(&e_aux));
+    assert(!is_temp_db(&e_aux));
+    assert(is_attached_db(&e_aux));
+}

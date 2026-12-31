@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/subquery_coroutine_api/coroutine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, subquery_coroutine_api, coroutine
+
+mount core.database.sqlite.native.subquery_coroutine_api.coroutine.{
+    CoroutineState, CsNotStarted, CsRunning, CsYielded, CsFinished,
+    state_name, is_alive, is_yielded, start, record_yield, record_resume,
+    record_finish, net_open, is_consistent,
+};
+
+@test
+fn test_subquery_coroutine_yield_resume_balance() {
+    assert_eq(state_name(&CsNotStarted), "not_started");
+    assert_eq(state_name(&CsRunning), "running");
+    assert_eq(state_name(&CsYielded), "yielded");
+    assert_eq(state_name(&CsFinished), "finished");
+    assert(is_alive(&CsRunning));
+    assert(!is_alive(&CsFinished));
+    assert(is_yielded(&CsYielded));
+    assert(!is_yielded(&CsRunning));
+
+    let c0 = start(10);
+    assert_eq(net_open(&c0), 0_i64);
+    assert(is_consistent(&c0));
+
+    let c1 = record_yield(c0, 42);
+    assert_eq(net_open(&c1), 1_i64);
+    assert(is_consistent(&c1));
+
+    let c2 = record_resume(c1);
+    assert_eq(net_open(&c2), 0_i64);
+    assert(is_consistent(&c2));
+
+    let c3 = record_finish(c2);
+    assert_eq(net_open(&c3), 0_i64);
+    assert(is_consistent(&c3));
+
+    // Double yield breaks steady-state balance (net_open = 2).
+    let bad = record_yield(record_yield(start(0), 1), 2);
+    assert_eq(net_open(&bad), 2_i64);
+    assert(!is_consistent(&bad));
+}

@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/text_to_int_strict_api/parse_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, text_to_int_strict_api, parse_
+
+mount core.database.sqlite.native.text_to_int_strict_api.parse_.{
+    int64_max, int64_min, failed, parse, is_valid_integer,
+    is_within_int64_range,
+};
+
+@test
+fn test_text_to_int_strict_validation_and_bounds() {
+    assert(is_within_int64_range(0_i64));
+    assert(is_within_int64_range(int64_max()));
+    assert(is_within_int64_range(int64_min()));
+
+    let f = failed();
+    assert(!is_valid_integer(&f));
+
+    assert(is_valid_integer(&parse(&"42".clone())));
+    assert(is_valid_integer(&parse(&"  -12345".clone())));
+    assert(is_valid_integer(&parse(&"+99".clone())));
+
+    assert(!is_valid_integer(&parse(&"".clone())));
+    assert(!is_valid_integer(&parse(&"   ".clone())));
+    assert(!is_valid_integer(&parse(&"12abc".clone())));
+    assert(!is_valid_integer(&parse(&"999999999999999999999999".clone())));
+}

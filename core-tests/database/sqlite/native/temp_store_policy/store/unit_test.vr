@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/temp_store_policy/store/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, temp_store_policy, store
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.temp_store_policy.store.{
+    TempStorePolicy, TsDefault, TsFile, TsMemory, code, from_code, store_name,
+    CompileTimeDefault, CtdAlwaysFile, CtdFilePreferred, CtdMemoryPreferred,
+    CtdAlwaysMemory, compile_time_name, resolve, can_change_after_temp_created,
+    default_compile_option,
+};
+
+@test
+fn test_temp_store_policy_codes_and_compile_time_resolution() {
+    assert_eq(code(&TsDefault), 0);
+    assert_eq(code(&TsFile), 1);
+    assert_eq(code(&TsMemory), 2);
+    assert_eq(store_name(&TsDefault), "DEFAULT");
+    assert_eq(store_name(&TsFile), "FILE");
+    assert_eq(store_name(&TsMemory), "MEMORY");
+
+    let mut c = 0;
+    while c < 3 {
+        match from_code(c) {
+            Maybe.Some(t) => assert_eq(code(&t), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(3) is Maybe.None);
+
+    assert_eq(compile_time_name(&default_compile_option()), "file_preferred");
+    assert_eq(compile_time_name(&CtdAlwaysFile), "always_file");
+    assert_eq(compile_time_name(&CtdMemoryPreferred), "memory_preferred");
+    assert_eq(compile_time_name(&CtdAlwaysMemory), "always_memory");
+
+    assert_eq(store_name(&resolve(&TsDefault, &CtdAlwaysFile)), "FILE");
+    assert_eq(store_name(&resolve(&TsDefault, &CtdMemoryPreferred)), "MEMORY");
+    assert_eq(store_name(&resolve(&TsFile, &CtdAlwaysMemory)), "FILE");
+    assert_eq(store_name(&resolve(&TsMemory, &CtdAlwaysFile)), "MEMORY");
+
+    assert(can_change_after_temp_created(false));
+    assert(!can_change_after_temp_created(true));
+}

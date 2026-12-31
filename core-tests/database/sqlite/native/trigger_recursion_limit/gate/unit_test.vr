@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/trigger_recursion_limit/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, trigger_recursion_limit, gate
+
+mount core.database.sqlite.native.trigger_recursion_limit.gate.{
+    default_limit, hard_max_limit, min_legal_limit, too_big_code,
+    fresh, enter, leave, would_exceed, is_at_limit, at_top_level,
+    raise_outcome_for, peak_depth_seen,
+};
+
+@test
+fn test_trigger_recursion_limit_depth_tracking_and_bounds() {
+    assert_eq(default_limit(), 1000);
+    assert_eq(hard_max_limit(), 1_000_000);
+    assert_eq(min_legal_limit(), 0);
+    assert_eq(too_big_code(), 18);
+
+    let s0 = fresh(2);
+    assert(at_top_level(&s0));
+    assert(!would_exceed(&s0));
+    assert_eq(raise_outcome_for(&s0), 0);
+
+    let s1 = enter(s0);
+    assert(!at_top_level(&s1));
+    assert(!is_at_limit(&s1));
+    assert_eq(peak_depth_seen(&s1), 1);
+
+    let s2 = enter(s1);
+    assert(is_at_limit(&s2));
+    assert(would_exceed(&s2));
+    assert_eq(raise_outcome_for(&s2), 18);
+    assert_eq(peak_depth_seen(&s2), 2);
+
+    let s3 = leave(leave(s2));
+    assert(at_top_level(&s3));
+    assert_eq(peak_depth_seen(&s3), 2);
+}

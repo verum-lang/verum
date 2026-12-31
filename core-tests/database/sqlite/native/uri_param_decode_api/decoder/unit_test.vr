@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/uri_param_decode_api/decoder/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, uri_param_decode_api, decoder
+
+mount core.database.sqlite.native.uri_param_decode_api.decoder.{
+    parse_boolean, known_boolean_keyword_count, parse_int64,
+    parameter_value, is_present,
+};
+
+@test
+fn test_uri_param_decode_booleans_int64_and_trimming() {
+    assert_eq(known_boolean_keyword_count(), 8);
+
+    assert(parse_boolean(&"on".clone(), false));
+    assert(parse_boolean(&"YES".clone(), false));
+    assert(parse_boolean(&"True".clone(), false));
+    assert(parse_boolean(&"1".clone(), false));
+    assert(!parse_boolean(&"off".clone(), true));
+    assert(!parse_boolean(&"no".clone(), true));
+    assert(!parse_boolean(&"false".clone(), true));
+    assert(!parse_boolean(&"0".clone(), true));
+    assert(parse_boolean(&"unknown".clone(), true));
+    assert(!parse_boolean(&"unknown".clone(), false));
+
+    assert_eq(parse_int64(&"42".clone(), -1_i64), 42_i64);
+    assert_eq(parse_int64(&"  -100  ".clone(), 0_i64), -100_i64);
+    assert_eq(parse_int64(&"0x10".clone(), -1_i64), 16_i64);
+    assert_eq(parse_int64(&"bad".clone(), -9_i64), -9_i64);
+    assert_eq(parse_int64(&"12abc".clone(), -9_i64), -9_i64);
+
+    assert_eq(parameter_value(&"  ro \t ".clone()), "ro");
+    assert(is_present(&"  ro ".clone()));
+    assert(!is_present(&"   \t ".clone()));
+}

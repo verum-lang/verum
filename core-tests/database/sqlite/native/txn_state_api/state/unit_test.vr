@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/txn_state_api/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, txn_state_api, state
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.txn_state_api.state.{
+    TxnStateApiState, StNone, StRead, StWrite, from_code, to_code,
+    state_name, is_active, allows_writes, upgrade, connection_state,
+    is_well_known_code,
+};
+
+@test
+fn test_txn_state_api_upgrades_and_connection_summary() {
+    assert(is_well_known_code(0));
+    assert(is_well_known_code(1));
+    assert(is_well_known_code(2));
+    assert(!is_well_known_code(-1));
+    assert(!is_well_known_code(3));
+
+    assert_eq(to_code(&from_code(0)), 0);
+    assert_eq(to_code(&from_code(1)), 1);
+    assert_eq(to_code(&from_code(2)), 2);
+    assert_eq(state_name(&StNone), "none");
+    assert_eq(state_name(&StRead), "read");
+    assert_eq(state_name(&StWrite), "write");
+
+    assert(!is_active(&StNone));
+    assert(is_active(&StRead));
+    assert(is_active(&StWrite));
+    assert(!allows_writes(&StRead));
+    assert(allows_writes(&StWrite));
+
+    assert_eq(state_name(&upgrade(StNone, StRead)), "read");
+    assert_eq(state_name(&upgrade(StWrite, StRead)), "write");
+
+    let mut schemas: List<TxnStateApiState> = List.new();
+    schemas.push(StNone);
+    schemas.push(StRead);
+    assert_eq(state_name(&connection_state(&schemas)), "read");
+    schemas.push(StWrite);
+    assert_eq(state_name(&connection_state(&schemas)), "write");
+}

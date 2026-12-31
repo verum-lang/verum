@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/string_agg_fn/agg/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, string_agg_fn, agg
+
+mount core.database.sqlite.native.string_agg_fn.agg.{
+    empty, StringAggOperand, OpNull, OpText, step, finalize,
+    result_is_null, result_text, has_any_row,
+};
+
+@test
+fn test_string_agg_null_skipping_and_first_separator() {
+    let s0 = empty();
+    assert(!has_any_row(&s0));
+    let r0 = finalize(&s0);
+    assert(result_is_null(&r0));
+    assert_eq(result_text(&r0), "");
+
+    let comma = OpText(",".clone());
+    let pipe = OpText("|".clone());
+    let v_a = OpText("a".clone());
+    let v_b = OpText("b".clone());
+    let v_c = OpText("c".clone());
+
+    // Leading NULL value skipped; first non-NULL row sets separator ",".
+    let s1 = step(s0, &OpNull, &pipe);
+    assert(!has_any_row(&s1));
+    let s2 = step(s1, &v_a, &comma);
+    let s3 = step(s2, &OpNull, &pipe);
+    let s4 = step(s3, &v_b, &pipe);
+    let s5 = step(s4, &v_c, &OpNull);
+
+    assert(has_any_row(&s5));
+    let res = finalize(&s5);
+    assert(!result_is_null(&res));
+    assert_eq(result_text(&res), "a,b,c");
+}

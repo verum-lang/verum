@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/total_changes64_api/counters/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, total_changes64_api, counters
+
+mount core.database.sqlite.native.total_changes64_api.counters.{
+    empty, record_stmt, reset_stmt, changes64, total_changes64,
+    changes32_saturating, total_changes32_saturating,
+    last_stmt_overflows_32, total_overflows_32, diff_total, snapshot_text,
+};
+
+@test
+fn test_total_changes64_accumulation_reset_and_saturation() {
+    let c0 = empty();
+    assert_eq(changes64(&c0), 0_i64);
+    assert_eq(total_changes64(&c0), 0_i64);
+
+    let c1 = record_stmt(c0, 5_i64);
+    let c2 = record_stmt(c1, 12_i64);
+    assert_eq(changes64(&c2), 12_i64);
+    assert_eq(total_changes64(&c2), 17_i64);
+    assert_eq(diff_total(&c1, &c2), 12_i64);
+    assert_eq(snapshot_text(&c2), "changes=12 total=17");
+
+    let c_rst = reset_stmt(c2);
+    assert_eq(changes64(&c_rst), 0_i64);
+    assert_eq(total_changes64(&c_rst), 17_i64);
+
+    // 32-bit saturation guard for >2^31-1 rows.
+    let big = record_stmt(empty(), 3_000_000_000_i64);
+    assert(last_stmt_overflows_32(&big));
+    assert(total_overflows_32(&big));
+    assert_eq(changes32_saturating(&big), 2_147_483_647);
+    assert_eq(total_changes32_saturating(&big), 2_147_483_647);
+}

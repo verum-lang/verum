@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/unixepoch_fn/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, unixepoch_fn, fn_
+
+mount core.database.sqlite.native.unixepoch_fn.fn_.{
+    TimeValue, TvNow, TvJulian, TvUnixSeconds, TvInvalid,
+    parse, result_is_null, result_seconds, evaluate,
+    classify_modifier, modifier_name, is_zone_modifier, is_format_modifier,
+};
+
+@test
+fn test_unixepoch_time_values_evaluation_and_modifiers() {
+    let tv_now = parse("now".clone());
+    let r_now = evaluate(&tv_now, 1_700_000_000_i64);
+    assert(!result_is_null(&r_now));
+    assert_eq(result_seconds(&r_now), 1_700_000_000_i64);
+
+    let r_unix = evaluate(&TvUnixSeconds(12345_i64), 0_i64);
+    assert_eq(result_seconds(&r_unix), 12345_i64);
+
+    let r_jul = evaluate(&TvJulian(2440589_i64), 0_i64);
+    assert_eq(result_seconds(&r_jul), 86400_i64);
+
+    assert(result_is_null(&evaluate(&TvInvalid, 0_i64)));
+    assert(result_is_null(&evaluate(&parse("2026-07-15".clone()), 0_i64)));
+
+    let m_utc = classify_modifier("utc".clone());
+    let m_sub = classify_modifier("subsec".clone());
+    let m_sod = classify_modifier("start of day".clone());
+    let m_unk = classify_modifier("bogus".clone());
+
+    assert_eq(modifier_name(&m_utc), "utc");
+    assert_eq(modifier_name(&m_sub), "subsec");
+    assert_eq(modifier_name(&m_sod), "start_of_day");
+    assert_eq(modifier_name(&m_unk), "unknown");
+
+    assert(is_zone_modifier(&m_utc));
+    assert(!is_zone_modifier(&m_sub));
+    assert(is_format_modifier(&m_sub));
+    assert(!is_format_modifier(&m_sod));
+}

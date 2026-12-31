@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/synchronous_pragma/level/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, synchronous_pragma, level
+
+mount core.database.sqlite.native.synchronous_pragma.level.{
+    Level, SyOff, SyNormal, SyFull, SyExtra, default_legacy, default_wal,
+    from_pragma_value, to_pragma_value, level_name, calls_fsync,
+    fsync_every_commit, fsync_directory, Risk, RkPossibleCorruption,
+    RkSafeWalOnly, RkSafeAcid, risk_in_wal, risk_in_rollback,
+};
+
+@test
+fn test_synchronous_pragma_levels_fsync_and_risk() {
+    assert_eq(level_name(&default_legacy()), "full");
+    assert_eq(level_name(&default_wal()), "normal");
+
+    assert_eq(to_pragma_value(&from_pragma_value(-1)), 0);
+    assert_eq(to_pragma_value(&from_pragma_value(1)), 1);
+    assert_eq(to_pragma_value(&from_pragma_value(2)), 2);
+    assert_eq(to_pragma_value(&from_pragma_value(9)), 3);
+
+    assert(!calls_fsync(&SyOff));
+    assert(calls_fsync(&SyNormal));
+    assert(!fsync_every_commit(&SyNormal));
+    assert(fsync_every_commit(&SyFull));
+    assert(!fsync_directory(&SyFull));
+    assert(fsync_directory(&SyExtra));
+
+    assert(risk_in_wal(&SyOff) is RkPossibleCorruption);
+    assert(risk_in_wal(&SyNormal) is RkSafeAcid);
+    assert(risk_in_rollback(&SyNormal) is RkSafeWalOnly);
+    assert(risk_in_rollback(&SyFull) is RkSafeAcid);
+}

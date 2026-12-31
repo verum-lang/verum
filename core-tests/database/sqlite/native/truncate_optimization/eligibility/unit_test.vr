@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/truncate_optimization/eligibility/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, truncate_optimization, eligibility
+
+mount core.database.sqlite.native.truncate_optimization.eligibility.{
+    zero, TruncateOptVerdict, VdEligible, VdBlockedByWhere, VdBlockedByTrigger,
+    VdBlockedByFkIn, VdBlockedByVtab, VdBlockedByCountChanges,
+    VdBlockedByReturning, verdict_name, is_eligible, classify,
+    is_replace_alone_ok,
+};
+
+@test
+fn test_truncate_optimization_verdicts_and_default_eligibility() {
+    let f = zero();
+    let v = classify(&f);
+    assert_eq(verdict_name(&v), "eligible");
+    assert(is_eligible(&v));
+    assert(!is_replace_alone_ok(&f));
+
+    assert_eq(verdict_name(&VdBlockedByWhere), "where_clause");
+    assert_eq(verdict_name(&VdBlockedByTrigger), "trigger");
+    assert_eq(verdict_name(&VdBlockedByFkIn), "fk_in");
+    assert_eq(verdict_name(&VdBlockedByVtab), "vtab");
+    assert_eq(verdict_name(&VdBlockedByCountChanges), "count_changes");
+    assert_eq(verdict_name(&VdBlockedByReturning), "returning");
+
+    assert(is_eligible(&VdEligible));
+    assert(!is_eligible(&VdBlockedByWhere));
+    assert(!is_eligible(&VdBlockedByTrigger));
+    assert(!is_eligible(&VdBlockedByReturning));
+}

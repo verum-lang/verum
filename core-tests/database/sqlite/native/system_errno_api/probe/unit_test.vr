@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/system_errno_api/probe/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, system_errno_api, probe
+
+mount core.database.sqlite.native.system_errno_api.probe.{
+    SystemErrnoReading, RNone, RPosix, RWindowsHr,
+    reading_name, errno_value, has_value, classify_posix, class_name,
+    is_disk_full, is_permission_denied, classify_windows, windows_class_name,
+};
+
+@test
+fn test_system_errno_readings_and_os_classifications() {
+    let rp = RPosix(28);
+    let rw = RWindowsHr(112);
+
+    assert_eq(reading_name(&RNone), "none");
+    assert_eq(errno_value(&RNone), 0);
+    assert(!has_value(&RNone));
+
+    assert_eq(reading_name(&rp), "posix");
+    assert_eq(errno_value(&rp), 28);
+    assert(has_value(&rp));
+
+    assert_eq(reading_name(&rw), "windows");
+    assert_eq(errno_value(&rw), 112);
+    assert(has_value(&rw));
+
+    assert_eq(class_name(&classify_posix(2)), "enoent");
+    assert_eq(class_name(&classify_posix(13)), "eacces");
+    assert_eq(class_name(&classify_posix(28)), "enospc");
+    assert_eq(class_name(&classify_posix(5)), "eio");
+    assert_eq(class_name(&classify_posix(16)), "ebusy");
+    assert_eq(class_name(&classify_posix(12)), "enomem");
+    assert_eq(class_name(&classify_posix(999)), "other");
+
+    assert(is_disk_full(&classify_posix(28)));
+    assert(!is_disk_full(&classify_posix(5)));
+    assert(is_permission_denied(&classify_posix(13)));
+    assert(!is_permission_denied(&classify_posix(2)));
+
+    assert_eq(windows_class_name(&classify_windows(2)), "file_not_found");
+    assert_eq(windows_class_name(&classify_windows(5)), "access_denied");
+    assert_eq(windows_class_name(&classify_windows(112)), "disk_full");
+    assert_eq(windows_class_name(&classify_windows(999)), "other");
+}
