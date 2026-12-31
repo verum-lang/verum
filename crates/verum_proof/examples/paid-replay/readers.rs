@@ -94,7 +94,7 @@ impl Goal {
         }
     }
 
-    fn claim(&self) -> Result<Option<Finding>> {
+    pub(super) fn claim(&self) -> Result<Option<Finding>> {
         let candidates = self.candidates.get()?;
         let n = self.readers.get()?.len();
         self.claim
@@ -120,7 +120,7 @@ impl Goal {
     }
 }
 
-fn failure(reply: &mut Value, why: readers::Failure) {
+pub(super) fn failure(reply: &mut Value, why: readers::Failure) {
     use readers::Failure::*;
     let code = match why {
         Open => "open",
@@ -181,15 +181,11 @@ fn report(reply: &mut Value, actual: Finding, refuted: bool) {
     reply["outcome"] = json!(if refuted { "refuted" } else { status });
 }
 
-pub(super) fn replay(
+pub(super) fn with_scope(
     goal: &Goal,
     approval: core::Approval<'_>,
-    evidence: core::Evidence<'_>,
-    reply: &mut Value,
+    run: impl FnOnce(readers::Goal<'_>),
 ) -> Result<()> {
-    reply["outcome"] = json!("unknown");
-    reply["decision"] = Value::Null;
-    goal.validate()?;
     let candidates: Box<[_]> = goal
         .candidates
         .get()?
@@ -227,7 +223,21 @@ pub(super) fn replay(
         "universal" => readers::Goal::Universal,
         _ => return Err(Reject::Malformed),
     };
-    match goal.claim()? {
+    run(fixed);
+    Ok(())
+}
+
+pub(super) fn replay(
+    goal: &Goal,
+    approval: core::Approval<'_>,
+    evidence: core::Evidence<'_>,
+    reply: &mut Value,
+) -> Result<()> {
+    reply["outcome"] = json!("unknown");
+    reply["decision"] = Value::Null;
+    goal.validate()?;
+    let claim = goal.claim()?;
+    with_scope(goal, approval, |fixed| match claim {
         None => match readers::classify(fixed, evidence) {
             Ok(actual) => report(reply, actual, false),
             Err(why) => failure(reply, why),
@@ -237,6 +247,5 @@ pub(super) fn replay(
             Ok(Verdict::Refuted { actual }) => report(reply, actual, true),
             Err(why) => failure(reply, why),
         },
-    }
-    Ok(())
+    })
 }

@@ -183,3 +183,16 @@ fn equal_spelling_never_substitutes_for_a_physical_address() {
     assert_eq!(moved["reason"], "observation_mismatch");
     assert!(moved.get("actual").is_none());
 }
+
+#[test]
+fn profile_selectors_reach_the_exact_registered_profile() {
+    for (selector, expected) in [
+        ("prior", verum_proof::paid_prior::PROFILE),
+        ("readers", verum_proof::paid_readers::PROFILE),
+        ("lifecycle", verum_proof::paid_lifecycle::PROFILE),
+    ] {
+        let profile = Profile::parse(std::ffi::OsStr::new(selector)).unwrap();
+        assert_eq!(profile.identity()["profile"], expected);
+    }
+    assert!(Profile::parse(std::ffi::OsStr::new("unregistered")).is_none());
+}

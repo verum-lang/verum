@@ -4,6 +4,7 @@
 #[path = "../credit_wire/mod.rs"]
 mod credit_wire;
 mod lifecycle;
+mod prior;
 mod readers;
 #[allow(dead_code)]
 #[path = "../graph_replay/wire.rs"]
@@ -27,12 +28,14 @@ use wire::Object;
 
 #[derive(Clone, Copy)]
 enum Profile {
+    Prior,
     Readers,
     Lifecycle,
 }
 impl Profile {
     fn parse(flag: &OsStr) -> Option<Self> {
         match flag.to_str()? {
+            "prior" => Some(Self::Prior),
             "readers" => Some(Self::Readers),
             "lifecycle" => Some(Self::Lifecycle),
             _ => None,
@@ -40,6 +43,7 @@ impl Profile {
     }
     fn identity(self) -> Value {
         let profile = match self {
+            Self::Prior => verum_proof::paid_prior::PROFILE,
             Self::Readers => verum_proof::paid_readers::PROFILE,
             Self::Lifecycle => verum_proof::paid_lifecycle::PROFILE,
         };
@@ -52,6 +56,8 @@ impl Profile {
             include_str!("main.rs"),
             include_str!("readers.rs"),
             include_str!("lifecycle.rs"),
+            include_str!("prior.rs"),
+            include_str!("../../src/paid_prior.rs"),
             include_str!("../../src/paid_readers.rs"),
             include_str!("../../src/paid_lifecycle.rs"),
         ] {
@@ -226,6 +232,7 @@ fn request<G: DeserializeOwned>(bytes: &[u8], identity: &Value) -> Result<(Appro
 }
 
 enum Goal {
+    Prior(prior::Prior),
     Readers(readers::Goal),
     Lifecycle([u8; 32]),
 }
@@ -265,11 +272,22 @@ impl Submission {
 
 fn verify(
     profile: Profile,
+    prior: Option<(&OsStr, &OsStr)>,
     path: &OsStr,
     pin: &str,
     source: &OsStr,
     reply: &mut Value,
 ) -> Result<()> {
+    let registered = match (profile, prior) {
+        (Profile::Prior, Some((path, digest))) => {
+            let Some(p) = prior::load(path, digest, reply)? else {
+                return Ok(());
+            };
+            Some(p)
+        }
+        (Profile::Prior, None) | (_, Some(_)) => return Err(Reject::Malformed),
+        _ => None,
+    };
     hash(pin)?;
     let bytes = read_frame(
         File::open(path).map_err(|_| Reject::Io)?,
@@ -280,6 +298,14 @@ fn verify(
         return Err(Reject::ApprovalMismatch);
     }
     let (a, goal) = match profile {
+        Profile::Prior => {
+            let (a, link) = request::<prior::Link>(&bytes, reply)?;
+            let p = registered.ok_or(Reject::Malformed)?;
+            if !p.bind(&a, &link, reply)? {
+                return Ok(());
+            }
+            (a, Goal::Prior(p))
+        }
         Profile::Readers => {
             let (a, g) = request::<readers::Goal>(&bytes, reply)?;
             g.validate()?;
@@ -303,6 +329,10 @@ fn verify(
     let source = std::str::from_utf8(&source).map_err(|_| Reject::Malformed)?;
     let evidence = read_frame(io::stdin().lock(), reply, "evidence_blake3")?;
     match goal {
+        Goal::Prior(p) => {
+            let row: Submission = object(&evidence)?;
+            p.replay(approval, row.evidence(source), reply)
+        }
         Goal::Readers(goal) => {
             let row: Submission = object(&evidence)?;
             readers::replay(&goal, approval, row.evidence(source), reply)
@@ -317,13 +347,19 @@ fn run(profile: Profile, args: &[std::ffi::OsString]) -> ExitCode {
     let mut response = profile.identity();
     let rc = match args {
         [flag, _] if flag == "--identity" => 0,
-        [flag, _, approval, pin, source] if flag == "--replay" => {
+        [flag, _, prefix @ .., approval, pin, source] if flag == "--replay" => {
+            let prior = match (profile, prefix) {
+                (Profile::Prior, [p, hash]) => Some((p.as_os_str(), hash.as_os_str())),
+                (Profile::Readers | Profile::Lifecycle, []) => None,
+                _ => return usage(),
+            };
             response["outcome"] = json!("unknown");
             response["decision"] = Value::Null;
             response["execution"] = json!("not_checked");
             response["payment"] = json!("not_checked");
             if let Err(error) = verify(
                 profile,
+                prior,
                 approval,
                 pin.to_str().unwrap_or(""),
                 source,
@@ -335,7 +371,7 @@ fn run(profile: Profile, args: &[std::ffi::OsString]) -> ExitCode {
             match response["outcome"].as_str() {
                 Some(
                     "unique" | "ambiguous" | "reader_excluded" | "frame_excluded" | "no_copy"
-                    | "recorded" | "closed_empty",
+                    | "recorded" | "closed_empty" | "measured" | "unmeasured",
                 ) => 0,
                 Some("refuted") => 3,
                 _ => 1,
@@ -355,7 +391,7 @@ fn run(profile: Profile, args: &[std::ffi::OsString]) -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: paid-replay --identity PROFILE | --replay PROFILE APPROVAL PIN SOURCE < EVIDENCE\nPROFILE is readers or lifecycle"
+        "usage: paid-replay --identity PROFILE | --replay PROFILE APPROVAL PIN SOURCE < EVIDENCE\nPROFILE is readers or lifecycle, --identity also accepts prior\n       paid-replay --replay prior P PPIN APPROVAL PIN SOURCE < EVIDENCE"
     );
     ExitCode::from(2)
 }
