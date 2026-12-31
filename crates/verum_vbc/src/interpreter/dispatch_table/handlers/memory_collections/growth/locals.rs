@@ -93,6 +93,7 @@ pub(in crate::interpreter) struct Locals {
     views: byte_views::Views,
     text: temporary_text::Owners,
     trims: trim::Cache,
+    pub(super) fills: super::seed::Plans,
     receivers: receiver_history::History,
     handoff: value_handoff::Handoffs,
     records: records::Records,

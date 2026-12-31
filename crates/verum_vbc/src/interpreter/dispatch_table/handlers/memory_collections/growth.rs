@@ -161,8 +161,9 @@ fn schedule(
     list: Reg,
     mut len: usize,
     cap: usize,
-    mut seed: Maybe<&mut seed::Seed>,
+    capture: Maybe<(&mut seed::Seed, &mut seed::Literals)>,
 ) -> Maybe<Visit> {
+    let (mut seed, mut literals) = capture.unzip();
     let frame = state.call_stack.current()?;
     let code = state.current_bytecode()?;
     let mut pc = frame.pc as usize;
@@ -218,6 +219,9 @@ fn schedule(
             I::LoadK { dst, const_id }
                 if !matches!(state.literal_cache.get(const_id as usize), Some(Some(_))) =>
             {
+                if let Some(ids) = literals.as_deref_mut() {
+                    ids.push(const_id);
+                }
                 match state.module.get_constant(ConstId(const_id))? {
                     Constant::Float(value) => {
                         if let Some(seed) = seed.as_deref_mut() {
@@ -343,7 +347,7 @@ fn schedule(
                     && let Some(seed) = seed
                     && !state.baseline_jit_may_osr(frame.function, head.try_into().ok()?)
                 {
-                    seed.finish(index, flag, copied, val);
+                    seed.finish(index, flag, copied, val, head.try_into().ok()?, limit);
                 }
                 return Some(Visit {
                     after_push,
@@ -407,7 +411,7 @@ impl Visit {
 
 impl Growth {
     fn prepare(
-        state: &InterpreterState,
+        state: &mut InterpreterState,
         list: Reg,
         capacity: usize,
         seed: Maybe<&mut seed::Seed>,
@@ -422,11 +426,18 @@ impl Growth {
         {
             return None;
         }
+        let function = frame.function;
+        let base = frame.reg_base;
+        let slot = slot_generation(state, base, list)?;
+        let visit = match seed {
+            Some(seed) => seed.plan(state, list, capacity)?,
+            None => schedule(state, list, 0, capacity, None)?,
+        };
         Some(Start {
-            visit: schedule(state, list, 0, capacity, seed)?,
-            function: frame.function,
-            base: frame.reg_base,
-            slot: slot_generation(state, frame.reg_base, list)?,
+            visit,
+            function,
+            base,
+            slot,
         })
     }
 

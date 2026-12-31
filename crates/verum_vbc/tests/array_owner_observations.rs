@@ -21,6 +21,8 @@ const ARRAY: Reg = Reg(1);
 
 #[path = "array_owner_observations/overwritten.rs"]
 mod overwritten;
+#[path = "array_owner_observations/seed_plans.rs"]
+mod seed_plans;
 
 fn array_type() -> TypeRef {
     TypeRef::Array {
@@ -3568,25 +3570,35 @@ fn direct_seed_respects_the_last_push_fuel_boundary_and_copy_failure() {
         (297, 1, 298, 49, 64, 2),
         (0, 0, 8, 0, 16, 0),
     ] {
-        for mut vm in machines(&repeat_ops(49, 0), TypeId::INT)
-            .into_iter()
-            .skip(1)
-        {
-            vm.state.config.timeout_ms = 0;
-            vm.state.config.max_instructions = fuel;
-            vm.state.config.typed_copy_limits.max_work = work;
-            let failure = vm.execute_function(ID).unwrap_err();
-            if work == 0 {
-                assert!(matches!(failure, InterpreterError::InvalidOperand { .. }));
-            } else {
-                assert!(
-                    matches!(failure, InterpreterError::InstructionLimitExceeded { count, .. } if count == steps)
-                );
+        for warm in [false, true] {
+            for mut vm in machines(&repeat_ops(49, 0), TypeId::INT)
+                .into_iter()
+                .skip(1)
+            {
+                vm.state.config.timeout_ms = 0;
+                // Warm the exact same site without a limit. Interrupt its next entry.
+                vm.state.config.max_instructions = 0;
+                if warm {
+                    vm.execute_function(ID).unwrap();
+                }
+                vm.state.global_instruction_count = 0;
+                let before = vm.state.heap.stats().elided_allocs;
+                assert_eq!(before, if warm { 2 } else { 0 });
+                vm.state.config.max_instructions = fuel;
+                vm.state.config.typed_copy_limits.max_work = work;
+                let failure = vm.execute_function(ID).unwrap_err();
+                if work == 0 {
+                    assert!(matches!(failure, InterpreterError::InvalidOperand { .. }));
+                } else {
+                    assert!(
+                        matches!(failure, InterpreterError::InstructionLimitExceeded { count, .. } if count == steps)
+                    );
+                }
+                assert_eq!(vm.state.global_instruction_count, steps);
+                let data = observe_backing(&vm, length);
+                assert_contents(&vm, data, capacity, length as usize);
+                assert_eq!(vm.state.heap.stats().elided_allocs - before, skipped);
             }
-            assert_eq!(vm.state.global_instruction_count, steps);
-            let data = observe_backing(&vm, length);
-            assert_contents(&vm, data, capacity, length as usize);
-            assert_eq!(vm.state.heap.stats().elided_allocs, skipped);
         }
     }
 }
@@ -3691,28 +3703,78 @@ fn counted_literal_requires_the_live_load_k_source_before_new_list_can_fill() {
     module.add_function(f);
     module.header.constant_pool_count = module.constants.len() as u32;
     for cached in [false, true] {
-        for (index, mut vm) in module_machines(module.clone()).into_iter().enumerate() {
-            vm.state.config.timeout_ms = 0;
-            vm.state.config.max_instructions = 0;
-            if cached {
-                vm.state.literal_cache.resize(id.0 as usize + 1, None);
-                vm.state.literal_cache[id.0 as usize] = Some(Value::from_f64(3.25));
+        for warm in [false, true] {
+            for (index, mut vm) in module_machines(module.clone()).into_iter().enumerate() {
+                vm.state.config.timeout_ms = 0;
+                vm.state.config.max_instructions = 0;
+                // Install the plan before changing the very same VM's literal cache.
+                if warm {
+                    vm.execute_function(ID).unwrap();
+                }
+                vm.state.global_instruction_count = 0;
+                let before = vm.state.heap.stats().clone();
+                if cached {
+                    vm.state.literal_cache.resize(id.0 as usize + 1, None);
+                    vm.state.literal_cache[id.0 as usize] = Some(Value::from_f64(3.25));
+                }
+                let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+                let heap = &vm.state.heap;
+                let backing = heap.get_object(data).unwrap();
+                let expected = Value::from_f64(if cached { 3.25 } else { -0.0 });
+                for slot in backing
+                    .data_slice()
+                    .chunks_exact(size_of::<Value>())
+                    .take(49)
+                {
+                    assert_eq!(slot, expected.to_bits().to_ne_bytes());
+                }
+                assert_eq!(vm.state.global_instruction_count, 303);
+                let direct = index != 0 && !cached;
+                assert_eq!(
+                    heap.stats().elided_allocs - before.elided_allocs,
+                    if direct { 2 } else { 0 }
+                );
+                assert_eq!(
+                    heap.stats().total_frees - before.total_frees,
+                    if direct { 2 } else { 0 }
+                );
             }
-            let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
-            let heap = &vm.state.heap;
-            let backing = heap.get_object(data).unwrap();
-            let expected = Value::from_f64(if cached { 3.25 } else { -0.0 });
-            for slot in backing
-                .data_slice()
-                .chunks_exact(size_of::<Value>())
-                .take(49)
-            {
-                assert_eq!(slot, expected.to_bits().to_ne_bytes());
-            }
-            assert_eq!(vm.state.global_instruction_count, 303);
-            let direct = index != 0 && !cached;
-            assert_eq!(heap.stats().elided_allocs, if direct { 2 } else { 0 });
-            assert_eq!(heap.stats().total_frees, if direct { 2 } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn repeated_fills_rebind_the_limit_and_never_reuse_a_publication_permit() {
+    let mut module = VbcModule::new("dynamic_fill".into());
+    let mut f = FunctionDescriptor::new(module.intern_string("fill"));
+    f.id = ID;
+    f.register_count = 6;
+    f.params.push(ParamDescriptor {
+        name: module.intern_string("length"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    // Use the live argument as the bound in place of the initial LoadI.
+    let ops = repeat_ops(49, 0);
+    f.bytecode_length = encode_instructions_with_fixup(&ops.as_slice()[1..], &mut module.bytecode) as u32;
+    module.add_function(f);
+    for mut vm in module_machines(module).into_iter().skip(1) {
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        for (len, cap, skips) in [
+            (49, 64, 2),
+            (7, 16, 0),
+            (0, 16, 0),
+            (17, 32, 1),
+            (65, 128, 3),
+        ] {
+            let before = vm.state.heap.stats().elided_allocs;
+            let raw = vm
+                .execute_function_with_args(ID, &[Value::from_i64(len)])
+                .unwrap();
+            assert_contents(&vm, raw.try_as_i64().unwrap() as *mut u8, cap, len as usize);
+            assert_eq!(vm.state.heap.stats().elided_allocs - before, skips);
         }
     }
 }

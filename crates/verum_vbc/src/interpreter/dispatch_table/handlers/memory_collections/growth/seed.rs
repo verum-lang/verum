@@ -6,11 +6,49 @@ use crate::{
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
+use super::{FunctionId, Repeat, Visit};
+use verum_common::{List, Map};
+
+// The verified image owns these straight-line writes. No backing address,
+// slot generation, dynamic loop bound or publication right survives a call.
+type Site = (FunctionId, u32, Reg, usize);
+pub(super) type Plans = Map<Site, Plan>;
+const MAX_PLANS: usize = 128;
+
+pub(super) struct Plan {
+    head: u32,
+    limit: Reg,
+    after_push: u32,
+    period: u64,
+    first_growth: u64,
+    counter: Reg,
+    literals: List<u32>,
+    writes: List<(Reg, Value)>,
+    value: Value,
+}
+
+// A rejected prefix or a full plan cache must not allocate per LoadK.
+// Keep this scratch space on the miss path. A schedule examines at most
+// WIDTH prefix instructions and can add at most one literal per step.
+#[derive(Default)]
+pub(super) struct Literals {
+    ids: [u32; WIDTH],
+    len: usize,
+}
+
+impl Literals {
+    pub(super) fn push(&mut self, id: u32) {
+        self.ids[self.len] = id;
+        self.len += 1;
+    }
+}
+
 pub(super) struct Seed {
     // One scalar definition per prefix instruction, comparison and optional copy.
     writes: [(Reg, Value); WIDTH + 2],
     count: usize,
     value: Maybe<Value>,
+    header: Maybe<(u32, Reg)>,
 }
 
 impl Seed {
@@ -52,7 +90,81 @@ impl Seed {
             writes: [(Reg(0), Value::unit()); WIDTH + 2],
             count: 0,
             value: None,
+            header: None,
         })
+    }
+
+    pub(super) fn plan(
+        &mut self,
+        state: &mut InterpreterState,
+        list: Reg,
+        capacity: usize,
+    ) -> Maybe<Visit> {
+        let frame = state.call_stack.current()?;
+        let site = (frame.function, frame.pc, list, capacity);
+        // Seed::new excluded linked or mismatched frames. Growth::prepare
+        // rechecks the active module, register window and CBGR slot per visit.
+        if let Some(plan) = state.transient.local_lists.fills.get(&site) {
+            let bound = state.get_reg(plan.limit);
+            if !bound.is_inline_int()
+                || plan
+                    .literals
+                    .iter()
+                    .any(|&id| matches!(state.literal_cache.get(id as usize), Some(Some(_))))
+            {
+                return None;
+            }
+            let final_len = usize::try_from(bound.try_as_i64()?).ok()?;
+            if final_len <= capacity {
+                return None;
+            }
+            let due = state
+                .global_instruction_count
+                .checked_add(plan.first_growth)?;
+            // Even a warm fill must yield to a newly eligible OSR header.
+            if !state.baseline_jit_may_osr(frame.function, plan.head) {
+                self.count = plan.writes.len();
+                self.writes[..self.count].copy_from_slice(plan.writes.as_slice());
+                self.value = Some(plan.value);
+            }
+            return Some(Visit {
+                after_push: plan.after_push,
+                due,
+                repeat: Some(Repeat {
+                    period: plan.period,
+                    final_len,
+                    fill_counter: Some(plan.counter),
+                }),
+            });
+        }
+
+        let mut literals = Literals::default();
+        let visit = super::schedule(state, list, 0, capacity, Some((&mut *self, &mut literals)))?;
+        let plans = &mut state.transient.local_lists.fills;
+        // finish requires every prefix write to be a literal or a copy of
+        // an earlier prefix write. The sole ambient input is the live limit.
+        if plans.len() < MAX_PLANS
+            && let Some((head, limit)) = self.header
+            && let Some(value) = self.value
+            && let Some(repeat) = &visit.repeat
+            && let Some(counter) = repeat.fill_counter
+        {
+            plans.insert(
+                site,
+                Plan {
+                    head,
+                    limit,
+                    after_push: visit.after_push,
+                    period: repeat.period,
+                    first_growth: visit.due - state.global_instruction_count,
+                    counter,
+                    literals: List::from(&literals.ids[..literals.len]),
+                    writes: List::from_iter(self.writes[..self.count].iter().copied()),
+                    value,
+                },
+            );
+        }
+        Some(visit)
     }
 
     fn record(&mut self, dst: Reg, value: Value) {
@@ -95,6 +207,8 @@ impl Seed {
         flag: Reg,
         copied: Maybe<(Reg, Reg)>,
         pushed: Reg,
+        head: u32,
+        limit: Reg,
     ) {
         if self.count != steps {
             return;
@@ -108,6 +222,7 @@ impl Seed {
             }
         }
         self.value = self.read(pushed);
+        self.header = Some((head, limit));
     }
 }
 
