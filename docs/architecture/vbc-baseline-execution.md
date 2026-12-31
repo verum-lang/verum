@@ -52,11 +52,27 @@ the same checked image and session policy. Cancellation applies before and
 after constructors, as well as during dispatch. Native entries belong to
 that cell's immutable image.
 
-The cache has one decision slot per verified function. Only published
-loop groups occupy the separate dense list. A change of metering mode
-clears the decisions and groups before releasing their executable arena.
+The cache binds each function slot to the exact immutable module instance
+and metering mode. A cached [body rejection](../../crates/verum_vbc/tests/interpreter/jit_body_admission.rs)
+skips whole-function entry on direct calls and after frame validation.
+A compilation depth limit permits a retry from a shallower caller.
+Only published loop groups occupy the separate dense list.
+Changing metering mode clears the slots and published loop groups before
+releasing the executable arena.
 Revoking native permission on a live VM stops native entry and retains
 the previous counters for inspection.
+
+After checking the bytecode digest and parameter arity, the verifier can
+retain a [loop candidate](../../crates/verum_vbc/tests/jit_osr_live_out.rs)
+even if it rejects the body before reaching a backedge. A complete scan
+without a backedge rules out OSR. Each published loop requires its own
+verified header. If emission fails for a loop, the cache continues with
+the remaining verified loops.
+
+Instruction limits, deadline or cancellation polling and a counter near
+overflow require frame dispatch for metering. Folding a constant getter
+preserves the original call's [guest stack and step costs](../../crates/verum_vbc/tests/jit_stack_depth.rs)
+even inside an OSR loop.
 
 ### Native handoff and recovery
 
@@ -67,6 +83,22 @@ prefix of the window. The same native calling convention serves direct
 calls, existing frames and loop entries. Exits borrow that window until
 the live registers have been restored. The explicit region execution API
 returns an owned snapshot to callers that outlive the activation.
+
+For [indexed views](../../crates/verum_vbc/tests/interpreter/sete_extent.rs),
+each entry resolves the receiver's loan and live owner before selecting
+the layout. An `ARRAY` stores values inline. A `LIST` requires a valid
+descriptor and a separate check of any backing allocation. A `List` parameter
+accepts only the descriptor layout. An array accepts either layout with
+the required extent. Writes require permission from each owner and
+exclude outstanding projections on the container or its backing.
+
+[Array lifetime checks](../../crates/verum_vbc/tests/array_owner_observations.rs)
+track both operands of supported unary math, including on cold paths.
+A verified positional call can remain unvisited. The actual borrow or
+return still requires an observed handoff. For confined arrays, release
+at proven ownership boundaries prevents accumulation over repeated calls
+without tracing garbage collection. Absence from the root set never
+authorizes release.
 
 A guard that declines before entry leaves the instruction to Tier 0.
 A read-only direct call can restart after a speculative exit. A direct
