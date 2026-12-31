@@ -1,0 +1,35 @@
+// =============================================================================
+// core-tests/database/mysql/async_binlog/unit_test.vr
+// =============================================================================
+// Conformance tests for pure constants and actor event taxonomy in
+// `core.database.mysql.async_binlog`.
+// =============================================================================
+
+mount core.database.common.error.DbError;
+mount core.database.mysql.async_binlog.{
+    DEFAULT_EVENT_CAPACITY,
+    MysqlBinlogActorEvent,
+};
+
+fn classify_actor_event(ev: MysqlBinlogActorEvent) -> Int {
+    match ev {
+        MysqlBinlogActorEvent.MbaClosed => 1,
+        MysqlBinlogActorEvent.MbaTerminated(err) => {
+            assert(err is DbError.Cancelled);
+            2
+        }
+        MysqlBinlogActorEvent.MbaEvent(_) => 3,
+    }
+}
+
+@test
+fn test_default_event_capacity() {
+    assert_eq(DEFAULT_EVENT_CAPACITY, 256);
+    assert(DEFAULT_EVENT_CAPACITY > 0);
+}
+
+@test
+fn test_actor_event_terminal_variants() {
+    assert_eq(classify_actor_event(MysqlBinlogActorEvent.MbaClosed), 1);
+    assert_eq(classify_actor_event(MysqlBinlogActorEvent.MbaTerminated(DbError.Cancelled)), 2);
+}

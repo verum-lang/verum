@@ -1,0 +1,173 @@
+// =============================================================================
+// core-tests/database/postgres/error/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.postgres.error`:
+//   - `PgError` type alias identity with `DbError`
+//   - `PG_INVALID_SQL_STATEMENT_NAME` constant ("26000")
+//   - `dberr_from_pg(Diagnostic)` folding across wire `ErrorResponse` packets:
+//     * 08xxx -> ConnectionFailed(CekServerTerminated, AdPostgres)
+//     * 28xxx -> AuthFailed(AekRoleNotPermitted)
+//     * 40xxx -> QueryFailed with retryable SQLSTATE (40001 / 40P01)
+//     * 23xxx / 22xxx -> QueryFailed with constraint violation + position
+//     * 26000 -> QueryFailed matching PG_INVALID_SQL_STATEMENT_NAME
+//     * invalid SQLSTATE fallback -> XX000 (SQLSTATE_INTERNAL_ERROR)
+//     * position parser guards (empty, non-digit, >19 digits, Int.MAX boundary)
+// =============================================================================
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.text.text.Text;
+mount core.database.common.error.{
+    AdapterId, AuthErrorKind, ConnectionErrorKind, DbError, ErrorCategory, SqlState,
+};
+mount core.database.postgres.wire.backend.{Diagnostic, parse_error_response};
+mount core.database.postgres.error.{
+    PgError, PG_INVALID_SQL_STATEMENT_NAME, dberr_from_pg,
+};
+
+fn push_field(buf: &mut List<Byte>, tag: Byte, value: &Text) {
+    buf.push(tag);
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        buf.push(bytes[i]);
+        i = i + 1;
+    }
+    buf.push(0x00 as Byte);
+}
+
+fn build_diag(code: &Text, message: &Text, position: &Text) -> Diagnostic {
+    let mut payload: List<Byte> = List.new();
+    push_field(&mut payload, 0x53 as Byte, &"ERROR");
+    if code.len() > 0 {
+        push_field(&mut payload, 0x43 as Byte, code);
+    }
+    if message.len() > 0 {
+        push_field(&mut payload, 0x4D as Byte, message);
+    }
+    if position.len() > 0 {
+        push_field(&mut payload, 0x50 as Byte, position);
+    }
+    payload.push(0x00 as Byte);
+    match parse_error_response(payload) {
+        Result.Ok(d) => d,
+        Result.Err(_) => panic("failed to parse synthetic ErrorResponse payload"),
+    }
+}
+
+fn state_code(s: &SqlState) -> Text {
+    (*s.code()).clone()
+}
+
+@test
+fn test_pg_error_alias_and_constant() {
+    assert_eq(PG_INVALID_SQL_STATEMENT_NAME, "26000");
+    let alias_err: PgError = DbError.Cancelled;
+    assert(alias_err is DbError.Cancelled);
+}
+
+@test
+fn test_dberr_from_pg_class_08_connection_failed() {
+    let d = build_diag(&"08006", &"connection failure", &"");
+    let err = dberr_from_pg(d);
+    assert(err.is_retryable());
+    match err {
+        DbError.ConnectionFailed { source, adapter } => {
+            assert(source is ConnectionErrorKind.CekServerTerminated);
+            assert(adapter is AdapterId.AdPostgres);
+        }
+        _ => panic("expected ConnectionFailed for class 08"),
+    }
+}
+
+@test
+fn test_dberr_from_pg_class_28_auth_failed() {
+    let d = build_diag(&"28P01", &"password authentication failed", &"");
+    let err = dberr_from_pg(d);
+    assert(!err.is_retryable());
+    assert(err.category() is ErrorCategory.EcSecurity);
+    match err {
+        DbError.AuthFailed { kind } => match kind {
+            AuthErrorKind.AekRoleNotPermitted(msg) => {
+                assert_eq(msg, "password authentication failed");
+            }
+            _ => panic("expected AekRoleNotPermitted"),
+        },
+        _ => panic("expected AuthFailed for class 28"),
+    }
+}
+
+@test
+fn test_dberr_from_pg_class_40_retryable_query_errors() {
+    let ser = dberr_from_pg(build_diag(&"40001", &"could not serialize access", &""));
+    assert(ser.is_retryable());
+    match ser {
+        DbError.QueryFailed { sql_state, message, position } => {
+            assert_eq(state_code(&sql_state), "40001");
+            assert_eq(message, "could not serialize access");
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected QueryFailed for 40001"),
+    }
+
+    let dl = dberr_from_pg(build_diag(&"40P01", &"deadlock detected", &""));
+    assert(dl.is_retryable());
+}
+
+@test
+fn test_dberr_from_pg_integrity_and_valid_position() {
+    let err = dberr_from_pg(build_diag(&"23505", &"duplicate key value violates unique constraint", &"42"));
+    assert(err.is_constraint_violation());
+    assert(!err.is_retryable());
+    match err {
+        DbError.QueryFailed { sql_state, message, position } => {
+            assert_eq(state_code(&sql_state), "23505");
+            assert_eq(message, "duplicate key value violates unique constraint");
+            assert_eq(position, Maybe.Some(42));
+        }
+        _ => panic("expected QueryFailed for 23505"),
+    }
+}
+
+@test
+fn test_dberr_from_pg_invalid_stmt_name() {
+    let err = dberr_from_pg(build_diag(&"26000", &"prepared statement does not exist", &""));
+    match err {
+        DbError.QueryFailed { sql_state, position, .. } => {
+            assert_eq(state_code(&sql_state), PG_INVALID_SQL_STATEMENT_NAME);
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected QueryFailed for 26000"),
+    }
+}
+
+@test
+fn test_dberr_from_pg_fallback_sqlstate_and_position_guards() {
+    let bad = dberr_from_pg(build_diag(&"BAD", &"corrupt code", &"12a"));
+    match bad {
+        DbError.QueryFailed { sql_state, position, .. } => {
+            assert_eq(state_code(&sql_state), "XX000");
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected QueryFailed fallback"),
+    }
+
+    let huge = dberr_from_pg(build_diag(&"42601", &"syntax error", &"99999999999999999999"));
+    match huge {
+        DbError.QueryFailed { position, .. } => assert(position is Maybe.None),
+        _ => panic("expected QueryFailed"),
+    }
+
+    let over_max = dberr_from_pg(build_diag(&"42601", &"syntax error", &"9223372036854775808"));
+    match over_max {
+        DbError.QueryFailed { position, .. } => assert(position is Maybe.None),
+        _ => panic("expected QueryFailed"),
+    }
+
+    let at_max = dberr_from_pg(build_diag(&"42601", &"syntax error", &"9223372036854775807"));
+    match at_max {
+        DbError.QueryFailed { position, .. } => assert_eq(position, Maybe.Some(9223372036854775807)),
+        _ => panic("expected QueryFailed"),
+    }
+}

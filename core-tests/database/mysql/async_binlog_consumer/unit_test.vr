@@ -1,0 +1,26 @@
+// =============================================================================
+// core-tests/database/mysql/async_binlog_consumer/unit_test.vr
+// =============================================================================
+// Conformance tests for the typed change taxonomy in
+// `core.database.mysql.async_binlog_consumer`.
+// =============================================================================
+
+mount core.database.common.error.DbError;
+mount core.database.mysql.async_binlog_consumer.BinlogChange;
+
+fn classify_binlog_change(ch: BinlogChange) -> Int {
+    match ch {
+        BinlogChange.BcClosed => 1,
+        BinlogChange.BcTerminated(err) => {
+            assert(err is DbError.Cancelled);
+            2
+        }
+        _ => 3,
+    }
+}
+
+@test
+fn test_binlog_change_terminal_variants() {
+    assert_eq(classify_binlog_change(BinlogChange.BcClosed), 1);
+    assert_eq(classify_binlog_change(BinlogChange.BcTerminated(DbError.Cancelled)), 2);
+}

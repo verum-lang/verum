@@ -1,0 +1,190 @@
+// =============================================================================
+// core-tests/database/mysql/error/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.database.mysql.error`:
+//   - `MY_ER_UNKNOWN_STMT_HANDLER` constant (1243)
+//   - `dberr_from_mysql(ErrPacket)` folding across wire `ERR_Packet` payloads:
+//     * 1213 (deadlock) / 1205 (lock wait timeout) -> Adapter(AdMysql, retryable=true)
+//     * 1243 (unknown stmt handler) -> Adapter(AdMysql, retryable=false)
+//     * 1045 (access denied) -> AuthFailed(AekRoleNotPermitted)
+//     * 1062 (duplicate entry) -> QueryFailed(23000) with constraint violation
+//     * inferred SQLSTATE without CAP_PROTOCOL_41 (1062, 1146, 1049, 1064, fallback HY000)
+//     * invalid explicit 5-char SQLSTATE -> XX000 (SQLSTATE_INTERNAL_ERROR)
+// =============================================================================
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.text.text.Text;
+mount core.database.common.error.{
+    AdapterId, AdapterSpecific, AuthErrorKind, DbError, ErrorCategory, SqlState,
+};
+mount core.database.mysql.wire.types.{PKT_ERROR, CAP_PROTOCOL_41};
+mount core.database.mysql.wire.backend.{ErrPacket, parse_err};
+mount core.database.mysql.error.{
+    MY_ER_UNKNOWN_STMT_HANDLER, dberr_from_mysql,
+};
+
+fn build_err_packet(code: Int, sql_state: &Text, message: &Text, protocol41: Bool) -> ErrPacket {
+    let mut payload: List<Byte> = List.new();
+    payload.push(PKT_ERROR);
+    payload.push((code & 0xFF) as Byte);
+    payload.push(((code >> 8) & 0xFF) as Byte);
+    let caps = if protocol41 {
+        payload.push(0x23 as Byte); // '#'
+        let sb = sql_state.as_bytes();
+        let mut i = 0;
+        while i < sb.len() {
+            payload.push(sb[i]);
+            i = i + 1;
+        }
+        CAP_PROTOCOL_41
+    } else {
+        0
+    };
+    let mb = message.as_bytes();
+    let mut j = 0;
+    while j < mb.len() {
+        payload.push(mb[j]);
+        j = j + 1;
+    }
+    match parse_err(payload.as_slice(), caps) {
+        Result.Ok(pkt) => pkt,
+        Result.Err(_) => panic("failed to parse synthetic MySQL ERR_Packet"),
+    }
+}
+
+fn state_code(s: &SqlState) -> Text {
+    let st: &SqlState = s;
+    (*st.code()).clone()
+}
+
+fn adapter_code_and_msg(a: &AdapterSpecific) -> (Text, Text) {
+    ((*a.code()).clone(), (*a.message()).clone())
+}
+
+@test
+fn test_unknown_stmt_handler_constant() {
+    assert_eq(MY_ER_UNKNOWN_STMT_HANDLER, 1243);
+}
+
+@test
+fn test_dberr_from_mysql_deadlock_and_lock_timeout_retryable() {
+    let dl = dberr_from_mysql(build_err_packet(1213, &"40001", &"Deadlock found", true));
+    assert(dl.is_retryable());
+    assert(dl.category() is ErrorCategory.EcTransient);
+    match dl {
+        DbError.Adapter(spec) => {
+            let (code, msg) = adapter_code_and_msg(&spec);
+            assert_eq(code, "1213");
+            assert_eq(msg, "Deadlock found");
+        }
+        _ => panic("expected Adapter error for 1213"),
+    }
+
+    let lwt = dberr_from_mysql(build_err_packet(1205, &"HY000", &"Lock wait timeout", true));
+    assert(lwt.is_retryable());
+    match lwt {
+        DbError.Adapter(spec) => {
+            let (code, msg) = adapter_code_and_msg(&spec);
+            assert_eq(code, "1205");
+            assert_eq(msg, "Lock wait timeout");
+        }
+        _ => panic("expected Adapter error for 1205"),
+    }
+}
+
+@test
+fn test_dberr_from_mysql_unknown_stmt_handler_not_retryable() {
+    let err = dberr_from_mysql(build_err_packet(
+        MY_ER_UNKNOWN_STMT_HANDLER,
+        &"HY000",
+        &"Unknown prepared statement handler",
+        true,
+    ));
+    assert(!err.is_retryable());
+    match err {
+        DbError.Adapter(spec) => {
+            let (code, msg) = adapter_code_and_msg(&spec);
+            assert_eq(code, "1243");
+            assert_eq(msg, "Unknown prepared statement handler");
+        }
+        _ => panic("expected Adapter error for 1243"),
+    }
+}
+
+@test
+fn test_dberr_from_mysql_access_denied_auth_failed() {
+    let err = dberr_from_mysql(build_err_packet(1045, &"28000", &"Access denied for user", true));
+    assert(!err.is_retryable());
+    assert(err.category() is ErrorCategory.EcSecurity);
+    match err {
+        DbError.AuthFailed { kind } => match kind {
+            AuthErrorKind.AekRoleNotPermitted(msg) => {
+                assert_eq(msg, "Access denied for user");
+            }
+            _ => panic("expected AekRoleNotPermitted"),
+        },
+        _ => panic("expected AuthFailed for 1045"),
+    }
+}
+
+@test
+fn test_dberr_from_mysql_duplicate_entry_and_explicit_sqlstate() {
+    let err = dberr_from_mysql(build_err_packet(1062, &"23000", &"Duplicate entry '1'", true));
+    assert(err.is_constraint_violation());
+    assert(!err.is_retryable());
+    match err {
+        DbError.QueryFailed { sql_state, message, position } => {
+            assert_eq(state_code(&sql_state), "23000");
+            assert_eq(message, "Duplicate entry '1'");
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected QueryFailed for 1062"),
+    }
+}
+
+@test
+fn test_dberr_from_mysql_inferred_states_pre_41() {
+    let dup = dberr_from_mysql(build_err_packet(1062, &"", &"dup", false));
+    assert(dup.is_constraint_violation());
+    match dup {
+        DbError.QueryFailed { sql_state, .. } => assert_eq(state_code(&sql_state), "23000"),
+        _ => panic("expected QueryFailed for pre-4.1 1062"),
+    }
+
+    let no_tbl = dberr_from_mysql(build_err_packet(1146, &"", &"no table", false));
+    match no_tbl {
+        DbError.QueryFailed { sql_state, .. } => assert_eq(state_code(&sql_state), "42S02"),
+        _ => panic("expected QueryFailed for pre-4.1 1146"),
+    }
+
+    let bad_db = dberr_from_mysql(build_err_packet(1049, &"", &"unknown db", false));
+    match bad_db {
+        DbError.QueryFailed { sql_state, .. } => assert_eq(state_code(&sql_state), "42000"),
+        _ => panic("expected QueryFailed for pre-4.1 1049"),
+    }
+
+    let parse_e = dberr_from_mysql(build_err_packet(1064, &"", &"syntax", false));
+    match parse_e {
+        DbError.QueryFailed { sql_state, .. } => assert_eq(state_code(&sql_state), "42000"),
+        _ => panic("expected QueryFailed for pre-4.1 1064"),
+    }
+
+    let other = dberr_from_mysql(build_err_packet(9999, &"", &"misc", false));
+    match other {
+        DbError.QueryFailed { sql_state, .. } => assert_eq(state_code(&sql_state), "HY000"),
+        _ => panic("expected QueryFailed for pre-4.1 9999"),
+    }
+}
+
+@test
+fn test_dberr_from_mysql_invalid_sqlstate_falls_back_to_internal() {
+    let err = dberr_from_mysql(build_err_packet(1105, &"?????", &"bad state", true));
+    match err {
+        DbError.QueryFailed { sql_state, .. } => {
+            assert_eq(state_code(&sql_state), "XX000");
+        }
+        _ => panic("expected QueryFailed fallback"),
+    }
+}
