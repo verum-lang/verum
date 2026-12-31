@@ -648,11 +648,11 @@ fn try_direct_native_call(
 ) -> InterpreterResult<bool> {
     use crate::interpreter::env_flags::{self, Flag};
 
-    if state.active_baseline_jit().is_none()
-        || state.task_may_suspend
-        || state.config.max_instructions != 0
-        || state.config.timeout_ms != 0
-        || state.config.cancel_flag.is_some()
+    let Some(cache) = state.active_baseline_jit() else {
+        return Ok(false);
+    };
+    if state.task_may_suspend
+        || cache.skip_direct_entry(state, body.target)
         || state.config.count_instructions
         || state.grad_recording
         || state.scalar_recording.is_some()
@@ -668,12 +668,8 @@ fn try_direct_native_call(
         return Ok(false);
     }
     let depth = state.call_stack.depth();
-    if state.transient.local_lists.check_direct_frame(depth)
-        || !state
-            .transient
-            .local_lists
-            .permits_direct_return(depth, None)
-    {
+    // permits_direct_return includes the active direct-frame loans.
+    if !state.transient.local_lists.permits_direct_return(depth, None) {
         return Ok(false);
     }
     let Some(caller) = state.call_stack.current() else {

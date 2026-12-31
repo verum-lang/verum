@@ -482,3 +482,33 @@ fn discarded_getter_cannot_hide_an_unrepresentable_float_literal() {
         }
     }
 }
+
+#[test]
+fn metered_decline_must_not_hide_an_unmetered_native_caller() {
+    if !verum_vbc::jit::host_supports_native_jit() {
+        return;
+    }
+    let policy = JitPolicy::AllowNative;
+    // f3 calls f4, which folds f5. Metering must keep f3's call in Tier 0.
+    // Merely seeing one native return cannot distinguish f4 alone from
+    // the complete linked caller, so compare with the child-only arena.
+    let bytes = |vm: &Interpreter| vm.state.baseline_jit().unwrap().arena_code_bytes();
+    let mut child = machine(policy, 3);
+    exact_fit(&mut child, LEAF - 1, policy);
+    let mut vm = machine(policy, 3);
+    for _ in 0..2 {
+        vm.state.config.max_instructions = 1024;
+        for _ in 0..2 {
+            let answer = vm.execute_function(FunctionId(LEAF - 2)).unwrap();
+            assert_eq!(answer.try_as_i64(), Some(102));
+            assert!(vm.state.baseline_jit().unwrap().may_have_osr_at(
+                &vm.state.module,
+                FunctionId(LEAF - 2),
+                0
+            ));
+        }
+        vm.state.config.max_instructions = 0;
+        exact_fit(&mut vm, LEAF - 2, policy);
+        assert!(bytes(&vm) > bytes(&child));
+    }
+}

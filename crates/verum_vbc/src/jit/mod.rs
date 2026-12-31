@@ -11,6 +11,10 @@
 //!   maps, W^X host permission enforcement, deterministic `munmap` on `Drop`,
 //!   and lossless Tier-0 interpreter fallback/deopt on rejection or cold ops.
 
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_body_admission.rs"]
+mod body_admission;
+
 pub mod aarch64;
 pub mod backend;
 pub mod exec_mem;
@@ -648,6 +652,27 @@ impl JitCache {
         self.arena.slab_count()
     }
 
+    /// This is a negative decision for the whole function only. A pending
+    /// or compiled loop is still eligible at its own PC. An unseen slot
+    /// includes depth cutoffs, which can compile from a shallower caller.
+    /// On a mode change select_metering must invalidate the old routes.
+    #[inline]
+    fn declined_body(&self, module: &Arc<VbcModule>, id: FunctionId, metered: bool) -> bool {
+        matches!(
+            self.slots.get(id.0 as usize),
+            Some(JitSlot::CheckLoops(_) | JitSlot::Loops(_) | JitSlot::Interpreted)
+        ) && self.metered == Some(metered)
+            && self.is_bound_to(module)
+    }
+
+    /// Direct entry cannot retire exact instruction counts. Use the same
+    /// budget, poll and near-overflow decision as a freshly pushed frame.
+    #[inline]
+    pub(crate) fn skip_direct_entry(&self, state: &InterpreterState, id: FunctionId) -> bool {
+        live_allowance(state, state.config.max_instructions).is_some()
+            || self.declined_body(&state.module, id, false)
+    }
+
     /// Portable execution may take over only after both native routes
     /// declined the function for the bound image and current metering mode.
     #[cfg(feature = "portable_loops")]
@@ -1194,10 +1219,28 @@ pub(crate) fn try_execute_direct_call(
 /// Attempt to execute the freshly validated top frame `(func_id, pc == 0)` via
 /// the Verum-owned baseline JIT, materializing registers/PC back onto the live
 /// [`InterpreterState`] losslessly on any deopt exit.
+#[inline]
 pub(crate) fn try_execute_live_frame(
     state: &mut InterpreterState,
     func_id: FunctionId,
     max_instructions: u64,
+    timeout_deadline: Option<Instant>,
+) -> InterpreterResult<LiveJitStep> {
+    // Frame conventions have already been validated by dispatch. Decline
+    // before detaching the cache or preparing the native register window.
+    let allowance = live_allowance(state, max_instructions);
+    if state.baseline_jit().is_none_or(|cache| {
+        cache.declined_body(&state.module, func_id, allowance.is_some())
+    }) {
+        return Ok(LiveJitStep::Skipped);
+    }
+    execute_live_frame(state, func_id, allowance, timeout_deadline)
+}
+
+fn execute_live_frame(
+    state: &mut InterpreterState,
+    func_id: FunctionId,
+    allowance: Option<u64>,
     timeout_deadline: Option<Instant>,
 ) -> InterpreterResult<LiveJitStep> {
     let Some(frame) = state.call_stack.current() else {
@@ -1224,7 +1267,6 @@ pub(crate) fn try_execute_live_frame(
     };
 
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
-        let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
         cache.select_metering(metered);
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
