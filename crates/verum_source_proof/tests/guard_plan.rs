@@ -270,6 +270,8 @@ mod mixed;
 mod renew_affine;
 #[path = "guard_plan/violation.rs"]
 mod violation;
+#[path = "guard_plan/symbolic_guard.rs"]
+mod symbolic_guard;
 #[path = "guard_plan/ordered.rs"]
 mod ordered;
 

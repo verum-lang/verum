@@ -1,4 +1,4 @@
-//! Receiver-side coverage for one mathematical Int function. Every leaf
+//! Receiver-side coverage for one Int function or Bool guard. Every leaf
 //! uses its original component-bound Domain and violation packets. No
 //! function-level verdict is read from evidence, and no argument is sampled.
 //! This is neither whole-file coverage nor a claim about source execution.
@@ -60,6 +60,26 @@ impl<'a> Complete<'a> {
     pub fn from_selection(selection: crate::guard_intent::plan::file::Selection<'a>) -> Result<Self> {
         let plan = selection.plan();
         Self::checked(plan, super::super::integer_domain(plan)?)
+    }
+
+    /// Interpret a Bool guard and its postconditions over mathematical Int
+    /// and 0/1 bits. The selection must come from the receiver's FilePlan.
+    /// Then is the body, Else its complement. A successful replay needs a
+    /// nonempty domain and checked denials for both arms of every component.
+    /// This separate projection does not attest the abstract native proof,
+    /// source operator resolution or execution on a fixed-width machine.
+    pub fn guard_from_selection(
+        selection: crate::guard_intent::plan::file::Selection<'a>,
+    ) -> Result<Self> {
+        let plan = selection.plan();
+        if plan.schema != "verum-guard-plan/2"
+            || plan.context.result_type != super::Primitive::Bool
+            || plan.context.arithmetic != "source_int_unresolved"
+        {
+            return Err(Error::Unsupported);
+        }
+        let index = u16::try_from(plan.context.parameters.len()).map_err(|_| Error::Limit)?;
+        Self::checked(plan, index)
     }
 
     fn checked(approved: &'a Plan, index: u16) -> Result<Self> {

@@ -12,8 +12,14 @@ use verum_common::Maybe;
 // 0 < x and its complement x <= 0 denote precisely true and false.
 pub(in super::super) fn premises(plan: &Plan, result: u16) -> Result<Rows> {
     let mut rows = Rows::default();
-    for (i, (_, ty)) in plan.context.parameters.iter().enumerate() {
-        if *ty == Primitive::Bool {
+    let sorts = plan
+        .context
+        .parameters
+        .iter()
+        .map(|(_, ty)| *ty)
+        .chain(std::iter::once(plan.context.result_type));
+    for (i, ty) in sorts.enumerate() {
+        if ty == Primitive::Bool {
             let bit = Term::Var(u16::try_from(i).map_err(|_| Error::Limit)?);
             rows.one(
                 format!("bool:{i}:lower").into(),
@@ -35,7 +41,7 @@ pub(in super::super) fn premises(plan: &Plan, result: u16) -> Result<Rows> {
         .zip(&plan.context.requires)
     {
         let mut rest = formula.postfix.as_slice();
-        let clause = flat(&mut rest, result)?;
+        let clause = flat(&mut rest, result, plan.context.result_type)?;
         finish(rest)?;
         rows.append(&clause, false, |i| format!("requires:{id}:{i}").into());
     }
@@ -76,9 +82,16 @@ struct Flat {
     atoms: List<Atom>,
 }
 
+fn input(i: usize, result: u16) -> Result<Term> {
+    if i >= usize::from(result) {
+        return Err(Error::Unsupported);
+    }
+    Ok(Term::Var(i as u16))
+}
+
 // Consume one expression from the right without recursion. All internal
 // nodes in this expression use the same connective. A Not negates a leaf.
-fn flat(rest: &mut &[Op], result: u16) -> Result<Flat> {
+fn flat(rest: &mut &[Op], result: u16, kind: Primitive) -> Result<Flat> {
     let mut pending = 1usize;
     let mut atoms = List::new();
     let mut join = None;
@@ -95,10 +108,26 @@ fn flat(rest: &mut &[Op], result: u16) -> Result<Flat> {
         let negate = op == Op::Not;
         let leaf = if negate { pop(rest)? } else { op };
         let atom = match leaf {
-            Op::Atom(Predicate::Flag(i)) if i < usize::from(result) => {
-                Atom::Lt(Term::Int(0), Term::Var(i as u16))
+            Op::Atom(Predicate::Flag(i)) => Atom::Lt(Term::Int(0), input(i, result)?),
+            // The source planner only emits these predicates on checked
+            // Int slots of a Bool declaration. Keep operand order explicit.
+            Op::Atom(Predicate::Nonnegative(x)) if kind == Primitive::Bool => {
+                Atom::Le(Term::Int(0), input(x, result)?)
             }
-            Op::Integer(op) => {
+            Op::Atom(Predicate::Equal(x, y)) if kind == Primitive::Bool => {
+                Atom::Eq(input(x, result)?, input(y, result)?)
+            }
+            Op::Atom(Predicate::Less(x, y)) if kind == Primitive::Bool => {
+                Atom::Lt(input(x, result)?, input(y, result)?)
+            }
+            Op::Ge(x, y) if kind == Primitive::Bool => {
+                Atom::Le(input(y, result)?, input(x, result)?)
+            }
+            Op::Result if kind == Primitive::Bool => Atom::Lt(Term::Int(0), Term::Var(result)),
+            Op::Literal(value) if kind == Primitive::Bool => {
+                Atom::Lt(Term::Int(0), Term::Int(i64::from(value)))
+            }
+            Op::Integer(op) if kind == Primitive::Int => {
                 let rhs = operand(rest, result)?;
                 let lhs = operand(rest, result)?;
                 comparison(op, lhs, rhs)?
@@ -152,16 +181,16 @@ impl Rows {
     }
 }
 
-pub(super) fn denial(formula: &[Op], result: u16, id: &str) -> Result<Rows> {
+pub(super) fn denial(formula: &[Op], result: u16, id: &str, kind: Primitive) -> Result<Rows> {
     let (conditional, mut rest) = match formula.split_last() {
         Some((&Op::Implies, tail)) => (true, tail),
         _ => (false, formula),
     };
-    let conclusion = flat(&mut rest, result)?;
+    let conclusion = flat(&mut rest, result, kind)?;
     let mut rows = Rows::default();
     if conditional {
         // !(P -> Q) is P AND !Q. The antecedent never enters Domain.
-        let premise = flat(&mut rest, result)?;
+        let premise = flat(&mut rest, result, kind)?;
         rows.append(&premise, false, |j| format!("antecedent:{id}:{j}").into());
     }
     finish(rest)?;
@@ -189,11 +218,25 @@ pub(super) fn body(formula: &[Op], result: u16) -> Result<Body> {
     })
 }
 
-pub(in super::super) fn polarity_pair(mut rest: &[Op], result: u16) -> Result<[Rows; 2]> {
+/// A Bool expression selects exactly one of the two possible result bits.
+/// Both polarities share the same atoms, including equality and its denial.
+pub(super) fn guard(formula: &[Op], result: u16) -> Result<Body> {
+    let [yes, no] = polarities(formula, result, Primitive::Bool)?;
+    Ok(Body {
+        yes: Term::Int(1),
+        split: Some(Box::new((Term::Int(0), yes, no))),
+    })
+}
+
+pub(in super::super) fn polarity_pair(rest: &[Op], result: u16) -> Result<[Rows; 2]> {
+    polarities(rest, result, Primitive::Int)
+}
+
+fn polarities(mut rest: &[Op], result: u16, kind: Primitive) -> Result<[Rows; 2]> {
     if rest.contains(&Op::Result) {
         return Err(Error::Unsupported);
     }
-    let guard = flat(&mut rest, result)?;
+    let guard = flat(&mut rest, result, kind)?;
     finish(rest)?;
     let mut positive = Rows::default();
     let mut negative = Rows::default();
@@ -219,7 +262,7 @@ pub(in super::super) fn antecedent(formula: &[Op], result: u16, id: &str) -> Res
         Some((&Op::Not, prior)) => (true, prior),
         _ => (false, formula),
     };
-    let group = flat(&mut rest, result)?;
+    let group = flat(&mut rest, result, Primitive::Int)?;
     finish(rest)?;
     let mut rows = Rows::default();
     rows.append(&group, negative, |j| format!("antecedent:{id}:{j}").into());

@@ -144,3 +144,124 @@ fn expected_occurrence_and_exact_checker_case() {
         "truncated_packet",
     );
 }
+
+const GUARD: &str = r#"@verify(formal)
+fn permit_flag(a: Bool, x: Int, y: Int) -> Bool
+requires x >= 0
+ensures (!a) -> !result
+{ a && x < y }
+"#;
+
+fn guard_plan(source: &str) -> (FilePlan, Text) {
+    let file = FilePlan::prepare(source, Scope::Only(&["permit_flag"])).unwrap();
+    let mut bytes = serde_json::to_vec(&file).unwrap();
+    bytes.push(b'\n');
+    (file, sha256(&bytes).into())
+}
+
+#[test]
+fn guard_requires_full_source_and_supported_tail_before_reading_evidence() {
+    let (file, pin) = guard_plan(GUARD);
+    let show = ["--guard", "--statement-all", "permit_flag", pin.as_str()];
+    let (rc, bytes) = run(&show, GUARD).unwrap();
+    assert_eq!(rc, 0);
+    let statement: Value = serde_json::from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(statement["claim"], "all_symbolic_bool_components");
+    assert_eq!(statement["arms"], json!(["Then", "Else"]));
+    assert!(statement.get("outcome").is_none());
+    check(
+        run(&show, &format!("{GUARD}\n")).unwrap_err(),
+        "plan_mismatch",
+    );
+
+    let scope = Complete::guard_from_selection(file.selections().next().unwrap()).unwrap();
+    let key = scope.selectors().next().unwrap();
+    let request = |label: &str| {
+        run(
+            &[
+                "--guard",
+                "--request",
+                label,
+                "permit_flag",
+                pin.as_str(),
+                "0",
+                "0",
+            ],
+            GUARD,
+        )
+    };
+    for (label, query) in [
+        ("Domain", Query::Domain),
+        ("Then", Query::Violation(Arm::Then)),
+        ("Else", Query::Violation(Arm::Else)),
+    ] {
+        let expected = scope
+            .with_request(key, query, |q| serde_json::to_vec(&q).unwrap())
+            .unwrap();
+        assert_eq!(request(label).unwrap().1.as_slice(), expected.as_slice());
+    }
+    assert_eq!(
+        check(request("Direct").unwrap_err(), "invalid_arm")["ordinal"],
+        0
+    );
+
+    // A forged use of an Int as the Boolean body fails in source planning.
+    let wrong = GUARD.replace("a && x < y", "x");
+    check(run(&show, &wrong).unwrap_err(), "wrong_type");
+    for extra in ["(a && (x < y || !a)) -> result", "!(a && result)"] {
+        let mixed = GUARD.replace("\n{", &format!("\nensures {extra}\n{{"));
+        let (_, pin) = guard_plan(&mixed);
+        for args in [
+            &["--guard", "--replay-all", "permit_flag", pin.as_str(), ""][..],
+            &[
+                "--guard",
+                "--request",
+                "Domain",
+                "permit_flag",
+                pin.as_str(),
+                "0",
+                "0",
+            ][..],
+        ] {
+            let error = run(args, &mixed).unwrap_err().response();
+            assert_eq!(error["outcome"], "unsupported");
+            assert_eq!(error["code"], "unsupported_projection");
+        }
+    }
+}
+
+#[test]
+fn guard_result_lower_bound_and_empty_domain_are_not_successes() {
+    use Query::{Domain, Violation};
+    let (file, _) = guard_plan(GUARD);
+    let scope = Complete::guard_from_selection(file.selections().next().unwrap()).unwrap();
+    let keys: Box<[_]> = scope.selectors().collect();
+    let inspect = |raw: &[u8]| replay_inventory(&scope, &keys, raw);
+    // Domain has four sort bounds and x >= 0. Then contradicts !a.
+    // Else returns 0, contradicting both cases of the denied condition.
+    let cases = [
+        packet(&scope, 0, Domain, &[Model(&[1, 0, 1, 1])]),
+        packet(&scope, 0, Violation(Arm::Then), &[Cycle(&[F(6), F(8)])]),
+        packet(&scope, 0, Violation(Arm::Else), &[Cycle(&[F(5), F(8)]); 2]),
+    ];
+    assert_eq!(
+        inspect(&cases.concat()).unwrap(),
+        (CompleteOutcome::NoViolationInDomain, 3)
+    );
+    let mut bad = cases;
+    bad[0] = packet(&scope, 0, Domain, &[Model(&[1, 0, 1, -1])]);
+    assert_eq!(
+        check(inspect(&bad.concat()).unwrap_err(), "false_row")["row"],
+        2
+    );
+
+    let (empty, _) = guard_plan(&GUARD.replace("x >= 0", "x < x"));
+    let vacuous = Complete::guard_from_selection(empty.selections().next().unwrap()).unwrap();
+    let keys: Box<[_]> = vacuous.selectors().collect();
+    let domain = packet(&vacuous, 0, Domain, &[Cycle(&[F(4)])]);
+    assert_eq!(
+        replay_inventory(&vacuous, &keys, &domain).unwrap(),
+        (CompleteOutcome::EmptyDomain, 1)
+    );
+    check(inspect(&domain).unwrap_err(), "wrong_input_or_encoding");
+}

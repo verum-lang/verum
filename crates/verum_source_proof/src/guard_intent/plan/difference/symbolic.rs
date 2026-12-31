@@ -2,7 +2,8 @@
 //!
 //! No argument values or bounds on source integers are imposed. The receiver
 //! approves the complete typed inventory first. Every Bool input has an
-//! explicit, bijective 0/1 representation bound by that inventory. Domain
+//! explicit, bijective 0/1 representation bound by that inventory. The
+//! opt-in Bool guard projection gives its result the same encoding. Domain
 //! contains these sort constraints and requires. A violation adds one body
 //! equation, the applicable guard and the denial of one component. Sibling
 //! postconditions are never premises. Guard and complement partition all
@@ -14,8 +15,8 @@
 //! Proofs use its representability and resource limits. A failure at any
 //! layer, including an unencodable witness, is never a logical conclusion.
 use super::{
-    Atom, Conclusion, Error, List, Manifest, Op, Plan, ReplayError, Request, Result, Role, Row,
-    Serialize, Sort, Term, Text, check_plan, complement, variables, wire,
+    Atom, Conclusion, Error, List, Manifest, Op, Plan, Primitive, ReplayError, Request, Result,
+    Role, Row, Serialize, Sort, Term, Text, check_plan, complement, variables, wire,
 };
 use verum_proof::admission::MAX_BYTES;
 
@@ -74,7 +75,12 @@ impl<'a> Target<'a> {
                 component,
                 id,
             },
-            denied: clauses::denial(target.formula.postfix.as_slice(), index, id)?,
+            denied: clauses::denial(
+                target.formula.postfix.as_slice(),
+                index,
+                id,
+                plan.context.result_type,
+            )?,
         })
     }
 }
@@ -130,12 +136,23 @@ impl<'a> Symbolic<'a> {
 impl<'a> Common<'a> {
     fn prepare(approved: &'a Plan, index: u16) -> Result<Self> {
         let premises = clauses::premises(approved, index)?;
+        let formula = approved.context.result_equals.postfix.as_slice();
+        let (body, tag) = match approved.context.result_type {
+            Primitive::Int => (
+                clauses::body(formula, index)?,
+                "verum-int-symbolic-component/1",
+            ),
+            Primitive::Bool => (
+                clauses::guard(formula, index)?,
+                "verum-bool-symbolic-component/1",
+            ),
+        };
         Ok(Self {
             variables: variables(approved),
             premises,
             result: Term::Var(index),
-            body: clauses::body(approved.context.result_equals.postfix.as_slice(), index)?,
-            prefix: Manifest::start(approved, "verum-int-symbolic-component/1")?,
+            body,
+            prefix: Manifest::start(approved, tag)?,
         })
     }
     /// The verifier selects the arm inventory and its ordering.
@@ -147,8 +164,8 @@ impl<'a> Common<'a> {
         }
     }
 
-    /// Domain leaves the last (result) coordinate free. This permits even
-    /// constant comparisons without synthesizing a new constrained variable.
+    /// Domain checks only sorts and input premises. An Int result is free.
+    /// A Bool result is a bit with no equation until a violation is checked.
     fn with_request<T>(
         &self,
         target: &Target<'_>,
