@@ -1,0 +1,37 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, log, level
+// @description: Unit tests for log/level (SqliteLogLevel names, is_actionable, level_from_primary)
+
+mount core.database.sqlite.native.log.level.{
+    LlNotice, LlWarning, LlError,
+    level_name, is_actionable, level_from_primary,
+};
+
+@test
+fn test_log_level_names_actionable_and_from_primary() {
+    let l_n = LlNotice;
+    let l_w = LlWarning;
+    let l_e = LlError;
+
+    assert_eq(level_name(&l_n), "notice".clone());
+    assert_eq(level_name(&l_w), "warning".clone());
+    assert_eq(level_name(&l_e), "error".clone());
+
+    assert(!is_actionable(&l_n));
+    assert(!is_actionable(&l_w));
+    assert(is_actionable(&l_e));
+
+    let p0 = level_from_primary(0);
+    let p27 = level_from_primary(27);
+    let p28 = level_from_primary(28);
+    let p1 = level_from_primary(1);
+    let p11 = level_from_primary(11);
+
+    assert_eq(level_name(&p0), "notice".clone());
+    assert_eq(level_name(&p27), "notice".clone());
+    assert_eq(level_name(&p28), "warning".clone());
+    assert_eq(level_name(&p1), "error".clone());
+    assert_eq(level_name(&p11), "error".clone());
+}

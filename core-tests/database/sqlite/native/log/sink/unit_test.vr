@@ -1,0 +1,32 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, log, sink
+// @description: Unit tests for log/sink (new_sink, stdout_sink, error_only_sink, sink_accepts filtering)
+
+mount core.database.sqlite.native.log.level.{LlNotice, LlWarning, LlError};
+mount core.database.sqlite.native.log.sink.{
+    new_sink, sink_accepts, stdout_sink, error_only_sink,
+};
+
+@test
+fn test_log_sink_severity_filtering() {
+    let l_n = LlNotice;
+    let l_w = LlWarning;
+    let l_e = LlError;
+
+    let s_all = stdout_sink();
+    assert(sink_accepts(&s_all, &l_n));
+    assert(sink_accepts(&s_all, &l_w));
+    assert(sink_accepts(&s_all, &l_e));
+
+    let s_warn = new_sink("warn".clone(), LlWarning, 16);
+    assert(!sink_accepts(&s_warn, &l_n));
+    assert(sink_accepts(&s_warn, &l_w));
+    assert(sink_accepts(&s_warn, &l_e));
+
+    let s_err = error_only_sink();
+    assert(!sink_accepts(&s_err, &l_n));
+    assert(!sink_accepts(&s_err, &l_w));
+    assert(sink_accepts(&s_err, &l_e));
+}

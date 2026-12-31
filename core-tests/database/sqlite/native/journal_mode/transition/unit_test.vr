@@ -1,0 +1,57 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, journal_mode, transition
+// @description: Unit tests for journal_mode/transition (plan_for WAL/non-WAL transitions, step inclusion, step names)
+
+mount core.database.sqlite.native.journal_mode.mode.{
+    JmDelete, JmMemory, JmWal, JmOff,
+};
+mount core.database.sqlite.native.journal_mode.transition.{
+    TsCheckpointWal, TsAcquireExclusiveLock, TsRemoveWalFile, TsCreateWalFile,
+    TsRollbackJournalToFresh, TsRollbackJournalToMemory, TsReleaseExclusiveLock,
+    step_kind_name, plan_for, is_transition_supported,
+};
+
+@test
+fn test_journal_mode_transition_plans() {
+    let s_chk = TsCheckpointWal;
+    let s_acq = TsAcquireExclusiveLock;
+    let s_rm = TsRemoveWalFile;
+    let s_cr = TsCreateWalFile;
+    let s_fr = TsRollbackJournalToFresh;
+    let s_mem = TsRollbackJournalToMemory;
+    let s_rel = TsReleaseExclusiveLock;
+
+    assert_eq(step_kind_name(&s_chk), "checkpoint_wal".clone());
+    assert_eq(step_kind_name(&s_acq), "acquire_excl".clone());
+    assert_eq(step_kind_name(&s_rm), "remove_wal".clone());
+    assert_eq(step_kind_name(&s_cr), "create_wal".clone());
+    assert_eq(step_kind_name(&s_fr), "fresh_journal".clone());
+    assert_eq(step_kind_name(&s_mem), "memory_journal".clone());
+    assert_eq(step_kind_name(&s_rel), "release_excl".clone());
+
+    // DELETE -> WAL: acquire excl, create wal, release excl (3 steps)
+    let to_wal = plan_for(JmDelete, JmWal);
+    assert_eq(to_wal.step_count(), 3);
+    assert(to_wal.includes_step(&s_acq));
+    assert(to_wal.includes_step(&s_cr));
+    assert(to_wal.includes_step(&s_rel));
+    assert(!to_wal.includes_step(&s_chk));
+
+    // WAL -> MEMORY: acquire excl, checkpoint, remove wal, memory journal, release excl (5 steps)
+    let leave_wal = plan_for(JmWal, JmMemory);
+    assert_eq(leave_wal.step_count(), 5);
+    assert(leave_wal.includes_step(&s_chk));
+    assert(leave_wal.includes_step(&s_rm));
+    assert(leave_wal.includes_step(&s_mem));
+
+    // DELETE -> OFF: 0 steps, no exclusive lock needed
+    let to_off = plan_for(JmDelete, JmOff);
+    assert_eq(to_off.step_count(), 0);
+    assert(!to_off.includes_step(&s_acq));
+
+    let m_d = JmDelete;
+    let m_w = JmWal;
+    assert(is_transition_supported(&m_d, &m_w));
+}

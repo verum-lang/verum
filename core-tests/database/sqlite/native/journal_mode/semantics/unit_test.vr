@@ -1,0 +1,64 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, journal_mode, semantics
+// @description: Unit tests for journal_mode/semantics (behaviour predicates, CommitSpeed, recommend_for)
+
+mount core.database.sqlite.native.journal_mode.mode.{
+    JmDelete, JmTruncate, JmPersist, JmMemory, JmWal, JmOff, mode_text,
+};
+mount core.database.sqlite.native.journal_mode.semantics.{
+    has_rollback_journal, requires_wal_file, supports_concurrent_readers,
+    is_crash_safe, journal_persists_between_tx, is_memory_only,
+    speed_name, commit_speed,
+    GMaxConcurrency, GMaxSpeed, GCrashSafety, recommend_for,
+};
+
+@test
+fn test_journal_mode_semantics_predicates_and_recommendations() {
+    let m_del = JmDelete;
+    let m_tr = JmTruncate;
+    let m_per = JmPersist;
+    let m_mem = JmMemory;
+    let m_wal = JmWal;
+    let m_off = JmOff;
+
+    assert(has_rollback_journal(&m_del));
+    assert(has_rollback_journal(&m_tr));
+    assert(has_rollback_journal(&m_per));
+    assert(!has_rollback_journal(&m_wal));
+    assert(!has_rollback_journal(&m_off));
+
+    assert(requires_wal_file(&m_wal));
+    assert(!requires_wal_file(&m_del));
+    assert(supports_concurrent_readers(&m_wal));
+    assert(!supports_concurrent_readers(&m_per));
+
+    assert(is_crash_safe(&m_del));
+    assert(is_crash_safe(&m_wal));
+    assert(!is_crash_safe(&m_off));
+
+    assert(journal_persists_between_tx(&m_per));
+    assert(journal_persists_between_tx(&m_wal));
+    assert(!journal_persists_between_tx(&m_del));
+
+    assert(is_memory_only(&m_mem));
+    assert(!is_memory_only(&m_del));
+
+    let sp_del = commit_speed(&m_del);
+    let sp_tr = commit_speed(&m_tr);
+    let sp_wal = commit_speed(&m_wal);
+    assert_eq(speed_name(&sp_del), "slow".clone());
+    assert_eq(speed_name(&sp_tr), "medium".clone());
+    assert_eq(speed_name(&sp_wal), "fast".clone());
+
+    let g_conc = GMaxConcurrency;
+    let g_spd = GMaxSpeed;
+    let g_safe = GCrashSafety;
+    let r_conc = recommend_for(&g_conc);
+    let r_spd = recommend_for(&g_spd);
+    let r_safe = recommend_for(&g_safe);
+    assert_eq(mode_text(&r_conc), "wal".clone());
+    assert_eq(mode_text(&r_spd), "memory".clone());
+    assert_eq(mode_text(&r_safe), "delete".clone());
+}

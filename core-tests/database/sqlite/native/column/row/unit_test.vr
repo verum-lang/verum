@@ -1,0 +1,58 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, column, row
+// @description: Unit tests for column/row (ResultRow accessors, type_at, name_at, coerced getters, out-of-range defaults)
+
+mount core.base.{Maybe};
+mount core.collections.List;
+mount core.database.sqlite.native.column.spec.{column_spec, spec_list_empty};
+mount core.database.sqlite.native.column.value.{
+    SQLITE_INTEGER, SQLITE_TEXT, SQLITE_NULL,
+    ColumnValue, CvInt64, CvText, CvNull,
+};
+mount core.database.sqlite.native.column.row.{result_row_with, empty_row};
+
+@test
+fn test_result_row_accessors_and_bounds() {
+    let empty = empty_row();
+    assert_eq(empty.column_count(), 0);
+    assert_eq(empty.type_at(0), SQLITE_NULL);
+    assert_eq(empty.int64_at(0), 0_i64);
+    assert_eq(empty.text_at(0), "".clone());
+    assert_eq(empty.blob_at(0).len(), 0);
+    assert_eq(empty.bytes_at(0), 0);
+
+    let mut specs = spec_list_empty();
+    specs.add(column_spec("id".clone(), "INTEGER".clone(), "main".clone(), "u".clone(), "id".clone(), true));
+    specs.add(column_spec("label".clone(), "TEXT".clone(), "main".clone(), "u".clone(), "label".clone(), false));
+    specs.add(column_spec("opt".clone(), "TEXT".clone(), "main".clone(), "u".clone(), "opt".clone(), false));
+
+    let mut vals: List<ColumnValue> = List.new();
+    vals.push(CvInt64(77_i64));
+    vals.push(CvText("42".clone()));
+    vals.push(CvNull);
+
+    let row = result_row_with(specs, vals);
+    assert_eq(row.column_count(), 3);
+    assert_eq(row.name_at(0), "id".clone());
+    assert_eq(row.name_at(1), "label".clone());
+    assert_eq(row.name_at(9), "".clone());
+
+    assert_eq(row.type_at(0), SQLITE_INTEGER);
+    assert_eq(row.type_at(1), SQLITE_TEXT);
+    assert_eq(row.type_at(2), SQLITE_NULL);
+    assert_eq(row.type_at(9), SQLITE_NULL);
+
+    assert_eq(row.int64_at(0), 77_i64);
+    assert_eq(row.int64_at(1), 42_i64);
+    assert_eq(row.double_at(0), 77.0 as Float64);
+    assert_eq(row.text_at(0), "77".clone());
+    assert_eq(row.text_at(1), "42".clone());
+    assert_eq(row.bytes_at(1), 2);
+    assert_eq(row.blob_at(1).len(), 2);
+
+    assert(row.lookup_spec(0) is Maybe.Some(_));
+    assert(row.lookup_value(2) is Maybe.Some(_));
+    assert(row.lookup_value(-1) is Maybe.None);
+}

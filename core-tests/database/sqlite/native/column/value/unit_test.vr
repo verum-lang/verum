@@ -1,0 +1,54 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, column, value
+// @description: Unit tests for column/value (SQLITE_* codes, type_code, type_name, is_null, byte_size, clone_value)
+
+mount core.collections.List;
+mount core.database.sqlite.native.column.value.{
+    SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB, SQLITE_NULL,
+    CvNull, CvInt64, CvReal, CvText, CvBlob,
+    type_code, type_name, is_null, byte_size, clone_value,
+};
+
+@test
+fn test_column_value_codes_names_sizes_and_clone() {
+    let v_null = CvNull;
+    let v_int = CvInt64(42_i64);
+    let v_real = CvReal(3.5 as Float64);
+    let v_text = CvText("hello".clone());
+    let mut bs: List<Byte> = List.new();
+    bs.push(1 as Byte);
+    bs.push(2 as Byte);
+    bs.push(3 as Byte);
+    let v_blob = CvBlob(bs);
+
+    assert_eq(type_code(&v_null), SQLITE_NULL);
+    assert_eq(type_code(&v_int), SQLITE_INTEGER);
+    assert_eq(type_code(&v_real), SQLITE_FLOAT);
+    assert_eq(type_code(&v_text), SQLITE_TEXT);
+    assert_eq(type_code(&v_blob), SQLITE_BLOB);
+
+    assert_eq(type_name(&v_null), "NULL".clone());
+    assert_eq(type_name(&v_int), "INTEGER".clone());
+    assert_eq(type_name(&v_real), "REAL".clone());
+    assert_eq(type_name(&v_text), "TEXT".clone());
+    assert_eq(type_name(&v_blob), "BLOB".clone());
+
+    assert(is_null(&v_null));
+    assert(!is_null(&v_int));
+
+    assert_eq(byte_size(&v_null), 0);
+    assert_eq(byte_size(&v_int), 0);
+    assert_eq(byte_size(&v_real), 0);
+    assert_eq(byte_size(&v_text), 5);
+    assert_eq(byte_size(&v_blob), 3);
+
+    let cloned_blob = clone_value(&v_blob);
+    assert_eq(type_code(&cloned_blob), SQLITE_BLOB);
+    assert_eq(byte_size(&cloned_blob), 3);
+
+    let cloned_text = clone_value(&v_text);
+    assert_eq(type_name(&cloned_text), "TEXT".clone());
+    assert_eq(byte_size(&cloned_text), 5);
+}

@@ -1,0 +1,52 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, lockfile, transition
+// @description: Unit tests for lockfile/transition (is_valid_transition matrix, op_kind_name, plan_for op counts)
+
+mount core.database.sqlite.native.lockfile.region.{pending_region};
+mount core.database.sqlite.native.lockfile.state.{
+    LkNone, LkShared, LkReserved, LkPending, LkExclusive,
+};
+mount core.database.sqlite.native.lockfile.transition.{
+    LoAcquireExclusive, LoAcquireShared, LoRelease, LoUpgradeShared,
+    op_kind_name, is_valid_transition, plan_for,
+};
+
+@test
+fn test_lock_transition_validity_and_op_plans() {
+    let o1 = LoAcquireExclusive(pending_region());
+    let o2 = LoAcquireShared(pending_region());
+    let o3 = LoRelease(pending_region());
+    let o4 = LoUpgradeShared(pending_region());
+    assert_eq(op_kind_name(&o1), "acquire_excl".clone());
+    assert_eq(op_kind_name(&o2), "acquire_shared".clone());
+    assert_eq(op_kind_name(&o3), "release".clone());
+    assert_eq(op_kind_name(&o4), "upgrade_shared".clone());
+
+    let s_none = LkNone;
+    let s_sh = LkShared;
+    let s_res = LkReserved;
+    let s_pend = LkPending;
+    let s_excl = LkExclusive;
+
+    // NONE -> SHARED valid, NONE -> RESERVED/PENDING/EXCLUSIVE invalid
+    assert(is_valid_transition(&s_none, &s_sh));
+    assert(!is_valid_transition(&s_none, &s_res));
+    assert(!is_valid_transition(&s_none, &s_pend));
+    assert(!is_valid_transition(&s_none, &s_excl));
+
+    // EXCLUSIVE -> SHARED / NONE valid, EXCLUSIVE -> RESERVED/PENDING invalid
+    assert(is_valid_transition(&s_excl, &s_sh));
+    assert(is_valid_transition(&s_excl, &s_none));
+    assert(!is_valid_transition(&s_excl, &s_res));
+    assert(!is_valid_transition(&s_excl, &s_pend));
+
+    // Plan op counts match SQLite byte-range protocol
+    assert_eq(plan_for(LkNone, LkExclusive).op_count(), 0);
+    assert_eq(plan_for(LkNone, LkShared).op_count(), 1);
+    assert_eq(plan_for(LkShared, LkExclusive).op_count(), 2);
+    assert_eq(plan_for(LkExclusive, LkShared).op_count(), 2);
+    assert_eq(plan_for(LkExclusive, LkNone).op_count(), 3);
+    assert_eq(plan_for(LkShared, LkShared).op_count(), 0);
+}

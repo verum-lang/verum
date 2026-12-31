@@ -1,0 +1,49 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, lockfile, state
+// @description: Unit tests for lockfile/state (five-state LockState ranks, names, at_least, read/write/concurrent predicates)
+
+mount core.database.sqlite.native.lockfile.state.{
+    LkNone, LkShared, LkReserved, LkPending, LkExclusive,
+    state_name, state_rank, at_least,
+    permits_read, permits_write, permits_concurrent_readers,
+};
+
+@test
+fn test_lock_state_ranks_names_and_permissions() {
+    let s0 = LkNone;
+    let s1 = LkShared;
+    let s2 = LkReserved;
+    let s3 = LkPending;
+    let s4 = LkExclusive;
+
+    assert_eq(state_name(&s0), "NONE".clone());
+    assert_eq(state_name(&s1), "SHARED".clone());
+    assert_eq(state_name(&s2), "RESERVED".clone());
+    assert_eq(state_name(&s3), "PENDING".clone());
+    assert_eq(state_name(&s4), "EXCLUSIVE".clone());
+
+    assert_eq(state_rank(&s0), 0);
+    assert_eq(state_rank(&s1), 1);
+    assert_eq(state_rank(&s2), 2);
+    assert_eq(state_rank(&s3), 3);
+    assert_eq(state_rank(&s4), 4);
+
+    assert(at_least(&s4, &s1));
+    assert(at_least(&s2, &s2));
+    assert(!at_least(&s1, &s3));
+
+    assert(!permits_read(&s0));
+    assert(permits_read(&s1));
+    assert(permits_read(&s4));
+
+    assert(!permits_write(&s3));
+    assert(permits_write(&s4));
+
+    assert(!permits_concurrent_readers(&s0));
+    assert(permits_concurrent_readers(&s1));
+    assert(permits_concurrent_readers(&s2));
+    assert(!permits_concurrent_readers(&s3));
+    assert(!permits_concurrent_readers(&s4));
+}

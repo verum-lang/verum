@@ -1,0 +1,15 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, log, record
+// @description: Unit tests for log/record (new_record construction across primary and extended error codes)
+
+mount core.database.sqlite.native.log.record.{new_record};
+
+@test
+fn test_log_record_construction() {
+    let _r_ok = new_record(0, "startup".clone(), 100_i64, 1_i64);
+    let _r_notice = new_record(27 + 256, "recovered WAL".clone(), 200_i64, 2_i64);
+    let _r_warn = new_record(28 + 512, "automatic index".clone(), 300_i64, 3_i64);
+    let _r_err = new_record(11, "database disk image is malformed".clone(), 400_i64, 4_i64);
+}

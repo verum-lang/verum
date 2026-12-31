@@ -1,0 +1,43 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, lockfile, region
+// @description: Unit tests for lockfile/region (SQLite 1 GiB lock byte constants, region builders, end_offset, overlaps)
+
+mount core.database.sqlite.native.lockfile.region.{
+    PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST, SHARED_SIZE,
+    lock_region, pending_region, reserved_region,
+    shared_region_full, shared_region_for_byte,
+};
+
+@test
+fn test_lockfile_regions_and_overlaps() {
+    assert_eq(PENDING_BYTE, 0x40000000_i64);
+    assert_eq(RESERVED_BYTE, 0x40000001_i64);
+    assert_eq(SHARED_FIRST, 0x40000002_i64);
+    assert_eq(SHARED_SIZE, 510_i64);
+
+    let p = pending_region();
+    let r = reserved_region();
+    let s_full = shared_region_full();
+    let s_slot = shared_region_for_byte(10_i64);
+    let s_clamp_lo = shared_region_for_byte(-5_i64);
+    let s_clamp_hi = shared_region_for_byte(9999_i64);
+
+    assert_eq(p.end_offset(), RESERVED_BYTE);
+    assert_eq(r.end_offset(), SHARED_FIRST);
+    assert_eq(s_full.end_offset(), SHARED_FIRST + SHARED_SIZE);
+    assert_eq(s_clamp_lo.end_offset(), SHARED_FIRST + 1_i64);
+    assert_eq(s_clamp_hi.end_offset(), SHARED_FIRST + SHARED_SIZE);
+
+    // Adjacent regions do not overlap; shared slots overlap full shared range
+    assert(!p.overlaps(&r));
+    assert(!r.overlaps(&s_full));
+    assert(s_full.overlaps(&s_slot));
+    assert(s_full.overlaps(&s_clamp_lo));
+    assert(s_full.overlaps(&s_clamp_hi));
+    assert(!s_clamp_lo.overlaps(&s_clamp_hi));
+
+    let custom = lock_region(100_i64, 50_i64);
+    assert_eq(custom.end_offset(), 150_i64);
+}

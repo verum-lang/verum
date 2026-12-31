@@ -1,0 +1,37 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, complete, scanner
+// @description: Unit tests for complete/scanner (scan_byte and scan_text across quotes, comments, and triggers)
+
+mount core.collections.List;
+mount core.database.sqlite.native.complete.state.{new_state};
+mount core.database.sqlite.native.complete.scanner.{scan_byte, scan_text};
+
+fn to_u8_list(s: &Text) -> List<u8> {
+    let bs = s.as_bytes();
+    let mut out: List<u8> = List.new();
+    let mut i: Int = 0;
+    while i < bs.len() {
+        out.push(bs[i] as u8);
+        i = i + 1;
+    }
+    out
+}
+
+@test
+fn test_scanner_scan_byte_and_scan_text() {
+    let sql1 = "SELECT 'a;b', \"c;d\", [e;f], `g;h` /* ; */ -- ;\n;".clone();
+    let b1 = to_u8_list(&sql1);
+    let mut st1 = new_state();
+    scan_text(&mut st1, &b1);
+
+    let sql2 = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;".clone();
+    let b2 = to_u8_list(&sql2);
+    let mut st2 = new_state();
+    let mut i: Int = 0;
+    while i < b2.len() {
+        scan_byte(&mut st2, &b2, i);
+        i = i + 1;
+    }
+}

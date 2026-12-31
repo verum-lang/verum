@@ -1,0 +1,44 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, log, engine
+// @description: Unit tests for log/engine (LogEngine sink install, severity filtering, bounded ring eviction, dropped_count)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.log.level.{LlWarning};
+mount core.database.sqlite.native.log.sink.{new_sink};
+mount core.database.sqlite.native.log.engine.{new_engine};
+
+@test
+fn test_log_engine_drop_filter_and_ring_eviction() {
+    let mut eng = new_engine();
+    assert_eq(eng.ring_len(), 0);
+    assert_eq(eng.dropped_count(), 0_i64);
+
+    // No sink installed -> dropped
+    assert(!eng.log(1, "no sink".clone(), 10_i64));
+    assert_eq(eng.dropped_count(), 1_i64);
+    assert_eq(eng.ring_len(), 0);
+
+    // Install warning-and-above sink with ring capacity 2
+    eng.install_sink(Maybe.Some(new_sink("ring2".clone(), LlWarning, 2)));
+
+    // Extended notice (256 + 27 = 283) rejected by LlWarning sink
+    assert(!eng.log(283, "wal notice".clone(), 20_i64));
+    assert_eq(eng.dropped_count(), 2_i64);
+    assert_eq(eng.ring_len(), 0);
+
+    // Warning (28) and errors (1, 11) accepted; ring caps at 2
+    assert(eng.log(28, "auto index".clone(), 30_i64));
+    assert_eq(eng.ring_len(), 1);
+    assert(eng.log(1, "err 1".clone(), 40_i64));
+    assert_eq(eng.ring_len(), 2);
+    assert(eng.log(11, "err 2".clone(), 50_i64));
+    assert_eq(eng.ring_len(), 2);
+    assert_eq(eng.dropped_count(), 2_i64);
+
+    // Removing sink resumes drops
+    eng.install_sink(Maybe.None);
+    assert(!eng.log(1, "after uninstall".clone(), 60_i64));
+    assert_eq(eng.dropped_count(), 3_i64);
+}

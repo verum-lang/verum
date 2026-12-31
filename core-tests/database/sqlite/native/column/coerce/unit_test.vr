@@ -1,0 +1,63 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, column, coerce
+// @description: Unit tests for column/coerce (to_int64, to_double, to_text, to_blob across all storage classes)
+
+mount core.collections.List;
+mount core.database.sqlite.native.column.value.{
+    CvNull, CvInt64, CvReal, CvText, CvBlob,
+};
+mount core.database.sqlite.native.column.coerce.{
+    to_int64, to_double, to_text, to_blob,
+};
+
+@test
+fn test_column_coerce_int64_and_double() {
+    let v_null = CvNull;
+    let v_int = CvInt64(-17_i64);
+    let v_real = CvReal(12.75 as Float64);
+    let v_tnum = CvText("-456abc".clone());
+    let v_tfloat = CvText("3.25".clone());
+    let mut b2: List<Byte> = List.new();
+    b2.push(0x01 as Byte);
+    b2.push(0x02 as Byte);
+    let v_blob = CvBlob(b2);
+
+    assert_eq(to_int64(&v_null), 0_i64);
+    assert_eq(to_int64(&v_int), -17_i64);
+    assert_eq(to_int64(&v_real), 12_i64);
+    assert_eq(to_int64(&v_tnum), -456_i64);
+    assert_eq(to_int64(&v_blob), 258_i64);
+
+    assert_eq(to_double(&v_null), 0.0 as Float64);
+    assert_eq(to_double(&v_int), -17.0 as Float64);
+    assert_eq(to_double(&v_real), 12.75 as Float64);
+    assert_eq(to_double(&v_tfloat), 3.25 as Float64);
+    assert_eq(to_double(&v_blob), 0.0 as Float64);
+}
+
+@test
+fn test_column_coerce_text_and_blob() {
+    let v_null = CvNull;
+    let v_int = CvInt64(99_i64);
+    let v_text = CvText("hi".clone());
+    let mut raw: List<Byte> = List.new();
+    raw.push(65 as Byte);
+    raw.push(66 as Byte);
+    let v_blob = CvBlob(raw);
+
+    assert_eq(to_text(&v_null), "".clone());
+    assert_eq(to_text(&v_int), "99".clone());
+    assert_eq(to_text(&v_text), "hi".clone());
+    assert_eq(to_text(&v_blob), "AB".clone());
+
+    assert_eq(to_blob(&v_null).len(), 0);
+    let bt = to_blob(&v_text);
+    assert_eq(bt.len(), 2);
+    assert_eq(bt[0], 104 as Byte);
+    let bi = to_blob(&v_int);
+    assert_eq(bi.len(), 2);
+    assert_eq(bi[0], 57 as Byte);
+    assert_eq(to_blob(&v_blob).len(), 2);
+}

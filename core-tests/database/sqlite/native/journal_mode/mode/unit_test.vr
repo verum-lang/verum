@@ -1,0 +1,44 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, journal_mode, mode
+// @description: Unit tests for journal_mode/mode (JournalMode spellings, case-insensitive parse_mode, default_mode)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.journal_mode.mode.{
+    JmDelete, JmTruncate, JmPersist, JmMemory, JmWal, JmOff,
+    mode_text, parse_mode, default_mode,
+};
+
+@test
+fn test_journal_mode_text_parse_and_default() {
+    let m_del = JmDelete;
+    let m_tr = JmTruncate;
+    let m_per = JmPersist;
+    let m_mem = JmMemory;
+    let m_wal = JmWal;
+    let m_off = JmOff;
+
+    assert_eq(mode_text(&m_del), "delete".clone());
+    assert_eq(mode_text(&m_tr), "truncate".clone());
+    assert_eq(mode_text(&m_per), "persist".clone());
+    assert_eq(mode_text(&m_mem), "memory".clone());
+    assert_eq(mode_text(&m_wal), "wal".clone());
+    assert_eq(mode_text(&m_off), "off".clone());
+
+    let def = default_mode();
+    assert_eq(mode_text(&def), "delete".clone());
+
+    let s_wal = "WAL".clone();
+    let s_tr = "TrUnCaTe".clone();
+    let s_bad = "journal2".clone();
+    match parse_mode(&s_wal) {
+        Maybe.Some(m) => assert_eq(mode_text(&m), "wal".clone()),
+        Maybe.None    => assert(false),
+    }
+    match parse_mode(&s_tr) {
+        Maybe.Some(m) => assert_eq(mode_text(&m), "truncate".clone()),
+        Maybe.None    => assert(false),
+    }
+    assert(parse_mode(&s_bad) is Maybe.None);
+}

@@ -1,0 +1,41 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, complete, state
+// @description: Unit tests for complete/state (ScanMode names, in_quote_or_comment, new_state, reset_token_flags)
+
+mount core.database.sqlite.native.complete.state.{
+    SmNormal, SmSingleQuote, SmDoubleQuote, SmBracketIdent,
+    SmBacktickIdent, SmLineComment, SmBlockComment,
+    mode_name, in_quote_or_comment, new_state, reset_token_flags,
+};
+
+@test
+fn test_scan_mode_names_and_state_lifecycle() {
+    let m0 = SmNormal;
+    let m1 = SmSingleQuote;
+    let m2 = SmDoubleQuote;
+    let m3 = SmBracketIdent;
+    let m4 = SmBacktickIdent;
+    let m5 = SmLineComment;
+    let m6 = SmBlockComment;
+
+    assert_eq(mode_name(&m0), "normal".clone());
+    assert_eq(mode_name(&m1), "single-quote".clone());
+    assert_eq(mode_name(&m2), "double-quote".clone());
+    assert_eq(mode_name(&m3), "bracket".clone());
+    assert_eq(mode_name(&m4), "backtick".clone());
+    assert_eq(mode_name(&m5), "line-comment".clone());
+    assert_eq(mode_name(&m6), "block-comment".clone());
+
+    assert(!in_quote_or_comment(&m0));
+    assert(in_quote_or_comment(&m1));
+    assert(in_quote_or_comment(&m2));
+    assert(in_quote_or_comment(&m3));
+    assert(in_quote_or_comment(&m4));
+    assert(in_quote_or_comment(&m5));
+    assert(in_quote_or_comment(&m6));
+
+    let mut st = new_state();
+    reset_token_flags(&mut st);
+}

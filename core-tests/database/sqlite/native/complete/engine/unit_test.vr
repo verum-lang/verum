@@ -1,0 +1,45 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, complete, engine
+// @description: Unit tests for complete/engine (sqlite3_complete_bytes for SQL statements, quotes, comments, and triggers)
+
+mount core.collections.List;
+mount core.database.sqlite.native.complete.engine.{sqlite3_complete_bytes};
+
+fn to_u8_list(s: &Text) -> List<u8> {
+    let bs = s.as_bytes();
+    let mut out: List<u8> = List.new();
+    let mut i: Int = 0;
+    while i < bs.len() {
+        out.push(bs[i] as u8);
+        i = i + 1;
+    }
+    out
+}
+
+@test
+fn test_sqlite3_complete_bytes_basic_and_quoted() {
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"   \n\t ".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 1".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 1;".clone())), 1);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 1;  \n".clone())), 1);
+
+    // Semicolon inside string or comment does NOT complete the statement
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 'a;'".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 1 -- ;".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT /* ; */ 1".clone())), 0);
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&"SELECT 'a;';".clone())), 1);
+}
+
+@test
+fn test_sqlite3_complete_bytes_create_trigger_depth() {
+    // Inner semicolon inside CREATE TRIGGER ... BEGIN ... does not complete
+    let partial_tr = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1);".clone();
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&partial_tr)), 0);
+
+    // Complete after END;
+    let full_tr = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1); END;".clone();
+    assert_eq(sqlite3_complete_bytes(&to_u8_list(&full_tr)), 1);
+}
