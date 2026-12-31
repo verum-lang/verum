@@ -13,6 +13,7 @@ use verum_proof::{
 };
 
 mod prefix;
+pub mod symbolic;
 pub use prefix::{ComponentState, Outcome, PrefixReport};
 
 /// The logical domain is unbounded. The transport and cycle checker have
@@ -75,16 +76,21 @@ impl io::Write for Manifest {
 
 impl Manifest {
     fn prefix(plan: &Plan, arguments: &[i64]) -> Result<Self> {
+        let mut prefix = Self::start(plan, "verum-int-plan-signed-projection/1")?;
+        prefix.element(arguments)?;
+        Ok(prefix)
+    }
+
+    fn start(plan: &Plan, tag: &str) -> Result<Self> {
         static CHECKER: OnceLock<[u8; 32]> = OnceLock::new();
         let checker = CHECKER.get_or_init(|| *branch::checker_identity().as_bytes());
         let mut prefix = Self(Sha256::new());
         prefix.0.update(b"[");
-        prefix.element("verum-int-plan-signed-projection/1")?;
+        prefix.element(tag)?;
         prefix.element(branch::PROFILE)?;
         prefix.element(ARITHMETIC)?;
         prefix.element(checker)?;
         prefix.element(plan)?;
-        prefix.element(arguments)?;
         Ok(prefix)
     }
 
@@ -94,7 +100,7 @@ impl Manifest {
         Ok(())
     }
 
-    fn finish(&self, query: Query<'_>) -> Result<[u8; 32]> {
+    fn finish(&self, query: impl Serialize) -> Result<[u8; 32]> {
         let mut manifest = self.clone();
         serde_json::to_writer(&mut manifest, &query).map_err(|_| Error::Unsupported)?;
         manifest.0.update(b"]");
@@ -123,6 +129,26 @@ fn comparison(cmp: IntOp, x: Term, y: Term) -> Result<Atom> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Selection {
+    Direct(Term),
+    Select { guard: Atom, yes: Term, no: Term },
+}
+
+// Both projections admit exactly the same pure expression fragment. Decode
+// both arms unconditionally, before either a point choice or a proof query.
+fn selection(formula: &Formula, result: u16) -> Result<Selection> {
+    match formula.postfix.as_slice() {
+        [rhs] => Ok(Selection::Direct(term(*rhs, result)?)),
+        [a, b, Op::Integer(cmp), yes, no, Op::Integer(IntOp::Select)] => Ok(Selection::Select {
+            guard: comparison(*cmp, term(*a, result)?, term(*b, result)?)?,
+            yes: term(*yes, result)?,
+            no: term(*no, result)?,
+        }),
+        _ => Err(Error::Unsupported),
+    }
+}
+
 struct Body {
     equation: Atom,
     condition: Maybe<Atom>,
@@ -141,11 +167,9 @@ fn select_body(formula: &Formula, result: u16, arguments: &[i64]) -> Result<Body
             .ok_or(Error::Unsupported),
         _ => Err(Error::Unsupported),
     };
-    let (rhs, condition) = match formula.postfix.as_slice() {
-        [rhs] => (term(*rhs, result)?, None),
-        [a, b, Op::Integer(cmp), yes, no, Op::Integer(IntOp::Select)] => {
-            let guard = comparison(*cmp, term(*a, result)?, term(*b, result)?)?;
-            let (yes, no) = (term(*yes, result)?, term(*no, result)?);
+    let (rhs, condition) = match selection(formula, result)? {
+        Selection::Direct(value) => (value, None),
+        Selection::Select { guard, yes, no } => {
             let holds = match guard {
                 Atom::Eq(x, y) => value(x)? == value(y)?,
                 Atom::Ne(x, y) => value(x)? != value(y)?,
@@ -158,7 +182,6 @@ fn select_body(formula: &Formula, result: u16, arguments: &[i64]) -> Result<Body
                 (no, Some(complement(guard)))
             }
         }
-        _ => return Err(Error::Unsupported),
     };
     Ok(Body {
         equation: Atom::Eq(Term::Var(result), rhs),
@@ -226,6 +249,58 @@ impl Component<'_> {
     }
 }
 
+fn check_plan(source: &str, approved: &Plan, reported: &Plan) -> Result<u16> {
+    approved.check_inventory(source, reported)?;
+    let context = &approved.context;
+    if approved.schema != "verum-int-plan/2"
+        || context.result_type != Primitive::Int
+        || context.arithmetic != "source_int_unresolved"
+        || context
+            .parameters
+            .iter()
+            .any(|(_, ty)| *ty != Primitive::Int)
+    {
+        return Err(Error::Unsupported);
+    }
+    u16::try_from(context.parameters.len()).map_err(|_| Error::Limit)
+}
+
+fn variables(plan: &Plan) -> List<(&str, Sort)> {
+    plan.context
+        .parameters
+        .iter()
+        .map(|(name, _)| (name.as_str(), Sort::Int))
+        .chain(std::iter::once(("result", Sort::Int)))
+        .collect()
+}
+
+fn append_requires(approved: &Plan, index: u16, fixed: &mut List<(Text, Atom)>) -> Result<()> {
+    let context = &approved.context;
+    for (i, f) in context.requires.iter().enumerate() {
+        let id = &approved.input_domain.premise_ids[i];
+        for (j, a) in comparisons(f, index, Op::And)?.into_iter().enumerate() {
+            fixed.push((format!("requires:{id}:{j}").into(), a));
+        }
+    }
+    Ok(())
+}
+
+fn deny(id: &str, atoms: &[Atom]) -> List<(Text, Atom)> {
+    atoms
+        .iter()
+        .enumerate()
+        .map(|(i, &atom)| (format!("deny:{id}:{i}").into(), complement(atom)))
+        .collect()
+}
+
+fn fixed_rows(items: &[(Text, Atom)]) -> impl Iterator<Item = Row<'_>> {
+    items.iter().map(|(label, atom)| Row {
+        label: label.as_str(),
+        role: Role::Fixed,
+        any: std::slice::from_ref(atom),
+    })
+}
+
 /// Immutable receiver-side projection of one approved inventory at one set
 /// of arguments. Bind again for a different report, domain or argument tuple.
 /// Binding alone neither authorizes a query nor establishes a conclusion.
@@ -248,39 +323,20 @@ impl<'a> BoundPlan<'a> {
         reported: &Plan,
         arguments: &[i64],
     ) -> Result<Self> {
-        approved.check_inventory(source, reported)?;
+        let index = check_plan(source, approved, reported)?;
         let context = &approved.context;
-        if approved.schema != "verum-int-plan/2"
-            || context.result_type != Primitive::Int
-            || context.arithmetic != "source_int_unresolved"
-            || context
-                .parameters
-                .iter()
-                .any(|(_, ty)| *ty != Primitive::Int)
-        {
-            return Err(Error::Unsupported);
-        }
         if context.parameters.len() != arguments.len() {
             return Err(Error::WrongType);
         }
-        let index = u16::try_from(arguments.len()).map_err(|_| Error::Limit)?;
         let result = Term::Var(index);
-        let mut variables = List::new();
         let mut fixed = List::new();
-        for (i, ((name, _), &value)) in context.parameters.iter().zip(arguments).enumerate() {
-            variables.push((name.as_str(), Sort::Int));
+        for (i, &value) in arguments.iter().enumerate() {
             fixed.push((
                 format!("param:{i}").into(),
                 Atom::Eq(Term::Var(i as u16), Term::Int(value)),
             ));
         }
-        variables.push(("result", Sort::Int));
-        for (i, f) in context.requires.iter().enumerate() {
-            let id = &approved.input_domain.premise_ids[i];
-            for (j, a) in comparisons(f, index, Op::And)?.into_iter().enumerate() {
-                fixed.push((format!("requires:{id}:{j}").into(), a));
-            }
-        }
+        append_requires(approved, index, &mut fixed)?;
         let slots = approved
             .ensures
             .iter()
@@ -299,7 +355,7 @@ impl<'a> BoundPlan<'a> {
         Ok(Self {
             plan: approved,
             arguments: arguments.iter().copied().collect(),
-            variables,
+            variables: variables(approved),
             fixed,
             slots,
             result,
@@ -330,16 +386,8 @@ impl<'a> BoundPlan<'a> {
         receive: impl FnOnce(Request<'_>) -> R,
     ) -> Result<R> {
         let extra;
-        let mut negated = List::new();
-        let mut rows: List<_> = self
-            .fixed
-            .iter()
-            .map(|(label, atom)| Row {
-                label: label.as_str(),
-                role: Role::Fixed,
-                any: std::slice::from_ref(atom),
-            })
-            .collect();
+        let negated;
+        let mut rows: List<_> = fixed_rows(self.fixed.as_slice()).collect();
         match query {
             Query::Domain => {}
             Query::Contract {
@@ -391,14 +439,8 @@ impl<'a> BoundPlan<'a> {
                         any: std::slice::from_ref(condition),
                     });
                 }
-                for (i, &atom) in target.atoms()?.iter().enumerate() {
-                    negated.push((format!("deny:{}:{i}", target.id), complement(atom)));
-                }
-                rows.extend(negated.iter().map(|(label, atom)| Row {
-                    label: label.as_str(),
-                    role: Role::Fixed,
-                    any: std::slice::from_ref(atom),
-                }));
+                negated = deny(target.id, target.atoms()?);
+                rows.extend(fixed_rows(negated.as_slice()));
             }
         }
         Ok(receive(Request {

@@ -28,6 +28,8 @@ mod early;
 mod physical;
 #[path = "difference_plan/select.rs"]
 mod select;
+#[path = "difference_plan/symbolic.rs"]
+mod symbolic;
 
 const SOURCE: &str = r#"@verify(formal)
 fn cap(ttl: Int, remaining: Int) -> Int
