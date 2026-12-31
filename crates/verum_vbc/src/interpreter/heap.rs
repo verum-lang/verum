@@ -1589,23 +1589,46 @@ impl Heap {
         element_type: TypeId,
         length: usize,
     ) -> InterpreterResult<Object> {
-        self.alloc_array_with_init(element_type, length, |_| {})
+        self.alloc_array_prefix(element_type, length, 0, Value::from_bits(0))
     }
 
+    /// Fill the live prefix once and clear spare slots, including on page
+    /// reuse. The general byte initializer still receives zeroed storage.
+    #[inline]
     #[cfg_attr(feature = "heap_census", track_caller)]
-    fn alloc_array_with_init(
+    fn alloc_array_prefix(
         &mut self,
         element_type: TypeId,
         length: usize,
-        init: impl FnOnce(&mut [u8]),
+        prefix: usize,
+        value: Value,
     ) -> InterpreterResult<Object> {
+        if prefix > length {
+            return Err(InterpreterError::InvalidOperand {
+                message: "array prefix exceeds capacity".into(),
+            });
+        }
         let size = length.checked_mul(std::mem::size_of::<Value>()).ok_or(
             InterpreterError::AllocationTooLarge {
                 requested: usize::MAX,
                 max_allowed: MAX_ALLOCATION_SIZE,
             },
         )?;
-        let mut object = self.alloc_with_init(element_type, size, init)?;
+        // Only +0.0 has an all-zero representation. Preserve -0.0 and
+        // tagged integers bit for bit, including when the prefix is full.
+        let filled = if value.to_bits() == 0 { 0 } else { prefix };
+        // SAFETY: the fresh Value-aligned payload has exactly `length`
+        // slots. Value is a transparent u64. These disjoint writes cover
+        // every byte before publication, without reading the old contents.
+        let mut object = unsafe {
+            self.alloc_initialized(element_type, size, false, |data| {
+                let slots = data.cast::<Value>();
+                for index in 0..filled {
+                    slots.add(index).write(value);
+                }
+                slots.add(filled).write_bytes(0, length - filled);
+            })
+        }?;
         if matches!(element_type, TypeId::UNIT | TypeId::BYTE_LIST) {
             // Both tags also occur on untyped bytes. Only a producer of
             // Value slots can issue this receipt, never the bytes themselves.

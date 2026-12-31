@@ -54,6 +54,81 @@ fn failed_initial_backing_reservation_restores_generation_before_an_ordinary_pus
 }
 
 #[test]
+fn counted_reuse_reinitializes_exact_bits_and_revokes_the_previous_generation() {
+    use super::super::ObjectFlags;
+    use super::OBJECT_HEADER_SIZE;
+
+    let mut heap = Heap::new();
+    let mut retired = None;
+    let bytes = |n| OBJECT_HEADER_SIZE + n * size_of::<Value>();
+    for (round, (len, seed)) in [
+        (8, Value::from_i64(-17)),
+        (5, Value::from_f64(-0.0)),
+        (7, Value::from_f64(0.0)),
+        (6, Value::from_i64(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let next = heap.generation;
+        let (backing, cap) = heap.counted_growth(2, len, seed, None).unwrap();
+        assert_eq!(cap, 8);
+        assert_eq!(backing.generation(), next + 2);
+        assert!(backing.header().flags.contains(ObjectFlags::HAS_REFS));
+        if let Some((ptr, generation, epoch)) = retired {
+            assert_eq!(backing.data_ptr(), ptr);
+            assert!(
+                heap.resolve_live_ref_owner(ptr, generation, epoch)
+                    .is_none()
+            );
+        }
+        assert!(
+            heap.resolve_live_ref_owner(backing.data_ptr(), backing.generation(), backing.epoch())
+                .is_some()
+        );
+        let slots = backing.data_slice().chunks_exact(size_of::<Value>());
+        assert_eq!(slots.len(), cap);
+        for (index, slot) in slots.enumerate() {
+            let expected = if index < len { seed.to_bits() } else { 0 };
+            assert_eq!(slot, expected.to_ne_bytes());
+        }
+        let turns = round as u64 + 1;
+        let stats = heap.stats();
+        assert_eq!(stats.total_allocs, 3 * turns);
+        assert_eq!(stats.total_frees, 3 * turns - 1);
+        assert_eq!(stats.elided_allocs, 2 * turns);
+        assert_eq!(
+            stats.total_bytes,
+            turns * (bytes(2) + bytes(4) + bytes(8)) as u64
+        );
+        assert_eq!(stats.peak_bytes, bytes(4) + bytes(8));
+        retired = Some((backing.data_ptr(), backing.generation(), backing.epoch()));
+        // SAFETY: no guest has seen the backing. The saved address is
+        // only used to query the directory, never dereferenced.
+        unsafe { heap.free(backing) };
+        assert_eq!(heap.allocated(), 0);
+    }
+
+    // The ordinary allocation path must not expose the previous seed.
+    let cleared = heap.alloc_array(TypeId::UNIT, 8).unwrap();
+    assert_eq!(cleared.data_ptr(), retired.unwrap().0);
+    assert!(cleared.data_slice().iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn oversized_fill_prefix_is_rejected_before_reservation() {
+    let mut heap = Heap::new();
+    let first = heap.generation;
+    assert!(
+        heap.alloc_array_prefix(TypeId::UNIT, 1, 2, Value::from_f64(0.0))
+            .is_err()
+    );
+    assert_eq!(heap.generation, first);
+    assert_eq!(heap.stats().total_allocs, 0);
+    assert_eq!(heap.object_count(), 0);
+}
+
+#[test]
 fn reservation_rejects_invalid_header_layouts_before_creating_storage() {
     use super::{Layout, MIN_ALIGNMENT, OBJECT_HEADER_SIZE};
 
