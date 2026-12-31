@@ -53,6 +53,129 @@ fn metadata() -> CoreMetadata {
     metadata
 }
 
+mod prelude_registrations {
+    use super::{
+        Arc, CoreMetadataIndex, KEY, TypeChecker, TypeError, encode_metadata_v2, metadata,
+    };
+    use crate::infer::source_type_registration::SourceTypeRegistration;
+    use verum_modules::ModuleRegistry;
+
+    #[test]
+    fn forks_share_completed_registrations_but_publish_local_additions_separately() {
+        let mut data = metadata();
+        let mut second = data.types.get(&KEY.into()).unwrap().clone();
+        second.name = "Envelope".into();
+        second.source_declaration.as_mut().unwrap().name.name = second.name.clone();
+        data.types.insert("demo.units.Envelope".into(), second);
+        let bytes = encode_metadata_v2(&data).unwrap();
+        let index = Arc::new(CoreMetadataIndex::open_owned(bytes.into()).unwrap());
+        let mut checker = TypeChecker::new_with_core_index(index.clone());
+        checker.register_primitives();
+        let (_, first) = checker
+            .load_metadata_source_type(index.type_for_replay(KEY).unwrap())
+            .unwrap();
+        let seed = checker.source_type_registration.capture_seed(None).unwrap();
+        checker.source_type_registration = SourceTypeRegistration::from_seed(&seed);
+        let sibling = SourceTypeRegistration::from_seed(&seed);
+        let shared = sibling.completed_source(&first).unwrap();
+        drop(seed);
+        let unchanged = checker.source_type_registration.capture_seed(None).unwrap();
+        let again = SourceTypeRegistration::from_seed(&unchanged);
+        assert!(std::ptr::eq(
+            shared,
+            again.completed_source(&first).unwrap()
+        ));
+
+        let (_, local) = checker
+            .load_metadata_source_type(index.type_for_replay("demo.units.Envelope").unwrap())
+            .unwrap();
+        // Handle identity also detects a whole-map copy on the first local write.
+        assert!(std::ptr::eq(
+            shared,
+            checker
+                .source_type_registration
+                .completed_source(&first)
+                .unwrap()
+        ));
+        assert!(checker.source_type_registration.is_completed(&local));
+        assert!(!sibling.is_completed(&local));
+        let next = checker.source_type_registration.capture_seed(None).unwrap();
+        let fork = SourceTypeRegistration::from_seed(&next);
+        assert!(fork.is_completed(&first));
+        assert!(fork.is_completed(&local));
+        assert_eq!(index.loaded_shard_count(), 1);
+        assert!(checker.take_deferred_errors().is_empty());
+    }
+
+    #[test]
+    fn capture_requires_an_unobserved_frozen_target_on_the_checker_backing() {
+        let mut registry = ModuleRegistry::new();
+        let (mut observed, _) = registry.observe_snapshot();
+        observed.freeze();
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.set_module_registry_direct(observed.clone());
+        let mut other = ModuleRegistry::new();
+        other.freeze();
+        for invalid in [&registry, &observed, &other] {
+            assert!(
+                checker
+                    .capture_prelude_seed(invalid, Default::default())
+                    .is_none()
+            );
+        }
+        // An active recorder on the checker is expected during source admission.
+        registry.freeze();
+        assert!(
+            checker
+                .capture_prelude_seed(&registry, Default::default())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn refreezing_inherited_registrations_replaces_and_rechecks_the_receipt() {
+        let data = metadata();
+        let descriptor = data.types.get(&KEY.into()).unwrap();
+        let mut registry = ModuleRegistry::new();
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_module_registry_direct(registry.clone());
+        let (_, key) = checker.load_metadata_source_type(descriptor).unwrap();
+        let initial = checker.source_type_registration.capture_seed(None).unwrap();
+        checker.source_type_registration = SourceTypeRegistration::from_seed(&initial);
+
+        // Freeze the very same backing. Subsequent reuse now requires that identity.
+        registry.freeze();
+        checker.set_module_registry_direct(registry.clone());
+        let seed = checker
+            .capture_prelude_seed(&registry, Default::default())
+            .unwrap();
+        let mut fork = TypeChecker::fork_from_prelude_seed(&seed);
+        assert!(fork.source_type_registration.is_completed(&key));
+        fork.set_module_registry_direct(registry.clone());
+        fork.load_metadata_source_type(descriptor).unwrap();
+        assert!(
+            fork.capture_prelude_seed(&registry, Default::default())
+                .is_some()
+        );
+
+        let mut other = ModuleRegistry::new();
+        other.freeze();
+        fork.set_module_registry_direct(other.clone());
+        // Current backing matches the target now. The inherited receipt
+        // still belongs to the previous frozen snapshot and must reject it.
+        assert!(
+            fork.capture_prelude_seed(&other, Default::default())
+                .is_none()
+        );
+        assert!(matches!(
+            fork.load_metadata_source_type(descriptor),
+            Err(TypeError::SourceRegistration { message, .. })
+                if message.contains("frozen module registry snapshot was replaced")
+        ));
+    }
+}
+
 #[test]
 fn replay_provenance_stays_with_one_live_index() {
     let metadata = metadata();

@@ -412,10 +412,21 @@ impl TypeChecker {
         }
         // Only the frozen source library can share a single receipt. A live
         // project registry retains each declaration's observed dependencies.
-        let frozen_deps = self.core_metadata.is_none().then(|| {
+        let frozen_deps = if self.core_metadata.is_none() {
+            // Only an unobserved frozen snapshot issues an exact backing
+            // receipt. The checker itself may still be observing that backing.
+            if !registry.is_frozen() || registry.has_observations() {
+                return None;
+            }
             let (_, obs) = registry.observe_snapshot();
-            Shared::new(obs.finish())
-        });
+            let receipt = Shared::new(obs.finish());
+            if !receipt.unchanged(&self.module_registry.read()) {
+                return None;
+            }
+            Some((registry, receipt))
+        } else {
+            None
+        };
         let source_type_registration = self.source_type_registration.capture_seed(frozen_deps)?;
         Some(std::sync::Arc::new(PreludeSeed {
             registry_generation: registry.generation(),

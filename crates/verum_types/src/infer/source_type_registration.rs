@@ -288,6 +288,9 @@ pub(crate) struct SourceTypeRegistration {
     /// Memoized lexical source type lookups for the active immutable registry
     /// snapshot (bypassed whenever read observations or inline modules are active).
     pub(super) declaring_type_cache: std::cell::RefCell<DeclaringTypeCache>,
+    // Forks share the accepted prelude. A successful local transaction
+    // publishes only its own entries, even on the first write after a fork.
+    inherited: Option<Shared<Map<Text, AcceptedSourceType>>>,
     completed: Map<Text, AcceptedSourceType>,
     /// Explicit type imports retain the lexical owner and exact source selected
     /// by the visibility check. A second distinct target invalidates the binding.
@@ -323,7 +326,7 @@ struct AcceptedSourceType {
 /// Immutable snapshot of `SourceTypeRegistration` tables populated by the
 /// implicit prelude (`core.prelude.*`) for fast per-file forking (M2C-4 / T5591).
 pub(crate) struct SourceTypeRegistrationSeed {
-    completed: Map<Text, AcceptedSourceType>,
+    completed: Shared<Map<Text, AcceptedSourceType>>,
     structural_methods: Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
     headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
     method_publications: Map<(Text, verum_ast::Span), List<(Text, Text)>>,
@@ -333,7 +336,7 @@ pub(crate) struct SourceTypeRegistrationSeed {
 impl SourceTypeRegistration {
     pub(crate) fn capture_seed(
         &self,
-        frozen_deps: Option<Shared<ModuleDependencies>>,
+        frozen_deps: Option<(&verum_modules::ModuleRegistry, Shared<ModuleDependencies>)>,
     ) -> Option<SourceTypeRegistrationSeed> {
         if self.depth != 0
             || !self.pending.is_empty()
@@ -344,20 +347,41 @@ impl SourceTypeRegistration {
         {
             return None;
         }
-        let completed = self
-            .completed
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    AcceptedSourceType {
-                        declaration: v.declaration.clone(),
-                        lexical_source: v.lexical_source.clone(),
-                        dependencies: frozen_deps.as_ref().unwrap_or(&v.dependencies).clone(),
-                    },
-                )
-            })
-            .collect();
+        // A new seed is flat, including when captured from an existing fork.
+        // An explicitly frozen registry must replace every inherited receipt.
+        let completed = if let Some(base) = &self.inherited
+            && self.completed.is_empty()
+            && frozen_deps.is_none()
+        {
+            base.clone()
+        } else {
+            let inherited = self
+                .inherited
+                .iter()
+                .flat_map(|base| base.iter())
+                .filter(|(key, _)| !self.completed.contains_key(key));
+            let entries = inherited
+                .chain(self.completed.iter())
+                .map(|(key, accepted)| {
+                    // A checker can be rebound after registration. Validate
+                    // each old receipt before replacing it with the new one.
+                    let dependencies = if let Some((registry, receipt)) = &frozen_deps {
+                        if !accepted.dependencies.unchanged(registry) {
+                            return None;
+                        }
+                        receipt.clone()
+                    } else {
+                        accepted.dependencies.clone()
+                    };
+                    let entry = AcceptedSourceType {
+                        declaration: accepted.declaration.clone(),
+                        lexical_source: accepted.lexical_source.clone(),
+                        dependencies,
+                    };
+                    Some((key.clone(), entry))
+                });
+            Shared::new(entries.collect::<Option<_>>()?)
+        };
         Some(SourceTypeRegistrationSeed {
             completed,
             structural_methods: self.structural_methods.clone(),
@@ -369,7 +393,7 @@ impl SourceTypeRegistration {
 
     pub(crate) fn from_seed(seed: &SourceTypeRegistrationSeed) -> Self {
         Self {
-            completed: seed.completed.clone(),
+            inherited: (!seed.completed.is_empty()).then(|| seed.completed.clone()),
             structural_methods: seed.structural_methods.clone(),
             headers: seed.headers.clone(),
             method_publications: seed.method_publications.clone(),
@@ -395,6 +419,12 @@ impl SourceTypeRegistration {
             )
     }
 
+    fn accepted(&self, key: &Text) -> Option<&AcceptedSourceType> {
+        self.completed
+            .get(key)
+            .or_else(|| self.inherited.as_ref()?.get(key))
+    }
+
     pub(super) fn declaration(&self, key: &Text) -> Option<&TypeDecl> {
         self.pending
             .get(key)
@@ -406,15 +436,14 @@ impl SourceTypeRegistration {
         if let Some(pending) = self.pending.get(key) {
             return Some(pending.matches(declaration));
         }
-        self.completed
-            .get(key)
-            .map(|accepted| accepted.declaration.matches(declaration))
+        self.completed_source(key)
+            .map(|source| source.matches(declaration))
     }
 
     pub(super) fn completed_source(
         &self, key: &Text,
     ) -> Option<&super::source_declarations::SourceTypeDeclaration> {
-        self.completed.get(key).map(|accepted| &accepted.declaration)
+        self.accepted(key).map(|accepted| &accepted.declaration)
     }
 
     pub(super) fn completed_declaration(&self, key: &Text) -> Option<&TypeDecl> {
@@ -422,13 +451,13 @@ impl SourceTypeRegistration {
     }
 
     pub(super) fn is_completed(&self, key: &Text) -> bool {
-        self.completed.contains_key(key)
+        self.accepted(key).is_some()
     }
 
     pub(super) fn lexical_source(
         &self, key: &Text, declaration: &TypeDecl,
     ) -> Option<Shared<verum_ast::Module>> {
-        let accepted = self.completed.get(key)?;
+        let accepted = self.accepted(key)?;
         if !accepted.declaration.matches(declaration) {
             return None;
         }
@@ -485,7 +514,7 @@ impl super::TypeChecker {
     pub(super) fn require_source_dependencies(
         &mut self, key: &Text, span: verum_ast::Span,
     ) -> Result<()> {
-        let Some(accepted) = self.source_type_registration.completed.get(key) else {
+        let Some(accepted) = self.source_type_registration.accepted(key) else {
             return Ok(());
         };
         let current = self.module_registry.read().clone();
