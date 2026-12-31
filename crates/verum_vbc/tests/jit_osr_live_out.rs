@@ -116,6 +116,74 @@ fn module_with_exit(update: Update, indirect: bool) -> VbcModule {
 }
 
 #[test]
+fn osr_pending_requires_the_exact_bound_body_and_arity() {
+    use std::sync::Arc;
+    let m = module(Update::Increment);
+    let head = verify_osr_loop_regions(&m, ENTRY, &m.typed_facts)[0].entry_pc;
+    let original = Arc::new(m);
+    let mut cache = JitCache::new(&original, 1);
+    // Impure entry declined before the end of the body. A suffix may
+    // still contain a real loop, but only in the original image.
+    assert!(cache.get_or_compile(&original, ENTRY).is_none());
+    assert!(cache.may_have_osr_at(&original, ENTRY, head));
+    let copy = Arc::new((*original).clone());
+    assert!(cache.get_or_compile_osr_loop(&copy, ENTRY, head).is_none());
+    assert!(cache.may_have_osr_at(&original, ENTRY, head));
+    if verum_vbc::jit::host_supports_native_jit() {
+        assert!(
+            cache
+                .get_or_compile_osr_loop(&original, ENTRY, head)
+                .is_some()
+        );
+    }
+
+    for stale_digest in [false, true] {
+        let mut stale = (*original).clone();
+        if stale_digest {
+            let mut fact = stale.typed_facts.get(ENTRY).unwrap().clone();
+            fact.bytecode_digest[0] ^= 1;
+            stale.typed_facts = TypedExecutionFacts::new();
+            stale.typed_facts.insert(fact).unwrap();
+        } else {
+            // Same bytes and live-ins. Change only the declaration arity.
+            stale.functions[0].params.pop().unwrap();
+        }
+        assert!(verify_osr_loop_regions(&stale, ENTRY, &stale.typed_facts).is_empty());
+        let stale = Arc::new(stale);
+        let mut cache = JitCache::new(&stale, 1);
+        assert!(cache.get_or_compile(&stale, ENTRY).is_none());
+        assert!(!cache.may_have_osr_at(&stale, ENTRY, head));
+        assert!(cache.get_or_compile_osr_loop(&stale, ENTRY, head).is_none());
+        assert_eq!(cache.arena_code_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_completed_acyclic_scan_rules_out_a_second_decode_after_dataflow_refusal() {
+    let mut m = module(Update::Increment);
+    m.bytecode.clear();
+    let body = [
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: LIMIT,
+            b: OUTPUT,
+            offset: 2,
+        },
+        I::Nop,
+        I::Ret { value: INDEX }, // uninitialized on both incoming edges
+    ];
+    m.functions[0].bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    assert!(m.typed_facts.get(ENTRY).unwrap().pure_no_alloc);
+    assert!(verum_vbc::jit::verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).is_err());
+    let m = std::sync::Arc::new(m);
+    let mut cache = JitCache::new(&m, 1);
+    assert!(cache.get_or_compile(&m, ENTRY).is_none());
+    assert!(!cache.may_have_osr_at(&m, ENTRY, 0));
+    assert_eq!(cache.arena_code_bytes(), 0);
+}
+
+#[test]
 fn a_backedge_does_not_initialize_the_first_exit() {
     for update in [
         Update::Replace,

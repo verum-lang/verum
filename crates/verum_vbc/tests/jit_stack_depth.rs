@@ -272,6 +272,111 @@ fn a_folded_getter_needs_the_same_direct_route_and_verified_prefix() {
 }
 
 #[test]
+fn a_folded_osr_getter_needs_one_guest_frame_and_the_verified_prefix() {
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::instruction::CompareOp;
+    use verum_vbc::jit::verify::{
+        CalleeResolution, ScalarSlotKind, verify_osr_loop_regions_with_callees,
+    };
+
+    // NewList excludes the whole caller. There is one path to its backedge,
+    // through the getter, so no other native edge can hide a refused Call.
+    let body = [
+        I::NewList {
+            dst: Reg(2),
+            capacity_hint: 0,
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 4,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: Reg(0),
+            b: Reg(1),
+            offset: 3,
+        },
+        I::Call {
+            dst: Reg(0),
+            func_id: 1,
+            args: RegRange::default(),
+        },
+        I::Jmp { offset: -2 },
+        I::Ret { value: Reg(0) },
+    ];
+    let getter = [
+        I::LoadI {
+            dst: Reg(0),
+            value: 100,
+        },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut m = VbcModule::new("loop_stack".into());
+    for (name, code) in [("outer", body.as_slice()), ("inner", getter.as_slice())] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.register_count = 3;
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(code, &mut m.bytecode) as u32;
+        m.add_function(f);
+    }
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let m = Arc::new(m);
+    let root = FunctionId(0);
+    let resolve = |bits| {
+        verify_osr_loop_regions_with_callees(&m, root, &m.typed_facts, &mut |callee| {
+            assert_eq!(callee, FunctionId(1));
+            CalleeResolution::ConstGetter {
+                bits,
+                kind: ScalarSlotKind::Int,
+            }
+        })
+    };
+    let loops = resolve(100);
+    assert_eq!(loops.len(), 1);
+    assert!(!loops[0].region.has_calls);
+    assert!(resolve(101).is_empty());
+    let head = loops[0].entry_pc;
+    let mut short = JitCache::new(&m, 1);
+    assert!(short.get_or_compile(&m, root).is_none());
+    assert!(short.get_or_compile_osr_loop(&m, root, head).is_none());
+    for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        for max_instructions in [0, 128] {
+            for limit in [1, 2] {
+                let mut vm = InterpreterImage::from_linked(m.clone())
+                    .unwrap()
+                    .instantiate(InterpreterConfig {
+                        jit_policy,
+                        max_instructions,
+                        max_stack_depth: limit,
+                        timeout_ms: 0,
+                        count_instructions: false,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                if limit == 1 {
+                    overflow(&mut vm, 0, limit);
+                } else {
+                    let result = vm.execute_function(root).unwrap();
+                    assert_eq!(result.try_as_i64(), Some(100));
+                    if jit_policy == JitPolicy::AllowNative
+                        && verum_vbc::jit::host_supports_native_jit()
+                    {
+                        assert_eq!(exits(&vm).returned, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn discarded_getter_cannot_hide_an_unrepresentable_float_literal() {
     use verum_vbc::bytecode::encode_instructions_with_fixup;
     use verum_vbc::instruction::CompareOp;

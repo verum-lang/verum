@@ -660,7 +660,7 @@ pub fn verify_scalar_region(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
-    verify_resolved_region(module, func_id, facts, false, &mut |callee_id| {
+    verify_resolved_region(module, func_id, facts, false, &mut None, &mut |callee_id| {
         if let Some((kind, bits)) = classify_const_getter(module, callee_id, facts) {
             CalleeResolution::ConstGetter { bits, kind }
         } else {
@@ -694,7 +694,7 @@ pub fn verify_scalar_region_with_callees(
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
     // An external resolver nominates a target. It must not replace the
     // module's getter with a different value, kind or implementation.
-    verify_resolved_region(module, func_id, facts, allow_entry_cold_deopt, &mut |callee| {
+    verify_resolved_region(module, func_id, facts, allow_entry_cold_deopt, &mut None, &mut |callee| {
         let candidate = resolve_callee(callee);
         match candidate {
             CalleeResolution::ConstGetter { bits, kind }
@@ -713,6 +713,22 @@ pub fn verify_scalar_region_with_callees(
     })
 }
 
+// Carried only in the corresponding slot of a cache pinned to one immutable
+// module. This certifies the binding of the facts, not any loop or call edge.
+// A partial scalar scan cannot rule out a loop in the unvisited suffix.
+#[derive(Clone, Copy)]
+pub(super) struct LoopCandidate(FunctionId);
+
+impl LoopCandidate {
+    pub(super) fn verify(
+        self,
+        module: &VbcModule,
+        resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+    ) -> List<VerifiedOsrLoop> {
+        verify_loop_regions(module, self.0, &module.typed_facts, resolve_callee, LoopRoute::Image)
+    }
+}
+
 // The image cache and standalone getter resolver have already classified
 // each callee against this immutable module. Do not decode it a second time.
 pub(super) fn verify_resolved_region(
@@ -720,8 +736,10 @@ pub(super) fn verify_resolved_region(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
     allow_entry_cold_deopt: bool,
+    pending: &mut Option<LoopCandidate>,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
+    *pending = None;
     let fact = facts
         .get(func_id)
         .ok_or(JitRejectReason::MissingTypedFacts(func_id))?;
@@ -762,6 +780,10 @@ pub(super) fn verify_resolved_region(
         return Err(JitRejectReason::InvalidTypedFacts(
             TypedFactsError::BytecodeDigestMismatch(func_id),
         ));
+    }
+
+    if (1..=MAX_JIT_REGISTERS).contains(&desc.register_count) && desc.bytecode_length != 0 {
+        *pending = Some(LoopCandidate(func_id));
     }
 
     let mut view_params: List<VerifiedArrayViewParam> = List::new();
@@ -1229,6 +1251,12 @@ pub(super) fn verify_resolved_region(
             }
             item.branch_target = Some((target_idx, target_pc, is_backedge));
         }
+    }
+
+    // Only a completed pass resolves every branch. Neither a later
+    // dataflow failure nor a backend refusal can create a backward edge.
+    if !has_backedge {
+        *pending = None;
     }
 
     if !fact.pure_no_alloc && !has_views {
@@ -2640,7 +2668,7 @@ pub fn verify_osr_loop_regions_with_callees(
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> List<VerifiedOsrLoop> {
-    verify_loop_regions(module, func_id, facts, resolve_callee, false)
+    verify_loop_regions(module, func_id, facts, resolve_callee, LoopRoute::External)
 }
 
 /// The portable executor can stop before an interior return. Do not pass
@@ -2656,8 +2684,15 @@ pub(crate) fn verify_portable_loop_regions(
         func_id,
         facts,
         &mut |_| CalleeResolution::Unavailable,
-        true,
+        LoopRoute::Portable,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopRoute {
+    External,
+    Image,
+    Portable,
 }
 
 fn verify_loop_regions(
@@ -2665,8 +2700,9 @@ fn verify_loop_regions(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
-    allow_returns: bool,
+    route: LoopRoute,
 ) -> List<VerifiedOsrLoop> {
+    let allow_returns = route == LoopRoute::Portable;
     let mut safe_resolve = |callee: FunctionId| -> CalleeResolution {
         if callee == func_id {
             return CalleeResolution::Unavailable;
@@ -2674,7 +2710,8 @@ fn verify_loop_regions(
         let candidate = resolve_callee(callee);
         match candidate {
             CalleeResolution::ConstGetter { bits, kind }
-                if classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
+                if route != LoopRoute::Image
+                    && classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
             {
                 CalleeResolution::Unavailable
             }
@@ -2707,10 +2744,14 @@ fn verify_loop_regions(
     {
         return results;
     }
-    let Ok(actual_digest) = TypedExecutionFacts::function_bytecode_digest(module, func_id) else {
-        return results;
-    };
-    if actual_digest != fact.bytecode_digest {
+    // A cache request consumed the matching LoopCandidate after checking
+    // the Arc identity. External and portable requests carry no such proof.
+    if route != LoopRoute::Image
+        && (desc.params.len() != fact.param_reps.len()
+            || fact.param_reps.len() != fact.param_ownership.len()
+            || TypedExecutionFacts::function_bytecode_digest(module, func_id).ok()
+                != Some(fact.bytecode_digest))
+    {
         return results;
     }
     let start_off = desc.bytecode_offset as usize;
@@ -4882,7 +4923,7 @@ fn verify_loop_regions(
             has_calls: loop_has_calls,
             has_deopt_ops: true,
             slot_kinds: summary_kinds,
-            bytecode_digest: actual_digest,
+            bytecode_digest: fact.bytecode_digest,
             bytecode_len: body.len(),
             instructions: region_instrs,
             pc_to_index: region_pc_to_index,

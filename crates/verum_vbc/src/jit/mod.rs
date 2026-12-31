@@ -38,7 +38,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
     CalleeResolution, JitRejectReason, MAX_JIT_VIEWS, ScalarSlotKind, VerifiedArrayViewParam,
-    VerifiedNativeCall, VerifiedOsrLoop, VerifiedScalarRegion, verify_osr_loop_regions_with_callees,
+    VerifiedNativeCall, VerifiedOsrLoop, VerifiedScalarRegion,
     verify_scalar_region_with_callees,
 };
 use verum_common::{List, Map, Text};
@@ -329,8 +329,9 @@ fn execute_native_entry(
 
 // A backedge-free segment can visit each instruction once, including
 // the work of linked callees and both instructions of a folded getter.
-fn segment_bound(region: &VerifiedScalarRegion) -> u64 {
-    region
+fn segment_bounds(region: &VerifiedScalarRegion, nested_frames: u8) -> (u64, u8) {
+    let mut frames = if region.has_calls { nested_frames } else { 0 };
+    let steps = region
         .instructions
         .iter()
         .fold(region.instructions.len() as u64, |acc, instr| {
@@ -339,12 +340,16 @@ fn segment_bound(region: &VerifiedScalarRegion) -> u64 {
                 None if matches!(instr.instr, crate::instruction::Instruction::Call { .. })
                     && instr.const_bits.is_some() =>
                 {
+                    // Folding removes the native edge, but a Call can still
+                    // overflow the guest stack. Count it in this exact loop.
+                    frames = frames.max(1);
                     acc.saturating_add(2)
                 }
                 None => acc,
             }
         })
-        .max(1)
+        .max(1);
+    (steps, frames)
 }
 
 const NATIVE_FUEL: u64 = 10_000_000;
@@ -543,7 +548,7 @@ enum JitSlot {
     Unseen,
     Compiling,
     Compiled(Box<CompiledEntry>),
-    CheckLoops,
+    CheckLoops(verify::LoopCandidate),
     Loops(usize),
     Interpreted,
 }
@@ -664,7 +669,7 @@ impl JitCache {
             return false;
         }
         match self.slots.get(func_id.0 as usize) {
-            Some(JitSlot::CheckLoops) => true,
+            Some(JitSlot::CheckLoops(_)) => true,
             Some(JitSlot::Loops(group)) => self.loop_groups[*group].iter().any(|l| l.entry_pc == pc),
             _ => false,
         }
@@ -682,8 +687,8 @@ impl JitCache {
             return None;
         }
         let idx = func_id.0 as usize;
-        if matches!(self.slots.get(idx)?, JitSlot::CheckLoops) {
-            self.compile_osr_slot(module.as_ref(), func_id);
+        if let JitSlot::CheckLoops(candidate) = self.slots.get(idx)? {
+            self.compile_osr_slot(module.as_ref(), idx, *candidate);
         }
         match self.slots[idx] {
             JitSlot::Loops(group) => self.loop_groups[group].iter().find(|l| l.entry_pc == entry_pc),
@@ -691,16 +696,21 @@ impl JitCache {
         }
     }
 
-    fn compile_osr_slot(&mut self, module: &VbcModule, func_id: FunctionId) {
-        let idx = func_id.0 as usize;
-        debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops));
+    fn compile_osr_slot(
+        &mut self,
+        module: &VbcModule,
+        idx: usize,
+        candidate: verify::LoopCandidate,
+    ) {
+        debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops(_)));
         let metered = *self.metered.get_or_insert(false);
         let mut nested_frames = 0u8;
-        let verified_loops: List<VerifiedOsrLoop> = verify_osr_loop_regions_with_callees(
+        let verified_loops: List<VerifiedOsrLoop> = candidate.verify(
             module,
-            func_id,
-            &module.typed_facts,
             &mut |callee_id| {
+                if callee_id.0 as usize >= self.verified_functions {
+                    return CalleeResolution::Unavailable;
+                }
                 if let Some((kind, bits)) =
                     verify::classify_const_getter(module, callee_id, &module.typed_facts)
                 {
@@ -731,8 +741,7 @@ impl JitCache {
                         .insert(pc, osr.region.instructions[instr_idx].in_slot_kinds.clone());
                 }
             }
-            let max_segment_steps = segment_bound(&osr.region);
-            let loop_nested = if osr.region.has_calls { nested_frames } else { 0 };
+            let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
             compiled.push(CompiledOsrLoop {
                 entry_pc: osr.entry_pc,
                 exit_pcs: osr.exit_pcs,
@@ -854,11 +863,13 @@ impl JitCache {
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
         let mut nested_frames = 0;
+        let mut pending = None;
         let verified = verify::verify_resolved_region(
             module,
             func_id,
             &module.typed_facts,
             depth == 0,
+            &mut pending,
             &mut |callee_id| {
                 if depth >= MAX_CALLEE_COMPILE_DEPTH {
                     return CalleeResolution::DepthExceeded;
@@ -869,9 +880,6 @@ impl JitCache {
                 if let Some((kind, bits)) =
                     verify::classify_const_getter(module, callee_id, &module.typed_facts)
                 {
-                    // Eliminating the native frame does not eliminate the
-                    // guest Call or its StackOverflow point.
-                    nested_frames = nested_frames.max(1);
                     return CalleeResolution::ConstGetter { bits, kind };
                 }
                 if metered {
@@ -883,6 +891,7 @@ impl JitCache {
                 }
             },
         );
+        let fallback = || pending.map_or(JitSlot::Interpreted, JitSlot::CheckLoops);
         let region = match verified {
             Ok(r) => r,
             Err(JitRejectReason::CalleeDepthExceeded { .. }) => {
@@ -891,18 +900,23 @@ impl JitCache {
                 self.slots[idx] = JitSlot::Unseen;
                 return CompileSlotOutcome::DepthExceeded;
             }
+            Err(JitRejectReason::DecodeFailed { .. } | JitRejectReason::RegionTooLarge { .. }) => {
+                // Both paths use the canonical decoder and the same cap.
+                self.slots[idx] = JitSlot::Interpreted;
+                return CompileSlotOutcome::Rejected;
+            }
             Err(_) => {
-                self.slots[idx] = JitSlot::CheckLoops;
+                self.slots[idx] = fallback();
                 return CompileSlotOutcome::Rejected;
             }
         };
 
         let Ok(emitted) = emit_host_region(&region, metered) else {
-            self.slots[idx] = JitSlot::CheckLoops;
+            self.slots[idx] = fallback();
             return CompileSlotOutcome::Rejected;
         };
         let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
-            self.slots[idx] = JitSlot::CheckLoops;
+            self.slots[idx] = fallback();
             return CompileSlotOutcome::Rejected;
         };
 
@@ -918,7 +932,7 @@ impl JitCache {
                 .instructions
                 .iter()
                 .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
-        let max_segment_steps = segment_bound(&region);
+        let (max_segment_steps, nested_frames) = segment_bounds(&region, nested_frames);
 
         let entry_ptr = ptr.as_ptr() as usize;
         let fast_entry_ptr = emitted
