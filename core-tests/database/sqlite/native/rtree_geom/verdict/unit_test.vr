@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/rtree_geom/verdict/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree_geom, verdict
+
+mount core.database.sqlite.native.rtree_geom.verdict.{
+    RtreeVerdict, verdict_numeric, verdict_name,
+    permits_skip_children, from_numeric,
+};
+
+@test
+fn test_rtree_geom_verdicts() {
+    let out = from_numeric(0);
+    let part = from_numeric(1);
+    let full = from_numeric(2);
+
+    assert_eq(verdict_numeric(&out), 0);
+    assert_eq(verdict_numeric(&part), 1);
+    assert_eq(verdict_numeric(&full), 2);
+
+    assert_eq(verdict_name(&out), "outside");
+    assert_eq(verdict_name(&part), "partial");
+    assert_eq(verdict_name(&full), "inside");
+
+    assert(permits_skip_children(&out));
+    assert(!permits_skip_children(&part));
+    assert(permits_skip_children(&full));
+    assert_eq(verdict_numeric(&RtreeVerdict.RvFullyWithin), 2);
+}

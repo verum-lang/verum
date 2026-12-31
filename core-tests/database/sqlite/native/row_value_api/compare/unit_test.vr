@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/row_value_api/compare/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, row_value_api, compare
+
+mount core.database.sqlite.native.row_value_api.compare.{
+    CmpOp, op_name, is_null_safe, is_ordering, is_equality,
+    Tri, tri_name, tri_and, tri_not, passes_filter,
+};
+
+@test
+fn test_row_value_compare_ops_and_three_valued_logic() {
+    assert_eq(op_name(&CmpOp.CoEq), "=");
+    assert_eq(op_name(&CmpOp.CoNe), "<>");
+    assert_eq(op_name(&CmpOp.CoLe), "<=");
+    assert_eq(op_name(&CmpOp.CoIs), "IS");
+    assert_eq(op_name(&CmpOp.CoIsNot), "IS NOT");
+
+    assert(is_null_safe(&CmpOp.CoIs) && is_null_safe(&CmpOp.CoIsNot));
+    assert(!is_null_safe(&CmpOp.CoEq));
+    assert(is_ordering(&CmpOp.CoLt) && is_ordering(&CmpOp.CoGe));
+    assert(!is_ordering(&CmpOp.CoEq));
+    assert(is_equality(&CmpOp.CoEq) && is_equality(&CmpOp.CoIs));
+
+    assert_eq(tri_name(&Tri.TriTrue), "TRUE");
+    assert_eq(tri_name(&Tri.TriFalse), "FALSE");
+    assert_eq(tri_name(&Tri.TriUnknown), "UNKNOWN");
+
+    assert(passes_filter(&Tri.TriTrue));
+    assert(!passes_filter(&Tri.TriFalse));
+    assert(!passes_filter(&Tri.TriUnknown));
+
+    assert_eq(tri_name(&tri_and(&Tri.TriUnknown, &Tri.TriFalse)), "FALSE");
+    assert_eq(tri_name(&tri_and(&Tri.TriUnknown, &Tri.TriTrue)), "UNKNOWN");
+    assert_eq(tri_name(&tri_and(&Tri.TriTrue, &Tri.TriTrue)), "TRUE");
+    assert_eq(tri_name(&tri_not(&Tri.TriUnknown)), "UNKNOWN");
+    assert_eq(tri_name(&tri_not(&Tri.TriTrue)), "FALSE");
+}

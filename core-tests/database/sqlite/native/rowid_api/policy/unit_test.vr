@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/rowid_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rowid_api, policy
+
+mount core.database.sqlite.native.rowid_api.kind.{RowidKind};
+mount core.database.sqlite.native.rowid_api.policy.{
+    rowid_max, is_valid_rowid, scheme_for, is_monotonic,
+    needs_sqlite_sequence_row, requires_rescan_on_collision,
+};
+
+@test
+fn test_rowid_allocation_schemes() {
+    assert(rowid_max() > 0_i64);
+    assert(is_valid_rowid(0_i64));
+    assert(is_valid_rowid(-5_i64));
+    assert(is_valid_rowid(rowid_max()));
+
+    let s_classic = scheme_for(&RowidKind.RkClassic, false);
+    assert(is_monotonic(&s_classic));
+    assert(!requires_rescan_on_collision(&s_classic));
+
+    let s_retry = scheme_for(&RowidKind.RkClassic, true);
+    assert(!is_monotonic(&s_retry));
+    assert(requires_rescan_on_collision(&s_retry));
+
+    let s_seq = scheme_for(&RowidKind.RkAutoincrement, true);
+    assert(is_monotonic(&s_seq));
+    assert(needs_sqlite_sequence_row(&s_seq));
+
+    let s_pk = scheme_for(&RowidKind.RkWithoutRowid, false);
+    assert(!is_monotonic(&s_pk));
+    assert(!needs_sqlite_sequence_row(&s_pk));
+}

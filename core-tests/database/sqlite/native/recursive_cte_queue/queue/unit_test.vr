@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/recursive_cte_queue/queue/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recursive_cte_queue, queue
+
+mount core.database.sqlite.native.recursive_cte_queue.mode.{TraversalMode};
+mount core.database.sqlite.native.recursive_cte_queue.queue.{
+    new, size, is_empty, enqueue, dequeue_front, peek_front, pending, max_seen_size,
+};
+
+@test
+fn test_recursive_cte_work_queue_bfs_and_dfs() {
+    let mut bfs = new(TraversalMode.TmBreadthFirst);
+    assert(is_empty(&bfs));
+    assert_eq(peek_front(&bfs), -1_i64);
+
+    bfs = enqueue(bfs, 10_i64);
+    bfs = enqueue(bfs, 20_i64);
+    assert_eq(size(&bfs), 2);
+    assert_eq(peek_front(&bfs), 10_i64);
+    assert_eq(pending(&bfs), 2_i64);
+    assert_eq(max_seen_size(&bfs), 2_i64);
+
+    let (bfs2, first) = dequeue_front(bfs);
+    assert_eq(first, 10_i64);
+    assert_eq(pending(&bfs2), 1_i64);
+
+    let mut dfs = new(TraversalMode.TmDepthFirst);
+    dfs = enqueue(dfs, 1_i64);
+    dfs = enqueue(dfs, 2_i64);
+    let (dfs2, top) = dequeue_front(dfs);
+    assert_eq(top, 2_i64);
+    assert_eq(size(&dfs2), 1);
+}

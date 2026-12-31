@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/rowid_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rowid_api, kind
+
+mount core.database.sqlite.native.rowid_api.kind.{
+    RowidKind, kind_name, has_rowid, uses_sqlite_sequence,
+    pk_is_rowid_alias, can_be_fk_target_via_rowid,
+};
+
+@test
+fn test_rowid_kinds_and_capabilities() {
+    let cl = RowidKind.RkClassic;
+    let pk = RowidKind.RkIntPkAlias;
+    let ai = RowidKind.RkAutoincrement;
+    let wr = RowidKind.RkWithoutRowid;
+
+    assert_eq(kind_name(&cl), "classic");
+    assert_eq(kind_name(&pk), "int_pk_alias");
+    assert_eq(kind_name(&ai), "autoincrement");
+    assert_eq(kind_name(&wr), "without_rowid");
+
+    assert(has_rowid(&cl) && has_rowid(&pk) && has_rowid(&ai));
+    assert(!has_rowid(&wr));
+    assert(uses_sqlite_sequence(&ai) && !uses_sqlite_sequence(&pk));
+    assert(pk_is_rowid_alias(&pk) && pk_is_rowid_alias(&ai));
+    assert(!pk_is_rowid_alias(&cl) && !pk_is_rowid_alias(&wr));
+    assert(can_be_fk_target_via_rowid(&cl) && !can_be_fk_target_via_rowid(&wr));
+}

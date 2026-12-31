@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/rtree_index_info/bbox/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree_index_info, bbox
+
+mount core.database.sqlite.native.rtree_index_info.bbox.{
+    new, dimension, arity_consistent, is_well_formed,
+    intersects, contains_point, extent,
+};
+
+@test
+fn test_rtree_index_bbox_geometry() {
+    let a = new([0.0, 0.0], [10.0, 20.0]);
+    let b = new([5.0, 15.0], [12.0, 25.0]);
+    let c = new([11.0, 0.0], [15.0, 5.0]);
+    let bad = new([10.0], [5.0]);
+
+    assert_eq(dimension(&a), 2);
+    assert(arity_consistent(&a) && is_well_formed(&a));
+    assert(!is_well_formed(&bad));
+
+    assert(intersects(&a, &b));
+    assert(!intersects(&a, &c));
+    assert(contains_point(&a, &[5.0, 10.0]));
+    assert(!contains_point(&a, &[11.0, 10.0]));
+    assert_eq(extent(&a, 0), 10.0);
+    assert_eq(extent(&a, 1), 20.0);
+}

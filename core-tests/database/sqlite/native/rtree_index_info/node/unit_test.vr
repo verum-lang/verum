@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/rtree_index_info/node/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree_index_info, node
+
+mount core.database.sqlite.native.rtree_index_info.node.{
+    max_cells_cap, min_cells_default, cell_size_bytes, node_header_size,
+    max_cells_for_page, is_underfull, is_overfull, is_root,
+};
+
+@test
+fn test_rtree_node_fanout_and_thresholds() {
+    assert_eq(max_cells_cap(), 51);
+    assert_eq(min_cells_default(), 6);
+    assert_eq(node_header_size(), 4);
+    assert_eq(cell_size_bytes(2), 24);
+    assert_eq(cell_size_bytes(3), 32);
+
+    assert_eq(max_cells_for_page(4096, 2), 51);
+    assert_eq(max_cells_for_page(512, 2), 21);
+
+    assert(is_underfull(5, 6));
+    assert(!is_underfull(6, 6));
+    assert(is_overfull(52, 51));
+    assert(!is_overfull(51, 51));
+    assert(is_root(1) && !is_root(2));
+}

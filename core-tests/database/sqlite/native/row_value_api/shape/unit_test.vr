@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/row_value_api/shape/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, row_value_api, shape
+
+mount core.database.sqlite.native.row_value_api.shape.{
+    new, with_labels, is_scalar, has_labels, arities_match,
+};
+
+@test
+fn test_row_value_shape_arity_and_labels() {
+    let s1 = new(1);
+    assert(is_scalar(&s1));
+    assert(!has_labels(&s1));
+
+    let s2 = with_labels(new(2), ["a".clone(), "b".clone()]);
+    let s2_anon = new(2);
+    assert(!is_scalar(&s2));
+    assert(has_labels(&s2));
+    assert(arities_match(&s2, &s2_anon));
+    assert(!arities_match(&s1, &s2));
+}

@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/recursive_cte_queue/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recursive_cte_queue, mode
+
+mount core.database.sqlite.native.recursive_cte_queue.mode.{
+    TraversalMode, mode_name, default_mode,
+    is_cycle_safe_on_trees, emits_level_order,
+};
+
+@test
+fn test_recursive_cte_traversal_modes() {
+    let bfs = default_mode();
+    let dfs = TraversalMode.TmDepthFirst;
+
+    assert_eq(mode_name(&bfs), "bfs");
+    assert_eq(mode_name(&dfs), "dfs");
+    assert(emits_level_order(&bfs) && !emits_level_order(&dfs));
+    assert(!is_cycle_safe_on_trees(&bfs) && is_cycle_safe_on_trees(&dfs));
+}

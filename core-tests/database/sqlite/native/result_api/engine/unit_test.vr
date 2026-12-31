@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/result_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_api, engine
+
+mount core.database.sqlite.native.result_api.payload.{ResultPayload};
+mount core.database.sqlite.native.result_api.error.{ResultError};
+mount core.database.sqlite.native.result_api.engine.{new_engine};
+
+@test
+fn test_result_engine_overwrite_error_and_subtype() {
+    let mut eng = new_engine();
+    assert(!eng.has_error());
+
+    eng.set_payload(ResultPayload.RpInt(7_i64));
+    eng.sqlite3_result_subtype(0x4A);
+    assert(!eng.has_error());
+
+    eng.set_error(ResultError.ReTooBig);
+    assert(eng.has_error());
+
+    // Subsequent payload clears the error slot
+    eng.set_payload(ResultPayload.RpText("ok".clone()));
+    assert(!eng.has_error());
+}

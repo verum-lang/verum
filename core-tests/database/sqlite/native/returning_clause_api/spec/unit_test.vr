@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/returning_clause_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, returning_clause_api, spec
+
+mount core.database.sqlite.native.returning_clause_api.spec.{
+    empty_spec, push_star, push_column, push_rowid, push_expression,
+    projected_columns,
+};
+
+@test
+fn test_returning_spec_projections_and_star() {
+    let mut s = empty_spec();
+    assert(!s.has_star());
+    assert_eq(projected_columns(&s, 5), 0);
+
+    push_column(&mut s, "id".clone());
+    push_rowid(&mut s);
+    push_expression(&mut s, "price * qty".clone());
+    assert(!s.has_star());
+    assert_eq(projected_columns(&s, 5), 3);
+
+    push_star(&mut s);
+    assert(s.has_star());
+    assert_eq(projected_columns(&s, 5), 8);
+}

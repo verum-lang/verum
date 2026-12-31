@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/release_memory_global/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, release_memory_global, request
+
+mount core.database.sqlite.native.release_memory_global.request.{
+    from_int, is_noop,
+};
+
+@test
+fn test_release_memory_size_requests() {
+    let zero = from_int(0);
+    let neg = from_int(-50);
+    let pos = from_int(4096);
+
+    assert(is_noop(&zero));
+    assert(is_noop(&neg));
+    assert(!is_noop(&pos));
+}

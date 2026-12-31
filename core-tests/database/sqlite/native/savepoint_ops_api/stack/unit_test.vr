@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/savepoint_ops_api/stack/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, savepoint_ops_api, stack
+
+mount core.database.sqlite.native.savepoint_ops_api.op.{SavepointOp};
+mount core.database.sqlite.native.savepoint_ops_api.stack.{
+    new_stack, outcome_is_ok,
+};
+
+@test
+fn test_savepoint_stack_begin_rollback_to_and_release() {
+    let mut st = new_stack();
+    assert(st.is_empty());
+    assert_eq(st.depth(), 0);
+    assert(!outcome_is_ok(&st.apply(&SavepointOp.SoRelease("missing".clone()))));
+
+    assert(outcome_is_ok(&st.apply(&SavepointOp.SoBegin("outer".clone()))));
+    assert(outcome_is_ok(&st.apply(&SavepointOp.SoBegin("inner".clone()))));
+    assert(outcome_is_ok(&st.apply(&SavepointOp.SoBegin("leaf".clone()))));
+    assert_eq(st.depth(), 3);
+
+    // ROLLBACK TO inner unwinds leaf but keeps inner itself
+    assert(outcome_is_ok(&st.apply(&SavepointOp.SoRollbackTo("inner".clone()))));
+    assert_eq(st.depth(), 2);
+
+    // RELEASE outer unwinds both outer and inner
+    assert(outcome_is_ok(&st.apply(&SavepointOp.SoRelease("outer".clone()))));
+    assert(st.is_empty());
+}

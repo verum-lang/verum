@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/result_api/payload/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_api, payload
+
+mount core.database.sqlite.native.result_api.payload.{
+    ResultPayload, kind_name, is_null, byte_len,
+};
+
+@test
+fn test_result_api_payload_kinds_and_lengths() {
+    let n = ResultPayload.RpNull;
+    let i = ResultPayload.RpInt(42_i64);
+    let d = ResultPayload.RpDouble(3.5);
+    let t = ResultPayload.RpText("abcde".clone());
+    let mut raw16: List<u8> = List.new();
+    raw16.push(0 as u8);
+    raw16.push(65 as u8);
+    raw16.push(0 as u8);
+    raw16.push(66 as u8);
+    let t16 = ResultPayload.RpText16(raw16);
+    let mut raw_blob: List<u8> = List.new();
+    raw_blob.push(1 as u8);
+    raw_blob.push(2 as u8);
+    raw_blob.push(3 as u8);
+    let b = ResultPayload.RpBlob(raw_blob);
+    let zb = ResultPayload.RpZeroBlob(64_i64);
+    let val = ResultPayload.RpValue(9_i64);
+
+    assert(is_null(&n));
+    assert(!is_null(&i));
+    assert_eq(kind_name(&n), "null");
+    assert_eq(kind_name(&i), "int");
+    assert_eq(kind_name(&d), "double");
+    assert_eq(kind_name(&t), "text");
+    assert_eq(kind_name(&t16), "text16");
+    assert_eq(kind_name(&b), "blob");
+    assert_eq(kind_name(&zb), "zeroblob");
+    assert_eq(kind_name(&val), "value");
+
+    assert_eq(byte_len(&n), 0_i64);
+    assert_eq(byte_len(&t), 5_i64);
+    assert_eq(byte_len(&t16), 4_i64);
+    assert_eq(byte_len(&b), 3_i64);
+    assert_eq(byte_len(&zb), 64_i64);
+}

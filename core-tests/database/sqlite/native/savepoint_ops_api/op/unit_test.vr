@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/savepoint_ops_api/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, savepoint_ops_api, op
+
+mount core.database.sqlite.native.savepoint_ops_api.op.{
+    SavepointOp, op_name, is_pushing, target_name,
+};
+
+@test
+fn test_savepoint_ops() {
+    let b = SavepointOp.SoBegin("sp1".clone());
+    let r = SavepointOp.SoRelease("sp1".clone());
+    let rb = SavepointOp.SoRollbackTo("sp1".clone());
+
+    assert_eq(op_name(&b), "BEGIN");
+    assert_eq(op_name(&r), "RELEASE");
+    assert_eq(op_name(&rb), "ROLLBACK_TO");
+
+    assert(is_pushing(&b));
+    assert(!is_pushing(&r));
+    assert(!is_pushing(&rb));
+    assert_eq(target_name(&rb), "sp1");
+}

@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/rtree_geom/registration/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rtree_geom, registration
+
+mount core.database.sqlite.native.rtree_geom.registration.{
+    GeomKind, kind_name, new_decl, with_destructor, new_registry,
+};
+
+@test
+fn test_rtree_geom_registry_dedup_and_lookup() {
+    assert_eq(kind_name(&GeomKind.GkGeometry), "geometry");
+    assert_eq(kind_name(&GeomKind.GkQuery), "query");
+
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+
+    let d1 = new_decl("circle".clone(), GeomKind.GkGeometry, 1_i64);
+    let mut d2 = new_decl("circle".clone(), GeomKind.GkQuery, 2_i64);
+    with_destructor(&mut d2, true);
+
+    assert(reg.register(d1));
+    assert(reg.register(d2));
+    // Duplicate (same name + same kind) is rejected
+    assert(!reg.register(new_decl("circle".clone(), GeomKind.GkGeometry, 3_i64)));
+
+    assert_eq(reg.len(), 2);
+    assert_eq(reg.find(&"circle".clone(), &GeomKind.GkGeometry), 0);
+    assert_eq(reg.find(&"circle".clone(), &GeomKind.GkQuery), 1);
+    assert_eq(reg.find(&"missing".clone(), &GeomKind.GkQuery), -1);
+}

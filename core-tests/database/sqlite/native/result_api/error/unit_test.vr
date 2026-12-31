@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/result_api/error/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_api, error
+
+mount core.database.sqlite.native.result_api.error.{
+    ResultError, error_code, error_name, error_message,
+};
+
+@test
+fn test_result_api_errors() {
+    let nomem = ResultError.ReNoMem;
+    let toobig = ResultError.ReTooBig;
+
+    assert_eq(error_code(&nomem), 7);
+    assert_eq(error_code(&toobig), 18);
+    assert_eq(error_name(&nomem), "SQLITE_NOMEM");
+    assert_eq(error_name(&toobig), "SQLITE_TOOBIG");
+    assert_eq(error_message(&nomem), "out of memory");
+    assert_eq(error_message(&toobig), "string or blob too big");
+    assert_eq(nomem, ResultError.ReNoMem);
+    assert(nomem != toobig);
+}

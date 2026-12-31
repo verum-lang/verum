@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/returning_clause_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, returning_clause_api, engine
+
+mount core.database.sqlite.native.returning_clause_api.spec.{
+    empty_spec, push_star, push_column,
+};
+mount core.database.sqlite.native.returning_clause_api.row.{
+    new_cell, new_row, push_cell,
+};
+mount core.database.sqlite.native.returning_clause_api.engine.{new_engine};
+
+@test
+fn test_returning_engine_emit_and_arity_check() {
+    let mut spec = empty_spec();
+    push_star(&mut spec);
+    push_column(&mut spec, "extra".clone());
+
+    let mut eng = new_engine(spec, 2);
+    assert(eng.is_star_expansion());
+    assert_eq(eng.column_count(), 3);
+    assert_eq(eng.rows_yielded(), 0_i64);
+
+    let mut bad_row = new_row();
+    push_cell(&mut bad_row, new_cell("a".clone(), 1_i64));
+    assert(!eng.emit(&bad_row));
+    assert_eq(eng.rows_yielded(), 0_i64);
+
+    let mut ok_row = new_row();
+    push_cell(&mut ok_row, new_cell("a".clone(), 1_i64));
+    push_cell(&mut ok_row, new_cell("b".clone(), 2_i64));
+    push_cell(&mut ok_row, new_cell("extra".clone(), 3_i64));
+    assert(eng.emit(&ok_row));
+    assert_eq(eng.rows_yielded(), 1_i64);
+}
