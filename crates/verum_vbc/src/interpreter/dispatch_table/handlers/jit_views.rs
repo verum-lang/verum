@@ -53,22 +53,13 @@ fn resolve_live_record_view(
     if !place.value.is_regular_ptr() || place.value.is_nil() {
         return None;
     }
-    let owner = place.value.as_ptr::<heap::ObjectHeader>();
-    if owner.is_null() {
-        return None;
-    }
     let required_bytes = usize::from(field_count).checked_mul(std::mem::size_of::<Value>())?;
-    // Single heap-directory probe proves both exact live membership and physical payload size.
-    let bv = state
-        .heap
-        .backing_view_for(owner.cast::<u8>(), required_bytes);
-    if bv.owner != Some(owner.cast::<u8>())
-        || bv.payload_size != Some(required_bytes)
-        || bv.data != owner.cast::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE)
-    {
+    let bv = state.heap.exact_backing(place.value.as_ptr())?;
+    let owner = bv.owner?.cast::<heap::ObjectHeader>();
+    if bv.payload_size != Some(required_bytes) {
         return None;
     }
-    // SAFETY: exact live heap membership verified by `bv.owner == Some(owner)`.
+    // SAFETY: exact_backing returned a live object in the borrowed heap.
     let header = unsafe { &*owner };
     if header.type_id != expected_type
         || !header.is_valid()
@@ -234,6 +225,12 @@ pub(crate) fn chain_owners_disjoint(
         return true;
     }
     params.iter().all(|p| {
+        // For a derived view the register names a record, not the
+        // descriptor in its field. Do not extend a writable lifetime
+        // unless each slot names its owner, as in osr_chain_spans.
+        if matches!(p.kind, ViewKind::RecordFieldArray { .. }) {
+            return false;
+        }
         let mut owner = state.registers.get(reg_base, Reg(p.param_idx));
         // Only a loan from an older frame can outlive all register writes in
         // this region. The view resolver already checked its permissions.

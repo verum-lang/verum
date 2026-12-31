@@ -2156,6 +2156,22 @@ impl Heap {
         self.backing_view_for(address, 0)
     }
 
+    /// Require an exact allocation header for native loans. A payload
+    /// alias is only acceptable for the general backing_view_for API.
+    #[inline]
+    pub(crate) fn exact_backing(&self, address: *mut u8) -> Option<BackingView> {
+        let (ptr, physical) = self.objects.allocation(address.cast())?;
+        // SAFETY: the heap directory supplied an occupied allocation and
+        // the shared borrow excludes retirement during this access.
+        let declared = unsafe { ptr.as_ref() }.size as usize;
+        let base = ptr.as_ptr().cast::<u8>();
+        Some(BackingView {
+            data: base.wrapping_add(OBJECT_HEADER_SIZE),
+            owner: Some(base),
+            payload_size: Some(physical.min(declared)),
+        })
+    }
+
     /// The hint is untrusted. The returned length is bounded by both the
     /// allocator and the object's declared size, independently of the hint.
     #[inline]

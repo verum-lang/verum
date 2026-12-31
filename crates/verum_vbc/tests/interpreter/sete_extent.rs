@@ -3,7 +3,17 @@
 use super::super::resolve_live_list_view;
 use super::*;
 use crate::{
-    interpreter::{CbgrTarget, CbgrViolationKind},
+    interpreter::{
+        CbgrTarget, CbgrViolationKind,
+        dispatch_table::handlers::{
+            jit_views::{chain_owners_disjoint, resolve_live_view_table},
+            memory_collections::set_field,
+        },
+    },
+    jit::{
+        JitArrayView,
+        verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
+    },
     value::Capabilities,
 };
 
@@ -282,15 +292,8 @@ fn native_indexed_view_rejects_non_word_arrays_and_partial_descriptors() {
 
 const RECORD: TypeId = TypeId(2301);
 
-fn field_view(vm: &Interpreter, length: Option<u64>, writable: bool) -> Option<(*mut u64, u64)> {
-    use crate::{
-        interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table,
-        jit::{
-            JitArrayView,
-            verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
-        },
-    };
-    let params = [
+fn field_params(length: Option<u64>, writable: bool) -> [VerifiedArrayViewParam; 2] {
+    [
         VerifiedArrayViewParam {
             param_idx: 0,
             view_idx: 0,
@@ -311,10 +314,86 @@ fn field_view(vm: &Interpreter, length: Option<u64>, writable: bool) -> Option<(
                 elem: ArrayElemKind::Int,
             },
         },
-    ];
+    ]
+}
+
+fn field_view(vm: &Interpreter, length: Option<u64>, writable: bool) -> Option<(*mut u64, u64)> {
+    let params = field_params(length, writable);
     let mut views = [JitArrayView::default(); 2];
     resolve_live_view_table(&vm.state, vm.state.reg_base(), &params, &mut views)
         .then(|| (views[1].data, views[1].len))
+}
+
+#[test]
+fn native_record_field_rebinds_after_setf_in_the_same_frame() {
+    let mut vm = writer();
+    let a = one_element(&mut vm, TypeId::LIST);
+    let b = one_element(&mut vm, TypeId::LIST);
+    let first = list(&mut vm, TypeId::LIST, 1, 1, Value::from_ptr(a.as_ptr()));
+    let second = list(&mut vm, TypeId::LIST, 1, 1, Value::from_ptr(b.as_ptr()));
+    let record = slots(&mut vm, RECORD, &[first]);
+    let s = &mut vm.state;
+    s.set_reg(Reg(0), record);
+    let base = s.reg_base();
+    let params = field_params(None, false);
+    let mut views = [JitArrayView::default(); 2];
+    // The record, its register generation and the view table all survive.
+    // Only the current field selects the element buffer on each entry.
+    for (field, data) in [
+        (first, a.data_ptr()),
+        (second, b.data_ptr()),
+        (first, a.data_ptr()),
+    ] {
+        s.set_reg(Reg(4), field);
+        set_field(s, Reg(0), 0, Reg(4)).unwrap();
+        assert!(resolve_live_view_table(s, base, &params, &mut views));
+        assert_eq!((views[1].data, views[1].len), (data.cast::<u64>(), 1));
+        assert!(chain_owners_disjoint(s, base, &params, &views));
+    }
+}
+
+#[test]
+fn native_record_field_blocks_a_writable_tail_over_the_child_descriptor() {
+    let mut vm = writer();
+    let backing = one_element(&mut vm, TypeId::LIST);
+    let data = Value::from_ptr(backing.as_ptr());
+    // The two descriptors share their element buffer. Replacing the field
+    // changes which descriptor is live without changing the element view.
+    let first = list(&mut vm, TypeId::LIST, 1, 1, data);
+    let second = list(&mut vm, TypeId::LIST, 1, 1, data);
+    let tail = list(&mut vm, TypeId::LIST, 1, 1, second);
+    let descriptor = second
+        .as_ptr::<u8>()
+        .wrapping_add(crate::interpreter::OBJECT_HEADER_SIZE);
+    let record = slots(&mut vm, RECORD, &[first]);
+    let s = &mut vm.state;
+    let base = s.reg_base();
+    s.set_reg(Reg(0), record);
+    s.set_reg(Reg(1), tail);
+    let [parent, child] = field_params(None, false);
+    let mut views = [JitArrayView::default(); 3];
+    for field in [first, second, first] {
+        s.set_reg(Reg(4), field);
+        set_field(s, Reg(0), 0, Reg(4)).unwrap();
+        for writable in [false, true] {
+            let extra = VerifiedArrayViewParam {
+                param_idx: 1,
+                view_idx: 2,
+                writable,
+                kind: ViewKind::DynamicArray {
+                    elem: ArrayElemKind::Int,
+                },
+            };
+            let params = [parent, child, extra];
+            assert!(resolve_live_view_table(s, base, &params[..2], &mut views));
+            assert!(resolve_live_view_table(s, base, &params[2..], &mut views));
+            assert_eq!(views[1].data, backing.data_ptr().cast::<u64>());
+            // A store via the tail would change the second descriptor's
+            // length even though all three element ranges are disjoint.
+            assert_eq!(views[2].data, descriptor.cast::<u64>());
+            assert_eq!(chain_owners_disjoint(s, base, &params, &views), !writable);
+        }
+    }
 }
 
 #[test]

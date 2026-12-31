@@ -72,13 +72,9 @@ pub(super) fn resolve_live_indexed_view(
         Some(n) => usize::try_from(n).ok()?.checked_mul(size_of::<Value>())?,
         None => 0,
     };
-    let address = place.value.as_ptr::<u8>();
-    let allocation = state.heap.backing_view_for(address, hint);
+    let allocation = state.heap.exact_backing(place.value.as_ptr())?;
     let owner = allocation.owner?;
-    if owner != address || allocation.data != owner.wrapping_add(heap::OBJECT_HEADER_SIZE) {
-        return None;
-    }
-    // SAFETY: backing_view_for proved exact membership and returned the
+    // SAFETY: exact_backing proved exact membership and returned the
     // allocator's live pointer. No guest code executes during validation.
     let header = unsafe { &*owner.cast::<heap::ObjectHeader>() };
     let bytes = allocation.payload_size?;
@@ -116,7 +112,7 @@ pub(super) fn resolve_live_indexed_view(
     // SAFETY: the exact allocation, live header and physical extent were
     // verified above. Decode the descriptor before releasing the heap loan.
     let (storage, exact_backing) =
-        unsafe { Storage::from_descriptor(state, owner.cast(), extent) }.ok()?;
+        unsafe { Storage::from_descriptor::<true>(state, owner.cast(), extent) }.ok()?;
     if length.is_some_and(|n| n != storage.len as u64) {
         return None;
     }
@@ -185,7 +181,7 @@ impl Storage {
             return Err(invalid("List storage requires a live List object"));
         }
         // SAFETY: contains established exact membership in the borrowed heap.
-        unsafe { Self::from_descriptor(state, owner, extent) }.map(|(storage, _)| storage)
+        unsafe { Self::from_descriptor::<false>(state, owner, extent) }.map(|(storage, _)| storage)
     }
 
     /// The second result identifies an exact backing header for this lookup
@@ -198,7 +194,7 @@ impl Storage {
     // The two callers consume different parts of the result. Specialize the
     // native caller to managed storage and keep a single layout decoder.
     #[inline(always)]
-    unsafe fn from_descriptor(
+    unsafe fn from_descriptor<const EXACT_HEADER: bool>(
         state: &InterpreterState,
         owner: *mut heap::ObjectHeader,
         extent: Extent,
@@ -267,11 +263,18 @@ impl Storage {
         }
         let required = capacity.checked_mul(width)
             .ok_or_else(|| invalid("List storage capacity byte extent overflow"))?;
-        let backing = state.heap.backing_view_for(data, required);
+        // Direct interpreter reads also use ManagedRead and may legitimately
+        // name the first payload byte. Only the JIT mandates a header.
+        let backing = if EXACT_HEADER {
+            state.heap.exact_backing(data)
+                .ok_or_else(|| invalid("expected an exact managed List backing"))?
+        } else {
+            state.heap.backing_view_for(data, required)
+        };
         let extent = match (backing.owner, backing.payload_size) {
             (Some(base), Some(bytes)) => {
                 if !matches!(extent, Extent::Physical) {
-                    // SAFETY: backing_view_for supplies the exact base of a live
+                    // SAFETY: both lookups supply the exact base of a live
                     // managed object. No mutation or reentry since that lookup.
                     let buffer = unsafe { &*base.cast::<heap::ObjectHeader>() };
                     if base == owner.cast() || !buffer.is_valid() {
@@ -309,7 +312,7 @@ impl Storage {
             ));
         }
         // Compare the decoded address while the allocator's live base is in
-        // hand. The data pointer itself always comes from backing_view_for.
+        // hand. The data pointer always comes from the allocator.
         let exact_backing = backing.owner.filter(|&base| base == data).map(|base| base.addr());
         Ok((storage(backing.data), exact_backing))
     }

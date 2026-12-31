@@ -570,6 +570,16 @@ impl Objects {
     /// directory lookup. An aligned candidate still needs a live owner.
     #[inline]
     pub(super) fn get(&self, ptr: *const ObjectHeader) -> Option<NonNull<ObjectHeader>> {
+        self.allocation(ptr).map(|(owner, _)| owner)
+    }
+
+    /// Return both identity and physical size from one exact header probe.
+    /// No payload-address fallback is valid for a managed native loan.
+    #[inline]
+    pub(super) fn allocation(
+        &self,
+        ptr: *const ObjectHeader,
+    ) -> Option<(NonNull<ObjectHeader>, usize)> {
         if !ObjectHeader::ptr_is_aligned(ptr.cast()) {
             return None;
         }
@@ -579,14 +589,16 @@ impl Objects {
     // Keep the full directory probe, including hashers and register saves,
     // off the common rejection path for interior byte addresses.
     #[inline(never)]
-    fn exact_header(&self, address: usize) -> Option<NonNull<ObjectHeader>> {
+    fn exact_header(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
         if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
-            return page.locate(address).map(|slot| page.pointer(slot));
+            return Some((page.pointer(page.locate(address)?), page.class.bytes()));
         }
-        self.standalone
-            .get(&address)
-            .map(|storage| storage.base.cast())
+        let storage = self.standalone.get(&address)?;
+        Some((
+            storage.base.cast(),
+            storage.layout.size() - OBJECT_HEADER_SIZE,
+        ))
     }
 
     /// Return the allocation's own header and physical payload bound. A

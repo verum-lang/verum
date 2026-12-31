@@ -330,3 +330,35 @@ fn tracing_raw_backing_does_not_grant_byte_access_or_index_canonical_storage() {
         }
     }
 }
+
+#[test]
+fn native_header_lookup_attests_the_live_allocation_and_physical_size() {
+    let mut heap = Heap::new();
+    let foreign = Heap::new();
+    for bytes in [0, 16, 4096] {
+        let object = heap.alloc(TypeId::UNIT, bytes).unwrap();
+        let base = object.as_ptr().cast::<u8>();
+        let data = object.data_ptr();
+        let view = heap.exact_backing(base).unwrap();
+        assert_eq!(view.owner, Some(base));
+        assert_eq!(view.data, data);
+        assert_eq!(view.payload_size, Some(bytes));
+        assert!(foreign.exact_backing(base).is_none());
+        assert!(heap.exact_backing(data).is_none());
+        assert!(heap.exact_backing(base.wrapping_add(1)).is_none());
+        // SAFETY: the fixture owns this occupied allocation, and restores
+        // the size before any operation other than checking its extent.
+        unsafe {
+            for declared in [bytes + 8, bytes / 2] {
+                (*object.as_ptr()).size = declared as u32;
+                assert_eq!(
+                    heap.exact_backing(base).unwrap().payload_size,
+                    Some(bytes.min(declared))
+                );
+            }
+            (*object.as_ptr()).size = bytes as u32;
+            heap.free(object);
+        }
+        assert!(heap.exact_backing(base).is_none());
+    }
+}
