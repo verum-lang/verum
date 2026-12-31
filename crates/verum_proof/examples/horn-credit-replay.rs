@@ -42,88 +42,32 @@
 //! or an unbounded invariant. Open inventories and resource limits give unknown.
 //! To export the test vectors select a new directory via VERUM_HORN_CREDIT_SAMPLE_DIR
 //! and run the example test export_reviewed_prefix. No inputs are fetched.
+#[allow(dead_code)]
+mod credit_wire;
 #[path = "graph_replay/wire.rs"]
 #[allow(dead_code)]
 mod wire;
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{IgnoredAny, SeqAccess, Visitor},
-};
+use credit_wire::{Machine, Name, Reject, Result, Rows, frame, hash};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    env, fmt,
+    env,
     fs::File,
     io::{self, Read, Write},
-    marker::PhantomData,
     process::ExitCode,
 };
+#[cfg(test)]
+use verum_proof::admission::MAX_BYTES;
 use verum_proof::{
-    admission::{MAX_BYTES, MAX_DEPTH, MAX_NODES},
+    admission::MAX_DEPTH,
     clause_intent::{self as intent, Request, Token},
     ground::{self, Value as V},
     horn_credit::{self as credit, Claim, Operation, Plan, Prepared},
-    transition_table::{Answer, Cell, Input, Table, Transition},
+    transition_table::{Answer, Input},
 };
 use wire::Object;
 
 const PROFILE: &str = "verum-prefix-credit/1";
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Reject {
-    Io,
-    Malformed,
-    ApprovalMismatch,
-    ProfileMismatch,
-    CheckerMismatch,
-    Incomplete,
-    ResourceExhausted,
-    Unsupported,
-    InvalidScope,
-    InputMismatch,
-    ArithmeticRange,
-    InvalidProof,
-}
-type Result<T> = std::result::Result<T, Reject>;
-
-// Limits are checked before interpretation. Excess elements are drained so
-// malformed trailing syntax cannot silently complete a shorter request.
-struct Rows<T, const N: usize = MAX_NODES>(Vec<T>, bool);
-impl<T, const N: usize> Rows<T, N> {
-    fn get(&self) -> Result<&[T]> {
-        if self.1 {
-            Err(Reject::ResourceExhausted)
-        } else {
-            Ok(&self.0)
-        }
-    }
-}
-impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Rows<T, N> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Seq<T, const N: usize>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Seq<T, N> {
-            type Value = Rows<T, N>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut rows = Vec::new();
-                while let Some(row) = seq.next_element()? {
-                    if rows.len() == N {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        return Ok(Rows(rows, true));
-                    }
-                    rows.push(row);
-                }
-                Ok(Rows(rows, false))
-            }
-        }
-        d.deserialize_seq(Seq::<T, N>(PhantomData))
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(remote = "Token")]
@@ -146,18 +90,6 @@ enum Code {
 }
 #[derive(Deserialize)]
 struct Word(#[serde(with = "Code")] Token);
-type Name = Box<str>;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Machine {
-    owner: Name,
-    session: Name,
-    unit: Name,
-    initial: u16,
-    cells: Rows<Option<(u16, u64, u16)>>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -188,27 +120,6 @@ struct Model {
     goal: Object<Goal>,
 }
 
-fn hash(value: &str) -> Result<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|x| x.is_ascii_digit() || matches!(x, b'a'..=b'f'))
-    {
-        return Err(Reject::Malformed);
-    }
-    let mut data = [0; 32];
-    for (i, v) in data.iter_mut().enumerate() {
-        *v = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).map_err(|_| Reject::Malformed)?;
-    }
-    Ok(data)
-}
-
-fn index<T: Copy>(rows: &[T], n: u16) -> Result<T> {
-    rows.get(usize::from(n))
-        .copied()
-        .ok_or(Reject::InvalidScope)
-}
-
 impl Model {
     fn with_request<T>(&self, run: impl FnOnce(&Prepared, Request<'_>) -> Result<T>) -> Result<T> {
         if self.coverage.as_ref() != "closed" {
@@ -220,18 +131,8 @@ impl Model {
         let source_manifest_sha256 = hash(&self.source_manifest_sha256)?;
         let states = self.states.get()?;
         let alphabet = self.inputs.get()?;
-        if states.is_empty() || alphabet.is_empty() {
-            return Err(Reject::InvalidScope);
-        }
-        let cells = states
-            .len()
-            .checked_mul(alphabet.len())
-            .filter(|&n| n <= MAX_NODES)
-            .ok_or(Reject::ResourceExhausted)?;
         for Object(t) in &self.tables {
-            if t.cells.get()?.len() != cells {
-                return Err(Reject::Incomplete);
-            }
+            t.check_size(states.len(), alphabet.len())?;
         }
         let policy = &self.plan.0;
         let goal = &self.goal.0;
@@ -328,54 +229,6 @@ impl Model {
                 replies: &replies,
             },
         )
-    }
-}
-
-impl Machine {
-    fn expand<'a>(
-        &'a self,
-        states: &[&'a str],
-        inputs: &[Input<'a>],
-        replies: &[(&str, Answer<'a>)],
-    ) -> Result<Box<[Transition<'a>]>> {
-        self.cells
-            .get()?
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| {
-                let cell = match *cell {
-                    None => Cell::Absent,
-                    Some((out, cost, next)) => Cell::Step {
-                        answer: index(replies, out)?.1,
-                        cost,
-                        after: index(states, next)?,
-                    },
-                };
-                Ok(Transition {
-                    before: states[i / inputs.len()],
-                    input: inputs[i % inputs.len()],
-                    cell,
-                    session: &self.session,
-                })
-            })
-            .collect()
-    }
-
-    fn table<'a>(
-        &'a self,
-        states: &'a [&'a str],
-        inputs: &'a [Input<'a>],
-        rows: &'a [Transition<'a>],
-    ) -> Result<Table<'a>> {
-        Ok(Table {
-            owner: &self.owner,
-            initial: index(states, self.initial)?,
-            session: &self.session,
-            unit: &self.unit,
-            states,
-            inputs,
-            rows,
-        })
     }
 }
 
@@ -493,19 +346,6 @@ impl Evidence {
             Ok(())
         })
     }
-}
-
-fn frame(reader: impl Read, digest: &mut Option<String>) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Reject::Io)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(Reject::ResourceExhausted);
-    }
-    *digest = Some(blake3::hash(&bytes).to_hex().to_string());
-    Ok(bytes)
 }
 
 fn process(file: io::Result<impl Read>, pin: &str, evidence: Option<impl Read>) -> (u8, Value) {
