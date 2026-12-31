@@ -249,7 +249,7 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     assert!(validation.is_empty() && !validation.spilled());
     intact(&state);
 
-    // Even a refusal after staging every word cannot consume the owner.
+    // Even a refusal after staging every owning word cannot consume the owner.
     let mut work = DropStack::new();
     let mut budget = required - 1;
     let refused = list_storage::take_owned_elements(&mut state, value, &plan, |gen_id, list| {
@@ -261,11 +261,12 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     assert!(matches!(refused, Err(InterpreterError::InvalidOperand { message })
         if message == "after staging"));
     assert_eq!(budget, 0);
-    for field in fields.iter().rev() {
-        let Some(DropWork::Value(word, binding)) = work.pop() else { unreachable!() };
-        assert_eq!(word.to_bits(), field.to_bits());
-        assert!(matches!(binding.plan(), CleanupPlan::Text));
-    }
+    assert!(!work.spilled());
+    let Some(DropWork::TextBatch(mut words)) = work.pop() else { unreachable!() };
+    assert!(!words.spilled());
+    assert_eq!(words.pop().unwrap().to_bits(), fields[2].to_bits());
+    assert_eq!(words.pop().unwrap().to_bits(), fields[0].to_bits());
+    assert!(words.is_empty());
     assert!(matches!(work.pop(), Some(DropWork::Free { owner, .. }) if owner == value));
     assert!(work.is_empty());
     intact(&state);
@@ -292,6 +293,55 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     assert!(state.heap.read_projected_element(live).is_ok());
     assert!(state.heap.read_projected_element(element).is_err());
     assert!(state.heap.thin_ref(ticket).is_err());
+}
+
+#[test]
+fn split_drop_only_stages_non_inline_text_and_charges_the_complete_prefix() {
+    use super::super::{list_storage, text_storage};
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("split_batch".into())));
+    let plan = crate::drop_plan::build(&state.module, &TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+    }).unwrap();
+    for (prefix, heap_count) in [
+        ("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p///", 0),
+        ("long first/b/c/long middle///long third/long last", 4),
+    ] {
+        let source = state.heap.alloc_text(prefix.as_bytes()).unwrap();
+        let list = text_storage::split_checked(
+            &mut state, Value::from_ptr(source.as_ptr()), Value::from_small_string("/").unwrap(),
+        ).unwrap();
+        let fields = state.list_elements(list).unwrap();
+        let mut work = DropStack::new();
+        let mut budget = fields.len() + 1;
+        let refused = list_storage::take_owned_elements(&mut state, list, &plan, |generation, words| {
+            super::queue_list_drop(
+                &mut work, &mut budget, &WorkPlan::Borrowed(&plan), list, generation, words,
+            )?;
+            Err(InterpreterError::InvalidOperand { message: "inspect staged batch".into() })
+        });
+        assert!(matches!(refused, Err(InterpreterError::InvalidOperand { message })
+            if message == "inspect staged batch"));
+        assert_eq!(budget, 0);
+        assert!(!work.spilled());
+        if heap_count != 0 {
+            let Some(DropWork::TextBatch(words)) = work.pop() else { unreachable!() };
+            assert_eq!(words.len(), heap_count);
+            assert!(words.spilled());
+            assert!(words.iter().eq(fields.iter().filter(|word| !word.is_small_string())));
+        }
+        assert!(matches!(work.pop(), Some(DropWork::Free { owner, .. }) if owner == list));
+        assert!(work.is_empty());
+        assert_eq!(state.list_elements(list).unwrap(), fields);
+        state.config.typed_copy_limits.max_work = fields.len() + 2;
+        validate_typed_drop(&state, list, &plan).unwrap();
+        execute_typed_drop(&mut state, list, &plan).unwrap();
+        for field in fields.iter().filter(|word| !word.is_small_string()) {
+            assert!(!state.heap.contains(field.as_ptr()));
+        }
+        assert!(!state.heap.contains(list.as_ptr()));
+        assert!(state.heap.contains(source.as_ptr()));
+    }
 }
 
 #[test]

@@ -1813,6 +1813,8 @@ type DropStack<'a> = smallvec::SmallVec<[DropWork<'a>; 2]>;
 /// Both phases traverse them with a bounded work list on the ordinary stack.
 enum DropWork<'a> {
     Value(Value, WorkPlan<'a>),
+    // After detachment retain only owning words, never the list backing.
+    TextBatch(smallvec::SmallVec<[Value; 2]>),
     Field { owner: Value, generation: u32, offset: usize, plan: WorkPlan<'a> },
     Free { owner: Value, generation: u32 },
     FreeMap(super::flat_map::PendingDrop),
@@ -1853,13 +1855,19 @@ fn remaining_drop_work(budget: usize, count: usize) -> InterpreterResult<usize> 
     })
 }
 
+fn reserve_drop_slots<T: smallvec::Array>(work: &mut smallvec::SmallVec<T>, count: usize)
+    -> InterpreterResult<()>
+{
+    work.try_reserve(count).map_err(|_| InterpreterError::InvalidOperand {
+        message: "cannot allocate typed destruction workspace".into(),
+    })
+}
+
 fn reserve_drop_work(work: &mut DropStack<'_>, count: usize, budget: &mut usize)
     -> InterpreterResult<()>
 {
     let remaining = remaining_drop_work(*budget, count)?;
-    work.try_reserve(count).map_err(|_| InterpreterError::InvalidOperand {
-        message: "cannot allocate typed destruction workspace".into(),
-    })?;
+    reserve_drop_slots(work, count)?;
     *budget = remaining;
     Ok(())
 }
@@ -1906,6 +1914,24 @@ fn queue_list_drop<'a>(
     list: super::list_storage::OwnedElements<'_, '_>,
 ) -> InterpreterResult<()> {
     let values = list.values();
+    if matches!(list.element.as_ref(), CleanupPlan::Text) {
+        // Each slot still consumes one unit of fuel. Nothing can be
+        // detached before the complete prefix has been staged.
+        let remaining = remaining_drop_work(*budget, values.len() + 1)?;
+        let mut words = smallvec::SmallVec::new();
+        for word in values {
+            if word.is_unit() || word.is_small_string() { continue; }
+            reserve_drop_slots(&mut words, 1)?;
+            words.push(word);
+        }
+        reserve_drop_slots(work, 1 + usize::from(!words.is_empty()))?;
+        *budget = remaining;
+        work.push(DropWork::Free { owner, generation });
+        if !words.is_empty() {
+            work.push(DropWork::TextBatch(words));
+        }
+        return Ok(());
+    }
     // Nontrivial elements occupy complete Value slots in a checked byte
     // extent, so one additional owner visit always fits in usize.
     reserve_drop_work(work, values.len() + 1, budget)?;
@@ -2082,6 +2108,12 @@ fn execute_drop_plan(
     while let Some(item) = work.pop() {
         let (value, binding) = match item {
             DropWork::Value(value, plan) => (value, plan),
+            DropWork::TextBatch(mut words) => {
+                while let Some(word) = words.pop() {
+                    super::text_storage::TextStorage::checked(state, word)?.destroy(state)?;
+                }
+                continue;
+            }
             DropWork::Field { owner, generation, offset, plan } => {
                 let pointer = live_drop_owner(state, owner, generation)?;
                 // SAFETY: the exact generation still owns this header. The

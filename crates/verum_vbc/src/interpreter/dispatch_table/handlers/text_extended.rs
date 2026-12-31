@@ -295,44 +295,11 @@ fn text_extended_body(
             };
             state.set_reg(dst, result);
         }
-        Some(TextSubOpcode::IntToText) => {
-            let value_reg = read_reg(state)?;
-            let v = state.get_reg(value_reg);
-            // Width-aware arm (T0272): a boxed-i128 renders at full width —
-            // `as_i64()` is the deliberate lossy low-64 window and would print
-            // `Int128::MAX` as `-1`. Signedness comes from the opcode (this is
-            // the signed render op), never from the box tag: an arithmetic
-            // result carries the constructor's default tag, not the static type.
-            let s = if v.is_boxed_i128() {
-                format!("{}", v.as_i128_raw() as i128)
-            } else {
-                format!("{}", v.as_i64())
-            };
-            let text_val = super::string_helpers::alloc_string_value(state, &s)?;
-            state.set_reg(dst, text_val);
-        }
-        Some(TextSubOpcode::UIntToText) => {
-            // Unsigned sibling of IntToText — the display leg of the
-            // sized-int signedness contract (T0364).  The nan-box tag
-            // carries no signedness, so codegen picks this op (via
-            // `emit_value_to_text`) whenever the operand's static type
-            // is an unsigned integer; here we simply reinterpret the
-            // raw 64 bits as `u64` before rendering, so a `UInt64` with
-            // the high bit set prints its full magnitude instead of the
-            // i64 two's-complement negative.
-            let value_reg = read_reg(state)?;
-            let v = state.get_reg(value_reg);
-            // Width-aware arm (T0272): a boxed-i128 read through the u64
-            // window would print `UInt128::MAX` as `18446744073709551615`
-            // (its low word). Render the full raw bits as u128 — unsigned
-            // by this opcode's contract, regardless of the box tag.
-            let s = if v.is_boxed_i128() {
-                format!("{}", v.as_i128_raw())
-            } else {
-                format!("{}", v.as_i64() as u64)
-            };
-            let text_val = super::string_helpers::alloc_string_value(state, &s)?;
-            state.set_reg(dst, text_val);
+        Some(op @ (TextSubOpcode::IntToText | TextSubOpcode::UIntToText)) => {
+            let src = read_reg(state)?;
+            let value = state.get_reg(src);
+            let text = integer_text(state, value, op == TextSubOpcode::UIntToText)?;
+            state.set_reg(dst, text);
         }
         Some(TextSubOpcode::FloatToText) => {
             let value_reg = read_reg(state)?;
@@ -455,3 +422,34 @@ fn text_extended_body(
 
     Ok(DispatchResult::Continue)
 }
+
+/// Render with Rust's integer Display directly into bounded scratch. Decimal
+/// u128 needs at most 39 digits, and i128::MIN also needs the sign. Only
+/// the canonical guest Text can outlive this instruction. T0272 and T0364
+/// select width from the actual box, signedness from the issued opcode.
+fn integer_text(
+    state: &mut InterpreterState,
+    value: Value,
+    unsigned: bool,
+) -> InterpreterResult<Value> {
+    use std::io::Write;
+
+    const WIDTH: usize = 40;
+    let mut bytes = [0u8; WIDTH];
+    let mut rest = bytes.as_mut_slice();
+    match (value.is_boxed_i128(), unsigned) {
+        (false, false) => write!(rest, "{}", value.as_i64()),
+        (false, true) => write!(rest, "{}", value.as_i64() as u64),
+        (true, false) => write!(rest, "{}", value.as_i128_raw() as i128),
+        (true, true) => write!(rest, "{}", value.as_i128_raw()),
+    }
+    .map_err(|_| InterpreterError::InvalidOperand {
+        message: "decimal integer exceeds its representation bound".into(),
+    })?;
+    let written = WIDTH - rest.len();
+    super::string_helpers::alloc_text_bytes_value(state, &bytes[..written])
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/integer_text.rs"]
+mod integer_text_tests;
