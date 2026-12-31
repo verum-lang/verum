@@ -826,3 +826,6 @@ mod lifecycle {
         }
     }
 }
+
+#[path = "paid_suffix/attempts.rs"]
+mod attempts;
