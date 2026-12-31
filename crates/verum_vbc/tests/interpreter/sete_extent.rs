@@ -184,3 +184,249 @@ fn live_bridge_subrange_remains_interpreted_and_checks_retirement() {
     ));
     cbgr_user_deallocate(&mut vm.state, base);
 }
+
+#[test]
+fn native_indexed_view_selects_the_current_storage_each_time() {
+    use super::super::{ViewStorage as Shape, resolve_live_indexed_view as resolve};
+    let mut vm = writer();
+    let direct = slots(&mut vm, TypeId::ARRAY, &[Value::from_i64(101)]);
+    let backing = one_element(&mut vm, TypeId::LIST);
+    let repeated = list(
+        &mut vm,
+        TypeId::LIST,
+        1,
+        1,
+        Value::from_ptr(backing.as_ptr()),
+    );
+    let arg = Value::cbgr_regref(4, vm.state.registers.get_generation(4), true);
+    let fixed = Shape::Array { length: Some(1) };
+    let dynamic = Shape::Array { length: None };
+    let field = Shape::ArrayField { length: 1 };
+    let inline_data = direct
+        .as_ptr::<u8>()
+        .wrapping_add(crate::interpreter::OBJECT_HEADER_SIZE);
+    for (receiver, data) in [
+        (direct, inline_data),
+        (repeated, backing.data_ptr()),
+        (direct, inline_data),
+    ] {
+        vm.state.set_reg(Reg(4), receiver);
+        let target = Some((data.cast::<u64>(), 1));
+        for shape in [fixed, dynamic] {
+            assert_eq!(resolve(&vm.state, arg, shape, true), target);
+            assert_eq!(resolve(&vm.state, arg, shape, false), target);
+        }
+        assert_eq!(resolve(&vm.state, receiver, field, false), target);
+        assert_eq!(
+            resolve_live_list_view(&vm.state, arg, false).is_some(),
+            receiver.bits() == repeated.bits()
+        );
+        for n in [0, 2, u64::MAX] {
+            let mismatch = Shape::Array { length: Some(n) };
+            assert!(resolve(&vm.state, arg, mismatch, false).is_none());
+        }
+    }
+    // A field typed as a fixed array cannot introduce a new array loan.
+    assert!(resolve(&vm.state, arg, field, false).is_none());
+    let shared = Value::cbgr_regref(4, vm.state.registers.get_generation(4), false);
+    for shape in [fixed, dynamic] {
+        assert!(resolve(&vm.state, shared, shape, false).is_some());
+        assert!(resolve(&vm.state, shared, shape, true).is_none());
+    }
+    vm.state.registers.bump_generation(4);
+    vm.state.set_reg(Reg(4), direct);
+    for shape in [fixed, dynamic] {
+        assert!(resolve(&vm.state, arg, shape, false).is_none());
+        assert!(resolve(&vm.state, arg, shape, true).is_none());
+    }
+}
+
+#[test]
+fn native_indexed_view_rejects_non_word_arrays_and_partial_descriptors() {
+    use super::super::{ViewStorage as Shape, resolve_live_indexed_view as resolve};
+    let mut vm = writer();
+    let short = vm.state.heap.alloc(TypeId::ARRAY, 9).unwrap();
+    let truncated = slots(&mut vm, TypeId::LIST, &[Value::from_i64(1)]);
+    let packed = one_element(&mut vm, TypeId::BYTE_LIST);
+    let bytes = list(
+        &mut vm,
+        TypeId::BYTE_LIST,
+        1,
+        1,
+        Value::from_ptr(packed.as_ptr()),
+    );
+    let array = slots(&mut vm, TypeId::ARRAY, &[Value::from_i64(7)]);
+    for kind in [
+        Shape::Array { length: None },
+        Shape::Array { length: Some(1) },
+        Shape::ArrayField { length: 1 },
+    ] {
+        for receiver in [Value::from_ptr(short.as_ptr()), truncated, bytes] {
+            assert!(resolve(&vm.state, receiver, kind, false).is_none());
+            assert!(resolve(&vm.state, receiver, kind, true).is_none());
+        }
+        assert!(resolve(&vm.state, array, kind, true).is_some());
+    }
+    let header = array.as_ptr::<crate::interpreter::ObjectHeader>();
+    // SAFETY: only the test owns this live fixture, with no pending view.
+    unsafe { (*header).attenuate_capabilities(!Capabilities::WRITE) };
+    for kind in [
+        Shape::Array { length: None },
+        Shape::Array { length: Some(1) },
+        Shape::ArrayField { length: 1 },
+    ] {
+        assert!(resolve(&vm.state, array, kind, true).is_none());
+        assert!(resolve(&vm.state, array, kind, false).is_some());
+    }
+}
+
+const RECORD: TypeId = TypeId(2301);
+
+fn field_view(vm: &Interpreter, length: Option<u64>, writable: bool) -> Option<(*mut u64, u64)> {
+    use crate::{
+        interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table,
+        jit::{
+            JitArrayView,
+            verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
+        },
+    };
+    let params = [
+        VerifiedArrayViewParam {
+            param_idx: 0,
+            view_idx: 0,
+            writable,
+            kind: ViewKind::Record {
+                type_id: RECORD,
+                field_count: 1,
+            },
+        },
+        VerifiedArrayViewParam {
+            param_idx: 0,
+            view_idx: 1,
+            writable,
+            kind: ViewKind::RecordFieldArray {
+                owner_view_idx: 0,
+                field_idx: 0,
+                fixed_len: length,
+                elem: ArrayElemKind::Int,
+            },
+        },
+    ];
+    let mut views = [JitArrayView::default(); 2];
+    resolve_live_view_table(&vm.state, vm.state.reg_base(), &params, &mut views)
+        .then(|| (views[1].data, views[1].len))
+}
+
+#[test]
+fn native_record_field_keeps_the_parent_and_child_loan_restrictions() {
+    let mut vm = writer();
+    let backing = one_element(&mut vm, TypeId::LIST);
+    let descriptor = list(
+        &mut vm,
+        TypeId::LIST,
+        1,
+        1,
+        Value::from_ptr(backing.as_ptr()),
+    );
+    let target = Some((backing.data_ptr().cast::<u64>(), 1));
+    vm.state.set_reg(Reg(4), descriptor);
+    for mutable in [false, true] {
+        let inner = Value::cbgr_regref(4, vm.state.registers.get_generation(4), mutable);
+        let record = slots(&mut vm, RECORD, &[inner]);
+        vm.state.set_reg(Reg(3), record);
+        for outer in [false, true] {
+            let loan = Value::cbgr_regref(3, vm.state.registers.get_generation(3), outer);
+            vm.state.set_reg(Reg(0), loan);
+            for length in [None, Some(1)] {
+                assert_eq!(field_view(&vm, length, false), target);
+                assert_eq!(field_view(&vm, length, true).is_some(), mutable && outer);
+            }
+            assert!(field_view(&vm, Some(2), false).is_none());
+        }
+    }
+    vm.state.registers.bump_generation(4);
+    vm.state.set_reg(Reg(4), descriptor);
+    assert!(field_view(&vm, None, false).is_none());
+    assert!(field_view(&vm, Some(1), false).is_none());
+
+    let direct = slots(&mut vm, TypeId::ARRAY, &[Value::from_i64(21)]);
+    let record = slots(&mut vm, RECORD, &[direct]);
+    vm.state.set_reg(Reg(0), record);
+    assert!(field_view(&vm, Some(1), true).is_some());
+    assert!(field_view(&vm, Some(0), false).is_none());
+    assert!(field_view(&vm, None, false).is_none());
+    for owner in [record, direct] {
+        let address = owner.as_ptr::<u8>().addr();
+        let ticket = vm
+            .state
+            .heap
+            .project_object_field(address, 0, Capabilities::READ_ONLY)
+            .unwrap();
+        assert!(field_view(&vm, Some(1), true).is_none());
+        assert!(field_view(&vm, Some(1), false).is_some());
+        assert!(vm.state.heap.read_projected_element(ticket).is_ok());
+        vm.state.heap.revoke_projections(address);
+        assert!(field_view(&vm, Some(1), true).is_some());
+    }
+    let wrong_shape = slots(&mut vm, RECORD, &[direct, direct]);
+    vm.state.set_reg(Reg(0), wrong_shape);
+    assert!(field_view(&vm, Some(1), false).is_none());
+}
+
+#[test]
+fn native_write_checks_the_projection_owner_and_the_list_backing() {
+    use super::super::{Extent, Storage};
+    let mut vm = writer();
+    let backing = one_element(&mut vm, TypeId::LIST);
+    let owner = list(
+        &mut vm,
+        TypeId::LIST,
+        1,
+        1,
+        Value::from_ptr(backing.as_ptr()),
+    );
+    let record = slots(&mut vm, RECORD, &[owner]);
+    vm.state.set_reg(Reg(0), record);
+    let storage = Storage::from_owner(&vm.state, owner, Extent::LiveRead).unwrap();
+    assert!(resolve_live_list_view(&vm.state, owner, true).is_some());
+    let slice = storage
+        .project(&mut vm.state, Capabilities::READ_ONLY)
+        .unwrap();
+    assert!(vm.state.heap.has_projections(owner.as_ptr::<u8>().addr()));
+    assert!(!vm.state.heap.has_projections(backing.as_ptr().addr()));
+    assert!(resolve_live_list_view(&vm.state, slice, false).is_none());
+    assert!(resolve_live_list_view(&vm.state, owner, true).is_none());
+    for length in [None, Some(1)] {
+        assert!(field_view(&vm, length, true).is_none());
+        assert!(field_view(&vm, length, false).is_some());
+    }
+    assert_eq!(
+        vm.state
+            .heap
+            .read_projected_index(slice, 0)
+            .unwrap()
+            .try_as_i64(),
+        Some(73)
+    );
+    vm.state
+        .heap
+        .revoke_projections(owner.as_ptr::<u8>().addr());
+    assert!(field_view(&vm, Some(1), true).is_some());
+    let address = backing.as_ptr().addr();
+    let element = vm
+        .state
+        .heap
+        .project_object_field(address, 0, Capabilities::READ_ONLY)
+        .unwrap();
+    assert!(field_view(&vm, Some(1), true).is_none());
+    assert_eq!(
+        vm.state
+            .heap
+            .read_projected_element(element)
+            .unwrap()
+            .try_as_i64(),
+        Some(73)
+    );
+    vm.state.heap.revoke_projections(address);
+    assert!(field_view(&vm, Some(1), true).is_some());
+}

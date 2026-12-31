@@ -19,17 +19,30 @@ fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     }
 }
 
-/// Validate a live, managed `List` receiver (`&List<T>` or `&mut List<T>`) for
-/// checked baseline JIT indexed reads/writes (T6607).
-///
-/// Enforces every CBGR generation, epoch, and `READ` (plus `WRITE` when
-/// `writable`) capability check through `resolve_receiver_place`, verifies live
-/// managed `TypeId::LIST` header + managed backing storage with `len <= cap`,
-/// and rejects projected slices, raw/bridge backings, or active autodiff
-/// recordings (falling back losslessly to Tier-0).
+/// The same array type can be backed by a repeated literal (List) or
+/// direct inline slots (ARRAY). A List declaration accepts only the former.
+#[derive(Clone, Copy)]
+pub(super) enum ViewStorage {
+    List,
+    Array { length: Option<u64> },
+    ArrayField { length: u64 },
+}
+
 pub(crate) fn resolve_live_list_view(
     state: &InterpreterState,
     receiver: Value,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
+    resolve_live_indexed_view(state, receiver, ViewStorage::List, writable)
+}
+
+/// Select the storage layout from one live owner lookup. In particular a
+/// direct array does not pass through a failing List descriptor decode.
+/// The loan and both physical allocations are checked anew on every entry.
+pub(super) fn resolve_live_indexed_view(
+    state: &InterpreterState,
+    receiver: Value,
+    shape: ViewStorage,
     writable: bool,
 ) -> Option<(*mut u64, u64)> {
     if state.scalar_recording.is_some()
@@ -39,11 +52,72 @@ pub(crate) fn resolve_live_list_view(
         return None;
     }
     let place = super::cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
+    if !place.capabilities.has(Capabilities::READ) || !place.value.is_regular_ptr() {
+        return None;
+    }
     if writable {
         place.require_write().ok()?;
     }
-    let extent = if writable { Extent::ManagedWrite } else { Extent::ManagedRead };
-    let storage = Storage::from_owner(state, place.value, extent).ok()?;
+    let length = match shape {
+        ViewStorage::List => None,
+        ViewStorage::Array { length } => length,
+        ViewStorage::ArrayField { length } => Some(length),
+    };
+    let hint = match length {
+        Some(n) => usize::try_from(n).ok()?.checked_mul(size_of::<Value>())?,
+        None => 0,
+    };
+    let address = place.value.as_ptr::<u8>();
+    let allocation = state.heap.backing_view_for(address, hint);
+    let owner = allocation.owner?;
+    if owner != address || allocation.data != owner.wrapping_add(heap::OBJECT_HEADER_SIZE) {
+        return None;
+    }
+    // SAFETY: backing_view_for proved exact membership and returned the
+    // allocator's live pointer. No guest code executes during validation.
+    let header = unsafe { &*owner.cast::<heap::ObjectHeader>() };
+    let bytes = allocation.payload_size?;
+    // A sequence projection is indexed by the container, even when its
+    // payload is a separate allocation. Check the backing independently
+    // below, since it may also be the root of its own projection.
+    if bytes != header.size as usize
+        || (writable
+            && (state.heap.has_projections(owner.addr())
+                || state.source_heap_slots.contains_key(&owner.addr())))
+    {
+        return None;
+    }
+    if header.type_id == crate::TypeId::ARRAY {
+        // A fixed array embedded in a record must be the field's own
+        // direct object. An indirect List may still use its descriptor.
+        if matches!(shape, ViewStorage::List)
+            || (matches!(shape, ViewStorage::ArrayField { .. })
+                && receiver.bits() != place.value.bits())
+            || !header.is_valid()
+            || header.flags.contains(heap::ObjectFlags::VARIANT)
+            || !bytes.is_multiple_of(size_of::<Value>())
+            || length.is_some_and(|_| bytes != hint)
+            || header.capabilities & Capabilities::READ == 0
+            || (writable && header.capabilities & Capabilities::WRITE == 0)
+        {
+            return None;
+        }
+        return Some((allocation.data.cast(), (bytes / size_of::<Value>()) as u64));
+    }
+    if header.type_id != crate::TypeId::LIST {
+        return None;
+    }
+    let extent = if writable {
+        Extent::ManagedWrite
+    } else {
+        Extent::ManagedRead
+    };
+    // SAFETY: the exact allocation, live header and physical extent were
+    // verified above. Decode the descriptor before releasing the heap loan.
+    let storage = unsafe { Storage::from_descriptor(state, owner.cast(), extent) }.ok()?;
+    if length.is_some_and(|n| n != storage.len as u64) {
+        return None;
+    }
     if storage.capacity == 0 && storage.data.is_null() {
         return Some((std::ptr::null_mut(), 0));
     }
@@ -112,7 +186,19 @@ impl Storage {
         if owner.is_null() || !state.heap.contains(owner) {
             return Err(invalid("List storage requires a live List object"));
         }
-        // SAFETY: exact membership proves the live object header.
+        // SAFETY: contains established exact membership in the borrowed heap.
+        unsafe { Self::from_descriptor(state, owner, extent) }
+    }
+
+    /// # Safety
+    /// `owner` must be the start of a live allocation in `state.heap`.
+    /// No mutator may run between that lookup and descriptor validation.
+    unsafe fn from_descriptor(
+        state: &InterpreterState,
+        owner: *mut heap::ObjectHeader,
+        extent: Extent,
+    ) -> InterpreterResult<Self> {
+        // SAFETY: exact membership is required by the caller.
         let header = unsafe { &*owner };
         if extent.managed() && header.type_id != crate::TypeId::LIST {
             return Err(invalid("expected a live direct List"));
