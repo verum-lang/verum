@@ -47,12 +47,17 @@ fn issue(all: &Complete<'_>, key: Selector<'_>, query: Query, proofs: &[Evidence
 
 #[test]
 fn full_guard_and_two_fence_counterexamples() {
+    let strengthened = require_grant(SOURCE);
     let removed = SOURCE.replacen(
         " && cur_fence == req_fence && now < expires_at",
         " && now < expires_at",
         1,
     );
-    for (source, weak) in [(SOURCE, false), (removed.as_str(), true)] {
+    for (source, weak, grant) in [
+        (SOURCE, false, false),
+        (removed.as_str(), true, false),
+        (strengthened.as_str(), false, true),
+    ] {
         let file = FilePlan::prepare(source, Scope::Only(&[NAME])).unwrap();
         let selection = file.selections().next().unwrap();
         assert!(matches!(
@@ -61,7 +66,7 @@ fn full_guard_and_two_fence_counterexamples() {
         ));
         let all = Complete::guard_from_selection(selection).unwrap();
         let keys: Box<[_]> = all.selectors().collect();
-        assert_eq!(keys.len(), 3);
+        assert_eq!(keys.len(), if grant { 4 } else { 3 });
         assert_eq!(all.arms(), &[Then, Else]);
 
         all.with_request(keys[0], Domain, |q| {
@@ -140,6 +145,10 @@ fn full_guard_and_two_fence_counterexamples() {
             domain: &domains[i],
             violations: &arms[i],
         });
+        if grant {
+            check_grant(&all, keys[3], sent);
+            continue;
+        }
         let expected = if weak {
             CompleteOutcome::Counterexample {
                 slot: 0,
@@ -212,7 +221,7 @@ fn self_order_is_empty_and_mixed_connectives_are_unsupported() {
 #[test]
 fn constant_refusal_meets_only_the_three_negative_conditions() {
     let refusal = SOURCE.replacen(BODY, "false", 1);
-    let strengthened = super::strengthen(&refusal);
+    let strengthened = require_grant(&refusal);
     let allowed = Model(&[1, 7, 1, 10, 7, 1, 9, 0]);
     for (source, count) in [(refusal.as_str(), 3), (strengthened.as_str(), 4)] {
         let file = FilePlan::prepare(source, Scope::Only(&[NAME])).unwrap();
@@ -265,4 +274,72 @@ fn constant_refusal_meets_only_the_three_negative_conditions() {
         };
         assert_eq!(all.replay(&sent), Ok(expected));
     }
+}
+
+// State the policy separately from the submitted body. The request comes
+// first in each equality, as in the external direction control.
+fn require_grant(source: &str) -> verum_common::Text {
+    let grant = "has_holder && req_owner == holder_id && req_fence == cur_fence && now < expires_at";
+    source
+        .replacen(
+            super::DENIAL,
+            &format!("({}) && (({grant}) -> result)", super::DENIAL),
+            1,
+        )
+        .into()
+}
+
+fn check_grant(all: &Complete<'_>, key: Selector<'_>, denials: [Submission<'_>; 3]) {
+    assert_eq!((key.slot, key.component), (2, 1));
+    assert_eq!(
+        all.replay(&denials),
+        Err(CompleteError::Count {
+            expected: 4,
+            received: 3,
+        })
+    );
+    let domain = issue(all, key, Domain, &[Model(&[1, 7, 1, 10, 7, 1, 9, 0])]);
+    // Then gives result = 1, but violating this direction needs result <= 0.
+    let yes = issue(all, key, Violation(Then), &[Cycle(&[R(8), F(17)])]);
+    // Each way of falsifying the guard contradicts its corresponding
+    // premise. Equalities consume two ordered alternatives each.
+    let cycles = [
+        Cycle(&[F(10), F(9)]),
+        Cycle(&[F(11), F(9)]),
+        Cycle(&[R(11), F(9)]),
+        Cycle(&[F(12), F(9)]),
+        Cycle(&[R(12), F(9)]),
+        Cycle(&[F(13), F(9)]),
+    ];
+    let no = issue(all, key, Violation(Else), &cycles);
+    let arms = [yes.as_ref(), no.as_ref()];
+    let grant = Submission {
+        selector: key,
+        domain: &domain,
+        violations: &arms,
+    };
+    let [a, b, c] = denials;
+    let mut sent = [a, b, c, grant];
+    assert_eq!(all.replay(&sent), Ok(CompleteOutcome::NoViolationInDomain));
+    sent[3].domain = c.domain;
+    assert_eq!(
+        all.replay(&sent),
+        Err(CompleteError::Component {
+            ordinal: 3,
+            error: ReplayError::Packet(Wire::WrongInputOrEncoding),
+        })
+    );
+    let truncated = issue(all, key, Violation(Else), &cycles[..5]);
+    let incomplete = [yes.as_ref(), truncated.as_ref()];
+    sent[3] = Submission {
+        violations: &incomplete,
+        ..grant
+    };
+    assert_eq!(
+        all.replay(&sent),
+        Err(CompleteError::Component {
+            ordinal: 3,
+            error: ReplayError::Packet(Wire::Replay(Branch::Coverage)),
+        })
+    );
 }
