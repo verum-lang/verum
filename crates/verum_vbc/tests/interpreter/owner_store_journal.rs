@@ -491,6 +491,115 @@ fn finish_call_journal(s: &mut InterpreterState, resume: u32) {
 }
 
 #[test]
+fn a_child_segment_forwards_stores_without_publishing_before_parent_success() {
+    use crate::interpreter::dispatch_table::handlers::list_storage::DirectStores;
+
+    for accept in [false, true] {
+        let (mut vm, _, _, _, _) = call_journal_image(4);
+        let s = &mut vm.state;
+        // This fixture bypasses the warm-up calls. Its wide frame needs
+        // the earlier receiver loan before the owner can commit.
+        assert!(s.call_stack.stage_owner_receiver(Reg(0)).is_none());
+        s.call_stack.borrow_receiver(Reg(0)).unwrap();
+        let before = s.heap.stats().elided_allocs;
+        let mut reached_suffix = false;
+        #[cfg(feature = "heap_census")]
+        let reason = core::cell::Cell::new("");
+        let ready = DirectStores::run_owner(
+            s,
+            Reg(0),
+            3,
+            1,
+            3,
+            #[cfg(feature = "heap_census")]
+            &reason,
+            |state, journal| {
+                let parent = journal?;
+                // Independent List headers, one shared physical backing.
+                let input = DirectList::borrow(state, state.get_reg(Reg(5)))?;
+                let output = state.get_reg(Reg(17));
+                let put = |j: &mut DirectStores<'_>, v| {
+                    j.stage(output, 0, Value::from_f64(v), &[output], &[])
+                };
+                put(parent, 5.)?;
+                parent.stage_segment(
+                    1,
+                    #[cfg(feature = "heap_census")]
+                    &reason,
+                    |child| {
+                        assert_eq!(child.read(&input, 0)?.try_as_f64(), Some(5.));
+                        put(child, 7.)
+                    },
+                )?;
+                assert_eq!(parent.read(&input, 0)?.try_as_f64(), Some(7.));
+                assert_eq!(input.get(0)?.try_as_f64(), Some(1.));
+                put(parent, 11.)?;
+                reached_suffix = true;
+                accept.then_some(())
+            },
+        );
+        assert!(reached_suffix);
+        assert_eq!(ready.is_some(), accept);
+        assert_eq!(s.heap.stats().elided_allocs - before, if accept { 3 } else { 0 });
+        let values = DirectList::borrow(s, s.get_reg(Reg(5))).unwrap();
+        assert_eq!(values.get(0).unwrap().try_as_f64(), Some(if accept { 11. } else { 1. }));
+    }
+}
+
+#[test]
+fn a_failed_child_preserves_the_exact_visible_prefix() {
+    use crate::interpreter::dispatch_table::handlers::list_storage::DirectStores;
+
+    let (mut vm, _, _, _, _) = call_journal_image(4);
+    let s = &mut vm.state;
+    let before = snapshot(s);
+    let mut checked = false;
+    #[cfg(feature = "heap_census")]
+    let reason = core::cell::Cell::new("");
+    let ready = DirectStores::run_owner(
+        s,
+        Reg(0),
+        3,
+        1,
+        3,
+        #[cfg(feature = "heap_census")]
+        &reason,
+        |state, journal| {
+            let parent = journal?;
+            let input = DirectList::borrow(state, state.get_reg(Reg(5)))?;
+            let output = state.get_reg(Reg(17));
+            let put = |j: &mut DirectStores<'_>, v| {
+                j.stage(output, 0, Value::from_f64(v), &[output], &[])
+            };
+            put(parent, 5.)?;
+            for quota in [usize::MAX, 3, 2, 1] {
+                let mut entered = false;
+                let result = parent.stage_segment(
+                    quota,
+                    #[cfg(feature = "heap_census")]
+                    &reason,
+                    |child| {
+                        entered = true;
+                        put(child, 7.)?;
+                        if quota == 1 {
+                            put(child, 9.)?;
+                        }
+                        Some(())
+                    },
+                );
+                assert!(result.is_none());
+                assert_eq!(entered, quota <= 2);
+                assert_eq!(parent.read(&input, 0)?.try_as_f64(), Some(5.));
+            }
+            checked = true;
+            None::<()>
+        },
+    );
+    assert!(checked && ready.is_none());
+    assert_eq!(snapshot(s), before);
+}
+
+#[test]
 fn scalar_call_stores_forward_across_turns_and_match_ordinary_dispatch() {
     let (mut fast, resume, _, _) = call_journal(false);
     let (mut slow, _, _, _) = call_journal(false);

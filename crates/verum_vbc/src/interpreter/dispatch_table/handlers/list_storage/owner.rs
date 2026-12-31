@@ -100,15 +100,15 @@ impl DirectStores<'_> {
             state,
             cursor: None,
             cursor_field: None,
-            pending: pending.get_mut(..stores)?,
+            pending: &mut pending,
             count: 0,
         };
-        let ready = prepare(state, Some(&mut batch))?;
-        if batch.count != stores {
+        let ready = batch.stage_segment(
+            stores,
             #[cfg(feature = "heap_census")]
-            reason.set("closed_refuse_store_count");
-            return None;
-        }
+            reason,
+            |journal| prepare(state, Some(journal)),
+        )?;
         // prepare returned owned values only. There are no outstanding read
         // loans or exposed pointers. Only the vacancy check can still fail.
         let terminal = retire(
@@ -121,5 +121,33 @@ impl DirectStores<'_> {
         )?;
         Self::publish(&pending[..stores]);
         Some((ready, terminal))
+    }
+
+    // A nested preview reads through the entire earlier journal and may
+    // append only its own exact share. No addresses leave this reborrow.
+    // A failed segment leaves the enclosing count at its original prefix.
+    #[inline]
+    pub(in crate::interpreter::dispatch_table::handlers) fn stage_segment<R>(
+        &mut self,
+        stores: usize,
+        #[cfg(feature = "heap_census")] reason: &Phase,
+        prepare: impl FnOnce(&mut DirectStores<'_>) -> Maybe<R>,
+    ) -> Maybe<R> {
+        let end = self.count.checked_add(stores)?;
+        let mut segment = DirectStores {
+            state: self.state,
+            cursor: self.cursor,
+            cursor_field: self.cursor_field,
+            pending: self.pending.get_mut(..end)?,
+            count: self.count,
+        };
+        let ready = prepare(&mut segment)?;
+        if segment.count != end {
+            #[cfg(feature = "heap_census")]
+            reason.set("closed_refuse_store_count");
+            return None;
+        }
+        self.count = end;
+        Some(ready)
     }
 }
