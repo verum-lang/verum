@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/next_stmt/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, next_stmt, engine
+
+mount core.database.sqlite.native.next_stmt.stmt_list.{new_list};
+mount core.database.sqlite.native.next_stmt.engine.{sqlite3_next_stmt, walk_all};
+
+fn noop_visit(_id: Int64) {}
+
+@test
+fn test_sqlite3_next_stmt_traversal() {
+    let mut list = new_list();
+    assert_eq(sqlite3_next_stmt(&list, 0_i64), 0_i64);
+
+    assert(list.register(101_i64));
+    assert(list.register(202_i64));
+    assert(list.register(303_i64));
+
+    assert_eq(sqlite3_next_stmt(&list, 0_i64), 101_i64);
+    assert_eq(sqlite3_next_stmt(&list, 101_i64), 202_i64);
+    assert_eq(sqlite3_next_stmt(&list, 202_i64), 303_i64);
+    assert_eq(sqlite3_next_stmt(&list, 303_i64), 0_i64);
+    assert_eq(sqlite3_next_stmt(&list, 999_i64), 0_i64);
+
+    walk_all(&list, noop_visit);
+}

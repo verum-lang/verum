@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/open_v2/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, open_v2, flags
+
+mount core.database.sqlite.native.open_v2.flags.{
+    new_flags, default_rw_create, readonly_flags, memory_flags,
+    has, is_readonly, is_memory, is_uri_enabled, is_valid,
+};
+
+@test
+fn test_open_v2_flags_presets_and_validation() {
+    let rw = default_rw_create();
+    assert(is_valid(&rw));
+    assert(!is_readonly(&rw));
+    assert(!is_memory(&rw));
+    assert(!is_uri_enabled(&rw));
+
+    let ro = readonly_flags();
+    assert(is_valid(&ro));
+    assert(is_readonly(&ro));
+
+    let mem = memory_flags();
+    assert(is_valid(&mem));
+    assert(is_memory(&mem));
+
+    let uri_rw = new_flags(0x00000002 | 0x00000040);
+    assert(is_valid(&uri_rw));
+    assert(is_uri_enabled(&uri_rw));
+    assert(has(&uri_rw, 0x00000040));
+
+    // Conflicting READONLY | READWRITE or NOMUTEX | FULLMUTEX must be invalid
+    let bad_access = new_flags(0x00000001 | 0x00000002);
+    assert(!is_valid(&bad_access));
+    let bad_mutex = new_flags(0x00000002 | 0x00008000 | 0x00010000);
+    assert(!is_valid(&bad_mutex));
+}

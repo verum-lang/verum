@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/mutex_assertions/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex_assertions, engine
+
+mount core.database.sqlite.native.mutex_assertions.mode.{BuildMode};
+mount core.database.sqlite.native.mutex_assertions.engine.{new_engine};
+
+@test
+fn test_mutex_assert_engine_debug_vs_release() {
+    let mut dbg = new_engine(BuildMode.BmDebug);
+    assert(dbg.acquire(1_i64, 100_i64));
+    assert(!dbg.acquire(1_i64, 200_i64));
+    assert_eq(dbg.sqlite3_mutex_held(1_i64), 1);
+    assert_eq(dbg.sqlite3_mutex_notheld(1_i64), 0);
+
+    assert(dbg.release(1_i64));
+    assert_eq(dbg.sqlite3_mutex_held(1_i64), 0);
+    assert_eq(dbg.sqlite3_mutex_notheld(1_i64), 1);
+    assert(!dbg.release(99_i64));
+    // Unknown mutex in debug returns 1 (safe fallback)
+    assert_eq(dbg.sqlite3_mutex_held(99_i64), 1);
+
+    let rel = new_engine(BuildMode.BmRelease);
+    assert_eq(rel.sqlite3_mutex_held(1_i64), 1);
+    assert_eq(rel.sqlite3_mutex_notheld(1_i64), 1);
+}

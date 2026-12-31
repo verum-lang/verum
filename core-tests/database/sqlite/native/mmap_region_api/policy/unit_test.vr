@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/mmap_region_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mmap_region_api, policy
+
+mount core.database.sqlite.native.mmap_region_api.policy.{
+    default_mmap_size, compile_time_ceiling, new, is_enabled,
+    hit_ceiling, default_policy,
+};
+
+@test
+fn test_mmap_policy_clamping_and_ceiling() {
+    assert_eq(default_mmap_size(), 0_i64);
+    assert_eq(compile_time_ceiling(), 0x7FFF0000_i64);
+
+    let def = default_policy();
+    assert(!is_enabled(&def));
+    assert(!hit_ceiling(&def));
+
+    let neg = new(-100_i64, 4096_i64);
+    assert(!is_enabled(&neg));
+    assert(!hit_ceiling(&neg));
+
+    let ok = new(8192_i64, 65536_i64);
+    assert(is_enabled(&ok));
+    assert(!hit_ceiling(&ok));
+
+    let capped = new(100000_i64, 65536_i64);
+    assert(is_enabled(&capped));
+    assert(hit_ceiling(&capped));
+}

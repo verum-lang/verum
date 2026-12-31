@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/mutex/methods/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex, methods
+
+mount core.database.sqlite.native.mutex.kind.{MutexClass};
+mount core.database.sqlite.native.mutex.methods.{
+    MutexMethods, noop_methods, tracking_methods,
+};
+
+@test
+fn test_mutex_methods_noop_and_tracking() {
+    let mut noop = noop_methods();
+    assert_eq(noop.name(), "noop");
+    let nid = noop.alloc(MutexClass.MutexFast);
+    assert(noop.enter(nid, 1_i64));
+    assert(noop.held(nid, 1_i64));
+    assert(noop.leave(nid, 1_i64));
+
+    let mut tr = tracking_methods();
+    assert_eq(tr.name(), "tracking");
+    assert_eq(tr.allocated_count(), 0);
+    let mid = tr.alloc(MutexClass.MutexFast);
+    assert_eq(tr.allocated_count(), 1);
+    assert(tr.try_enter(mid, 10_i64));
+    assert(tr.held(mid, 10_i64));
+    assert(!tr.try_enter(mid, 20_i64));
+    assert(!tr.leave(mid, 20_i64));
+    assert(tr.leave(mid, 10_i64));
+    assert(!tr.held(mid, 10_i64));
+    assert(!tr.enter(999_i64, 10_i64));
+}

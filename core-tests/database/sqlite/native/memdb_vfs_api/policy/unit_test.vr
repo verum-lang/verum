@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/memdb_vfs_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, memdb_vfs_api, policy
+
+mount core.database.sqlite.native.memdb_vfs_api.policy.{
+    default_policy, set_max_bytes, mark_immutable, fits,
+};
+
+@test
+fn test_memdb_policy_caps_and_fits() {
+    let mut p = default_policy();
+    assert(fits(&mut p, 4096_i64));
+    assert(!fits(&mut p, -1_i64));
+
+    assert(!set_max_bytes(&mut p, -10_i64));
+    assert(set_max_bytes(&mut p, 1024_i64));
+    assert(fits(&mut p, 1024_i64));
+    assert(!fits(&mut p, 1025_i64));
+    mark_immutable(&mut p);
+    assert(fits(&mut p, 512_i64));
+}

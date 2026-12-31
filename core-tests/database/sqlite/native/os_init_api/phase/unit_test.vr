@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/os_init_api/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, os_init_api, phase
+
+mount core.database.sqlite.native.os_init_api.phase.{
+    OsPhase, phase_name, is_live,
+};
+
+@test
+fn test_os_init_phases() {
+    assert_eq(phase_name(&OsPhase.OsFresh), "fresh");
+    assert_eq(phase_name(&OsPhase.OsInitialised), "initialised");
+    assert_eq(phase_name(&OsPhase.OsTornDown), "torn-down");
+
+    assert(!is_live(&OsPhase.OsFresh));
+    assert(is_live(&OsPhase.OsInitialised));
+    assert(!is_live(&OsPhase.OsTornDown));
+}

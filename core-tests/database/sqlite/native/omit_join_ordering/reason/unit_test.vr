@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/omit_join_ordering/reason/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, omit_join_ordering, reason
+
+mount core.database.sqlite.native.omit_join_ordering.reason.{
+    Reason, reason_name, is_user_controllable, is_hard_barrier, is_semantic_barrier,
+};
+
+@test
+fn test_omit_join_ordering_reasons() {
+    let cross = Reason.ReCrossJoinHint;
+    let left = Reason.ReLeftOuterBarrier;
+    let full = Reason.ReFullOuterBarrier;
+    let vtab = Reason.ReVtabBestIndex;
+    let subq = Reason.ReSubqueryMaterialized;
+    let prag = Reason.RePragmaNoReorder;
+    let agg = Reason.ReUsedByAggregateOrder;
+
+    assert_eq(reason_name(&cross), "cross_join_hint");
+    assert_eq(reason_name(&left), "left_outer");
+    assert_eq(reason_name(&full), "full_outer");
+    assert_eq(reason_name(&vtab), "vtab_best_index");
+    assert_eq(reason_name(&subq), "subquery_materialized");
+    assert_eq(reason_name(&prag), "pragma_no_reorder");
+    assert_eq(reason_name(&agg), "aggregate_order");
+
+    assert(is_user_controllable(&cross) && is_user_controllable(&prag));
+    assert(!is_user_controllable(&vtab) && !is_user_controllable(&subq));
+
+    assert(is_hard_barrier(&left) && is_hard_barrier(&full) && is_hard_barrier(&subq));
+    assert(!is_hard_barrier(&cross) && !is_hard_barrier(&agg));
+
+    assert(is_semantic_barrier(&left) && is_semantic_barrier(&full));
+    assert(!is_semantic_barrier(&subq) && !is_semantic_barrier(&cross));
+}

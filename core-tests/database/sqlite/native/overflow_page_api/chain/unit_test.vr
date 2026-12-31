@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/overflow_page_api/chain/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, overflow_page_api, chain
+
+mount core.database.sqlite.native.overflow_page_api.chain.{
+    start, is_exhausted, advance_to, pages_walked, pages_needed,
+};
+
+@test
+fn test_overflow_chain_cursor_and_page_count() {
+    let c0 = start(0 as u32, 0);
+    assert(is_exhausted(&c0));
+    assert_eq(pages_walked(&c0), 0);
+
+    let mut c = start(15 as u32, 8184);
+    assert(!is_exhausted(&c));
+    assert_eq(pages_walked(&c), 1);
+
+    c = advance_to(c, 16 as u32, 4092);
+    assert(!is_exhausted(&c));
+    c = advance_to(c, 0 as u32, 4092);
+    assert(is_exhausted(&c));
+
+    assert_eq(pages_needed(4092, 4096, 0), 1);
+    assert_eq(pages_needed(4093, 4096, 0), 2);
+    assert_eq(pages_needed(8184, 4096, 0), 2);
+}

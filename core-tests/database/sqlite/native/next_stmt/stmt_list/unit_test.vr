@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/next_stmt/stmt_list/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, next_stmt, stmt_list
+
+mount core.database.sqlite.native.next_stmt.stmt_list.{new_list};
+
+@test
+fn test_stmt_list_register_dedup_and_finalize() {
+    let mut list = new_list();
+    assert_eq(list.len(), 0);
+    assert(!list.register(0_i64));
+    assert(list.register(10_i64));
+    assert(!list.register(10_i64));
+    assert(list.register(20_i64));
+    assert_eq(list.len(), 2);
+    assert(list.contains(10_i64) && list.contains(20_i64));
+
+    assert(list.finalize(10_i64));
+    assert(!list.finalize(10_i64));
+    assert(!list.contains(10_i64));
+    assert_eq(list.len(), 1);
+}

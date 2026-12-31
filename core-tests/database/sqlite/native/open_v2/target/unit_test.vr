@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/open_v2/target/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, open_v2, target
+
+mount core.database.sqlite.native.open_v2.target.{
+    target_name, target_path, parse_target,
+};
+
+@test
+fn test_open_v2_target_resolution() {
+    let tmp = parse_target("".clone(), false);
+    assert_eq(target_name(&tmp), "temporary");
+    assert_eq(target_path(&tmp), "");
+
+    let mem = parse_target(":memory:".clone(), true);
+    assert_eq(target_name(&mem), "memory");
+    assert_eq(target_path(&mem), ":memory:");
+
+    let uri = parse_target("file:test.db?mode=ro".clone(), true);
+    assert_eq(target_name(&uri), "uri");
+    assert_eq(target_path(&uri), "file:test.db?mode=ro");
+
+    let literal_file = parse_target("file:test.db?mode=ro".clone(), false);
+    assert_eq(target_name(&literal_file), "file");
+}

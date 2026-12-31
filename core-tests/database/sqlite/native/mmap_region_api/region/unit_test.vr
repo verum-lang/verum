@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/mmap_region_api/region/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mmap_region_api, region
+
+mount core.database.sqlite.native.mmap_region_api.region.{
+    new, end_offset, contains_range, overlaps, is_well_formed,
+};
+
+@test
+fn test_mmap_region_bounds_and_overlap() {
+    let r1 = new(0_i64, 4096_i64, false);
+    let r2 = new(4096_i64, 4096_i64, true);
+    let r3 = new(2048_i64, 4096_i64, false);
+    let bad = new(-1_i64, 100_i64, false);
+
+    assert(is_well_formed(&r1));
+    assert(!is_well_formed(&bad));
+    assert_eq(end_offset(&r1), 4096_i64);
+    assert_eq(end_offset(&r2), 8192_i64);
+
+    assert(contains_range(&r1, 0_i64, 4096_i64));
+    assert(contains_range(&r1, 100_i64, 200_i64));
+    assert(!contains_range(&r1, 100_i64, 0_i64));
+    assert(!contains_range(&r1, 4000_i64, 200_i64));
+
+    assert(!overlaps(&r1, &r2));
+    assert(overlaps(&r1, &r3));
+    assert(overlaps(&r2, &r3));
+}

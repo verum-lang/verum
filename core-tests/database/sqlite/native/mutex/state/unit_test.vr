@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/mutex/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex, state
+
+mount core.database.sqlite.native.mutex.kind.{MutexClass};
+mount core.database.sqlite.native.mutex.state.{state_unheld};
+
+@test
+fn test_mutex_state_fast_vs_recursive() {
+    let mut fast = state_unheld(MutexClass.MutexFast);
+    assert(!fast.is_held());
+    assert(fast.would_acquire(1_i64));
+    assert(fast.enter(1_i64));
+    assert(fast.held_by(1_i64));
+    assert(!fast.held_by(2_i64));
+    // Re-entry and other-thread contention both fail on fast mutex
+    assert(!fast.would_acquire(1_i64));
+    assert(!fast.enter(1_i64));
+    assert(!fast.enter(2_i64));
+    assert(!fast.leave(2_i64));
+    assert(fast.leave(1_i64));
+    assert(!fast.is_held());
+
+    let mut rec = state_unheld(MutexClass.MutexRecursive);
+    assert(rec.enter(5_i64));
+    assert(rec.would_acquire(5_i64));
+    assert(rec.enter(5_i64));
+    assert(!rec.would_acquire(9_i64));
+    assert(rec.leave(5_i64));
+    assert(rec.is_held());
+    assert(rec.leave(5_i64));
+    assert(!rec.is_held());
+}

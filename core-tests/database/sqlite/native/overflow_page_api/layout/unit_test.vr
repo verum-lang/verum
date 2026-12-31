@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/overflow_page_api/layout/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, overflow_page_api, layout
+
+mount core.database.sqlite.native.overflow_page_api.layout.{
+    header_size, usable_payload, max_local, min_local,
+    needs_overflow, inline_bytes_for_overflow,
+};
+
+@test
+fn test_overflow_page_layout_geometry() {
+    assert_eq(header_size(), 4);
+    assert_eq(usable_payload(4096, 0), 4092);
+    assert_eq(usable_payload(4096, 16), 4076);
+
+    let max_l = max_local(4096, 0);
+    let min_l = min_local(4096, 0);
+    assert(min_l > 0 && max_l > min_l);
+
+    assert(!needs_overflow(max_l, 4096, 0));
+    assert(needs_overflow(max_l + 1, 4096, 0));
+
+    assert_eq(inline_bytes_for_overflow(100, 4096, 0), 100);
+    let inl = inline_bytes_for_overflow(10000, 4096, 0);
+    assert(inl >= min_l && inl <= max_l);
+}

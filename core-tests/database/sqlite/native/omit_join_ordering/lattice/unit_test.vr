@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/omit_join_ordering/lattice/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, omit_join_ordering, lattice
+
+mount core.database.sqlite.native.omit_join_ordering.reason.{Reason};
+mount core.database.sqlite.native.omit_join_ordering.lattice.{
+    bit_for, empty, add, has, join, meet, reorderable,
+    has_any_hard_barrier, has_only_preferences,
+};
+
+@test
+fn test_omit_join_ordering_lattice_ops() {
+    let e = empty();
+    assert(reorderable(e));
+    assert(!has_any_hard_barrier(e));
+    assert(!has_only_preferences(e));
+
+    let pref = add(e, &Reason.ReCrossJoinHint);
+    assert(!reorderable(pref));
+    assert(has(pref, &Reason.ReCrossJoinHint));
+    assert(!has_any_hard_barrier(pref));
+    assert(has_only_preferences(pref));
+
+    let hard = add(e, &Reason.ReLeftOuterBarrier);
+    let both = join(pref, hard);
+    assert(has(both, &Reason.ReCrossJoinHint));
+    assert(has(both, &Reason.ReLeftOuterBarrier));
+    assert(has_any_hard_barrier(both));
+    assert(!has_only_preferences(both));
+    assert_eq(meet(both, hard), bit_for(&Reason.ReLeftOuterBarrier));
+}

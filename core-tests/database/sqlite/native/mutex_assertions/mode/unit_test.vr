@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/mutex_assertions/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex_assertions, mode
+
+mount core.database.sqlite.native.mutex_assertions.mode.{
+    BuildMode, mode_name, always_true_in_release,
+};
+
+@test
+fn test_mutex_assertion_build_modes() {
+    let dbg = BuildMode.BmDebug;
+    let rel = BuildMode.BmRelease;
+    assert_eq(mode_name(&dbg), "debug");
+    assert_eq(mode_name(&rel), "release");
+    assert(!always_true_in_release(&dbg));
+    assert(always_true_in_release(&rel));
+}

@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/mutex/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, mutex, kind
+
+mount core.database.sqlite.native.mutex.kind.{
+    MutexClass, class_code, class_name, is_static, is_recursive,
+};
+
+@test
+fn test_mutex_classes_codes_and_predicates() {
+    let fast = MutexClass.MutexFast;
+    let rec = MutexClass.MutexRecursive;
+    let main_m = MutexClass.MutexStaticMain;
+    let app3 = MutexClass.MutexStaticApp3;
+
+    assert_eq(class_code(&fast), 0);
+    assert_eq(class_code(&rec), 1);
+    assert_eq(class_code(&main_m), 2);
+    assert_eq(class_code(&app3), 10);
+
+    assert_eq(class_name(&fast), "fast");
+    assert_eq(class_name(&rec), "recursive");
+    assert_eq(class_name(&main_m), "static_main");
+    assert_eq(class_name(&app3), "static_app3");
+
+    assert(!is_static(&fast) && !is_static(&rec));
+    assert(is_static(&main_m) && is_static(&app3));
+    assert(is_recursive(&rec) && !is_recursive(&fast) && !is_recursive(&main_m));
+}

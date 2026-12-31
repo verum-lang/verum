@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/open_v2/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, open_v2, result
+
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
+mount core.database.sqlite.native.open_v2.flags.{default_rw_create, new_flags};
+mount core.database.sqlite.native.open_v2.target.{OpenTarget};
+mount core.database.sqlite.native.open_v2.result.{
+    OpenResult, result_is_ok, result_extended_code, result_reason, validate,
+};
+
+@test
+fn test_open_v2_result_variants_and_validate() {
+    let ok = OpenResult.OrOpened { handle: 7_i64, target: OpenTarget.OtMemory };
+    assert(result_is_ok(&ok));
+    assert_eq(result_extended_code(&ok), 0);
+    assert_eq(result_reason(&ok), "");
+
+    let fail = OpenResult.OrFailed {
+        code: extended_of(PrimaryCode.PcCantOpen, 1),
+        reason: "permission denied".clone(),
+    };
+    assert(!result_is_ok(&fail));
+    assert_eq(result_extended_code(&fail), 14 + 256);
+    assert_eq(result_reason(&fail), "permission denied");
+
+    assert(validate(&default_rw_create()));
+    assert(!validate(&new_flags(0)));
+}

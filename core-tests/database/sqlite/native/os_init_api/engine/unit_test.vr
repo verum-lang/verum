@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/os_init_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, os_init_api, engine
+
+mount core.database.sqlite.native.os_init_api.engine.{new_engine};
+
+@test
+fn test_os_init_engine_transitions_and_call_counts() {
+    let mut eng = new_engine();
+    assert_eq(eng.total_calls(), 0_i64);
+    assert_eq(eng.sqlite3_os_end(), 0);
+    assert_eq(eng.sqlite3_os_init(), 0);
+    assert_eq(eng.sqlite3_os_init(), 0);
+    assert_eq(eng.sqlite3_os_end(), 0);
+    assert_eq(eng.sqlite3_os_init(), 0);
+    assert_eq(eng.total_calls(), 5_i64);
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/memdb_vfs_api/uri/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, memdb_vfs_api, uri
+
+mount core.database.sqlite.native.memdb_vfs_api.uri.{
+    MemdbCacheMode, cache_mode_name, classic_memory, named_shared,
+    is_shared, is_memdb_uri,
+};
+
+@test
+fn test_memdb_uri_parsing_and_cache_modes() {
+    assert_eq(cache_mode_name(&MemdbCacheMode.CmPrivate), "private");
+    assert_eq(cache_mode_name(&MemdbCacheMode.CmShared), "shared");
+
+    let priv_db = classic_memory();
+    assert(!is_shared(&priv_db));
+
+    let shared_db = named_shared("cache1".clone());
+    assert(is_shared(&shared_db));
+
+    assert(is_memdb_uri(&":memory:".clone()));
+    assert(is_memdb_uri(&"file:/memdb?cache=shared".clone()));
+    assert(is_memdb_uri(&"FILE:/MEMDB?mode=memory".clone()));
+    assert(!is_memdb_uri(&"/tmp/app.db".clone()));
+    assert(!is_memdb_uri(&"file:/tmp/app.db".clone()));
+}
