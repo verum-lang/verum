@@ -20,6 +20,7 @@ mod returns;
 mod temporary_text;
 mod terminal;
 mod transfer;
+mod trim;
 mod value_handoff;
 
 // An unrelated operand can carry the current generation exactly, including
@@ -110,6 +111,7 @@ pub(in crate::interpreter) struct Locals {
     detach: detach::Detach,
     views: byte_views::Views,
     text: temporary_text::Owners,
+    trims: trim::Cache,
     receivers: receiver_history::History,
     handoff: value_handoff::Handoffs,
     records: records::Records,

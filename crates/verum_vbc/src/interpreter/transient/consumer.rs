@@ -17,6 +17,7 @@ pub(super) mod detached;
 pub(super) mod handoff;
 pub(super) mod lists;
 pub(super) mod numeric;
+pub(in crate::interpreter) mod trim;
 pub(super) mod record_calls;
 pub(in crate::interpreter) mod record_readers;
 

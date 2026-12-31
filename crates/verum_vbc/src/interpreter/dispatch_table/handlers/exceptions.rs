@@ -274,7 +274,11 @@ pub(in super::super) fn handle_try_begin(
 
     // Calculate handler PC relative to current instruction
     let handler_pc = (state.pc() as i64 + offset as i64) as usize;
+    push_handler(state, handler_pc);
+    Ok(DispatchResult::Continue)
+}
 
+pub(super) fn push_handler(state: &mut InterpreterState, handler_pc: usize) {
     // Get current context
     let stack_depth = state.call_stack.depth();
     let reg_base = state.reg_base() as usize;
@@ -304,8 +308,6 @@ pub(in super::super) fn handle_try_begin(
         );
     }
     state.exception_handlers.push(handler);
-
-    Ok(DispatchResult::Continue)
 }
 
 /// TryEnd (0xD2) - End a try block.

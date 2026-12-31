@@ -194,3 +194,76 @@ fn generation_rollover_at_the_same_address_requires_the_allocation_epoch() {
     heap.validate_reference(&second, generation, second.epoch())
         .unwrap();
 }
+
+#[test]
+fn exact_text_fills_the_entire_dirty_slot_and_preserves_the_zeroed_constructor() {
+    let mut heap = Heap::new();
+    let data = b"a\xff\0bc";
+    let dirty = heap
+        .alloc_with_init(TypeId::U8, TEXT_RECORD_SIZE + 8, |p| p.fill(0xad))
+        .unwrap();
+    let old = (dirty.as_ptr(), dirty.generation());
+    // SAFETY: the fixture exclusively owns this page slot.
+    unsafe { heap.free(dirty) };
+
+    let text = heap.alloc_text_pair(&data[..4], &data[1..]).unwrap();
+    assert_eq!(text.as_ptr(), old.0);
+    assert_ne!(text.generation(), old.1);
+    assert_eq!(text.header().flags, ObjectFlags::TEXT_INLINE);
+    let address = text.data_ptr().wrapping_add(TEXT_RECORD_SIZE).cast_const();
+    assert_eq!(
+        value_as_text_record(&Value::from_ptr(text.as_ptr())),
+        Some((address, 8))
+    );
+    // SAFETY: this live Text has a complete descriptor and eight payload bytes.
+    assert_eq!(unsafe { text_record_cap(text.as_ptr().cast()) }, 0);
+    assert_eq!(&text.data_slice()[TEXT_RECORD_SIZE..], b"a\xff\0b\xff\0bc");
+    // SAFETY: the fixture owns this immutable result exclusively.
+    unsafe { heap.free(text) };
+
+    let reserved = heap.alloc_text_with_capacity(b"x", 7).unwrap();
+    assert_eq!(reserved.as_ptr(), old.0);
+    assert_eq!(
+        &reserved.data_slice()[TEXT_RECORD_SIZE..],
+        b"x\0\0\0\0\0\0\0"
+    );
+    let empty = heap.alloc_text_pair(&[], &[]).unwrap();
+    assert_eq!(empty.size() as usize, TEXT_RECORD_SIZE);
+    assert_eq!(
+        value_as_text_record(&Value::from_ptr(empty.as_ptr())),
+        Some((empty_byte_slice_ptr().cast_const(), 0))
+    );
+}
+
+#[test]
+fn an_interrupted_payload_writer_never_exposes_a_partial_slot() {
+    let mut heap = Heap::new();
+    for size in [32, 4097] {
+        let charged = (heap.stats().total_allocs, heap.stats().total_bytes);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the writer only stores the first byte of this nonempty
+            // payload and unconditionally unwinds before returning.
+            unsafe {
+                let _ = heap.alloc_initialized(TypeId::TEXT, size, |dst| {
+                    dst.write(0xad);
+                    panic!("aborted payload");
+                });
+            }
+        }));
+        assert!(failed.is_err());
+        assert_eq!(
+            (heap.stats().total_allocs, heap.stats().total_bytes),
+            charged
+        );
+        assert_eq!(heap.object_count(), 0);
+        assert_eq!(heap.allocated(), 0);
+        assert_eq!(heap.objects.iter().count(), 0);
+        let next = heap
+            .alloc_with_init(TypeId::U8, size, |data| {
+                assert!(data.iter().all(|&byte| byte == 0))
+            })
+            .unwrap();
+        // SAFETY: no reference escapes the initializer.
+        unsafe { heap.free(next) };
+    }
+}

@@ -31,10 +31,11 @@ pub(in super::super) fn handle_text_extended(
     // reposition the PC from inside the ordinary envelope body.
     if let Some(frame) = state.call_stack.current() {
         let (function, at) = (frame.function, frame.pc as usize);
-        if state.cached_function_bytecode(function).and_then(|code| code.get(at))
-            == Some(&(crate::instruction::TextSubOpcode::AsBytes as u8))
-            && super::memory_collections::Locals::execute_views(state)
-        {
+        use super::memory_collections::Locals;
+        use crate::instruction::TextSubOpcode;
+        let sub = state.cached_function_bytecode(function).and_then(|code| code.get(at)).copied();
+        if sub == Some(TextSubOpcode::AsBytes as u8) && Locals::execute_views(state)
+            || sub == Some(TextSubOpcode::Trim as u8) && Locals::execute_trim(state) {
             return Ok(DispatchResult::Continue);
         }
     }

@@ -407,6 +407,15 @@ impl Objects {
         size: usize,
         allow: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
+        if SizeClass::exact(size).is_none() {
+            // Keep the same allocation failure boundary and retired address
+            // for arbitrary byte lengths. Drop the raw reservation without
+            // constructing, copying or publishing a guest object.
+            let layout = Layout::from_size_align(OBJECT_HEADER_SIZE.checked_add(size)?, MIN_ALIGNMENT).ok()?;
+            let vacancy = Self::reserve_standalone(layout)?;
+            let address = vacancy.ptr.as_ptr().addr();
+            return Some((address, allow(address)?));
+        }
         let (index, slot, address) = self.private_slot(size)?;
         let page = &mut self.pages[index];
         let accepted = allow(address)?;

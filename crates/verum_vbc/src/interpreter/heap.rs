@@ -1108,7 +1108,7 @@ impl Object {
         // Sanity: cap at 256MB to prevent corrupted headers from causing huge reads
         let capped = size.min(256 * 1024 * 1024);
         // SAFETY: data_ptr points to OBJECT_HEADER_SIZE bytes after the allocation start.
-        // The allocation was made via alloc_with_init which allocates header + size bytes.
+        // The allocation reserves the header plus exactly size payload bytes.
         // We cap the size to prevent corrupted metadata from reading beyond the allocation.
         unsafe { std::slice::from_raw_parts(ptr, capped) }
     }
@@ -1285,6 +1285,30 @@ impl Heap {
     where
         F: FnOnce(&mut [u8]),
     {
+        // SAFETY: zero the entire reserved payload before forming a byte
+        // slice. The public initializer still sees zeros even on slot reuse.
+        unsafe {
+            self.alloc_initialized(type_id, size, |data| {
+                data.write_bytes(0, size);
+                init(std::slice::from_raw_parts_mut(data, size));
+            })
+        }
+    }
+
+    /// Reserve a slot and publish it only after the writer returns normally.
+    /// An unwind leaves a paged slot vacant or drops its standalone storage.
+    ///
+    /// # Safety
+    /// The writer receives a fresh, Value-aligned payload of exactly `size`
+    /// bytes. It must initialize all bytes before returning, without reading
+    /// unwritten bytes, exposing the slot or reentering this heap.
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    unsafe fn alloc_initialized(
+        &mut self,
+        type_id: TypeId,
+        size: usize,
+        write: impl FnOnce(*mut u8),
+    ) -> InterpreterResult<Object> {
         // Guard against unbounded allocation (DoS prevention)
         if size > MAX_ALLOCATION_SIZE {
             return Err(InterpreterError::OutOfMemory {
@@ -1336,15 +1360,11 @@ impl Heap {
             ));
         }
 
-        // SAFETY: this unpublished slot is exclusive and covers both header and
-        // payload. Reused slots receive the same zeroed bytes as fresh storage.
-        let data = unsafe {
-            let ptr = header_ptr.cast::<u8>().add(OBJECT_HEADER_SIZE);
-            ptr.write_bytes(0, size);
-            std::slice::from_raw_parts_mut(ptr, size)
-        };
-        init(data);
-        // SAFETY: complete initialization, with exclusive heap access throughout.
+        // SAFETY: the checked layout includes the header and complete
+        // payload, which is still exclusive and may be uninitialized.
+        write(unsafe { header_ptr.cast::<u8>().add(OBJECT_HEADER_SIZE) });
+        // SAFETY: normal return from the writer guarantees a fully
+        // initialized slot with exclusive heap access throughout.
         unsafe { self.objects.publish(vacancy) };
 
         self.account_allocation(total_size);
@@ -1443,6 +1463,31 @@ impl Heap {
             return None;
         }
         let size = 8 + arity as usize * std::mem::size_of::<Value>();
+        self.transient_payload(size, allow)
+    }
+
+    /// A private text read and its drop must both be complete before charging.
+    /// A rollover would change the epoch during the borrow.
+    pub(super) fn transient_text(
+        &mut self,
+        len: usize,
+        allow: impl FnOnce(usize) -> bool,
+    ) -> Option<Value> {
+        let size = TEXT_RECORD_SIZE.checked_add(len)?;
+        if size > MAX_ALLOCATION_SIZE || size > u32::MAX as usize
+            || self.generation >= verum_common::cbgr::GEN_MAX
+        {
+            return None;
+        }
+        self.transient_payload(size, allow)
+    }
+
+    #[inline]
+    fn transient_payload(
+        &mut self,
+        size: usize,
+        allow: impl FnOnce(usize) -> bool,
+    ) -> Option<Value> {
         let total = OBJECT_HEADER_SIZE + size;
         // Threshold growth and failing allocations stay with alloc_with_init.
         if self.allocated.checked_add(total)? > self.threshold
@@ -1639,28 +1684,27 @@ impl Heap {
             .ok_or(InterpreterError::AllocationTooLarge {
                 requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE,
             })?;
-        let obj = self.alloc(TypeId::TEXT, size)?;
+        const _: () = assert!(TEXT_RECORD_SIZE == size_of::<[Value; 3]>());
         let len = size - TEXT_RECORD_SIZE;
-        let base = obj.as_ptr() as *mut u8;
-        // SAFETY: the object was just allocated with `24 + len` payload
-        // bytes: three 8-byte record slots followed by `len` bytes of
-        // UTF-8 storage.  All writes below are within that region.
-        unsafe {
-            (*obj.as_ptr()).flags.insert(ObjectFlags::TEXT_INLINE);
-            let data = base.add(OBJECT_HEADER_SIZE);
-            let bytes_dst = data.add(TEXT_RECORD_SIZE);
-            let ptr_v = if len == 0 {
-                Value::from_ptr(empty_byte_slice_ptr())
-            } else {
-                Value::from_ptr(bytes_dst)
-            };
-            let slots = data as *mut Value;
-            *slots = ptr_v;
-            *slots.add(1) = Value::from_i64(len as i64);
-            *slots.add(2) = Value::from_i64(0); // cap == 0: immutable/static marker
-            std::ptr::copy_nonoverlapping(a.as_ptr(), bytes_dst, a.len());
-            std::ptr::copy_nonoverlapping(b.as_ptr(), bytes_dst.add(a.len()), b.len());
-        }
+        // SAFETY: the three Value words and both copies cover exactly
+        // `size` bytes. Both inputs are live and disjoint from the fresh
+        // slot, even if they overlap each other. No spare capacity or
+        // terminator is exposed by an immutable inline Text.
+        let mut obj = unsafe {
+            self.alloc_initialized(TypeId::TEXT, size, |data| {
+                let bytes = data.add(TEXT_RECORD_SIZE);
+                let ptr = if len == 0 { empty_byte_slice_ptr() } else { bytes };
+                data.cast::<[Value; 3]>().write([
+                    Value::from_ptr(ptr),
+                    Value::from_i64(len as i64),
+                    Value::from_i64(0),
+                ]);
+                std::ptr::copy_nonoverlapping(a.as_ptr(), bytes, a.len());
+                std::ptr::copy_nonoverlapping(b.as_ptr(), bytes.add(a.len()), b.len());
+            })?
+        };
+        // SAFETY: this is still the sole owner of the fully written record.
+        unsafe { obj.header_mut() }.flags.insert(ObjectFlags::TEXT_INLINE);
         Ok(obj)
     }
 

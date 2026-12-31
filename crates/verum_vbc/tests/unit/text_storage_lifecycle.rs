@@ -788,3 +788,31 @@ fn revoked_empty_text_cannot_supply_an_operand_but_can_still_be_released() {
         TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
     }
 }
+
+#[test]
+fn split_unwind_retires_both_page_and_standalone_text_fields() {
+    let mut vm = vm();
+    let bytes = b"12345678/x/\xff\0";
+    let value = owned(&mut vm, bytes, bytes.len());
+    let live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    for _ in 0..2 {
+        let before = vm.state.heap.stats().clone();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let source = CheckedTextBytes::resolve(&vm.state, value).unwrap();
+            let mut out = SplitOutput::new(&mut vm.state, 4).unwrap();
+            out.push(&source, 0, 8).unwrap();
+            out.push(&source, 9, 10).unwrap();
+            out.push(&source, 11, bytes.len()).unwrap();
+            panic!("interrupt split before publication");
+        }));
+        assert!(failed.is_err());
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 4);
+        assert_eq!(after.total_frees - before.total_frees, 4);
+        assert_eq!(
+            (vm.state.heap.object_count(), vm.state.heap.allocated()),
+            live
+        );
+        assert_storage(&vm, value, bytes, bytes.len());
+    }
+}
