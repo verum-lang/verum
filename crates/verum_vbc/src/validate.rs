@@ -1886,35 +1886,20 @@ impl<'a> Validator<'a> {
                                 ),
                             });
                         }
-                        let mut offset = 0;
-                        for _ in 0..5 {
-                            match crate::encoding::decode_reg(operands, &mut offset) {
-                                Ok(reg) => self.check_reg(reg, max_reg, &func_name),
-                                Err(error) => {
-                                    self.errors.push(error);
-                                    return;
-                                }
-                            }
-                        }
-                        if offset + 2 != operands.len() {
-                            self.errors.push(VbcError::InvalidInstructionEncoding {
-                                offset: instr_start,
-                                reason: "MapProbeHash requires 5 registers and [slot_size, hash_offset] immediates".into(),
-                            });
-                            return;
-                        }
-                        let slot_size = operands[offset] as usize;
-                        let hash_offset = operands[offset + 1] as usize;
-                        if slot_size < 8
-                            || slot_size % 8 != 0
-                            || hash_offset % 8 != 0
-                            || hash_offset + 8 > slot_size
-                        {
-                            self.errors.push(VbcError::InvalidInstructionEncoding {
-                                offset: instr_start,
-                                reason: format!(
-                                    "MapProbeHash invalid slot layout: slot_size={slot_size} hash_offset={hash_offset}"
-                                ),
+                        use crate::encoding::{MapProbeError, decode_map_probe};
+                        if let Err(error) = decode_map_probe(operands, 0, |reg| {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }) {
+                            self.errors.push(match error {
+                                MapProbeError::Register { error, .. } => error,
+                                MapProbeError::Immediates { .. } => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: "MapProbeHash requires 5 registers and [slot_size, hash_offset] immediates".into(),
+                                },
+                                MapProbeError::Layout(reason) => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: reason.into_string(),
+                                },
                             });
                         }
                         return;

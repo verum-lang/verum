@@ -14696,6 +14696,10 @@ impl Instruction {
                         let [dst, _, _] = decode_exact_registers(operands, "List resize").ok()?;
                         (dst, crate::types::TypeId::BOOL)
                     }
+                    MemSubOpcode::MapProbeHash => {
+                        let ([dst, ..], _, _) = crate::encoding::decode_map_probe(operands, 0, |_| {}).ok()?;
+                        (dst, crate::types::TypeId::INT)
+                    }
                     _ => return None,
                 }
             }

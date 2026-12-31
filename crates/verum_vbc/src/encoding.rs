@@ -423,22 +423,59 @@ pub fn decode_tensor_reduction_operands(bytes: &[u8], cursor: &mut usize) -> Vbc
     Ok(TensorReductionOperands { dst, storage, operation, axis, keep: mode == 2 })
 }
 
+fn canonical_register(bytes: &[u8], cursor: &mut usize, operation: &str) -> VbcResult<Reg> {
+    let start = *cursor;
+    let register = decode_reg(bytes, cursor)?;
+    if register.0 > Reg::MAX || *cursor - start != reg_size(register) {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: start,
+            reason: format!("invalid {operation} register"),
+        });
+    }
+    Ok(register)
+}
+
 fn canonical_register_prefix<const N: usize>(
     bytes: &[u8], operation: &str,
 ) -> VbcResult<([Reg; N], usize)> {
     let mut cursor = 0;
     let mut registers = [Reg(0); N];
     for register in &mut registers {
-        let start = cursor;
-        *register = decode_reg(bytes, &mut cursor)?;
-        if register.0 > Reg::MAX || cursor - start != reg_size(*register) {
-            return Err(VbcError::InvalidInstructionEncoding {
-                offset: start,
-                reason: format!("invalid {operation} register"),
-            });
-        }
+        *register = canonical_register(bytes, &mut cursor, operation)?;
     }
     Ok((registers, cursor))
+}
+
+pub(crate) enum MapProbeError {
+    Register { start: usize, error: VbcError },
+    Immediates { start: usize },
+    Layout(verum_common::Text),
+}
+
+/// Decode the complete MapProbeHash payload. Visit each register in wire order so
+/// the archive validator retains bounds diagnostics even for a malformed suffix.
+pub(crate) fn decode_map_probe(
+    bytes: &[u8],
+    mut cursor: usize,
+    mut visit: impl FnMut(Reg),
+) -> Result<([Reg; 5], usize, usize), MapProbeError> {
+    let mut registers = [Reg(0); 5];
+    for register in &mut registers {
+        let start = cursor;
+        *register = canonical_register(bytes, &mut cursor, "MapProbeHash")
+            .map_err(|error| MapProbeError::Register { start, error })?;
+        visit(*register);
+    }
+    let &[slot_size, hash_offset] = &bytes[cursor..] else {
+        return Err(MapProbeError::Immediates { start: cursor });
+    };
+    let (slot_size, hash_offset) = (usize::from(slot_size), usize::from(hash_offset));
+    if slot_size < 8 || slot_size % 8 != 0 || hash_offset % 8 != 0 || hash_offset + 8 > slot_size {
+        return Err(MapProbeError::Layout(format!(
+            "MapProbeHash invalid slot layout: slot_size={slot_size} hash_offset={hash_offset}"
+        ).into()));
+    }
+    Ok((registers, slot_size, hash_offset))
 }
 
 /// Decode the canonical destination and source of an arithmetic conversion.

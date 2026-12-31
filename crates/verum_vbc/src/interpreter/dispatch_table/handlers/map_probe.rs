@@ -10,7 +10,8 @@
 use super::super::DispatchResult;
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
-use super::{arith_helpers::{self, exact_int}, bytecode_io::*, cbgr, ffi_extended};
+use super::{arith_helpers::{self, exact_int}, cbgr, ffi_extended};
+use crate::encoding::{MapProbeError, decode_map_probe};
 use crate::value::Value;
 use std::mem::align_of;
 
@@ -33,24 +34,39 @@ pub(super) fn probe_hash(state: &mut InterpreterState) -> InterpreterResult<Disp
             crate::format::MAP_PROBE_HASH_VERSION
         )));
     }
-    let dst = read_reg(state)?;
-    let entries_reg = read_reg(state)?;
-    let cap_reg = read_reg(state)?;
-    let start_probed_reg = read_reg(state)?;
-    let target_hash_reg = read_reg(state)?;
-    let slot_size = read_u8(state)? as usize;
-    let hash_offset = read_u8(state)? as usize;
-
-    if slot_size < 8
-        || slot_size % 8 != 0
-        || hash_offset % 8 != 0
-        || hash_offset + 8 > slot_size
-    {
-        return Err(invalid(format!(
-            "MapProbeHash invalid slot layout: slot_size={slot_size} hash_offset={hash_offset}"
-        )));
+    // The enclosing MemExtended dispatcher owns the next PC. Keep each failed
+    // read at its own operand, including the leading byte of a wide register.
+    let pc = state.pc() as usize;
+    let bytes = state.operand_bytecode().ok_or_else(|| InterpreterError::InvalidBytecode {
+        pc,
+        message: "missing current function bytecode".into(),
+    })?;
+    let (regs, slot_size, hash_offset) = decode_map_probe(bytes, pc, |_| {}).map_err(|error| {
+        match error {
+            MapProbeError::Register { start, error } => InterpreterError::InvalidBytecode {
+                pc: start,
+                message: error.to_string(),
+            },
+            MapProbeError::Immediates { start } if bytes.len() < start + 2 => {
+                InterpreterError::InvalidBytecode {
+                    pc: bytes.len(),
+                    message: crate::VbcError::eof(bytes.len(), 1).to_string(),
+                }
+            }
+            MapProbeError::Immediates { start } => InterpreterError::InvalidBytecode {
+                pc: start + 2,
+                message: "trailing MapProbeHash operands".into(),
+            },
+            MapProbeError::Layout(reason) => invalid(reason),
+        }
+    })?;
+    if !state.call_stack.current().is_some_and(|frame| regs.iter().all(|r| r.0 < frame.reg_count)) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc,
+            message: "MapProbeHash register outside the current frame".into(),
+        });
     }
-
+    let [dst, entries_reg, cap_reg, start_probed_reg, target_hash_reg] = regs;
     let cap = exact_int(state.get_reg(cap_reg))
         .ok_or_else(|| invalid("MapProbeHash capacity is not Int"))?;
     let start_probed = exact_int(state.get_reg(start_probed_reg))

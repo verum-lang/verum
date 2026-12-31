@@ -64,12 +64,48 @@ fn probe_operands(
 }
 
 #[test]
+fn map_probe_distance_requires_exact_registers_and_slot_layout() {
+    use verum_vbc::{TypeId, TypeRef};
+
+    let result = |operands| {
+        I::MemExtended {
+            sub_op: MemSubOpcode::MapProbeHash.to_byte(),
+            operands,
+        }
+        .intrinsic_result_type()
+    };
+    let valid = probe_operands(Reg(512), Reg(1), Reg(2), Reg(3), Reg(257), 32, 16);
+    assert_eq!(
+        result(valid.clone()),
+        Some((Reg(512), TypeRef::Concrete(TypeId::INT)))
+    );
+    for end in 0..valid.len() {
+        assert_eq!(result(valid[..end].to_vec()), None);
+    }
+    let mut extra = valid.clone();
+    extra.push(0);
+    assert_eq!(result(extra), None);
+    for layout in [[0, 0], [12, 0], [32, 4], [32, 32], [248, 248]] {
+        let mut bad = valid.clone();
+        bad[valid.len() - 2..].copy_from_slice(&layout);
+        assert_eq!(result(bad), None);
+    }
+    for register in [[0x80, 1], [0xc0, 0]] {
+        let mut bad = valid.clone();
+        bad[valid.len() - 4..valid.len() - 2].copy_from_slice(&register);
+        assert_eq!(result(bad), None);
+    }
+}
+
+#[test]
 fn map_storage_probe_hash_handles_hits_misses_tombstones_collisions_wraparound_and_boxed_hashes() {
     let source = r#"
 module core.collections.map;
 
 const EMPTY: Int = 0;
 const TOMBSTONE: Int = -1;
+
+fn accept_distance(distance: Int) -> Int { distance }
 
 type Slot<K, V> is {
     key: K,
@@ -95,7 +131,8 @@ implement<K, V> Map<K, V> {
     }
 
     fn probe(&self, start_probed: Int, hash: Int) -> Int {
-        @intrinsic("map_storage_probe_hash", self, start_probed, hash)
+        let distance = @intrinsic("map_storage_probe_hash", self, start_probed, hash);
+        accept_distance(distance)
     }
 
     fn find_slot_by_key(&self, target_key: Int, hash: Int) -> Int {
@@ -243,6 +280,45 @@ fn validator_rejects_pre_2_162_and_malformed_map_probe_hash() {
         decoded
     };
 
+    use verum_vbc::{VbcError, interpreter::InterpreterError};
+
+    // Ret immediately after the envelope must never become part of a probe.
+    let execute = |module| Interpreter::new(Arc::new(module)).execute_function(FunctionId(0));
+    let bad = make_mod(MAP_PROBE_HASH_VERSION - 1, vec![8, 9, 2, 3, 4, 32]);
+    let Err(VbcError::MultipleErrors(errors)) = validate_module(&bad) else {
+        panic!("expected the version, frame and suffix errors together");
+    };
+    assert!(matches!(
+        errors.as_slice(),
+        [
+            VbcError::InvalidInstructionEncoding { reason: version, .. },
+            VbcError::RegisterOutOfBounds { reg: 8, .. },
+            VbcError::RegisterOutOfBounds { reg: 9, .. },
+            VbcError::InvalidInstructionEncoding { reason: suffix, .. }
+        ] if version.contains("requires VBC") && suffix.contains("immediates")
+    ), "{errors:?}");
+    assert!(matches!(execute(bad), Err(InterpreterError::InvalidOperand { message })
+        if message.contains("requires VBC")));
+
+    // The instruction starts with opcode, sub-opcode and a one-byte length.
+    for (operands, offset) in [
+        (vec![0, 1, 2, 3, 0x81], 4),             // truncated wide register
+        (vec![0, 1, 2, 3, 4], 5),                // missing slot size
+        (vec![0, 1, 2, 3, 4, 32], 6),            // missing hash offset
+        (vec![0, 1, 2, 3, 4, 32, 16, 0], 7),     // trailing byte
+        (vec![0, 1, 2, 3, 0x80, 4, 32, 16], 4), // noncanonical register
+        (vec![0, 1, 2, 3, 0xc0, 0, 32, 16], 4), // outside the wire range
+    ] {
+        let module = make_mod(MAP_PROBE_HASH_VERSION, operands);
+        assert!(validate_module(&module).is_err());
+        let error = execute(module).unwrap_err();
+        assert!(matches!(error, InterpreterError::InvalidBytecode { pc, .. } if pc == 3 + offset),
+            "{error:?}");
+    }
+    let outside = make_mod(MAP_PROBE_HASH_VERSION, vec![8, 1, 2, 3, 4, 32, 16]);
+    assert!(matches!(validate_module(&outside), Err(VbcError::RegisterOutOfBounds { reg: 8, .. })));
+    assert!(matches!(execute(outside), Err(InterpreterError::InvalidBytecode { .. })));
+
     // Valid VBC 2.162 passes validation
     let valid_ops = probe_operands(Reg(0), Reg(1), Reg(2), Reg(3), Reg(4), 32, 16);
     validate_module(&make_mod(MAP_PROBE_HASH_VERSION, valid_ops.clone()))
@@ -263,15 +339,13 @@ fn validator_rejects_pre_2_162_and_malformed_map_probe_hash() {
         (16, 16),    // hash_offset + 8 > slot_size
     ] {
         let bad_ops = probe_operands(Reg(0), Reg(1), Reg(2), Reg(3), Reg(4), slot_size, hash_off);
-        assert!(
-            validate_module(&make_mod(MAP_PROBE_HASH_VERSION, bad_ops)).is_err(),
-            "layout ({slot_size}, {hash_off}) must be rejected"
-        );
+        let module = make_mod(MAP_PROBE_HASH_VERSION, bad_ops);
+        assert!(matches!(validate_module(&module),
+            Err(VbcError::InvalidInstructionEncoding { reason, .. })
+            if reason.contains("invalid slot layout")));
+        assert!(matches!(execute(module), Err(InterpreterError::InvalidOperand { message })
+            if message.contains("invalid slot layout")));
     }
-
-    // Truncated / trailing bytes rejected
-    assert!(validate_module(&make_mod(MAP_PROBE_HASH_VERSION, vec![0, 1, 2, 3, 4, 32])).is_err());
-    assert!(validate_module(&make_mod(MAP_PROBE_HASH_VERSION, vec![0, 1, 2, 3, 4, 32, 16, 0])).is_err());
 }
 
 #[test]
