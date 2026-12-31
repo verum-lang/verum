@@ -86,6 +86,14 @@ pub enum JitPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JitCompileError {
     PolicyDisabled,
+    BranchOutOfRange {
+        source_word: usize,
+        target_word: usize,
+        bits: u8,
+    },
+    CodeTooLarge {
+        words: usize,
+    },
     Rejected(JitRejectReason),
     ExecMem(ExecMemError),
 }
@@ -94,6 +102,17 @@ impl std::fmt::Display for JitCompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PolicyDisabled => write!(f, "baseline JIT disabled by JitPolicy::Disabled"),
+            Self::BranchOutOfRange {
+                source_word,
+                target_word,
+                bits,
+            } => write!(
+                f,
+                "AArch64 branch from word {source_word} to {target_word} exceeds signed imm{bits}"
+            ),
+            Self::CodeTooLarge { words } => {
+                write!(f, "AArch64 code of {words} words exceeds the PC map offset range")
+            }
             Self::Rejected(r) => write!(f, "region rejected by verifier: {r}"),
             Self::ExecMem(e) => write!(f, "executable memory allocation failed: {e}"),
         }
@@ -165,10 +184,10 @@ type JitEntryFn = unsafe extern "C" fn(
 fn emit_host_region(
     region: &VerifiedScalarRegion,
     metered: bool,
-) -> Result<EmittedCode, ExecMemError> {
+) -> Result<EmittedCode, JitCompileError> {
     #[cfg(target_arch = "aarch64")]
     {
-        Ok(aarch64::emit_region(region, metered))
+        aarch64::emit_region(region, metered)
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -177,9 +196,9 @@ fn emit_host_region(
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = (region, metered);
-        Err(ExecMemError::UnsupportedTarget(
+        Err(JitCompileError::ExecMem(ExecMemError::UnsupportedTarget(
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
-        ))
+        )))
     }
 }
 
@@ -218,8 +237,7 @@ impl CompiledScalarRegion {
             resolve_callee,
         )
         .map_err(JitCompileError::Rejected)?;
-        let EmittedCode { code, pc_map, .. } =
-            emit_host_region(&region, false).map_err(JitCompileError::ExecMem)?;
+        let EmittedCode { code, pc_map, .. } = emit_host_region(&region, false)?;
         let buffer =
             ExecCodeBuffer::from_bytes(code.as_slice()).map_err(JitCompileError::ExecMem)?;
         let compile_ns = t0.elapsed().as_nanos() as u64;

@@ -216,7 +216,7 @@ fn aarch64_and_x86_64_emit_loop_promotion_and_view_pinning() {
     )
     .expect("two_addr_loop must verify");
 
-    let arm = emit_aarch64(&region);
+    let arm = emit_aarch64(&region).unwrap();
     let words: Vec<u32> = arm
         .code
         .chunks_exact(4)

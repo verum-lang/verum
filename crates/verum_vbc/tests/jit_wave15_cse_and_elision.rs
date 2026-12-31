@@ -367,7 +367,7 @@ fn aarch64_and_x86_64_wave15_encoding_and_density_invariants() {
     )
     .expect("mat7_purity_and_diag must verify");
 
-    let arm = emit_aarch64(&mat7_region);
+    let arm = emit_aarch64(&mat7_region).unwrap();
     let words: Vec<u32> = arm
         .code
         .chunks_exact(4)
@@ -447,7 +447,7 @@ fn aarch64_and_x86_64_wave15_encoding_and_density_invariants() {
         &mut |_| CalleeResolution::Unavailable,
     )
     .expect("clampf must verify");
-    let clampf_arm = emit_aarch64(&clampf_region);
+    let clampf_arm = emit_aarch64(&clampf_region).unwrap();
     assert!(
         clampf_arm.fast_entry_offset.is_some(),
         "AArch64 clampf must emit Float fast_entry_offset"

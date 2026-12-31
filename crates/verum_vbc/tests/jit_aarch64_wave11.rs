@@ -243,7 +243,7 @@ fn const_signed_div_mod_exhaustive_parity_zero_sdiv_and_negative_controls() {
 
             let region = verify_scalar_region(&module, FunctionId(0), &module.typed_facts)
                 .expect("const div/mod region must verify");
-            let emitted = emit_aarch64(&region);
+            let emitted = emit_aarch64(&region).unwrap();
             assert!(
                 emitted.fast_entry_offset.is_some(),
                 "const divisor {d} (is_mod={is_mod}) should qualify for fast-leaf"
@@ -337,7 +337,7 @@ fn const_signed_div_mod_exhaustive_parity_zero_sdiv_and_negative_controls() {
     mod_zero.header.function_table_count = mod_zero.functions.len() as u32;
     mod_zero.typed_facts = TypedExecutionFacts::derive_for_module(&mod_zero);
     let reg_z = verify_scalar_region(&mod_zero, FunctionId(0), &mod_zero.typed_facts).unwrap();
-    let em_z = emit_aarch64(&reg_z);
+    let em_z = emit_aarch64(&reg_z).unwrap();
     assert!(
         em_z.fast_entry_offset.is_none(),
         "division by zero must never qualify as deopt-free fast-leaf"
@@ -423,7 +423,7 @@ fn calibration_trim_and_reading0_emit_branchless_csel_zero_sdiv_and_exact_parity
     let trim_id = find_fn(&module, "trim_0_0");
     let trim_region = verify_scalar_region(&module, trim_id, &module.typed_facts)
         .expect("trim_0_0 must verify");
-    let trim_emitted = emit_aarch64(&trim_region);
+    let trim_emitted = emit_aarch64(&trim_region).unwrap();
     assert!(
         trim_emitted.fast_entry_offset.is_some(),
         "trim_0_0 must use fast-leaf ABI"
@@ -443,7 +443,7 @@ fn calibration_trim_and_reading0_emit_branchless_csel_zero_sdiv_and_exact_parity
     let read_id = find_fn(&module, "reading0");
     let read_region = verify_scalar_region(&module, read_id, &module.typed_facts)
         .expect("reading0 must verify");
-    let read_emitted = emit_aarch64(&read_region);
+    let read_emitted = emit_aarch64(&read_region).unwrap();
     let read_words = decode_words(&read_emitted.code);
     assert!(
         !read_words.iter().any(|&w| is_sdiv(w)),
@@ -531,7 +531,7 @@ fn diamond_one_armed_live_cond_and_multi_output_negative_control() {
     let one_id = find_fn(&module, "one_armed_leaf");
     let one_region = verify_scalar_region(&module, one_id, &module.typed_facts)
         .expect("one_armed_leaf must verify");
-    let one_emitted = emit_aarch64(&one_region);
+    let one_emitted = emit_aarch64(&one_region).unwrap();
     assert!(one_emitted.fast_entry_offset.is_some());
     let one_words = decode_words(&one_emitted.code);
     assert_eq!(
@@ -670,7 +670,7 @@ fn float_fcsel_nan_polarity_and_fp_reg_cache_parity() {
     let ops_id = find_fn(&module, "fcsel_all_ops");
     let ops_region = verify_scalar_region(&module, ops_id, &module.typed_facts)
         .expect("fcsel_all_ops must verify");
-    let ops_emitted = emit_aarch64(&ops_region);
+    let ops_emitted = emit_aarch64(&ops_region).unwrap();
     let ops_words = decode_words(&ops_emitted.code);
     assert_eq!(
         ops_words.iter().filter(|&&w| is_fcsel(w)).count(),
@@ -686,7 +686,7 @@ fn float_fcsel_nan_polarity_and_fp_reg_cache_parity() {
     let saxpy_id = find_fn(&module, "saxpy_step");
     let saxpy_region = verify_scalar_region(&module, saxpy_id, &module.typed_facts)
         .expect("saxpy_step must verify");
-    let saxpy_emitted = emit_aarch64(&saxpy_region);
+    let saxpy_emitted = emit_aarch64(&saxpy_region).unwrap();
     let saxpy_words = decode_words(&saxpy_emitted.code);
     assert_eq!(
         saxpy_words.iter().filter(|&&w| is_fcsel(w)).count(),

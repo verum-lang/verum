@@ -21,6 +21,7 @@
 //! - `2` = `DivisionByZero`
 //! - `3` = `DeoptToTier0`
 
+use super::JitCompileError;
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts, compute_loop_reg_plan,
     compute_region_liveness, compute_store_elision_plan, find_fused_branch_target,
@@ -123,6 +124,7 @@ fn fcmp_to_cond(op: CompareOp) -> u32 {
 
 enum PatchKind {
     B,
+    Bl,
     BCond(u32),
     Cbz(u32),
     Cbnz(u32),
@@ -160,8 +162,15 @@ impl AArch64Assembler {
     }
 
     #[inline]
-    fn byte_pos(&self) -> u32 {
-        (self.words.len() * 4) as u32
+    fn byte_pos(&self) -> Result<u32, JitCompileError> {
+        Self::byte_offset(self.pos())
+    }
+
+    fn byte_offset(words: usize) -> Result<u32, JitCompileError> {
+        u32::try_from(words)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(JitCompileError::CodeTooLarge { words })
     }
 
     #[inline]
@@ -533,24 +542,45 @@ impl AArch64Assembler {
         self.emit(0x9100_03E0 | ((imm12 & 0xFFF) << 10) | (rd & 0x1F));
     }
 
-    fn encode_branch(kind: &PatchKind, delta_words: i32) -> u32 {
-        match kind {
-            PatchKind::B => 0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF),
-            PatchKind::BCond(cond) => {
-                0x5400_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (cond & 0xF)
-            }
-            PatchKind::Cbz(rt) => {
-                0xB400_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (rt & 0x1F)
-            }
-            PatchKind::Cbnz(rt) => {
-                0xB500_0000 | (((delta_words as u32) & 0x0007_FFFF) << 5) | (rt & 0x1F)
-            }
+    // A VBC instruction limit is not a native branch bound. Argument
+    // copies and cold spill sequences expand before the final patch pass.
+    fn encode_branch(
+        kind: &PatchKind,
+        source_word: usize,
+        target_word: usize,
+    ) -> Result<u32, JitCompileError> {
+        let bits = match kind {
+            PatchKind::B | PatchKind::Bl => 26,
+            PatchKind::BCond(_) | PatchKind::Cbz(_) | PatchKind::Cbnz(_) => 19,
+        };
+        // Widen both indices before subtracting, including backward edges.
+        let delta = target_word as i128 - source_word as i128;
+        let span = 1_i128 << (bits - 1);
+        if !(-span..span).contains(&delta) {
+            return Err(JitCompileError::BranchOutOfRange {
+                source_word,
+                target_word,
+                bits,
+            });
         }
+        let field = delta as u32 & ((1_u32 << bits) - 1);
+        Ok(match kind {
+            PatchKind::B => 0x1400_0000 | field,
+            PatchKind::Bl => 0x9400_0000 | field,
+            PatchKind::BCond(cond) => 0x5400_0000 | (field << 5) | (cond & 0xF),
+            PatchKind::Cbz(rt) => 0xB400_0000 | (field << 5) | (rt & 0x1F),
+            PatchKind::Cbnz(rt) => 0xB500_0000 | (field << 5) | (rt & 0x1F),
+        })
     }
 
-    fn patch_branch(&mut self, word_index: usize, target_word: usize, kind: &PatchKind) {
-        let delta = target_word as i32 - word_index as i32;
-        self.words[word_index] = Self::encode_branch(kind, delta);
+    fn patch_branch(
+        &mut self,
+        word_index: usize,
+        target_word: usize,
+        kind: &PatchKind,
+    ) -> Result<(), JitCompileError> {
+        self.words[word_index] = Self::encode_branch(kind, word_index, target_word)?;
+        Ok(())
     }
 }
 
@@ -2119,7 +2149,9 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
 /// - Offset 0 (`entry_ptr`): compact `JitEntryFn` trampoline for direct Tier-0 calls.
 /// - `fast_entry_offset`: zero-frame, zero-memory register body `(x0..x3) -> x0`
 ///   for native callers (no `SP` traffic, no stack arg copy, no status check).
-fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
+fn emit_aarch64_fast_leaf(
+    region: &VerifiedScalarRegion,
+) -> Result<EmittedAArch64, JitCompileError> {
     let mut asm = AArch64Assembler::new();
 
     // 1. Compact `JitEntryFn` trampoline at offset 0:
@@ -2141,8 +2173,8 @@ fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
 
     // 2. Register-allocated fast leaf body (`r0..r13` -> `X0..X8, X13..X17`).
     let fast_word = asm.pos();
-    let fast_entry_bytes = asm.byte_pos() as usize;
-    asm.words[bl_pos] = 0x9400_0000 | (((fast_word as i32 - bl_pos as i32) as u32) & 0x03FF_FFFF);
+    let fast_entry_bytes = asm.byte_pos()? as usize;
+    asm.patch_branch(bl_pos, fast_word, &PatchKind::Bl)?;
 
     let pred_counts = compute_branch_pred_counts(region);
     let liveness = compute_region_liveness(region);
@@ -2166,7 +2198,7 @@ fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
         instr_word_offsets.push(asm.pos());
         pc_map.push(PcMapEntry {
             vbc_pc: item.pc,
-            native_offset: asm.byte_pos(),
+            native_offset: asm.byte_pos()?,
         });
 
         if let Some((f_idx, b_cond)) = fused_branch
@@ -2226,7 +2258,7 @@ fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
                 known_const[usize::from(cr)] = None;
             }
             let after_pos = asm.pos();
-            let after_byte = asm.byte_pos();
+            let after_byte = asm.byte_pos()?;
             for k in (idx + 1)..diamond.join_idx {
                 instr_word_offsets.push(after_pos);
                 pc_map.push(PcMapEntry {
@@ -2433,26 +2465,28 @@ fn emit_aarch64_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
 
     for patch in patches.iter() {
         let target_word = instr_word_offsets[patch.target_instr];
-        asm.patch_branch(patch.word_index, target_word, &patch.kind);
+        asm.patch_branch(patch.word_index, target_word, &patch.kind)?;
     }
 
-    let mut code = List::with_capacity(asm.words.len() * 4);
+    let mut code = List::with_capacity(asm.byte_pos()? as usize);
     for &w in asm.words.iter() {
         code.extend_from_slice(&w.to_le_bytes());
     }
-    EmittedAArch64 {
+    Ok(EmittedAArch64 {
         code,
         pc_map,
         deopt_pcs: List::new(),
         fast_entry_offset: Some(fast_entry_bytes),
-    }
+    })
 }
 
 /// Emit a dual-entry AArch64 buffer for a pure, deopt-free Float leaf:
 /// - Offset 0 (`entry_ptr`): compact `JitEntryFn` trampoline for direct Tier-0 calls.
 /// - `fast_entry_offset`: zero-frame, zero-memory register body `(d0..d3) -> d0`
 ///   for native callers (covering `clampf`, `minf`, `maxf`, `lerp`, `hypotf`, etc.).
-fn emit_aarch64_float_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64 {
+fn emit_aarch64_float_fast_leaf(
+    region: &VerifiedScalarRegion,
+) -> Result<EmittedAArch64, JitCompileError> {
     let mut asm = AArch64Assembler::new();
 
     // 1. Compact `JitEntryFn` trampoline at offset 0.
@@ -2471,8 +2505,8 @@ fn emit_aarch64_float_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64
 
     // 2. Register-allocated Float fast leaf body (`r0..r13` -> `FLOAT_LEAF_D_MAP` / `LEAF_REG_MAP`).
     let fast_word = asm.pos();
-    let fast_entry_bytes = asm.byte_pos() as usize;
-    asm.words[bl_pos] = 0x9400_0000 | (((fast_word as i32 - bl_pos as i32) as u32) & 0x03FF_FFFF);
+    let fast_entry_bytes = asm.byte_pos()? as usize;
+    asm.patch_branch(bl_pos, fast_word, &PatchKind::Bl)?;
 
     let pred_counts = compute_branch_pred_counts(region);
     let liveness = compute_region_liveness(region);
@@ -2490,7 +2524,7 @@ fn emit_aarch64_float_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64
         instr_word_offsets.push(asm.pos());
         pc_map.push(PcMapEntry {
             vbc_pc: item.pc,
-            native_offset: asm.byte_pos(),
+            native_offset: asm.byte_pos()?,
         });
 
         if let Some((f_idx, b_cond)) = fused_branch
@@ -2543,7 +2577,7 @@ fn emit_aarch64_float_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64
                 asm.emit_movz_x(LEAF_REG_MAP[usize::from(u)], 0, 0);
             }
             let after_pos = asm.pos();
-            let after_byte = asm.byte_pos();
+            let after_byte = asm.byte_pos()?;
             for k in (idx + 1)..diamond.join_idx {
                 instr_word_offsets.push(after_pos);
                 pc_map.push(PcMapEntry {
@@ -2686,23 +2720,26 @@ fn emit_aarch64_float_fast_leaf(region: &VerifiedScalarRegion) -> EmittedAArch64
 
     for patch in patches.iter() {
         let target_word = instr_word_offsets[patch.target_instr];
-        asm.patch_branch(patch.word_index, target_word, &patch.kind);
+        asm.patch_branch(patch.word_index, target_word, &patch.kind)?;
     }
 
-    let mut code = List::with_capacity(asm.words.len() * 4);
+    let mut code = List::with_capacity(asm.byte_pos()? as usize);
     for &w in asm.words.iter() {
         code.extend_from_slice(&w.to_le_bytes());
     }
-    EmittedAArch64 {
+    Ok(EmittedAArch64 {
         code,
         pc_map,
         deopt_pcs: List::new(),
         fast_entry_offset: Some(fast_entry_bytes),
-    }
+    })
 }
 
 /// Emit AArch64 native machine code and exact VBC-to-native PC map for `region`.
-pub fn emit_aarch64(region: &VerifiedScalarRegion) -> EmittedAArch64 {
+/// Refuse an unrepresentable PC map or branch before publishing code.
+pub fn emit_aarch64(
+    region: &VerifiedScalarRegion,
+) -> Result<EmittedAArch64, JitCompileError> {
     emit_region(region, false)
 }
 
@@ -2716,7 +2753,10 @@ fn retire(asm: &mut AArch64Assembler, mut steps: usize) {
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedAArch64 {
+pub(super) fn emit_region(
+    region: &VerifiedScalarRegion,
+    metered: bool,
+) -> Result<EmittedAArch64, JitCompileError> {
     // X5 and X6 are caller-saved. A metered child uses a fresh VM frame.
     assert!(!metered || !region.has_calls);
     if !metered && is_fast_leaf_eligible(region) {
@@ -2874,7 +2914,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
         instr_word_offsets.push(asm.pos());
         pc_map.push(PcMapEntry {
             vbc_pc: item.pc,
-            native_offset: asm.byte_pos(),
+            native_offset: asm.byte_pos()?,
         });
 
         if metered {
@@ -3077,7 +3117,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 asm.emit_str_x(X10, regs_reg, u);
             }
             let after_pos = asm.pos();
-            let after_byte = asm.byte_pos();
+            let after_byte = asm.byte_pos()?;
             for k in (idx + 1)..diamond.join_idx {
                 instr_word_offsets.push(after_pos);
                 pc_map.push(PcMapEntry {
@@ -4304,7 +4344,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                         } else {
                             PatchKind::Cbnz(rc)
                         },
-                    );
+                    )?;
                 }
             }
             Instruction::JmpCmp { op, a, b, .. } => {
@@ -4346,7 +4386,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                         kind: PatchKind::B,
                     });
                     let after = asm.pos();
-                    asm.patch_branch(skip_idx, after, &PatchKind::BCond(cond ^ 1));
+                    asm.patch_branch(skip_idx, after, &PatchKind::BCond(cond ^ 1))?;
                 }
             }
             Instruction::Call { dst, args, .. } => {
@@ -4625,7 +4665,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
             deopt_pcs.push(stub.vbc_pc);
         }
         let stub_pos = asm.pos();
-        asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind);
+        asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind)?;
         let sidx = *region.pc_to_index.get(&stub.vbc_pc).expect("verified exit PC");
         // The common liveness pass must preserve every scalar restored at this PC.
         debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(
@@ -4687,7 +4727,7 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
         asm.emit_ret();
 
         for ep in epilogue_patches.iter() {
-            asm.patch_branch(ep.word_index, epilogue_pos, &PatchKind::B);
+            asm.patch_branch(ep.word_index, epilogue_pos, &PatchKind::B)?;
         }
         let deopt_target = if cache.has_promoted_scalars() {
             deopt_flush_pos
@@ -4695,23 +4735,27 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
             epilogue_pos
         };
         for ep in deopt_epilogue_patches.iter() {
-            asm.patch_branch(ep.word_index, deopt_target, &PatchKind::B);
+            asm.patch_branch(ep.word_index, deopt_target, &PatchKind::B)?;
         }
     }
 
     for patch in patches.iter() {
         let target_word = instr_word_offsets[patch.target_instr];
-        asm.patch_branch(patch.word_index, target_word, &patch.kind);
+        asm.patch_branch(patch.word_index, target_word, &patch.kind)?;
     }
 
-    let mut code = List::with_capacity(asm.words.len() * 4);
+    let mut code = List::with_capacity(asm.byte_pos()? as usize);
     for &w in asm.words.iter() {
         code.extend_from_slice(&w.to_le_bytes());
     }
-    EmittedAArch64 {
+    Ok(EmittedAArch64 {
         code,
         pc_map,
         deopt_pcs,
         fast_entry_offset: None,
-    }
+    })
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_branch_limits.rs"]
+mod branch_limits;

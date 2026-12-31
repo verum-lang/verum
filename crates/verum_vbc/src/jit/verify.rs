@@ -703,6 +703,20 @@ fn branch_target(instr: &Instruction, next_pc: u32) -> Option<i64> {
     Some(i64::from(next_pc) + i64::from(offset))
 }
 
+// Check external frame metadata before indexing its view array or lowering
+// stack-relative accesses. Cached native targets carry verified sizes.
+fn native_frame_fits(module: &VbcModule, callee: FunctionId, nc: &VerifiedNativeCall) -> bool {
+    let Some(desc) = module.get_function(callee) else {
+        return false;
+    };
+    (1..=MAX_JIT_REGISTERS).contains(&nc.callee_reg_count)
+        && nc.callee_reg_count == desc.register_count
+        && desc.params.len() <= usize::from(nc.callee_reg_count)
+        && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS
+        && (nc.fast_entry_ptr.is_none() || (desc.params.len() <= 4 && nc.callee_view_count == 0))
+        && permits_native_body(module, desc)
+}
+
 /// Verify `func_id` in `module` against `facts`, optionally resolving direct
 /// pure-scalar callees into pinned native entry points via `resolve_callee`.
 /// When `allow_entry_cold_deopt` is true, a `() -> ()` entry function containing
@@ -725,9 +739,7 @@ pub fn verify_scalar_region_with_callees(
             {
                 CalleeResolution::Unavailable
             }
-            CalleeResolution::Native(_) if !module
-                .get_function(callee)
-                .is_some_and(|f| permits_native_body(module, f)) =>
+            CalleeResolution::Native(ref nc) if !native_frame_fits(module, callee, nc) =>
             {
                 CalleeResolution::Unavailable
             }
@@ -2744,14 +2756,11 @@ fn verify_loop_regions(
                 CalleeResolution::Unavailable
             }
             CalleeResolution::Native(ref nc)
-                if (usize::from(nc.callee_view_count) > MAX_JIT_VIEWS)
+                if !native_frame_fits(module, callee, nc)
                     || nc.callee_view_params[..usize::from(nc.callee_view_count)]
                         .iter()
                         .flatten()
-                        .any(|vp| vp.writable)
-                    || !module
-                        .get_function(callee)
-                        .is_some_and(|f| permits_native_body(module, f)) =>
+                        .any(|vp| vp.writable) =>
             {
                 CalleeResolution::Unavailable
             }
