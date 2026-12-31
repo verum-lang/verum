@@ -1,6 +1,6 @@
 //! Keep the trimmed range borrowed only while its checked source is immutably
-//! accessible. A selected edge must consume the result before any escape,
-//! allocation, suspension or guest call. A miss replays the original Trim.
+//! accessible. End the loan before any escape, allocation, suspension or
+//! guest call. Only an uncommitted miss can replay the original Trim.
 
 use super::{FunctionId, InterpreterState, Locals, Maybe, Reg, Value, eligible, slot_generation};
 use crate::{
@@ -10,10 +10,12 @@ use crate::{
             handlers::{
                 byte_ops::{BorrowedBytes, TextReads},
                 cbgr, exceptions, scalar_run,
-                text_storage::trim_bytes,
+                envelope::with_envelope,
+                text_storage::{materialize_trim, trim_bounds},
             },
-            may_publish,
+            live_jit_poll_window, may_publish,
         },
+        InterpreterResult,
         env_flags::{self, Flag},
         transient::{
             ProofSlots,
@@ -25,6 +27,11 @@ use crate::{
 
 pub(super) type Cache = ProofSlots<(FunctionId, u32), Program, 32>;
 
+enum Finish {
+    Retire(usize),
+    Materialize { source: Reg, bounds: std::ops::Range<usize> },
+}
+
 struct Commit {
     words: [Value; WIDTH],
     drops: [u8; WIDTH],
@@ -32,7 +39,7 @@ struct Commit {
     aliases: u64,
     handler: Maybe<u16>,
     last_eq: Maybe<(Reg, Value, Value, u32)>,
-    len: usize,
+    finish: Finish,
     extra: u64,
     resume: u32,
 }
@@ -53,42 +60,67 @@ fn registers(mut bits: u64) -> impl Iterator<Item = Reg> {
 }
 
 impl Locals {
-    pub(in crate::interpreter) fn execute_trim(state: &mut InterpreterState) -> bool {
+    pub(in crate::interpreter) fn execute_trim(
+        state: &mut InterpreterState,
+    ) -> InterpreterResult<bool> {
         let Some(result) = prepare(state) else {
-            return false;
+            return Ok(false);
         };
-        // The last fallible operation. No actual text, byte view or live
-        // reference survives. Preserve even the retired producer word.
-        let Some(retired) = state.heap.transient_text(result.len, |addr| {
-            !state.cbgr_mutable_ptrs.contains(&addr)
-                && !state.cbgr_allocations.contains(
-                    &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
-                )
-        }) else {
-            return false;
+        result.commit(state, materialize_trim)
+    }
+}
+
+impl Commit {
+    fn commit(
+        self,
+        state: &mut InterpreterState,
+        materialize: impl FnOnce(
+            &mut InterpreterState,
+            Value,
+            std::ops::Range<usize>,
+        ) -> InterpreterResult<Value>,
+    ) -> InterpreterResult<bool> {
+        let word = match self.finish {
+            Finish::Retire(len) => {
+                let Some(retired) = state.heap.transient_text(len, |addr| {
+                    !state.cbgr_mutable_ptrs.contains(&addr)
+                        && !state.cbgr_allocations.contains(
+                            &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
+                        )
+                }) else {
+                    return Ok(false);
+                };
+                state.record_allocation();
+                retired
+            }
+            Finish::Materialize { source, bounds } => {
+                // Trim is charged but no prefix write or TryBegin has taken
+                // effect. On allocation failure propagate once at Trim's end.
+                let receiver = state.get_reg(source);
+                with_envelope(state, |state, _| materialize(state, receiver, bounds))?
+            }
         };
-        if let Some(pc) = result.handler {
+        if let Some(pc) = self.handler {
             exceptions::push_handler(state, usize::from(pc));
         }
-        for r in registers(result.dirty) {
-            for _ in 0..result.drops[r.0 as usize] {
+        for r in registers(self.dirty) {
+            for _ in 0..self.drops[r.0 as usize] {
                 cbgr::retire_typed_slot(state, r);
             }
-            let v = if result.aliases & bit(r) != 0 {
-                retired
+            let v = if self.aliases & bit(r) != 0 {
+                word
             } else {
-                result.words[r.0 as usize]
+                self.words[r.0 as usize]
             };
             state.set_reg(r, v);
         }
-        state.last_generic_eq = result.last_eq;
-        state.record_allocation();
+        state.last_generic_eq = self.last_eq;
         if state.config.count_instructions {
-            state.stats.instructions += result.extra;
+            state.stats.instructions += self.extra;
         }
-        state.global_instruction_count += result.extra;
-        state.set_pc(result.resume);
-        true
+        state.global_instruction_count += self.extra;
+        state.set_pc(self.resume);
+        Ok(true)
     }
 }
 
@@ -165,6 +197,14 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
         state.stats.instructions.checked_add(output.extra)?;
         state.stats.allocations.checked_add(1)?;
     }
+    // A real allocation can delay the first simulated operation. Never
+    // carry a timed or cancellable poll past it, or advance the heap epoch.
+    if matches!(output.finish, Finish::Materialize { .. })
+        && (!state.heap.keeps_epoch_for_variant()
+            || live_jit_poll_window(state).is_some_and(|window| output.extra >= window))
+    {
+        return None;
+    }
     may_publish(state, count, end).then_some(output)
 }
 
@@ -175,7 +215,8 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
     }
     let mut reads = TextReads::new(state);
     let loan = reads.read(source)?;
-    let bytes = trim_bytes(loan.bytes(), state.get_reg(p.mode)).ok()?;
+    let bounds = trim_bounds(loan.bytes(), state.get_reg(p.mode)).ok()?;
+    let bytes = loan.bytes().get(bounds.clone())?;
     if bytes.len() <= 6 {
         return None;
     }
@@ -187,10 +228,11 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
         handler: None,
         last_eq: state.last_generic_eq,
         extra: 0,
-        len: bytes.len(),
+        finish: Finish::Retire(bytes.len()),
         resume: 0,
     };
     let mut at = 0;
+    let mut tested = false;
     loop {
         let &(op, end) = p.steps.get(at)?;
         at += 1;
@@ -207,6 +249,16 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
         };
         let (dst, value) = match op {
             Op::Exit => return None,
+            Op::PublishBefore { pc, cloned } => {
+                if !tested || out.aliases == 0 || cloned.is_some_and(|r| !alias(r)) {
+                    return None;
+                }
+                // This consumer executes once, at the normal dispatch boundary.
+                out.extra -= 1;
+                out.resume = u32::from(pc);
+                out.finish = Finish::Materialize { source: p.text, bounds };
+                return Some(out);
+            }
             Op::Move(dst, src) if alias(src) => {
                 out.aliases |= bit(dst);
                 out.dirty |= bit(dst);
@@ -276,6 +328,7 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                 } else {
                     return None;
                 };
+                tested = true;
                 let result = if prefix {
                     bytes.starts_with(pattern.bytes())
                 } else {

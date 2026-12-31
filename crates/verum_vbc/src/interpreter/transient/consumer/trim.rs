@@ -1,5 +1,5 @@
-//! A checked Text range can replace an owned result only until its actual
-//! typed destruction. All other exits replay from the original producer.
+//! An immutable Text loan ends at its typed drop or before a consumer
+//! requiring real storage. Unknown exits replay from the original producer.
 //! The bounded plan records wire edges, never observations or guest addresses.
 use super::{
     Body, FunctionId, I, List, Maybe, Reg, TextSubOpcode, TypeRef, VbcModule, Vocabulary,
@@ -17,6 +17,8 @@ const LIMIT: usize = 128;
 #[derive(Clone, Copy)]
 pub(in crate::interpreter) enum Op {
     Exit,
+    // The boundary itself stays on the ordinary interpreter path.
+    PublishBefore { pc: u16, cloned: Maybe<Reg> },
     Move(Reg, Reg),
     Load(Reg, Value),
     Literal(Reg, u32),
@@ -119,6 +121,25 @@ impl Program {
                         step.reads[1]?,
                         sub_op == TextSubOpcode::HasPrefix as u8,
                     )
+                }
+                I::CloneTyped {
+                    src,
+                    type_ref: TypeRef::Concrete(TypeId::TEXT),
+                    ..
+                } => Op::PublishBefore {
+                    pc: step.pc as u16,
+                    cloned: Some(src),
+                },
+                I::TextExtended { sub_op, .. }
+                    if matches!(
+                        TextSubOpcode::from_byte(sub_op),
+                        Some(TextSubOpcode::IntToText | TextSubOpcode::FloatToText)
+                    ) =>
+                {
+                    Op::PublishBefore {
+                        pc: step.pc as u16,
+                        cloned: None,
+                    }
                 }
                 I::Jmp { .. } => Op::Jump(target()),
                 I::JmpIf { cond, .. } => Op::Branch(cond, true, target()),

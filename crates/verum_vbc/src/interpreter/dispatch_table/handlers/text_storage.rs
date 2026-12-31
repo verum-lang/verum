@@ -433,6 +433,11 @@ pub(super) fn trim_checked(
 /// An immutable reader may use this range while holding its source borrow.
 /// No owner, guest pointer or drop authority escapes with the result.
 pub(super) fn trim_bytes(bytes: &[u8], mode_val: Value) -> InterpreterResult<&[u8]> {
+    Ok(&bytes[trim_bounds(bytes, mode_val)?])
+}
+
+/// The loan evaluator retains offsets, never a pointer into guest storage.
+pub(super) fn trim_bounds(bytes: &[u8], mode_val: Value) -> InterpreterResult<std::ops::Range<usize>> {
     let mode = mode_val
         .try_as_i64()
         .ok_or_else(|| invalid("Text trim mode must be an Int"))?;
@@ -469,7 +474,20 @@ pub(super) fn trim_bytes(bytes: &[u8], mode_val: Value) -> InterpreterResult<&[u
             end = i;
         }
     }
-    Ok(&bytes[start..end])
+    Ok(start..end)
+}
+
+/// Resolve the original slot before committing any simulated writes. The
+/// same Trim allocation and accounting are used as on ordinary dispatch.
+pub(super) fn materialize_trim(
+    state: &mut InterpreterState,
+    receiver: Value,
+    bounds: std::ops::Range<usize>,
+) -> InterpreterResult<Value> {
+    let source = CheckedTextBytes::resolve(state, receiver)?;
+    let bytes = source.as_slice().get(bounds)
+        .ok_or_else(|| invalid("Trim range exceeds its source"))?;
+    materialize_text_subslice(state, bytes)
 }
 
 /// Split a borrowed `Text` by a borrowed delimiter `Text`, returning an owned

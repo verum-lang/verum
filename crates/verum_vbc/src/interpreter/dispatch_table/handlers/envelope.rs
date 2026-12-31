@@ -42,6 +42,16 @@ pub(in super::super) fn dispatch_enveloped(
     state: &mut InterpreterState,
     body: ExtendedFamilyBody,
 ) -> InterpreterResult<DispatchResult> {
+    with_envelope(state, body)
+}
+
+/// A verified producer may already know its operands. Keep exactly the
+/// ordinary error position and restore the operand limit before resuming.
+#[inline]
+pub(super) fn with_envelope<T>(
+    state: &mut InterpreterState,
+    body: impl FnOnce(&mut InterpreterState, u8) -> InterpreterResult<T>,
+) -> InterpreterResult<T> {
     let sub_op = read_u8(state)?;
     let range = read_operand(state, crate::encoding::decode_payload_range)?;
     let depth = state.call_stack.depth() - 1; // read_operand verified the current frame

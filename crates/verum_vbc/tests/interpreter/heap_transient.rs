@@ -2,6 +2,12 @@
 //! exact same vacancy as an adjacent allocation and retirement.
 use super::*;
 
+impl Heap {
+    pub(in crate::interpreter) fn seed_before_epoch_rollover(&mut self) {
+        self.generation = verum_common::cbgr::GEN_MAX;
+    }
+}
+
 #[test]
 fn transient_vacancy_preserves_slot_clock_and_page_accounting() {
     for arity in [0, 1] {

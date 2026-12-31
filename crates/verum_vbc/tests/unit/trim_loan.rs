@@ -508,3 +508,265 @@ fn trim_throw_reaches_the_same_handler_before_or_after_commit() {
         assert_eq!(run(true), run(false));
     }
 }
+
+fn resume_fixture(verified: bool, formatting: bool) -> (Interpreter, Value) {
+    let vm = fixture(verified, false, |_, code| {
+        if formatting {
+            code[5] = I::LoadI { dst: Reg(3), value: 1_000_000 };
+            code[13] = I::TextExtended {
+                sub_op: TextSubOpcode::IntToText as u8,
+                operands: vec![9, 3],
+            };
+        }
+    });
+    resume_frame(vm)
+}
+
+fn resume_frame(mut vm: Interpreter) -> (Interpreter, Value) {
+    let (list, first) = parts(&mut vm, b"  abcdefgh  /next part");
+    let state = &mut vm.state;
+    let width = state.module.get_function(FunctionId(0)).unwrap().register_count;
+    state.call_stack.push_frame(FunctionId(0), width, 0, Reg(0)).unwrap();
+    state.registers.push_frame(width);
+    state.set_reg(Reg(0), list);
+    state.set_reg(Reg(1), Value::from_i64(0));
+    state.set_reg(Reg(2), Value::from_small_string("ab").unwrap());
+    (vm, first)
+}
+
+fn wire_pc(vm: &Interpreter, index: usize) -> u32 {
+    let mut pc = 0;
+    for _ in 0..index {
+        crate::bytecode::decode_instruction(&vm.state.module.bytecode, &mut pc).unwrap();
+    }
+    pc as u32
+}
+
+#[test]
+fn trim_resumes_before_the_charged_clone_or_numeric_conversion() {
+    use crate::interpreter::dispatch_table::dispatch_loop_table;
+
+    for formatting in [false, true] {
+        for limit in [12, 13, 14] {
+            let run = |verified| {
+                let (mut vm, first) = resume_fixture(verified, formatting);
+                let expected_pc = wire_pc(&vm, limit as usize);
+                let state = &mut vm.state;
+                let before = state.heap.object_count();
+                state.config.max_instructions = limit;
+                let error = dispatch_loop_table(state).unwrap_err();
+                assert_eq!(state.pc(), expected_pc);
+                let word = state.get_reg(Reg(5));
+                assert_ne!(word.to_bits(), first.to_bits());
+                assert_eq!(state.get_reg(Reg(4)).to_bits(), word.to_bits());
+                assert_eq!(BorrowedBytes::from_text(state, word).unwrap().bytes(), b"abcdefgh");
+                let next = state.get_reg(Reg(9));
+                if limit == 14 {
+                    let expected = if formatting { &b"1000000"[..] } else { &b"abcdefgh"[..] };
+                    assert_ne!(word.to_bits(), next.to_bits());
+                    assert_eq!(BorrowedBytes::from_text(state, next).unwrap().bytes(), expected);
+                } else {
+                    assert!(next.is_unit());
+                }
+                assert_eq!(state.heap.object_count(), before + 1 + usize::from(limit == 14));
+                assert_eq!(state.heap.stats().elided_allocs, 0);
+                (
+                    format!("{error:?}"),
+                    state.global_instruction_count,
+                    state.stats.instructions,
+                    state.stats.allocations,
+                    state.exception_handlers.len(),
+                    state.registers.get_generation_epoch(5),
+                    state.registers.get_generation_epoch(9),
+                    state.call_stack.current().unwrap().operand_end,
+                )
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+}
+
+fn enter_trim(vm: &mut Interpreter) {
+    use crate::interpreter::dispatch_table::dispatch_loop_table;
+
+    vm.state.config.max_instructions = 2;
+    dispatch_loop_table(&mut vm.state).unwrap_err();
+    // Fuel stops just after charging the next step, before reading its opcode.
+    assert_eq!(vm.state.global_instruction_count, 3);
+    assert_eq!(vm.state.pc(), wire_pc(vm, 2));
+    // The failed table call left its dispatch scope. Open the ordinary
+    // top-level scope before invoking the charged Trim handler directly.
+    let state = &mut vm.state;
+    assert!(!state.transient.enter(0, &state.module));
+    super::Locals::begin_dispatch(state);
+    state.config.max_instructions = 13;
+    state.set_pc(state.pc() + 1);
+    state.record_instruction();
+}
+
+#[test]
+fn trim_really_commits_the_prefix_and_requires_source_read_access() {
+    for formatting in [false, true] {
+        let (mut vm, first) = resume_fixture(true, formatting);
+        enter_trim(&mut vm);
+        let pc = vm.state.pc();
+        let mut header = vm.state.heap.get_live_header(first.as_ptr::<u8>().addr()).unwrap();
+        // SAFETY: the split owner is live and the machine is stopped before Trim.
+        let saved = unsafe { header.as_ref().capabilities };
+        // SAFETY: no reader or guest execution during this exclusive mutation.
+        unsafe { header.as_mut().set_capabilities(crate::value::Capabilities::WRITE) };
+        assert!(!super::Locals::execute_trim(&mut vm.state).unwrap());
+        assert_eq!(vm.state.pc(), pc);
+        // SAFETY: the refused attempt left the same live object in the list.
+        unsafe { header.as_mut().set_capabilities(saved) };
+        vm.state.config.max_instructions = 12;
+        assert!(!super::Locals::execute_trim(&mut vm.state).unwrap());
+        assert_eq!(vm.state.pc(), pc);
+        vm.state.config.max_instructions = 13;
+        assert!(super::Locals::execute_trim(&mut vm.state).unwrap());
+        assert_eq!(vm.state.pc(), wire_pc(&vm, 13));
+        assert_eq!(vm.state.global_instruction_count, 13);
+        assert_eq!(vm.state.exception_handlers.len(), 1);
+        assert_eq!(vm.state.get_reg(Reg(5)).to_bits(), vm.state.get_reg(Reg(4)).to_bits());
+        assert_ne!(vm.state.get_reg(Reg(5)).to_bits(), first.to_bits());
+    }
+}
+
+#[test]
+fn trim_allocation_failure_belongs_to_the_producer_before_the_inner_handler() {
+    use crate::interpreter::{InterpreterError, heap::MAX_ALLOCATION_SIZE};
+
+    let (mut vm, first) = resume_fixture(true, false);
+    enter_trim(&mut vm);
+    let after_trim = wire_pc(&vm, 3);
+    let state = &mut vm.state;
+    let before = (state.heap.object_count(), state.stats.allocations, state.stats.instructions);
+    let generation = state.registers.get_generation_epoch(9);
+    let pending = super::prepare(state).expect("accepted prefix with a live owner");
+    let err = pending.commit(state, |state, receiver, range| {
+        assert_eq!(receiver.to_bits(), first.to_bits());
+        assert_eq!(range, 2..10);
+        assert_eq!(state.call_stack.current().unwrap().operand_end, after_trim);
+        // Force the allocator's size refusal without allocating a large input.
+        state.heap.alloc(TypeId::TEXT, MAX_ALLOCATION_SIZE + 1)?;
+        unreachable!("oversized allocations must fail")
+    }).unwrap_err();
+    assert!(matches!(err, InterpreterError::OutOfMemory { .. }));
+    assert_eq!(state.pc(), after_trim);
+    assert_eq!(state.call_stack.current().unwrap().operand_end, u32::MAX);
+    assert_eq!(state.global_instruction_count, 3);
+    assert_eq!(state.get_reg(Reg(3)).to_bits(), first.to_bits());
+    assert_eq!(state.registers.get_generation_epoch(9), generation);
+    assert_eq!((state.heap.object_count(), state.stats.allocations, state.stats.instructions), before);
+    assert!(state.exception_handlers.is_empty());
+    assert!(state.last_generic_eq.is_none());
+}
+
+#[test]
+fn trim_publishes_from_the_original_slot_even_when_a_result_overwrites_it() {
+    for source in [4u8, 5] {
+        let vm = fixture(true, false, |_, code| {
+            code[1] = I::GetE { dst: Reg(u16::from(source)), arr: Reg(0), idx: Reg(1) };
+            code[2] = I::TextExtended {
+                sub_op: TextSubOpcode::Trim as u8,
+                operands: vec![4, source, 1],
+            };
+        });
+        let (mut vm, first) = resume_frame(vm);
+        enter_trim(&mut vm);
+        let s = &mut vm.state;
+        let slot = u32::from(source);
+        let generation = s.registers.get_generation_epoch(slot);
+        for issued in [generation.0, generation.0 + 1] {
+            // A live or stale reference in a later overwritten register
+            // prevents committing any write to its target.
+            s.set_reg(Reg(10), Value::cbgr_regref(slot, issued, false));
+            assert!(!super::Locals::execute_trim(s).unwrap());
+            assert_eq!(s.get_reg(Reg(u16::from(source))).to_bits(), first.to_bits());
+            assert!(s.exception_handlers.is_empty());
+        }
+        s.set_reg(Reg(10), Value::unit());
+        assert!(super::Locals::execute_trim(s).unwrap());
+        assert_eq!(s.registers.get_generation_epoch(slot), generation);
+        let result = s.get_reg(Reg(5));
+        assert_eq!(s.get_reg(Reg(4)).to_bits(), result.to_bits());
+        assert_ne!(result.to_bits(), first.to_bits());
+        assert_eq!(BorrowedBytes::from_text(s, result).unwrap().bytes(), b"abcdefgh");
+        assert_eq!(BorrowedBytes::from_text(s, first).unwrap().bytes(), b"  abcdefgh  ");
+    }
+}
+
+#[test]
+fn trim_stops_before_slot_or_heap_epoch_rollover() {
+    use verum_common::cbgr::GEN_MAX;
+
+    for (spare, heap_rolls) in [(0, false), (1, true), (1, false)] {
+        let mut vm = machine(true, false);
+        // One generation on frame entry and one more for the literal drop.
+        vm.state.registers.seed_observer_generation(9, GEN_MAX - spare - 1);
+        let (mut vm, first) = resume_frame(vm);
+        enter_trim(&mut vm);
+        let s = &mut vm.state;
+        if heap_rolls {
+            s.heap.seed_before_epoch_rollover();
+        }
+        let generation = s.registers.get_generation_epoch(9);
+        assert_eq!(generation.0, GEN_MAX - spare);
+        let epoch = s.heap.epoch();
+        let allocations = s.heap.stats().total_allocs;
+        let committed = spare == 1 && !heap_rolls;
+        assert_eq!(super::Locals::execute_trim(s).unwrap(), committed);
+        assert_eq!(s.heap.epoch(), epoch);
+        assert_eq!(s.heap.stats().total_allocs, allocations + u64::from(committed));
+        assert_eq!(s.registers.get_generation_epoch(9), (generation.0 + u32::from(committed), generation.1));
+        if !committed {
+            assert_eq!(s.get_reg(Reg(3)).to_bits(), first.to_bits());
+            assert!(s.exception_handlers.is_empty());
+        }
+    }
+}
+
+#[test]
+fn trim_does_not_cross_the_last_live_poll_before_a_consumer() {
+    use crate::interpreter::dispatch_table::{dispatch_loop_table, live_jit_poll_window};
+    use std::{sync::{Arc, atomic::AtomicBool}, time::{Duration, Instant}};
+
+    let (mut vm, _) = resume_fixture(true, true);
+    enter_trim(&mut vm);
+    let resume = wire_pc(&vm, 13);
+    let s = &mut vm.state;
+    s.config.max_instructions = 0;
+    s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60));
+    let poll = s.global_instruction_count + live_jit_poll_window(s).unwrap();
+    // Ten steps follow the already charged Trim. Even an unexpired
+    // deadline cannot be sampled early across an actual allocation.
+    s.global_instruction_count = poll - 10;
+    assert!(!super::Locals::execute_trim(s).unwrap());
+    s.dispatch_deadline = None;
+    s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    assert!(!super::Locals::execute_trim(s).unwrap());
+    s.global_instruction_count -= 1;
+    assert!(super::Locals::execute_trim(s).unwrap());
+    assert_eq!((s.pc(), s.global_instruction_count), (resume, poll - 1));
+    s.transient.leave(false);
+    assert!(matches!(
+        dispatch_loop_table(s),
+        Err(crate::interpreter::InterpreterError::InstructionLimitExceeded { count, limit: 0 })
+            if count == poll
+    ));
+    assert_eq!(s.pc(), resume);
+    assert!(s.get_reg(Reg(9)).is_unit());
+}
+
+#[test]
+fn trim_keeps_ordinary_dispatch_for_an_unrelated_clone() {
+    let vm = fixture(true, false, |_, code| {
+        code[13] = I::CloneTyped { dst: Reg(9), src: Reg(2), type_ref: TEXT };
+    });
+    let (mut vm, _) = resume_frame(vm);
+    enter_trim(&mut vm);
+    let before = vm.state.heap.stats().total_allocs;
+    assert!(!super::Locals::execute_trim(&mut vm.state).unwrap());
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    assert_eq!(vm.state.global_instruction_count, 3);
+}

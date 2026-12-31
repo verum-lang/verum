@@ -35,7 +35,7 @@ pub(in super::super) fn handle_text_extended(
         use crate::instruction::TextSubOpcode;
         let sub = state.cached_function_bytecode(function).and_then(|code| code.get(at)).copied();
         if sub == Some(TextSubOpcode::AsBytes as u8) && Locals::execute_views(state)
-            || sub == Some(TextSubOpcode::Trim as u8) && Locals::execute_trim(state) {
+            || sub == Some(TextSubOpcode::Trim as u8) && Locals::execute_trim(state)? {
             return Ok(DispatchResult::Continue);
         }
     }
