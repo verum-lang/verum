@@ -105,8 +105,8 @@ pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
  Ok(decode(data, Input::Module)?.0)
 }
 
-/// The private constructor binds callable and source type declaration
-/// checks to this exact module and its string table.
+/// The private constructor binds the checked string table, callable and
+/// source type declarations to this exact module.
 /// No mutable access or reusable validity flag escapes to a caller.
 pub(crate) struct DecodedModule(
     VbcModule,
@@ -737,9 +737,10 @@ impl<'a> Deserializer<'a> {
  Ok(())
  }
 
- /// Parses the string table.
+ /// Establish StringTable::validate_identity while decoding. The section
+ /// has a u32 extent. Every prefix and UTF-8 spelling fits within it, so
+ /// each accepted start and the final cursor are representable offsets.
  fn parse_string_table(&mut self, size: u32) -> VbcResult<StringTable> {
- let mut table = StringTable::new();
  let table_start = self.offset;
  // Use checked_add for the section-end calculation — on
  // 32-bit targets the cast `size as usize` covers full u32
@@ -762,9 +763,12 @@ impl<'a> Deserializer<'a> {
  });
  }
 
+ let mut table = StringTable::for_decode();
+ // A short final prefix cannot consume bytes from the next section.
+ let bounded = &self.data[..end];
  while self.offset < end {
  let str_start = self.offset;
- let len = decode_u32(self.data, &mut self.offset)? as usize;
+ let len = decode_u32(bounded, &mut self.offset)? as usize;
 
  // Per-string bound: a single string entry larger than
  // the entire string table is structurally malformed,
@@ -796,8 +800,11 @@ impl<'a> Deserializer<'a> {
  error: String::from_utf8(bytes.to_vec()).unwrap_err(),
  })?;
 
- let id = table.intern(s);
- if id.0 as usize != str_start - table_start {
+ // The constructor has already reserved offset zero. Reject a different
+ // first spelling before appending to that initial four-byte extent.
+ // Later duplicates refer to earlier starts and fail the same exact check.
+ let start = str_start - table_start;
+ if (start == 0 && !s.is_empty()) || table.intern(s).0 as usize != start {
  return Err(VbcError::Deserialization(
  "string table entries must have exact unique offsets and a reserved empty identity; rebuild the VBC artifact".into(),
  ));

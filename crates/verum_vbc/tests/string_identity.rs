@@ -86,6 +86,52 @@ fn string_table_constructors_reserve_empty_and_serde_preserves_offsets() {
 }
 
 #[test]
+fn reverse_positions_match_only_complete_wire_offsets_across_pages_and_appends() {
+    // The third entry starts unaligned, in the last interval of the first
+    // page. Its length prefix straddles pages. The fourth spans empty pages.
+    let name = "m".repeat(118);
+    let long = "x".repeat(8191);
+    let mut module = VbcModule::new(name.clone());
+    assert_eq!(module.intern_string("λ"), StringId(126));
+    assert_eq!(module.intern_string(&long), StringId(132));
+    assert_eq!(module.intern_string("z"), StringId(8327));
+    let bytes = verum_vbc::serialize::serialize_interpreter_cache(&mut module).unwrap();
+    let cached = verum_vbc::interpreter::InterpreterImage::decode_cache(&bytes).unwrap();
+    let json = serde_json::to_value(&module.strings).unwrap();
+    let expected = [
+        (0, ""),
+        (4, name.as_str()),
+        (126, "λ"),
+        (132, long.as_str()),
+        (8327, "z"),
+    ];
+    for mut table in [
+        module.strings,
+        cached.module().strings.clone(),
+        serde_json::from_value(json).unwrap(),
+    ] {
+        // Independent offsets cover invalid low bits, interior bytes, gaps,
+        // and the first unassigned offset of the last page.
+        for offset in 0..=8332 {
+            let exact = expected.iter().find(|&&(start, _)| start == offset);
+            assert_eq!(
+                table.get(StringId(offset)),
+                exact.map(|&(_, s)| s),
+                "{offset}"
+            );
+        }
+        assert_eq!(table.get(StringId(u32::MAX)), None);
+        let previous = table.clone();
+        assert_eq!(table.intern("λ"), StringId(126));
+        assert_eq!(table.intern("next"), StringId(8332));
+        assert_eq!(table.get(StringId(8332)), Some("next"));
+        assert_eq!(table.get(StringId(8333)), None);
+        assert_eq!(previous.get(StringId(8332)), None);
+        assert_eq!(table.get(StringId(8327)), Some("z"));
+    }
+}
+
+#[test]
 fn first_source_name_and_module_name_survive_source_wire_and_import() {
     // A spelling that is also the module name previously acquired wire ID 0,
     // independently of the source-index collision at the first declaration.

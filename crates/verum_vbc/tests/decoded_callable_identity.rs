@@ -302,6 +302,125 @@ fn admitted_stage_and_cross_module_imports_bind_only_once() {
 }
 
 #[test]
+fn cache_wrappers_use_lexical_order_reuse_and_exact_alias_evidence() {
+    let mut source = fixture("callee", Reg(0));
+    // The second wrapper name already exists as text only. The first
+    // wrapper must be synthesized once despite two independent imports.
+    let zeta = source.intern_string("__band_wrapper$core$zeta$eq");
+    let alias = source.intern_string("core.mu.eq");
+    let missing = source.intern_string("missing.declaration.eq");
+    source.mount_aliases.push((alias, FunctionId(0), missing));
+    for (slot, name) in [
+        (1, "core.zeta.eq"),
+        (2, "core.alpha.eq"),
+        (3, "core.mu.eq"),
+        (4, "core.alpha.eq"),
+        (5, "other.eq"),
+    ] {
+        let sid = source.intern_string(name);
+        source
+            .external_function_names
+            .push((FunctionId(BAND + slot), sid));
+    }
+    let start = source.functions.len() as u32;
+    let wire = serialize_interpreter_cache(&mut source).unwrap();
+    let mut image = InterpreterImage::decode_cache(&wire).unwrap();
+    image.prepare_dispatch();
+    let ready = image.module();
+    let first = FunctionId(start);
+    let second = FunctionId(start + 1);
+    assert_eq!(ready.functions.len(), start as usize + 2);
+    assert_eq!(
+        ready.get_string(ready.get_function(first).unwrap().name),
+        Some("__band_wrapper$core$alpha$eq")
+    );
+    assert_eq!(ready.get_function(second).unwrap().name, zeta);
+    for (slot, expected) in [
+        (1, Some(second)),
+        (2, Some(first)),
+        (3, None),
+        (4, Some(first)),
+        (5, None),
+    ] {
+        assert_eq!(ready.resolve_band_id(BAND + slot), expected);
+    }
+    // A recomputed map must reuse both bodies with exactly the same slots.
+    let mut rebuilt = ready.as_ref().clone();
+    rebuilt.resolve_external_bands();
+    assert_eq!(rebuilt.synthesize_intrinsic_band_wrappers(), 3);
+    assert_eq!(rebuilt.resolved_band_map, ready.resolved_band_map);
+    assert_eq!(rebuilt.functions.len(), ready.functions.len());
+    assert!(rebuilt.strings.iter().eq(ready.strings.iter()));
+}
+
+#[test]
+fn cached_wrapper_name_is_not_authority_for_a_raw_import() {
+    let mut source = fixture("callee", Reg(0));
+    let forged = source.intern_string("__band_wrapper$core$zz$load_byte");
+    source.functions[0].name = forged;
+    // The earlier legal request triggers the census, including the
+    // forged name. The raw operation still requires its own declaration.
+    source.intern_string("__band_wrapper$core$alpha$eq");
+    for (slot, name) in [(1, "core.zz.load_byte"), (2, "core.alpha.eq")] {
+        let sid = source.intern_string(name);
+        source
+            .external_function_names
+            .push((FunctionId(BAND + slot), sid));
+    }
+    let wire = serialize_interpreter_cache(&mut source).unwrap();
+    let mut image = InterpreterImage::decode_cache(&wire).unwrap();
+    image.prepare_dispatch();
+    let ready = image.module();
+    assert_eq!(ready.resolve_band_id(BAND + 1), None);
+    assert_eq!(ready.resolve_band_id(BAND + 2), Some(FunctionId(2)));
+}
+
+#[test]
+fn repeated_cached_alias_rechecks_appends_ambiguity_and_renames() {
+    let mut source = fixture("callee", Reg(0));
+    let target = source.intern_string("provider.answer");
+    source.functions[0].name = target;
+    let alias = source.intern_string("core.local.eq");
+    // The hint points elsewhere, so the exact declaration index must decide.
+    source.mount_aliases.push((alias, FunctionId(1), target));
+    let bands = [BAND + 7, BAND + 2, BAND + 4];
+    for id in bands {
+        source.external_function_names.push((FunctionId(id), alias));
+    }
+    let wire = serialize_interpreter_cache(&mut source).unwrap();
+    let mut image = InterpreterImage::decode_cache(&wire).unwrap();
+    image.prepare_dispatch();
+    let check = |module: &VbcModule, expected| {
+        for id in bands {
+            assert_eq!(module.resolve_band_id(id), expected);
+        }
+    };
+    check(image.module(), Some(FunctionId(0)));
+
+    let mut live = image.module().as_ref().clone();
+    assert!(live.mount_alias_shadowed_by_definition("provider.answer"));
+    let mut duplicate = live.functions[0].clone();
+    duplicate.id = FunctionId(live.functions.len() as u32);
+    let other = live.add_function(duplicate);
+    // An existing index must see both definitions. Even a registered
+    // intrinsic with the same leaf cannot repair an ambiguous alias.
+    live.resolve_external_bands();
+    assert_eq!(live.synthesize_intrinsic_band_wrappers(), 0);
+    check(&live, None);
+
+    let renamed = live.intern_string("provider.renamed");
+    live.get_function_mut(FunctionId(0)).unwrap().name = renamed;
+    assert_eq!(live.synthesize_intrinsic_band_wrappers(), bands.len());
+    check(&live, Some(other));
+
+    live.get_function_mut(other).unwrap().name = renamed;
+    live.resolve_external_bands();
+    assert_eq!(live.synthesize_intrinsic_band_wrappers(), 0);
+    check(&live, None);
+    assert_eq!(live.functions.len(), 3);
+}
+
+#[test]
 fn archive_declaration_checks_are_bound_to_the_decoded_module_and_strings() {
     let mut source = fixture("callee", Reg(0));
     let mut ast = Parser::new("type Stamp is ();").parse_module().unwrap();

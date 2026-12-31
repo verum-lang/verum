@@ -298,6 +298,47 @@ fn large_shared_preludes_keep_distinct_source_environments() {
 }
 
 #[test]
+fn executable_dictionary_moves_last_uses_without_aliasing_earlier_scopes() {
+    use verum_vbc::{interpreter::InterpreterImage, serialize::serialize_interpreter_cache};
+    let mut module = VbcModule::new("app".into());
+    let target = Text::from(format!("lib.{}", "Unit".repeat(6_000)));
+    for (owner, visible) in [("a", true), ("b", false), ("c", true), ("d", false)] {
+        let mut scope = OrderedMap::from_iter([
+            ("Alias".into(), Some(target.clone())),
+            ("Same".into(), visible.then(|| "lib.Token".into())),
+        ]);
+        if owner == "c" {
+            scope.insert("OnlyHere".into(), Some("lib.Other".into()));
+        }
+        module.declaration_type_bindings.insert(owner.into(), scope);
+    }
+    let wire = serialize_interpreter_cache(&mut module).unwrap();
+    // The repeated target alone exceeds the plain record threshold.
+    assert!(wire.len() < 2 * target.len());
+    let image = InterpreterImage::decode_cache(&wire).unwrap();
+    let mut decoded = image.module().as_ref().clone();
+    assert_eq!(
+        decoded.declaration_type_bindings,
+        module.declaration_type_bindings
+    );
+    assert_eq!(serialize_interpreter_cache(&mut decoded).unwrap(), wire);
+    let scopes = &mut decoded.declaration_type_bindings;
+    scopes.get_mut(&"d".into()).unwrap().clear();
+    assert_eq!(
+        scopes.get(&"a".into()).unwrap().get(&"Alias".into()),
+        Some(&Some(target))
+    );
+    assert_eq!(
+        scopes.get(&"b".into()).unwrap().get(&"Same".into()),
+        Some(&None)
+    );
+    assert_eq!(
+        scopes.get(&"b".into()).unwrap().get(&"OnlyHere".into()),
+        None
+    );
+}
+
+#[test]
 fn small_and_unshared_tables_preserve_the_original_wire() {
     for size in [4, 80_000] {
         let value = "a".repeat(size);
@@ -341,8 +382,42 @@ fn forged_binding_error(payload: &str) -> Text {
 }
 
 #[test]
+fn indexed_dictionary_never_takes_replay_counts_from_the_wire() {
+    for record in [
+        r#"{"entries":[["x","v",2]],"scopes":[["a",[0]],["b",[0]]]}"#,
+        r#"{"entries":[{"spelling":["x",null],"remaining":1}],"scopes":[["a",[0]]]}"#,
+    ] {
+        let error = forged_binding_error(record);
+        assert!(
+            error.contains("declaration type bindings:"),
+            "{record}: {error}"
+        );
+    }
+}
+
+#[test]
 fn indexed_records_reject_unowned_or_ambiguous_evidence() {
     for (record, expected) in [
+        // Repeated rows do not advance the first-use frontier.
+        (
+            r#"{"entries":[["a",null],["b",null],["c",null]],"scopes":[["s",[0]],["t",[0,2,1]]]}"#,
+            "out-of-order dictionary reference",
+        ),
+        // Even an unseen dictionary suffix is checked before returning
+        // an invalid index or unused entry. Escapes do not change identity.
+        (
+            r#"{"entries":[["n","x"],["\u006e","x"]],"scopes":[["s",[0,42]]]}"#,
+            "duplicate dictionary entry",
+        ),
+        (
+            r#"{"entries":[["n",null],["n",null]],"scopes":[]}"#,
+            "duplicate dictionary entry",
+        ),
+        // Complete reference admission precedes any lexical expansion.
+        (
+            r#"{"entries":[["n",null]],"scopes":[["s",[0,0]],["t",[2147483648]]]}"#,
+            "invalid dictionary reference",
+        ),
         (
             r#"{"entries":[],"scopes":[["a",[0]]]}"#,
             "invalid dictionary reference",
@@ -365,6 +440,10 @@ fn indexed_records_reject_unowned_or_ambiguous_evidence() {
         ),
         (
             r#"{"entries":[["n",null]],"scopes":[["a",[0,0]]]}"#,
+            "duplicate lexical binding",
+        ),
+        (
+            r#"{"entries":[["n","t"],["other",null]],"scopes":[["a",[0]],["b",[0,1,0]]]}"#,
             "duplicate lexical binding",
         ),
         (

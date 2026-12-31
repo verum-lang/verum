@@ -1,7 +1,7 @@
 //! Bounded, deterministic lexical binding environments for semantic carriers.
 use crate::error::{VbcError, VbcResult};
 use serde::{Deserialize, Serialize};
-use verum_common::{List, Map, OrderedMap, Set, Text};
+use verum_common::{Heap, List, Map, OrderedMap, Set, Text};
 
 pub(crate) type Bindings = OrderedMap<Text, OrderedMap<Text, Option<Text>>>;
 pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -16,10 +16,53 @@ const MAX_REPLAY_TEXT: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Indexed<T> {
-    entries: List<(T, Option<T>)>,
+struct Indexed<T, Entry> {
+    entries: List<Entry>,
     scopes: List<(T, List<u32>)>,
 }
+
+type Spelling = (Heap<str>, Option<Heap<str>>);
+
+// Keep the wire pair exact. Only the local decoder can supply a use count.
+// Fixed-length strings leave room for the counter in less space than two
+// growable Texts. The uniqueness set borrows the spelling, never the count.
+#[derive(Deserialize)]
+#[serde(from = "Spelling")]
+struct Slot {
+    spelling: Spelling,
+    remaining: std::cell::Cell<u32>,
+}
+
+impl From<Spelling> for Slot {
+    fn from(spelling: Spelling) -> Self {
+        Self {
+            spelling,
+            remaining: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Slot {
+    fn materialize(&mut self) -> (Text, Option<Text>) {
+        let remaining = self.remaining.get_mut();
+        *remaining -= 1;
+        if *remaining == 0 {
+            let (name, target) = std::mem::take(&mut self.spelling);
+            (
+                name.into_string().into(),
+                target.map(|s| s.into_string().into()),
+            )
+        } else {
+            (
+                Text::from(self.spelling.0.as_ref()),
+                self.spelling.1.as_deref().map(Text::from),
+            )
+        }
+    }
+}
+
+const _: () = assert!(MAX_REPLAY_ENTRIES <= u32::MAX as usize);
+const _: () = assert!(std::mem::size_of::<Slot>() < std::mem::size_of::<(Text, Option<Text>)>());
 
 /// An empty key denotes the anonymous root only when a retained declaration
 /// explicitly selects that owner. A missing origin remains a legacy module fallback.
@@ -198,43 +241,54 @@ fn insert_scope(
     Ok(())
 }
 
-fn decode_indexed(indexed: Indexed<Text>) -> VbcResult<Bindings> {
+fn check_references(indexed: &Indexed<Text, Slot>) -> VbcResult<()> {
+    // First uses form a contiguous dictionary prefix. Check uniqueness as
+    // each new entry joins the prefix, without a separate dictionary walk.
     let mut unique = Set::new();
-    for pair in &indexed.entries {
-        if !unique.insert(pair) {
-            return Err(invalid("duplicate dictionary entry"));
-        }
-    }
-
-    // Check the whole expansion before copying a single referenced string.
-    let mut next = 0;
     let mut work = Replay::default();
-    for (owner, refs) in &indexed.scopes {
+    let admission = indexed.scopes.iter().try_for_each(|(owner, refs)| {
         work.charge(owner, None).map_err(invalid)?;
         for &id in refs {
             let id = id as usize;
-            let (name, target) = indexed
+            let slot = indexed
                 .entries
                 .get(id)
                 .ok_or_else(|| invalid("invalid dictionary reference"))?;
-            if id > next {
+            if id > unique.len() {
                 return Err(invalid("out-of-order dictionary reference"));
             }
-            if id == next {
-                next += 1;
+            if id == unique.len() && !unique.insert(&slot.spelling) {
+                return Err(invalid("duplicate dictionary entry"));
             }
-            work.charge(name, target.as_deref()).map_err(invalid)?;
+            work.charge(&slot.spelling.0, slot.spelling.1.as_deref())
+                .map_err(invalid)?;
+            slot.remaining.set(slot.remaining.get() + 1);
+        }
+        Ok(())
+    });
+    // On malformed input a duplicate anywhere in the dictionary still
+    // takes precedence over a reference error. A valid input has no tail.
+    let used = unique.len();
+    for slot in &indexed.entries.as_slice()[used..] {
+        if !unique.insert(&slot.spelling) {
+            return Err(invalid("duplicate dictionary entry"));
         }
     }
-    if next != indexed.entries.len() {
+    admission?;
+    if used != indexed.entries.len() {
         return Err(invalid("unreferenced dictionary entry"));
     }
+    Ok(())
+}
 
+fn decode_indexed(mut indexed: Indexed<Text, Slot>) -> VbcResult<Bindings> {
+    check_references(&indexed)?;
     let mut result = Bindings::new();
     for (owner, refs) in indexed.scopes {
+        // Keep expansion after complete admission, even for a late bad ID.
         let entries = refs
             .into_iter()
-            .map(|id| indexed.entries[id as usize].clone());
+            .map(|id| indexed.entries[id as usize].materialize());
         insert_scope(&mut result, owner, entries)?;
     }
     Ok(result)

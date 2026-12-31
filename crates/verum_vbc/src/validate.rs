@@ -264,8 +264,13 @@ impl<'a> Validator<'a> {
             crate::source_signature_codec::check_declaration_versions(self.module)?;
         }
 
-        // 2. String table validation
-        self.validate_string_table();
+        // 2. Only the decoder owns a proof of contiguous string offsets.
+        // Its parser checked each exact start and the final extent, and no
+        // mutable access escaped. Always recheck existing modules. Operand
+        // references and both fingerprints retain their independent checks.
+        if self.needs_declaration_checks {
+            self.validate_string_table();
+        }
 
         // Initialize verified external call targets BEFORE validating type
         // descriptors so `drop_fn`, `clone_fn`, and protocol method slots are

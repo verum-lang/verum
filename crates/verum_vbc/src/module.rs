@@ -1780,6 +1780,7 @@ impl VbcModule {
             .iter()
             .filter_map(|(_, name)| self.get_string(*name).map(|name| (name, std::cell::Cell::new(ExternalTarget::Imported))))
             .collect();
+        let mut qualified = Text::new();
         for (slot, function) in self.functions.iter().enumerate() {
             if !function.has_definition() {
                 continue;
@@ -1799,7 +1800,7 @@ impl VbcModule {
             if let Some(owner) = function.origin_module.and_then(|id| self.get_string(id))
                 && !verum_common::qualified_name::is_qualified_module_name(owner, name, name)
             {
-                let qualified = verum_common::qualified_name::qualify_module_name(owner, name);
+                verum_common::qualified_name::qualify_module_name_into(owner, name, &mut qualified);
                 record(qualified.as_str());
             }
         }
@@ -1993,7 +1994,7 @@ impl VbcModule {
     /// A band reference requires a qualified carried target. Walk transitive
     /// exports iteratively and visit each spelling at most once, including cycles.
     fn mounted_call_target(&self, alias: &str) -> Option<ExternalTarget> {
-        if self.mount_aliases.is_empty() || self.mount_alias_shadowed_by_definition(alias) {
+        if self.mount_aliases.is_empty() {
             return None;
         }
         let mut result = None;
@@ -2003,6 +2004,11 @@ impl VbcModule {
         while let Some(name) = initial.take().or_else(|| pending.pop()) {
             for &(row, hint, canonical) in &self.mount_aliases {
                 if self.get_string(row) != Some(name) { continue; }
+                // The first matching row belongs to the root. Avoid building
+                // the complete function-name index on a missing alias.
+                if result.is_none() && self.mount_alias_shadowed_by_definition(alias) {
+                    return None;
+                }
                 let selected = result.get_or_insert(ExternalTarget::Imported);
                 let Some(key) = self.get_string(canonical).filter(|key| key.contains('.')) else { continue };
                 let target = self.local_mount_target(hint, canonical);
@@ -3491,7 +3497,9 @@ impl VbcModule {
             }
         }
         for (name, methods) in missing {
-            let sid = self.intern_string(name.as_str());
+            // Each absent spelling was selected once. Transfer the buffer
+            // that carried it across the immutable table borrow.
+            let sid = self.strings.append_absent(name);
             for (tid, target) in methods {
                 map.insert((tid, sid.0), target);
             }
@@ -3559,22 +3567,25 @@ impl VbcModule {
         {
             return 0;
         }
-        // Snapshot unresolved (band_id, name) pairs; sort by (name, id)
-        // so appended FunctionIds are deterministic across runs
-        // (bake-nondeterminism discipline).
-        let mut pending: Vec<(u32, String)> = self
+        // A position in this module's string table survives append-only
+        // wrapper synthesis. Resolve offsets once, then sort in place on
+        // borrowed spellings without hashing them in each comparison.
+        let mut pending: List<(u32, usize)> = self
             .external_function_names
             .iter()
             .filter(|(fid, _)| !self.resolved_band_map.contains_key(&fid.0))
             .filter(|(fid, _)| declarations.is_none_or(|table| {
                 matches!(table.get(&fid.0), Some(ExternalTarget::Imported))
             }))
-            .filter_map(|(fid, sid)| self.get_string(*sid).map(|n| (fid.0, n.to_string())))
+            .filter_map(|(fid, sid)| {
+                let pos = self.strings.position(*sid)?;
+                self.strings.at_position(pos)?.starts_with("core.").then_some((fid.0, pos))
+            })
             .collect();
         if pending.is_empty() {
             return 0;
         }
-        pending.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        pending.sort_unstable_by_key(|&(band_id, pos)| (self.strings.at_position(pos), band_id));
 
         let trace = std::env::var_os("VERUM_TRACE_BAND_WRAPPER").is_some();
         // Wrappers register under a DOTLESS technical name
@@ -3584,41 +3595,41 @@ impl VbcModule {
         // (".primitives.eq")`) and could silently capture OTHER
         // modules' re-export spellings — the loud-to-wrong inversion
         // this leg must never introduce.
-        let mangle = |name: &str| format!("__band_wrapper${}", name.replace('.', "$"));
+        let mut mangled = Text::new();
         // Idempotence across map recomputes: the post-mono
         // `resolve_external_bands` wipes the map, and mangled names are
         // deliberately invisible to ranked resolution — reuse an
         // already-synthesized wrapper instead of appending a duplicate.
-        let mut synthesized_by_name: std::collections::HashMap<String, FunctionId> =
-            std::collections::HashMap::new();
-        for (idx, desc) in self.functions.iter().enumerate() {
-            if let Some(n) = self.get_string(desc.name)
-                && n.starts_with("__band_wrapper$")
-            {
-                synthesized_by_name.insert(n.to_string(), FunctionId(idx as u32));
-            }
-        }
+        // No descriptor can have a name absent from the string table.
+        // Defer the wrapper census until the first possible reuse.
+        let mut wrappers = Map::<StringId, FunctionId>::new();
+        let mut scanned = false;
         let original_len = self.functions.len();
+        let original_end = self.strings.serialized_size();
         let mut bound = 0usize;
-        for (band_id, name) in pending {
-            if !name.starts_with("core.") {
-                continue;
-            }
+        // Every band was checked independently above. Equal spellings
+        // share their target decision: additions here are dotless wrappers,
+        // so they cannot introduce a competing qualified declaration.
+        for group in pending.as_slice().chunk_by(|a, b| a.1 == b.1) {
+            let pos = group[0].1;
+            let Some(name) = self.strings.at_position(pos) else { continue };
             // T1688: an unresolved spelling may be an imported declaration,
             // but its leaf cannot identify the owner. In particular, `.new`
             // must never choose whichever constructor was merged first.
             // Alias IDs are archive-local; only a carried qualified target and
             // its exact executable descriptor authorize this fallback. More
             // than one target intent may be carried for the same alias.
-            if let Some(target) = self.mounted_call_target(&name) {
-                if let ExternalTarget::Defined(slot) = target {
-                    if trace {
-                        eprintln!("[band-wrapper] {name}: carried declaration resolves to fn#{slot}");
+            if let Some(target) = self.mounted_call_target(name) {
+                for &(band_id, _) in group {
+                    if let ExternalTarget::Defined(slot) = target {
+                        if trace {
+                            eprintln!("[band-wrapper] {name}: carried declaration resolves to fn#{slot}");
+                        }
+                        self.resolved_band_map.insert(band_id, FunctionId(slot));
+                        bound += 1;
+                    } else if trace {
+                        eprintln!("[band-wrapper] {name}: no unambiguous carried declaration");
                     }
-                    self.resolved_band_map.insert(band_id, FunctionId(slot));
-                    bound += 1;
-                } else if trace {
-                    eprintln!("[band-wrapper] {name}: no unambiguous carried declaration");
                 }
                 // No missing or ambiguous alias can authorize a same-leaf intrinsic.
                 continue;
@@ -3626,7 +3637,7 @@ impl VbcModule {
             // A bare suffix cannot authorize a raw address operation.
             // Check before reusing a wrapper, too. A wire name alone does
             // not certify a selected intrinsic declaration.
-            let bare = name.rsplit('.').next().unwrap_or(name.as_str());
+            let bare = Self::last_segment(name);
             let info = crate::intrinsics::lookup_intrinsic(bare);
             if let Some(info) = &info
                 && let crate::intrinsics::registry::CodegenStrategy::InlineSequence(sequence) =
@@ -3635,8 +3646,28 @@ impl VbcModule {
             {
                 continue;
             }
-            let mangled = mangle(&name);
-            let fid = if let Some(&fid) = synthesized_by_name.get(&mangled) {
+            mangled.clear();
+            mangled.push_str("__band_wrapper");
+            for part in name.split('.') {
+                mangled.push('$');
+                mangled.push_str(part);
+            }
+            let existing = self.strings.lookup(mangled.as_str());
+            if !scanned && existing.is_some_and(|id| id.0 < original_end) {
+                // Ignore dangling names in an assembled module even if
+                // appending a wrapper has since made their offsets valid.
+                for (idx, desc) in self.functions.iter().take(original_len).enumerate() {
+                    if desc.name.0 < original_end
+                        && let Some(spelling) = self.get_string(desc.name)
+                        && spelling.starts_with("__band_wrapper$")
+                        && let Some(key) = self.strings.lookup(spelling)
+                    {
+                        wrappers.insert(key, FunctionId(idx as u32));
+                    }
+                }
+                scanned = true;
+            }
+            let fid = if let Some(fid) = existing.and_then(|id| wrappers.get(&id).copied()) {
                 fid
             } else {
                 let Some(info) = info else { continue; };
@@ -3649,7 +3680,7 @@ impl VbcModule {
                 let bytecode_length =
                     crate::bytecode::encode_instructions(&body.instructions, &mut self.bytecode)
                         as u32;
-                let name_id = self.intern_string(&mangled);
+                let name_id = existing.unwrap_or_else(|| self.intern_string(mangled.as_str()));
                 let params: smallvec::SmallVec<[ParamDescriptor; 4]> = (0..info
                     .intrinsic
                     .param_count)
@@ -3707,11 +3738,11 @@ impl VbcModule {
                     origin_module: None,
                 };
                 let fid = self.add_function(desc);
-                if trace {
+                if trace && let Some(name) = self.strings.at_position(pos) {
                     eprintln!(
                         "[band-wrapper] synthesized `{}` (bare `{}`, registered `{}`) as fn#{} ({} instrs, {} regs)",
                         name,
-                        bare,
+                        Self::last_segment(name),
                         mangled,
                         fid.0,
                         self.functions[fid.0 as usize]
@@ -3722,13 +3753,15 @@ impl VbcModule {
                         self.functions[fid.0 as usize].register_count,
                     );
                 }
-                synthesized_by_name.insert(mangled, fid);
+                wrappers.insert(name_id, fid);
                 fid
             };
-            self.resolved_band_map.insert(band_id, fid);
-            bound += 1;
-            if trace {
-                eprintln!("[band-wrapper] band id {:#x} -> fn#{}", band_id, fid.0);
+            for &(band_id, _) in group {
+                self.resolved_band_map.insert(band_id, fid);
+                bound += 1;
+                if trace {
+                    eprintln!("[band-wrapper] band id {:#x} -> fn#{}", band_id, fid.0);
+                }
             }
         }
         if self.functions.len() != original_len {
@@ -4304,6 +4337,52 @@ pub fn is_abstract_operator_method(bare: &str) -> bool {
 // String Table
 // ============================================================================
 
+/// Every spelling starts with a four-byte length, so two starts can never
+/// share a four-byte interval. Keep only occupied pages of 32 intervals.
+/// Even a very large spelling costs one bit on its starting page.
+#[derive(Debug, Clone)]
+struct StringPage {
+    first: u32,
+    starts: u32,
+}
+
+#[derive(Debug, Default, Clone)]
+struct StringPositions(Map<u32, StringPage>);
+
+impl StringPositions {
+    #[inline]
+    fn address(id: StringId) -> (u32, u32) {
+        let interval = id.0 / 4;
+        (interval / u32::BITS, 1 << (interval % u32::BITS))
+    }
+
+    /// The table is append-only in strictly increasing serialized order.
+    fn append(&mut self, id: StringId, position: usize) {
+        let (page, bit) = Self::address(id);
+        let row = self.0.entry(page).or_insert(StringPage {
+            // Each preceding length prefix takes four bytes of the u32 extent.
+            first: position as u32,
+            starts: 0,
+        });
+        debug_assert_eq!(row.starts & bit, 0);
+        debug_assert_eq!((row.first + row.starts.count_ones()) as usize, position);
+        row.starts |= bit;
+    }
+
+    /// Rank selects a candidate. The two low bits still need an exact check
+    /// against the owned StringId in the forward table.
+    #[inline]
+    fn candidate(&self, id: StringId) -> Option<usize> {
+        let (page, bit) = Self::address(id);
+        let row = self.0.get(&page)?;
+        if row.starts & bit == 0 {
+            return None;
+        }
+        let rank = (row.starts & (bit - 1)).count_ones();
+        Some((row.first + rank) as usize)
+    }
+}
+
 /// Deduplicated string table.
 ///
 /// Strings are stored once and referenced by [`StringId`].
@@ -4314,13 +4393,9 @@ pub struct StringTable {
     index: IndexMap<String, StringId>,
     /// Next available offset.
     next_offset: u32,
-    /// Reverse-lookup cache: `StringId → IndexMap position`. Lazily
-    /// populated on first `get` call and invalidated on `intern`.
-    /// Skipped from serialise to keep the wire format unchanged.
-    /// Uses `OnceLock` (not `OnceCell`) so `Arc<VbcModule>` stays
-    /// `Send + Sync` for the cross-thread async runtime path.
+    /// Rebuilt from wire order. OnceLock keeps shared modules Send + Sync.
     #[serde(skip, default)]
-    id_to_idx: std::sync::OnceLock<HashMap<StringId, usize>>,
+    id_to_idx: std::sync::OnceLock<StringPositions>,
 }
 
 impl<'de> Deserialize<'de> for StringTable {
@@ -4333,7 +4408,9 @@ impl<'de> Deserialize<'de> for StringTable {
         let Entries { mut index, next_offset } = Entries::deserialize(deserializer)?;
         // A serde map has no ordering contract. Its stored offsets own the
         // order; validate that they describe one contiguous table below.
-        index.sort_by(|_, left, _, right| left.0.cmp(&right.0));
+        if !index.values().is_sorted_by_key(|id| id.0) {
+            index.sort_by(|_, left, _, right| left.0.cmp(&right.0));
+        }
         let table = Self { index, next_offset, id_to_idx: std::sync::OnceLock::new() };
         table.validate_identity().map_err(serde::de::Error::custom)?;
         Ok(table)
@@ -4349,10 +4426,20 @@ impl Default for StringTable {
 impl StringTable {
     /// Creates a string table with the reserved empty identity at offset zero.
     pub fn new() -> Self {
+        Self::with_positions(std::sync::OnceLock::new())
+    }
+
+    /// Wire decoding always reads the module name next. Record positions
+    /// during the same pass that interns the spellings.
+    pub(crate) fn for_decode() -> Self {
+        Self::with_positions(std::sync::OnceLock::from(StringPositions::default()))
+    }
+
+    fn with_positions(id_to_idx: std::sync::OnceLock<StringPositions>) -> Self {
         let mut table = Self {
             index: IndexMap::new(),
             next_offset: 0,
-            id_to_idx: std::sync::OnceLock::new(),
+            id_to_idx,
         };
         table.intern("");
         table
@@ -4393,36 +4480,43 @@ impl StringTable {
         if let Some(&id) = self.index.get(s) {
             return id;
         }
+        self.append_absent(s.into())
+    }
 
+    /// The caller has already ruled out an existing spelling.
+    fn append_absent(&mut self, s: Text) -> StringId {
+        debug_assert!(!self.index.contains_key(s.as_str()));
         let id = StringId(self.next_offset);
         // Offset includes 4-byte length prefix + string bytes
         self.next_offset += 4 + s.len() as u32;
-        self.index.insert(s.to_string(), id);
-        let new_idx = self.index.len() - 1;
-        // Incremental cache update.  `IndexMap::insert` for a fresh
-        // key APPENDS without shifting existing positions, so the
-        // cached `(id → idx)` entries remain correct — we only need
-        // to record the freshly-inserted (id, new_idx) pair.  Cold
-        // start was paying for full rebuild on every intern (28K+
-        // strings during finalize_module) before this fix.
-        if let Some(idx) = self.id_to_idx.get_mut() {
-            idx.insert(id, new_idx);
+        self.index.insert(s.into_string(), id);
+        if let Some(positions) = self.id_to_idx.get_mut() {
+            positions.append(id, self.index.len() - 1);
         }
         id
     }
 
-    /// Gets a string by ID — O(1) amortised after first call.
-    ///
-    /// Pre-fix this was an O(N) linear scan of the IndexMap entries
-    /// (the table is keyed by string, not by id). The cost compounded
-    /// across the codegen + runtime hot paths (every variant-name
-    /// resolution, every method-dispatch retry, every parameter-name
-    /// extraction) and inflated cold-start by hundreds of milliseconds
-    /// on archive loads. The reverse index is lazily populated and
-    /// invalidated whenever `intern` shifts the IndexMap.
+    /// Exact offset lookup, including unaligned UTF-8 spellings.
     pub fn get(&self, id: StringId) -> Option<&str> {
-        let idx = *self.ensure_reverse_index().get(&id)?;
-        self.index.get_index(idx).map(|(s, _)| s.as_str())
+        self.locate(id).map(|(_, spelling)| spelling)
+    }
+
+    /// Positions belong to this append-only table, never to a wire image.
+    #[inline]
+    fn position(&self, id: StringId) -> Option<usize> {
+        self.locate(id).map(|(position, _)| position)
+    }
+
+    #[inline]
+    fn locate(&self, id: StringId) -> Option<(usize, &str)> {
+        let position = self.ensure_reverse_index().candidate(id)?;
+        let (spelling, stored) = self.index.get_index(position)?;
+        (*stored == id).then_some((position, spelling.as_str()))
+    }
+
+    #[inline]
+    fn at_position(&self, position: usize) -> Option<&str> {
+        self.index.get_index(position).map(|(s, _)| s.as_str())
     }
 
     /// Read-only reverse of [`Self::intern`]: the `StringId` under
@@ -4434,17 +4528,14 @@ impl StringTable {
         self.index.get(s).copied()
     }
 
-    /// Lazy populator for the `StringId → IndexMap-position` reverse
-    /// cache.  Built on first reverse lookup and kept fresh by
-    /// `intern` (which clears the cache because IndexMap insertion
-    /// shifts existing positions).
-    fn ensure_reverse_index(&self) -> &HashMap<StringId, usize> {
+    /// Builders that only intern spellings never need a reverse index.
+    fn ensure_reverse_index(&self) -> &StringPositions {
         self.id_to_idx.get_or_init(|| {
-            self.index
-                .iter()
-                .enumerate()
-                .map(|(i, (_, &sid))| (sid, i))
-                .collect()
+            let mut positions = StringPositions::default();
+            for (position, &id) in self.index.values().enumerate() {
+                positions.append(id, position);
+            }
+            positions
         })
     }
 
