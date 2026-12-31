@@ -3611,8 +3611,6 @@ fn execute_method_call(
         if found_func_id.is_none()
             && matches!(method_name.as_str(), "fmt_debug" | "fmt")
         {
-            let rendered =
-                super::debug::format_value_for_print(state, dispatch_receiver);
             // Honour the fmt CONTRACT: write into the `&mut Formatter`
             // argument via the baked `Formatter.write_str`
             // (re-entrant `call_function_sync`), then return `Ok(())`
@@ -3631,8 +3629,8 @@ fn execute_method_call(
                         (name != "Formatter.write_str" && f.bytecode_length > 0).then_some(f.id)
                     })
                 });
+            let svalue = super::text_storage::display_value(state, dispatch_receiver)?;
             if let (Some(farg), Some(wfid)) = (formatter_arg, write_fid) {
-                let svalue = alloc_string_value(state, &rendered)?;
                 let _ = super::super::call_function_sync(
                     state,
                     wfid,
@@ -3644,8 +3642,7 @@ fn execute_method_call(
             }
             // No formatter argument (to_string-like arrival shape) —
             // the string-return convention the primitive arms use.
-            let sval = alloc_string_value(state, &rendered)?;
-            state.set_reg(dst, sval);
+            state.set_reg(dst, svalue);
             return Ok(DispatchResult::Continue);
         }
 
@@ -6430,15 +6427,7 @@ fn dispatch_primitive_method(
                 return Ok(None);
             }
         }
-        let string_repr = format_value_for_print(state, *receiver);
-        if let Some(small_str_value) = Value::from_small_string(&string_repr) {
-            return Ok(Some(small_str_value));
-        } else {
-            // Canonical heap Text record (ARCH-P5 final leg).
-            let obj = state.heap.alloc_text(string_repr.as_bytes())?;
-            state.record_allocation();
-            return Ok(Some(Value::from_ptr(obj.as_ptr() as *mut u8)));
-        }
+        return super::text_storage::display_value(state, *receiver).map(Some);
     }
 
     // A marked unary operation produces its entire result from the
@@ -10090,9 +10079,9 @@ fn dispatch_primitive_method(
 
     // Text/String methods
     if receiver.is_small_string() || is_heap_string(receiver) {
-        // Hash.hash borrows the caller's hasher. Only the selected protocol
-        // implementation can observe its seed and implement its byte policy.
-        if method == "hash" {
+        // These operations use a caller-owned hasher or Formatter. Let
+        // protocol selection run before any extraction or rendering of Text.
+        if matches!(method, "hash" | "fmt" | "fmt_debug") {
             return Ok(None);
         }
         if matches!(method, "len" | "is_empty" | "capacity") {

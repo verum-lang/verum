@@ -5,31 +5,10 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
 use super::bytecode_io::*;
-use crate::value::Value;
 
 // ============================================================================
 // String Operations
 // ============================================================================
-
-/// Store a Rust string as a Text Value: small-string optimized when it
-/// fits the 6-byte NaN box, otherwise ONE canonical heap Text record
-/// `[ObjectHeader(TEXT)]{ptr, len, cap=0}[bytes…]` (ARCH-P5 final leg —
-/// the legacy `TypeId(0x0001)` `[len:u64][bytes…]` form is retired).
-#[inline]
-fn store_string_result(
-    state: &mut InterpreterState,
-    dst: crate::instruction::Reg,
-    s: &str,
-) -> InterpreterResult<DispatchResult> {
-    if let Some(small) = Value::from_small_string(s) {
-        state.set_reg(dst, small);
-    } else {
-        let obj = state.heap.alloc_text(s.as_bytes())?;
-        state.record_allocation();
-        state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-    }
-    Ok(DispatchResult::Continue)
-}
 
 /// ToString (0x7A) - Convert value to string.
 ///
@@ -42,10 +21,9 @@ pub(in super::super) fn handle_to_string(
     let src = read_reg(state)?;
     let value = state.get_reg(src);
 
-    // Convert value to string
-    let string_repr = format_value_for_print(state, value);
-
-    store_string_result(state, dst, &string_repr)
+    let result = super::text_storage::display_value(state, value)?;
+    state.set_reg(dst, result);
+    Ok(DispatchResult::Continue)
 }
 
 /// Concat (0x7B) - Concatenate strings.
@@ -95,9 +73,8 @@ pub(in super::super) fn handle_char_to_str(
         '\u{FFFD}' // replacement character for invalid codepoints
     };
 
-    // Create string from the character (1-4 bytes — always fits the
-    // small-string box; the heap path is defensive only).
-    let string_repr = c.to_string();
-
-    store_string_result(state, dst, &string_repr)
+    let mut bytes = [0u8; 4];
+    let result = super::string_helpers::alloc_string_value(state, c.encode_utf8(&mut bytes))?;
+    state.set_reg(dst, result);
+    Ok(DispatchResult::Continue)
 }

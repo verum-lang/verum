@@ -229,17 +229,10 @@ impl CheckedTextBytes {
             }
         }
     }
-}
 
-/// Concat normally formats arbitrary operands. Only direct Text values
-/// render as their UTF-8 bytes without any reference or display semantics.
-/// Keep the ordinary formatter for other carriers and invalid UTF-8.
-pub(super) fn concat_direct(
-    state: &mut InterpreterState,
-    left: Value,
-    right: Value,
-) -> InterpreterResult<Maybe<Value>> {
-    let direct = |v: Value| -> InterpreterResult<Maybe<CheckedTextBytes>> {
+    /// A canonical Text renders directly from its bytes. Interior slots,
+    /// byte views and legacy records keep their own formatter.
+    fn direct(state: &InterpreterState, v: Value) -> InterpreterResult<Maybe<Self>> {
         if v.is_small_string() {
             return Ok(Some(CheckedTextBytes::Small(v.as_small_string())));
         }
@@ -262,10 +255,40 @@ pub(super) fn concat_direct(
             return Ok(None);
         }
         CheckedTextBytes::resolve(state, v).map(Some)
+    }
+}
+
+/// Produce a fresh display result, even when the input will be overwritten
+/// or a formatter will mutate its buffer. Resolve a local borrow exactly as
+/// a live slot. Other reference shapes keep their original display rules.
+pub(super) fn display_value(state: &mut InterpreterState, value: Value) -> InterpreterResult<Value> {
+    let input = match super::cbgr_helpers::live_register_slot(state, value)? {
+        Some(slot) => state.registers.get_absolute(slot),
+        None => value,
     };
+    if let Some(view) = CheckedTextBytes::direct(state, input)?
+        && let Ok(text) = std::str::from_utf8(view.as_slice())
+    {
+        return super::string_helpers::alloc_string_value(state, text);
+    }
+    let rendered = super::debug::format_value_for_print(state, value);
+    super::string_helpers::alloc_string_value(state, &rendered)
+}
+
+/// Concat normally formats arbitrary operands. Only direct Text values
+/// render as their UTF-8 bytes without any reference or display semantics.
+/// Keep the ordinary formatter for other carriers and invalid UTF-8.
+pub(super) fn concat_direct(
+    state: &mut InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<Value>> {
     // Check each direct Text even if its peer requires the ordinary formatter.
     // That formatter alone cannot establish the backing's permission to read.
-    let (Some(a), Some(b)) = (direct(left)?, direct(right)?) else {
+    let (Some(a), Some(b)) = (
+        CheckedTextBytes::direct(state, left)?,
+        CheckedTextBytes::direct(state, right)?,
+    ) else {
         return Ok(None);
     };
     // Validate separately. Two malformed inputs can form valid UTF-8 together.

@@ -296,22 +296,105 @@ fn direct_concat_allows_overlapping_reads_and_preserves_formatter_boundaries() {
     assert_eq!(vm.state.heap.object_count(), 0);
 }
 
-fn concat_vm() -> (Interpreter, crate::FunctionId) {
+fn string_vm(op: crate::Instruction) -> (Interpreter, crate::FunctionId) {
     use crate::{FunctionDescriptor, FunctionId, Instruction, Reg, bytecode::encode_instruction};
 
-    let mut module = VbcModule::new("concat_fallback".into());
-    let mut entry = FunctionDescriptor::new(module.intern_string("join"));
+    let mut module = VbcModule::new("text_fallback".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("entry"));
     entry.id = FunctionId(0);
     entry.register_count = 2;
-    encode_instruction(
-        &Instruction::Concat { dst: Reg(0), a: Reg(0), b: Reg(1) },
-        &mut module.bytecode,
-    );
+    encode_instruction(&op, &mut module.bytecode);
     encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut module.bytecode);
     entry.bytecode_length = module.bytecode.len() as u32;
     let id = module.add_function(entry);
     module.header.function_table_count = 1;
     (Interpreter::new(module.into()), id)
+}
+
+fn concat_vm() -> (Interpreter, crate::FunctionId) {
+    use crate::{Instruction, Reg};
+    string_vm(Instruction::Concat { dst: Reg(0), a: Reg(0), b: Reg(1) })
+}
+
+#[test]
+fn to_string_replaces_its_source_with_an_independent_snapshot() {
+    use crate::{Instruction, Reg};
+
+    let (mut vm, id) = string_vm(Instruction::ToString { dst: Reg(0), src: Reg(0) });
+    let source = owned(&mut vm, b"original\0text", 32);
+    let storage = TextStorage::checked(&vm.state, source).unwrap();
+    let first = vm.execute_function_with_args(id, &[source]).unwrap();
+    assert_ne!(first.to_bits(), source.to_bits());
+    // SAFETY: the original owned allocation is live and writable. The
+    // formatted value must not retain any view of these initialized bytes.
+    unsafe { storage.data.cast_mut().write(b'O') };
+    let second = vm.execute_function_with_args(id, &[source]).unwrap();
+    assert_ne!(second.to_bits(), source.to_bits());
+    assert_ne!(second.to_bits(), first.to_bits());
+    storage.destroy(&mut vm.state).unwrap();
+    for (value, bytes) in [(first, b"original\0text"), (second, b"Original\0text")] {
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, value).unwrap().as_slice(), bytes);
+        TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
+    }
+
+    let invalid = owned(&mut vm, &[0xc3], 1);
+    for (value, expected) in [
+        (invalid, "<invalid string>"),
+        (Value::from_small_string("é").unwrap(), "é"),
+        (Value::from_bool(false), "false"),
+    ] {
+        let out = vm.execute_function_with_args(id, &[value]).unwrap();
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), expected.as_bytes());
+        assert_eq!(out.is_small_string(), Value::from_small_string(expected).is_some());
+        if !out.is_small_string() {
+            TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+        }
+    }
+    TextStorage::checked(&vm.state, invalid).unwrap().destroy(&mut vm.state).unwrap();
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
+
+#[test]
+fn char_to_string_preserves_nul_replacement_and_multibyte_encoding() {
+    use crate::{Instruction, Reg};
+
+    let (mut vm, id) = string_vm(Instruction::CharToStr { dst: Reg(0), src: Reg(0) });
+    for (code, expected) in [(0, "\0"), (0xd800, "�"), (0x1f600, "😀")] {
+        let out = vm.execute_function_with_args(id, &[Value::from_i64(code)]).unwrap();
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), expected.as_bytes());
+        assert_eq!(out.is_small_string(), Value::from_small_string(expected).is_some());
+        if !out.is_small_string() {
+            TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+        }
+    }
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
+
+#[test]
+fn display_revalidates_the_borrow_and_backing_before_allocating() {
+    use super::super::{cbgr_helpers::encode_cbgr_ref, ffi_extended::cbgr_user_invalidate};
+
+    let mut vm = vm();
+    vm.state.config.cbgr_enabled = true;
+    let source = owned(&mut vm, b"live text", 32);
+    let storage = TextStorage::checked(&vm.state, source).unwrap();
+    let slot = vm.state.registers.push_frame(1);
+    vm.state.registers.set_absolute(slot, source);
+    let borrow = encode_cbgr_ref(slot, vm.state.registers.get_generation(slot));
+    let out = display_value(&mut vm.state, borrow).unwrap();
+    assert_ne!(out.to_bits(), source.to_bits());
+    let before = vm.state.heap.stats().total_allocs;
+    vm.state.registers.bump_generation(slot);
+    assert!(display_value(&mut vm.state, borrow).is_err());
+    let fresh = encode_cbgr_ref(slot, vm.state.registers.get_generation(slot));
+    assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+    assert!(matches!(display_value(&mut vm.state, fresh), Err(InterpreterError::CbgrViolation { .. })));
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    assert_eq!(vm.state.registers.get_absolute(slot).to_bits(), source.to_bits());
+    storage.destroy(&mut vm.state).unwrap();
+    assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), b"live text");
+    TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+    assert_eq!(vm.state.heap.object_count(), 0);
 }
 
 #[test]
