@@ -6,7 +6,10 @@
 //! Every backend emits machine code matching the exact same `JitEntryFn` ABI,
 //! exit status codes, PC map layout, and deterministic Tier-0 parity semantics.
 
-use super::verify::{decode_pure_unary_math_f64, VerifiedInstruction, VerifiedScalarRegion};
+use super::verify::{
+    decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedInstruction,
+    VerifiedScalarRegion,
+};
 use crate::instruction::{BitwiseOp, Instruction, MathSubOpcode};
 use verum_common::List;
 
@@ -440,4 +443,571 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
         words_per_instr: words,
         live_in,
     }
+}
+
+/// Returns `true` when `region` contains an active `CvtFI` or Float `CvtToI`
+/// instruction that may invoke a host C-ABI helper call on x86_64.
+pub(crate) fn has_x86_cvt_fi_calls(region: &VerifiedScalarRegion) -> bool {
+    region.instructions.iter().any(|item| {
+        !item.deopt_to_tier0
+            && match &item.instr {
+                Instruction::CvtFI { .. } => true,
+                Instruction::CvtToI { src, .. } => {
+                    item.in_slot_kinds.get(usize::from(src.0)).copied()
+                        == Some(ScalarSlotKind::Float)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// One loop-invariant GPR allocation chosen by [`compute_loop_reg_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopGprAlloc {
+    /// Whole-region monomorphic `Int`/`Bool` register promoted to a callee-saved GPR.
+    PromotedInt(u16),
+    /// Loop-invariant `JitArrayView.data` pointer for `view_idx`.
+    ViewData(u8),
+    /// Loop-invariant `JitArrayView.len` value for `view_idx`.
+    ViewLen(u8),
+}
+
+/// Target-neutral loop register promotion and view-pinning plan for a single
+/// [`VerifiedScalarRegion`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoopRegPlan {
+    pub gprs: List<LoopGprAlloc>,
+    pub promoted_floats: List<u16>,
+}
+
+/// Compute loop-nest-weighted callee-saved GPR/FP register promotions and
+/// loop-invariant view (`data`/`len`) pinnings for a region containing at
+/// least one backedge (`region.has_backedge`).
+///
+/// Soundness invariants guaranteed by this planner:
+/// 1. Every promoted Int/Bool or Float register is strictly monomorphic across
+///    the entire region: every live read has the exact matching `ScalarSlotKind`
+///    and every write enters the corresponding typed emitter path.
+/// 2. No `view_params` register or `Unit`/`ArrayView`/`RecordView`/`Unknown`
+///    register is ever promoted.
+/// 3. Inner loops dominate outer loops exponentially (`8^depth`), and registers
+///    live across a backedge header are prioritized over short-lived temps.
+pub(crate) fn compute_loop_reg_plan(
+    region: &VerifiedScalarRegion,
+    liveness: Option<&RegionLiveness>,
+    max_gprs: usize,
+    max_floats: usize,
+) -> LoopRegPlan {
+    if !region.has_backedge || (max_gprs == 0 && max_floats == 0) {
+        return LoopRegPlan::default();
+    }
+    let n = region.instructions.len();
+    let reg_count = usize::from(region.register_count).min(4096);
+    if n == 0 || reg_count == 0 {
+        return LoopRegPlan::default();
+    }
+
+    // 1. Exponential loop-nest instruction weighting (1 outside loops; 8, 64, 512... inside).
+    let mut weights: List<u32> = List::with_capacity(n);
+    weights.resize(n, 1u32);
+    let mut backedge_targets: List<usize> = List::new();
+    for (idx, item) in region.instructions.iter().enumerate() {
+        if let Some((target_idx, _, true)) = item.branch_target
+            && target_idx < n
+        {
+            if !backedge_targets.contains(&target_idx) {
+                backedge_targets.push(target_idx);
+            }
+            let lo = target_idx.min(idx);
+            let hi = idx.min(n - 1);
+            for k in lo..=hi {
+                weights[k] = weights[k].saturating_mul(8).min(4096);
+            }
+        }
+    }
+    if backedge_targets.is_empty() {
+        return LoopRegPlan::default();
+    }
+
+    let owned_liveness;
+    let liv = match liveness {
+        Some(l) => l,
+        None => {
+            owned_liveness = compute_region_liveness(region);
+            &owned_liveness
+        }
+    };
+
+    let mut live_at_header: List<bool> = List::with_capacity(reg_count);
+    live_at_header.resize(reg_count, false);
+    for &t in backedge_targets.iter() {
+        for r in 0..reg_count {
+            if liv.is_live_in(t, r as u16) {
+                live_at_header[r] = true;
+            }
+        }
+    }
+
+    // 2. Strict whole-region monomorphism analysis + loop-weighted use/def scoring.
+    let mut int_ok: List<bool> = List::with_capacity(reg_count);
+    int_ok.resize(reg_count, true);
+    let mut float_ok: List<bool> = List::with_capacity(reg_count);
+    float_ok.resize(reg_count, true);
+    let mut int_use: List<u32> = List::with_capacity(reg_count);
+    int_use.resize(reg_count, 0);
+    let mut int_def: List<u32> = List::with_capacity(reg_count);
+    int_def.resize(reg_count, 0);
+    let mut int_non_small_const_def: List<bool> = List::with_capacity(reg_count);
+    int_non_small_const_def.resize(reg_count, false);
+    let mut float_use: List<u32> = List::with_capacity(reg_count);
+    float_use.resize(reg_count, 0);
+    let mut float_def: List<u32> = List::with_capacity(reg_count);
+    float_def.resize(reg_count, 0);
+
+    for vp in region.view_params.iter() {
+        let r = usize::from(vp.param_idx);
+        if r < reg_count {
+            int_ok[r] = false;
+            float_ok[r] = false;
+        }
+    }
+
+    let num_views = region.view_params.len();
+    let mut view_data_score: List<u32> = List::with_capacity(num_views);
+    view_data_score.resize(num_views, 0);
+    let mut view_len_score: List<u32> = List::with_capacity(num_views);
+    view_len_score.resize(num_views, 0);
+
+    let disqualify_all = |iok: &mut List<bool>, fok: &mut List<bool>| {
+        for r in 0..reg_count {
+            iok[r] = false;
+            fok[r] = false;
+        }
+    };
+
+    for (idx, item) in region.instructions.iter().enumerate() {
+        let w = weights[idx];
+        let in_loop = w >= 8;
+
+        for (r, &k) in item.in_slot_kinds.iter().enumerate().take(reg_count) {
+            match k {
+                ScalarSlotKind::Float => int_ok[r] = false,
+                ScalarSlotKind::Int | ScalarSlotKind::Bool => float_ok[r] = false,
+                ScalarSlotKind::Unit
+                | ScalarSlotKind::ArrayView { .. }
+                | ScalarSlotKind::RecordView { .. } => {
+                    int_ok[r] = false;
+                    float_ok[r] = false;
+                }
+                ScalarSlotKind::Unknown | ScalarSlotKind::Dead => {}
+            }
+        }
+
+        if item.deopt_to_tier0 {
+            continue;
+        }
+
+        let kind_of = |r: u16| -> ScalarSlotKind {
+            item.in_slot_kinds
+                .get(usize::from(r))
+                .copied()
+                .unwrap_or(ScalarSlotKind::Unknown)
+        };
+        let next_kind_of = |r: u16| -> ScalarSlotKind {
+            region
+                .instructions
+                .get(idx + 1)
+                .and_then(|next| next.in_slot_kinds.get(usize::from(r)).copied())
+                .unwrap_or(ScalarSlotKind::Unknown)
+        };
+
+        macro_rules! use_int {
+            ($reg:expr) => {{
+                let r = usize::from($reg);
+                if r < reg_count {
+                    float_ok[r] = false;
+                    if !matches!(kind_of($reg), ScalarSlotKind::Int | ScalarSlotKind::Bool) {
+                        int_ok[r] = false;
+                    } else if in_loop {
+                        int_use[r] = int_use[r].saturating_add(w);
+                    }
+                }
+            }};
+        }
+        macro_rules! use_float {
+            ($reg:expr) => {{
+                let r = usize::from($reg);
+                if r < reg_count {
+                    int_ok[r] = false;
+                    if kind_of($reg) != ScalarSlotKind::Float {
+                        float_ok[r] = false;
+                    } else if in_loop {
+                        float_use[r] = float_use[r].saturating_add(w);
+                    }
+                }
+            }};
+        }
+        macro_rules! def_int {
+            ($reg:expr, $non_small_const:expr) => {{
+                let r = usize::from($reg);
+                if r < reg_count {
+                    float_ok[r] = false;
+                    if $non_small_const {
+                        int_non_small_const_def[r] = true;
+                    }
+                    if in_loop {
+                        int_def[r] = int_def[r].saturating_add(w);
+                    }
+                }
+            }};
+        }
+        macro_rules! def_float {
+            ($reg:expr) => {{
+                let r = usize::from($reg);
+                if r < reg_count {
+                    int_ok[r] = false;
+                    if in_loop {
+                        float_def[r] = float_def[r].saturating_add(w);
+                    }
+                }
+            }};
+        }
+        macro_rules! disq {
+            ($reg:expr) => {{
+                let r = usize::from($reg);
+                if r < reg_count {
+                    int_ok[r] = false;
+                    float_ok[r] = false;
+                }
+            }};
+        }
+
+        match &item.instr {
+            Instruction::Nop
+            | Instruction::DropTyped { .. }
+            | Instruction::Jmp { .. }
+            | Instruction::RetV => {}
+            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                if dst != src {
+                    match kind_of(src.0) {
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => {
+                            use_int!(src.0);
+                            def_int!(dst.0, true);
+                        }
+                        ScalarSlotKind::Float => {
+                            use_float!(src.0);
+                            def_float!(dst.0);
+                        }
+                        _ => {
+                            disq!(src.0);
+                            disq!(dst.0);
+                        }
+                    }
+                }
+            }
+            Instruction::LoadI { dst, value } => {
+                def_int!(dst.0, !(0..4096).contains(value));
+            }
+            Instruction::LoadSmallI { dst, value } => {
+                def_int!(dst.0, *value < 0);
+            }
+            Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
+                def_int!(dst.0, false);
+            }
+            Instruction::LoadF { dst, .. } => {
+                def_float!(dst.0);
+            }
+            Instruction::LoadK { dst, .. } => match next_kind_of(dst.0) {
+                ScalarSlotKind::Float => def_float!(dst.0),
+                ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                _ => disq!(dst.0),
+            },
+            Instruction::LoadUnit { dst } => {
+                disq!(dst.0);
+            }
+            Instruction::Not { dst, src }
+            | Instruction::CvtBI { dst, src }
+            | Instruction::UnaryI { dst, src, .. } => {
+                use_int!(src.0);
+                def_int!(dst.0, true);
+            }
+            Instruction::CvtIF { dst, src } => {
+                use_int!(src.0);
+                def_float!(dst.0);
+            }
+            Instruction::CvtFI { dst, src, .. } => {
+                use_float!(src.0);
+                def_int!(dst.0, true);
+            }
+            Instruction::CvtToF { dst, src } => match kind_of(src.0) {
+                ScalarSlotKind::Int | ScalarSlotKind::Bool => {
+                    use_int!(src.0);
+                    def_float!(dst.0);
+                }
+                ScalarSlotKind::Float => {
+                    if dst != src {
+                        use_float!(src.0);
+                        def_float!(dst.0);
+                    }
+                }
+                _ => {
+                    disq!(src.0);
+                    disq!(dst.0);
+                }
+            },
+            Instruction::CvtToI { dst, src } => match kind_of(src.0) {
+                ScalarSlotKind::Int => {
+                    if dst != src {
+                        use_int!(src.0);
+                        def_int!(dst.0, true);
+                    }
+                }
+                ScalarSlotKind::Bool => {
+                    use_int!(src.0);
+                    def_int!(dst.0, true);
+                }
+                ScalarSlotKind::Float => {
+                    use_float!(src.0);
+                    def_int!(dst.0, true);
+                }
+                _ => {
+                    disq!(src.0);
+                    disq!(dst.0);
+                }
+            },
+            Instruction::BinaryI { dst, a, b, .. } | Instruction::CmpI { dst, a, b, .. } => {
+                use_int!(a.0);
+                use_int!(b.0);
+                def_int!(dst.0, true);
+            }
+            Instruction::Bitwise { op, dst, a, b } => {
+                use_int!(a.0);
+                if *op != BitwiseOp::Not {
+                    use_int!(b.0);
+                }
+                def_int!(dst.0, true);
+            }
+            Instruction::BinaryF { dst, a, b, .. } => {
+                use_float!(a.0);
+                use_float!(b.0);
+                def_float!(dst.0);
+            }
+            Instruction::UnaryF { dst, src, .. } => {
+                use_float!(src.0);
+                def_float!(dst.0);
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
+                    use_float!(src.0);
+                    def_float!(dst.0);
+                } else {
+                    disqualify_all(&mut int_ok, &mut float_ok);
+                }
+            }
+            Instruction::CmpF { dst, a, b, .. } => {
+                use_float!(a.0);
+                use_float!(b.0);
+                def_int!(dst.0, true);
+            }
+            Instruction::Len { dst, arr, .. } => {
+                if let ScalarSlotKind::ArrayView { view_idx, .. } = kind_of(arr.0)
+                    && in_loop
+                    && usize::from(view_idx) < num_views
+                {
+                    view_len_score[usize::from(view_idx)] =
+                        view_len_score[usize::from(view_idx)].saturating_add(w);
+                }
+                disq!(arr.0);
+                def_int!(dst.0, true);
+            }
+            Instruction::GetE { dst, arr, idx: idx_reg } => {
+                disq!(arr.0);
+                use_int!(idx_reg.0);
+                if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
+                    if in_loop && usize::from(view_idx) < num_views {
+                        let vi = usize::from(view_idx);
+                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                        view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                    }
+                    match elem {
+                        ArrayElemKind::Float => def_float!(dst.0),
+                        ArrayElemKind::Int => def_int!(dst.0, true),
+                    }
+                } else {
+                    disq!(dst.0);
+                }
+            }
+            Instruction::SetE { arr, idx: idx_reg, value } => {
+                disq!(arr.0);
+                use_int!(idx_reg.0);
+                if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
+                    if in_loop && usize::from(view_idx) < num_views {
+                        let vi = usize::from(view_idx);
+                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                        view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                    }
+                    match elem {
+                        ArrayElemKind::Float => use_float!(value.0),
+                        ArrayElemKind::Int => use_int!(value.0),
+                    }
+                } else {
+                    disq!(value.0);
+                }
+            }
+            Instruction::GetF { dst, obj, .. } => {
+                disq!(obj.0);
+                if let ScalarSlotKind::RecordView { view_idx, .. } = kind_of(obj.0) {
+                    let vi = usize::from(view_idx);
+                    match item.resolved_field_kind {
+                        Some(ScalarSlotKind::Float) => {
+                            if in_loop && vi < num_views {
+                                view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                            }
+                            def_float!(dst.0);
+                        }
+                        Some(ScalarSlotKind::Int | ScalarSlotKind::Bool) => {
+                            if in_loop && vi < num_views {
+                                view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                            }
+                            def_int!(dst.0, true);
+                        }
+                        _ => disq!(dst.0),
+                    }
+                } else {
+                    disq!(dst.0);
+                }
+            }
+            Instruction::SetF { obj, value, .. } => {
+                disq!(obj.0);
+                if let ScalarSlotKind::RecordView { view_idx, .. } = kind_of(obj.0) {
+                    let vi = usize::from(view_idx);
+                    if in_loop && vi < num_views {
+                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                    }
+                    match item.resolved_field_kind {
+                        Some(ScalarSlotKind::Float) => use_float!(value.0),
+                        Some(ScalarSlotKind::Int | ScalarSlotKind::Bool) => use_int!(value.0),
+                        _ => disq!(value.0),
+                    }
+                } else {
+                    disq!(value.0);
+                }
+            }
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                use_int!(cond.0);
+            }
+            Instruction::JmpCmp { a, b, .. } => {
+                use_int!(a.0);
+                use_int!(b.0);
+            }
+            Instruction::Call { dst, args, .. } => {
+                if item.native_callee.is_none() && item.const_bits.is_some() {
+                    match next_kind_of(dst.0) {
+                        ScalarSlotKind::Float => def_float!(dst.0),
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                        _ => disq!(dst.0),
+                    }
+                } else if let Some(nc) = item.native_callee {
+                    for k in 0..u16::from(args.count) {
+                        let ar = args.start.0 + k;
+                        match kind_of(ar) {
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(ar),
+                            ScalarSlotKind::Float => use_float!(ar),
+                            _ => disq!(ar),
+                        }
+                    }
+                    if nc.fast_entry_ptr.is_some()
+                        || matches!(
+                            nc.callee_return_kind,
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool
+                        )
+                    {
+                        def_int!(dst.0, true);
+                    } else if nc.callee_return_kind == ScalarSlotKind::Float {
+                        def_float!(dst.0);
+                    } else {
+                        disq!(dst.0);
+                    }
+                } else {
+                    disqualify_all(&mut int_ok, &mut float_ok);
+                }
+            }
+            Instruction::Ret { value } => match kind_of(value.0) {
+                ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(value.0),
+                ScalarSlotKind::Float => use_float!(value.0),
+                _ => disq!(value.0),
+            },
+            _ => {
+                disqualify_all(&mut int_ok, &mut float_ok);
+            }
+        }
+    }
+
+    // 3. Rank GPR candidates (promoted monomorphic Ints + pinned view data/len).
+    let mut plan = LoopRegPlan::default();
+    if max_gprs > 0 {
+        let mut gpr_cands: List<(u32, u8, u16, LoopGprAlloc)> = List::new();
+        for r in 0..reg_count {
+            if !int_ok[r] {
+                continue;
+            }
+            let base = int_use[r].saturating_add(int_def[r].saturating_mul(2));
+            if base < 8 {
+                continue;
+            }
+            // Don't spend a precious callee-saved GPR on a short-lived small
+            // constant temp that basic-block `known_const` already folds.
+            if !live_at_header[r] && !int_non_small_const_def[r] {
+                continue;
+            }
+            let score = if live_at_header[r] {
+                base.saturating_add(16)
+            } else {
+                base / 2
+            };
+            if score >= 8 {
+                gpr_cands.push((score, 0, r as u16, LoopGprAlloc::PromotedInt(r as u16)));
+            }
+        }
+        for v in 0..num_views {
+            if view_data_score[v] >= 8 {
+                let score = view_data_score[v].saturating_mul(2);
+                gpr_cands.push((score, 1, v as u16, LoopGprAlloc::ViewData(v as u8)));
+            }
+            if view_len_score[v] >= 8 {
+                let score = view_len_score[v].saturating_mul(2);
+                gpr_cands.push((score, 2, v as u16, LoopGprAlloc::ViewLen(v as u8)));
+            }
+        }
+        gpr_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        for &(_, _, _, alloc) in gpr_cands.iter().take(max_gprs) {
+            plan.gprs.push(alloc);
+        }
+    }
+
+    // 4. Rank Float candidates (monomorphic Floats promoted to D8..D15 / XMM10..XMM15).
+    if max_floats > 0 {
+        let mut fp_cands: List<(u32, u16)> = List::new();
+        for r in 0..reg_count {
+            if !float_ok[r] {
+                continue;
+            }
+            let base = float_use[r].saturating_add(float_def[r].saturating_mul(2));
+            if base < 8 {
+                continue;
+            }
+            let score = if live_at_header[r] {
+                base.saturating_add(64)
+            } else {
+                base
+            };
+            fp_cands.push((score, r as u16));
+        }
+        fp_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, r) in fp_cands.iter().take(max_floats) {
+            plan.promoted_floats.push(r);
+        }
+    }
+
+    plan
 }

@@ -20,10 +20,11 @@
 //! - Mid-function OSR loops, cold-deopt barriers, and exact `PcMapEntry` tables.
 
 use super::backend::{
-    can_strength_reduce_div_const, compute_branch_pred_counts, jit_f64_to_i64_ceil,
-    jit_f64_to_i64_floor, jit_f64_to_i64_round, jit_f64_to_i64_trunc, jit_math_exp_f64,
-    jit_math_ln_f64, signed_div_magic, EmittedCode, PcMapEntry, X86CallingConv,
-    STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
+    can_strength_reduce_div_const, compute_branch_pred_counts, compute_loop_reg_plan,
+    has_math_helper_calls, has_x86_cvt_fi_calls, jit_f64_to_i64_ceil, jit_f64_to_i64_floor,
+    jit_f64_to_i64_round, jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64,
+    signed_div_magic, EmittedCode, LoopGprAlloc, PcMapEntry, X86CallingConv, STATUS_DEOPT_TO_TIER0,
+    STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -56,19 +57,23 @@ const R14: u8 = 14; // callee-saved: retired step accumulator (u64)
 const R15: u8 = 15; // callee-saved: GPR cache slot
 
 // Basic-block write-through GPR cache: never overlaps scratch (RAX/RCX/RDX/R10/R11)
-// or pinned frame regs (RBX/RSP/RBP/R12/R13/R14).
-const CACHE_GPRS: [u8; 5] = [RSI, RDI, R8, R9, R15];
+// or pinned frame regs (RBX/RSP/RBP/R12/R13/R14). When `R15` is reserved for a
+// loop-pinned view field or promoted Int register, `CACHE_GPRS_NO_R15` is used.
+const CACHE_GPRS_FULL: [u8; 5] = [RSI, RDI, R8, R9, R15];
+const CACHE_GPRS_NO_R15: [u8; 4] = [RSI, RDI, R8, R9];
 
 // Internal fast-leaf calling convention (all 4 regs volatile on BOTH SysV & Win64):
 const FAST_LEAF_ARG_REGS: [u8; 4] = [RCX, RDX, R8, R9];
 
 // XMM encodings (0..15):
 // XMM0 & XMM1 are scratch; XMM2..XMM5 are volatile on BOTH SysV & Win64,
-// and XMM6..XMM9 are additionally volatile on SysV.
+// XMM6..XMM9 are additionally volatile on SysV, and XMM10..XMM15 are reserved
+// for whole-region loop Float promotion on call-free SysV loops (zero spill cost).
 const XMM0: u8 = 0;
 const XMM1: u8 = 1;
 const FP_CACHE_SYSV: [u8; 8] = [2, 3, 4, 5, 6, 7, 8, 9];
 const FP_CACHE_WIN64: [u8; 4] = [2, 3, 4, 5];
+const LOOP_FP_SYSV: [u8; 6] = [10, 11, 12, 13, 14, 15];
 
 // x86_64 condition codes (`0F 80+cc` / `0F 90+cc` / `0F 40+cc`):
 const CC_AE: u8 = 0x3; // unsigned >= (CF=0)
@@ -623,29 +628,139 @@ fn emit_const_div_mod_x86(asm: &mut X86Assembler, is_mod: bool, ra: u8, d: i64) 
     }
 }
 
-/// Basic-block write-through GPR + XMM register cache for x86_64.
+/// Loop-invariant view `data`/`len` slot pinned in `R15` for a looped region.
+struct X86PinnedViews {
+    data_pin: Option<(u8, u8)>,
+    len_pin: Option<(u8, u8)>,
+}
+
+impl X86PinnedViews {
+    fn new() -> Self {
+        Self {
+            data_pin: None,
+            len_pin: None,
+        }
+    }
+
+    #[inline]
+    fn view_data_reg(&self, view_idx: u8) -> Option<u8> {
+        self.data_pin.and_then(|(v, hw)| (v == view_idx).then_some(hw))
+    }
+
+    #[inline]
+    fn view_len_reg(&self, view_idx: u8) -> Option<u8> {
+        self.len_pin.and_then(|(v, hw)| (v == view_idx).then_some(hw))
+    }
+
+    #[inline]
+    fn load_view_data(&self, asm: &mut X86Assembler, view_idx: u8, scratch: u8) -> u8 {
+        if let Some(hw) = self.view_data_reg(view_idx) {
+            return hw;
+        }
+        asm.emit_load_i64(scratch, R12, i32::from(view_idx) * 16);
+        scratch
+    }
+
+    #[inline]
+    fn load_view_len(&self, asm: &mut X86Assembler, view_idx: u8, scratch: u8) -> u8 {
+        if let Some(hw) = self.view_len_reg(view_idx) {
+            return hw;
+        }
+        asm.emit_load_i64(scratch, R12, i32::from(view_idx) * 16 + 8);
+        scratch
+    }
+}
+
+/// Basic-block write-through GPR + XMM register cache plus whole-region loop
+/// promoted registers (`R15` for hot Int; `XMM10..XMM15` on call-free SysV).
 struct X86RegCache {
+    gpr_regs: &'static [u8],
     gprs: [Option<(u16, u8)>; 5],
     next_gpr: usize,
     fp_regs: &'static [u8],
     fps: [Option<(u16, u8)>; 8],
     next_fp: usize,
     known_const: [Option<i64>; 256],
+    promoted_gpr: Option<(u16, u8)>,
+    promoted_fps: [(u16, u8); 6],
+    promoted_fps_len: usize,
 }
 
 impl X86RegCache {
-    fn new(abi: X86CallingConv) -> Self {
+    fn new(abi: X86CallingConv, reserve_r15: bool) -> Self {
+        let gpr_regs: &'static [u8] = if reserve_r15 {
+            &CACHE_GPRS_NO_R15
+        } else {
+            &CACHE_GPRS_FULL
+        };
         let fp_regs: &'static [u8] = match abi {
             X86CallingConv::SysV => &FP_CACHE_SYSV,
             X86CallingConv::Win64 => &FP_CACHE_WIN64,
         };
         Self {
+            gpr_regs,
             gprs: [None; 5],
             next_gpr: 0,
             fp_regs,
             fps: [None; 8],
             next_fp: 0,
             known_const: [None; 256],
+            promoted_gpr: None,
+            promoted_fps: [(0, 0); 6],
+            promoted_fps_len: 0,
+        }
+    }
+
+    fn push_promoted_fp(&mut self, vbc_reg: u16, hw: u8) {
+        self.promoted_fps[self.promoted_fps_len] = (vbc_reg, hw);
+        self.promoted_fps_len += 1;
+    }
+
+    #[inline]
+    fn find_promoted_gpr(&self, vbc: u16) -> Option<u8> {
+        self.promoted_gpr.and_then(|(r, hw)| (r == vbc).then_some(hw))
+    }
+
+    #[inline]
+    fn find_promoted_fp(&self, vbc: u16) -> Option<u8> {
+        self.promoted_fps[..self.promoted_fps_len]
+            .iter()
+            .find_map(|&(r, hw)| (r == vbc).then_some(hw))
+    }
+
+    #[inline]
+    fn is_promoted_gpr(&self, vbc: u16) -> bool {
+        self.find_promoted_gpr(vbc).is_some()
+    }
+
+    #[inline]
+    fn is_promoted_fp(&self, vbc: u16) -> bool {
+        self.find_promoted_fp(vbc).is_some()
+    }
+
+    #[inline]
+    fn has_promoted_scalars(&self) -> bool {
+        self.promoted_gpr.is_some() || self.promoted_fps_len > 0
+    }
+
+    #[inline]
+    fn store_int(&self, asm: &mut X86Assembler, regs_base: u8, dst: u16, hw: u8) {
+        if !self.is_promoted_gpr(dst) {
+            asm.emit_store_i64(regs_base, i32::from(dst) * 8, hw);
+        }
+    }
+
+    #[inline]
+    fn store_float_xmm(&self, asm: &mut X86Assembler, regs_base: u8, dst: u16, xmm: u8) {
+        if !self.is_promoted_fp(dst) {
+            asm.emit_movsd_store(regs_base, i32::from(dst) * 8, xmm);
+        }
+    }
+
+    #[inline]
+    fn store_float_gpr(&self, asm: &mut X86Assembler, regs_base: u8, dst: u16, gpr: u8) {
+        if !self.is_promoted_fp(dst) {
+            asm.emit_store_i64(regs_base, i32::from(dst) * 8, gpr);
         }
     }
 
@@ -659,7 +774,10 @@ impl X86RegCache {
 
     #[inline]
     fn find_gpr(&self, vbc: u16) -> Option<u8> {
-        for &(r, hw) in self.gprs.iter().flatten() {
+        if let Some(hw) = self.find_promoted_gpr(vbc) {
+            return Some(hw);
+        }
+        for &(r, hw) in self.gprs[..self.gpr_regs.len()].iter().flatten() {
             if r == vbc {
                 return Some(hw);
             }
@@ -669,6 +787,9 @@ impl X86RegCache {
 
     #[inline]
     fn find_fp(&self, vbc: u16) -> Option<u8> {
+        if let Some(hw) = self.find_promoted_fp(vbc) {
+            return Some(hw);
+        }
         for &(r, hw) in self.fps[..self.fp_regs.len()].iter().flatten() {
             if r == vbc {
                 return Some(hw);
@@ -689,7 +810,7 @@ impl X86RegCache {
     }
 
     fn invalidate_gpr(&mut self, vbc: u16) {
-        for s in &mut self.gprs {
+        for s in &mut self.gprs[..self.gpr_regs.len()] {
             if s.is_some_and(|(r, _)| r == vbc) {
                 *s = None;
             }
@@ -717,7 +838,7 @@ impl X86RegCache {
             return hw;
         }
         let disp = i32::from(vbc) * 8;
-        for (i, &hw) in CACHE_GPRS.iter().enumerate() {
+        for (i, &hw) in self.gpr_regs.iter().enumerate() {
             if self.gprs[i].is_none() {
                 asm.emit_load_i64(hw, regs_base, disp);
                 self.gprs[i] = Some((vbc, hw));
@@ -733,33 +854,38 @@ impl X86RegCache {
         if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
             *c = None;
         }
+        if let Some(hw) = self.find_promoted_gpr(dst) {
+            return hw;
+        }
         if let Some(hw) = self.find_gpr(dst)
             && hw != avoid_a
             && hw != avoid_b
         {
             return hw;
         }
-        for s in &mut self.gprs {
+        let len = self.gpr_regs.len();
+        for s in &mut self.gprs[..len] {
             if s.is_some_and(|(r, _)| r == dst) {
                 *s = None;
             }
         }
-        for (i, &hw) in CACHE_GPRS.iter().enumerate() {
+        for i in 0..len {
+            let hw = self.gpr_regs[i];
             if self.gprs[i].is_none() && hw != avoid_a && hw != avoid_b {
                 self.gprs[i] = Some((dst, hw));
                 return hw;
             }
         }
-        for _ in 0..CACHE_GPRS.len() {
-            let idx = self.next_gpr % CACHE_GPRS.len();
-            self.next_gpr = (idx + 1) % CACHE_GPRS.len();
-            let hw = CACHE_GPRS[idx];
+        for _ in 0..len {
+            let idx = self.next_gpr % len;
+            self.next_gpr = (idx + 1) % len;
+            let hw = self.gpr_regs[idx];
             if hw != avoid_a && hw != avoid_b {
                 self.gprs[idx] = Some((dst, hw));
                 return hw;
             }
         }
-        let hw = CACHE_GPRS[0];
+        let hw = self.gpr_regs[0];
         self.gprs[0] = Some((dst, hw));
         hw
     }
@@ -785,6 +911,9 @@ impl X86RegCache {
 
     fn alloc_fp_dst(&mut self, dst: u16, avoid_a: u8, avoid_b: u8) -> u8 {
         self.invalidate_gpr(dst);
+        if let Some(hw) = self.find_promoted_fp(dst) {
+            return hw;
+        }
         if let Some(hw) = self.find_fp(dst)
             && hw != avoid_a
             && hw != avoid_b
@@ -823,7 +952,7 @@ impl X86RegCache {
         if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
             *c = const_val;
         }
-        if let Some(idx) = CACHE_GPRS.iter().position(|&r| r == hw) {
+        if let Some(idx) = self.gpr_regs.iter().position(|&r| r == hw) {
             self.gprs[idx] = Some((dst, hw));
         }
     }
@@ -1301,6 +1430,34 @@ pub fn emit_region_for_abi(
     let mut asm = X86Assembler::new();
     let has_views = !region.view_params.is_empty();
     let track_fuel = region.has_backedge;
+    let can_promote_sysv_fp = abi == X86CallingConv::SysV
+        && region.has_backedge
+        && !region.has_calls
+        && !has_math_helper_calls(region)
+        && !has_x86_cvt_fi_calls(region);
+    let max_loop_fps = if can_promote_sysv_fp {
+        LOOP_FP_SYSV.len()
+    } else {
+        0
+    };
+    let loop_plan = if region.has_backedge {
+        compute_loop_reg_plan(region, None, 1, max_loop_fps)
+    } else {
+        Default::default()
+    };
+    let reserve_r15 = !loop_plan.gprs.is_empty();
+    let mut cache = X86RegCache::new(abi, reserve_r15);
+    let mut pinned = X86PinnedViews::new();
+    if let Some(&alloc) = loop_plan.gprs.first() {
+        match alloc {
+            LoopGprAlloc::PromotedInt(r) => cache.promoted_gpr = Some((r, R15)),
+            LoopGprAlloc::ViewData(v) => pinned.data_pin = Some((v, R15)),
+            LoopGprAlloc::ViewLen(v) => pinned.len_pin = Some((v, R15)),
+        }
+    }
+    for (i, &r) in loop_plan.promoted_floats.iter().enumerate() {
+        cache.push_promoted_fp(r, LOOP_FP_SYSV[i]);
+    }
 
     // Prologue: establish frame pointer, save callee-saved GPRs, keep RSP % 16 == 0.
     //   SysV:  5 pushes (40B) + sub rsp, 40 = 80B below RBP -> RSP % 16 == 0.
@@ -1364,14 +1521,27 @@ pub fn emit_region_for_abi(
     if metered {
         asm.emit_mov_i64(R14, 0);
     }
+    // Load loop-pinned view field (`R15`) and promoted registers once in prologue.
+    if let Some((v, hw)) = pinned.data_pin {
+        asm.emit_load_i64(hw, R12, i32::from(v) * 16);
+    }
+    if let Some((v, hw)) = pinned.len_pin {
+        asm.emit_load_i64(hw, R12, i32::from(v) * 16 + 8);
+    }
+    if let Some((r, hw)) = cache.promoted_gpr {
+        asm.emit_load_i64(hw, RBX, i32::from(r) * 8);
+    }
+    for &(r, xmm) in &cache.promoted_fps[..cache.promoted_fps_len] {
+        asm.emit_movsd_load(xmm, RBX, i32::from(r) * 8);
+    }
 
     let pred_counts = compute_branch_pred_counts(region);
-    let mut cache = X86RegCache::new(abi);
     let mut fused_branch: Option<(usize, u8)> = None;
     let mut instr_byte_offsets: List<usize> = List::with_capacity(region.instructions.len());
     let mut pc_map: List<PcMapEntry> = List::with_capacity(region.instructions.len());
     let mut patches: List<Patch> = List::new();
     let mut epilogue_patches: List<usize> = List::new();
+    let mut deopt_epilogue_patches: List<usize> = List::new();
     let mut deopt_stubs: List<DeoptStub> = List::new();
     let mut segment = 0usize;
     let mut unpaid_prefix: List<usize> = List::with_capacity(region.instructions.len());
@@ -1448,7 +1618,7 @@ pub fn emit_region_for_abi(
                         let cval = cache.known_const_val(src.0);
                         let rd = cache.alloc_gpr_dst(dst.0, rs, 255);
                         asm.emit_mov_rr(rd, rs);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                             *c = cval;
                         }
@@ -1456,7 +1626,7 @@ pub fn emit_region_for_abi(
                         let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                         let xd = cache.alloc_fp_dst(dst.0, xs, 255);
                         asm.emit_movapd_rr(xd, xs);
-                        asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                        cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                     } else {
                         cache.invalidate(dst.0);
                         asm.emit_load_i64(R10, RBX, i32::from(src.0) * 8);
@@ -1467,7 +1637,7 @@ pub fn emit_region_for_abi(
             Instruction::LoadI { dst, value } => {
                 let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                 asm.emit_mov_i64(rd, *value);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
                 if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                     *c = Some(*value);
                 }
@@ -1476,7 +1646,7 @@ pub fn emit_region_for_abi(
                 let v = i64::from(*value);
                 let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                 asm.emit_mov_i64(rd, v);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
                 if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                     *c = Some(v);
                 }
@@ -1486,7 +1656,7 @@ pub fn emit_region_for_abi(
                 let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                 asm.emit_mov_i64(R10, bits);
                 asm.emit_movq_xmm_gpr(xd, R10);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
+                cache.store_float_gpr(&mut asm, RBX, dst.0, R10);
             }
             Instruction::LoadK { dst, .. } => {
                 let bits = item.const_bits.expect("verified LoadK constant bits");
@@ -1499,11 +1669,11 @@ pub fn emit_region_for_abi(
                     let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                     asm.emit_mov_i64(R10, bits);
                     asm.emit_movq_xmm_gpr(xd, R10);
-                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
+                    cache.store_float_gpr(&mut asm, RBX, dst.0, R10);
                 } else {
                     let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                     asm.emit_mov_i64(rd, bits);
-                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                    cache.store_int(&mut asm, RBX, dst.0, rd);
                     if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                         *c = Some(bits);
                     }
@@ -1517,7 +1687,7 @@ pub fn emit_region_for_abi(
             Instruction::LoadTrue { dst } => {
                 let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                 asm.emit_mov_i64(rd, 1);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
                 if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                     *c = Some(1);
                 }
@@ -1525,7 +1695,7 @@ pub fn emit_region_for_abi(
             Instruction::LoadFalse { dst } => {
                 let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                 asm.emit_mov_i64(rd, 0);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
                 if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                     *c = Some(0);
                 }
@@ -1536,13 +1706,13 @@ pub fn emit_region_for_abi(
                 asm.emit_test_rr(rs, rs);
                 asm.emit_setcc_al(CC_E);
                 asm.emit_movzx_r64_al(rd);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
             }
             Instruction::CvtIF { dst, src } => {
                 let rs = cache.read_int(&mut asm, RBX, src.0, R10);
                 let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                 asm.emit_cvtsi2sd(xd, rs);
-                asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
             }
             Instruction::CvtBI { dst, src } => {
                 let rs = cache.read_int(&mut asm, RBX, src.0, R10);
@@ -1550,7 +1720,7 @@ pub fn emit_region_for_abi(
                 asm.emit_test_rr(rs, rs);
                 asm.emit_setcc_al(CC_NE);
                 asm.emit_movzx_r64_al(rd);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
             }
             Instruction::CvtFI { mode, dst, src } => {
                 let xs = cache.read_float(&mut asm, RBX, src.0, 255);
@@ -1566,9 +1736,9 @@ pub fn emit_region_for_abi(
                         let ok_pos = asm.pos();
                         asm.patch_rel32(ok_patch, ok_pos);
                         cache.clear();
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     FloatToIntMode::Floor | FloatToIntMode::Ceil | FloatToIntMode::Round => {
                         asm.emit_movapd_rr(XMM0, xs);
@@ -1580,9 +1750,9 @@ pub fn emit_region_for_abi(
                         };
                         emit_helper_call(&mut asm, abi, helper);
                         cache.clear();
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
             }
@@ -1593,7 +1763,7 @@ pub fn emit_region_for_abi(
                         let rs = cache.read_int(&mut asm, RBX, src.0, R10);
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_cvtsi2sd(xd, rs);
-                        asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                        cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                     }
                     ScalarSlotKind::Bool => {
                         let rs = cache.read_int(&mut asm, RBX, src.0, R10);
@@ -1602,14 +1772,14 @@ pub fn emit_region_for_abi(
                         asm.emit_movzx_r64_al(R11);
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_cvtsi2sd(xd, R11);
-                        asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                        cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                     }
                     ScalarSlotKind::Float => {
                         if dst != src {
                             let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                             let xd = cache.alloc_fp_dst(dst.0, xs, 255);
                             asm.emit_movapd_rr(xd, xs);
-                            asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                            cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                         }
                     }
                     _ => unreachable!("verified CvtToF requires Int/Bool/Float"),
@@ -1624,7 +1794,7 @@ pub fn emit_region_for_abi(
                             let cval = cache.known_const_val(src.0);
                             let rd = cache.alloc_gpr_dst(dst.0, rs, 255);
                             asm.emit_mov_rr(rd, rs);
-                            asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                            cache.store_int(&mut asm, RBX, dst.0, rd);
                             if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                                 *c = cval;
                             }
@@ -1636,7 +1806,7 @@ pub fn emit_region_for_abi(
                         asm.emit_test_rr(rs, rs);
                         asm.emit_setcc_al(CC_NE);
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     ScalarSlotKind::Float => {
                         let xs = cache.read_float(&mut asm, RBX, src.0, 255);
@@ -1649,9 +1819,9 @@ pub fn emit_region_for_abi(
                         let ok_pos = asm.pos();
                         asm.patch_rel32(ok_patch, ok_pos);
                         cache.clear();
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     _ => unreachable!("verified CvtToI requires Int/Bool/Float"),
                 }
@@ -1663,20 +1833,24 @@ pub fn emit_region_for_abi(
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, ra);
                         asm.emit_add_imm(rd, imm);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     } else if let Some(imm) = cache.const_i32(a.0) {
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, rb);
                         asm.emit_add_imm(rd, imm);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     } else {
                         let ra = cache.read_int(&mut asm, RBX, a.0, R10);
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
                         let rd = cache.alloc_gpr_dst(dst.0, rb, 255);
-                        asm.emit_mov_rr(rd, ra);
-                        asm.emit_add_rr(rd, rb);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        if rd == rb && rd != ra {
+                            asm.emit_add_rr(rd, ra);
+                        } else {
+                            asm.emit_mov_rr(rd, ra);
+                            asm.emit_add_rr(rd, rb);
+                        }
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
                 BinaryIntOp::Sub => {
@@ -1685,23 +1859,33 @@ pub fn emit_region_for_abi(
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, ra);
                         asm.emit_sub_imm(rd, imm);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     } else {
                         let ra = cache.read_int(&mut asm, RBX, a.0, R10);
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
                         let rd = cache.alloc_gpr_dst(dst.0, rb, 255);
-                        asm.emit_mov_rr(rd, ra);
-                        asm.emit_sub_rr(rd, rb);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        if rd == rb && rd != ra {
+                            asm.emit_mov_rr(R11, rb);
+                            asm.emit_mov_rr(rd, ra);
+                            asm.emit_sub_rr(rd, R11);
+                        } else {
+                            asm.emit_mov_rr(rd, ra);
+                            asm.emit_sub_rr(rd, rb);
+                        }
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
                 BinaryIntOp::Mul => {
                     let ra = cache.read_int(&mut asm, RBX, a.0, R10);
                     let rb = cache.read_int(&mut asm, RBX, b.0, R11);
                     let rd = cache.alloc_gpr_dst(dst.0, rb, 255);
-                    asm.emit_mov_rr(rd, ra);
-                    asm.emit_imul_rr(rd, rb);
-                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                    if rd == rb && rd != ra {
+                        asm.emit_imul_rr(rd, ra);
+                    } else {
+                        asm.emit_mov_rr(rd, ra);
+                        asm.emit_imul_rr(rd, rb);
+                    }
+                    cache.store_int(&mut asm, RBX, dst.0, rd);
                 }
                 BinaryIntOp::Div | BinaryIntOp::Mod => {
                     let is_mod = *op == BinaryIntOp::Mod;
@@ -1713,7 +1897,7 @@ pub fn emit_region_for_abi(
                         emit_const_div_mod_x86(&mut asm, is_mod, ra, d);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     } else {
                         let ra = cache.read_int(&mut asm, RBX, a.0, R10);
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
@@ -1747,7 +1931,7 @@ pub fn emit_region_for_abi(
                         asm.patch_rel32(done_patch, done_pos);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
                 _ => unreachable!("verified scalar region rejected BinaryIntOp"),
@@ -1767,7 +1951,7 @@ pub fn emit_region_for_abi(
                     UnaryIntOp::Inc => asm.emit_add_imm(rd, 1),
                     UnaryIntOp::Dec => asm.emit_sub_imm(rd, 1),
                 }
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
             }
             Instruction::Bitwise { op, dst, a, b } => {
                 let ra = cache.read_int(&mut asm, RBX, a.0, R10);
@@ -1776,7 +1960,7 @@ pub fn emit_region_for_abi(
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, ra);
                         asm.emit_not(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr => {
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
@@ -1789,19 +1973,24 @@ pub fn emit_region_for_abi(
                             BitwiseOp::Ushr => asm.emit_shr_cl(rd),
                             _ => unreachable!(),
                         }
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     other => {
                         let rb = cache.read_int(&mut asm, RBX, b.0, R11);
                         let rd = cache.alloc_gpr_dst(dst.0, rb, 255);
-                        asm.emit_mov_rr(rd, ra);
+                        let rhs = if rd == rb && rd != ra {
+                            ra
+                        } else {
+                            asm.emit_mov_rr(rd, ra);
+                            rb
+                        };
                         match other {
-                            BitwiseOp::And => asm.emit_and_rr(rd, rb),
-                            BitwiseOp::Or => asm.emit_or_rr(rd, rb),
-                            BitwiseOp::Xor => asm.emit_xor_rr(rd, rb),
+                            BitwiseOp::And => asm.emit_and_rr(rd, rhs),
+                            BitwiseOp::Or => asm.emit_or_rr(rd, rhs),
+                            BitwiseOp::Xor => asm.emit_xor_rr(rd, rhs),
                             _ => unreachable!(),
                         }
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
             }
@@ -1818,22 +2007,40 @@ pub fn emit_region_for_abi(
                 // SETcc, MOVZX, MOV store, and metered LEA all preserve RFLAGS.
                 asm.emit_setcc_al(cc);
                 asm.emit_movzx_r64_al(rd);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                cache.store_int(&mut asm, RBX, dst.0, rd);
                 fused_branch = find_fused_branch(region, &pred_counts, idx, dst.0, cc);
             }
             Instruction::BinaryF { op, dst, a, b } => {
                 let xa = cache.read_float(&mut asm, RBX, a.0, 255);
                 let xb = cache.read_float(&mut asm, RBX, b.0, xa);
                 let xd = cache.alloc_fp_dst(dst.0, xb, 255);
-                asm.emit_movapd_rr(xd, xa);
-                match op {
-                    BinaryFloatOp::Add => asm.emit_addsd(xd, xb),
-                    BinaryFloatOp::Sub => asm.emit_subsd(xd, xb),
-                    BinaryFloatOp::Mul => asm.emit_mulsd(xd, xb),
-                    BinaryFloatOp::Div => asm.emit_divsd(xd, xb),
-                    _ => unreachable!("verified scalar region rejected BinaryFloatOp"),
+                if xd == xb && xd != xa {
+                    match op {
+                        BinaryFloatOp::Add => asm.emit_addsd(xd, xa),
+                        BinaryFloatOp::Mul => asm.emit_mulsd(xd, xa),
+                        BinaryFloatOp::Sub => {
+                            asm.emit_movapd_rr(XMM1, xb);
+                            asm.emit_movapd_rr(xd, xa);
+                            asm.emit_subsd(xd, XMM1);
+                        }
+                        BinaryFloatOp::Div => {
+                            asm.emit_movapd_rr(XMM1, xb);
+                            asm.emit_movapd_rr(xd, xa);
+                            asm.emit_divsd(xd, XMM1);
+                        }
+                        _ => unreachable!("verified scalar region rejected BinaryFloatOp"),
+                    }
+                } else {
+                    asm.emit_movapd_rr(xd, xa);
+                    match op {
+                        BinaryFloatOp::Add => asm.emit_addsd(xd, xb),
+                        BinaryFloatOp::Sub => asm.emit_subsd(xd, xb),
+                        BinaryFloatOp::Mul => asm.emit_mulsd(xd, xb),
+                        BinaryFloatOp::Div => asm.emit_divsd(xd, xb),
+                        _ => unreachable!("verified scalar region rejected BinaryFloatOp"),
+                    }
                 }
-                asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
             }
             Instruction::UnaryF { op, dst, src } => {
                 let xs = cache.read_float(&mut asm, RBX, src.0, 255);
@@ -1841,7 +2048,7 @@ pub fn emit_region_for_abi(
                     UnaryFloatOp::Sqrt => {
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_sqrtsd(xd, xs);
-                        asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                        cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                     }
                     UnaryFloatOp::Neg => {
                         asm.emit_movq_gpr_xmm(RAX, xs);
@@ -1849,7 +2056,7 @@ pub fn emit_region_for_abi(
                         asm.emit_xor_rr(RAX, R10);
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_movq_xmm_gpr(xd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, RAX);
                     }
                     UnaryFloatOp::Abs => {
                         asm.emit_movq_gpr_xmm(RAX, xs);
@@ -1857,7 +2064,7 @@ pub fn emit_region_for_abi(
                         asm.emit_and_rr(RAX, R10);
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_movq_xmm_gpr(xd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, RAX);
                     }
                     _ => unreachable!("verified scalar region rejected UnaryFloatOp"),
                 }
@@ -1873,12 +2080,12 @@ pub fn emit_region_for_abi(
                         asm.emit_and_rr(RAX, R10);
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_movq_xmm_gpr(xd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, RAX);
                     }
                     MathSubOpcode::SqrtF64 => {
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_sqrtsd(xd, xs);
-                        asm.emit_movsd_store(RBX, i32::from(dst.0) * 8, xd);
+                        cache.store_float_xmm(&mut asm, RBX, dst.0, xd);
                     }
                     MathSubOpcode::ExpF64 | MathSubOpcode::LogF64 => {
                         asm.emit_movapd_rr(XMM0, xs);
@@ -1909,28 +2116,28 @@ pub fn emit_region_for_abi(
                         asm.emit_ucomisd(xa, xb);
                         asm.emit_setcc_al(CC_A);
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         fused_branch = find_fused_branch(region, &pred_counts, idx, dst.0, CC_A);
                     }
                     CompareOp::Ge => {
                         asm.emit_ucomisd(xa, xb);
                         asm.emit_setcc_al(CC_AE);
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         fused_branch = find_fused_branch(region, &pred_counts, idx, dst.0, CC_AE);
                     }
                     CompareOp::Lt => {
                         asm.emit_ucomisd(xb, xa);
                         asm.emit_setcc_al(CC_A);
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         fused_branch = find_fused_branch(region, &pred_counts, idx, dst.0, CC_A);
                     }
                     CompareOp::Le => {
                         asm.emit_ucomisd(xb, xa);
                         asm.emit_setcc_al(CC_AE);
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         fused_branch = find_fused_branch(region, &pred_counts, idx, dst.0, CC_AE);
                     }
                     CompareOp::Eq => {
@@ -1939,7 +2146,7 @@ pub fn emit_region_for_abi(
                         asm.emit_setcc_dl(CC_NP);
                         asm.emit_and_al_dl();
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     CompareOp::Ne => {
                         asm.emit_ucomisd(xa, xb);
@@ -1947,7 +2154,7 @@ pub fn emit_region_for_abi(
                         asm.emit_setcc_dl(CC_P);
                         asm.emit_or_al_dl();
                         asm.emit_movzx_r64_al(rd);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
             }
@@ -1958,8 +2165,12 @@ pub fn emit_region_for_abi(
                     unreachable!("verified Len requires ArrayView");
                 };
                 let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
-                asm.emit_load_i64(rd, R12, i32::from(view_idx) * 16 + 8);
-                asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                if let Some(len_hw) = pinned.view_len_reg(view_idx) {
+                    asm.emit_mov_rr(rd, len_hw);
+                } else {
+                    asm.emit_load_i64(rd, R12, i32::from(view_idx) * 16 + 8);
+                }
+                cache.store_int(&mut asm, RBX, dst.0, rd);
             }
             Instruction::GetE {
                 dst,
@@ -1972,17 +2183,16 @@ pub fn emit_region_for_abi(
                     unreachable!("verified GetE requires ArrayView");
                 };
                 let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                let v_off = i32::from(view_idx) * 16;
-                asm.emit_load_i64(R11, R12, v_off + 8);
-                asm.emit_cmp_rr(ridx, R11);
+                let len_hw = pinned.load_view_len(&mut asm, view_idx, R11);
+                asm.emit_cmp_rr(ridx, len_hw);
                 let oob_patch = asm.emit_jcc_rel32_placeholder(CC_AE);
                 deopt_stubs.push(DeoptStub {
                     patch_off: oob_patch,
                     status: STATUS_DEOPT_TO_TIER0,
                     vbc_pc: item.pc,
                 });
-                asm.emit_load_i64(R11, R12, v_off);
-                asm.emit_load_sib8(RAX, R11, ridx);
+                let data_hw = pinned.load_view_data(&mut asm, view_idx, R11);
+                asm.emit_load_sib8(RAX, data_hw, ridx);
                 match elem {
                     ArrayElemKind::Float => {
                         asm.emit_mov_i64(R10, 0x7FF8_0000_0000_0000u64 as i64);
@@ -1997,7 +2207,7 @@ pub fn emit_region_for_abi(
                         });
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_movq_xmm_gpr(xd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, RAX);
                     }
                     ArrayElemKind::Int => {
                         asm.emit_mov_rr(R10, RAX);
@@ -2013,7 +2223,7 @@ pub fn emit_region_for_abi(
                         asm.emit_sar_imm(RAX, 16);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                 }
             }
@@ -2032,9 +2242,8 @@ pub fn emit_region_for_abi(
                     unreachable!("verified SetE requires writable ArrayView");
                 };
                 let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                let v_off = i32::from(view_idx) * 16;
-                asm.emit_load_i64(R11, R12, v_off + 8);
-                asm.emit_cmp_rr(ridx, R11);
+                let len_hw = pinned.load_view_len(&mut asm, view_idx, R11);
+                asm.emit_cmp_rr(ridx, len_hw);
                 let oob_patch = asm.emit_jcc_rel32_placeholder(CC_AE);
                 deopt_stubs.push(DeoptStub {
                     patch_off: oob_patch,
@@ -2058,8 +2267,8 @@ pub fn emit_region_for_abi(
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
                         });
-                        asm.emit_load_i64(R11, R12, v_off);
-                        asm.emit_store_sib8(R11, ridx, RAX);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R11);
+                        asm.emit_store_sib8(data_hw, ridx, RAX);
                     }
                     ArrayElemKind::Int => {
                         let rval = cache.read_int(&mut asm, RBX, val.0, RAX);
@@ -2078,8 +2287,8 @@ pub fn emit_region_for_abi(
                         asm.emit_and_rr(RAX, RCX);
                         asm.emit_mov_i64(RCX, 0x7FF9_0000_0000_0000u64 as i64);
                         asm.emit_or_rr(RAX, RCX);
-                        asm.emit_load_i64(R11, R12, v_off);
-                        asm.emit_store_sib8(R11, ridx, RAX);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R11);
+                        asm.emit_store_sib8(data_hw, ridx, RAX);
                     }
                 }
             }
@@ -2094,14 +2303,13 @@ pub fn emit_region_for_abi(
                     unreachable!("verified GetF requires RecordView");
                 };
                 let field_off = i32::from(u16::try_from(*field_idx).expect("verified field_idx")) * 8;
-                let v_off = i32::from(view_idx) * 16;
                 match item.resolved_field_kind {
                     Some(ScalarSlotKind::ArrayView { .. }) => {
                         cache.invalidate(dst.0);
                     }
                     Some(ScalarSlotKind::Float) => {
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_load_i64(RAX, R10, field_off);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_load_i64(RAX, data_hw, field_off);
                         asm.emit_mov_i64(R10, 0x7FF8_0000_0000_0000u64 as i64);
                         asm.emit_mov_rr(R11, RAX);
                         asm.emit_and_rr(R11, R10);
@@ -2114,11 +2322,11 @@ pub fn emit_region_for_abi(
                         });
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_movq_xmm_gpr(xd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, RAX);
                     }
                     Some(ScalarSlotKind::Int) => {
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_load_i64(RAX, R10, field_off);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_load_i64(RAX, data_hw, field_off);
                         asm.emit_mov_rr(R10, RAX);
                         asm.emit_shr_imm(R10, 48);
                         asm.emit_cmp_imm(R10, 0x7FF9);
@@ -2132,11 +2340,11 @@ pub fn emit_region_for_abi(
                         asm.emit_sar_imm(RAX, 16);
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     Some(ScalarSlotKind::Bool) => {
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_load_i64(RAX, R10, field_off);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_load_i64(RAX, data_hw, field_off);
                         asm.emit_mov_i64(R10, 0x7FFA_0000_0000_0000u64 as i64);
                         asm.emit_xor_rr(RAX, R10);
                         asm.emit_cmp_imm(RAX, 1);
@@ -2148,7 +2356,7 @@ pub fn emit_region_for_abi(
                         });
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_rr(rd, RAX);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                     }
                     other => unreachable!("verified GetF unexpected field kind: {other:?}"),
                 }
@@ -2167,7 +2375,6 @@ pub fn emit_region_for_abi(
                     unreachable!("verified SetF requires writable RecordView");
                 };
                 let field_off = i32::from(u16::try_from(*field_idx).expect("verified field_idx")) * 8;
-                let v_off = i32::from(view_idx) * 16;
                 match item.resolved_field_kind {
                     Some(ScalarSlotKind::Float) => {
                         if let Some(xv) = cache.find_fp(val.0) {
@@ -2185,8 +2392,8 @@ pub fn emit_region_for_abi(
                             status: STATUS_DEOPT_TO_TIER0,
                             vbc_pc: item.pc,
                         });
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_store_i64(R10, field_off, RAX);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_store_i64(data_hw, field_off, RAX);
                     }
                     Some(ScalarSlotKind::Int) => {
                         let rval = cache.read_int(&mut asm, RBX, val.0, RAX);
@@ -2205,8 +2412,8 @@ pub fn emit_region_for_abi(
                         asm.emit_and_rr(RAX, R10);
                         asm.emit_mov_i64(R10, 0x7FF9_0000_0000_0000u64 as i64);
                         asm.emit_or_rr(RAX, R10);
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_store_i64(R10, field_off, RAX);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_store_i64(data_hw, field_off, RAX);
                     }
                     Some(ScalarSlotKind::Bool) => {
                         let rval = cache.read_int(&mut asm, RBX, val.0, R11);
@@ -2215,8 +2422,8 @@ pub fn emit_region_for_abi(
                         asm.emit_movzx_r64_al(RAX);
                         asm.emit_mov_i64(R10, 0x7FFA_0000_0000_0000u64 as i64);
                         asm.emit_or_rr(RAX, R10);
-                        asm.emit_load_i64(R10, R12, v_off);
-                        asm.emit_store_i64(R10, field_off, RAX);
+                        let data_hw = pinned.load_view_data(&mut asm, view_idx, R10);
+                        asm.emit_store_i64(data_hw, field_off, RAX);
                     }
                     other => unreachable!("verified SetF unexpected field kind: {other:?}"),
                 }
@@ -2325,11 +2532,11 @@ pub fn emit_region_for_abi(
                         let xd = cache.alloc_fp_dst(dst.0, 255, 255);
                         asm.emit_mov_i64(R10, const_bits);
                         asm.emit_movq_xmm_gpr(xd, R10);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
+                        cache.store_float_gpr(&mut asm, RBX, dst.0, R10);
                     } else {
                         let rd = cache.alloc_gpr_dst(dst.0, 255, 255);
                         asm.emit_mov_i64(rd, const_bits);
-                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, rd);
+                        cache.store_int(&mut asm, RBX, dst.0, rd);
                         if let Some(c) = cache.known_const.get_mut(usize::from(dst.0)) {
                             *c = Some(const_bits);
                         }
@@ -2339,22 +2546,28 @@ pub fn emit_region_for_abi(
                 }
                 let nc = item.native_callee.expect("verified native callee");
                 if let Some(fast_ptr) = nc.fast_entry_ptr {
-                    // Write-through guarantees `[rbx + arg*8]` is always current,
-                    // avoiding any register-swap cycles when loading [RCX, RDX, R8, R9].
+                    // Promoted Ints live in R15 (disjoint from FAST_LEAF_ARG_REGS);
+                    // all other registers are write-through in `[rbx + arg*8]`.
                     for k in 0..u16::from(args.count) {
                         let arg_reg = args.start.0 + k;
-                        asm.emit_load_i64(
-                            FAST_LEAF_ARG_REGS[usize::from(k)],
-                            RBX,
-                            i32::from(arg_reg) * 8,
-                        );
+                        let dst_arg_hw = FAST_LEAF_ARG_REGS[usize::from(k)];
+                        if let Some(phw) = cache.find_promoted_gpr(arg_reg) {
+                            asm.emit_mov_rr(dst_arg_hw, phw);
+                        } else {
+                            asm.emit_load_i64(dst_arg_hw, RBX, i32::from(arg_reg) * 8);
+                        }
                     }
                     asm.emit_mov_i64(RAX, fast_ptr as i64);
                     asm.emit_call_reg(RAX);
                     cache.clear();
-                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
-                    asm.emit_mov_rr(CACHE_GPRS[0], RAX);
-                    cache.bind_gpr_exact(dst.0, CACHE_GPRS[0], None);
+                    if let Some(phw) = cache.find_promoted_gpr(dst.0) {
+                        asm.emit_mov_rr(phw, RAX);
+                    } else {
+                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, RAX);
+                        let slot0 = cache.gpr_regs[0];
+                        asm.emit_mov_rr(slot0, RAX);
+                        cache.bind_gpr_exact(dst.0, slot0, None);
+                    }
                 } else {
                     let callee_slots =
                         i32::from(nc.callee_reg_count).max(i32::from(args.count)).max(1);
@@ -2378,7 +2591,7 @@ pub fn emit_region_for_abi(
                     }
                     asm.emit_sub_imm(RSP, frame_bytes);
 
-                    // Populate callee register window directly from write-through `[rbx + arg*8]`.
+                    // Populate callee register window from promoted R15 or `[rbx + arg*8]`.
                     for k in 0..u16::from(args.count) {
                         let arg_reg = args.start.0 + k;
                         let arg_kind = item
@@ -2391,6 +2604,8 @@ pub fn emit_region_for_abi(
                             ScalarSlotKind::ArrayView { .. } | ScalarSlotKind::RecordView { .. }
                         ) {
                             asm.emit_mov_i64(R10, 0);
+                        } else if let Some(phw) = cache.find_promoted_gpr(arg_reg) {
+                            asm.emit_mov_rr(R10, phw);
                         } else {
                             asm.emit_load_i64(R10, RBX, i32::from(arg_reg) * 8);
                         }
@@ -2400,11 +2615,11 @@ pub fn emit_region_for_abi(
                     // Populate forwarded read-only view table on stack if needed.
                     if let Some((map, count)) = item.call_view_map {
                         for cv in 0..i32::from(count) {
-                            let caller_v = i32::from(map[cv as usize]);
-                            asm.emit_load_i64(R10, R12, caller_v * 16);
-                            asm.emit_load_i64(R11, R12, caller_v * 16 + 8);
-                            asm.emit_store_i64(RSP, views_off + cv * 16, R10);
-                            asm.emit_store_i64(RSP, views_off + cv * 16 + 8, R11);
+                            let caller_v = map[cv as usize];
+                            let dreg = pinned.load_view_data(&mut asm, caller_v, R10);
+                            let lreg = pinned.load_view_len(&mut asm, caller_v, R11);
+                            asm.emit_store_i64(RSP, views_off + cv * 16, dreg);
+                            asm.emit_store_i64(RSP, views_off + cv * 16 + 8, lreg);
                         }
                     }
 
@@ -2455,16 +2670,21 @@ pub fn emit_region_for_abi(
                         status: STATUS_DEOPT_TO_TIER0,
                         vbc_pc: item.pc,
                     });
-                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
-                    if matches!(
-                        nc.callee_return_kind,
-                        ScalarSlotKind::Int | ScalarSlotKind::Bool
-                    ) {
-                        asm.emit_mov_rr(CACHE_GPRS[0], R10);
-                        cache.bind_gpr_exact(dst.0, CACHE_GPRS[0], None);
-                    } else if nc.callee_return_kind == ScalarSlotKind::Float {
-                        let xd = cache.alloc_fp_dst(dst.0, 255, 255);
-                        asm.emit_movq_xmm_gpr(xd, R10);
+                    if let Some(phw) = cache.find_promoted_gpr(dst.0) {
+                        asm.emit_mov_rr(phw, R10);
+                    } else {
+                        asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
+                        if matches!(
+                            nc.callee_return_kind,
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool
+                        ) {
+                            let slot0 = cache.gpr_regs[0];
+                            asm.emit_mov_rr(slot0, R10);
+                            cache.bind_gpr_exact(dst.0, slot0, None);
+                        } else if nc.callee_return_kind == ScalarSlotKind::Float {
+                            let xd = cache.alloc_fp_dst(dst.0, 255, 255);
+                            asm.emit_movq_xmm_gpr(xd, R10);
+                        }
                     }
                 }
             }
@@ -2564,10 +2784,20 @@ pub fn emit_region_for_abi(
         asm.emit_store_u32(R11, 0, R10);
         asm.emit_mov_i64(RAX, i64::from(stub.status));
         let ep = asm.emit_jmp_rel32_placeholder();
-        epilogue_patches.push(ep);
+        deopt_epilogue_patches.push(ep);
     }
 
-    // Shared epilogue: unwind local slots, restore callee-saved GPRs, return status in EAX.
+    // Shared epilogue:
+    // - Deopt / OSR exits flush promoted `R15` and `XMM10..XMM15` back into `[RBX]` once.
+    // - Normal returns jump straight to `epilogue_pos`.
+    let deopt_flush_pos = asm.pos();
+    if let Some((r, hw)) = cache.promoted_gpr {
+        asm.emit_store_i64(RBX, i32::from(r) * 8, hw);
+    }
+    for &(r, xmm) in &cache.promoted_fps[..cache.promoted_fps_len] {
+        asm.emit_movsd_store(RBX, i32::from(r) * 8, xmm);
+    }
+
     let epilogue_pos = asm.pos();
     asm.emit_add_imm(RSP, 40);
     if abi == X86CallingConv::Win64 {
@@ -2584,6 +2814,14 @@ pub fn emit_region_for_abi(
 
     for p in epilogue_patches.iter() {
         asm.patch_rel32(*p, epilogue_pos);
+    }
+    let deopt_target = if cache.has_promoted_scalars() {
+        deopt_flush_pos
+    } else {
+        epilogue_pos
+    };
+    for p in deopt_epilogue_patches.iter() {
+        asm.patch_rel32(*p, deopt_target);
     }
     for patch in patches.iter() {
         let target_off = instr_byte_offsets[patch.target_instr];
