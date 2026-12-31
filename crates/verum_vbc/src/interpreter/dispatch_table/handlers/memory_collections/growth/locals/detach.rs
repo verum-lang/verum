@@ -243,6 +243,9 @@ struct Grant {
     // An owner lent to a direct reader requires a live byte-view proof
     // from this exact publication until the matching typed cleanup.
     publication: Maybe<u32>,
+    // A fresh split has two slots. Only the binding's normal continuation
+    // may consume it. Mov copies the value without changing either generation.
+    split_drop: Maybe<(Reg, u32, (u32, u16))>,
 }
 
 pub(super) struct LastBuffer {
@@ -287,6 +290,7 @@ impl LastBuffer {
             pending: Pending::None,
             loan: None,
             publication: None,
+            split_drop: None,
         })
     }
 }
@@ -294,6 +298,7 @@ impl LastBuffer {
 #[derive(Default)]
 pub(super) struct Detach {
     proofs: ProofSlots<FunctionId, (), 64>,
+    sequences: ProofSlots<(FunctionId, Reg, u32), (DetachedSlots, Reg, u32), 64>,
     consumers: ProofSlots<(FunctionId, u32, Reg), DetachedSlots, 64>,
     grant: Maybe<Grant>,
     // The sealed caller may own several independent lists at once.
@@ -466,6 +471,12 @@ impl Grant {
     fn intact(&self, state: &InterpreterState) -> Maybe<Object> {
         let data = self.pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
         let buf = self.buffer.live(state, data, self.capacity)?;
+        if self.split_drop.is_some()
+            && (!buf.header().flags.contains(crate::interpreter::heap::ObjectFlags::HAS_REFS)
+                || state.heap.has_projections(self.owner.address))
+        {
+            return None;
+        }
         let range = self.buffer.address..=data.addr().checked_add(buf.data_slice().len())?;
         let revocable = if let Some(exports) = self.exports {
             if state.heap.projection_export_stamp()? != exports {
@@ -618,6 +629,7 @@ impl Locals {
             pending: Pending::None,
             loan: None,
             publication,
+            split_drop: None,
         };
         grant.header(state, result, count)?;
         if slots.requires_entry {
@@ -934,6 +946,15 @@ impl Locals {
             && slot_generation(state, g.base, g.output) == Some(g.generation)
             && g.header(state, value, g.count).is_some()
             && let Ok(Some(element)) = plan.list_element(&state.module)
+            && g.split_drop.is_none_or(|(binding, resume, generation)| {
+                src == binding
+                    && f.pc == resume
+                    && state.current_exception.is_none()
+                    && state.pending_deref_receiver.is_none()
+                    && state.pending_call_witness.is_none()
+                    && slot_generation(state, g.base, binding) == Some(generation)
+                    && matches!(element, crate::TypeRef::Concrete(crate::TypeId::TEXT))
+            })
             && state
                 .transient
                 .local_lists
@@ -1107,6 +1128,108 @@ impl Locals {
 }
 
 impl Locals {
+    // Called immediately after publishing a fully initialized Text split.
+    // Use the same ledger as append results, including actual call selection,
+    // suspension across sibling glue and the checked zero-capacity resize.
+    pub(in crate::interpreter) fn published_split(
+        state: &mut InterpreterState,
+        root: Reg,
+        value: Value,
+    ) -> Maybe<()> {
+        let frame = state.call_stack.current()?;
+        let caller = frame.function;
+        if state.call_stack.depth() != 1
+            || frame.reg_base != 0
+            || !frame.parameter_convention_checked
+            || frame.operand_end != frame.pc
+            || frame.reg_count as usize != state.registers.top()
+            || frame.reg_count as usize > DetachedSlots::LIMIT
+            || root.0 >= frame.reg_count
+            || !eligible(state, caller)
+            || state.transient.local_lists.text_origin() != Some(caller)
+            || state.cbgr_deref_source.is_some()
+            || state.transient.local_lists.detach.grant.is_some()
+            || state.pending_call_witness.is_some()
+            || state.pending_deref_receiver.is_some()
+            || !value.is_regular_ptr()
+            || state.get_reg(root).to_bits() != value.to_bits()
+        {
+            return None;
+        }
+        let f = state.module.get_function(caller)?;
+        if f.register_count != frame.reg_count || f.id != caller {
+            return None;
+        }
+
+        let key = (caller, root, frame.pc);
+        let cache = &mut state.transient.local_lists.detach.sequences;
+        let site = cache.slot(caller.0, key, || {
+            DetachedSlots::split(&state.module, caller, key.2, root)
+        })?;
+        let &(slots, binding, resume) = cache.selected(site)?.1;
+        if binding.0 >= frame.reg_count
+            || binding == root
+            || !slots.contains(binding)
+            || !slots.requires_entry
+            || slots.constructor.is_some()
+            || (0..frame.reg_count).any(|i| {
+                let v = state.registers.get_absolute(u32::from(i));
+                slots.contains(Reg(i)) && frame.receiver_may_be_borrowed(Reg(i))
+                    || v.is_cbgr_regref()
+                        && (v.cbgr_regref_abs() >= u32::from(frame.reg_count)
+                            || slots.contains(Reg(v.cbgr_regref_abs() as u16)))
+            })
+        {
+            return None;
+        }
+
+        // No guest operation intervened after publication. Check the exact
+        // header addresses before reading either descriptor. No raw alias
+        // or byte extent alone can confer ownership.
+        let owner = state
+            .heap
+            .get_object(value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
+        if owner.type_id() != crate::TypeId::LIST || owner.size() as usize != 3 * size_of::<Value>() {
+            return None;
+        }
+        let mut fields = owner.data_slice().chunks_exact(8);
+        let mut next = || {
+            Some(Value::from_bits(u64::from_ne_bytes(
+                fields.next()?.try_into().ok()?,
+            )))
+        };
+        let count = usize::try_from(next()?.try_as_i64()?).ok()?;
+        let capacity = usize::try_from(next()?.try_as_i64()?).ok()?;
+        let pointer = next()?;
+        if count == 0 || count != capacity || !pointer.is_regular_ptr() {
+            return None;
+        }
+        let backing = state
+            .heap
+            .get_object(pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
+        if backing.type_id() != crate::TypeId::UNIT
+            || backing.size() as usize != count.checked_mul(size_of::<Value>())?
+        {
+            return None;
+        }
+        let last = LastBuffer {
+            caller,
+            output: root,
+            generation: slot_generation(state, 0, root)?,
+            slots,
+            owner: Allocation::issued(&owner),
+            buffer: Allocation::issued(&backing),
+            capacity,
+            count,
+            exports: None,
+        };
+        let mut g = last.transfer(state, value)?;
+        g.split_drop = Some((binding, resume, slot_generation(state, 0, binding)?));
+        g.exports = Some(state.heap.projection_export_stamp()?);
+        g.header(state, value, g.count)?;
+        state.transient.local_lists.detach.reserve(g)
+    }
+
     pub(super) fn park_buffer(
         state: &mut InterpreterState,
         owner: Value,

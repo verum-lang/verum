@@ -162,6 +162,7 @@ fn text_extended_body(
             state.get_reg(sep),
         )?;
         state.set_reg(dst, list_val);
+        let _ = super::memory_collections::Locals::published_split(state, dst, list_val);
         return Ok(DispatchResult::Continue);
     }
     if sub_op == Some(TextSubOpcode::FxHash) {

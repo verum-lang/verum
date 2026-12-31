@@ -9,6 +9,7 @@ impl DetachedSlots {
         body: &Body<'_>,
         start: usize,
         binding: Reg,
+        direct: bool,
     ) -> Maybe<u32> {
         let mut seen = List::from(vec![false; body.steps.len()]);
         let mut pending = List::new();
@@ -40,6 +41,7 @@ impl DetachedSlots {
                     continue;
                 }
                 _ if s.reads.iter().flatten().any(|&r| self.contains(r)) => return None,
+                I::LoadSmallI { .. } | I::CmpG { .. } | I::Not { .. } if direct => {}
                 I::Nop
                 | I::Mov { .. }
                 | I::NewList { .. }

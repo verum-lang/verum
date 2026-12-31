@@ -228,7 +228,7 @@ impl DetachedSlots {
                 ..Self::default()
             };
             slots.words[0] = fixed;
-            let drop_pc = slots.read_until_drop(&body, after, binding)?;
+            let drop_pc = slots.read_until_drop(&body, after, binding, false)?;
             return Some((slots, drop_pc));
         }
         let mut mask = marks[observer] & !(1u64 << steps[observer].writes?.0);

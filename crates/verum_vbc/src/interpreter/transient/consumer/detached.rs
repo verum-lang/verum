@@ -7,6 +7,7 @@ use super::{
 };
 
 mod last_reader;
+mod split;
 mod successor;
 
 const WORD_BITS: usize = u64::BITS as usize;
