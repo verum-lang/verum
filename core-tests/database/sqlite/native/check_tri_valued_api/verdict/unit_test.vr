@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/check_tri_valued_api/verdict/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, check_tri_valued_api, verdict
+
+mount core.database.sqlite.native.check_tri_valued_api.verdict.{
+    TriResult, TrTrue, TrFalse, TrNull,
+    result_name, passes, rejects, is_definite,
+    and, or, not, check_accepts, sqlite_error_code,
+};
+
+@test
+fn test_check_tri_valued_logic_and_sqlite_constraint_codes() {
+    assert_eq(result_name(&TrTrue), "TRUE");
+    assert_eq(result_name(&TrFalse), "FALSE");
+    assert_eq(result_name(&TrNull), "NULL");
+
+    // NULL passes CHECK in SQLite; only FALSE rejects with 275
+    assert(passes(&TrTrue));
+    assert(passes(&TrNull));
+    assert(!passes(&TrFalse));
+    assert(rejects(&TrFalse));
+    assert(!is_definite(&TrNull));
+    assert(is_definite(&TrTrue));
+
+    assert(check_accepts(&TrNull));
+    assert(!check_accepts(&TrFalse));
+    assert_eq(sqlite_error_code(&TrTrue), 0);
+    assert_eq(sqlite_error_code(&TrNull), 0);
+    assert_eq(sqlite_error_code(&TrFalse), 275);
+
+    assert_eq(result_name(&and(&TrTrue, &TrNull)), "NULL");
+    assert_eq(result_name(&and(&TrNull, &TrFalse)), "FALSE");
+    assert_eq(result_name(&or(&TrNull, &TrTrue)), "TRUE");
+    assert_eq(result_name(&or(&TrFalse, &TrNull)), "NULL");
+    assert_eq(result_name(&not(&TrTrue)), "FALSE");
+    assert_eq(result_name(&not(&TrNull)), "NULL");
+}

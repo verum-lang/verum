@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/cache_size_pragma/size/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cache_size_pragma, size
+
+mount core.database.sqlite.native.cache_size_pragma.size.{
+    default_signed_value, default_byte_target, from_pragma_value,
+    to_pragma_value, kind_name, effective_pages,
+    is_default, is_explicit_pages, is_byte_target,
+};
+
+@test
+fn test_cache_size_pragma_pages_kib_and_default_sizing() {
+    assert_eq(default_signed_value(), -2000_i64);
+    assert_eq(default_byte_target(), 2_048_000_i64);
+
+    let def = from_pragma_value(0_i64);
+    assert(is_default(&def));
+    assert_eq(kind_name(&def), "default");
+    assert_eq(to_pragma_value(&def), -2000_i64);
+    assert_eq(effective_pages(&def, 4096_i64), 500_i64);
+
+    let pages = from_pragma_value(128_i64);
+    assert(is_explicit_pages(&pages));
+    assert_eq(kind_name(&pages), "pages");
+    assert_eq(to_pragma_value(&pages), 128_i64);
+    assert_eq(effective_pages(&pages, 4096_i64), 128_i64);
+
+    let kib = from_pragma_value(-16_i64); // 16 KiB = 4 x 4096B pages
+    assert(is_byte_target(&kib));
+    assert_eq(kind_name(&kib), "kib");
+    assert_eq(to_pragma_value(&kib), -16_i64);
+    assert_eq(effective_pages(&kib, 4096_i64), 4_i64);
+}

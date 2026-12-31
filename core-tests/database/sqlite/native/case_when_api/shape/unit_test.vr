@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/case_when_api/shape/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, case_when_api, shape
+
+mount core.database.sqlite.native.case_when_api.shape.{
+    CaseShape, CsSimple, CsSearched,
+    shape_name, has_operand, operand_sql,
+    branch, new, push_branch, with_else,
+    has_else, branch_count, is_well_formed, may_return_null,
+};
+
+@test
+fn test_case_when_shape_branches_and_else_nullability() {
+    let simple = CsSimple("status".clone());
+    assert_eq(shape_name(&simple), "simple");
+    assert(has_operand(&simple));
+    assert_eq(operand_sql(&simple), "status");
+
+    assert_eq(shape_name(&CsSearched), "searched");
+    assert(!has_operand(&CsSearched));
+    assert_eq(operand_sql(&CsSearched), "");
+
+    let mut expr = new(CsSearched);
+    assert_eq(branch_count(&expr), 0);
+    assert(!is_well_formed(&expr));
+    assert(!has_else(&expr));
+    assert(may_return_null(&expr));
+
+    expr = push_branch(expr, branch("x > 0".clone(), "'pos'".clone()));
+    assert_eq(branch_count(&expr), 1);
+    assert(is_well_formed(&expr));
+    assert(may_return_null(&expr));
+
+    expr = with_else(expr, "'nonpos'".clone());
+    assert(has_else(&expr));
+    assert(!may_return_null(&expr));
+}

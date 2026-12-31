@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/case_sensitive_like_pragma/pragma_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, case_sensitive_like_pragma, pragma_
+
+mount core.database.sqlite.native.case_sensitive_like_pragma.pragma_.{
+    CaseSensitiveLikeMode, InsensitiveAscii, CaseSensitive,
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    folds_ascii, fold_byte, bytes_equal,
+};
+
+@test
+fn test_case_sensitive_like_pragma_modes_and_ascii_folding() {
+    assert_eq(to_pragma_value(&default_mode()), 0);
+    assert_eq(mode_name(&InsensitiveAscii), "off");
+    assert_eq(mode_name(&CaseSensitive), "on");
+    assert_eq(to_pragma_value(&from_pragma_value(0)), 0);
+    assert_eq(to_pragma_value(&from_pragma_value(1)), 1);
+
+    assert(folds_ascii(&InsensitiveAscii));
+    assert(!folds_ascii(&CaseSensitive));
+
+    // 'A' (0x41) vs 'a' (0x61)
+    assert_eq(fold_byte(&InsensitiveAscii, 0x41), 0x61);
+    assert_eq(fold_byte(&CaseSensitive, 0x41), 0x41);
+    assert(bytes_equal(&InsensitiveAscii, 0x41, 0x61));
+    assert(!bytes_equal(&CaseSensitive, 0x41, 0x61));
+    assert(bytes_equal(&CaseSensitive, 0x61, 0x61));
+}

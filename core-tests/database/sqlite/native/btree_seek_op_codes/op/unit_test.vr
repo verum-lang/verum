@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/btree_seek_op_codes/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, btree_seek_op_codes, op
+
+mount core.database.sqlite.native.btree_seek_op_codes.op.{
+    SeekOp, SoEq, SoGe, SoLe, SoGt, SoLt,
+    WalkDirection, WdForward, WdBackward, WdNone,
+    op_name, fallback_direction, allows_strict, requires_exact_match,
+    includes_target_when_match, invert, well_known_count,
+};
+
+@test
+fn test_btree_seek_ops_directions_and_inversion() {
+    assert_eq(well_known_count(), 5);
+    assert_eq(op_name(&SoEq), "EQ");
+    assert_eq(op_name(&SoGe), "GE");
+    assert_eq(op_name(&SoLe), "LE");
+    assert_eq(op_name(&SoGt), "GT");
+    assert_eq(op_name(&SoLt), "LT");
+
+    assert(fallback_direction(&SoEq) is WdNone);
+    assert(fallback_direction(&SoGe) is WdForward);
+    assert(fallback_direction(&SoGt) is WdForward);
+    assert(fallback_direction(&SoLe) is WdBackward);
+    assert(fallback_direction(&SoLt) is WdBackward);
+
+    assert(requires_exact_match(&SoEq));
+    assert(!requires_exact_match(&SoGe));
+    assert(allows_strict(&SoGt));
+    assert(allows_strict(&SoLt));
+    assert(!allows_strict(&SoGe));
+    assert(includes_target_when_match(&SoLe));
+    assert(!includes_target_when_match(&SoLt));
+
+    assert_eq(op_name(&invert(&SoEq)), "EQ");
+    assert_eq(op_name(&invert(&SoGe)), "LE");
+    assert_eq(op_name(&invert(&SoLe)), "GE");
+    assert_eq(op_name(&invert(&SoGt)), "LT");
+    assert_eq(op_name(&invert(&SoLt)), "GT");
+}

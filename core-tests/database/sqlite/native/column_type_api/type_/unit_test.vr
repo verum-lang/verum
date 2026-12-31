@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/column_type_api/type_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_type_api, type_
+
+mount core.database.sqlite.native.column_type_api.type_.{
+    integer_code, float_code, text_code, blob_code, null_code,
+    RuntimeKind, RkInteger, RkFloat, RkText, RkBlob, RkNull,
+    from_code, to_code, kind_label, well_known_kind_count,
+    is_null, is_numeric, is_textlike, is_binary,
+    Coercion, CnIdentity, CnIntegerToText, CnFloatToText, CnTextToBlob, CnNullToZero,
+    coercion_label, requires_allocation,
+};
+
+@test
+fn test_column_type_runtime_kinds_and_coercions() {
+    assert_eq(well_known_kind_count(), 5);
+    assert_eq(integer_code(), 1);
+    assert_eq(float_code(), 2);
+    assert_eq(text_code(), 3);
+    assert_eq(blob_code(), 4);
+    assert_eq(null_code(), 5);
+
+    assert_eq(to_code(&from_code(1)), 1);
+    assert_eq(to_code(&from_code(4)), 4);
+    assert_eq(to_code(&from_code(99)), 5);
+    assert_eq(kind_label(&RkText), "text");
+
+    assert(is_numeric(&RkInteger));
+    assert(is_numeric(&RkFloat));
+    assert(is_textlike(&RkText));
+    assert(is_binary(&RkBlob));
+    assert(is_null(&RkNull));
+
+    assert_eq(coercion_label(&CnIdentity), "identity");
+    assert_eq(coercion_label(&CnNullToZero), "null_to_zero");
+    assert(!requires_allocation(&CnIdentity));
+    assert(requires_allocation(&CnIntegerToText));
+    assert(requires_allocation(&CnFloatToText));
+    assert(requires_allocation(&CnTextToBlob));
+}

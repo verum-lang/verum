@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/compile_options_pragma/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, compile_options_pragma, flags
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.compile_options_pragma.flags.{
+    category_name, classify, enables_fts5, enables_rtree, enables_json1, enables_geopoly,
+    has_option, availability_name, is_available, resolve,
+};
+
+@test
+fn test_compile_options_pragma_classification_and_resolution() {
+    assert_eq(category_name(&classify("ENABLE_FTS5".clone())), "enable");
+    assert_eq(category_name(&classify("OMIT_TRACE".clone())), "omit");
+    assert_eq(category_name(&classify("DEFAULT_WAL_SYNCHRONOUS".clone())), "default");
+    assert_eq(category_name(&classify("MAX_COLUMN".clone())), "max");
+    assert_eq(category_name(&classify("THREADSAFE=1".clone())), "threadsafe");
+    assert_eq(category_name(&classify("COMPILER=clang-18".clone())), "compiler");
+    assert_eq(category_name(&classify("CUSTOM".clone())), "other");
+
+    assert_eq(enables_fts5(), "ENABLE_FTS5");
+    assert_eq(enables_rtree(), "ENABLE_RTREE");
+    assert_eq(enables_json1(), "ENABLE_JSON1");
+    assert_eq(enables_geopoly(), "ENABLE_GEOPOLY");
+
+    let mut opts: List<Text> = List.new();
+    opts.push("ENABLE_FTS5".clone());
+    opts.push("OMIT_LOAD_EXTENSION".clone());
+
+    let r_fts = resolve("ENABLE_FTS5".clone(), "OMIT_FTS5".clone(), &opts);
+    let r_omit = resolve("ENABLE_LOAD_EXTENSION".clone(), "OMIT_LOAD_EXTENSION".clone(), &opts);
+    let r_miss = resolve("ENABLE_RTREE".clone(), "OMIT_RTREE".clone(), &opts);
+
+    assert(is_available(&r_fts));
+    assert_eq(availability_name(&r_fts), "available");
+    assert_eq(availability_name(&r_omit), "omitted");
+    assert_eq(availability_name(&r_miss), "not_enabled");
+    assert(has_option("ENABLE_FTS5".clone(), opts));
+}

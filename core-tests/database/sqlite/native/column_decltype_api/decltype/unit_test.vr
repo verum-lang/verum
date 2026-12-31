@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/column_decltype_api/decltype/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_decltype_api, decltype
+
+mount core.database.sqlite.native.column_decltype_api.decltype.{
+    DeclSugar, DsInteger, DsText, DsReal, DsBlob, DsNumeric, DsBoolean, DsAny, DsCustom,
+    sugar_text, from_text, well_known_sugar_count, is_well_known,
+    DecltypeOutcome, OkDecl, OkNullExpression, OkNullDisabled,
+    outcome_label, returned_text, decl_text, requires_compile_flag,
+    affinity_for, affinity_label,
+};
+
+@test
+fn test_column_decltype_sugar_affinity_and_outcomes() {
+    assert_eq(well_known_sugar_count(), 7);
+    assert_eq(requires_compile_flag(), "ENABLE_COLUMN_METADATA");
+
+    let int_s = from_text("INTEGER".clone());
+    let cust_s = from_text("VARCHAR(64)".clone());
+    assert(is_well_known(&int_s));
+    assert(!is_well_known(&cust_s));
+    assert_eq(sugar_text(&int_s), "INTEGER");
+    assert_eq(sugar_text(&cust_s), "VARCHAR(64)");
+
+    assert_eq(affinity_label(&affinity_for(&DsInteger)), "integer");
+    assert_eq(affinity_label(&affinity_for(&DsText)), "text");
+    assert_eq(affinity_label(&affinity_for(&DsReal)), "real");
+    assert_eq(affinity_label(&affinity_for(&DsBlob)), "blob");
+    assert_eq(affinity_label(&affinity_for(&DsBoolean)), "numeric");
+    assert_eq(affinity_label(&affinity_for(&DsAny)), "blob");
+    assert_eq(affinity_label(&affinity_for(&DsCustom("X".clone()))), "numeric");
+
+    let ok = OkDecl("TEXT".clone());
+    assert(returned_text(&ok));
+    assert_eq(outcome_label(&ok), "decl");
+    assert_eq(decl_text(&ok), "TEXT");
+    assert(!returned_text(&OkNullExpression));
+    assert_eq(outcome_label(&OkNullDisabled), "disabled");
+}

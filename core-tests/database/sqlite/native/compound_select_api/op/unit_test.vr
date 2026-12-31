@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/compound_select_api/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, compound_select_api, op
+
+mount core.database.sqlite.native.compound_select_api.op.{
+    CompoundSelectOp, CoUnion, CoUnionAll, CoIntersect, CoExcept,
+    op_name, from_keyword, deduplicates, preserves_duplicates,
+    is_commutative, requires_dedup_pass, allows_direct_chain,
+};
+
+@test
+fn test_compound_select_ops_dedup_commutativity_and_chaining() {
+    assert_eq(op_name(&CoUnion), "UNION");
+    assert_eq(op_name(&CoUnionAll), "UNION ALL");
+    assert_eq(op_name(&CoIntersect), "INTERSECT");
+    assert_eq(op_name(&CoExcept), "EXCEPT");
+
+    let kw_u = "UNION ALL".clone();
+    let kw_bad = "JOIN".clone();
+    match from_keyword(&kw_u) {
+        Some(o) => assert_eq(op_name(&o), "UNION ALL"),
+        None => panic("expected CoUnionAll"),
+    }
+    assert(from_keyword(&kw_bad) is None);
+
+    assert(deduplicates(&CoUnion));
+    assert(requires_dedup_pass(&CoIntersect));
+    assert(!deduplicates(&CoUnionAll));
+    assert(preserves_duplicates(&CoUnionAll));
+
+    assert(is_commutative(&CoUnion));
+    assert(is_commutative(&CoUnionAll));
+    assert(is_commutative(&CoIntersect));
+    assert(!is_commutative(&CoExcept));
+
+    assert(allows_direct_chain(&CoUnion, &CoUnion));
+    assert(!allows_direct_chain(&CoUnion, &CoIntersect));
+}

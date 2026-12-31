@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/char_fn_api/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, char_fn_api, fn_
+
+mount core.database.sqlite.native.char_fn_api.fn_.{
+    CharKind, CkChar, CkUnicode, CkHex, CkUnhex,
+    fn_name, min_arity, max_arity, is_variadic, accepts_arity,
+    returns_text, returns_int, returns_blob, min_version,
+    char_zero_args_returns_empty, unicode_empty_returns_zero,
+};
+
+@test
+fn test_char_fn_api_arity_return_types_and_versions() {
+    assert_eq(fn_name(&CkChar), "char");
+    assert_eq(fn_name(&CkUnicode), "unicode");
+    assert_eq(fn_name(&CkHex), "hex");
+    assert_eq(fn_name(&CkUnhex), "unhex");
+
+    assert_eq(min_arity(&CkChar), 0);
+    assert(is_variadic(&CkChar));
+    assert(accepts_arity(&CkChar, 0));
+    assert(accepts_arity(&CkChar, 10));
+
+    assert(!is_variadic(&CkUnhex));
+    assert(!accepts_arity(&CkUnhex, 0));
+    assert(accepts_arity(&CkUnhex, 1));
+    assert(accepts_arity(&CkUnhex, 2));
+    assert(!accepts_arity(&CkUnhex, 3));
+
+    assert(returns_text(&CkChar));
+    assert(returns_text(&CkHex));
+    assert(returns_int(&CkUnicode));
+    assert(returns_blob(&CkUnhex));
+
+    assert_eq(min_version(&CkUnhex), "3.41.0");
+    assert_eq(min_version(&CkHex), "3.0.0");
+    assert(char_zero_args_returns_empty());
+    assert(unicode_empty_returns_zero());
+}

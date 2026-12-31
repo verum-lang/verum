@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/clear_bindings_api/clear/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, clear_bindings_api, clear
+
+mount core.database.sqlite.native.clear_bindings_api.clear.{
+    empty_stats, record_slot, was_noop, relative_pressure,
+    ClearBindingsOutcome, OkApplied, ErrMisuseFinalized,
+    outcome_label, is_ok, slots_reset, misuse_code,
+};
+
+@test
+fn test_clear_bindings_stats_pressure_and_outcomes() {
+    assert_eq(misuse_code(), 21);
+
+    let mut st = empty_stats();
+    assert(was_noop(&st));
+    assert_eq(relative_pressure(&st), 0);
+
+    st = record_slot(st, false, false);
+    st = record_slot(st, true, true);
+    st = record_slot(st, true, false);
+    st = record_slot(st, false, false);
+    assert(!was_noop(&st));
+    assert_eq(relative_pressure(&st), 50);
+
+    let ok = OkApplied(2);
+    assert(is_ok(&ok));
+    assert_eq(outcome_label(&ok), "ok");
+    assert_eq(slots_reset(&ok), 2);
+
+    assert(!is_ok(&ErrMisuseFinalized));
+    assert_eq(outcome_label(&ErrMisuseFinalized), "misuse_finalized");
+    assert_eq(slots_reset(&ErrMisuseFinalized), 0);
+}

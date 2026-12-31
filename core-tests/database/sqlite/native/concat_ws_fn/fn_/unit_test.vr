@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/concat_ws_fn/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, concat_ws_fn, fn_
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.concat_ws_fn.fn_.{
+    Operand, null_operand, text_operand, is_null,
+    result_is_null, result_text, evaluate,
+    classify_arity, arity_name, count_non_null,
+};
+
+@test
+fn test_concat_ws_null_skipping_and_arity_rules() {
+    assert_eq(arity_name(&classify_arity(0)), "invalid");
+    assert_eq(arity_name(&classify_arity(1)), "separator_only");
+    assert_eq(arity_name(&classify_arity(3)), "variadic");
+
+    let mut args: List<Operand> = List.new();
+    args.push(text_operand("a".clone()));
+    args.push(null_operand());
+    args.push(text_operand("b".clone()));
+    args.push(text_operand("c".clone()));
+    assert_eq(count_non_null(&args), 3);
+    assert(is_null(&null_operand()));
+
+    // NULL separator => NULL result
+    let r_null = evaluate(&null_operand(), &args);
+    assert(result_is_null(&r_null));
+    assert_eq(result_text(&r_null), "");
+
+    // Normal separator skips NULL operands
+    let sep = text_operand(",".clone());
+    let r_ok = evaluate(&sep, &args);
+    assert(!result_is_null(&r_ok));
+    assert_eq(result_text(&r_ok), "a,b,c");
+
+    // All NULL operands => empty string (not NULL)
+    let mut all_null: List<Operand> = List.new();
+    all_null.push(null_operand());
+    let r_empty = evaluate(&sep, &all_null);
+    assert(!result_is_null(&r_empty));
+    assert_eq(result_text(&r_empty), "");
+}

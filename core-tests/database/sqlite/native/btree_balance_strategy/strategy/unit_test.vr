@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/btree_balance_strategy/strategy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, btree_balance_strategy, strategy
+
+mount core.database.sqlite.native.btree_balance_strategy.strategy.{
+    BtreeBalanceStrategy, BsNoBalance, BsQuick, BsDeeper, BsNonroot,
+    strategy_name, changes_page_count, changes_tree_height,
+    touches_siblings, classify, max_sibling_page_count,
+};
+
+@test
+fn test_btree_balance_strategy_classification_and_properties() {
+    assert_eq(strategy_name(&BsNoBalance), "no_balance");
+    assert_eq(strategy_name(&BsQuick), "balance_quick");
+    assert_eq(strategy_name(&BsDeeper), "balance_deeper");
+    assert_eq(strategy_name(&BsNonroot), "balance_nonroot");
+
+    assert(!changes_page_count(&BsNoBalance));
+    assert(changes_page_count(&BsQuick));
+    assert(changes_tree_height(&BsDeeper));
+    assert(!changes_tree_height(&BsNonroot));
+    assert(touches_siblings(&BsNonroot));
+    assert(!touches_siblings(&BsQuick));
+
+    assert_eq(max_sibling_page_count(&BsNonroot), 3);
+    assert_eq(max_sibling_page_count(&BsQuick), 1);
+
+    assert_eq(strategy_name(&classify(true, false, false)), "no_balance");
+    assert_eq(strategy_name(&classify(false, false, true)), "balance_quick");
+    assert_eq(strategy_name(&classify(false, true, false)), "balance_deeper");
+    assert_eq(strategy_name(&classify(false, false, false)), "balance_nonroot");
+}

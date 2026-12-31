@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/carray_vtab_api/vtab/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, carray_vtab_api, vtab
+
+mount core.database.sqlite.native.carray_vtab_api.vtab.{
+    ElemType, EtInt32, EtInt64, EtDouble, EtText,
+    type_string, from_type_string, bytes_per_element,
+    check_filter, check_name, is_ok, pointer_tag,
+    Column, ColValue, ColRowid, ColPointer,
+    column_name, column_index, well_known_column_count,
+};
+
+@test
+fn test_carray_vtab_element_types_filter_checks_and_columns() {
+    assert_eq(pointer_tag(), "carray");
+    assert_eq(well_known_column_count(), 3);
+
+    assert_eq(type_string(&EtInt32), "int32");
+    assert_eq(type_string(&EtInt64), "int64");
+    assert_eq(type_string(&EtDouble), "double");
+    assert_eq(type_string(&EtText), "char*");
+    assert_eq(bytes_per_element(&EtInt32), 4);
+    assert_eq(bytes_per_element(&EtInt64), 8);
+    assert_eq(type_string(&from_type_string("double".clone())), "double");
+
+    assert_eq(check_name(&check_filter(false, 4_i64, "int32".clone())), "null_pointer");
+    assert_eq(check_name(&check_filter(true, -1_i64, "int32".clone())), "negative_length");
+    assert_eq(check_name(&check_filter(true, 4_i64, "blob".clone())), "unknown_type");
+    assert(is_ok(&check_filter(true, 4_i64, "int64".clone())));
+
+    assert_eq(column_name(&ColValue), "value");
+    assert_eq(column_index(&ColValue), 0);
+    assert_eq(column_name(&ColRowid), "rowid");
+    assert_eq(column_index(&ColRowid), 1);
+    assert_eq(column_name(&ColPointer), "pointer");
+    assert_eq(column_index(&ColPointer), 2);
+}

@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/cell_size_check_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cell_size_check_pragma, gate
+
+mount core.database.sqlite.native.cell_size_check_pragma.gate.{
+    CellSizeCheckMode, CcOff, CcOn,
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    validates_on_load, validate, result_name, is_corrupt, corrupt_code,
+};
+
+@test
+fn test_cell_size_check_pragma_gate_and_corrupt_detection() {
+    assert_eq(corrupt_code(), 11);
+    assert_eq(to_pragma_value(&default_mode()), 0);
+    assert_eq(mode_name(&CcOff), "off");
+    assert_eq(mode_name(&CcOn), "on");
+    assert(!validates_on_load(&from_pragma_value(0)));
+    assert(validates_on_load(&from_pragma_value(1)));
+
+    let r_skip = validate(&CcOff, false);
+    let r_ok = validate(&CcOn, true);
+    let r_bad = validate(&CcOn, false);
+
+    assert_eq(result_name(&r_skip), "skipped");
+    assert(!is_corrupt(&r_skip));
+    assert_eq(result_name(&r_ok), "well_formed");
+    assert(!is_corrupt(&r_ok));
+    assert_eq(result_name(&r_bad), "corrupt");
+    assert(is_corrupt(&r_bad));
+}

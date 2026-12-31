@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/column_origin_name_api/trace/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_origin_name_api, trace
+
+mount core.database.sqlite.native.column_origin_name_api.trace.{
+    OriginField, FDatabase, FTable, FOrigin,
+    field_name, well_known_field_count, requires_compile_flag,
+    Source, SrcSimpleColumn, SrcAlias, SrcExpression, SrcLiteral, SrcAggregate,
+    source_name, yields_origin_metadata,
+    empty_metadata, from_simple, lookup, result_name, returned_text,
+};
+
+@test
+fn test_column_origin_name_trace_lookup_and_disabled_gate() {
+    assert_eq(well_known_field_count(), 3);
+    assert_eq(requires_compile_flag(), "ENABLE_COLUMN_METADATA");
+    assert_eq(field_name(&FDatabase), "database");
+    assert_eq(field_name(&FTable), "table");
+    assert_eq(field_name(&FOrigin), "origin");
+
+    assert_eq(source_name(&SrcSimpleColumn), "simple_column");
+    assert_eq(source_name(&SrcAggregate), "aggregate");
+    assert(yields_origin_metadata(&SrcSimpleColumn));
+    assert(yields_origin_metadata(&SrcAlias));
+    assert(!yields_origin_metadata(&SrcExpression));
+    assert(!yields_origin_metadata(&SrcLiteral));
+
+    let _ = empty_metadata();
+    let md = from_simple("main".clone(), "users".clone(), "id".clone());
+
+    let r_ok = lookup(&SrcAlias, &md, &FOrigin, true);
+    assert(returned_text(&r_ok));
+    assert_eq(result_name(&r_ok), "ok_text");
+
+    let r_expr = lookup(&SrcExpression, &md, &FTable, true);
+    assert(!returned_text(&r_expr));
+    assert_eq(result_name(&r_expr), "ok_null_expression");
+
+    let r_dis = lookup(&SrcSimpleColumn, &md, &FDatabase, false);
+    assert_eq(result_name(&r_dis), "ok_null_disabled");
+}
