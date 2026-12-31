@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/db_readonly_api/check/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_readonly_api, check
+
+mount core.database.sqlite.native.db_readonly_api.check.{
+    ReadonlyCheckResult, RWritable, RReadonly, RUnknownSchema,
+    to_code, from_code, result_name, is_readonly, writable_inputs, check,
+    DbReadonlyReason, RnNotReadonly, RnOpenedReadonly, RnFsPermissions,
+    RnQueryOnlyPragma, RnSchemaUnknown, reason_for, reason_name,
+};
+
+@test
+fn test_db_readonly_codes_inputs_and_reasons() {
+    assert_eq(to_code(&RWritable), 0);
+    assert_eq(to_code(&RReadonly), 1);
+    assert_eq(to_code(&RUnknownSchema), -1);
+
+    assert_eq(result_name(&from_code(0)), "writable");
+    assert_eq(result_name(&from_code(1)), "readonly");
+    assert_eq(result_name(&from_code(9)), "readonly");
+    assert_eq(result_name(&from_code(-1)), "unknown_schema");
+
+    assert(!is_readonly(&RWritable));
+    assert(is_readonly(&RReadonly));
+    assert(!is_readonly(&RUnknownSchema));
+
+    let w = writable_inputs();
+    assert_eq(result_name(&check(&w)), "writable");
+    assert_eq(reason_name(&reason_for(&w)), "writable");
+
+    assert_eq(reason_name(&RnNotReadonly), "writable");
+    assert_eq(reason_name(&RnOpenedReadonly), "opened_readonly");
+    assert_eq(reason_name(&RnFsPermissions), "fs_permissions");
+    assert_eq(reason_name(&RnQueryOnlyPragma), "query_only_pragma");
+    assert_eq(reason_name(&RnSchemaUnknown), "schema_unknown");
+}

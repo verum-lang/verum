@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/drop_modules_keepset_api/keepset/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, drop_modules_keepset_api, keepset
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.drop_modules_keepset_api.keepset.{
+    empty, from_list, size, is_empty, contains, compute_drop_plan,
+    drops_all, default_builtin_keepable,
+};
+
+@test
+fn test_drop_modules_keepset_membership_and_drop_plan() {
+    let e = empty();
+    assert_eq(size(&e), 0);
+    assert(is_empty(&e));
+    assert(drops_all(&e));
+
+    let builtins = default_builtin_keepable();
+    assert_eq(builtins.len(), 6);
+
+    let mut keep_names: List<Text> = List.new();
+    keep_names.push("fts5".clone());
+    keep_names.push("rtree".clone());
+    let ks = from_list(keep_names);
+    assert_eq(size(&ks), 2);
+    assert(!is_empty(&ks));
+    assert(!drops_all(&ks));
+
+    let fts5 = "fts5".clone();
+    let dbstat = "dbstat".clone();
+    assert(contains(&ks, &fts5));
+    assert(!contains(&ks, &dbstat));
+
+    let drop_plan = compute_drop_plan(&ks, &builtins);
+    assert_eq(drop_plan.len(), 4);
+    assert_eq(drop_plan[0], "fts4");
+    assert_eq(drop_plan[1], "dbstat");
+    assert_eq(drop_plan[2], "json_each");
+    assert_eq(drop_plan[3], "json_tree");
+
+    let drop_all_plan = compute_drop_plan(&e, &builtins);
+    assert_eq(drop_all_plan.len(), 6);
+}

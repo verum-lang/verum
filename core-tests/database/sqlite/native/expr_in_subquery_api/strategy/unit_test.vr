@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/expr_in_subquery_api/strategy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_in_subquery_api, strategy
+
+mount core.database.sqlite.native.expr_in_subquery_api.strategy.{
+    InStrategy, IsMaterialiseHash, IsMaterialiseIndex, IsCorrelatedScan,
+    IsConstantList, IsEmpty, strategy_name, runs_inner_once,
+    uses_ephemeral_btree, is_literal_list, is_degenerate,
+    zero_features, classify, not_in_on_empty_is_true,
+};
+
+@test
+fn test_in_subquery_strategies_and_default_classification() {
+    assert_eq(strategy_name(&IsMaterialiseHash), "hash");
+    assert_eq(strategy_name(&IsMaterialiseIndex), "index");
+    assert_eq(strategy_name(&IsCorrelatedScan), "correlated");
+    assert_eq(strategy_name(&IsConstantList), "constant_list");
+    assert_eq(strategy_name(&IsEmpty), "empty");
+
+    assert(runs_inner_once(&IsMaterialiseHash));
+    assert(runs_inner_once(&IsMaterialiseIndex));
+    assert(!runs_inner_once(&IsCorrelatedScan));
+    assert(runs_inner_once(&IsConstantList));
+    assert(runs_inner_once(&IsEmpty));
+
+    assert(uses_ephemeral_btree(&IsMaterialiseIndex));
+    assert(!uses_ephemeral_btree(&IsMaterialiseHash));
+
+    assert(is_literal_list(&IsConstantList));
+    assert(!is_literal_list(&IsEmpty));
+
+    assert(is_degenerate(&IsEmpty));
+    assert(!is_degenerate(&IsConstantList));
+
+    let z = zero_features();
+    assert_eq(strategy_name(&classify(&z)), "hash");
+    assert(not_in_on_empty_is_true());
+}

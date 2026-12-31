@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/error_offset_api/offset/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, error_offset_api, offset
+
+mount core.database.sqlite.native.error_offset_api.offset.{
+    unavailable, from_code, to_code, is_known, offset_value,
+    validate, validity_name, window_around, window_size,
+};
+
+@test
+fn test_error_offset_validation_and_snippet_windows() {
+    assert_eq(unavailable(), -1);
+
+    let none = from_code(-1);
+    assert(!is_known(&none));
+    assert_eq(to_code(&none), -1);
+    assert_eq(offset_value(&none), -1);
+    assert_eq(validity_name(&validate(&none, 20)), "unknown");
+
+    let at7 = from_code(7);
+    assert(is_known(&at7));
+    assert_eq(to_code(&at7), 7);
+    assert_eq(offset_value(&at7), 7);
+    assert_eq(validity_name(&validate(&at7, 20)), "valid");
+    assert_eq(validity_name(&validate(&at7, 5)), "out_of_range");
+
+    let w_mid = window_around(10, 4, 30);
+    assert_eq(window_size(&w_mid), 8);
+
+    let w_left = window_around(2, 5, 30);
+    assert_eq(window_size(&w_left), 7);
+
+    let w_right = window_around(28, 5, 30);
+    assert_eq(window_size(&w_right), 7);
+
+    let w_empty = window_around(0, 0, 0);
+    assert_eq(window_size(&w_empty), 0);
+}

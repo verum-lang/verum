@@ -1,0 +1,56 @@
+// =============================================================================
+// database/sqlite/native/data_count_api/probe/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, data_count_api, probe
+
+mount core.database.sqlite.native.data_count_api.probe.{
+    DataCountPhase, PhFresh, PhRowAvailable, PhDoneOrError, PhFinalized,
+    phase_label, data_count_for, column_count_for, row_data_available,
+    Trigger, TgStepRow, TgStepDone, TgStepError, TgReset, TgFinalize,
+    trigger_label, next_phase, well_known_phase_count, well_known_trigger_count,
+};
+
+@test
+fn test_data_count_phases_counts_and_transitions() {
+    assert_eq(well_known_phase_count(), 4);
+    assert_eq(well_known_trigger_count(), 5);
+
+    assert_eq(phase_label(&PhFresh), "fresh");
+    assert_eq(phase_label(&PhRowAvailable), "row");
+    assert_eq(phase_label(&PhDoneOrError), "done_or_error");
+    assert_eq(phase_label(&PhFinalized), "finalized");
+
+    assert_eq(data_count_for(&PhFresh, 5), 0);
+    assert_eq(data_count_for(&PhRowAvailable, 5), 5);
+    assert_eq(data_count_for(&PhDoneOrError, 5), 0);
+    assert_eq(data_count_for(&PhFinalized, 5), 0);
+    assert_eq(column_count_for(&PhFresh, 5), 5);
+    assert_eq(column_count_for(&PhDoneOrError, 5), 5);
+
+    assert(!row_data_available(&PhFresh));
+    assert(row_data_available(&PhRowAvailable));
+    assert(!row_data_available(&PhDoneOrError));
+
+    assert_eq(trigger_label(&TgStepRow), "step_row");
+    assert_eq(trigger_label(&TgStepDone), "step_done");
+    assert_eq(trigger_label(&TgStepError), "step_error");
+    assert_eq(trigger_label(&TgReset), "reset");
+    assert_eq(trigger_label(&TgFinalize), "finalize");
+
+    let p1 = next_phase(&PhFresh, &TgStepRow);
+    assert_eq(phase_label(&p1), "row");
+    let p2 = next_phase(&p1, &TgStepDone);
+    assert_eq(phase_label(&p2), "done_or_error");
+    let p3 = next_phase(&p2, &TgReset);
+    assert_eq(phase_label(&p3), "fresh");
+    let p4 = next_phase(&p3, &TgStepError);
+    assert_eq(phase_label(&p4), "done_or_error");
+    let p5 = next_phase(&p4, &TgFinalize);
+    assert_eq(phase_label(&p5), "finalized");
+    // Finalized is absorbing.
+    let p6 = next_phase(&p5, &TgReset);
+    assert_eq(phase_label(&p6), "finalized");
+}

@@ -1,0 +1,69 @@
+// =============================================================================
+// database/sqlite/native/fk_trigger_interaction/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fk_trigger_interaction, phase
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.fk_trigger_interaction.phase.{
+    WritePhase, WpBeforeStmtTrigger, WpBeforeRowTrigger, WpConstraintCheck,
+    WpRowWrite, WpAfterRowTrigger, WpFkCascade, WpAfterStmtTrigger,
+    phase_name, phase_order, next_phase, is_row_level,
+    is_cascaded_at_commit_when_deferred, can_reference_post_write_rowid,
+    fires_before_write,
+};
+
+@test
+fn test_fk_trigger_write_phase_ordering_and_predicates() {
+    assert_eq(phase_name(&WpBeforeStmtTrigger), "before_stmt");
+    assert_eq(phase_name(&WpBeforeRowTrigger), "before_row");
+    assert_eq(phase_name(&WpConstraintCheck), "constraint");
+    assert_eq(phase_name(&WpRowWrite), "row_write");
+    assert_eq(phase_name(&WpAfterRowTrigger), "after_row");
+    assert_eq(phase_name(&WpFkCascade), "fk_cascade");
+    assert_eq(phase_name(&WpAfterStmtTrigger), "after_stmt");
+
+    assert_eq(phase_order(&WpBeforeStmtTrigger), 1);
+    assert_eq(phase_order(&WpRowWrite), 4);
+    assert_eq(phase_order(&WpAfterStmtTrigger), 7);
+
+    assert(!is_row_level(&WpBeforeStmtTrigger));
+    assert(is_row_level(&WpBeforeRowTrigger));
+    assert(is_row_level(&WpConstraintCheck));
+    assert(is_row_level(&WpRowWrite));
+    assert(is_row_level(&WpAfterRowTrigger));
+    assert(is_row_level(&WpFkCascade));
+    assert(!is_row_level(&WpAfterStmtTrigger));
+
+    assert(is_cascaded_at_commit_when_deferred(&WpFkCascade));
+    assert(!is_cascaded_at_commit_when_deferred(&WpRowWrite));
+
+    assert(!can_reference_post_write_rowid(&WpBeforeRowTrigger));
+    assert(!can_reference_post_write_rowid(&WpRowWrite));
+    assert(can_reference_post_write_rowid(&WpAfterRowTrigger));
+    assert(can_reference_post_write_rowid(&WpFkCascade));
+    assert(can_reference_post_write_rowid(&WpAfterStmtTrigger));
+
+    assert(fires_before_write(&WpBeforeStmtTrigger));
+    assert(fires_before_write(&WpConstraintCheck));
+    assert(!fires_before_write(&WpRowWrite));
+    assert(!fires_before_write(&WpAfterRowTrigger));
+
+    // Walk entire 7-phase chain via next_phase.
+    let mut cur = WpBeforeStmtTrigger;
+    let mut expected = 1;
+    let mut done = false;
+    while !done {
+        assert_eq(phase_order(&cur), expected);
+        match next_phase(&cur) {
+            Maybe.Some(nxt) => {
+                cur = nxt;
+                expected = expected + 1;
+            },
+            Maybe.None => { done = true; },
+        }
+    }
+    assert_eq(expected, 7);
+}

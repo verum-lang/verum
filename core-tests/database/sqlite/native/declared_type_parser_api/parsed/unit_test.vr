@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/declared_type_parser_api/parsed/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, declared_type_parser_api, parsed
+
+mount core.database.sqlite.native.declared_type_parser_api.parsed.{
+    empty, parse, has_size_hint, has_scale_hint, has_parens,
+};
+
+@test
+fn test_declared_type_parser_hints_and_overflow_guard() {
+    let e = empty();
+    assert(!has_size_hint(&e));
+    assert(!has_scale_hint(&e));
+    assert(!has_parens(&e));
+
+    let raw_int = "  INTEGER  ".clone();
+    let p_int = parse(&raw_int);
+    assert(!has_size_hint(&p_int));
+    assert(!has_scale_hint(&p_int));
+    assert(!has_parens(&p_int));
+
+    let raw_dbl = "DOUBLE   PRECISION".clone();
+    let p_dbl = parse(&raw_dbl);
+    assert(!has_parens(&p_dbl));
+
+    let raw_vc = "VARCHAR(255)".clone();
+    let p_vc = parse(&raw_vc);
+    assert(has_size_hint(&p_vc));
+    assert(!has_scale_hint(&p_vc));
+    assert(has_parens(&p_vc));
+
+    let raw_dec = "DECIMAL(10, 2)".clone();
+    let p_dec = parse(&raw_dec);
+    assert(has_size_hint(&p_dec));
+    assert(has_scale_hint(&p_dec));
+    assert(has_parens(&p_dec));
+
+    // Hostile >19-digit width saturates safely without wrapping negative.
+    let raw_big = "NUMERIC(9999999999999999999999, 5)".clone();
+    let p_big = parse(&raw_big);
+    assert(has_size_hint(&p_big));
+    assert(has_scale_hint(&p_big));
+    assert(has_parens(&p_big));
+}

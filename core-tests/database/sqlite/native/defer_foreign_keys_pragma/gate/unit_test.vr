@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/defer_foreign_keys_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, defer_foreign_keys_pragma, gate
+
+mount core.database.sqlite.native.defer_foreign_keys_pragma.gate.{
+    DeferForeignKeysMode, DfOff, DfOn, default_mode, from_pragma_value,
+    to_pragma_value, mode_name, check_time_for, check_name, is_deferred,
+    after_txn_end,
+};
+
+@test
+fn test_defer_foreign_keys_pragma_modes_and_check_time() {
+    let def = default_mode();
+    assert_eq(mode_name(&def), "off");
+    assert_eq(to_pragma_value(&def), 0);
+
+    let on = from_pragma_value(1);
+    let off = from_pragma_value(0);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+    assert_eq(mode_name(&off), "off");
+    assert_eq(mode_name(&from_pragma_value(42)), "on");
+
+    // FK enforcement off -> immediate harmless default.
+    let ct_disabled = check_time_for(false, &DfOn, true);
+    assert_eq(check_name(&ct_disabled), "immediate");
+    assert(!is_deferred(&ct_disabled));
+
+    // FK enforcement on -> deferred if either pragma or constraint requests it.
+    let ct_imm = check_time_for(true, &DfOff, false);
+    assert_eq(check_name(&ct_imm), "immediate");
+    assert(!is_deferred(&ct_imm));
+
+    let ct_pragma = check_time_for(true, &DfOn, false);
+    assert_eq(check_name(&ct_pragma), "at_commit");
+    assert(is_deferred(&ct_pragma));
+
+    let ct_cons = check_time_for(true, &DfOff, true);
+    assert_eq(check_name(&ct_cons), "at_commit");
+    assert(is_deferred(&ct_cons));
+
+    // Resets to off at end of transaction.
+    let after = after_txn_end(&DfOn);
+    assert_eq(mode_name(&after), "off");
+}

@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/expanded_sql_api/forms/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expanded_sql_api, forms
+
+mount core.database.sqlite.native.expanded_sql_api.forms.{
+    SqlForm, FOriginal, FExpanded, FNormalized,
+    form_name, may_return_null, lifetime_for, lifetime_name, caller_frees,
+    requires_compile_flag, classify_normalized, availability_name,
+    returned_non_null,
+};
+
+@test
+fn test_expanded_sql_forms_lifetimes_and_availability() {
+    assert_eq(form_name(&FOriginal), "original");
+    assert_eq(form_name(&FExpanded), "expanded");
+    assert_eq(form_name(&FNormalized), "normalized");
+
+    assert(!may_return_null(&FOriginal));
+    assert(may_return_null(&FExpanded));
+    assert(may_return_null(&FNormalized));
+
+    let lt_orig = lifetime_for(&FOriginal);
+    let lt_exp = lifetime_for(&FExpanded);
+    let lt_norm = lifetime_for(&FNormalized);
+    assert_eq(lifetime_name(&lt_orig), "internal_owned");
+    assert(!caller_frees(&lt_orig));
+    assert_eq(lifetime_name(&lt_exp), "caller_frees");
+    assert(caller_frees(&lt_exp));
+    assert_eq(lifetime_name(&lt_norm), "internal_owned");
+    assert(!caller_frees(&lt_norm));
+
+    assert(!requires_compile_flag(&FOriginal));
+    assert(!requires_compile_flag(&FExpanded));
+    assert(requires_compile_flag(&FNormalized));
+
+    let av_ok = classify_normalized(true, false);
+    let av_oom = classify_normalized(true, true);
+    let av_dis = classify_normalized(false, false);
+    assert_eq(availability_name(&av_ok), "ok");
+    assert(returned_non_null(&av_ok));
+    assert_eq(availability_name(&av_oom), "null_oom");
+    assert(!returned_non_null(&av_oom));
+    assert_eq(availability_name(&av_dis), "null_disabled");
+    assert(!returned_non_null(&av_dis));
+}

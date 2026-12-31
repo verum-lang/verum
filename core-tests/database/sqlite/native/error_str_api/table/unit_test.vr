@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/error_str_api/table/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, error_str_api, table
+
+mount core.database.sqlite.native.error_str_api.table.{
+    ok, err, busy, readonly, ioerr, corrupt, constraint, misuse, notadb,
+    notice, warning, row, done, errstr, is_known_primary, primary_count,
+};
+
+@test
+fn test_error_str_primary_and_extended_code_lookup() {
+    assert_eq(primary_count(), 29);
+    assert_eq(ok(), 0);
+    assert_eq(err(), 1);
+    assert_eq(busy(), 5);
+    assert_eq(readonly(), 8);
+    assert_eq(ioerr(), 10);
+    assert_eq(corrupt(), 11);
+    assert_eq(constraint(), 19);
+    assert_eq(misuse(), 21);
+    assert_eq(notadb(), 26);
+    assert_eq(notice(), 27);
+    assert_eq(warning(), 28);
+    assert_eq(row(), 100);
+    assert_eq(done(), 101);
+
+    assert_eq(errstr(ok()), "not an error");
+    assert_eq(errstr(busy()), "database is locked");
+    assert_eq(errstr(corrupt()), "database disk image is malformed");
+    assert_eq(errstr(constraint()), "constraint failed");
+    assert_eq(errstr(row()), "another row available");
+    assert_eq(errstr(done()), "no more rows available");
+
+    // Extended code SQLITE_IOERR_READ = 0x010A folds to primary 10.
+    assert_eq(errstr(0x010A), "disk I/O error");
+    assert(is_known_primary(0x010A));
+    assert(is_known_primary(row()));
+    assert(is_known_primary(done()));
+    assert(!is_known_primary(99));
+    assert_eq(errstr(99), "unknown error");
+}

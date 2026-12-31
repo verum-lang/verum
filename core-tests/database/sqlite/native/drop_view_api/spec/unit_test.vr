@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/drop_view_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, drop_view_api, spec
+
+mount core.database.sqlite.native.drop_view_api.spec.{
+    new, with_schema, with_if_exists, has_schema,
+    outcome_name, is_success, is_error, classify,
+};
+
+@test
+fn test_drop_view_spec_builders_and_classification() {
+    let s0 = new("v_users".clone());
+    assert(!has_schema(&s0));
+
+    let s1 = with_schema(s0, "main".clone());
+    assert(has_schema(&s1));
+
+    let dropped = classify(&s1, true, true, false);
+    assert_eq(outcome_name(&dropped), "dropped");
+    assert(is_success(&dropped));
+    assert(!is_error(&dropped));
+
+    let missing_err = classify(&s1, false, false, false);
+    assert_eq(outcome_name(&missing_err), "no_such_view");
+    assert(!is_success(&missing_err));
+    assert(is_error(&missing_err));
+
+    let s_ie = with_if_exists(s1);
+    let missing_ok = classify(&s_ie, false, false, false);
+    assert_eq(outcome_name(&missing_ok), "no_such_view_ignored");
+    assert(is_success(&missing_ok));
+
+    let is_tbl = classify(&s_ie, true, false, false);
+    assert_eq(outcome_name(&is_tbl), "is_a_table");
+    assert(is_error(&is_tbl));
+
+    let prot = classify(&s_ie, true, true, true);
+    assert_eq(outcome_name(&prot), "protected_name");
+    assert(is_error(&prot));
+}

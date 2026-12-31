@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/db_filename_api/lookup/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_filename_api, lookup
+
+mount core.database.sqlite.native.db_filename_api.lookup.{
+    DbFilenameOutcome, OkPath, OkInMemory, OkUnknownSchema,
+    outcome_name, returns_non_null, path_text,
+    schema_kind_for, schema_kind_name, is_reserved_name,
+};
+
+@test
+fn test_db_filename_outcomes_and_schema_classification() {
+    let p = OkPath("/var/db/app.sqlite".clone());
+    assert_eq(outcome_name(&p), "path");
+    assert(returns_non_null(&p));
+    assert_eq(path_text(&p), "/var/db/app.sqlite");
+
+    assert_eq(outcome_name(&OkInMemory), "in_memory");
+    assert(returns_non_null(&OkInMemory));
+    assert_eq(path_text(&OkInMemory), "");
+
+    assert_eq(outcome_name(&OkUnknownSchema), "unknown_schema");
+    assert(!returns_non_null(&OkUnknownSchema));
+    assert_eq(path_text(&OkUnknownSchema), "");
+
+    assert_eq(schema_kind_name(&schema_kind_for("main".clone())), "main");
+    assert_eq(schema_kind_name(&schema_kind_for("temp".clone())), "temp");
+    assert_eq(schema_kind_name(&schema_kind_for("aux".clone())), "attached");
+
+    assert(is_reserved_name("main".clone()));
+    assert(is_reserved_name("temp".clone()));
+    assert(!is_reserved_name("aux".clone()));
+}

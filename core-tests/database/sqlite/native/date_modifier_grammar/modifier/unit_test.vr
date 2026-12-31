@@ -1,0 +1,70 @@
+// =============================================================================
+// database/sqlite/native/date_modifier_grammar/modifier/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, date_modifier_grammar, modifier
+
+mount core.database.sqlite.native.date_modifier_grammar.modifier.{
+    DateUnit, UDays, UHours, UMinutes, USeconds, UMonths, UYears,
+    unit_name, is_variable_length,
+    DateModifier, MdReplaceDate, MdReplaceTime, MdStartOfMonth, MdStartOfYear,
+    MdStartOfDay, MdWeekday, MdLocalTime, MdUtc, MdUnixEpoch, MdJulianDay,
+    MdSubsec, modifier_kind, is_absolute, is_timezone, is_output_format,
+    valid_weekday,
+};
+
+@test
+fn test_date_units_and_modifiers_classification() {
+    assert_eq(unit_name(&UDays), "days");
+    assert_eq(unit_name(&UHours), "hours");
+    assert_eq(unit_name(&UMinutes), "minutes");
+    assert_eq(unit_name(&USeconds), "seconds");
+    assert_eq(unit_name(&UMonths), "months");
+    assert_eq(unit_name(&UYears), "years");
+
+    assert(!is_variable_length(&UDays));
+    assert(!is_variable_length(&UHours));
+    assert(!is_variable_length(&UMinutes));
+    assert(!is_variable_length(&USeconds));
+    assert(is_variable_length(&UMonths));
+    assert(is_variable_length(&UYears));
+
+    let rd = MdReplaceDate("2026-07-15".clone());
+    let rt = MdReplaceTime("12:30:00".clone());
+    let wd = MdWeekday(3_i64);
+    assert_eq(modifier_kind(&rd), "replace_date");
+    assert_eq(modifier_kind(&rt), "replace_time");
+    assert_eq(modifier_kind(&MdStartOfMonth), "start_of_month");
+    assert_eq(modifier_kind(&MdStartOfYear), "start_of_year");
+    assert_eq(modifier_kind(&MdStartOfDay), "start_of_day");
+    assert_eq(modifier_kind(&wd), "weekday");
+    assert_eq(modifier_kind(&MdLocalTime), "localtime");
+    assert_eq(modifier_kind(&MdUtc), "utc");
+    assert_eq(modifier_kind(&MdUnixEpoch), "unixepoch");
+    assert_eq(modifier_kind(&MdJulianDay), "julianday");
+    assert_eq(modifier_kind(&MdSubsec), "subsec");
+
+    assert(is_absolute(&rd));
+    assert(is_absolute(&rt));
+    assert(is_absolute(&MdStartOfMonth));
+    assert(is_absolute(&MdStartOfYear));
+    assert(is_absolute(&MdStartOfDay));
+    assert(is_absolute(&wd));
+    assert(!is_absolute(&MdUtc));
+
+    assert(is_timezone(&MdLocalTime));
+    assert(is_timezone(&MdUtc));
+    assert(!is_timezone(&MdUnixEpoch));
+
+    assert(is_output_format(&MdUnixEpoch));
+    assert(is_output_format(&MdJulianDay));
+    assert(is_output_format(&MdSubsec));
+    assert(!is_output_format(&MdLocalTime));
+
+    assert(valid_weekday(0_i64));
+    assert(valid_weekday(6_i64));
+    assert(!valid_weekday(-1_i64));
+    assert(!valid_weekday(7_i64));
+}

@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/expr_collation_carry/rule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_collation_carry, rule
+
+mount core.database.sqlite.native.expr_collation_carry.rule.{
+    ExprNodeKind, EkColumn, EkLiteral, EkBindParam, EkCast, EkBinaryOp,
+    EkConcat, EkFunctionCall, EkExplicitCollate,
+    kind_name, carries_column_collation, has_explicit_collate,
+    explicit_collation, carried, default_collation_name, effective_or_default,
+};
+
+@test
+fn test_expr_collation_carry_precedence_and_defaults() {
+    let col = EkColumn("NOCASE".clone());
+    let exp = EkExplicitCollate("RTRIM".clone());
+    let cst = EkCast("TEXT".clone());
+
+    assert_eq(kind_name(&col), "column");
+    assert_eq(kind_name(&EkLiteral), "literal");
+    assert_eq(kind_name(&EkBindParam), "bind");
+    assert_eq(kind_name(&cst), "cast");
+    assert_eq(kind_name(&EkBinaryOp), "binary_op");
+    assert_eq(kind_name(&EkConcat), "concat");
+    assert_eq(kind_name(&EkFunctionCall), "function");
+    assert_eq(kind_name(&exp), "explicit_collate");
+
+    assert(carries_column_collation(&col));
+    assert(!carries_column_collation(&exp));
+    assert(has_explicit_collate(&exp));
+    assert(!has_explicit_collate(&col));
+    assert_eq(explicit_collation(&exp), "RTRIM");
+    assert_eq(explicit_collation(&col), "");
+
+    let left = "NOCASE".clone();
+    let col_coll = "UNICODE".clone();
+    assert_eq(carried(&exp, &left, &col_coll), "RTRIM");
+    assert_eq(carried(&col, &left, &col_coll), "UNICODE");
+    assert_eq(carried(&EkLiteral, &left, &col_coll), "");
+    assert_eq(carried(&EkBindParam, &left, &col_coll), "");
+    assert_eq(carried(&EkConcat, &left, &col_coll), "NOCASE");
+    assert_eq(carried(&EkBinaryOp, &left, &col_coll), "NOCASE");
+
+    assert_eq(default_collation_name(), "BINARY");
+    let empty_c = "".clone();
+    assert_eq(effective_or_default(&empty_c), "BINARY");
+    assert_eq(effective_or_default(&left), "NOCASE");
+}

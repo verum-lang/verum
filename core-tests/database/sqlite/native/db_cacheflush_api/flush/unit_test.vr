@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/db_cacheflush_api/flush/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_cacheflush_api, flush
+
+mount core.database.sqlite.native.db_cacheflush_api.flush.{
+    CacheflushOutcome, OkFlushed, ErrBusyStmt, ErrIo, ErrCorrupt,
+    outcome_name, is_ok, pages_flushed, result_code,
+    pre_check, check_name, is_ready, touches_wal,
+};
+
+@test
+fn test_db_cacheflush_outcomes_codes_and_precheck() {
+    let ok = OkFlushed(42_i64);
+    assert_eq(outcome_name(&ok), "ok_flushed");
+    assert(is_ok(&ok));
+    assert_eq(pages_flushed(&ok), 42_i64);
+    assert_eq(result_code(&ok), 0);
+    assert(!touches_wal(&ok));
+
+    assert_eq(outcome_name(&ErrBusyStmt), "err_busy_stmt");
+    assert(!is_ok(&ErrBusyStmt));
+    assert_eq(pages_flushed(&ErrBusyStmt), 0_i64);
+    assert_eq(result_code(&ErrBusyStmt), 5);
+
+    assert_eq(outcome_name(&ErrIo), "err_io");
+    assert_eq(result_code(&ErrIo), 10);
+    assert_eq(outcome_name(&ErrCorrupt), "err_corrupt");
+    assert_eq(result_code(&ErrCorrupt), 11);
+
+    let ready = pre_check(0);
+    let busy = pre_check(2);
+    assert_eq(check_name(&ready), "ready");
+    assert(is_ready(&ready));
+    assert_eq(check_name(&busy), "busy_stmt");
+    assert(!is_ready(&busy));
+}

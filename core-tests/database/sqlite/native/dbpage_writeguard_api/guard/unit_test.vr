@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/dbpage_writeguard_api/guard/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbpage_writeguard_api, guard
+
+mount core.database.sqlite.native.dbpage_writeguard_api.guard.{
+    outcome_name, is_allowed, new_request, check, is_hard_error,
+    well_known_outcome_count,
+};
+
+@test
+fn test_dbpage_writeguard_allow_and_all_denial_paths() {
+    assert_eq(well_known_outcome_count(), 7);
+
+    let ok_req = new_request(2_i64, 4096, 4096, true, false, 10_i64, false, true);
+    let ok = check(&ok_req);
+    assert_eq(outcome_name(&ok), "allow");
+    assert(is_allowed(&ok));
+    assert(!is_hard_error(&ok));
+
+    let no_txn = check(&new_request(2_i64, 4096, 4096, false, false, 10_i64, false, false));
+    assert_eq(outcome_name(&no_txn), "deny_no_txn");
+    assert(!is_allowed(&no_txn));
+    assert(is_hard_error(&no_txn));
+
+    let ro = check(&new_request(2_i64, 4096, 4096, true, true, 10_i64, false, false));
+    assert_eq(outcome_name(&ro), "deny_schema_readonly");
+    assert(is_hard_error(&ro));
+
+    let jrn = check(&new_request(2_i64, 4096, 4096, true, false, 10_i64, true, false));
+    assert_eq(outcome_name(&jrn), "deny_journal_page");
+
+    let oob_lo = check(&new_request(0_i64, 4096, 4096, true, false, 10_i64, false, false));
+    assert_eq(outcome_name(&oob_lo), "deny_pgno_out_of_range");
+    let oob_hi = check(&new_request(11_i64, 4096, 4096, true, false, 10_i64, false, false));
+    assert_eq(outcome_name(&oob_hi), "deny_pgno_out_of_range");
+
+    let sz = check(&new_request(2_i64, 4096, 1024, true, false, 10_i64, false, false));
+    assert_eq(outcome_name(&sz), "deny_buffer_size_mismatch");
+
+    let def1 = check(&new_request(1_i64, 4096, 4096, true, false, 10_i64, false, true));
+    assert_eq(outcome_name(&def1), "deny_defensive_page1");
+    let p1_ok = check(&new_request(1_i64, 4096, 4096, true, false, 10_i64, false, false));
+    assert(is_allowed(&p1_ok));
+}

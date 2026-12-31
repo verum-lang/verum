@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/data_version_pragma/reading/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, data_version_pragma, reading
+
+mount core.database.sqlite.native.data_version_pragma.reading.{
+    from_pragma_value, to_pragma_value, detect, status_name, is_unchanged,
+    delta, empty_reading, has_been_committed,
+};
+
+@test
+fn test_data_version_readings_detection_and_deltas() {
+    let z = empty_reading();
+    assert_eq(to_pragma_value(&z), 0_i64);
+    assert(!has_been_committed(&z));
+
+    let clamped = from_pragma_value(-7_i64);
+    assert_eq(to_pragma_value(&clamped), 0_i64);
+
+    let r1 = from_pragma_value(3_i64);
+    let r2 = from_pragma_value(8_i64);
+    assert_eq(to_pragma_value(&r1), 3_i64);
+    assert(has_been_committed(&r1));
+
+    let same = detect(&r1, &r1);
+    assert_eq(status_name(&same), "unchanged");
+    assert(is_unchanged(&same));
+    assert_eq(delta(&r1, &r1), 0_i64);
+
+    let adv = detect(&r1, &r2);
+    assert_eq(status_name(&adv), "modified");
+    assert(!is_unchanged(&adv));
+    assert_eq(delta(&r1, &r2), 5_i64);
+
+    let back = detect(&r2, &r1);
+    assert_eq(status_name(&back), "rolled_back");
+    assert(!is_unchanged(&back));
+    assert_eq(delta(&r2, &r1), 0_i64);
+}

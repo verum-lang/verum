@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/db_release_memory_per_conn_api/release/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, db_release_memory_per_conn_api, release
+
+mount core.database.sqlite.native.db_release_memory_per_conn_api.release.{
+    Subsystem, SsPageCache, SsSchemaCache, SsStmtCache, SsLookaside,
+    subsystem_name, well_known_subsystem_count, empty_stat, empty_report,
+    record, total_bytes_released, always_returns_ok, classify,
+    effectiveness_name,
+};
+
+@test
+fn test_db_release_memory_subsystems_reports_and_effectiveness() {
+    assert_eq(well_known_subsystem_count(), 4);
+    assert_eq(always_returns_ok(), 0);
+
+    assert_eq(subsystem_name(&SsPageCache), "page_cache");
+    assert_eq(subsystem_name(&SsSchemaCache), "schema_cache");
+    assert_eq(subsystem_name(&SsStmtCache), "stmt_cache");
+    assert_eq(subsystem_name(&SsLookaside), "lookaside");
+
+    let _st = empty_stat(SsPageCache);
+
+    let r0 = empty_report();
+    assert_eq(total_bytes_released(&r0), 0_i64);
+    assert_eq(effectiveness_name(&classify(&r0)), "no_op");
+
+    // Negative bytes clamped to 0.
+    let r_neg = record(r0, &SsPageCache, -100_i64);
+    assert_eq(total_bytes_released(&r_neg), 0_i64);
+
+    let r_minor = record(r_neg, &SsSchemaCache, 1024_i64);
+    assert_eq(total_bytes_released(&r_minor), 1024_i64);
+    assert_eq(effectiveness_name(&classify(&r_minor)), "minor");
+
+    let r_notable = record(r_minor, &SsStmtCache, 8192_i64);
+    assert_eq(total_bytes_released(&r_notable), 9216_i64);
+    assert_eq(effectiveness_name(&classify(&r_notable)), "notable");
+
+    let r_big = record(r_notable, &SsLookaside, 2_000_000_i64);
+    assert_eq(total_bytes_released(&r_big), 2_009_216_i64);
+    assert_eq(effectiveness_name(&classify(&r_big)), "substantial");
+}

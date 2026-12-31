@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/expr_affinity_resolver/node/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_affinity_resolver, node
+
+mount core.database.sqlite.native.affinity_matrix_api.affinity.{
+    MatrixAffinity, AfInteger, AfText, AfBlob, AfReal, AfNumeric,
+};
+mount core.database.sqlite.native.expr_affinity_resolver.node.{
+    ExprNode, EnColumn, EnCast, EnLiteralInt, EnLiteralText, EnArith,
+    EnConcat, EnFunction, resolve, comparison_result_affinity,
+    affinity_of_column_expr,
+};
+
+fn affinity_label(a: &MatrixAffinity) -> Text {
+    match a {
+        AfInteger => "INTEGER".clone(),
+        AfText    => "TEXT".clone(),
+        AfBlob    => "BLOB".clone(),
+        AfReal    => "REAL".clone(),
+        AfNumeric => "NUMERIC".clone(),
+    }
+}
+
+@test
+fn test_expr_affinity_resolution_and_comparison_coercion() {
+    let col = EnColumn(AfInteger);
+    assert_eq(affinity_label(&resolve(&col)), "INTEGER");
+    assert_eq(affinity_label(&affinity_of_column_expr(AfReal)), "REAL");
+
+    let cast_txt = EnCast("VARCHAR(32)".clone());
+    let cast_int = EnCast("BIGINT".clone());
+    let cast_real = EnCast("DOUBLE".clone());
+    assert_eq(affinity_label(&resolve(&cast_txt)), "TEXT");
+    assert_eq(affinity_label(&resolve(&cast_int)), "INTEGER");
+    assert_eq(affinity_label(&resolve(&cast_real)), "REAL");
+
+    // Literals and compound expressions have no affinity (BLOB).
+    assert_eq(affinity_label(&resolve(&EnLiteralInt)), "BLOB");
+    assert_eq(affinity_label(&resolve(&EnLiteralText)), "BLOB");
+    assert_eq(affinity_label(&resolve(&EnArith)), "BLOB");
+    assert_eq(affinity_label(&resolve(&EnConcat)), "BLOB");
+    assert_eq(affinity_label(&resolve(&EnFunction)), "BLOB");
+
+    // Numeric wins over TEXT/BLOB; left wins when both numeric or both non-numeric.
+    assert_eq(affinity_label(&comparison_result_affinity(&AfInteger, &AfText)), "INTEGER");
+    assert_eq(affinity_label(&comparison_result_affinity(&AfBlob, &AfReal)), "REAL");
+    assert_eq(affinity_label(&comparison_result_affinity(&AfNumeric, &AfInteger)), "NUMERIC");
+    assert_eq(affinity_label(&comparison_result_affinity(&AfText, &AfBlob)), "TEXT");
+}

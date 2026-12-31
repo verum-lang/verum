@@ -1,0 +1,61 @@
+// =============================================================================
+// database/sqlite/native/dbstatus_op_codes/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, dbstatus_op_codes, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.dbstatus_op_codes.op.{
+    DbStatusOp, DsLookasideUsed, DsCacheUsed, DsSchemaUsed, DsStmtUsed,
+    DsLookasideHit, DsLookasideMissSize, DsLookasideMissFull,
+    DsCacheHit, DsCacheMiss, DsCacheWrite, DsDeferredFkChks,
+    DsCacheUsedShared, DsCacheSpill,
+    op_code, from_code, op_name, is_lookaside_counter, is_cache_counter,
+    well_known_count,
+};
+
+@test
+fn test_dbstatus_op_codes_roundtrip_and_categories() {
+    assert_eq(well_known_count(), 13);
+
+    assert_eq(op_code(&DsLookasideUsed), 0);
+    assert_eq(op_code(&DsCacheUsed), 1);
+    assert_eq(op_code(&DsSchemaUsed), 2);
+    assert_eq(op_code(&DsStmtUsed), 3);
+    assert_eq(op_code(&DsLookasideHit), 4);
+    assert_eq(op_code(&DsLookasideMissSize), 5);
+    assert_eq(op_code(&DsLookasideMissFull), 6);
+    assert_eq(op_code(&DsCacheHit), 7);
+    assert_eq(op_code(&DsCacheMiss), 8);
+    assert_eq(op_code(&DsCacheWrite), 9);
+    assert_eq(op_code(&DsDeferredFkChks), 10);
+    assert_eq(op_code(&DsCacheUsedShared), 11);
+    assert_eq(op_code(&DsCacheSpill), 12);
+
+    assert_eq(op_name(&DsLookasideUsed), "LOOKASIDE_USED");
+    assert_eq(op_name(&DsDeferredFkChks), "DEFERRED_FKS");
+    assert_eq(op_name(&DsCacheSpill), "CACHE_SPILL");
+
+    assert(is_lookaside_counter(&DsLookasideUsed));
+    assert(is_lookaside_counter(&DsLookasideMissFull));
+    assert(!is_lookaside_counter(&DsCacheHit));
+
+    assert(is_cache_counter(&DsCacheUsed));
+    assert(is_cache_counter(&DsCacheUsedShared));
+    assert(is_cache_counter(&DsCacheSpill));
+    assert(!is_cache_counter(&DsStmtUsed));
+    assert(!is_cache_counter(&DsDeferredFkChks));
+
+    let mut c = 0;
+    while c < 13 {
+        match from_code(c) {
+            Maybe.Some(op) => assert_eq(op_code(&op), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(-1) is Maybe.None);
+    assert(from_code(13) is Maybe.None);
+}
