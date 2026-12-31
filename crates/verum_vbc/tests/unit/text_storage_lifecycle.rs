@@ -231,6 +231,184 @@ fn assert_storage(vm: &Interpreter, owner: Value, expected: &[u8], capacity: usi
 }
 
 #[test]
+fn direct_concat_preserves_bytes_and_owns_its_result() {
+    for (left, right) in [
+        ("", ""),
+        ("é", "🚀"),
+        ("é!", "🚀"),
+        ("a\0", "b\0"),
+        ("a longer line", ""),
+        ("", "a longer line"),
+        ("prefix 🦀", " suffix"),
+    ] {
+        let mut vm = vm();
+        let mut input = |s: &str| Value::from_small_string(s)
+            .unwrap_or_else(|| owned(&mut vm, s.as_bytes(), s.len() + 4));
+        let a = input(left);
+        let b = input(right);
+        let before = vm.state.heap.stats().total_allocs;
+        let out = concat_direct(&mut vm.state, a, b).unwrap().unwrap();
+        let expected = format!("{left}{right}");
+        let small = Value::from_small_string(&expected);
+        assert_eq!(out.is_small_string(), small.is_some());
+        assert_eq!(vm.state.heap.stats().total_allocs - before, if small.is_some() { 0 } else { 1 });
+        for src in [a, b] {
+            if !src.is_small_string() {
+                TextStorage::checked(&vm.state, src).unwrap().destroy(&mut vm.state).unwrap();
+            }
+        }
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), expected.as_bytes());
+        if !out.is_small_string() {
+            let storage = TextStorage::checked(&vm.state, out).unwrap();
+            assert_eq!(storage.capacity, 0);
+            storage.destroy(&mut vm.state).unwrap();
+        }
+        assert!(vm.state.cbgr_bridge_extents.is_empty());
+        assert_eq!(vm.state.heap.object_count(), 0);
+    }
+}
+
+#[test]
+fn direct_concat_allows_overlapping_reads_and_preserves_formatter_boundaries() {
+    let mut vm = vm();
+    let text = Value::from_ptr(vm.state.heap.alloc_text(b"repeated").unwrap().as_ptr());
+    let result = concat_direct(&mut vm.state, text, text).unwrap().unwrap();
+    assert_ne!(result.to_bits(), text.to_bits());
+    TextStorage::checked(&vm.state, text).unwrap().destroy(&mut vm.state).unwrap();
+    assert_eq!(CheckedTextBytes::resolve(&vm.state, result).unwrap().as_slice(), b"repeatedrepeated");
+    let left = owned(&mut vm, &[0xc3], 1);
+    let right = owned(&mut vm, &[0xa9], 1);
+    let before = vm.state.heap.stats().total_allocs;
+    // Concatenating the raw fragments would incorrectly turn two malformed
+    // inputs into a single printable character.
+    assert!(concat_direct(&mut vm.state, left, right).unwrap().is_none());
+    assert!(concat_direct(&mut vm.state, result, Value::from_bool(true)).unwrap().is_none());
+    let storage = TextStorage::checked(&vm.state, left).unwrap();
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(
+        &mut vm.state, storage.data as i64,
+    ).is_some());
+    assert!(concat_direct(&mut vm.state, result, left).is_err());
+    assert!(concat_direct(&mut vm.state, left, result).is_err());
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    for src in [left, right, result] {
+        TextStorage::checked(&vm.state, src).unwrap().destroy(&mut vm.state).unwrap();
+    }
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
+
+fn concat_vm() -> (Interpreter, crate::FunctionId) {
+    use crate::{FunctionDescriptor, FunctionId, Instruction, Reg, bytecode::encode_instruction};
+
+    let mut module = VbcModule::new("concat_fallback".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("join"));
+    entry.id = FunctionId(0);
+    entry.register_count = 2;
+    encode_instruction(
+        &Instruction::Concat { dst: Reg(0), a: Reg(0), b: Reg(1) },
+        &mut module.bytecode,
+    );
+    encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut module.bytecode);
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+    (Interpreter::new(module.into()), id)
+}
+
+#[test]
+fn concat_wire_formats_fallback_operands_independently_before_overwriting_input() {
+    let (mut vm, id) = concat_vm();
+    let a = owned(&mut vm, &[0xc3], 1);
+    let b = owned(&mut vm, &[0xa9], 1);
+    let flag = Value::from_bool(true);
+    for (args, expected) in [
+        ([a, b], "<invalid string><invalid string>"),
+        ([flag, b], "true<invalid string>"),
+        ([flag, Value::from_small_string("é").unwrap()], "trueé"),
+        ([Value::from_i64(-7), flag], "-7true"),
+    ] {
+        let out = vm.execute_function_with_args(id, &args).unwrap();
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), expected.as_bytes());
+        assert_eq!(out.is_small_string(), Value::from_small_string(expected).is_some());
+        if !out.is_small_string() {
+            TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+        }
+    }
+    for src in [a, b] {
+        TextStorage::checked(&vm.state, src).unwrap().destroy(&mut vm.state).unwrap();
+    }
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
+
+#[test]
+fn concat_wire_checks_direct_text_even_when_the_other_operand_needs_display() {
+    use crate::Reg;
+    use super::super::ffi_extended::cbgr_user_invalidate;
+
+    for peer in [Value::from_bool(true), Value::from_small_string("suffix").unwrap()] {
+        for reverse in [false, true] {
+            for revoke_buffer in [false, true] {
+                let (mut vm, id) = concat_vm();
+                // Even the empty descriptor can own a one-byte allocation.
+                let bytes = if revoke_buffer { b"".as_slice() } else { b"blocked" };
+                let source = owned(&mut vm, bytes, bytes.len());
+                let storage = TextStorage::checked(&vm.state, source).unwrap();
+                let saved = storage.object.header().capabilities;
+                if revoke_buffer {
+                    assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+                } else {
+                    // SAFETY: temporarily restrict this fixture's own live descriptor.
+                    unsafe { (*storage.object.as_ptr()).capabilities = Capabilities::WRITE };
+                }
+                let args = if reverse { [peer, source] } else { [source, peer] };
+                let before = vm.state.heap.stats().total_allocs;
+                let error = vm.execute_function_with_args(id, &args).unwrap_err();
+                if revoke_buffer {
+                    assert!(matches!(error, InterpreterError::CbgrViolation { .. }));
+                } else {
+                    assert!(matches!(error, InterpreterError::CapabilityDenied { .. }));
+                    // SAFETY: restore the rights on the same retained descriptor.
+                    unsafe { (*storage.object.as_ptr()).capabilities = saved };
+                }
+                assert_eq!(vm.state.get_reg(Reg(0)).to_bits(), args[0].to_bits());
+                assert_eq!(vm.state.get_reg(Reg(1)).to_bits(), args[1].to_bits());
+                assert_eq!(vm.state.heap.stats().total_allocs, before);
+                storage.destroy(&mut vm.state).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn concat_wire_preserves_interior_slot_display_and_empty_text_encodings() {
+    let (mut vm, id) = concat_vm();
+    let text = owned(&mut vm, b"x\0y", 8);
+    let empty = Value::from_ptr(vm.state.heap.alloc_text(b"").unwrap().as_ptr());
+    let zero = Value::from_i64(0);
+    let absent = adopt_owned(&mut vm.state, zero, zero, zero).unwrap();
+    let owner = vm.state.heap.alloc_array(TypeId::TUPLE, 1).unwrap();
+    let slot = owner.data_ptr().cast::<Value>();
+    // SAFETY: initialize the single Value slot in the live tuple allocation.
+    unsafe { slot.write(text) };
+    vm.state.cbgr_mutable_ptrs.insert(slot.addr());
+    let reference = Value::from_ptr(slot);
+    assert!(concat_direct(&mut vm.state, reference, empty).unwrap().is_none());
+    for args in [[text, empty], [absent, text], [reference, absent], [empty, reference]] {
+        let out = vm.execute_function_with_args(id, &args).unwrap();
+        assert!(!out.is_small_string());
+        assert_ne!(out.to_bits(), text.to_bits());
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), b"x\0y");
+        TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+    }
+    vm.state.cbgr_mutable_ptrs.remove(&slot.addr());
+    // SAFETY: the tuple owns only the slot, its borrowed Text stays live.
+    unsafe { vm.state.heap.free(owner) };
+    for source in [text, absent, empty] {
+        TextStorage::checked(&vm.state, source).unwrap().destroy(&mut vm.state).unwrap();
+    }
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
+
+#[test]
 fn reserved_append_never_materializes_the_source_or_replaces_the_owner() {
     let mut vm = vm();
     for text in ["", "\n", "é", "abc", "🚀", "abcde", "ééé", "ééé!", "a\0b\0"] {

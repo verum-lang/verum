@@ -1627,8 +1627,20 @@ impl Heap {
     /// `TypeId(0x0001)` `[len:u64][bytes…]` allocation.
     #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_text(&mut self, bytes: &[u8]) -> InterpreterResult<Object> {
-        let len = bytes.len();
-        let obj = self.alloc(TypeId::TEXT, TEXT_RECORD_SIZE + len)?;
+        self.alloc_text_pair(bytes, &[])
+    }
+
+    /// Initialize a single independent Text directly from borrowed inputs.
+    /// The two ranges may overlap each other, including an exact self-concat.
+    #[inline]
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(super) fn alloc_text_pair(&mut self, a: &[u8], b: &[u8]) -> InterpreterResult<Object> {
+        let size = TEXT_RECORD_SIZE.checked_add(a.len()).and_then(|n| n.checked_add(b.len()))
+            .ok_or(InterpreterError::AllocationTooLarge {
+                requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE,
+            })?;
+        let obj = self.alloc(TypeId::TEXT, size)?;
+        let len = size - TEXT_RECORD_SIZE;
         let base = obj.as_ptr() as *mut u8;
         // SAFETY: the object was just allocated with `24 + len` payload
         // bytes: three 8-byte record slots followed by `len` bytes of
@@ -1646,7 +1658,8 @@ impl Heap {
             *slots = ptr_v;
             *slots.add(1) = Value::from_i64(len as i64);
             *slots.add(2) = Value::from_i64(0); // cap == 0: immutable/static marker
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), bytes_dst, len);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), bytes_dst, a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), bytes_dst.add(a.len()), b.len());
         }
         Ok(obj)
     }

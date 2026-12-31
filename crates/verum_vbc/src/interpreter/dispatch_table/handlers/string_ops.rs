@@ -62,13 +62,16 @@ pub(in super::super) fn handle_concat(
     let a_value = state.get_reg(a_reg);
     let b_value = state.get_reg(b_reg);
 
-    // Convert both to strings
-    let a_str = format_value_for_print(state, a_value);
-    let b_str = format_value_for_print(state, b_value);
-
-    let result = format!("{}{}", a_str, b_str);
-
-    store_string_result(state, dst, &result)
+    let result = match super::text_storage::concat_direct(state, a_value, b_value)? {
+        Some(value) => value,
+        None => {
+            let a = format_value_for_print(state, a_value);
+            let b = format_value_for_print(state, b_value);
+            super::text_storage::concat_strings(state, &a, &b)?
+        }
+    };
+    state.set_reg(dst, result);
+    Ok(DispatchResult::Continue)
 }
 
 /// CharToStr (0xCB) - Convert Char to string.

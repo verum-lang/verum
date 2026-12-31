@@ -231,6 +231,72 @@ impl CheckedTextBytes {
     }
 }
 
+/// Concat normally formats arbitrary operands. Only direct Text values
+/// render as their UTF-8 bytes without any reference or display semantics.
+/// Keep the ordinary formatter for other carriers and invalid UTF-8.
+pub(super) fn concat_direct(
+    state: &mut InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<Value>> {
+    let direct = |v: Value| -> InterpreterResult<Maybe<CheckedTextBytes>> {
+        if v.is_small_string() {
+            return Ok(Some(CheckedTextBytes::Small(v.as_small_string())));
+        }
+        if !v.is_regular_ptr() {
+            return Ok(None);
+        }
+        let ptr = v.as_ptr::<u8>();
+        if state.cbgr_mutable_ptrs.contains(&ptr.addr()) {
+            return Ok(None);
+        }
+        let Some(object) = state.heap.get_object(ptr.wrapping_add(heap::OBJECT_HEADER_SIZE)) else {
+            return Ok(None);
+        };
+        if object.type_id() != TypeId::TEXT {
+            return Ok(None);
+        }
+        if !object.header().flags.intersects(heap::ObjectFlags::TEXT_STORAGE) {
+            // Legacy raw records have display semantics but no storage receipt.
+            super::byte_span::require(object.header().capabilities, Capabilities::READ)?;
+            return Ok(None);
+        }
+        CheckedTextBytes::resolve(state, v).map(Some)
+    };
+    // Check each direct Text even if its peer requires the ordinary formatter.
+    // That formatter alone cannot establish the backing's permission to read.
+    let (Some(a), Some(b)) = (direct(left)?, direct(right)?) else {
+        return Ok(None);
+    };
+    // Validate separately. Two malformed inputs can form valid UTF-8 together.
+    let (Ok(a), Ok(b)) = (std::str::from_utf8(a.as_slice()), std::str::from_utf8(b.as_slice())) else {
+        return Ok(None);
+    };
+    concat_strings(state, a, b).map(Some)
+}
+
+/// Use the same canonical result for direct Text and formatted operands.
+pub(super) fn concat_strings(
+    state: &mut InterpreterState,
+    left: &str,
+    right: &str,
+) -> InterpreterResult<Value> {
+    let (a, b) = (left.as_bytes(), right.as_bytes());
+    if let Some(len) = a.len().checked_add(b.len()).filter(|&n| n <= 6) {
+        let mut bytes = [0u8; 6];
+        bytes[..a.len()].copy_from_slice(a);
+        bytes[a.len()..len].copy_from_slice(b);
+        if let Some(small) = std::str::from_utf8(&bytes[..len]).ok().and_then(Value::from_small_string) {
+            return Ok(small);
+        }
+    }
+    // Allocation cannot move either source. A fresh result remains necessary
+    // even with an empty suffix since the caller may drop the inputs next.
+    let obj = state.heap.alloc_text_pair(a, b)?;
+    state.record_allocation();
+    Ok(Value::from_ptr(obj.as_ptr()))
+}
+
 /// Materialize an independent owned Text from `[start .. end)` of a checked
 /// source view. Uses inline `SmallString` (zero heap allocation) for up to 6
 /// non-NUL UTF-8 bytes, and a single inline heap Text record otherwise.
