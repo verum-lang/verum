@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/pragma_analysis_limit_api/limit/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_analysis_limit_api, limit
+
+mount core.database.sqlite.native.pragma_analysis_limit_api.limit.{
+    no_limit, capped, is_no_limit, has_cap, recommended_default,
+    is_reasonable, should_continue, samples_remaining,
+};
+
+@test
+fn test_pragma_analysis_limit_caps_and_remaining() {
+    assert_eq(recommended_default(), 1000_i64);
+
+    let unl = no_limit();
+    assert(is_no_limit(&unl));
+    assert(!has_cap(&unl));
+    assert(is_reasonable(&unl));
+    assert(should_continue(&unl, 999_999_i64));
+    assert_eq(samples_remaining(&unl, 50_i64), -1_i64);
+
+    // Negative clamps to 0 (unlimited).
+    let neg = capped(-5_i64);
+    assert(is_no_limit(&neg));
+
+    let deg = capped(1_i64);
+    assert(has_cap(&deg));
+    assert(!is_reasonable(&deg));
+
+    let lim = capped(100_i64);
+    assert(is_reasonable(&lim));
+    assert(should_continue(&lim, 99_i64));
+    assert(!should_continue(&lim, 100_i64));
+    assert_eq(samples_remaining(&lim, 40_i64), 60_i64);
+    assert_eq(samples_remaining(&lim, 150_i64), 0_i64);
+}

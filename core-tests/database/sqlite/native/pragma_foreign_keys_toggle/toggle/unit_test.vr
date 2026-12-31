@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/pragma_foreign_keys_toggle/toggle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_foreign_keys_toggle, toggle
+
+mount core.database.sqlite.native.pragma_foreign_keys_toggle.toggle.{
+    disabled_default, enabled_state, request, on_transaction_end,
+    is_enforced, is_flipping, report_value, state_name,
+};
+
+@test
+fn test_pragma_foreign_keys_toggle_deferred_txn_flip() {
+    let s0 = disabled_default();
+    assert(!is_enforced(&s0));
+    assert(!is_flipping(&s0));
+    assert(!report_value(&s0));
+    assert_eq(state_name(&s0), "off");
+
+    let s_en = enabled_state();
+    assert(is_enforced(&s_en));
+    assert_eq(state_name(&s_en), "on");
+
+    // Outside a transaction: takes effect immediately.
+    let s1 = request(s0, true, false);
+    assert(is_enforced(&s1));
+    assert(!is_flipping(&s1));
+    assert(report_value(&s1));
+
+    // Inside a transaction: desired changes, effective waits for txn end.
+    let s2 = request(s1, false, true);
+    assert(is_enforced(&s2));
+    assert(is_flipping(&s2));
+    assert(!report_value(&s2));
+
+    let s3 = on_transaction_end(s2);
+    assert(!is_enforced(&s3));
+    assert(!is_flipping(&s3));
+    assert_eq(state_name(&s3), "off");
+}

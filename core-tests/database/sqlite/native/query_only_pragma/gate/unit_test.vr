@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/query_only_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, query_only_pragma, gate
+
+mount core.database.sqlite.native.query_only_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    forbids_writes, check_write, check_name, allows, readonly_code,
+};
+
+@test
+fn test_query_only_pragma_modes_and_write_checks() {
+    assert_eq(readonly_code(), 8);
+
+    let def = default_mode();
+    assert_eq(mode_name(&def), "off");
+    assert_eq(to_pragma_value(&def), 0);
+    assert(!forbids_writes(&def));
+    let c_off = check_write(&def);
+    assert_eq(check_name(&c_off), "allow");
+    assert(allows(&c_off));
+
+    let on = from_pragma_value(1);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+    assert(forbids_writes(&on));
+    let c_on = check_write(&on);
+    assert_eq(check_name(&c_on), "readonly_error");
+    assert(!allows(&c_on));
+
+    assert(!forbids_writes(&from_pragma_value(0)));
+}

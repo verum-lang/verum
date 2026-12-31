@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/random_vtab_api/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, random_vtab_api, fn_
+
+mount core.database.sqlite.native.random_vtab_api.fn_.{
+    RandomFn, RfInt, RfBlob, fn_name, arity, returns_int, returns_blob,
+    is_deterministic, max_blob_length, clamp_blob_length, is_within_blob_range,
+};
+
+@test
+fn test_random_vtab_functions_and_blob_length_clamping() {
+    assert_eq(fn_name(&RfInt), "random");
+    assert_eq(fn_name(&RfBlob), "randomblob");
+    assert_eq(arity(&RfInt), 0);
+    assert_eq(arity(&RfBlob), 1);
+    assert(returns_int(&RfInt));
+    assert(!returns_int(&RfBlob));
+    assert(returns_blob(&RfBlob));
+    assert(!returns_blob(&RfInt));
+    assert(!is_deterministic(&RfInt));
+    assert(!is_deterministic(&RfBlob));
+
+    let mx = max_blob_length();
+    assert_eq(mx, 1_000_000_000_i64);
+    assert_eq(clamp_blob_length(0_i64), 1_i64);
+    assert_eq(clamp_blob_length(-50_i64), 1_i64);
+    assert_eq(clamp_blob_length(64_i64), 64_i64);
+    assert_eq(clamp_blob_length(mx + 100_i64), mx);
+
+    assert(!is_within_blob_range(0_i64));
+    assert(is_within_blob_range(1_i64));
+    assert(is_within_blob_range(mx));
+    assert(!is_within_blob_range(mx + 1_i64));
+}

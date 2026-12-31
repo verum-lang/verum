@@ -1,0 +1,52 @@
+// =============================================================================
+// database/sqlite/native/readonly_db_detect/reason/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, readonly_db_detect, reason
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.readonly_db_detect.reason.{
+    base_code, ReadonlyReason, RrBase, RrRecovery, RrCantLock, RrRollback,
+    RrDbMoved, RrCantInit, RrDirectory, sub_code, extended_code,
+    from_extended, reason_name, is_transient, is_corruption_hint,
+    well_known_count,
+};
+
+@test
+fn test_readonly_db_detect_extended_codes_and_flags() {
+    assert_eq(base_code(), 8);
+    assert_eq(well_known_count(), 7);
+
+    assert_eq(sub_code(&RrBase), 0);
+    assert_eq(extended_code(&RrBase), 8);
+    assert_eq(extended_code(&RrRecovery), 8 | 256);
+    assert_eq(extended_code(&RrCantLock), 8 | 512);
+    assert_eq(extended_code(&RrRollback), 8 | 768);
+    assert_eq(extended_code(&RrDbMoved), 8 | 1024);
+    assert_eq(extended_code(&RrCantInit), 8 | 1280);
+    assert_eq(extended_code(&RrDirectory), 8 | 1536);
+
+    assert_eq(reason_name(&RrBase), "READONLY");
+    assert_eq(reason_name(&RrRecovery), "READONLY_RECOVERY");
+    assert_eq(reason_name(&RrDirectory), "READONLY_DIRECTORY");
+
+    assert(is_transient(&RrCantLock));
+    assert(is_transient(&RrRecovery));
+    assert(!is_transient(&RrDirectory));
+    assert(is_corruption_hint(&RrRollback));
+    assert(!is_corruption_hint(&RrDbMoved));
+
+    let mut sub = 0;
+    while sub < 7 {
+        let code = 8 | (sub * 256);
+        match from_extended(code) {
+            Maybe.Some(r) => assert_eq(extended_code(&r), code),
+            Maybe.None => assert(false),
+        }
+        sub = sub + 1;
+    }
+    assert(from_extended(5) is Maybe.None);
+    assert(from_extended(8 | (7 * 256)) is Maybe.None);
+}

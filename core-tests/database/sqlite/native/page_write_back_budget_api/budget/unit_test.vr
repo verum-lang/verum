@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/page_write_back_budget_api/budget/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, page_write_back_budget_api, budget
+
+mount core.database.sqlite.native.page_write_back_budget_api.budget.{
+    new, tick, try_write, available_tokens, pages_written, utilisation,
+    is_saturated, is_empty,
+};
+
+@test
+fn test_page_write_back_token_bucket_budget() {
+    let b0 = new(4, 10);
+    assert_eq(available_tokens(&b0), 10);
+    assert_eq(pages_written(&b0), 0_i64);
+    assert(is_saturated(&b0));
+    assert(!is_empty(&b0));
+    assert_eq(utilisation(&b0), 0.0);
+
+    let (b1, ok1) = try_write(b0, 10);
+    assert(ok1);
+    assert(is_empty(&b1));
+    assert_eq(pages_written(&b1), 10_i64);
+
+    let (b2, fail_over) = try_write(b1, 1);
+    assert(!fail_over);
+    assert_eq(pages_written(&b2), 10_i64);
+
+    // Tick replenishes 4 tokens (capped at capacity 10).
+    let b3 = tick(b2);
+    assert_eq(available_tokens(&b3), 4);
+    assert(!is_saturated(&b3));
+    let b4 = tick(tick(b3));
+    assert_eq(available_tokens(&b4), 10);
+    assert(is_saturated(&b4));
+    assert(utilisation(&b4) > 0.0);
+}

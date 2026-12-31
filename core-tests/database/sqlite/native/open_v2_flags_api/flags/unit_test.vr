@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/open_v2_flags_api/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, open_v2_flags_api, flags
+
+mount core.database.sqlite.native.open_v2_flags_api.flags.{
+    f_readonly, f_readwrite, f_create, f_uri, f_memory, f_nomutex, f_fullmutex,
+    f_sharedcache, f_privatecache, f_nofollow, f_exrescode,
+    well_known_bit_count, well_known_mask, is_set, set, clear, is_known_only,
+    access_for, access_name, mutex_for, mutex_name, cache_for, cache_name,
+    bit_name,
+};
+
+@test
+fn test_open_v2_flags_access_mutex_and_cache_modes() {
+    assert_eq(well_known_bit_count(), 11);
+    assert(is_known_only(well_known_mask()));
+    assert(!is_known_only(set(well_known_mask(), 0x80000000_i64)));
+
+    let rwc = set(f_readwrite(), f_create());
+    assert(is_set(rwc, f_create()));
+    assert(!is_set(clear(rwc, f_create()), f_create()));
+
+    assert_eq(access_name(&access_for(f_readonly())), "readonly");
+    assert_eq(access_name(&access_for(f_readwrite())), "readwrite");
+    assert_eq(access_name(&access_for(rwc)), "readwrite_create");
+    assert_eq(access_name(&access_for(set(f_readonly(), f_readwrite()))), "invalid");
+    assert_eq(access_name(&access_for(0_i64)), "invalid");
+
+    assert_eq(mutex_name(&mutex_for(0_i64)), "default");
+    assert_eq(mutex_name(&mutex_for(f_nomutex())), "none");
+    assert_eq(mutex_name(&mutex_for(f_fullmutex())), "full");
+    assert_eq(mutex_name(&mutex_for(set(f_nomutex(), f_fullmutex()))), "conflict");
+
+    assert_eq(cache_name(&cache_for(0_i64)), "default");
+    assert_eq(cache_name(&cache_for(f_sharedcache())), "shared");
+    assert_eq(cache_name(&cache_for(f_privatecache())), "private");
+    assert_eq(cache_name(&cache_for(set(f_sharedcache(), f_privatecache()))), "conflict");
+
+    assert_eq(bit_name(f_uri()), "URI");
+    assert_eq(bit_name(f_memory()), "MEMORY");
+    assert_eq(bit_name(f_nofollow()), "NOFOLLOW");
+    assert_eq(bit_name(f_exrescode()), "EXRESCODE");
+    assert_eq(bit_name(0x1234_i64), "UNKNOWN");
+}

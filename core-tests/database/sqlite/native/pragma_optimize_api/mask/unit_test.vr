@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/pragma_optimize_api/mask/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_optimize_api, mask
+
+mount core.database.sqlite.native.pragma_optimize_api.mask.{
+    f_debug, f_analyze_needed, f_record_usage, f_check_every,
+    f_integrity_after, default_mask, is_set, set, clear,
+    should_debug, should_analyze_stale, should_record_usage,
+    should_check_all, should_run_integrity, is_known_only,
+    well_known_bit_count,
+};
+
+@test
+fn test_pragma_optimize_mask_bits_and_defaults() {
+    assert_eq(well_known_bit_count(), 5);
+
+    let def = default_mask();
+    assert(is_known_only(def));
+    assert(!should_debug(def));
+    assert(should_analyze_stale(def));
+    assert(should_record_usage(def));
+    assert(!should_check_all(def));
+    assert(!should_run_integrity(def));
+
+    let full = set(set(set(def, f_debug()), f_check_every()), f_integrity_after());
+    assert(is_known_only(full));
+    assert(should_debug(full));
+    assert(should_check_all(full));
+    assert(should_run_integrity(full));
+    assert(is_set(full, f_analyze_needed()));
+
+    let cleared = clear(full, f_record_usage());
+    assert(!should_record_usage(cleared));
+    assert(!is_known_only(set(full, 0x100_i64)));
+}

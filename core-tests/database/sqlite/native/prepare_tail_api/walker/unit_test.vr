@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/prepare_tail_api/walker/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prepare_tail_api, walker
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.prepare_tail_api.walker.{
+    skip_ws_and_comments, tail_is_empty, advance,
+};
+
+fn text_bytes(s: &Text) -> List<u8> {
+    let raw = s.as_bytes();
+    let mut out: List<u8> = List.new();
+    let mut i = 0;
+    while i < raw.len() {
+        out.push(raw[i] as u8);
+        i = i + 1;
+    }
+    out
+}
+
+@test
+fn test_prepare_tail_whitespace_and_comment_skipping() {
+    let sql = "  -- line comment\n /* block */ SELECT 1".clone();
+    let bs = text_bytes(&sql);
+    let pos = skip_ws_and_comments(&bs, 0);
+    assert(!tail_is_empty(&bs, 0));
+    assert_eq(bs[pos], 0x53 as u8); // 'S'
+    let _adv = advance(&bs, 0);
+
+    let empty_tail = "   -- only comment\n  /* done */  ".clone();
+    let ebs = text_bytes(&empty_tail);
+    assert(tail_is_empty(&ebs, 0));
+    assert_eq(skip_ws_and_comments(&ebs, 0), ebs.len());
+}

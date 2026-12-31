@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/random_bytes_stream_api/stream/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, random_bytes_stream_api, stream
+
+mount core.database.sqlite.native.random_bytes_stream_api.stream.{
+    fresh, request_reseed, draw, is_seeded, bytes_drawn, reseed_count,
+    recommended_reseed_interval, should_recommend_reseed,
+};
+
+@test
+fn test_random_bytes_stream_seeding_draws_and_reseed_threshold() {
+    assert_eq(recommended_reseed_interval(), 1_048_576_i64);
+
+    let s0 = fresh();
+    assert(!is_seeded(&s0));
+    assert_eq(bytes_drawn(&s0), 0_i64);
+    assert_eq(reseed_count(&s0), 0_i64);
+    assert(!should_recommend_reseed(&s0));
+
+    let s1 = draw(s0, 32_i64);
+    assert(is_seeded(&s1));
+    assert_eq(bytes_drawn(&s1), 32_i64);
+
+    // Negative draw count leaves counter unchanged.
+    let s2 = draw(s1, -10_i64);
+    assert_eq(bytes_drawn(&s2), 32_i64);
+
+    let s3 = request_reseed(s2);
+    assert(!is_seeded(&s3));
+    assert_eq(reseed_count(&s3), 1_i64);
+
+    let s4 = draw(s3, recommended_reseed_interval());
+    assert(is_seeded(&s4));
+    assert(should_recommend_reseed(&s4));
+}

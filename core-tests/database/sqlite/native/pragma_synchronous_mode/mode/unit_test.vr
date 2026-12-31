@@ -1,0 +1,54 @@
+// =============================================================================
+// database/sqlite/native/pragma_synchronous_mode/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_synchronous_mode, mode
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.pragma_synchronous_mode.mode.{
+    SyncMode, SmOff, SmNormal, SmFull, SmExtra, code, from_code, mode_name,
+    fsyncs_per_commit, fsyncs_master_journal, recommended_default_wal,
+    recommended_default_rollback, is_safe_on_power_loss, ordering_rank,
+    is_stricter_than,
+};
+
+@test
+fn test_pragma_synchronous_modes_durability_and_ordering() {
+    assert_eq(code(&SmOff), 0);
+    assert_eq(code(&SmNormal), 1);
+    assert_eq(code(&SmFull), 2);
+    assert_eq(code(&SmExtra), 3);
+
+    assert_eq(mode_name(&SmOff), "OFF");
+    assert_eq(mode_name(&SmNormal), "NORMAL");
+    assert_eq(mode_name(&SmFull), "FULL");
+    assert_eq(mode_name(&SmExtra), "EXTRA");
+
+    assert_eq(mode_name(&recommended_default_wal()), "NORMAL");
+    assert_eq(mode_name(&recommended_default_rollback()), "FULL");
+
+    assert(!fsyncs_per_commit(&SmOff));
+    assert(!fsyncs_per_commit(&SmNormal));
+    assert(fsyncs_per_commit(&SmFull));
+    assert(fsyncs_per_commit(&SmExtra));
+    assert(!fsyncs_master_journal(&SmFull));
+    assert(fsyncs_master_journal(&SmExtra));
+    assert(!is_safe_on_power_loss(&SmOff));
+    assert(is_safe_on_power_loss(&SmNormal));
+
+    assert_eq(ordering_rank(&SmExtra), 3);
+    assert(is_stricter_than(&SmFull, &SmNormal));
+    assert(!is_stricter_than(&SmNormal, &SmFull));
+
+    let mut c = 0;
+    while c < 4 {
+        match from_code(c) {
+            Maybe.Some(m) => assert_eq(code(&m), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(4) is Maybe.None);
+}

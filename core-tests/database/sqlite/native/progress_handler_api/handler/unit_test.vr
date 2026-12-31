@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/progress_handler_api/handler/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, progress_handler_api, handler
+
+mount core.database.sqlite.native.progress_handler_api.handler.{
+    unconfigured, install, is_active, effect_for_return, effect_name,
+    aborts_stmt, tick, tick_name, invokes_callback, interrupt_code,
+};
+
+@test
+fn test_progress_handler_ticks_and_interrupt_effects() {
+    assert_eq(interrupt_code(), 9);
+
+    let off = unconfigured();
+    assert(!is_active(&off));
+    assert(!invokes_callback(&tick(&off, 100_i64)));
+    assert(!is_active(&install(0)));
+    assert(!is_active(&install(-5)));
+
+    let cfg = install(10);
+    assert(is_active(&cfg));
+    let t9 = tick(&cfg, 9_i64);
+    let t10 = tick(&cfg, 10_i64);
+    assert_eq(tick_name(&t9), "silent");
+    assert(!invokes_callback(&t9));
+    assert_eq(tick_name(&t10), "invoke");
+    assert(invokes_callback(&t10));
+
+    let e0 = effect_for_return(0);
+    let e1 = effect_for_return(1);
+    assert_eq(effect_name(&e0), "continue");
+    assert(!aborts_stmt(&e0));
+    assert_eq(effect_name(&e1), "interrupt");
+    assert(aborts_stmt(&e1));
+}

@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/readonly_shm_mode_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, readonly_shm_mode_api, mode
+
+mount core.database.sqlite.native.readonly_shm_mode_api.mode.{
+    mode_name, allows_writers, allows_multiple_processes,
+    needs_file_backed_shm, resolve,
+};
+
+@test
+fn test_readonly_shm_mode_resolution_and_capabilities() {
+    let rw = resolve(false, false, false);
+    assert_eq(mode_name(&rw), "rw");
+    assert(allows_writers(&rw));
+    assert(allows_multiple_processes(&rw));
+    assert(needs_file_backed_shm(&rw));
+
+    let ro_map = resolve(true, true, true);
+    assert_eq(mode_name(&ro_map), "ro_map");
+    assert(!allows_writers(&ro_map));
+    assert(allows_multiple_processes(&ro_map));
+    assert(needs_file_backed_shm(&ro_map));
+
+    let heap_no_file = resolve(true, true, false);
+    assert_eq(mode_name(&heap_no_file), "heap_fallback");
+    assert(!allows_writers(&heap_no_file));
+    assert(!allows_multiple_processes(&heap_no_file));
+    assert(!needs_file_backed_shm(&heap_no_file));
+
+    let heap_no_vfs = resolve(true, false, true);
+    assert_eq(mode_name(&heap_no_vfs), "heap_fallback");
+}

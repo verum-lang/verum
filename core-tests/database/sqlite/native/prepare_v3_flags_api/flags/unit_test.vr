@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/prepare_v3_flags_api/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prepare_v3_flags_api, flags
+
+mount core.database.sqlite.native.prepare_v3_flags_api.flags.{
+    f_persistent, f_normalize, f_no_vtab, f_dont_log,
+    well_known_mask, well_known_bit_count, is_set, set, clear, is_known_only,
+    is_persistent, forbids_vtab, suppresses_logging, bit_name,
+    eviction_for, policy_name,
+};
+
+@test
+fn test_prepare_v3_flags_eviction_and_names() {
+    assert_eq(well_known_bit_count(), 4);
+    assert(is_known_only(well_known_mask()));
+    assert(!is_known_only(set(well_known_mask(), 0x80_i64)));
+
+    let fl = set(set(0_i64, f_persistent()), f_no_vtab());
+    assert(is_set(fl, f_persistent()));
+    assert(is_persistent(fl));
+    assert(forbids_vtab(fl));
+    assert(!suppresses_logging(fl));
+    assert_eq(policy_name(&eviction_for(fl)), "pinned");
+
+    let fl2 = set(clear(fl, f_persistent()), f_dont_log());
+    assert(!is_persistent(fl2));
+    assert(suppresses_logging(fl2));
+    assert_eq(policy_name(&eviction_for(fl2)), "evictable");
+
+    assert_eq(bit_name(f_persistent()), "PERSISTENT");
+    assert_eq(bit_name(f_normalize()), "NORMALIZE");
+    assert_eq(bit_name(f_no_vtab()), "NO_VTAB");
+    assert_eq(bit_name(f_dont_log()), "DONT_LOG");
+    assert_eq(bit_name(0x99_i64), "UNKNOWN");
+}

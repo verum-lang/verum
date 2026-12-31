@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/pragma_query_only_api/toggle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_query_only_api, toggle
+
+mount core.database.sqlite.native.pragma_query_only_api.toggle.{
+    disabled, enabled_state, flip, is_readonly_session,
+    StmtCategory, ScSelect, ScPragmaRead, ScPragmaWrite, ScDml, ScDdl, ScSessionCtrl,
+    cat_name, is_write_like, stmt_allowed, refusal_code,
+};
+
+@test
+fn test_pragma_query_only_toggle_and_stmt_gating() {
+    assert_eq(cat_name(&ScSelect), "select");
+    assert_eq(cat_name(&ScPragmaRead), "pragma_read");
+    assert_eq(cat_name(&ScPragmaWrite), "pragma_write");
+    assert_eq(cat_name(&ScDml), "dml");
+    assert_eq(cat_name(&ScDdl), "ddl");
+    assert_eq(cat_name(&ScSessionCtrl), "session_ctrl");
+
+    assert(!is_write_like(&ScSelect));
+    assert(!is_write_like(&ScPragmaRead));
+    assert(!is_write_like(&ScSessionCtrl));
+    assert(is_write_like(&ScDml));
+    assert(is_write_like(&ScDdl));
+    assert(is_write_like(&ScPragmaWrite));
+
+    let off = disabled();
+    assert(!is_readonly_session(&off));
+    assert(stmt_allowed(&off, &ScDml));
+    assert_eq(refusal_code(&off, &ScDdl), 0);
+
+    let on = flip(off);
+    assert(is_readonly_session(&on));
+    assert(stmt_allowed(&on, &ScSelect));
+    assert(stmt_allowed(&on, &ScSessionCtrl));
+    assert(!stmt_allowed(&on, &ScDml));
+    assert(!stmt_allowed(&on, &ScDdl));
+    assert_eq(refusal_code(&on, &ScDml), 8);
+    assert_eq(refusal_code(&on, &ScSelect), 0);
+
+    let back = flip(enabled_state());
+    assert(!is_readonly_session(&back));
+}

@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/pragma_mmap_size_api/setting/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_mmap_size_api, setting
+
+mount core.database.sqlite.native.pragma_mmap_size_api.setting.{
+    max_mmap_ceiling, disabled_setting, resolve, is_enabled, was_clamped,
+    active_bytes,
+};
+
+@test
+fn test_pragma_mmap_size_rounding_and_ceiling_clamp() {
+    let dis = disabled_setting();
+    assert(!is_enabled(&dis));
+    assert(!was_clamped(&dis));
+    assert_eq(active_bytes(&dis), 0_i64);
+
+    let neg = resolve(-1024_i64, 4096_i64);
+    assert(!is_enabled(&neg));
+    assert_eq(active_bytes(&neg), 0_i64);
+
+    // 5000 rounds up to 8192 for 4096-byte pages.
+    let rnd = resolve(5000_i64, 4096_i64);
+    assert(is_enabled(&rnd));
+    assert(!was_clamped(&rnd));
+    assert_eq(active_bytes(&rnd), 8192_i64);
+
+    // Exact multiple unchanged.
+    let exact = resolve(8192_i64, 4096_i64);
+    assert_eq(active_bytes(&exact), 8192_i64);
+
+    // Above ceiling clamps.
+    let ceil = max_mmap_ceiling();
+    let high = resolve(ceil + 65536_i64, 4096_i64);
+    assert(is_enabled(&high));
+    assert(was_clamped(&high));
+    assert_eq(active_bytes(&high), ceil);
+}

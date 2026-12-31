@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/order_by_term_api/term/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, order_by_term_api, term
+
+mount core.database.sqlite.native.order_by_term_api.term.{
+    NullPolicy, NpFirst, NpLast, NpDefault, null_policy_name, resolve_null_policy,
+    Target, TgOutputColumnIndex, TgOutputAlias, TgExpression,
+    target_name, is_index_ref, is_alias_ref, asc_term, desc_term,
+    with_null_policy, with_collation, effective_null_policy,
+    has_explicit_collation, index_is_valid,
+};
+
+@test
+fn test_order_by_term_targets_null_policies_and_bounds() {
+    assert_eq(null_policy_name(&NpFirst), "FIRST");
+    assert_eq(null_policy_name(&NpLast), "LAST");
+    assert_eq(null_policy_name(&NpDefault), "DEFAULT");
+    assert_eq(null_policy_name(&resolve_null_policy(&NpDefault, true)), "FIRST");
+    assert_eq(null_policy_name(&resolve_null_policy(&NpDefault, false)), "LAST");
+
+    let t_idx = TgOutputColumnIndex(2);
+    let t_al = TgOutputAlias("score".clone());
+    assert_eq(target_name(&t_idx), "column_index");
+    assert_eq(target_name(&t_al), "alias");
+    assert_eq(target_name(&TgExpression), "expression");
+    assert(is_index_ref(&t_idx));
+    assert(!is_index_ref(&t_al));
+    assert(is_alias_ref(&t_al));
+
+    let asc = asc_term(TgOutputColumnIndex(2));
+    assert_eq(null_policy_name(&effective_null_policy(&asc)), "FIRST");
+    assert(!has_explicit_collation(&asc));
+    assert(index_is_valid(&asc, 3));
+    assert(!index_is_valid(&asc, 1));
+
+    let desc = with_collation(with_null_policy(desc_term(TgOutputAlias("score".clone())), NpFirst), "NOCASE".clone());
+    assert_eq(null_policy_name(&effective_null_policy(&desc)), "FIRST");
+    assert(has_explicit_collation(&desc));
+    assert(index_is_valid(&desc, 1));
+}

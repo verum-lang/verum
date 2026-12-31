@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/read_uncommitted_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, read_uncommitted_pragma, gate
+
+mount core.database.sqlite.native.read_uncommitted_pragma.gate.{
+    ReadUncommittedMode, RuOff, RuOn, default_mode, from_pragma_value,
+    to_pragma_value, mode_name, resolve_effect, effect_name,
+    allows_dirty_reads, is_risky,
+};
+
+@test
+fn test_read_uncommitted_pragma_shared_cache_and_wal_effects() {
+    let def = default_mode();
+    assert_eq(mode_name(&def), "off");
+    assert_eq(to_pragma_value(&def), 0);
+
+    let on = from_pragma_value(1);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+
+    // Without shared cache -> always read_committed.
+    let e_no_sc = resolve_effect(&RuOn, false, false);
+    assert_eq(effect_name(&e_no_sc), "read_committed");
+    assert(!allows_dirty_reads(&e_no_sc));
+    assert(!is_risky(&e_no_sc));
+
+    // With shared cache + RuOff -> read_committed.
+    let e_off = resolve_effect(&RuOff, true, false);
+    assert_eq(effect_name(&e_off), "read_committed");
+
+    // With shared cache + RuOn + non-WAL -> dirty reads enabled.
+    let e_dirty = resolve_effect(&RuOn, true, false);
+    assert_eq(effect_name(&e_dirty), "read_uncommitted");
+    assert(allows_dirty_reads(&e_dirty));
+    assert(is_risky(&e_dirty));
+
+    // With shared cache + RuOn + WAL -> ignored_in_wal.
+    let e_wal = resolve_effect(&RuOn, true, true);
+    assert_eq(effect_name(&e_wal), "ignored_in_wal");
+    assert(!allows_dirty_reads(&e_wal));
+}

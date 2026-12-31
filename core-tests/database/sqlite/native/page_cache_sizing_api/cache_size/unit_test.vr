@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/page_cache_sizing_api/cache_size/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, page_cache_sizing_api, cache_size
+
+mount core.database.sqlite.native.page_cache_sizing_api.cache_size.{
+    default_value, classify, interp_name, effective_page_count,
+    is_unlimited, min_pages, is_below_minimum,
+};
+
+@test
+fn test_page_cache_sizing_kib_pages_and_minimum() {
+    assert_eq(default_value(), -2000);
+    assert_eq(min_pages(), 10);
+
+    assert_eq(interp_name(&classify(500)), "pages");
+    assert_eq(interp_name(&classify(-2000)), "kib");
+
+    // -2000 KiB / 4096 B = 500 pages.
+    assert_eq(effective_page_count(-2000, 4096), 500);
+    assert_eq(effective_page_count(128, 4096), 128);
+    assert_eq(effective_page_count(-2000, 0), 0);
+
+    assert(is_unlimited(0));
+    assert(!is_unlimited(-2000));
+    assert(is_below_minimum(5, 4096));
+    assert(!is_below_minimum(0, 4096));
+    assert(!is_below_minimum(10, 4096));
+    assert(!is_below_minimum(-2000, 4096));
+}
