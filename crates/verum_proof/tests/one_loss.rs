@@ -2,6 +2,9 @@
 //! The same tree remains valid under either naming of the direct probe.
 use verum_proof::one_loss::{Failure::*, Node::*, *};
 
+#[path = "one_loss/execution.rs"]
+mod execution;
+
 const PROBES: [Probe<'static>; 4] = [
     Probe {
         id: "a",

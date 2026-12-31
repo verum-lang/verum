@@ -4,6 +4,7 @@
 pub mod admission;
 mod binders;
 pub mod clause_intent;
+pub mod common_reply;
 pub mod credit_invariant;
 mod derivation;
 pub mod difference;
@@ -20,6 +21,7 @@ pub mod lean_export;
 pub mod limits;
 pub mod offset_proof;
 pub mod one_loss;
+pub mod one_loss_execution;
 #[cfg(feature = "process")]
 pub mod process;
 pub mod projection;
