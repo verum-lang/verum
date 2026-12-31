@@ -28,3 +28,56 @@ impl RegisterFile {
         })
     }
 }
+
+#[test]
+fn incoming_slot_checks_include_outer_frames_and_both_roots_even_after_retirement() {
+    use crate::{Reg, Value};
+    let mut regs = RegisterFile::new();
+    regs.push_frame(2);
+    let base = regs.push_frame(4);
+    regs.prepare_entry();
+    let roots = [Reg(1), Reg(3)];
+    assert!(regs.no_slot_refs(base, roots));
+    for target in roots {
+        let slot = base + u32::from(target.0);
+        let generation = regs.get_generation(slot);
+        for mutable in [false, true] {
+            regs.set_absolute(0, Value::cbgr_regref(slot, generation, mutable));
+            assert!(!regs.no_slot_refs(base, roots));
+            assert!(!regs.no_slot_refs(base, [target]));
+            regs.bump_generation(slot);
+            assert!(!regs.no_slot_refs(base, roots));
+            assert!(!regs.no_slot_refs(base, [target]));
+            regs.set_absolute(0, Value::unit());
+            assert!(regs.no_slot_refs(base, roots));
+        }
+    }
+    // A reference in the last live slot also matters, even without a check.
+    regs.set_absolute(
+        base + 3,
+        Value::cbgr_regref(base + 1, super::GEN_NO_CHECK, false),
+    );
+    assert!(!regs.no_slot_refs(base, roots));
+    regs.pop_frame(base);
+    assert!(regs.no_slot_refs(0, [Reg(1)]));
+    assert!(!regs.no_slot_refs(base, roots));
+}
+
+#[test]
+fn slot_checks_keep_the_original_stack_bound_and_reject_mapping_changes() {
+    use crate::Reg;
+    let mut regs = RegisterFile::new();
+    regs.push_frame(1024);
+    regs.prepare_entry();
+    assert!(regs.no_slot_refs(0, [Reg(1023)]));
+    assert!(!regs.no_slot_refs(u32::MAX, [Reg(1)]));
+    regs.push_frame(1);
+    assert!(!regs.no_slot_refs(0, [Reg(0)]));
+    regs.pop_frame(1024);
+    let mut other = super::TaskRegisters::default();
+    regs.switch_task(&mut other);
+    regs.switch_task(&mut other);
+    regs.prepare_entry();
+    assert_eq!(regs.top(), 1024);
+    assert!(!regs.no_slot_refs(0, [Reg(0)]));
+}

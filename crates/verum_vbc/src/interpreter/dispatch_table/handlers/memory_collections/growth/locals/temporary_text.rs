@@ -4,7 +4,7 @@
 //! loses the permission. No cleanup is inferred from a return type.
 use super::{
     Allocation, FunctionId, InterpreterState, Locals, Maybe, OBJECT_HEADER_SIZE, Reg, Value,
-    eligible, no_slot_ref, slot_generation,
+    eligible, slot_generation,
 };
 use crate::{
     TypeId,
@@ -108,8 +108,7 @@ impl Loan {
         if site.owner.0 >= frame.reg_count
             || !state.get_reg(site.owner).is_unit()
             || frame.receiver_may_be_borrowed(site.owner)
-            || !no_slot_ref(state, site.owner)
-            || !no_slot_ref(state, site.variant)
+            || !state.registers.no_slot_refs(frame.reg_base, [site.owner, site.variant])
         {
             return None;
         }

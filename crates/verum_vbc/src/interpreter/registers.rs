@@ -312,6 +312,24 @@ impl RegisterFile {
         self.direct_access
     }
 
+    /// Check all roots at a single observation point. A stale or unchecked
+    /// reference still mentions the slot. Never carry this answer across a
+    /// write, callback, frame transition or change of register mapping.
+    pub(super) fn no_slot_refs<const N: usize>(&self, base: u32, roots: [Reg; N]) -> bool {
+        if self.top > 1024 || !self.direct_access() {
+            return false;
+        }
+        // On this path physical and logical indices coincide, no native
+        // scalar shadows a Value and the current stack is the whole file.
+        let slots = roots.map(|reg| base.saturating_add(u32::from(reg.0)));
+        if slots.iter().any(|&slot| slot as usize >= self.top) {
+            return false;
+        }
+        self.registers[..self.top]
+            .iter()
+            .all(|v| !v.is_cbgr_regref() || !slots.contains(&v.cbgr_regref_abs()))
+    }
+
     /// Commit consecutive scalar retirements of a single live slot from
     /// a private register image. All intermediate versions must be dead.
     /// Epoch rollover, task mappings and native scalar addresses require

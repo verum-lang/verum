@@ -84,22 +84,6 @@ fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
             == Some(state.registers.top())
 }
 
-// A physical slot can also be observed through an incoming register
-// reference. Reject even a generation mismatch and bound the extra work.
-fn no_slot_ref(state: &InterpreterState, root: Reg) -> bool {
-    let top = state.registers.top();
-    if top > 1024 || !state.registers.direct_access() {
-        return false;
-    }
-    let slot = state
-        .registers
-        .physical_slot(state.reg_base() + u32::from(root.0));
-    (0..top as u32).all(|i| {
-        let value = state.registers.get_absolute(i);
-        !value.is_cbgr_regref() || value.cbgr_regref_abs() != slot
-    })
-}
-
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
     closed: Maybe<FunctionId>,
@@ -555,7 +539,9 @@ impl Locals {
                     exit.permits(state, p.list, &p.owner, &p.backing, p.capacity)
                 }
             }
-            && no_slot_ref(state, borrow.local.producer.list)
+            && state
+                .registers
+                .no_slot_refs(state.reg_base(), [borrow.local.producer.list])
         {
             Self::finish_borrow(state, Value::unit());
         }

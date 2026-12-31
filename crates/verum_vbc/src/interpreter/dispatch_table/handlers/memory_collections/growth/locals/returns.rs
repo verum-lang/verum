@@ -311,8 +311,9 @@ impl Returns {
                         ticket.capacity,
                     ),
                 }
-                && super::no_slot_ref(state, ticket.site.output)
-                && super::no_slot_ref(state, ticket.binding)
+                && state
+                    .registers
+                    .no_slot_refs(state.reg_base(), [ticket.site.output, ticket.binding])
             {
                 let active = &mut state.transient.local_lists.returned;
                 let (_, ticket) = active.held.remove(i);
