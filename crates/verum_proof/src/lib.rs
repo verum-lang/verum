@@ -22,6 +22,7 @@ pub mod limits;
 pub mod offset_proof;
 pub mod one_loss;
 pub mod one_loss_execution;
+pub mod one_loss_source;
 #[cfg(feature = "process")]
 pub mod process;
 pub mod projection;
