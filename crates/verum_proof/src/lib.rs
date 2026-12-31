@@ -24,6 +24,7 @@ pub mod one_loss;
 pub mod one_loss_execution;
 pub mod one_loss_source;
 pub mod one_loss_utf16;
+pub mod paid_lifecycle;
 pub mod paid_suffix;
 #[cfg(feature = "process")]
 pub mod process;

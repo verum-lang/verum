@@ -558,3 +558,271 @@ fn full_frame_precedes_projection_and_loss_classification() {
         Err(FrameMismatch)
     );
 }
+
+mod lifecycle {
+    use super::{CONTEXT, DOC, EMPTY, LOSS, Outcome as Row, RAW, Record, fixture, measured};
+    use verum_proof::{
+        paid_lifecycle::{
+            Approval, End, Event, Failure::*, Outcome, Reply, Trace, check, trace_digest,
+        },
+        paid_suffix as suffix,
+    };
+
+    fn events(raw: Option<&'static str>) -> [Event<'static>; 4] {
+        let pin = CONTEXT.pin;
+        let probe = CONTEXT.probe;
+        let r = Reply { pin, probe, raw };
+        [
+            Event::Publish { pin, probe },
+            Event::Ack { pin },
+            Event::Read(r),
+            Event::Record(r),
+        ]
+    }
+
+    fn approved(suffix: suffix::Approval<'static>, trace: Trace<'_>) -> Approval<'static> {
+        Approval {
+            suffix,
+            trace_blake3: trace_digest(suffix, trace).unwrap(),
+        }
+    }
+
+    #[test]
+    fn only_a_closed_empty_attempt_can_witness_no_delivery() {
+        let (a, e) = fixture(DOC, None, Record::Missing, 32);
+        let trace = Trace {
+            events: &[],
+            end: End::Closed,
+        };
+        let fixed = approved(a, trace);
+        assert_eq!(check(fixed, e, trace), Ok(Outcome::NoDelivery));
+        let open = Trace {
+            end: End::Open,
+            ..trace
+        };
+        assert_eq!(check(fixed, e, open), Err(TraceMismatch));
+        assert_eq!(check(approved(a, open), e, open), Err(Open));
+        for raw in [None, Some(""), Some(RAW)] {
+            let all = events(raw);
+            for (n, why) in [BeforePublish, BeforeAck, BeforeRead, AfterRead]
+                .into_iter()
+                .enumerate()
+            {
+                let t = Trace {
+                    events: &all[..n],
+                    end: End::Interrupted,
+                };
+                assert_eq!(check(approved(a, t), e, t), Err(why));
+            }
+            let pending = Trace {
+                events: &all[..3],
+                end: End::Interrupted,
+            };
+            let (lost, loss) = fixture(DOC, Some(LOSS), Record::Loss, 32);
+            assert_eq!(
+                check(approved(lost, pending), loss, pending),
+                Err(JournalMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn recording_survives_cancellation_without_reinterpreting_empty_or_null() {
+        for ((a, e), reply, row) in [
+            (measured(), Some(RAW), Row::Projected),
+            (fixture(DOC, Some(LOSS), Record::Loss, 32), None, Row::Loss),
+            (
+                fixture(
+                    "D E key.\r\nWho key? ",
+                    Some(EMPTY),
+                    Record::Received(""),
+                    19,
+                ),
+                Some(""),
+                Row::Empty,
+            ),
+        ] {
+            let all = events(reply);
+            for end in [End::Closed, End::Interrupted] {
+                let t = Trace { events: &all, end };
+                assert_eq!(check(approved(a, t), e, t), Ok(Outcome::Recorded(row)));
+                let open = Trace {
+                    end: End::Open,
+                    ..t
+                };
+                assert_eq!(check(approved(a, open), e, open), Err(Open));
+                let short = Trace {
+                    events: &all[..3],
+                    ..t
+                };
+                assert_eq!(check(approved(a, t), e, short), Err(TraceMismatch));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pinned_trace_still_needs_a_matching_ack_read_and_journal() {
+        let (a, e) = measured();
+        let all = events(Some(RAW));
+        let fixed = approved(
+            a,
+            Trace {
+                events: &all,
+                end: End::Closed,
+            },
+        );
+        let wrong = Reply {
+            pin: "wrong",
+            probe: CONTEXT.probe,
+            raw: Some(RAW),
+        };
+        for (index, substitute, reason) in [
+            (
+                0,
+                Event::Publish {
+                    pin: CONTEXT.pin,
+                    probe: "a",
+                },
+                Probe(0),
+            ),
+            (1, Event::Ack { pin: "wrong" }, Pin(1)),
+            (2, Event::Read(wrong), Pin(2)),
+            (3, Event::Record(wrong), Pin(3)),
+            (3, events(None)[3], ChangedReply),
+            (3, events(Some(""))[3], ChangedReply),
+        ] {
+            let mut altered = all;
+            altered[index] = substitute;
+            let t = Trace {
+                events: &altered,
+                end: End::Closed,
+            };
+            assert_eq!(check(fixed, e, t), Err(TraceMismatch));
+            assert_eq!(check(approved(a, t), e, t), Err(reason));
+        }
+        let mut swapped = all;
+        swapped.swap(1, 2);
+        let t = Trace {
+            events: &swapped,
+            end: End::Closed,
+        };
+        assert_eq!(check(approved(a, t), e, t), Err(Order(1)));
+        let lost = events(None);
+        let t = Trace {
+            events: &lost,
+            end: End::Closed,
+        };
+        assert_eq!(check(approved(a, t), e, t), Err(JournalMismatch));
+        let extra = [all[0]; 5];
+        let t = Trace {
+            events: &extra,
+            end: End::Closed,
+        };
+        assert_eq!(check(fixed, e, t), Err(ResourceExhausted));
+    }
+
+    #[test]
+    fn only_the_exact_committed_row_or_a_closed_empty_trace_can_succeed() {
+        let rows = [
+            (fixture(DOC, None, Record::Missing, 32), Row::Missing),
+            (fixture(DOC, Some(LOSS), Record::Loss, 32), Row::Loss),
+            (
+                fixture(
+                    "D E key.\r\nWho key? ",
+                    Some(EMPTY),
+                    Record::Received(""),
+                    19,
+                ),
+                Row::Empty,
+            ),
+            (measured(), Row::Projected),
+        ];
+        let replies = [None, Some(""), Some(RAW)];
+        let mut accepted = [0; 4];
+        for read in replies {
+            for persisted in replies {
+                let mut log = events(read);
+                log[3] = events(persisted)[3];
+                for n in 0..=4 {
+                    for end in [End::Closed, End::Interrupted, End::Open] {
+                        let t = Trace {
+                            events: &log[..n],
+                            end,
+                        };
+                        for (i, ((a, e), row)) in rows.iter().copied().enumerate() {
+                            // The oracle depends only on the transcript being complete,
+                            // equality of raw values, and the independently chosen row.
+                            let expected = match (n, end, row) {
+                                (0, End::Closed, Row::Missing) => Some(Outcome::NoDelivery),
+                                (4, End::Closed | End::Interrupted, _)
+                                    if read == persisted
+                                        && matches!(
+                                            (row, read),
+                                            (Row::Loss, None)
+                                                | (Row::Empty, Some(""))
+                                                | (Row::Projected, Some(RAW))
+                                        ) =>
+                                {
+                                    Some(Outcome::Recorded(row))
+                                }
+                                _ => None,
+                            };
+                            let actual = check(approved(a, t), e, t);
+                            if actual.is_ok() {
+                                accepted[i] += 1;
+                            }
+                            assert_eq!(
+                                actual.ok(),
+                                expected,
+                                "{n} {end:?} {row:?} read={read:?} persisted={persisted:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The empty trace occurs for each of nine unseen continuations.
+        assert_eq!(accepted, [9, 2, 2, 2]);
+    }
+
+    #[test]
+    fn an_explicit_null_requires_both_independent_receipts_and_an_actual_record() {
+        use suffix::Failure::{ReceiptMismatch, SourcePinMismatch};
+        let (missing, absent) = fixture(DOC, None, Record::Missing, 32);
+        let (lost, loss) = fixture(DOC, Some(LOSS), Record::Loss, 32);
+        let (other, _) = measured();
+        let events = events(None);
+        let pending = Trace {
+            events: &events[..3],
+            end: End::Interrupted,
+        };
+        let done = Trace {
+            events: &events,
+            end: End::Interrupted,
+        };
+        let interrupted = approved(missing, pending);
+        let recorded = approved(lost, done);
+        assert_eq!(check(interrupted, absent, pending), Err(AfterRead));
+        assert_eq!(check(interrupted, loss, done), Err(TraceMismatch));
+        assert_eq!(check(recorded, absent, pending), Err(TraceMismatch));
+        assert_eq!(check(recorded, absent, done), Err(JournalMismatch));
+        assert_eq!(
+            check(recorded, loss, done),
+            Ok(Outcome::Recorded(Row::Loss))
+        );
+        for (observed, source_pin, reason) in [
+            (None, None, ReceiptMismatch),
+            (None, lost.source_pin, ReceiptMismatch),
+            (lost.observed, None, SourcePinMismatch),
+            (lost.observed, other.source_pin, SourcePinMismatch),
+            (other.observed, lost.source_pin, ReceiptMismatch),
+        ] {
+            let bad = suffix::Approval {
+                observed,
+                source_pin,
+                ..lost
+            };
+            assert_eq!(check(approved(bad, done), loss, done), Err(Source(reason)));
+        }
+    }
+}
