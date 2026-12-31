@@ -24,6 +24,9 @@ Rules enforced by both the runner and `--verify`:
   expected oracle/stdout digests, execution routes, and complete repeat sets.
 - Alternate engine/build order across repetitions; report paired median ratios
   and deterministic whole-pair bootstrap 95% confidence intervals.
+- Also report the median geometric ratio over complete BA/AB cycles. Its
+  distribution-free 95% interval needs at least six independent cycles
+  (12 repeats). This estimate does not affect the qualification verdict.
 - Reject incomplete panels, skipped routes, tampered inputs, wrong outputs,
   changed binaries, missing repeats, or mixed measurement units.
 """
@@ -242,6 +245,70 @@ def bootstrap_ratio_ci(
         crosses_unity=(lo <= 1.0 <= hi),
         pairs=n,
     )
+
+
+def balanced_repeat_ratio(case_rows: list[dict], runtimes: list[str], repeats: int) -> dict:
+    """Supplementary BA/AB estimate. The 95% interval assumes independent,
+    identically distributed cycles. This diagnostic never decides qualification.
+    """
+    a, b = runtimes
+    report = dict(numerator=a, denominator=b, status="invalid_schedule", wall=None, cpu=None)
+    rows = [s for s in case_rows if s["phase"] == "repeat"]
+    # Step 0 was clean. Check the physical record order before selecting cycles.
+    # Dropping failed rows first could join unrelated repetitions across a gap.
+    if type(repeats) is not int or repeats < 1 or a == b or len(rows) != 2 * repeats:
+        return report
+    for index, row in enumerate(rows):
+        step, position = index // 2 + 1, index % 2
+        if (
+            type(row.get("step_index")) is not int
+            or type(row.get("order_position")) is not int
+            or row["step_index"] != step
+            or row.get("order_position") != position
+            or row.get("runtime") != runtimes[(step + position) % 2]
+            or row.get("unit") != "process"
+        ):
+            return report
+        if row.get("ok") is not True:
+            return dict(report, status="incomplete_data")
+        for metric in ("process_ms", "cpu_ms"):
+            value = row.get(metric)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                return dict(report, status="invalid_timing")
+
+    n = repeats // 2
+    report.update(cycles=n, unpaired_repeats=repeats % 2)
+    # Use the largest 1-based order statistic k such that the two
+    # Binomial(n, 1/2) tails below k and above n-k total at most 1/20.
+    # At n < 6 even the full observed range has insufficient coverage.
+    k, tail, mass = 0, 0, 1
+    total = 1 << n
+    while 40 * (tail + mass) <= total:
+        tail += mass
+        mass = mass * (n - k) // (k + 1)
+        k += 1
+    report.update(
+        status="interval" if k else "insufficient_data",
+        coverage_lower_bound=1 - 2 * tail / total if k else None,
+    )
+    # A fixed multiplicative penalty for the first (or second) position
+    # cancels in the product of the two A/B ratios. This does not correct
+    # correlated host load or drift between cycles.
+    for key, metric in (("wall", "process_ms"), ("cpu", "cpu_ms")):
+        logs = []
+        for start in range(0, 4 * n, 4):
+            b1, a1, a2, b2 = (math.log(r[metric]) for r in rows[start:start + 4])
+            logs.append(math.fsum((a1, -b1, a2, -b2)) / 2)
+        logs.sort()
+        lo = math.exp(logs[k - 1]) if k else None
+        hi = math.exp(logs[-k]) if k else None
+        report[key] = dict(
+            median_ratio=math.exp(statistics.median(logs)) if logs else None,
+            ci_low=lo,
+            ci_high=hi,
+            crosses_unity=(lo <= 1 <= hi) if k else None,
+        )
+    return report
 
 
 def expected_route_for(case: str, phase: str) -> str:
@@ -808,7 +875,14 @@ def summarize_bundle(bundle: dict) -> dict:
                     wall=bootstrap_ratio_ci(wall_ratios) if wall_ratios else None,
                     cpu=bootstrap_ratio_ci(cpu_ratios) if cpu_ratios else None,
                 )
-        cases_summary[case] = dict(runtimes=per_rt, paired_repeat_ratio=paired)
+        cases_summary[case] = dict(
+            runtimes=per_rt,
+            paired_repeat_ratio=paired,
+            balanced_repeat_ratio=(
+                balanced_repeat_ratio(case_rows, runtimes, manifest["repeats"])
+                if len(runtimes) == 2 else None
+            ),
+        )
 
     return dict(
         schema=SCHEMA,

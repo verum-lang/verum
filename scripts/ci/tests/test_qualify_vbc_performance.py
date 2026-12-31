@@ -502,6 +502,84 @@ class QualifyVbcPerformanceTests(unittest.TestCase):
         self.assertFalse(ci_clear["crosses_unity"])
 
 
+class BalancedRepeatTests(unittest.TestCase):
+    @staticmethod
+    def rows(ratios: list[float]) -> list[dict]:
+        rows = []
+        for step, ratio in enumerate(ratios, start=1):
+            for position, runtime in enumerate("ba" if step % 2 else "ab"):
+                rows.append(dict(
+                    kind="sample", case="hello", phase="repeat", unit="process", ok=True,
+                    runtime=runtime, step_index=step, order_position=position,
+                    process_ms=ratio if runtime == "a" else 1.0, cpu_ms=1.0,
+                ))
+        return rows
+
+    def test_bootstrap_and_cycle_estimates_are_separate(self) -> None:
+        manifest = dict(kind="manifest", mode="verum-paired", unit="process",
+                        cases=["hello"], runtimes=["a", "b"], repeats=2)
+        ratios = [0.5, 1.6]
+        summary = qual.summarize_bundle(dict(records=[manifest, *self.rows(ratios)]))
+        case = summary["cases"]["hello"]
+        self.assertEqual(case["paired_repeat_ratio"]["wall"], qual.bootstrap_ratio_ci(ratios))
+        estimate = case["balanced_repeat_ratio"]
+        self.assertEqual(estimate["status"], "insufficient_data")
+        self.assertEqual(estimate["cycles"], 1)
+        self.assertAlmostEqual(estimate["wall"]["median_ratio"], 0.8 ** 0.5)
+        for key in ("ci_low", "ci_high", "crosses_unity"):
+            self.assertIsNone(estimate["wall"][key])
+
+    def test_sign_interval_uses_complete_cycles_only(self) -> None:
+        def summary(ratios):
+            return qual.balanced_repeat_ratio(self.rows(ratios), ["a", "b"], len(ratios))
+
+        self.assertIsNone(summary([0.5])["wall"]["median_ratio"])
+        self.assertEqual(summary([0.5] * 10)["status"], "insufficient_data")
+        six = summary([0.5] * 12 + [20.0])
+        self.assertEqual(six["status"], "interval")
+        self.assertEqual((six["cycles"], six["unpaired_repeats"]), (6, 1))
+        self.assertEqual(six["coverage_lower_bound"], 62 / 64)
+        self.assertAlmostEqual(six["wall"]["ci_high"], 0.5)
+        self.assertFalse(six["wall"]["crosses_unity"])
+        self.assertTrue(six["cpu"]["crosses_unity"])
+        nine = summary([x for x in range(1, 10) for _ in range(2)])
+        self.assertAlmostEqual(nine["wall"]["ci_low"], 2.0)
+        self.assertAlmostEqual(nine["wall"]["ci_high"], 8.0)
+
+    def test_fixed_position_cost_cancels_in_both_metrics(self) -> None:
+        rows = self.rows([0.75] * 12)
+        for row in rows:
+            if row["order_position"] == 0:
+                row["process_ms"] *= 2
+            else:
+                row["cpu_ms"] *= 4
+        report = qual.balanced_repeat_ratio(rows, ["a", "b"], 12)
+        self.assertAlmostEqual(report["wall"]["median_ratio"], 0.75)
+        self.assertFalse(report["wall"]["crosses_unity"])
+        self.assertAlmostEqual(report["cpu"]["median_ratio"], 1.0)
+        self.assertTrue(report["cpu"]["crosses_unity"])
+
+    def test_incomplete_or_misordered_rows_do_not_form_cycles(self) -> None:
+        for change, status in [
+            (dict(ok=False), "incomplete_data"),
+            (dict(step_index=1), "invalid_schedule"),
+            (dict(order_position=False), "invalid_schedule"),
+            (dict(unit="vm-entry"), "invalid_schedule"),
+            (dict(order_position=1), "invalid_schedule"),
+            (dict(cpu_ms=0), "invalid_timing"),
+        ]:
+            with self.subTest(change=change):
+                rows = self.rows([0.8] * 14)
+                rows[2].update(change)
+                report = qual.balanced_repeat_ratio(rows, ["a", "b"], 14)
+                self.assertEqual(report["status"], status)
+                self.assertIsNone(report["wall"])
+        rows = self.rows([0.8] * 14)
+        rows[2], rows[3] = rows[3], rows[2]
+        self.assertEqual(qual.balanced_repeat_ratio(rows, ["a", "b"], 14)["status"],
+                         "invalid_schedule")
+
+
 class JitPhaseSummaryTests(unittest.TestCase):
     def test_jit_phases_keep_reports_separate_from_timings(self) -> None:
         snapshot = dict(policy="AllowNative", status="returned", run_ok=True, cache=True,
