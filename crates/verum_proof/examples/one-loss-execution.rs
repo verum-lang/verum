@@ -345,6 +345,8 @@ fn refuse(reply: &mut Value, failure: common::Failure) {
     let at = |i: usize| json!({"node":i});
     let (reason, site) = match failure {
         F::Open => ("open", Value::Null),
+        F::MissingFineKeys => ("missing_fine_keys", Value::Null),
+        F::MissingProjection { key } => ("missing_projection", json!({"key":key})),
         F::Unsupported => ("unsupported", Value::Null),
         F::ResourceExhausted => ("resource_exhausted", Value::Null),
         F::InvalidScope => ("invalid_scope", Value::Null),

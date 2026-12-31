@@ -101,7 +101,7 @@ fn frame_and_strategy_gates_are_distinct_and_check_the_loss_branch() {
     assert_eq!(r["reason"], "price_mismatch");
     assert_eq!(r["site"]["node"], 3);
     for (key, value, reason) in [
-        ("/inventory/keys/2/frame", Value::Null, "open"),
+        ("/inventory/keys/2/frame", Value::Null, "missing_projection"),
         ("/inventory/readers/1/menus/1", Value::Null, "open"),
         ("/inventory/readers/2/menus/1", mask_of(1), "no_common_key"),
         ("/inventory/readers/2/menus/1", mask_of(4), "invalid_scope"),
@@ -258,4 +258,49 @@ fn equal_cost_rename_and_unvisited_subtree_are_bound_before_journal_read() {
         assert!(rejected["journal_blake3"].is_null());
         assert_eq!(rejected["journal_comparison"], "not_reached");
     }
+}
+
+#[test]
+fn fixed_only_inventory_reports_missing_authority_before_any_charge() {
+    let mut a = approval();
+    a["inventory"] = json!({
+        "frames":["X"], "keys":[],
+        "readers":[{"id":"r","kind":"fixed","menus":[mask_of(1),mask_of(1)]}]
+    });
+    let rejected = |input: &Value, reason: &str, site: Value| {
+        let t = tree(input);
+        let pin = digest(input);
+        let result = play(input, &t, &json!({"plan_blake3":pin}), &pin, Unread);
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["reason"], reason);
+        assert_eq!(result["site"], site);
+        assert_eq!(result["tree"], "not_reached");
+        assert_eq!(result["journal_comparison"], "not_reached");
+        assert!(result.get("spent").is_none());
+    };
+    rejected(&a, "missing_fine_keys", Value::Null);
+    a["inventory"]["keys"] = json!([
+        {"form":"copy","slot":7,"context":"a","frame":0},
+        {"form":"copy","slot":7,"context":"b","frame":null}
+    ]);
+    rejected(&a, "missing_projection", json!({"key":1}));
+    // Omission is a malformed envelope, unlike an explicit unknown projection.
+    let mut missing = a.clone();
+    missing["inventory"]["keys"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("frame");
+    rejected(&missing, "malformed", Value::Null);
+    a["inventory"]["keys"][1]["frame"] = json!(1);
+    rejected(&a, "invalid_scope", Value::Null);
+    a["inventory"]["keys"][1]["frame"] = json!(0);
+    assert_eq!(plan(&a, &tree(&a))["support"][0]["keys"], mask_of(3));
+    a["inventory"]["readers"][0]["menus"][0] = Value::Null;
+    rejected(&a, "open", Value::Null);
+    a["inventory"]["readers"][0]["menus"][0] = mask_of(0);
+    rejected(
+        &a,
+        "no_common_key",
+        json!({"node":0,"probe":0,"first_empty":0}),
+    );
 }

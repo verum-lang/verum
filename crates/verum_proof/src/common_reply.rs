@@ -73,6 +73,12 @@ pub enum Support {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Open,
+    /// No approved fine-key universe was supplied, even for fixed readers.
+    MissingFineKeys,
+    /// The approved key at this ordinal lacks its image in the frame table.
+    MissingProjection {
+        key: usize,
+    },
     Unsupported,
     ResourceExhausted,
     InvalidScope,
@@ -145,7 +151,12 @@ pub fn support(goal: Goal<'_>) -> Result<Box<[Support]>, Failure> {
     {
         return Err(Failure::ResourceExhausted);
     }
-    if keys.is_empty() || frames.is_empty() || readers.is_empty() {
+    // A frame need not have a preimage. Its identifier never supplies
+    // a fine key, even for one frame and one mandatory fixed reader.
+    if keys.is_empty() {
+        return Err(Failure::MissingFineKeys);
+    }
+    if frames.is_empty() || readers.is_empty() {
         return Err(Failure::Open);
     }
 
@@ -163,7 +174,7 @@ pub fn support(goal: Goal<'_>) -> Result<Box<[Support]>, Failure> {
     for (i, key) in keys.iter().enumerate() {
         label(&mut bytes, key.form)?;
         label(&mut bytes, key.context)?;
-        let frame = key.frame.ok_or(Failure::Open)?;
+        let frame = key.frame.ok_or(Failure::MissingProjection { key: i })?;
         if frame >= frames.len()
             || keys[..i]
                 .iter()

@@ -313,6 +313,14 @@ fn incomplete_or_oversized_tables_never_certify_disjointness() {
     );
     let mut partial = KEYS;
     partial[0].frame = None;
+    assert_eq!(
+        check(Inventory {
+            keys: &partial,
+            ..INVENTORY
+        })
+        .unwrap_err(),
+        Failure::MissingProjection { key: 0 }
+    );
     let unknown = Reader {
         menus: &[Some(X), Some(X), None],
         ..FIXED
@@ -324,10 +332,6 @@ fn incomplete_or_oversized_tables_never_certify_disjointness() {
     for inventory in [
         Inventory {
             readers: &[],
-            ..INVENTORY
-        },
-        Inventory {
-            keys: &partial,
             ..INVENTORY
         },
         Inventory {
@@ -531,6 +535,49 @@ fn approve_readers_then_pin_the_tree_before_replaying_a_paid_loss() {
             at: 1,
             reason: Reason::Prefix,
             spent: 1
+        }
+    );
+}
+
+#[test]
+fn fixed_frames_need_approved_keys_and_total_projection_before_intersection() {
+    let readers = [Reader {
+        menus: &[Some(X); 3],
+        ..FIXED
+    }];
+    let mut inventory = Inventory {
+        frames: &["X"],
+        keys: &[],
+        readers: &readers,
+    };
+    assert_eq!(check(inventory).unwrap_err(), Failure::MissingFineKeys);
+    let partial = [
+        KEYS[0],
+        Key {
+            frame: None,
+            ..KEYS[1]
+        },
+    ];
+    inventory.keys = &partial;
+    assert_eq!(
+        check(inventory).unwrap_err(),
+        Failure::MissingProjection { key: 1 }
+    );
+    // Equal projected frames preserve both distinct fine keys.
+    inventory.keys = &KEYS[..2];
+    assert_eq!(
+        check(inventory).unwrap().support(),
+        &[NotExcluded { keys: A | B }; 3]
+    );
+    // Closed projection with no key over X is a real exclusion.
+    inventory.frames = &["X", "Y"];
+    inventory.keys = &KEYS[2..];
+    assert_eq!(
+        check(inventory).unwrap_err(),
+        Failure::Incompatible {
+            node: 0,
+            probe: 0,
+            first_empty: 0
         }
     );
 }
