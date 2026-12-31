@@ -1673,6 +1673,19 @@ fn poll_allows(
         && deadline.is_none_or(|limit| std::time::Instant::now() < limit)
 }
 
+#[cold]
+#[inline(never)]
+fn take_jit_runtime_error(state: &mut InterpreterState, pc: u32) -> InterpreterError {
+    if let Some(cache) = state.baseline_jit.as_deref_mut() {
+        cache.take_pending_runtime_error(pc)
+    } else {
+        InterpreterError::InvalidBytecode {
+            pc: pc as usize,
+            message: "missing runtime bridge error".into(),
+        }
+    }
+}
+
 fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
@@ -1762,7 +1775,8 @@ fn dispatch_until_return_inner(
                                 crate::jit::LiveJitStep::Skipped
                                 | crate::jit::LiveJitStep::EntryGuard => {}
                                 crate::jit::LiveJitStep::Deopted => continue 'step,
-                                crate::jit::LiveJitStep::RuntimeError { pc, opcode, error } => {
+                                crate::jit::LiveJitStep::RuntimeError { pc, opcode } => {
+                                    let error = take_jit_runtime_error(state, pc);
                                     break 'dispatch (pc as usize, opcode, Err(error));
                                 }
                                 crate::jit::LiveJitStep::ReturnedValue(val) => {
@@ -1912,7 +1926,8 @@ fn dispatch_until_return_inner(
                         timeout_deadline,
                     )? {
                         crate::jit::LiveJitStep::Deopted => continue 'step,
-                        crate::jit::LiveJitStep::RuntimeError { pc, opcode, error } => {
+                        crate::jit::LiveJitStep::RuntimeError { pc, opcode } => {
+                            let error = take_jit_runtime_error(state, pc);
                             break 'dispatch (pc as usize, opcode, Err(error));
                         }
                         crate::jit::LiveJitStep::Skipped

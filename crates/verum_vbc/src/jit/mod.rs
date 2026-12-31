@@ -933,6 +933,10 @@ pub struct JitCache {
     exits: LiveFrameExits,
     joined_osr_exits: u64,
     runtime_bridge: RuntimeBridgeStats,
+    /// Cold slot carrying a typed error raised by a native runtime bridge
+    /// callout so [`LiveJitStep`] remains a 16-byte `Copy` enum with zero
+    /// `Drop` glue in the Tier-0 dispatch loop.
+    pending_runtime_error: Option<InterpreterError>,
     #[cfg(feature = "dispatch_samples")]
     osr_samples: OsrSamples,
     metered: Option<bool>,
@@ -951,10 +955,22 @@ impl JitCache {
             exits: LiveFrameExits::default(),
             joined_osr_exits: 0,
             runtime_bridge: RuntimeBridgeStats::default(),
+            pending_runtime_error: None,
             #[cfg(feature = "dispatch_samples")]
             osr_samples: OsrSamples::default(),
             metered: None,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_pending_runtime_error(&mut self, fallback_pc: u32) -> InterpreterError {
+        self.pending_runtime_error.take().unwrap_or_else(|| {
+            InterpreterError::InvalidBytecode {
+                pc: fallback_pc as usize,
+                message: "missing runtime bridge error".into(),
+            }
+        })
     }
 
     fn select_metering(&mut self, metered: bool) {
@@ -1335,6 +1351,11 @@ impl JitCache {
 }
 
 /// Outcome of attempting to run the live top frame through the opt-in baseline JIT.
+///
+/// Kept `Copy` and `<= 16` bytes so the Tier-0 dispatch loop never emits
+/// `Drop` glue or unwind landing pads on the normal hot path; any cold
+/// runtime-bridge error is parked on [`JitCache::pending_runtime_error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LiveJitStep {
     /// Function not eligible or argument unboxing bailed — proceed with Tier-0.
     Skipped,
@@ -1348,14 +1369,13 @@ pub(crate) enum LiveJitStep {
     /// `vbc_pc` onto the active Tier-0 frame.
     Deopted,
     /// A native runtime bridge operation raised a typed [`InterpreterError`]
-    /// at exact `(pc, opcode)` after materializing live registers; route into
-    /// `handle_dispatch_error` for exact `try/recover` and error parity (T6963).
-    RuntimeError {
-        pc: u32,
-        opcode: u8,
-        error: InterpreterError,
-    },
+    /// at exact `(pc, opcode)` after materializing live registers; the error
+    /// payload is stored in `JitCache::pending_runtime_error` for routing into
+    /// `handle_dispatch_error` (T6963).
+    RuntimeError { pc: u32, opcode: u8 },
 }
+
+const _: () = assert!(size_of::<LiveJitStep>() <= 2 * size_of::<usize>());
 
 fn load_parameters(
     regs: &mut [i64],
@@ -1634,6 +1654,7 @@ fn execute_live_frame(
     };
 
     let mut bridge_stats = RuntimeBridgeStats::default();
+    let mut deferred_error: Option<InterpreterError> = None;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let metered = allowance.is_some();
         cache.select_metering(metered);
@@ -1777,10 +1798,10 @@ fn execute_live_frame(
                 )
             });
             state.call_stack.set_pc(exit.vbc_pc.saturating_add(1));
+            deferred_error = Some(error);
             return Ok(LiveJitStep::RuntimeError {
                 pc: err_pc,
                 opcode: err_op,
-                error,
             });
         }
         state.call_stack.set_pc(exit.vbc_pc);
@@ -1790,6 +1811,7 @@ fn execute_live_frame(
     // Account once per completed transition, outside the native loop and
     // only after boxing or register materialization succeeded.
     cache.runtime_bridge.merge(bridge_stats);
+    cache.pending_runtime_error = deferred_error;
     match &step_result {
         Ok(LiveJitStep::ReturnedValue(_)) => {
             cache.exits.returned = cache.exits.returned.saturating_add(1);
@@ -1959,6 +1981,7 @@ pub(crate) fn try_execute_live_osr_loop(
     let mut clean_loop_exit = false;
     let mut joined_exits = 0;
     let mut bridge_stats = RuntimeBridgeStats::default();
+    let mut deferred_error: Option<InterpreterError> = None;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
@@ -2121,10 +2144,10 @@ pub(crate) fn try_execute_live_osr_loop(
                 )
             });
             state.call_stack.set_pc(vbc_pc.saturating_add(1));
+            deferred_error = Some(error);
             return Ok(LiveJitStep::RuntimeError {
                 pc: err_pc,
                 opcode: err_op,
-                error,
             });
         }
         state.call_stack.set_pc(vbc_pc);
@@ -2145,6 +2168,7 @@ pub(crate) fn try_execute_live_osr_loop(
     })();
 
     cache.runtime_bridge.merge(bridge_stats);
+    cache.pending_runtime_error = deferred_error;
     match &step_result {
         Ok(LiveJitStep::Deopted) if clean_loop_exit => {
             cache.joined_osr_exits = cache.joined_osr_exits.saturating_add(u64::from(joined_exits));
