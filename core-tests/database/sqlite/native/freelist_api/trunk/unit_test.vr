@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/freelist_api/trunk/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, freelist_api, trunk
+
+mount core.database.sqlite.native.freelist_api.trunk.{
+    new, is_last_trunk, is_empty_trunk, fits_on_page,
+    leaf_byte_offset, footprint_bytes,
+};
+
+@test
+fn test_freelist_trunk_header_geometry() {
+    let t_chain = new(10 as u32, 24 as u32, 1022 as u32);
+    assert(!is_last_trunk(&t_chain));
+    assert(!is_empty_trunk(&t_chain));
+    assert(fits_on_page(&t_chain, 4096));
+    assert(!fits_on_page(&t_chain, 1024));
+
+    let t_end = new(24 as u32, 0 as u32, 0 as u32);
+    assert(is_last_trunk(&t_end));
+    assert(is_empty_trunk(&t_end));
+    assert(fits_on_page(&t_end, 512));
+
+    assert_eq(leaf_byte_offset(0), 8);
+    assert_eq(leaf_byte_offset(3), 20);
+    assert_eq(footprint_bytes(0 as u32), 8);
+    assert_eq(footprint_bytes(1022 as u32), 4096);
+}

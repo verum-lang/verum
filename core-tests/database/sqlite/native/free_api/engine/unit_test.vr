@@ -1,0 +1,59 @@
+// =============================================================================
+// database/sqlite/native/free_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, free_api, engine
+
+mount core.database.sqlite.native.free_api.ptr.{null_handle, is_null};
+mount core.database.sqlite.native.free_api.engine.{new_engine};
+
+@test
+fn test_free_engine_malloc_realloc_oom_and_free() {
+    let mut eng = new_engine();
+    eng.set_hard_limit(200_i64);
+
+    assert(is_null(&eng.sqlite3_malloc(0)));
+    assert(is_null(&eng.sqlite3_malloc(-4)));
+    assert(is_null(&eng.sqlite3_malloc64(0_i64)));
+
+    let a = eng.sqlite3_malloc(64);
+    assert(!is_null(&a));
+    assert_eq(eng.sqlite3_msize(&a), 64_i64);
+
+    let b = eng.sqlite3_malloc64(100_i64);
+    assert(!is_null(&b));
+    assert_eq(eng.sqlite3_msize(&b), 100_i64);
+
+    // Exceeds 200-byte hard limit -> OOM returns NULL without mutating outstanding
+    let oom = eng.sqlite3_malloc(50);
+    assert(is_null(&oom));
+
+    // Realloc OOM preserves old handle per C-library contract
+    let oom_r = eng.sqlite3_realloc(&b, 180);
+    assert(is_null(&oom_r));
+    let (out1, m1, f1, r1) = eng.snapshot();
+    assert_eq(out1, 164_i64);
+    assert_eq(m1, 2_i64);
+    assert_eq(f1, 0_i64);
+    assert_eq(r1, 0_i64);
+
+    // Realloc growth within limit succeeds
+    let b2 = eng.sqlite3_realloc(&b, 120);
+    assert(!is_null(&b2));
+    assert_eq(eng.sqlite3_msize(&b2), 120_i64);
+
+    // Realloc to 0 frees the handle and returns NULL
+    let freed = eng.sqlite3_realloc(&b2, 0);
+    assert(is_null(&freed));
+
+    // Freeing NULL is a no-op; freeing a returns outstanding bytes to 0
+    eng.sqlite3_free(&null_handle());
+    eng.sqlite3_free(&a);
+    let (out2, m2, f2, r2) = eng.snapshot();
+    assert_eq(out2, 0_i64);
+    assert_eq(m2, 2_i64);
+    assert_eq(f2, 2_i64);
+    assert_eq(r2, 1_i64);
+}

@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/finalize/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, finalize, outcome
+
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
+mount core.database.sqlite.native.finalize.outcome.{
+    FinalizeOutcome, is_ok, outcome_code, outcome_reason, from_last_step,
+};
+
+@test
+fn test_finalize_outcome_sticky_error_semantics() {
+    let ok = FinalizeOutcome.FoOk;
+    assert(is_ok(&ok));
+    assert_eq(outcome_code(&ok), 0);
+    assert_eq(outcome_reason(&ok), "");
+
+    let ok_from_done = from_last_step(
+        &PrimaryCode.PcDone,
+        extended_of(PrimaryCode.PcDone, 0),
+        "completed".clone(),
+    );
+    assert(is_ok(&ok_from_done));
+    assert_eq(outcome_code(&ok_from_done), 0);
+
+    let ok_from_row = from_last_step(
+        &PrimaryCode.PcRow,
+        extended_of(PrimaryCode.PcRow, 0),
+        "row".clone(),
+    );
+    assert(is_ok(&ok_from_row));
+
+    let sticky = from_last_step(
+        &PrimaryCode.PcConstraint,
+        extended_of(PrimaryCode.PcConstraint, 2),
+        "UNIQUE failed".clone(),
+    );
+    assert(!is_ok(&sticky));
+    assert_eq(outcome_code(&sticky), 19 + 2 * 256);
+    assert_eq(outcome_reason(&sticky), "UNIQUE failed");
+}

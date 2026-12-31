@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/filename_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, filename_api, engine
+
+mount core.database.sqlite.native.filename_api.filename.{new_handle};
+mount core.database.sqlite.native.filename_api.uri.{new_params};
+mount core.database.sqlite.native.filename_api.engine.{
+    sqlite3_filename_database, sqlite3_filename_journal,
+    sqlite3_filename_wal, sqlite3_filename_super_journal,
+    sqlite3_uri_parameter, sqlite3_uri_boolean, sqlite3_uri_int64, sqlite3_uri_key,
+};
+
+@test
+fn test_filename_engine_c_api_accessors() {
+    let h = new_handle("orders.sqlite".clone());
+    assert_eq(sqlite3_filename_database(&h), "orders.sqlite");
+    assert_eq(sqlite3_filename_journal(&h), "orders.sqlite-journal");
+    assert_eq(sqlite3_filename_wal(&h), "orders.sqlite-wal");
+    assert_eq(sqlite3_filename_super_journal(&h), "orders.sqlite-mj");
+
+    let mut ps = new_params();
+    ps.add("nolock".clone(), "on".clone());
+    ps.add("busy_timeout".clone(), "2500".clone());
+    ps.add("mode".clone(), "rwc".clone());
+
+    assert_eq(sqlite3_uri_parameter(&ps, &"mode".clone()), Maybe.Some("rwc".clone()));
+    assert_eq(sqlite3_uri_parameter(&ps, &"absent".clone()), Maybe.None);
+    assert(sqlite3_uri_boolean(&ps, &"nolock".clone(), false));
+    assert(!sqlite3_uri_boolean(&ps, &"absent".clone(), false));
+    assert_eq(sqlite3_uri_int64(&ps, &"busy_timeout".clone(), 0_i64), 2500_i64);
+    assert_eq(sqlite3_uri_int64(&ps, &"absent".clone(), 99_i64), 99_i64);
+    assert_eq(sqlite3_uri_key(&ps, 0), Maybe.Some("nolock".clone()));
+    assert_eq(sqlite3_uri_key(&ps, 1), Maybe.Some("busy_timeout".clone()));
+    assert_eq(sqlite3_uri_key(&ps, 9), Maybe.None);
+}

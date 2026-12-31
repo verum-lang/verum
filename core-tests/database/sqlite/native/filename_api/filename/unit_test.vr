@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/filename_api/filename/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, filename_api, filename
+
+mount core.database.sqlite.native.filename_api.filename.{
+    new_handle, sqlite3_filename_database, sqlite3_filename_journal,
+    sqlite3_filename_wal, sqlite3_filename_super_journal,
+};
+
+@test
+fn test_filename_handle_sidecars() {
+    let h = new_handle("/var/data/app.db".clone());
+    assert_eq(sqlite3_filename_database(&h), "/var/data/app.db");
+    assert_eq(sqlite3_filename_journal(&h), "/var/data/app.db-journal");
+    assert_eq(sqlite3_filename_wal(&h), "/var/data/app.db-wal");
+    assert_eq(sqlite3_filename_super_journal(&h), "/var/data/app.db-mj");
+}

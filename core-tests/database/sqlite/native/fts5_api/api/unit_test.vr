@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/fts5_api/api/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fts5_api, api
+
+mount core.database.sqlite.native.fts5_api.api.{
+    default_api, legacy_v1_api, supports_v2_tokenizer,
+};
+
+@test
+fn test_fts5_api_vtable_versions() {
+    let v3 = default_api();
+    assert(supports_v2_tokenizer(&v3));
+
+    let v1 = legacy_v1_api();
+    assert(!supports_v2_tokenizer(&v1));
+}

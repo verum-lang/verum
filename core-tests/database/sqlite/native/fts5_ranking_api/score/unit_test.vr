@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/fts5_ranking_api/score/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fts5_ranking_api, score
+
+mount core.database.sqlite.native.fts5_ranking_api.params.{sqlite_default};
+mount core.database.sqlite.native.fts5_ranking_api.score.{
+    idf_rank, term_score, accumulate, sqlite_polarity,
+};
+
+@test
+fn test_bm25_scoring_monotonicity_and_polarity() {
+    let params = sqlite_default();
+
+    let rare_idf = idf_rank(100_i64, 2_i64);
+    let common_idf = idf_rank(100_i64, 50_i64);
+    assert(rare_idf > common_idf);
+
+    let zero_tf = term_score(0_i64, 100_i64, 100.0, &params, rare_idf);
+    assert_eq(zero_tf, 0.0);
+
+    let low_tf = term_score(1_i64, 100_i64, 100.0, &params, rare_idf);
+    let high_tf = term_score(4_i64, 100_i64, 100.0, &params, rare_idf);
+    assert(high_tf > low_tf);
+
+    let short_doc = term_score(2_i64, 50_i64, 100.0, &params, rare_idf);
+    let long_doc = term_score(2_i64, 200_i64, 100.0, &params, rare_idf);
+    assert(short_doc > long_doc);
+
+    let total = accumulate(low_tf, common_idf);
+    assert(total > low_tf);
+    assert(sqlite_polarity(total) < 0.0);
+    assert_eq(sqlite_polarity(0.0), 0.0);
+}

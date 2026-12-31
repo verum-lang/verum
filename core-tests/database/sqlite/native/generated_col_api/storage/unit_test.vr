@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/generated_col_api/storage/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, generated_col_api, storage
+
+mount core.database.sqlite.native.generated_col_api.storage.{
+    GenStorage, storage_name, is_virtual, is_stored,
+    consumes_disk_space, default_storage,
+};
+
+@test
+fn test_generated_column_storage_classes() {
+    let v = default_storage();
+    let s = GenStorage.GsStored;
+
+    assert_eq(storage_name(&v), "VIRTUAL");
+    assert_eq(storage_name(&s), "STORED");
+    assert(is_virtual(&v) && !is_stored(&v));
+    assert(!is_virtual(&s) && is_stored(&s));
+    assert(!consumes_disk_space(&v));
+    assert(consumes_disk_space(&s));
+}

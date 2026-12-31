@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/full_outer_join_api/pair/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, full_outer_join_api, pair
+
+mount core.database.sqlite.native.full_outer_join_api.join_kind.{JoinKind};
+mount core.database.sqlite.native.full_outer_join_api.pair.{
+    new, with_on, as_natural, keeps_left_unmatched, keeps_right_unmatched, has_on,
+};
+
+@test
+fn test_join_alias_pair_builders_and_predicates() {
+    let p0 = new("a".clone(), "b".clone(), JoinKind.JkFull);
+    assert(!has_on(&p0));
+    assert(keeps_left_unmatched(&p0));
+    assert(keeps_right_unmatched(&p0));
+
+    let p1 = as_natural(with_on(p0, 3));
+    assert(has_on(&p1));
+    assert(keeps_left_unmatched(&p1));
+    assert(keeps_right_unmatched(&p1));
+
+    let p_left = new("l".clone(), "r".clone(), JoinKind.JkLeft);
+    assert(keeps_left_unmatched(&p_left));
+    assert(!keeps_right_unmatched(&p_left));
+
+    let p_inner = new("x".clone(), "y".clone(), JoinKind.JkInner);
+    assert(!keeps_left_unmatched(&p_inner));
+    assert(!keeps_right_unmatched(&p_inner));
+}

@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/fts5_ranking_api/params/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fts5_ranking_api, params
+
+mount core.database.sqlite.native.fts5_ranking_api.params.{
+    sqlite_default, permissive_default, is_valid,
+    length_normalization_disabled, saturates_immediately,
+};
+
+@test
+fn test_bm25_params_defaults_and_validation() {
+    let d = sqlite_default();
+    assert(is_valid(&d));
+    assert(!length_normalization_disabled(&d));
+    assert(!saturates_immediately(&d));
+
+    let p = permissive_default();
+    assert(is_valid(&p));
+    assert(!length_normalization_disabled(&p));
+    assert(!saturates_immediately(&p));
+}

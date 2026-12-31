@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/free_api/ptr/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, free_api, ptr
+
+mount core.database.sqlite.native.free_api.ptr.{
+    null_handle, new_handle, is_null,
+};
+
+@test
+fn test_opaque_handle_null_and_valid() {
+    let nil_h = null_handle();
+    assert(is_null(&nil_h));
+
+    let zero_id = new_handle(0_i64, 16_i64);
+    assert(is_null(&zero_id));
+
+    let h = new_handle(7_i64, 256_i64);
+    assert(!is_null(&h));
+}

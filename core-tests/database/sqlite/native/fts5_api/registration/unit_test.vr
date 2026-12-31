@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/fts5_api/registration/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fts5_api, registration
+
+mount core.database.sqlite.native.fts5_api.registration.{
+    tokenizer_decl, aux_fn_decl, new_registry,
+};
+
+@test
+fn test_fts5_registry_tokenizers_and_aux_fns() {
+    let mut reg = new_registry();
+    assert_eq(reg.find_tokenizer(&"unicode61".clone()), -1);
+    assert_eq(reg.find_aux(&"bm25".clone()), -1);
+
+    assert(reg.register_tokenizer(tokenizer_decl("unicode61".clone(), 0_i64, false)));
+    assert(reg.register_tokenizer(tokenizer_decl("icu_v2".clone(), 42_i64, true)));
+    assert(!reg.register_tokenizer(tokenizer_decl("unicode61".clone(), 1_i64, false)));
+
+    assert_eq(reg.find_tokenizer(&"unicode61".clone()), 0);
+    assert_eq(reg.find_tokenizer(&"icu_v2".clone()), 1);
+
+    assert(reg.register_aux(aux_fn_decl("highlight".clone(), 7_i64)));
+    assert(reg.register_aux(aux_fn_decl("snippet".clone(), 8_i64)));
+    assert(!reg.register_aux(aux_fn_decl("highlight".clone(), 9_i64)));
+
+    assert_eq(reg.find_aux(&"highlight".clone()), 0);
+    assert_eq(reg.find_aux(&"snippet".clone()), 1);
+}

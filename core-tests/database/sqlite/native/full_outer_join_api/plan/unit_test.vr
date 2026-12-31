@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/full_outer_join_api/plan/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, full_outer_join_api, plan
+
+mount core.database.sqlite.native.full_outer_join_api.join_kind.{JoinKind};
+mount core.database.sqlite.native.full_outer_join_api.pair.{new};
+mount core.database.sqlite.native.full_outer_join_api.plan.{
+    JoinStrategy, strategy_name, default_strategy, needs_right_fillup, uses_hash_build,
+};
+
+@test
+fn test_join_strategy_selection_and_traits() {
+    let s_inner = default_strategy(&new("a".clone(), "b".clone(), JoinKind.JkInner));
+    let s_left = default_strategy(&new("a".clone(), "b".clone(), JoinKind.JkLeft));
+    let s_right = default_strategy(&new("a".clone(), "b".clone(), JoinKind.JkRight));
+    let s_full = default_strategy(&new("a".clone(), "b".clone(), JoinKind.JkFull));
+    let s_hash = JoinStrategy.JsNestedLoopWithHash;
+
+    assert_eq(strategy_name(&s_inner), "NestedLoop");
+    assert_eq(strategy_name(&s_left), "LeftOuterScan");
+    assert_eq(strategy_name(&s_right), "LeftOuterScan");
+    assert_eq(strategy_name(&s_full), "LeftThenRightFillup");
+    assert_eq(strategy_name(&s_hash), "NestedLoopWithHash");
+
+    assert(!needs_right_fillup(&s_inner));
+    assert(!needs_right_fillup(&s_left));
+    assert(needs_right_fillup(&s_full));
+
+    assert(!uses_hash_build(&s_inner));
+    assert(!uses_hash_build(&s_left));
+    assert(uses_hash_build(&s_hash));
+    assert(uses_hash_build(&s_full));
+}

@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/filename_api/uri/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, filename_api, uri
+
+mount core.database.sqlite.native.filename_api.uri.{
+    param, new_params, from_list, interpret_boolean, interpret_int64,
+};
+
+@test
+fn test_uri_parameters_order_lookup_and_decoders() {
+    let mut ps = new_params();
+    assert_eq(ps.len(), 0);
+    ps.add("mode".clone(), "ro".clone());
+    ps.add("immutable".clone(), "yes".clone());
+    ps.add("cache_size".clone(), "4096".clone());
+    assert_eq(ps.len(), 3);
+
+    assert_eq(ps.parameter(&"mode".clone()), Maybe.Some("ro".clone()));
+    assert_eq(ps.parameter(&"missing".clone()), Maybe.None);
+    assert_eq(ps.key(0), Maybe.Some("mode".clone()));
+    assert_eq(ps.key(2), Maybe.Some("cache_size".clone()));
+    assert_eq(ps.key(5), Maybe.None);
+
+    let list_ps = from_list([param("vfs".clone(), "unix".clone())]);
+    assert_eq(list_ps.len(), 1);
+    assert_eq(list_ps.parameter(&"vfs".clone()), Maybe.Some("unix".clone()));
+
+    assert(interpret_boolean(&"true".clone(), false));
+    assert(!interpret_boolean(&"off".clone(), true));
+    assert(interpret_boolean(&"invalid".clone(), true));
+    assert_eq(interpret_int64(&"-128".clone(), 0_i64), -128_i64);
+    assert_eq(interpret_int64(&"0x10".clone(), 0_i64), 16_i64);
+    assert_eq(interpret_int64(&"nope".clone(), 77_i64), 77_i64);
+}

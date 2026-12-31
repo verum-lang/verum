@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/freelist_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, freelist_api, kind
+
+mount core.database.sqlite.native.freelist_api.kind.{
+    FreePageKind, kind_name, is_trunk, trunk_header_size,
+    trunk_leaf_slot_size, max_leaves_in_trunk,
+};
+
+@test
+fn test_freelist_page_kinds_and_trunk_capacity() {
+    let trunk = FreePageKind.FkTrunk;
+    let leaf = FreePageKind.FkLeaf;
+
+    assert_eq(kind_name(&trunk), "trunk");
+    assert_eq(kind_name(&leaf), "leaf");
+    assert(is_trunk(&trunk));
+    assert(!is_trunk(&leaf));
+
+    assert_eq(trunk_header_size(), 8);
+    assert_eq(trunk_leaf_slot_size(), 4);
+    assert_eq(max_leaves_in_trunk(4096), 1022);
+    assert_eq(max_leaves_in_trunk(512), 126);
+}

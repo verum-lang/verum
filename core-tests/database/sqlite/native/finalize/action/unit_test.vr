@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/finalize/action/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, finalize, action
+
+mount core.database.sqlite.native.finalize.action.{
+    FinalizeAction, action_name, destroys_stmt, preserves_bindings,
+};
+
+@test
+fn test_finalize_actions_and_semantics() {
+    let fin = FinalizeAction.FaFinalize;
+    let rst = FinalizeAction.FaReset;
+    let clr = FinalizeAction.FaClearBindings;
+
+    assert_eq(action_name(&fin), "finalize");
+    assert_eq(action_name(&rst), "reset");
+    assert_eq(action_name(&clr), "clear_bindings");
+
+    assert(destroys_stmt(&fin));
+    assert(!destroys_stmt(&rst));
+    assert(!destroys_stmt(&clr));
+
+    assert(!preserves_bindings(&fin));
+    assert(preserves_bindings(&rst));
+    assert(!preserves_bindings(&clr));
+}

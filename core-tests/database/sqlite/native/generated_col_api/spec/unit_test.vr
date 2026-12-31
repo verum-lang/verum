@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/generated_col_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, generated_col_api, spec
+
+mount core.database.sqlite.native.generated_col_api.spec.{
+    new_virtual, new_stored, with_declared_type, occupies_disk, allowed_in_constraint,
+};
+
+@test
+fn test_generated_column_spec_virtual_vs_stored() {
+    let v = with_declared_type(new_virtual("b".clone(), "a + 1".clone()), "INTEGER".clone());
+    assert(!occupies_disk(&v));
+    assert(!allowed_in_constraint(&v));
+
+    let s = with_declared_type(new_stored("c".clone(), "a * 2".clone()), "INTEGER".clone());
+    assert(occupies_disk(&s));
+    assert(allowed_in_constraint(&s));
+}

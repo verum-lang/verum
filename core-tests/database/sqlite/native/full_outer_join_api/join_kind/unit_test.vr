@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/full_outer_join_api/join_kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, full_outer_join_api, join_kind
+
+mount core.database.sqlite.native.full_outer_join_api.join_kind.{
+    JoinKind, kind_name, preserves_left, preserves_right,
+    is_outer, is_cross, reorder_allowed,
+};
+
+@test
+fn test_join_kind_properties_and_reorder_gates() {
+    let inner = JoinKind.JkInner;
+    let left = JoinKind.JkLeft;
+    let right = JoinKind.JkRight;
+    let full = JoinKind.JkFull;
+    let cross = JoinKind.JkCross;
+
+    assert_eq(kind_name(&inner), "INNER");
+    assert_eq(kind_name(&left), "LEFT OUTER");
+    assert_eq(kind_name(&right), "RIGHT OUTER");
+    assert_eq(kind_name(&full), "FULL OUTER");
+    assert_eq(kind_name(&cross), "CROSS");
+
+    assert(!preserves_left(&inner) && !preserves_right(&inner));
+    assert(preserves_left(&left) && !preserves_right(&left));
+    assert(!preserves_left(&right) && preserves_right(&right));
+    assert(preserves_left(&full) && preserves_right(&full));
+
+    assert(!is_outer(&inner) && !is_outer(&cross));
+    assert(is_outer(&left) && is_outer(&right) && is_outer(&full));
+    assert(is_cross(&cross) && !is_cross(&inner));
+
+    assert(reorder_allowed(&inner));
+    assert(!reorder_allowed(&cross));
+    assert(!reorder_allowed(&left));
+    assert(!reorder_allowed(&right));
+    assert(!reorder_allowed(&full));
+}
