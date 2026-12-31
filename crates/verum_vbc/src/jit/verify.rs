@@ -758,9 +758,13 @@ impl LoopCandidate {
     pub(super) fn verify(
         self,
         module: &VbcModule,
+        chains: &mut List<VerifiedOsrLoop>,
         resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
     ) -> List<VerifiedOsrLoop> {
-        verify_loop_regions(module, self.0, &module.typed_facts, resolve_callee, LoopRoute::Image)
+        verify_loop_regions(
+            module, self.0, &module.typed_facts, resolve_callee, LoopRoute::Image,
+            Some(chains),
+        )
     }
 }
 
@@ -2708,7 +2712,10 @@ pub fn verify_osr_loop_regions_with_callees(
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> List<VerifiedOsrLoop> {
-    verify_loop_regions(module, func_id, facts, resolve_callee, LoopRoute::External)
+    verify_loop_regions(
+        module, func_id, facts, resolve_callee, LoopRoute::External,
+        None,
+    )
 }
 
 /// The portable executor can stop before an interior return. Do not pass
@@ -2725,6 +2732,7 @@ pub(crate) fn verify_portable_loop_regions(
         facts,
         &mut |_| CalleeResolution::Unavailable,
         LoopRoute::Portable,
+        None,
     )
 }
 
@@ -2735,12 +2743,112 @@ enum LoopRoute {
     Portable,
 }
 
+// Propose disjoint chains only after verifying their constituent loops.
+// A clean loop must leave through its lexical successor. The intervening
+// code has no control transfers, calls, storage operations or ownership
+// changes. The ordinary verifier still checks the entire proposed graph.
+fn osr_chain_spans(
+    loops: &[VerifiedOsrLoop],
+    decoded: &[(u32, u32, Instruction)],
+    indices: &Map<u32, usize>,
+    allowed: impl Fn(&Instruction) -> bool,
+) -> List<(usize, usize)> {
+    use Instruction as I;
+
+    let mut spans = List::new();
+    let mut run: Option<(usize, usize, usize)> = None;
+    for osr in loops {
+        let start = indices[&osr.entry_pc];
+        let count = osr.region.instructions.len() - osr.exit_pcs.len();
+        let end = start + count - 1;
+        let clean = osr.exit_pcs.as_slice() == [decoded[end].1]
+            && osr
+                .region
+                .view_params
+                .iter()
+                .all(|v| matches!(v.kind, ViewKind::DynamicArray { .. }))
+            && osr.region.instructions.as_slice()[..count]
+                .iter()
+                .all(|i| !i.deopt_to_tier0 && !matches!(i.instr, Instruction::Call { .. }));
+        if let Some((first, last, tail)) = run {
+            if clean
+                && tail < start
+                && decoded[tail + 1..start].iter().all(|(_, _, op)| {
+                    matches!(
+                        op,
+                        I::Nop
+                            | I::Mov { .. }
+                            | I::LoadI { .. }
+                            | I::LoadSmallI { .. }
+                            | I::LoadF { .. }
+                            | I::LoadK { .. }
+                            | I::LoadTrue { .. }
+                            | I::LoadFalse { .. }
+                            | I::LoadUnit { .. }
+                            | I::UnaryI { .. }
+                            | I::UnaryF { .. }
+                            | I::BinaryF { .. }
+                            | I::BinaryI { .. }
+                    ) && allowed(op)
+                })
+            {
+                run = Some((first, start, end));
+                continue;
+            }
+            if first != last {
+                spans.push((first, tail));
+            }
+        }
+        run = clean.then_some((start, start, end));
+    }
+    if let Some((first, last, tail)) = run
+        && first != last
+    {
+        spans.push((first, tail));
+    }
+    if spans.is_empty() {
+        return spans;
+    }
+    // The full verifier checks ordinary incoming branches. Switch arms,
+    // exception handlers and other transfers outside that table cannot
+    // originate in a chain. Reject any such entry into its interior.
+    let mut extra_targets = List::from_elem(false, decoded.len());
+    for (_, next_pc, op) in decoded {
+        if !matches!(
+            op,
+            Instruction::TryBegin { .. }
+                | Instruction::Switch { .. }
+                | Instruction::Guard { .. }
+                | Instruction::CtxProvide { .. }
+                | Instruction::ProvideContextMethods { .. }
+        ) {
+            continue;
+        }
+        let mut valid = true;
+        crate::bytecode::map_control_offsets(&mut op.clone(), |offset| {
+            let target = i64::from(*next_pc) + i64::from(offset);
+            if let Some(&idx) = u32::try_from(target).ok().and_then(|pc| indices.get(&pc)) {
+                extra_targets[idx] = true;
+            } else {
+                valid = false;
+            }
+            offset
+        });
+        if !valid {
+            return List::new();
+        }
+    }
+    spans.retain(|&(first, tail)| !extra_targets.as_slice()[first + 1..=tail].contains(&true));
+    spans
+}
+
 fn verify_loop_regions(
     module: &VbcModule,
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
     route: LoopRoute,
+    mut chains: Option<&mut List<VerifiedOsrLoop>>,
 ) -> List<VerifiedOsrLoop> {
     let allow_returns = route == LoopRoute::Portable;
     let mut safe_resolve = |callee: FunctionId| -> CalleeResolution {
@@ -3011,10 +3119,9 @@ fn verify_loop_regions(
     });
     for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
         if let Some(target) = branch_target(instr, next_pc) {
-            let Ok(target_u32) = u32::try_from(target) else {
-                continue;
-            };
-            let Some(&target_idx) = pc_to_full_idx.get(&target_u32) else {
+            let Some(&target_idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
+                // Invalid transfers cannot certify a new single-entry graph.
+                chains = None;
                 continue;
             };
             full_targets[idx] = Some(target_idx);
@@ -3111,7 +3218,25 @@ fn verify_loop_regions(
     let n_regs = usize::from(desc.register_count);
     let mut used_mask = List::from_elem(false, n_regs);
 
-    'interval: for (start_idx, end_idx) in intervals {
+    let mut ranges = intervals.into_iter();
+    let mut joining = false;
+    'interval: loop {
+        let range = ranges.next();
+        let range = if range.is_none()
+            && !joining
+            && chains.is_some()
+            && results.len() > 1
+            && !address_taken.contains(&true)
+        {
+            // A single second pass over disjoint spans. Never join joined graphs.
+            joining = true;
+            ranges = osr_chain_spans(&results, &decoded, &pc_to_full_idx, &is_osr_op_allowed)
+                .into_iter();
+            ranges.next()
+        } else {
+            range
+        };
+        let Some((start_idx, end_idx)) = range else { break };
         // Header must be a comparison/loop-guard opcode (or `Len` for native OSR)
         // matching our O(1) OSR hook.
         if !(matches!(
@@ -3289,7 +3414,7 @@ fn verify_loop_regions(
                 // portable graph requires closed control flow and may hand
                 // off an interior return only after the whole-function
                 // check above ruled out alternate entries into its gap.
-                if rel == 0 || allow_returns {
+                if joining || rel == 0 || allow_returns {
                     continue 'interval;
                 }
                 loop_deopt[rel] = true;
@@ -4951,13 +5076,31 @@ fn verify_loop_regions(
             instructions: region_instrs,
             pc_to_index: region_pc_to_index,
         };
-        results.push(VerifiedOsrLoop {
+        let verified = VerifiedOsrLoop {
             entry_pc: decoded[start_idx].0,
             exit_pcs,
             live_in_scalars,
             written_regs,
             region,
-        });
+        };
+        if joining {
+            // Require the same live inputs, including view layout and permissions.
+            // No extra guard, field projection or move of a borrowed view may
+            // be hidden inside a connector.
+            if let Ok(head) = results.binary_search_by_key(&verified.entry_pc, |l| l.entry_pc)
+                && verified.region.view_params == results[head].region.view_params
+                && verified.live_in_scalars == results[head].live_in_scalars
+                && verified.region.instructions.iter().all(|op| match op.instr {
+                    Instruction::Mov { src, .. } => op.in_slot_kinds[usize::from(src.0)].is_live_value(),
+                    _ => true,
+                })
+                && let Some(out) = chains.as_deref_mut()
+            {
+                out.push(verified);
+            }
+            continue;
+        }
+        results.push(verified);
     }
 
     results

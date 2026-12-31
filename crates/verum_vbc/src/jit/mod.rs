@@ -15,6 +15,10 @@
 #[path = "../../tests/interpreter/jit_body_admission.rs"]
 mod body_admission;
 
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_osr_chain.rs"]
+mod osr_chain;
+
 pub mod aarch64;
 pub mod backend;
 pub mod exec_mem;
@@ -557,6 +561,8 @@ impl CompiledEntry {
 /// Compact runtime metadata for one verified mid-function OSR loop region
 /// stored inside [`JitCache`].
 pub struct CompiledOsrLoop {
+    // At most one reverified alternative, never another chain.
+    chain: Option<Box<CompiledOsrLoop>>,
     entry_pc: u32,
     exit_pcs: List<u32>,
     entry_ptr: usize,
@@ -570,6 +576,45 @@ pub struct CompiledOsrLoop {
 }
 
 impl CompiledOsrLoop {
+    // Complete the ordinary entries before spending any arena space on alternatives.
+    // A failed single never becomes reachable through a larger compilation.
+    fn install_group(
+        singles: List<VerifiedOsrLoop>,
+        chains: List<VerifiedOsrLoop>,
+        mut emit: impl FnMut(VerifiedOsrLoop) -> Option<Self>,
+    ) -> List<Self> {
+        let count = singles.len();
+        let mut installed = List::with_capacity(count);
+        installed.extend(singles.into_iter().filter_map(&mut emit));
+        if installed.len() == count {
+            for long in chains {
+                if let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc) {
+                    installed[head].chain = emit(long).map(Box::new);
+                }
+            }
+        }
+        installed
+    }
+
+    #[inline]
+    fn for_budget(
+        &self,
+        allowance: Option<u64>,
+        before: u64,
+        views: &[JitArrayView],
+    ) -> &Self {
+        let Some(chain) = self.chain.as_deref() else { return self };
+        let fits = match allowance {
+            Some(available) => available >= chain.max_segment_steps,
+            None => fits_unmetered(before, chain.max_segment_steps, true),
+        };
+        if fits && chain_views_disjoint(&self.view_params, views) {
+            chain
+        } else {
+            self
+        }
+    }
+
     #[inline]
     fn slot_kinds_at_pc(&self, vbc_pc: u32) -> &[ScalarSlotKind] {
         self.deopt_slot_maps
@@ -764,8 +809,10 @@ impl JitCache {
         debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops(_)));
         let metered = *self.metered.get_or_insert(false);
         let mut nested_frames = 0u8;
-        let verified_loops: List<VerifiedOsrLoop> = candidate.verify(
+        let mut chains = List::new();
+        let verified_loops = candidate.verify(
             module,
+            &mut chains,
             &mut |callee_id| {
                 if callee_id.0 as usize >= self.verified_functions {
                     return CalleeResolution::Unavailable;
@@ -784,29 +831,9 @@ impl JitCache {
                 }
             },
         );
-        let mut compiled: List<CompiledOsrLoop> = List::with_capacity(verified_loops.len());
-        for mut osr in verified_loops {
-            let Ok(emitted) = emit_host_region(&osr.region, metered) else {
-                continue;
-            };
-            let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
-                continue;
-            };
-            let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
-            let deopt_slot_maps = take_deopt_rows(&mut osr.region, &emitted.deopt_pcs);
-            compiled.push(CompiledOsrLoop {
-                entry_pc: osr.entry_pc,
-                exit_pcs: osr.exit_pcs,
-                entry_ptr: ptr.as_ptr() as usize,
-                register_count: osr.region.register_count,
-                view_params: osr.region.view_params,
-                live_in_scalars: osr.live_in_scalars,
-                written_regs: osr.written_regs,
-                nested_frames: loop_nested,
-                max_segment_steps,
-                deopt_slot_maps,
-            });
-        }
+        let compiled = CompiledOsrLoop::install_group(verified_loops, chains, |osr| {
+            Self::emit_osr_loop(&mut self.arena, osr, metered, nested_frames)
+        });
         self.slots[idx] = if compiled.is_empty() {
             JitSlot::Interpreted
         } else {
@@ -814,6 +841,31 @@ impl JitCache {
             self.loop_groups.push(compiled);
             JitSlot::Loops(group)
         };
+    }
+
+    fn emit_osr_loop(
+        arena: &mut ExecCodeArena,
+        mut osr: VerifiedOsrLoop,
+        metered: bool,
+        nested_frames: u8,
+    ) -> Option<CompiledOsrLoop> {
+        let emitted = emit_host_region(&osr.region, metered).ok()?;
+        let ptr = arena.allocate(emitted.code.as_slice()).ok()?;
+        let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
+        let deopt_slot_maps = take_deopt_rows(&mut osr.region, &emitted.deopt_pcs);
+        Some(CompiledOsrLoop {
+            chain: None,
+            entry_pc: osr.entry_pc,
+            exit_pcs: osr.exit_pcs,
+            entry_ptr: ptr.as_ptr() as usize,
+            register_count: osr.region.register_count,
+            view_params: osr.region.view_params,
+            live_in_scalars: osr.live_in_scalars,
+            written_regs: osr.written_regs,
+            nested_frames: loop_nested,
+            max_segment_steps,
+            deopt_slot_maps,
+        })
     }
 
     /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
@@ -1473,6 +1525,43 @@ fn run_native_window(
     })
 }
 
+// A longer native lifetime must not carry an aliased writable view
+// across a former dispatch boundary. Reject even partial byte overlaps.
+fn chain_views_disjoint(params: &[VerifiedArrayViewParam], views: &[JitArrayView]) -> bool {
+    if params.len() != views.len() {
+        return false;
+    }
+    let extent = |v: &JitArrayView| {
+        let start = v.data as usize;
+        let bytes = usize::try_from(v.len).ok()?.checked_mul(size_of::<u64>())?;
+        Some(start..start.checked_add(bytes)?)
+    };
+    for (i, a) in params.iter().enumerate() {
+        if usize::from(a.view_idx) != i {
+            return false;
+        }
+        for b in &params[..i] {
+            if !a.writable && !b.writable {
+                continue;
+            }
+            let Some(left) = extent(&views[usize::from(a.view_idx)]) else {
+                return false;
+            };
+            let Some(right) = extent(&views[usize::from(b.view_idx)]) else {
+                return false;
+            };
+            if !left.is_empty()
+                && !right.is_empty()
+                && left.start < right.end
+                && right.start < left.end
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Attempt mid-function on-stack replacement (OSR) for a verified pure
 /// numeric/array loop header at `(func_id, entry_pc)`.
 pub(crate) fn try_execute_live_osr_loop(
@@ -1527,13 +1616,14 @@ pub(crate) fn try_execute_live_osr_loop(
             return Ok(LiveJitStep::Skipped);
         }
         let active_views = &stack_views[..view_params.len()];
+        let before = state.global_instruction_count.saturating_sub(1);
+        let loop_entry = loop_entry.for_budget(allowance, before, active_views);
 
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
         } else {
             NATIVE_FUEL
         };
-        let before = state.global_instruction_count.saturating_sub(1);
         if let Some(available) = allowance {
             let segments = available / loop_entry.max_segment_steps;
             if segments == 0 {
