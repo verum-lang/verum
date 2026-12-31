@@ -334,7 +334,7 @@ fn record_retirement_rechecks_every_field_and_late_witness_before_any_release() 
                     size_of::<Value>(),
                 );
             }
-            Case::PendingWitness => state.pending_call_witness = Some(Heap::new([NUM])),
+            Case::PendingWitness => state.pending_call_witness = Some([NUM].into()),
             Case::ChangedImage => state.module = (*state.module).clone().into(),
             Case::Readmitted => {
                 assert_eq!(state.transient.local_lists.records.plans.len(), 1);

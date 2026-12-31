@@ -1035,7 +1035,7 @@ pub(crate) fn call_function_sync_with_witnesses(
     state: &mut InterpreterState,
     func_id: FunctionId,
     args: &[Value],
-    witnesses: Option<Box<[crate::types::TypeRef]>>,
+    witnesses: Option<super::WitnessTable>,
 ) -> InterpreterResult<Value> {
     enter_function_sync(state, func_id, args, witnesses, false)
 }
@@ -1074,7 +1074,7 @@ pub(super) fn call_function_sync_preserving_throw(
 
 fn enter_function_sync(
     state: &mut InterpreterState, func_id: FunctionId, args: &[Value],
-    witnesses: Option<Box<[crate::types::TypeRef]>>, spawn_parameters_checked: bool,
+    witnesses: Option<super::WitnessTable>, spawn_parameters_checked: bool,
 ) -> InterpreterResult<Value> {
     let func = state
         .module
@@ -1091,7 +1091,7 @@ fn enter_function_sync(
         for (i, value) in args.iter().enumerate() {
             state.registers.set(base, Reg(i as u16), *value);
         }
-        if let Some(witnesses) = witnesses { state.call_stack.set_generic_witnesses(witnesses); }
+        if let Some(witnesses) = witnesses { state.call_stack.attach_witnesses(witnesses); }
     })
 }
 
@@ -3039,7 +3039,7 @@ mod script_sync_boundary_tests {
                 handler_pc: 999, stack_depth: 1, reg_base: 0, func_id: FunctionId(0), grad_guard_watermark: 0, hessian_watermark: None,
             });
             state.current_exception = Some(super::super::state::PendingException::Thrown(Value::from_i64(9)));
-            state.pending_call_witness = Some(vec![TypeRef::Concrete(TypeId::TEXT)].into_boxed_slice());
+            state.pending_call_witness = Some([TypeRef::Concrete(TypeId::TEXT)].into());
             let result = if closure {
                 let mut data = vec![0; 8];
                 data[..4].copy_from_slice(&1u32.to_ne_bytes());
@@ -3049,7 +3049,7 @@ mod script_sync_boundary_tests {
                 call_closure_sync(&mut state, Value::from_ptr(object.as_ptr()), &[])
             } else {
                 call_function_sync_with_witnesses(&mut state, FunctionId(1), &[],
-                    Some(vec![TypeRef::Concrete(TypeId::BOOL)].into_boxed_slice()))
+                    Some([TypeRef::Concrete(TypeId::BOOL)].into()))
             };
             assert!(matches!(result, Err(InterpreterError::Panic { ref message }) if message.contains("17")), "{result:?}");
             assert_eq!(state.call_stack.depth(), 1);

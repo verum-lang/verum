@@ -305,7 +305,7 @@ fn handler_only_call_needs_the_same_verified_image_and_unobserved_dispatch() {
     state.transient.verified = 3;
     assert!(!proof.permitted(&state, CALLER));
     state.transient.verified = 4;
-    state.pending_call_witness = Some(Heap::new([FLOAT]));
+    state.pending_call_witness = Some([FLOAT].into());
     assert!(!proof.permitted(&state, CALLER));
     state.pending_call_witness = None;
     assert!(proof.permitted(&state, CALLER));

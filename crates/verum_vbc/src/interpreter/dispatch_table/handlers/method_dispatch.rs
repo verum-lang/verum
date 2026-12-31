@@ -501,7 +501,7 @@ fn enter_declared_numeric_method(
     receiver_slot: Option<u32>,
     args: &RegRange,
     dst: Reg,
-    witnesses: Option<Box<[crate::types::TypeRef]>>,
+    witnesses: Option<WitnessTable>,
     plain_receiver: Option<Reg>,
 ) -> InterpreterResult<DispatchResult> {
     // An observed last reader needs the actual child frame. A prefix hit
@@ -523,7 +523,7 @@ fn enter_declared_numeric_method(
     }
     let result = enter_method_body(
         state, target.function, target.register_count, dst, *args, Some(receiver),
-        witnesses.map(WitnessTable::Owned),
+        witnesses,
     );
     if observing {
         let entered = result.is_ok() && state.call_stack.depth() == 3
@@ -804,7 +804,7 @@ fn is_plain_cacheable_type_id(tid: TypeId) -> bool {
 }
 
 #[inline]
-fn callm_trace_active() -> bool {
+pub(super) fn callm_trace_active() -> bool {
     use crate::interpreter::env_flags::{self, Flag};
     env_flags::is_set(Flag::TraceCallmEq)
         || env_flags::is_set(Flag::TraceCallmFlow)
@@ -925,7 +925,7 @@ fn try_plain_heap_call_hit(
         entry.receiver_reg,
         entry.args,
         entry.dst,
-        witnesses.map(WitnessTable::Owned),
+        witnesses,
     );
     state.transient.local_lists.end_method();
     result.map(Some)
@@ -1143,7 +1143,7 @@ pub(super) fn enter_resolved_method(
     receiver_reg: Reg,
     args: RegRange,
     dst: Reg,
-    witnesses: Option<Box<[crate::types::TypeRef]>>,
+    witnesses: Option<WitnessTable>,
 ) -> InterpreterResult<DispatchResult> {
     let (registers, shape, _) = method_layout(state, target)?;
     if let Some(types) = witnesses.as_deref()
@@ -1155,7 +1155,7 @@ pub(super) fn enter_resolved_method(
         );
     }
     enter_method_frame(
-        state, target, (registers, shape), receiver, receiver_reg, args, dst, witnesses.map(WitnessTable::Owned),
+        state, target, (registers, shape), receiver, receiver_reg, args, dst, witnesses,
     )
 }
 
@@ -1273,8 +1273,7 @@ fn execute_method_call(
     // frame this dispatch pushes; every non-push outcome (builtin
     // intercept, identity fallback, error) drops it — no leakage into
     // unrelated later calls by construction.
-    let mut call_witness_sidecar: Option<Box<[crate::types::TypeRef]>> =
-        state.pending_call_witness.take();
+    let mut call_witness_sidecar = state.pending_call_witness.take();
     if let Some(unresolved) = crate::types::unresolved_method_witness(
         declared_receiver.as_ref(), declared_protocol.as_ref(),
         call_witness_sidecar.as_deref().unwrap_or_default(),
@@ -1328,7 +1327,7 @@ fn execute_method_call(
                 return Ok(result);
             }
             return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,
-                (!arguments.is_empty()).then(|| arguments.into_boxed_slice()));
+                (!arguments.is_empty()).then(|| WitnessTable::Owned(arguments.into_boxed_slice())));
         }
     }
     if let Some(witness) = call_witness_sidecar.as_deref()
@@ -1338,13 +1337,15 @@ fn execute_method_call(
         && state.conventions.receiver(&state.module, target).is_some_and(|shape| !shape.named())
         // An instance continues to normal receiver dispatch with the original
         // sidecar. Only static entry needs a canonical argument vector here.
-        && let Some(arguments) = crate::mono::canonical_type_args(function, witness)
+        && let Some(arguments) = crate::mono::canonical_argument_view(function, witness)
     {
         // The bytecode selected a complete static source body. Its receiver
         // identifies the type and contributes no runtime argument.
-        return enter_resolved_method(
-            state, target, receiver, receiver_reg, args, dst, Some(arguments.into_boxed_slice()),
-        );
+        let table = match arguments {
+            std::borrow::Cow::Borrowed(_) => call_witness_sidecar.take(),
+            std::borrow::Cow::Owned(args) => Some(WitnessTable::Owned(args.into_boxed_slice())),
+        };
+        return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, table);
     }
     let list_read_element = state.module.get_string(StringId(method_id))
         .filter(|name| matches!(name.rsplit('.').next(), Some("get" | "first" | "last")))
@@ -1397,7 +1398,7 @@ fn execute_method_call(
                     module.get_string(function.name).unwrap_or("?"),
                 ),
             })?;
-        Ok::<_, InterpreterError>(Some(arguments.into_boxed_slice()))
+        Ok::<_, InterpreterError>(Some(WitnessTable::Owned(arguments.into_boxed_slice())))
     };
 
     if let Some(declaration) = &declared_receiver
@@ -1528,7 +1529,7 @@ fn execute_method_call(
                 let witnesses = take_witness(&state.module, func_id)?;
                 return enter_method_body(
                     state, func_id, reg_count, dst, args, None,
-                    witnesses.map(WitnessTable::Owned),
+                    witnesses,
                 );
             }
             // T1328: a static call on a nominal user/stdlib type whose descriptor
@@ -2561,7 +2562,7 @@ fn execute_method_call(
                 let witnesses = take_witness(&state.module, func_id)?;
                 return enter_method_body(
                     state, func_id, reg_count, dst, args, Some(dispatch_receiver),
-                    witnesses.map(WitnessTable::Owned),
+                    witnesses,
                 );
             }
         }
@@ -5036,7 +5037,7 @@ fn execute_method_call(
             let witnesses = take_witness(&state.module, fid)?;
             return enter_method_body(
                 state, fid, reg_count, dst, args, takes_self.then_some(receiver),
-                witnesses.map(WitnessTable::Owned),
+                witnesses,
             );
         }
     }
@@ -5094,7 +5095,7 @@ fn execute_method_call(
                 let witnesses = take_witness(&state.module, fid)?;
                 return enter_method_body(
                     state, fid, reg_count, dst, args, takes_self.then_some(receiver),
-                    witnesses.map(WitnessTable::Owned),
+                    witnesses,
                 );
             }
         }

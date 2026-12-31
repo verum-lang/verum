@@ -83,7 +83,7 @@ fn start(m: VbcModule) -> InterpreterState {
 fn invoke(s: &mut InterpreterState, ty: TypeRef, value: Value) -> Result<(), InterpreterError> {
     s.set_pc(1);
     s.set_reg(Reg(2), value);
-    s.pending_call_witness = Some(Heap::new([ty]));
+    s.pending_call_witness = Some([ty].into());
     let result = DISPATCH_TABLE[Opcode::CallM as usize](s);
     assert!(s.pending_call_witness.is_none());
     result.map(|_| ())
@@ -250,6 +250,54 @@ fn instance_and_witness_queries_never_substitute_for_one_another() {
         BODY
     );
     assert_eq!(cache.witness_scans, 2);
+}
+
+#[test]
+fn identity_sidecar_keeps_the_exact_table_across_the_call_boundary() {
+    use crate::interpreter::WitnessTable;
+
+    let (mut m, _, resume) = image();
+    let binder = m.functions[1].type_params[0].clone();
+    let previous = std::mem::take(&mut m.bytecode);
+    encode_instruction(
+        &Instruction::SetCallWitness {
+            type_args: [TypeRef::Generic(binder.id)].into(),
+        },
+        &mut m.bytecode,
+    );
+    let call_pc = m.bytecode.len() as u32;
+    m.bytecode.extend_from_slice(&previous);
+    m.functions[0].is_generic = true;
+    m.functions[0].type_params.push(binder);
+    m.functions[0].bytecode_length += call_pc;
+    m.functions[1].bytecode_offset += call_pc;
+    let mut s = start(m);
+    s.transient.admit(&s.module, 1);
+    s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+    s.registers.prepare_entry();
+    for (ty, value) in [
+        (INT, Value::from_i64(73)),
+        (TypeRef::Concrete(TypeId::BOOL), Value::from_bool(false)),
+    ] {
+        let table: Arc<[TypeRef]> = [ty].into();
+        s.call_stack.clear_current_generic_witnesses();
+        s.call_stack.attach_witnesses(WitnessTable::Shared(table.clone()));
+        s.set_reg(Reg(2), value);
+        s.set_pc(1);
+        DISPATCH_TABLE[Opcode::Extended as usize](&mut s).unwrap();
+        assert_eq!(s.pc(), call_pc);
+        assert!(std::ptr::eq(s.pending_call_witness.as_deref().unwrap(), table.as_ref()));
+        s.set_pc(call_pc + 1);
+        DISPATCH_TABLE[Opcode::CallM as usize](&mut s).unwrap();
+        assert!(s.pending_call_witness.is_none());
+        assert_eq!(s.get_reg(Reg(0)).bits(), value.bits());
+        let active = s.call_stack.current_generic_witnesses().unwrap();
+        assert!(std::ptr::eq(active, table.as_ref()));
+        let frame = s.call_stack.pop_frame().unwrap();
+        assert_eq!(frame.function, BODY);
+        assert_eq!(frame.return_pc, resume + call_pc);
+        s.registers.pop_frame(frame.reg_base);
+    }
 }
 
 #[test]

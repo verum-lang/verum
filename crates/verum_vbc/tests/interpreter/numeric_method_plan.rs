@@ -349,7 +349,7 @@ fn sidecars_redispatch_ad_and_profiling_remain_observable() {
     assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(47));
     leave(&mut s);
     assert!(s.pending_deref_receiver.is_none());
-    s.pending_call_witness = Some(Box::new([TypeRef::Generic(TypeParamId(0))]));
+    s.pending_call_witness = Some([TypeRef::Generic(TypeParamId(0))].into());
     assert!(!hit(&s));
     assert!(matches!(
         invoke(&mut s),
@@ -358,7 +358,7 @@ fn sidecars_redispatch_ad_and_profiling_remain_observable() {
     assert!(s.pending_call_witness.is_none());
     assert_eq!(s.call_stack.depth(), 1);
     s.set_pc(1);
-    s.pending_call_witness = Some(Box::new([INT]));
+    s.pending_call_witness = Some([INT].into());
     assert!(!hit(&s));
     invoke(&mut s).unwrap();
     assert_eq!(s.call_stack.current_generic_witnesses().unwrap(), &[INT]);

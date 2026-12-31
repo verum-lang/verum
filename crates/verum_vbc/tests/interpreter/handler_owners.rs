@@ -78,7 +78,7 @@ fn recursive_return_retires_inner_handlers_and_the_staged_witness_only() {
     state.exception_handlers.push(handler(2, 21));
     handle_try_end(&mut state).unwrap();
     assert_eq!(state.exception_handlers.len(), 2);
-    state.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
+    state.pending_call_witness = Some([TypeRef::Concrete(TypeId::INT)].into());
     leave_frame(&mut state, 2);
     assert!(state.pending_call_witness.is_none());
     assert_eq!(state.exception_handlers.len(), 1);

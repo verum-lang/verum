@@ -633,7 +633,7 @@ pub struct InterpreterState {
     /// `Extended/SetCallWitness` for the immediately-following `CallM`.
     /// `handle_call_method` takes this at entry and attaches it to the
     /// callee frame it pushes; builtin-intercept outcomes drop it.
-    pub pending_call_witness: Option<Box<[crate::types::TypeRef]>>,
+    pub pending_call_witness: Option<super::WitnessTable>,
 
     /// Deref-hop receiver substitute (T1183).
     ///
@@ -2996,7 +2996,7 @@ impl CbgrStats {
 /// leave either one staged even if it never reached the next instruction.
 #[derive(Default)]
 pub(super) struct SuspendedCall {
-    witness: verum_common::Maybe<verum_common::Heap<[crate::types::TypeRef]>>,
+    witness: verum_common::Maybe<super::WitnessTable>,
     receiver: verum_common::Maybe<Value>,
 }
 

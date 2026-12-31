@@ -577,7 +577,7 @@ mod generic {
             assert!(key.lookup(&s.direct_calls).is_none());
             for n in [25., 47.] {
                 s.set_reg(Reg(1), Value::from_f64(n));
-                s.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
+                s.pending_call_witness = Some([TypeRef::Concrete(TypeId::INT)].into());
                 // Enable recording only on the hit. The cached operands must
                 // still follow the live transfer path for this invocation.
                 s.grad_recording = n == 47.;
@@ -661,6 +661,48 @@ mod generic {
         ));
         assert_eq!(s.pc(), resume);
         assert_eq!(s.registers.top(), 2);
+    }
+
+    #[test]
+    fn nested_generic_call_only_forwards_the_current_closed_identity() {
+        use crate::interpreter::WitnessTable;
+
+        let mut s = machine_with([TypeRef::Generic(TypeParamId(7))]);
+        Arc::make_mut(&mut s.module).functions[0].type_params.truncate(1);
+        s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+        s.registers.prepare_entry();
+        for (element, verified, observing, share) in [
+            (TypeId::INT, 0, false, false),
+            (TypeId::INT, 1, false, true),
+            (TypeId::BOOL, 1, true, false),
+            (TypeId::BOOL, 1, false, true),
+        ] {
+            let table: Arc<[TypeRef]> = [TypeRef::instantiated(
+                TypeId::LIST, [TypeRef::Concrete(element)],
+            )].into();
+            s.transient.admit(&s.module, verified);
+            s.grad_recording = observing;
+            s.call_stack.clear_current_generic_witnesses();
+            s.call_stack.attach_witnesses(WitnessTable::Shared(table.clone()));
+            assert!(GenericSite::current(&mut s).is_none());
+            handle_call_generic(&mut s).unwrap();
+            let active = s.call_stack.current_generic_witnesses().unwrap();
+            assert_eq!(active, table.as_ref());
+            assert_eq!(std::ptr::eq(active, table.as_ref()), share);
+            leave(&mut s);
+            let parent = s.call_stack.current_generic_witnesses().unwrap();
+            assert!(std::ptr::eq(parent, table.as_ref()));
+        }
+
+        // An array extent cannot be a type, even a concrete one. The
+        // substituter must reject this before the child frame is pushed.
+        let invalid = TypeRef::instantiated(
+            TypeId::ARRAY, [TypeRef::Concrete(TypeId::INT), TypeRef::Concrete(TypeId::BOOL)],
+        );
+        s.call_stack.clear_current_generic_witnesses();
+        s.call_stack.attach_witnesses(WitnessTable::Shared([invalid].into()));
+        assert!(matches!(handle_call_generic(&mut s), Err(InterpreterError::InvalidBytecode { .. })));
+        assert_eq!(s.call_stack.depth(), 1);
     }
 
     #[test]
@@ -767,7 +809,7 @@ mod generic {
                 .unwrap()
                 .witnesses.as_ref().expect("nonempty witnesses"),
         );
-        s.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
+        s.pending_call_witness = Some([TypeRef::Concrete(TypeId::INT)].into());
         s.pending_deref_receiver = Some(Value::from_f64(9.));
         s.reset();
         assert!(s.pending_call_witness.is_none());

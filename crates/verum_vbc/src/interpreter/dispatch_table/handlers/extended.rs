@@ -870,18 +870,7 @@ pub(in super::super) fn handle_extended(
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::SetCallWitness) => {
-            // #44-B generic-witness sidecar: stage the call site's static
-            // type args for the immediately-following CallM. `Generic`
-            // entries resolve against the CURRENT frame's witness table
-            // (nested generic chains), mirroring handle_call_generic.
-            let count = super::bytecode_io::read_witness_count(state)?;
-            let mut type_args: Vec<crate::types::TypeRef> =
-                Vec::with_capacity(count.min(16));
-            for _ in 0..count {
-                let tr = super::bytecode_io::read_type_ref(state)?;
-                type_args.push(state.resolve_generic_witness(&tr)?);
-            }
-            state.pending_call_witness = Some(type_args.into_boxed_slice());
+            state.pending_call_witness = Some(read_call_witnesses(state)?);
             Ok(DispatchResult::Continue)
         }
         // FIELD-ACCESS-BYNAME-1 (task #42, phase 1): runtime-resolved

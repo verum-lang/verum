@@ -405,7 +405,7 @@ fn numeric_method_preserves_witness_and_tape_across_a_paged_return() {
     let mut state = InterpreterState::new(module.into());
     state.call_stack.push_frame(FunctionId(0), 4, 0, Reg(0)).unwrap();
     state.call_stack.set_generic_witnesses(Box::new([TypeRef::Concrete(TypeId::INT)]));
-    state.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::FLOAT)]));
+    state.pending_call_witness = Some([TypeRef::Concrete(TypeId::FLOAT)].into());
     let mut parked = TaskRegisters::default();
     state.registers.push_frame(1);
     state.registers.switch_task(&mut parked);

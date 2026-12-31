@@ -55,6 +55,7 @@ mod substitution;
 
 pub use cache::MonomorphizationCache;
 pub(crate) use discovery::{
+    canonical_argument_view,
     check_callable_signature, closed_method_bodies_with_defer, closed_signature, closed_storage,
     concrete as is_concrete_type, concrete_call, witnessed_signature,
 };

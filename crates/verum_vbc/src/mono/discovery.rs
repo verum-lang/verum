@@ -136,6 +136,16 @@ mod record_projection_tests {
 /// Compact only the declared IDs: sparse shadow-witness padding is not an
 /// unresolved parameter and must not become a 32769-entry mono key.
 pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Option<Vec<TypeRef>> {
+    canonical_argument_view(func, args).map(std::borrow::Cow::into_owned)
+}
+
+/// Borrow only the complete, unmodified input. Interpreter frames can move
+/// the original table when declaration checking proves this identity.
+pub(crate) fn canonical_argument_view<'a>(
+    func: &FunctionDescriptor,
+    args: &'a [TypeRef],
+) -> Option<std::borrow::Cow<'a, [TypeRef]>> {
+    use std::borrow::Cow;
     // Classification returns no concrete edge for malformed inputs. The
     // discovery entry points diagnose the original count before filtering.
     super::checked_witness_count(args.len() as u64).ok()?;
@@ -150,14 +160,14 @@ pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Optio
         || (args.len() == func.type_params.len()
             && func.type_params.windows(2).all(|pair| pair[0].id.0 < pair[1].id.0))
     {
-        return args.iter().all(concrete).then(|| args.to_vec());
+        return args.iter().all(concrete).then_some(Cow::Borrowed(args));
     }
     if args.len() > func.type_params.len() {
         // Old metadata can omit actual const slots. Preserve a concrete
         // indexed vector in full; compacting it would erase specialization
         // identity and leave the body's LoadT for that slot unsubstituted.
         if args.iter().all(concrete) {
-            return Some(args.to_vec());
+            return Some(Cow::Borrowed(args));
         }
         // Only identity padding of an old sparse witness can be discarded.
         // A real undeclared fact mixed with unknown slots is not a complete
@@ -176,7 +186,7 @@ pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Optio
             .map(|p| subst.get(p.id).cloned())
             .collect::<Option<Vec<_>>>()?
     };
-    actual.iter().all(concrete).then_some(actual)
+    actual.iter().all(concrete).then_some(Cow::Owned(actual))
 }
 
 pub(super) fn call_target(module: &VbcModule, raw: u32, base: u32) -> Option<FunctionId> {

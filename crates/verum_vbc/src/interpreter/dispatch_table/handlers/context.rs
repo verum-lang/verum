@@ -124,7 +124,9 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
         return Err(invalid("structural context call arity differs from its selected method"));
     }
     super::method_dispatch::enter_resolved_method(state, target, value, receiver, args, dst,
-        (!witnesses.is_empty()).then(|| witnesses.into_iter().collect()))
+        (!witnesses.is_empty()).then(|| {
+            crate::interpreter::WitnessTable::Owned(witnesses.into_iter().collect())
+        }))
 }
 
 /// Enforce negative context exclusion (`using [!Context]`): panic iff the

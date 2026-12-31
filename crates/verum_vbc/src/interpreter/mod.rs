@@ -108,7 +108,7 @@ pub use registers::RegisterFile;
 pub use roots::{
     RootCategory, ShadowMarkFilter, ShadowMarkReport,
 };
-pub use stack::{CallFrame, CallStack};
+pub use stack::{CallFrame, CallStack, WitnessTable};
 pub use state::{
     CTX_TYPE_COMPUTE_DEVICE,
     CTX_TYPE_GRADIENT_TAPE,

@@ -8,7 +8,7 @@ use super::super::state::{
 };
 use super::{InterpreterError, InterpreterResult, InterpreterState, Reg, Value};
 use crate::FunctionId;
-use crate::types::TypeRef;
+use crate::interpreter::WitnessTable;
 
 #[derive(Debug, Default)]
 pub(in crate::interpreter) struct TaskContinuation {
@@ -17,7 +17,7 @@ pub(in crate::interpreter) struct TaskContinuation {
     context_stack: ContextStack,
     exception_handlers: ExceptionHandlerStack,
     current_exception: Option<PendingException>,
-    pending_call_witness: Option<Box<[TypeRef]>>,
+    pending_call_witness: Option<WitnessTable>,
     pending_deref_receiver: Option<Value>,
     awaiting_task: Option<TaskId>,
     last_generic_eq: Option<(Reg, Value, Value, u32)>,

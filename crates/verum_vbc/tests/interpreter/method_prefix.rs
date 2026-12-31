@@ -152,7 +152,7 @@ fn a_closed_prefix_shares_the_witness_but_reads_the_live_frame() {
     assert_eq!(s.get_reg(RECEIVER).try_as_i64(), Some(69));
     assert_eq!(s.bound_cache.application_hits, 1);
 
-    s.pending_call_witness = Some(Box::new([TypeRef::Generic(TypeParamId(0))]));
+    s.pending_call_witness = Some([TypeRef::Generic(TypeParamId(0))].into());
     assert!(
         matches!(invoke(&mut s), Err(InterpreterError::InvalidBytecode { pc, .. }) if pc == call as usize)
     );

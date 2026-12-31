@@ -93,7 +93,6 @@ fn compiled_call_cannot_authorize_last_use_before_ordinary_entry_or_after_reset(
 #[test]
 fn plain_call_discards_the_method_witness_on_miss_hit_and_truncated_operands() {
     use super::super::calls::handle_call;
-    use verum_common::Heap;
 
     let mut vm = machine(JitPolicy::Disabled);
     let state = &mut vm.state;
@@ -104,7 +103,7 @@ fn plain_call_discards_the_method_witness_on_miss_hit_and_truncated_operands() {
         state.set_pc(u32::from(OPERAND_PC));
         assert_eq!(Sites::plain_body(state, CALLER, OPERAND_PC).is_some(), warm);
         let witness = TypeRef::Concrete(TypeId::BOOL);
-        state.pending_call_witness = Some(Heap::new([witness.clone()]));
+        state.pending_call_witness = Some([witness.clone()].into());
         // Proof queries must leave the pending prefix for the actual handler.
         assert!(!Sites::reads_only_arguments(state, CALLER, OPERAND_PC));
         assert_eq!(state.pending_call_witness.as_deref().unwrap(), [witness]);
@@ -118,7 +117,7 @@ fn plain_call_discards_the_method_witness_on_miss_hit_and_truncated_operands() {
 
     state.set_pc(u32::from(OPERAND_PC));
     state.call_stack.current_mut().unwrap().operand_end = u32::from(OPERAND_PC);
-    state.pending_call_witness = Some(Heap::new([TypeRef::Concrete(TypeId::BOOL)]));
+    state.pending_call_witness = Some([TypeRef::Concrete(TypeId::BOOL)].into());
     assert!(handle_call(state).is_err());
     assert!(state.pending_call_witness.is_none());
     assert_eq!(state.call_stack.depth(), 1);

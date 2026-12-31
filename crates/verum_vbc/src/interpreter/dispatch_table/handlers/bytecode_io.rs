@@ -419,6 +419,65 @@ pub(super) fn read_witness_count(state: &mut InterpreterState) -> InterpreterRes
     })
 }
 
+/// Resolve CallG and SetCallWitness in the caller. Sharing only applies to
+/// an exact forwarding of the whole live argument table, never a cached type
+/// from another instantiation. The ordinary decoder still owns all PC changes.
+pub(super) fn read_call_witnesses(
+    state: &mut InterpreterState,
+) -> InterpreterResult<crate::interpreter::WitnessTable> {
+    use crate::interpreter::WitnessTable;
+    let count = read_witness_count(state)?;
+    if count == 1 {
+        let ty = read_type_ref(state)?;
+        if let Some(table) = forwarded_witness(state, &ty) {
+            return Ok(table);
+        }
+        return Ok([state.resolve_generic_witness(&ty)?].into());
+    }
+    let mut resolved = List::with_capacity(count.min(16));
+    for _ in 0..count {
+        let ty = read_type_ref(state)?;
+        resolved.push(state.resolve_generic_witness(&ty)?);
+    }
+    Ok(WitnessTable::Owned(resolved.into_boxed_slice()))
+}
+
+fn forwarded_witness(
+    state: &InterpreterState,
+    ty: &crate::TypeRef,
+) -> verum_common::Maybe<crate::interpreter::WitnessTable> {
+    use crate::interpreter::{WitnessTable, bound_cache::prefix::Site, env_flags, transient};
+    use crate::types::{TypeId, TypeRef};
+
+    let TypeRef::Generic(id) = ty else { return None };
+    let WitnessTable::Shared(table) = state.call_stack.current_witness_table()? else {
+        return None;
+    };
+    let [argument] = table.as_ref() else { return None };
+    let frame = state.call_stack.current()?;
+    let [binder] = state.get_function(frame.function)?.type_params.as_slice() else {
+        return None;
+    };
+    // Compact, single-parameter declaration. No partial, positional, or
+    // shadowed environment can satisfy this check. Array application can
+    // require extent validation or rewriting even when nominally closed.
+    if binder.id != *id
+        || !Site::accepts(argument)
+        || matches!(argument, TypeRef::Instantiated { base: TypeId::ARRAY, .. })
+        || !frame.parameter_convention_checked
+        || frame.operand_end != u32::MAX
+        || state.pending_call_witness.is_some()
+        || state.pending_deref_receiver.is_some()
+        || state.method_profile.is_some()
+        || !transient::verified_operands(state, frame.function)
+        || super::method_dispatch::callm_trace_active()
+        || env_flags::is_set(env_flags::Flag::TraceCalls)
+    {
+        return None;
+    }
+    Some(WitnessTable::Shared(table.clone()))
+}
+
 /// Publish the end of a branch operand only after checking its signed width.
 #[inline(always)]
 pub(super) fn read_branch_offset(state: &mut InterpreterState) -> InterpreterResult<i32> {

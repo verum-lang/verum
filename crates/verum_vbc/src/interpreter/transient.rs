@@ -407,7 +407,13 @@ impl Sites {
 }
 
 pub(super) fn verified_entry(state: &InterpreterState, function: FunctionId) -> bool {
-    (function.0 as usize) < state.transient.verified && eligible(state)
+    state.transient.active && verified_operands(state, function)
+}
+
+/// A nested dispatcher may read immutable declaration facts even while
+/// transient ownership tickets are suspended. Never use this to retire a value.
+pub(super) fn verified_operands(state: &InterpreterState, function: FunctionId) -> bool {
+    (function.0 as usize) < state.transient.verified && unobserved(state)
 }
 
 fn eligible(state: &InterpreterState) -> bool {

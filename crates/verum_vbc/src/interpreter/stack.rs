@@ -44,13 +44,23 @@ impl ConcreteArguments {
 /// immutable arguments across calls, including recursive uses of that plan.
 /// Neither representation borrows a live caller or a cache slot.
 #[derive(Debug)]
-pub(super) enum WitnessTable {
+pub enum WitnessTable {
+    /// A resolved argument vector belonging to one invocation.
     Owned(Box<[TypeRef]>),
+    /// Immutable arguments held independently of the producing frame.
     Shared(Arc<[TypeRef]>),
 }
 
-impl WitnessTable {
-    fn as_slice(&self) -> &[TypeRef] {
+impl<const N: usize> From<[TypeRef; N]> for WitnessTable {
+    fn from(args: [TypeRef; N]) -> Self {
+        Self::Owned(verum_common::Heap::new(args))
+    }
+}
+
+impl std::ops::Deref for WitnessTable {
+    type Target = [TypeRef];
+
+    fn deref(&self) -> &Self::Target {
         match self {
             Self::Owned(args) => args,
             Self::Shared(args) => args,
@@ -378,10 +388,14 @@ impl CallStack {
     /// The generic-witness table of the CURRENT frame, if its call site
     /// delivered one via `CallG`.
     pub fn current_generic_witnesses(&self) -> Option<&[crate::types::TypeRef]> {
+        self.current_witness_table().map(|table| &**table)
+    }
+
+    pub(super) fn current_witness_table(&self) -> Option<&WitnessTable> {
         self.generic_witnesses
             .last()
             .filter(|(d, _)| *d == self.frames.len())
-            .map(|(_, table)| table.as_slice())
+            .map(|(_, table)| table)
     }
 
     /// Returns the current (topmost) frame.

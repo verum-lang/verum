@@ -860,19 +860,7 @@ fn resolve_generic_call(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
-    // Read type_args as a TypeRef vector: varint(count) + TypeRef * count.
-    // #44-B: materialize them for the callee frame — a `LoadT` on a
-    // `TypeRef::Generic` payload inside the shared generic body resolves
-    // its type param against this table (Tier-0 generic witness).  A
-    // still-generic entry (caller itself generic, invoked without its
-    // own CallG chain) is resolved against the CALLER frame's table
-    // here, so witnesses propagate through nested generic calls.
-    let type_args_count = read_witness_count(state)?;
-    let mut type_args = verum_common::List::with_capacity(type_args_count);
-    for _ in 0..type_args_count {
-        let tr = super::bytecode_io::read_type_ref(state)?;
-        type_args.push(state.resolve_generic_witness(&tr)?);
-    }
+    let type_args = read_call_witnesses(state)?;
     let args = read_reg_range(state)?;
 
     // QUALIFIED-CALL-2: same named stage-N lenient panic as
@@ -1026,12 +1014,15 @@ fn resolve_generic_call(
         return Ok(result);
     }
     if let Some(key) = key && ConcreteArguments::from_witnesses(&type_args).is_some() {
-        let shared: std::sync::Arc<[crate::TypeRef]> = type_args.into_boxed_slice().into();
+        let shared = match type_args {
+            WitnessTable::Shared(table) => table,
+            WitnessTable::Owned(table) => table.into(),
+        };
         let result = enter_generic_body(state, body, WitnessTable::Shared(shared.clone()))?;
         key.remember(&mut state.direct_calls, body, Some(shared));
         return Ok(result);
     }
-    enter_generic_body(state, body, WitnessTable::Owned(type_args.into_boxed_slice()))
+    enter_generic_body(state, body, type_args)
 }
 
 fn enter_generic_body(
