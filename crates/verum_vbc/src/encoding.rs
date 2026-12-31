@@ -448,54 +448,40 @@ pub fn decode_conversion_registers(bytes: &[u8]) -> VbcResult<(Reg, Reg, &[u8])>
     Ok((dst, src, &bytes[cursor..]))
 }
 
-/// Decode the complete AppendReserved envelope: Unit destination, exclusive
-/// Text receiver and borrowed source. The caller checks the current frame.
-pub fn decode_text_append(operands: &[u8]) -> VbcResult<[Reg; 3]> {
-    let (registers, cursor) = canonical_register_prefix(operands, "Text append")?;
+/// A fixed register-only envelope must be canonical and have no suffix.
+pub(crate) fn decode_exact_registers<const N: usize>(
+    operands: &[u8], label: &str,
+) -> VbcResult<[Reg; N]> {
+    let (registers, cursor) = canonical_register_prefix(operands, label)?;
     if cursor != operands.len() {
         return Err(VbcError::InvalidInstructionEncoding {
             offset: cursor,
-            reason: "unexpected trailing Text append operands".into(),
+            reason: format!("unexpected trailing {label} operands"),
         });
     }
     Ok(registers)
 }
 
+/// Decode the complete AppendReserved envelope: Unit destination, exclusive
+/// Text receiver and borrowed source. The caller checks the current frame.
+pub fn decode_text_append(operands: &[u8]) -> VbcResult<[Reg; 3]> {
+    decode_exact_registers(operands, "Text append")
+}
+
 /// Decode the complete TextExtended.Slice envelope: `[dst, text, start, end]`.
 pub fn decode_text_slice(operands: &[u8]) -> VbcResult<[Reg; 4]> {
-    let (registers, cursor) = canonical_register_prefix(operands, "Text slice")?;
-    if cursor != operands.len() {
-        return Err(VbcError::InvalidInstructionEncoding {
-            offset: cursor,
-            reason: "unexpected trailing Text slice operands".into(),
-        });
-    }
-    Ok(registers)
+    decode_exact_registers(operands, "Text slice")
 }
 
 /// Decode a complete 3-register TextExtended envelope (`HasPrefix`, `HasSuffix`, `Trim`, `Split`, `Eq`, `Cmp`):
 /// `[dst, text, operand]`.
 pub fn decode_text_ternary(operands: &[u8], label: &str) -> VbcResult<[Reg; 3]> {
-    let (registers, cursor) = canonical_register_prefix(operands, label)?;
-    if cursor != operands.len() {
-        return Err(VbcError::InvalidInstructionEncoding {
-            offset: cursor,
-            reason: format!("unexpected trailing {label} operands"),
-        });
-    }
-    Ok(registers)
+    decode_exact_registers(operands, label)
 }
 
 /// Decode a complete 2-register TextExtended envelope (`FxHash`): `[dst, text]`.
 pub fn decode_text_binary(operands: &[u8], label: &str) -> VbcResult<[Reg; 2]> {
-    let (registers, cursor) = canonical_register_prefix(operands, label)?;
-    if cursor != operands.len() {
-        return Err(VbcError::InvalidInstructionEncoding {
-            offset: cursor,
-            reason: format!("unexpected trailing {label} operands"),
-        });
-    }
-    Ok(registers)
+    decode_exact_registers(operands, label)
 }
 
 /// Decode the entire integer extension envelope, including both widths.

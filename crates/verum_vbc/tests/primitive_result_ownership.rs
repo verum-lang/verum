@@ -26,6 +26,75 @@ fn slice_length_keeps_its_type_when_passed_through_a_named_binding() {
 }
 
 #[test]
+fn list_storage_results_keep_their_types_at_value_arguments() {
+    run(
+        r#"
+        fn accept(width: Int, resized: Bool) -> Int {
+            if resized { width } else { 0 }
+        }
+        fn probe() -> Int {
+            let mut values: List<Byte> = List<Byte>.new();
+            let stride = @intrinsic("list_storage_stride", &values);
+            let resized = unsafe { @intrinsic("list_storage_resize", &mut values, 2) };
+            accept(stride, resized)
+        }
+    "#,
+        1,
+    );
+}
+
+#[test]
+fn list_storage_result_types_require_exact_registers() {
+    use verum_vbc::{
+        Instruction, TypeId, TypeRef,
+        encoding::encode_reg,
+        instruction::{MemSubOpcode as M, Reg},
+    };
+
+    for (op, count, ty) in [
+        (M::ListStorageStride, 2, TypeId::INT),
+        (M::ListStorageResize, 3, TypeId::BOOL),
+    ] {
+        let result = |operands| {
+            Instruction::MemExtended {
+                sub_op: op.to_byte(),
+                operands,
+            }
+            .intrinsic_result_type()
+        };
+        let mut operands = vec![];
+        for reg in &[Reg(512), Reg(257), Reg(Reg::MAX)][..count] {
+            encode_reg(*reg, &mut operands);
+        }
+        assert_eq!(result(operands.clone()), Some((Reg(512), TypeRef::Concrete(ty))));
+        for end in 0..operands.len() {
+            assert_eq!(result(operands[..end].to_vec()), None);
+        }
+        for slot in 0..count {
+            for invalid in [[0x80, 1], [0xc0, 0]] {
+                let mut bad = operands.clone();
+                bad[2 * slot..2 * slot + 2].copy_from_slice(&invalid);
+                assert_eq!(result(bad), None);
+            }
+        }
+        operands.push(0);
+        assert_eq!(result(operands), None);
+    }
+
+    // These same register layouts can also produce element-dependent results.
+    for (op, operands) in [
+        (M::ListStorageEmptyLike, vec![0, 1]),
+        (M::ListStorageRead, vec![0, 1, 2]),
+    ] {
+        let instruction = Instruction::MemExtended {
+            sub_op: op.to_byte(),
+            operands,
+        };
+        assert_eq!(instruction.intrinsic_result_type(), None);
+    }
+}
+
+#[test]
 fn formatted_text_keeps_its_owner_across_repeated_value_arguments() {
     run(
         r#"

@@ -14683,6 +14683,22 @@ impl Instruction {
     pub fn intrinsic_result_type(&self) -> Option<(Reg, TypeRef)> {
         let (destination, ty) = match self {
             Self::Len { dst, .. } => (*dst, crate::types::TypeId::I64),
+            // The declared stride and resize results are independent of T.
+            // Reading a slot or constructing another List still needs its type witness.
+            Self::MemExtended { sub_op, operands } => {
+                use crate::encoding::decode_exact_registers;
+                match MemSubOpcode::from_byte(*sub_op)? {
+                    MemSubOpcode::ListStorageStride => {
+                        let [dst, _] = decode_exact_registers(operands, "List stride").ok()?;
+                        (dst, crate::types::TypeId::INT)
+                    }
+                    MemSubOpcode::ListStorageResize => {
+                        let [dst, _, _] = decode_exact_registers(operands, "List resize").ok()?;
+                        (dst, crate::types::TypeId::BOOL)
+                    }
+                    _ => return None,
+                }
+            }
             Self::TextExtended { sub_op, operands }
                 if TextSubOpcode::from_byte(*sub_op) == Some(TextSubOpcode::AsBytes) =>
             {
