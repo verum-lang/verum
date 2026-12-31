@@ -3,7 +3,17 @@
 //! The reviewer independently pins the executable and approval bytes. Hashes
 //! use 64 lowercase hexadecimal digits, including the final LF if present.
 //! One JSON object per input (each <= 1 MiB), one receipt on stdout. Exit
-//! 0 indicates exactly the requested prefix, 1 unknown, 2 CLI or output error.
+//! 0 indicates success of the selected command, 1 unknown, 2 CLI or output error.
+//!
+//! `--input-digest APPROVAL.json APPROVAL_BLAKE3` admits the reviewed input
+//! alone. It never reads evidence or decides the goal. The only successful
+//! outcome for this command is `input_digest`, with a null evidence digest.
+//! Pin the approval and checker independently. The caller owns the choice
+//! and completeness of the source manifest. The fixture uses SHA-256 of
+//! ordered lines `<lowercase sha256>  <root-relative path>\n` sorted by path.
+//! The Horn input digest uses the admitted typed request and ordered table
+//! rows as encoded by clause_intent::Matched::input_digest. The outer
+//! approval digest separately covers revision, profile and raw JSON bytes.
 //!
 //! ## Format
 //! Approval has profile "verum-prefix-credit/1", checker (horn_credit),
@@ -498,7 +508,7 @@ fn frame(reader: impl Read, digest: &mut Option<String>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn process(file: io::Result<impl Read>, pin: &str, stdin: impl Read) -> (u8, Value) {
+fn process(file: io::Result<impl Read>, pin: &str, evidence: Option<impl Read>) -> (u8, Value) {
     let checker = credit::checker_identity().to_hex();
     let ground_checker = ground::checker_identity().to_hex();
     let (mut approval_digest, mut evidence_digest) = (None, None);
@@ -520,6 +530,25 @@ fn process(file: io::Result<impl Read>, pin: &str, stdin: impl Read) -> (u8, Val
         }
         let model = &approved.model.0;
         model.with_request(|prepared, expected| {
+            // A bad reviewer scope must fail identically in both modes,
+            // including when the evidence stream blocks or is malformed.
+            let scope_error = |err| match err {
+                intent::Failure::ResourceExhausted => Reject::ResourceExhausted,
+                intent::Failure::UnsupportedStateAlignment => Reject::Unsupported,
+                _ => Reject::InvalidScope,
+            };
+            let reviewed = intent::admit(expected, expected).map_err(scope_error)?;
+            let Some(stdin) = evidence else {
+                let hash = reviewed.input_digest().map_err(scope_error)?;
+                return Ok((
+                    "input_digest".into(),
+                    json!(model.goal.0),
+                    hash.to_hex().as_str().into(),
+                ));
+            };
+            // Drop temporary row indices before reading the submission.
+            // Admission against the actual submitted request remains mandatory.
+            drop(reviewed);
             let bytes = frame(stdin, &mut evidence_digest)?;
             let Object(e): Object<Evidence> =
                 serde_json::from_slice(&bytes).map_err(|_| Reject::Malformed)?;
@@ -550,15 +579,17 @@ fn process(file: io::Result<impl Read>, pin: &str, stdin: impl Read) -> (u8, Val
 }
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let digest_only = args.next_if(|arg| arg == "--input-digest").is_some();
     let (Some(path), Some(digest), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: horn-credit-replay APPROVAL.json APPROVAL_BLAKE3 < EVIDENCE.json");
+        eprintln!("usage: horn-credit-replay [--input-digest] APPROVAL.json APPROVAL_BLAKE3");
         return ExitCode::from(2);
     };
     let Some(pin) = digest.to_str() else {
         return ExitCode::from(2);
     };
-    let (code, reply) = process(File::open(path), pin, io::stdin().lock());
+    let evidence = (!digest_only).then(|| io::stdin().lock());
+    let (code, reply) = process(File::open(path), pin, evidence);
     let mut out = io::stdout().lock();
     if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
         return ExitCode::from(2);

@@ -74,7 +74,11 @@ fn pair(kind: &str, n: usize, credit: i64) -> (Value, Value) {
 }
 
 fn check(a: &Value, e: &Value, reason: Option<&str>) -> Value {
-    let (code, reply) = process(Ok(bytes(a).as_slice()), &digest(a), bytes(e).as_slice());
+    let (code, reply) = process(
+        Ok(bytes(a).as_slice()),
+        &digest(a),
+        Some(bytes(e).as_slice()),
+    );
     assert_eq!(reply["approval_blake3"], digest(a));
     assert_eq!(reply["evidence_blake3"], digest(e));
     assert_eq!(code, u8::from(reason.is_some()), "{reply}");
@@ -123,6 +127,11 @@ fn export_reviewed_prefix() {
         ("whole", "within_plan", 4, 4, None),
         ("late", "first_over", 3, 1, Some("invalid_proof")),
         ("refund", "within_plan", 4, 1, Some("invalid_proof")),
+        ("credit0", "first_over", 1, 0, None),
+        ("credit1", "first_over", 2, 1, None),
+        ("credit2", "first_over", 3, 2, None),
+        ("credit3", "first_over", 3, 3, None),
+        ("credit4", "within_plan", 4, 4, None),
     ] {
         let (a, e) = pair(kind, n, b);
         let reply = check(&a, &e, reason);
@@ -188,19 +197,115 @@ fn check_pins_before_stdin_and_never_treat_resource_limits_as_refutation() {
     ] {
         let mut bad = a.clone();
         *bad.pointer_mut(ptr).unwrap() = value;
-        let (code, reply) = process(Ok(bytes(&bad).as_slice()), &digest(&bad), Unread);
+        let (code, reply) = process(Ok(bytes(&bad).as_slice()), &digest(&bad), Some(Unread));
         assert_eq!(code, 1);
         assert_eq!(reply["reason"], why);
         assert_eq!(reply["evidence_blake3"], Value::Null);
-        let (_, stale) = process(Ok(bytes(&bad).as_slice()), &digest(&a), Unread);
+        let (_, stale) = process(Ok(bytes(&bad).as_slice()), &digest(&a), Some(Unread));
         assert_eq!(stale["reason"], "approval_mismatch");
     }
     let raw = bytes(&e);
     let huge = raw
         .as_slice()
         .chain(io::repeat(b' ').take(MAX_BYTES as u64 + 1));
-    let (code, reply) = process(Ok(bytes(&a).as_slice()), &digest(&a), huge);
+    let (code, reply) = process(Ok(bytes(&a).as_slice()), &digest(&a), Some(huge));
     assert_eq!(code, 1);
     assert_eq!(reply["outcome"], "unknown");
     assert_eq!(reply["reason"], "resource_exhausted");
+}
+
+#[test]
+fn approval_alone_determines_the_input_but_never_establishes_reachability() {
+    let read = |a: &Value, pin: &str| process(Ok(bytes(a).as_slice()), pin, None::<Unread>);
+    let mut pins = Vec::new();
+    for credit in 0..=4 {
+        let (mut a, _) = pair("reach", 3, credit);
+        let original = digest(&a);
+        let (code, reply) = read(&a, &original);
+        assert_eq!(code, 0);
+        assert_eq!(reply["outcome"], "input_digest");
+        assert_eq!(reply["evidence_blake3"], Value::Null);
+        let input = producer_digest(&a["model"]);
+        assert_eq!(reply["input_blake3"], input);
+        assert!(!pins.contains(&input));
+        pins.push(input);
+
+        a["model"]["source_manifest_sha256"] = json!("a1".repeat(32));
+        let (code, stale) = read(&a, &original);
+        assert_eq!(code, 1);
+        assert_eq!(stale["reason"], "approval_mismatch");
+        assert_eq!(stale["input_blake3"], Value::Null);
+        let (code, fresh) = read(&a, &digest(&a));
+        assert_eq!(code, 0);
+        assert_eq!(fresh["input_blake3"], producer_digest(&a["model"]));
+        assert_ne!(reply["input_blake3"], fresh["input_blake3"]);
+        a["model"]["coverage"] = json!("open");
+        let (code, partial) = read(&a, &digest(&a));
+        assert_eq!(code, 1);
+        assert_eq!(partial["reason"], "incomplete");
+        assert_eq!(partial["input_blake3"], Value::Null);
+    }
+}
+
+#[test]
+fn stale_snapshot_cannot_use_a_reissued_approval() {
+    let (original, old) = pair("first_over", 2, 1);
+    check(&original, &old, None);
+    for change in ["revision", "manifest", "session", "matrix_order"] {
+        let mut approved = original.clone();
+        let model = &mut approved["model"];
+        match change {
+            "revision" => model["revision"] = json!("prefix-fixture-2"),
+            "manifest" => model["source_manifest_sha256"] = json!("ab".repeat(32)),
+            "session" => {
+                for i in [0usize, 1] {
+                    model["tables"][i]["session"] = json!("new-session");
+                }
+            }
+            // Wire positions supply the keys. Exchanging two populated
+            // cells outside the proof prefix changes the actual relation.
+            _ => model["tables"][1]["cells"]
+                .as_array_mut()
+                .unwrap()
+                .swap(10, 15),
+        }
+        let pin = digest(&approved);
+        assert_ne!(pin, digest(&original));
+        let (code, review) = process(Ok(bytes(&approved).as_slice()), &pin, None::<Unread>);
+        assert_eq!(code, 0, "{change}: {review}");
+        assert_eq!(review["outcome"], "input_digest");
+        assert!(review["evidence_blake3"].is_null());
+        // Revision belongs to the outer approval, not the typed Horn request.
+        let same_input = review["input_blake3"] == old["input_blake3"];
+        assert_eq!(same_input, change == "revision", "{change}");
+        let mut stale = old.clone();
+        stale["approval_blake3"] = json!(pin);
+        check(&approved, &stale, Some("input_mismatch"));
+        let mut updated = stale.clone();
+        updated["model"] = approved["model"].clone();
+        if !same_input {
+            check(&approved, &updated, Some("input_mismatch"));
+        }
+        stale["input_blake3"] = review["input_blake3"].clone();
+        check(&approved, &stale, Some("input_mismatch"));
+        // The same two transitions still prove this goal when the entire
+        // input is approved anew. Nothing attests the age of a proof.
+        updated["input_blake3"] = review["input_blake3"].clone();
+        check(&approved, &updated, None);
+    }
+}
+
+#[test]
+fn mixed_approval_session_fails_before_evidence_in_both_modes() {
+    let (mut a, _) = pair("first_over", 2, 1);
+    a["model"]["tables"][1]["session"] = json!("different");
+    for witness in [None, Some(Unread)] {
+        let (code, reply) = process(Ok(bytes(&a).as_slice()), &digest(&a), witness);
+        assert_eq!(code, 1, "{reply}");
+        assert_eq!(reply["reason"], "invalid_scope");
+        assert_eq!(reply["outcome"], "unknown");
+        for key in ["goal", "input_blake3", "evidence_blake3"] {
+            assert_eq!(reply[key], Value::Null);
+        }
+    }
 }
