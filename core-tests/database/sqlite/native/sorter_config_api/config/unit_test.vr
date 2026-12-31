@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/sorter_config_api/config/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sorter_config_api, config
+
+mount core.database.sqlite.native.sorter_config_api.config.{
+    default_config, minimum_viable, is_well_formed, merge_passes_needed,
+    should_spill,
+};
+
+@test
+fn test_sorter_config_validation_merge_passes_and_spill() {
+    let def = default_config();
+    let min = minimum_viable();
+    assert(is_well_formed(&def));
+    assert(is_well_formed(&min));
+
+    assert_eq(merge_passes_needed(0_i64, 4), 0);
+    assert_eq(merge_passes_needed(1_i64, 4), 0);
+    assert_eq(merge_passes_needed(4_i64, 4), 1);
+    assert_eq(merge_passes_needed(5_i64, 4), 2);
+    assert_eq(merge_passes_needed(16_i64, 4), 2);
+    assert_eq(merge_passes_needed(17_i64, 4), 3);
+
+    assert(!should_spill(&def, 500_000_i64));
+    assert(!should_spill(&def, 1_048_575_i64));
+    assert(should_spill(&def, 1_048_576_i64));
+    assert(should_spill(&min, 8192_i64));
+    assert(!should_spill(&min, 4096_i64));
+}

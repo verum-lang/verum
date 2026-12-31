@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/snapshot_get_open_api/snap/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, snapshot_get_open_api, snap
+
+mount core.database.sqlite.native.snapshot_get_open_api.snap.{
+    new, schema_name, equal, compare, cmp_to_int,
+    SnapshotOpenOp, OpGet, OpOpen, OpFree, OpCmp, OpRecover, op_name,
+    SnapshotOpenOutcome, OkSnapshot, ErrNotWal, ErrNoTxn, ErrInUse,
+    ErrCheckpointMoved, outcome_name, is_ok,
+};
+
+@test
+fn test_snapshot_get_open_comparison_ops_and_outcomes() {
+    let s1 = new("main".clone(), 10_i64, 111_i64, 222_i64);
+    let s1_eq = new("main".clone(), 10_i64, 111_i64, 222_i64);
+    let s2 = new("main".clone(), 20_i64, 111_i64, 222_i64);
+    let s_diff_salt = new("main".clone(), 10_i64, 999_i64, 222_i64);
+    let s_diff_db = new("aux".clone(), 10_i64, 111_i64, 222_i64);
+
+    assert_eq(schema_name(&s1), "main");
+    assert(equal(&s1, &s1_eq));
+    assert(!equal(&s1, &s2));
+
+    assert_eq(cmp_to_int(&compare(&s1, &s2)), -1);
+    assert_eq(cmp_to_int(&compare(&s1, &s1_eq)), 0);
+    assert_eq(cmp_to_int(&compare(&s2, &s1)), 1);
+    assert_eq(cmp_to_int(&compare(&s1, &s_diff_salt)), -2);
+    assert_eq(cmp_to_int(&compare(&s1, &s_diff_db)), -2);
+
+    assert_eq(op_name(&OpGet), "snapshot_get");
+    assert_eq(op_name(&OpOpen), "snapshot_open");
+    assert_eq(op_name(&OpFree), "snapshot_free");
+    assert_eq(op_name(&OpCmp), "snapshot_cmp");
+    assert_eq(op_name(&OpRecover), "snapshot_recover");
+
+    assert(is_ok(&OkSnapshot));
+    assert(!is_ok(&ErrNotWal));
+    assert_eq(outcome_name(&OkSnapshot), "ok");
+    assert_eq(outcome_name(&ErrNotWal), "err_not_wal");
+    assert_eq(outcome_name(&ErrNoTxn), "err_no_txn");
+    assert_eq(outcome_name(&ErrInUse), "err_in_use");
+    assert_eq(outcome_name(&ErrCheckpointMoved), "err_checkpoint_moved");
+}

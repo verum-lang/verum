@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/shared_cache_api/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, shared_cache_api, state
+
+mount core.database.sqlite.native.shared_cache_api.state.{
+    new_state, set_enabled, sqlite3_enable_shared_cache, is_enabled,
+};
+
+@test
+fn test_shared_cache_api_enable_disable_toggles() {
+    let mut st = new_state();
+    assert(!is_enabled(&st));
+
+    let rc1 = sqlite3_enable_shared_cache(&mut st, 1);
+    assert_eq(rc1, 0);
+    assert(is_enabled(&st));
+
+    let rc2 = sqlite3_enable_shared_cache(&mut st, 0);
+    assert_eq(rc2, 0);
+    assert(!is_enabled(&st));
+
+    set_enabled(&mut st, true);
+    assert(is_enabled(&st));
+    set_enabled(&mut st, false);
+    assert(!is_enabled(&st));
+}

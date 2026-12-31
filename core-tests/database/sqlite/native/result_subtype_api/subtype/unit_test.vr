@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/result_subtype_api/subtype/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, result_subtype_api, subtype
+
+mount core.database.sqlite.native.result_subtype_api.subtype.{
+    json_byte, jsonb_byte, from_byte, to_byte, subtype_name, is_set,
+    is_json_family, is_valid_byte, Annotation, AnPlain, AnNoChange,
+    annotation_name, is_no_change,
+};
+
+@test
+fn test_result_subtype_tags_and_nochange_annotations() {
+    assert_eq(json_byte(), 0x4A);
+    assert_eq(jsonb_byte(), 0x42);
+
+    let s_none = from_byte(0);
+    let s_json = from_byte(0x4A);
+    let s_jsonb = from_byte(0x42);
+    let s_cust = from_byte(0x155);
+
+    assert_eq(subtype_name(&s_none), "none");
+    assert_eq(to_byte(&s_none), 0);
+    assert(!is_set(&s_none));
+    assert(!is_json_family(&s_none));
+
+    assert_eq(subtype_name(&s_json), "json");
+    assert_eq(to_byte(&s_json), 0x4A);
+    assert(is_set(&s_json));
+    assert(is_json_family(&s_json));
+
+    assert_eq(subtype_name(&s_jsonb), "jsonb");
+    assert(is_json_family(&s_jsonb));
+
+    assert_eq(subtype_name(&s_cust), "custom");
+    assert_eq(to_byte(&s_cust), 0x55);
+    assert(!is_json_family(&s_cust));
+
+    assert(is_valid_byte(0));
+    assert(is_valid_byte(255));
+    assert(!is_valid_byte(-1));
+    assert(!is_valid_byte(256));
+
+    assert_eq(annotation_name(&AnPlain), "plain");
+    assert(!is_no_change(&AnPlain));
+    assert_eq(annotation_name(&AnNoChange), "no_change");
+    assert(is_no_change(&AnNoChange));
+}

@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/set_authorizer_codes/codes/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, set_authorizer_codes, codes
+
+mount core.database.sqlite.native.set_authorizer_codes.codes.{
+    ok_code, deny_code, ignore_code, verdict_from_code, verdict_to_code,
+    verdict_name, create_table, delete_action, drop_table, insert, pragma,
+    read, select, update, recursive, well_known_action_count,
+    is_known_action, classify, category_name,
+};
+
+@test
+fn test_set_authorizer_verdicts_and_action_categories() {
+    assert_eq(ok_code(), 0);
+    assert_eq(deny_code(), 1);
+    assert_eq(ignore_code(), 2);
+    assert_eq(well_known_action_count(), 33);
+
+    assert_eq(verdict_to_code(&verdict_from_code(0)), 0);
+    assert_eq(verdict_name(&verdict_from_code(1)), "deny");
+    assert_eq(verdict_name(&verdict_from_code(2)), "ignore");
+    assert_eq(verdict_name(&verdict_from_code(99)), "ok");
+
+    assert(is_known_action(1));
+    assert(is_known_action(33));
+    assert(!is_known_action(0));
+    assert(!is_known_action(34));
+
+    assert_eq(category_name(&classify(create_table())), "create");
+    assert_eq(category_name(&classify(drop_table())), "drop");
+    assert_eq(category_name(&classify(delete_action())), "write");
+    assert_eq(category_name(&classify(insert())), "write");
+    assert_eq(category_name(&classify(update())), "write");
+    assert_eq(category_name(&classify(read())), "read");
+    assert_eq(category_name(&classify(select())), "read");
+    assert_eq(category_name(&classify(pragma())), "admin");
+    assert_eq(category_name(&classify(recursive())), "admin");
+    assert_eq(category_name(&classify(31)), "function");
+    assert_eq(category_name(&classify(99)), "unknown");
+}

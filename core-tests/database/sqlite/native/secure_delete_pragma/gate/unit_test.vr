@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/secure_delete_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, secure_delete_pragma, gate
+
+mount core.database.sqlite.native.secure_delete_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    zeros_freed_pages, zeros_immediately, zeros_only_in_freelist,
+    increases_write_amp,
+};
+
+@test
+fn test_secure_delete_pragma_modes_and_write_amp() {
+    let off = default_mode();
+    assert_eq(mode_name(&off), "off");
+    assert_eq(to_pragma_value(&off), 0);
+    assert(!zeros_freed_pages(&off));
+    assert(!increases_write_amp(&off));
+
+    let on = from_pragma_value(1);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+    assert(zeros_freed_pages(&on));
+    assert(zeros_immediately(&on));
+    assert(!zeros_only_in_freelist(&on));
+    assert(increases_write_amp(&on));
+
+    let fast = from_pragma_value(2);
+    assert_eq(mode_name(&fast), "fast");
+    assert_eq(to_pragma_value(&fast), 2);
+    assert(zeros_freed_pages(&fast));
+    assert(!zeros_immediately(&fast));
+    assert(zeros_only_in_freelist(&fast));
+    assert(increases_write_amp(&fast));
+
+    assert_eq(mode_name(&from_pragma_value(-3)), "off");
+}

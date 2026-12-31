@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/returning_clause_shape/output/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, returning_clause_shape, output
+
+mount core.database.sqlite.native.returning_clause_shape.output.{
+    OutputItem, OiStar, item_kind, is_star, has_alias,
+    empty_clause, push, len, is_empty, contains_star,
+    snapshot_for_op, snapshot_name,
+};
+
+@test
+fn test_returning_clause_star_items_and_snapshot_views() {
+    assert_eq(item_kind(&OiStar), "star");
+    assert(is_star(&OiStar));
+    assert(!has_alias(&OiStar));
+
+    let c0 = empty_clause();
+    assert(is_empty(&c0));
+    assert_eq(len(&c0), 0);
+    assert(!contains_star(&c0));
+
+    let c1 = push(c0, OiStar);
+    assert(!is_empty(&c1));
+    assert_eq(len(&c1), 1);
+    assert(contains_star(&c1));
+
+    assert_eq(snapshot_name(&snapshot_for_op(true)), "pre_image");
+    assert_eq(snapshot_name(&snapshot_for_op(false)), "post_image");
+}

@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/soft_int_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, soft_int_api, engine
+
+mount core.database.sqlite.native.soft_int_api.engine.{
+    new_engine, sqlite3_soft_heap_limit, widen_to_64,
+};
+
+@test
+fn test_soft_int_api_get_set_and_widen() {
+    let mut eng = new_engine();
+    assert_eq(widen_to_64(&eng), 0_i64);
+
+    // Query with negative value leaves limit unchanged and returns previous (0).
+    assert_eq(sqlite3_soft_heap_limit(&mut eng, -1), 0);
+    assert_eq(widen_to_64(&eng), 0_i64);
+
+    // Set to 1 MiB, returns previous (0).
+    assert_eq(sqlite3_soft_heap_limit(&mut eng, 1_048_576), 0);
+    assert_eq(widen_to_64(&eng), 1_048_576_i64);
+
+    // Query returns 1 MiB without changing it.
+    assert_eq(sqlite3_soft_heap_limit(&mut eng, -1), 1_048_576);
+    // Reset to 0 disables limit and returns previous.
+    assert_eq(sqlite3_soft_heap_limit(&mut eng, 0), 1_048_576);
+    assert_eq(widen_to_64(&eng), 0_i64);
+}

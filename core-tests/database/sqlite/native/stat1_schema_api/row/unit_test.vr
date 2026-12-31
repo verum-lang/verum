@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/stat1_schema_api/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stat1_schema_api, row
+
+mount core.database.sqlite.native.stat1_schema_api.row.{
+    new, push_prefix_count, is_whole_table, index_column_count,
+    column_count, rows_for_prefix, render_stat_text,
+};
+
+@test
+fn test_stat1_schema_row_prefixes_and_rendering() {
+    assert_eq(column_count(), 3);
+
+    let tbl = new("users".clone(), "".clone(), 1000_i64);
+    assert(is_whole_table(&tbl));
+    assert_eq(index_column_count(&tbl), 0);
+    assert_eq(rows_for_prefix(&tbl, 1), 1000_i64);
+    assert_eq(render_stat_text(&tbl), "1000");
+
+    let idx0 = new("users".clone(), "idx_dept_role".clone(), 1000_i64);
+    assert(!is_whole_table(&idx0));
+    let idx1 = push_prefix_count(idx0, 50_i64);
+    let idx2 = push_prefix_count(idx1, 5_i64);
+    assert_eq(index_column_count(&idx2), 2);
+    assert_eq(rows_for_prefix(&idx2, 0), 1000_i64);
+    assert_eq(rows_for_prefix(&idx2, 1), 50_i64);
+    assert_eq(rows_for_prefix(&idx2, 2), 5_i64);
+    assert_eq(rows_for_prefix(&idx2, 9), 5_i64);
+    assert_eq(render_stat_text(&idx2), "1000 50 5");
+}

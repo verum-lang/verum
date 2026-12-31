@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/sqlite_version_fmt/version/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sqlite_version_fmt, version
+
+mount core.database.sqlite.native.sqlite_version_fmt.version.{
+    new, libversion_number, from_libversion_number, to_dotted_text,
+    at_least, before, is_sqlite3_family,
+};
+
+@test
+fn test_sqlite_version_fmt_encode_decode_and_ordering() {
+    let v = new(3, 45, 2);
+    let num = libversion_number(&v);
+    assert_eq(num, 3045002_i64);
+    assert_eq(to_dotted_text(&v), "3.45.2");
+    assert(is_sqlite3_family(&v));
+
+    let back = from_libversion_number(num);
+    assert_eq(to_dotted_text(&back), "3.45.2");
+
+    assert(at_least(&v, 3, 45, 2));
+    assert(at_least(&v, 3, 44, 9));
+    assert(!at_least(&v, 3, 45, 3));
+    assert(!at_least(&v, 3, 46, 0));
+    assert(before(&v, 3, 46, 0));
+    assert(!before(&v, 3, 45, 2));
+
+    let v2 = new(2, 8, 17);
+    assert(!is_sqlite3_family(&v2));
+}

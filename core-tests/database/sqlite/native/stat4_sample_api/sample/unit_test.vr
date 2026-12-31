@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/stat4_sample_api/sample/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stat4_sample_api, sample
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.stat4_sample_api.sample.{
+    new, column_count, arity_consistent, is_well_formed,
+    equality_rows_for_prefix, default_samples_per_index,
+};
+
+@test
+fn test_stat4_sample_validation_and_prefix_selectivity() {
+    assert_eq(default_samples_per_index(), 24);
+
+    let mut neq: List<Int64> = List.new();
+    neq.push(10_i64);
+    neq.push(2_i64);
+    let mut nlt: List<Int64> = List.new();
+    nlt.push(100_i64);
+    nlt.push(105_i64);
+    let mut ndlt: List<Int64> = List.new();
+    ndlt.push(20_i64);
+    ndlt.push(50_i64);
+
+    let s = new("orders".clone(), "idx_cust_date".clone(), neq, nlt, ndlt, 32);
+    assert_eq(column_count(&s), 2);
+    assert(arity_consistent(&s));
+    assert(is_well_formed(&s));
+    assert_eq(equality_rows_for_prefix(&s, 0), 0_i64);
+    assert_eq(equality_rows_for_prefix(&s, 1), 10_i64);
+    assert_eq(equality_rows_for_prefix(&s, 2), 2_i64);
+    assert_eq(equality_rows_for_prefix(&s, 5), 2_i64);
+
+    // ndlt > nlt fails well-formed check.
+    let mut bad_neq: List<Int64> = List.new();
+    bad_neq.push(1_i64);
+    let mut bad_nlt: List<Int64> = List.new();
+    bad_nlt.push(5_i64);
+    let mut bad_ndlt: List<Int64> = List.new();
+    bad_ndlt.push(10_i64);
+    let s_bad = new("orders".clone(), "idx".clone(), bad_neq, bad_nlt, bad_ndlt, 16);
+    assert(arity_consistent(&s_bad));
+    assert(!is_well_formed(&s_bad));
+}

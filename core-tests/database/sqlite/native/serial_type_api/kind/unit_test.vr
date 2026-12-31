@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/serial_type_api/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, serial_type_api, kind
+
+mount core.database.sqlite.native.serial_type_api.kind.{
+    fixed_byte_length, is_integer, is_float, is_null, is_text, is_blob,
+    is_reserved, classify, blob_byte_length, text_byte_length,
+    encode_blob_length, encode_text_length,
+};
+
+@test
+fn test_serial_type_classification_and_length_encoding() {
+    let k0 = classify(0_i64);
+    assert(is_null(&k0));
+    assert_eq(fixed_byte_length(&k0), 0);
+
+    assert_eq(fixed_byte_length(&classify(1_i64)), 1);
+    assert_eq(fixed_byte_length(&classify(2_i64)), 2);
+    assert_eq(fixed_byte_length(&classify(3_i64)), 3);
+    assert_eq(fixed_byte_length(&classify(4_i64)), 4);
+    assert_eq(fixed_byte_length(&classify(5_i64)), 6);
+    assert_eq(fixed_byte_length(&classify(6_i64)), 8);
+    assert(is_integer(&classify(6_i64)));
+    assert(is_integer(&classify(8_i64)));
+    assert_eq(fixed_byte_length(&classify(9_i64)), 0);
+
+    let kf = classify(7_i64);
+    assert(is_float(&kf));
+    assert_eq(fixed_byte_length(&kf), 8);
+
+    assert(is_reserved(&classify(10_i64)));
+    assert(is_reserved(&classify(11_i64)));
+
+    let st_blob = encode_blob_length(10_i64);
+    assert_eq(st_blob, 32_i64);
+    assert(is_blob(&classify(st_blob)));
+    assert_eq(fixed_byte_length(&classify(st_blob)), -1);
+    assert_eq(blob_byte_length(st_blob), 10_i64);
+    assert_eq(text_byte_length(st_blob), 0_i64);
+
+    let st_text = encode_text_length(7_i64);
+    assert_eq(st_text, 27_i64);
+    assert(is_text(&classify(st_text)));
+    assert_eq(text_byte_length(st_text), 7_i64);
+    assert_eq(blob_byte_length(st_text), 0_i64);
+}

@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/regexp_fn_api/hook/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, regexp_fn_api, hook
+
+mount core.database.sqlite.native.regexp_fn_api.hook.{
+    function_name, well_known_arity, rewrite_order, lookup, outcome_name,
+    is_ok, MatchResult, MrMatch, MrNoMatch, MrError, result_int, is_match,
+    result_kind_name,
+};
+
+@test
+fn test_regexp_fn_hook_lookup_and_match_results() {
+    assert_eq(function_name(), "regexp");
+    assert_eq(well_known_arity(), 2);
+    let _ord = rewrite_order();
+
+    let ok = lookup(true, 2);
+    let miss = lookup(false, 2);
+    let bad_arity = lookup(true, 3);
+    assert_eq(outcome_name(&ok), "found");
+    assert(is_ok(&ok));
+    assert_eq(outcome_name(&miss), "missing_function");
+    assert(!is_ok(&miss));
+    assert_eq(outcome_name(&bad_arity), "arity_mismatch");
+    assert(!is_ok(&bad_arity));
+
+    let err = MrError("invalid regex".clone());
+    assert_eq(result_int(&MrMatch), 1);
+    assert_eq(result_int(&MrNoMatch), 0);
+    assert_eq(result_int(&err), 0);
+    assert(is_match(&MrMatch));
+    assert(!is_match(&MrNoMatch));
+    assert(!is_match(&err));
+    assert_eq(result_kind_name(&MrMatch), "match");
+    assert_eq(result_kind_name(&MrNoMatch), "no_match");
+    assert_eq(result_kind_name(&err), "error");
+}

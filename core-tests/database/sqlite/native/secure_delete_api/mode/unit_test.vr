@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/secure_delete_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, secure_delete_api, mode
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.secure_delete_api.mode.{
+    SecureMode, SmOff, SmOn, SmFast, mode_code, from_code, mode_name,
+    zeroes_full_page, zeroes_tail_only, leaves_residue, default_mode,
+    min_version_for,
+};
+
+@test
+fn test_secure_delete_api_modes_and_version_bounds() {
+    let def = default_mode();
+    assert_eq(mode_name(&def), "OFF");
+    assert_eq(mode_code(&SmOff), 0);
+    assert_eq(mode_code(&SmOn), 1);
+    assert_eq(mode_code(&SmFast), 2);
+
+    assert(leaves_residue(&SmOff));
+    assert(!leaves_residue(&SmOn));
+    assert(zeroes_full_page(&SmOn));
+    assert(!zeroes_full_page(&SmFast));
+    assert(zeroes_tail_only(&SmFast));
+    assert(!zeroes_tail_only(&SmOn));
+
+    assert_eq(min_version_for(&SmOff), "3.0.0");
+    assert_eq(min_version_for(&SmFast), "3.31.0");
+
+    let mut c = 0;
+    while c < 3 {
+        match from_code(c) {
+            Maybe.Some(m) => assert_eq(mode_code(&m), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(3) is Maybe.None);
+}

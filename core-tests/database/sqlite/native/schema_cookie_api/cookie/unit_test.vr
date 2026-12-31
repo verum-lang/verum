@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/schema_cookie_api/cookie/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, schema_cookie_api, cookie
+
+mount core.database.sqlite.native.schema_cookie_api.cookie.{
+    fresh, new_at, bump, matches, snapshot_for_prepare, wraps_at,
+    classify, verdict_name, is_reprepare,
+};
+
+@test
+fn test_schema_cookie_bump_matching_and_reprepare_verdicts() {
+    let c0 = fresh();
+    let snap0 = snapshot_for_prepare(&c0);
+    assert(matches(&c0, snap0));
+    assert(!wraps_at(&c0));
+
+    let v_ok = classify(&c0, snap0);
+    assert_eq(verdict_name(&v_ok), "compatible");
+    assert(!is_reprepare(&v_ok));
+
+    let c1 = bump(c0);
+    assert(!matches(&c1, snap0));
+    let v_rep = classify(&c1, snap0);
+    assert_eq(verdict_name(&v_rep), "needs_reprepare");
+    assert(is_reprepare(&v_rep));
+
+    let at_max = new_at(0xFFFFFFFF as u32);
+    assert(wraps_at(&at_max));
+}

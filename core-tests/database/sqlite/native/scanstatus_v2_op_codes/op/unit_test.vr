@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/scanstatus_v2_op_codes/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, scanstatus_v2_op_codes, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.scanstatus_v2_op_codes.op.{
+    ScanStat, SsNloop, SsName, SsExplain, SsSelectid, SsParentid, SsNcycle,
+    op_code, from_code, op_name, is_v2_only, returns_text, returns_integer,
+    well_known_count,
+};
+
+@test
+fn test_scanstatus_v2_op_codes_roundtrip_and_return_kinds() {
+    assert_eq(well_known_count(), 8);
+
+    let mut c = 0;
+    while c < 8 {
+        match from_code(c) {
+            Maybe.Some(op) => assert_eq(op_code(&op), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(-1) is Maybe.None);
+    assert(from_code(8) is Maybe.None);
+
+    assert_eq(op_name(&SsNloop), "NLOOP");
+    assert_eq(op_name(&SsExplain), "EXPLAIN");
+    assert_eq(op_name(&SsSelectid), "SELECTID");
+    assert_eq(op_name(&SsNcycle), "NCYCLE");
+
+    assert(!is_v2_only(&SsNloop));
+    assert(is_v2_only(&SsSelectid));
+    assert(is_v2_only(&SsParentid));
+    assert(is_v2_only(&SsNcycle));
+
+    assert(returns_text(&SsName));
+    assert(returns_text(&SsExplain));
+    assert(!returns_text(&SsNloop));
+    assert(returns_integer(&SsNloop));
+    assert(!returns_integer(&SsName));
+}

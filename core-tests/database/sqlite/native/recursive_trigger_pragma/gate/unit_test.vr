@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/recursive_trigger_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recursive_trigger_pragma, gate
+
+mount core.database.sqlite.native.recursive_trigger_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name, cascades,
+    allows_fire, as_flag, from_flag,
+};
+
+@test
+fn test_recursive_trigger_pragma_modes_and_depth_gate() {
+    let off = default_mode();
+    assert_eq(mode_name(&off), "off");
+    assert_eq(to_pragma_value(&off), 0);
+    assert(!cascades(&off));
+    assert(!as_flag(&off));
+    assert(allows_fire(&off, 0));
+    assert(!allows_fire(&off, 1));
+
+    let on = from_pragma_value(1);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+    assert(cascades(&on));
+    assert(as_flag(&on));
+    assert(allows_fire(&on, 0));
+    assert(allows_fire(&on, 5));
+
+    assert_eq(mode_name(&from_flag(true)), "on");
+    assert_eq(mode_name(&from_flag(false)), "off");
+    assert_eq(mode_name(&from_pragma_value(0)), "off");
+}

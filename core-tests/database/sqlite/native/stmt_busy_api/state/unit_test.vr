@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/stmt_busy_api/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stmt_busy_api, state
+
+mount core.database.sqlite.native.stmt_busy_api.state.{
+    StmtBusyPhase, PhFresh, PhRunning, PhFinished, PhFinalized,
+    phase_name, is_busy, busy_bool,
+    StmtBusyEvent, EStep, EReset, EFinalize, event_name,
+    next_phase, check_call, check_name,
+};
+
+@test
+fn test_stmt_busy_phases_transitions_and_call_checks() {
+    assert_eq(phase_name(&PhFresh), "fresh");
+    assert_eq(phase_name(&PhRunning), "running");
+    assert_eq(phase_name(&PhFinished), "finished");
+    assert_eq(phase_name(&PhFinalized), "finalized");
+
+    assert_eq(is_busy(&PhFresh), 0);
+    assert_eq(is_busy(&PhRunning), 1);
+    assert_eq(is_busy(&PhFinished), 0);
+    assert(busy_bool(&PhRunning));
+    assert(!busy_bool(&PhFinalized));
+
+    assert_eq(event_name(&EStep), "step");
+    assert_eq(event_name(&EReset), "reset");
+    assert_eq(event_name(&EFinalize), "finalize");
+
+    let p1 = next_phase(&PhFresh, &EStep, true);
+    assert_eq(phase_name(&p1), "running");
+    let p2 = next_phase(&p1, &EStep, false);
+    assert_eq(phase_name(&p2), "finished");
+    let p3 = next_phase(&p2, &EReset, false);
+    assert_eq(phase_name(&p3), "fresh");
+    let p4 = next_phase(&p3, &EFinalize, false);
+    assert_eq(phase_name(&p4), "finalized");
+    assert_eq(phase_name(&next_phase(&p4, &EStep, true)), "finalized");
+
+    assert_eq(check_name(&check_call(&PhFresh, &EStep)), "allowed");
+    assert_eq(check_name(&check_call(&PhFinalized, &EStep)), "misuse_finalized");
+    assert_eq(check_name(&check_call(&PhFinalized, &EFinalize)), "allowed");
+}

@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/sqlite_db_config_op/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sqlite_db_config_op, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.sqlite_db_config_op.op.{
+    SqliteDbConfigOp, DcMainDbName, DcLookaside, DcEnableFkey, DcDefensive,
+    DcReverseScanOrder, op_code, from_code, op_name, is_boolean_toggle,
+    well_known_count,
+};
+
+@test
+fn test_sqlite_db_config_op_codes_roundtrip_and_toggles() {
+    assert_eq(well_known_count(), 20);
+    assert_eq(op_code(&DcMainDbName), 1000);
+    assert_eq(op_code(&DcReverseScanOrder), 1019);
+
+    assert_eq(op_name(&DcMainDbName), "MAINDBNAME");
+    assert_eq(op_name(&DcLookaside), "LOOKASIDE");
+    assert_eq(op_name(&DcEnableFkey), "ENABLE_FKEY");
+    assert_eq(op_name(&DcDefensive), "DEFENSIVE");
+    assert_eq(op_name(&DcReverseScanOrder), "REVERSE_SCANORDER");
+
+    assert(!is_boolean_toggle(&DcMainDbName));
+    assert(!is_boolean_toggle(&DcLookaside));
+    assert(is_boolean_toggle(&DcEnableFkey));
+    assert(is_boolean_toggle(&DcDefensive));
+    assert(is_boolean_toggle(&DcReverseScanOrder));
+
+    let mut c = 1000;
+    while c <= 1019 {
+        match from_code(c) {
+            Maybe.Some(op) => assert_eq(op_code(&op), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(999) is Maybe.None);
+    assert(from_code(1020) is Maybe.None);
+}

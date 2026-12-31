@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/stat4_sample_blob/shape/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, stat4_sample_blob, shape
+
+mount core.database.sqlite.native.stat4_sample_blob.shape.{
+    new, total_blob_bytes, is_empty, typical_max_bytes,
+    fits_in_typical_blob, aligned_with_stat4_arrays, header_size_byte_count,
+};
+
+@test
+fn test_stat4_sample_blob_sizing_and_alignment() {
+    assert_eq(typical_max_bytes(), 65536);
+    assert_eq(header_size_byte_count(), 1);
+
+    let emp = new(0, 0, 0);
+    assert(is_empty(&emp));
+    assert_eq(total_blob_bytes(&emp), 0);
+
+    let sb = new(2, 3, 24);
+    assert(!is_empty(&sb));
+    assert_eq(total_blob_bytes(&sb), 27);
+    assert(fits_in_typical_blob(&sb));
+    assert(aligned_with_stat4_arrays(2, 2));
+    assert(!aligned_with_stat4_arrays(2, 3));
+
+    let huge = new(2, 10, 70000);
+    assert(!fits_in_typical_blob(&huge));
+}

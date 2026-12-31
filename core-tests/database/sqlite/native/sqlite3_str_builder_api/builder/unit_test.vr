@@ -1,0 +1,60 @@
+// =============================================================================
+// database/sqlite/native/sqlite3_str_builder_api/builder/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sqlite3_str_builder_api, builder
+
+mount core.base.result.{Result};
+mount core.database.sqlite.native.sqlite3_str_builder_api.builder.{
+    default_max_length, new_with_default_cap, new_with_cap, errcode, length,
+    is_ok, toobig_code, nomem_code, append, append_char, reset,
+    finish, finish_kind, finished_ok, finish_bytes, Finish, FOk, FErr,
+};
+
+@test
+fn test_sqlite3_str_builder_append_toobig_reset_and_utf8() {
+    assert_eq(default_max_length(), 1_000_000_000);
+    assert_eq(toobig_code(), 18);
+    assert_eq(nomem_code(), 7);
+
+    let b_def = new_with_default_cap();
+    assert(is_ok(&b_def));
+    assert_eq(length(&b_def), 0);
+
+    let b0 = new_with_cap(8);
+    let b1 = append(b0, "hi".clone());
+    let b2 = append_char(b1, 3, 0x21); // "hi!!!"
+    assert(is_ok(&b2));
+    assert_eq(length(&b2), 5);
+
+    match finish(&b2) {
+        FOk(s) => assert_eq(s, "hi!!!"),
+        FErr(_) => assert(false),
+    }
+
+    // Exceeding cap triggers sticky SQLITE_TOOBIG and preserves previous contents.
+    let b3 = append(b2, "toolong".clone());
+    assert(!is_ok(&b3));
+    assert_eq(errcode(&b3), 18);
+    assert_eq(length(&b3), 5);
+    assert_eq(finish_kind(&finish(&b3)), "err");
+    assert(!finished_ok(&finish(&b3)));
+
+    // Reset clears error and bytes.
+    let b4 = reset(b3);
+    assert(is_ok(&b4));
+    assert_eq(length(&b4), 0);
+
+    // Invalid UTF-8 fails finish() with SQLITE_MISMATCH (20) but finish_bytes succeeds.
+    let b_raw = append_char(b4, 2, 0xFF);
+    match finish(&b_raw) {
+        FErr(c) => assert_eq(c, 20),
+        FOk(_) => assert(false),
+    }
+    match finish_bytes(b_raw) {
+        Result.Ok(bs) => assert_eq(bs.len(), 2),
+        Result.Err(_) => assert(false),
+    }
+}
