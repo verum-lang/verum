@@ -28,6 +28,7 @@ pub mod paid_admission;
 pub mod paid_attempts;
 pub mod paid_chain;
 pub mod paid_domain;
+pub mod paid_exposure;
 pub mod paid_lifecycle;
 pub mod paid_prior;
 pub mod paid_provenance;
