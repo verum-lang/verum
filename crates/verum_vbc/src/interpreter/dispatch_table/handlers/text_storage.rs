@@ -297,41 +297,20 @@ pub(super) fn concat_strings(
     Ok(Value::from_ptr(obj.as_ptr()))
 }
 
-/// Materialize an independent owned Text from `[start .. end)` of a checked
-/// source view. Uses inline `SmallString` (zero heap allocation) for up to 6
-/// non-NUL UTF-8 bytes, and a single inline heap Text record otherwise.
+/// Materialize a checked byte range at the ownership boundary. The bytes
+/// stay live across the single non-moving allocation. NUL and malformed
+/// UTF-8 still need a length-bearing record even when there are few bytes.
 fn materialize_text_subslice(
     state: &mut InterpreterState,
-    source: &CheckedTextBytes,
-    start: usize,
-    end: usize,
+    bytes: &[u8],
 ) -> InterpreterResult<Value> {
-    let slice_len = end - start;
-    if slice_len == 0 {
-        return Ok(Value::from_small_string("").expect("empty string fits in SmallString"));
+    if bytes.len() <= 6
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Some(small) = Value::from_small_string(text)
+    {
+        return Ok(small);
     }
-    if slice_len <= 6 {
-        let mut buf = [0u8; 6];
-        buf[..slice_len].copy_from_slice(&source.as_slice()[start..end]);
-        if !buf[..slice_len].contains(&0)
-            && let Ok(text) = std::str::from_utf8(&buf[..slice_len])
-            && let Some(small) = Value::from_small_string(text)
-        {
-            return Ok(small);
-        }
-        let obj = state.heap.alloc_text(&buf[..slice_len])?;
-        state.record_allocation();
-        return Ok(Value::from_ptr(obj.as_ptr().cast::<u8>()));
-    }
-    let CheckedTextBytes::Heap { ptr, len } = *source else {
-        unreachable!("SmallString length is at most 6 bytes");
-    };
-    debug_assert!(end <= len);
-    // SAFETY: `source` was validated live for `len` bytes and the VM heap is
-    // non-moving; `alloc_text` allocates a fresh independent object without
-    // relocating or collecting `ptr`.
-    let sub = unsafe { std::slice::from_raw_parts(ptr.add(start), slice_len) };
-    let obj = state.heap.alloc_text(sub)?;
+    let obj = state.heap.alloc_text(bytes)?;
     state.record_allocation();
     Ok(Value::from_ptr(obj.as_ptr().cast::<u8>()))
 }
@@ -396,7 +375,7 @@ pub(super) fn slice_checked(
             message: "slice end not on UTF-8 boundary".into(),
         });
     }
-    materialize_text_subslice(state, &source, s, e)
+    materialize_text_subslice(state, &bytes[s..e])
 }
 
 /// Byte-exact prefix check directly on validated Text storage (NUL-safe, zero-alloc).
@@ -442,13 +421,19 @@ pub(super) fn trim_checked(
     mode_val: Value,
 ) -> InterpreterResult<Value> {
     let source = CheckedTextBytes::resolve(state, receiver)?;
+    let trimmed = trim_bytes(source.as_slice(), mode_val)?;
+    materialize_text_subslice(state, trimmed)
+}
+
+/// An immutable reader may use this range while holding its source borrow.
+/// No owner, guest pointer or drop authority escapes with the result.
+pub(super) fn trim_bytes(bytes: &[u8], mode_val: Value) -> InterpreterResult<&[u8]> {
     let mode = mode_val
         .try_as_i64()
         .ok_or_else(|| invalid("Text trim mode must be an Int"))?;
     if !matches!(mode, 0 | 1 | 2) {
         return Err(invalid("Text trim mode must be 0 (both), 1 (start), or 2 (end)"));
     }
-    let bytes = source.as_slice();
     let mut start = 0usize;
     let mut end = bytes.len();
     if mode == 0 || mode == 1 {
@@ -479,7 +464,7 @@ pub(super) fn trim_checked(
             end = i;
         }
     }
-    materialize_text_subslice(state, &source, start, end)
+    Ok(&bytes[start..end])
 }
 
 /// Split a borrowed `Text` by a borrowed delimiter `Text`, returning an owned
@@ -577,7 +562,7 @@ impl<'a> SplitOutput<'a> {
         }
         // The validated source remains live. Allocation neither calls guest
         // code nor moves existing objects in this heap.
-        let text = materialize_text_subslice(self.state, source, start, end)?;
+        let text = materialize_text_subslice(self.state, &source.as_slice()[start..end])?;
         // SAFETY: the exact slot array is exclusive and the next index fits.
         unsafe { backing.data_ptr().cast::<Value>().add(self.initialized).write(text) };
         self.initialized += 1;

@@ -522,6 +522,120 @@ fn reserved_append_validates_both_borrows_before_publishing_any_byte() {
 }
 
 #[test]
+fn trim_bytes_borrows_exact_ranges_until_the_owner_is_required() {
+    use super::super::byte_ops::BorrowedBytes;
+
+    let cases: &[(&[u8], i64, usize, &[u8])] = &[
+        (b"", 0, 0, b""),
+        (b"\t \r\n", 0, 4, b""),
+        (b"\t\x0c\x0bX\x0b ", 0, 2, b"\x0bX"),
+        (b"\t\x0c\x0bX\x0b ", 1, 2, b"\x0bX\x0b "),
+        (b"\t\x0c\x0bX\x0b ", 2, 0, b"\t\x0c\x0bX"),
+        (" \u{3000}é\u{2007}".as_bytes(), 0, 1, "\u{3000}é".as_bytes()),
+        (b" a\0 \t", 0, 1, b"a\0"),
+        (b" \xc3 ", 0, 1, b"\xc3"),
+        (b" \x80\x80\xc2\x85", 0, 1, b"\x80\x80"),
+        (b" 123456 ", 0, 1, b"123456"),
+        (b" 1234567 ", 0, 1, b"1234567"),
+        (b"untouched", 0, 0, b"untouched"),
+    ];
+    for &(bytes, mode, start, expected) in cases {
+        let mut vm = vm();
+        let source = owned(&mut vm, bytes, bytes.len() + 1);
+        let mode = Value::from_i64(mode);
+        let before = vm.state.heap.stats().total_allocs;
+        {
+            let input = BorrowedBytes::from_text(&vm.state, source).unwrap();
+            let span = trim_bytes(input.bytes(), mode).unwrap();
+            assert_eq!(span, expected);
+            assert_eq!(span.as_ptr(), input.bytes()[start..].as_ptr());
+            assert_eq!(vm.state.heap.stats().total_allocs, before);
+        }
+        let out = trim_checked(&mut vm.state, source, mode).unwrap();
+        let small = std::str::from_utf8(expected).ok().and_then(Value::from_small_string);
+        assert_eq!(out.is_small_string(), small.is_some());
+        assert_eq!(vm.state.heap.stats().total_allocs - before, if small.is_some() { 0 } else { 1 });
+        assert_ne!(out.to_bits(), source.to_bits());
+        TextStorage::checked(&vm.state, source).unwrap().destroy(&mut vm.state).unwrap();
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), expected);
+        if !out.is_small_string() {
+            TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+        }
+        assert_eq!(vm.state.heap.object_count(), 0);
+    }
+}
+
+#[test]
+fn trim_validates_storage_before_mode_and_never_materializes_an_error() {
+    use super::super::{byte_ops::BorrowedBytes, ffi_extended::cbgr_user_invalidate};
+
+    let mut vm = vm();
+    let source = owned(&mut vm, b"blocked", 12);
+    let before = vm.state.heap.stats().total_allocs;
+    for mode in [Value::unit(), Value::from_i64(-1), Value::from_i64(3)] {
+        assert!(matches!(trim_checked(&mut vm.state, source, mode),
+            Err(InterpreterError::InvalidOperand { .. })));
+    }
+    let storage = TextStorage::checked(&vm.state, source).unwrap();
+    assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+    assert!(BorrowedBytes::from_text(&vm.state, source).is_none());
+    assert!(matches!(trim_checked(&mut vm.state, source, Value::unit()),
+        Err(InterpreterError::CbgrViolation { .. })));
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
+fn trim_drop_after_gete_cannot_consume_the_list_element() {
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeRef,
+        bytecode::encode_instruction, instruction::TextSubOpcode,
+    };
+
+    let mut module = VbcModule::new("borrowed_trim".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("read"));
+    entry.id = FunctionId(0);
+    entry.register_count = 5;
+    for op in [
+        I::GetE { dst: Reg(2), arr: Reg(0), idx: Reg(1) },
+        I::TextExtended { sub_op: TextSubOpcode::Trim as u8, operands: vec![3, 2, 1] },
+        I::Mov { dst: Reg(4), src: Reg(3) },
+        I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::RetV,
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+    let mut vm = Interpreter::new(module.into());
+    let source = vm.alloc_string("untouched/another").unwrap();
+    let sep = Value::from_small_string("/").unwrap();
+    let list = split_checked(&mut vm.state, source, sep).unwrap();
+    let first = vm.state.list_elements(list).unwrap()[0];
+    let before = vm.state.heap.object_count();
+    for _ in 0..2 {
+        vm.execute_function_with_args(id, &[list, Value::from_i64(0)]).unwrap();
+        let again = vm.state.list_elements(list).unwrap()[0];
+        assert_eq!(again.to_bits(), first.to_bits());
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, again).unwrap().as_slice(), b"untouched");
+        assert_eq!(vm.state.heap.object_count(), before);
+    }
+    // At a refused Drop the frame and both copies of the independent
+    // temporary are visible. Neither may refer to the list's element.
+    vm.state.config.typed_copy_limits.max_work = 0;
+    let err = vm.execute_function_with_args(id, &[list, Value::from_i64(0)]).unwrap_err();
+    assert!(matches!(err, InterpreterError::InvalidOperand { message }
+        if message.contains("typed destruction")));
+    let temp = vm.state.get_reg(Reg(4));
+    assert_eq!(vm.state.get_reg(Reg(3)).to_bits(), temp.to_bits());
+    assert_ne!(temp.to_bits(), first.to_bits());
+    assert_eq!(CheckedTextBytes::resolve(&vm.state, temp).unwrap().as_slice(), b"untouched");
+    assert_eq!(vm.state.heap.object_count(), before + 1);
+    assert_eq!(vm.state.list_elements(list).unwrap()[0].to_bits(), first.to_bits());
+}
+
+#[test]
 fn split_preserves_checked_bytes_and_allocates_only_the_exact_result() {
     let mut vm = vm();
     // A storage receipt does not authenticate UTF-8. Neither operand may
