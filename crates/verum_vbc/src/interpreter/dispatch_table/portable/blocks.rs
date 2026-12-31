@@ -11,6 +11,31 @@ pub(super) const LIMIT: usize = 64;
 pub(super) const MIN_STEPS: usize = 2;
 
 impl Op {
+    // Array owners are pinned outside the scalar address space by Plan::lower.
+    // Reads of an instruction precede its destination, including self-assignments.
+    fn scalar_reads(self, mut read: impl FnMut(Slot)) {
+        match self {
+            Self::Exit | Self::Nop | Self::Load { .. } | Self::Jump { .. } => {}
+            Self::Mov { src, .. }
+            | Self::CloneTyped { src, .. }
+            | Self::DropTyped { src, .. }
+            | Self::UnaryI { src, .. } => read(src),
+            Self::Branch { cond, .. } => read(cond),
+            Self::BinaryI { a, b, .. }
+            | Self::BinaryF { a, b, .. }
+            | Self::CmpI { a, b, .. }
+            | Self::JmpCmp { a, b, .. } => {
+                read(a);
+                read(b);
+            }
+            Self::GetE { idx, .. } => read(idx),
+            Self::SetE { idx, value, .. } => {
+                read(idx);
+                read(value);
+            }
+        }
+    }
+
     /// These operations terminate a piece without becoming part of it.
     /// Use the very same boundary in the linker and on the execution path.
     #[inline(always)]
@@ -97,6 +122,7 @@ pub(super) struct Block<'a> {
     pub(super) outputs: &'a [Output],
     pub(super) work: bool,
     pub(super) direct: usize,
+    pub(super) deferred: usize,
     pub(super) dirty: &'a [u64; 4],
     pub(super) retirements: &'a [(Slot, u8)],
 }
@@ -110,6 +136,7 @@ struct Header {
     len: u8,
     work: bool,
     direct: u8,
+    deferred: u8,
     dirty: [u64; 4],
     first_drop: u16,
     drop_count: u8,
@@ -124,6 +151,7 @@ pub(super) struct Blocks {
     actions: Box<[Action]>,
     outputs: Box<[Output]>,
     retirements: Box<[(Slot, u8)]>,
+    pub(super) recovery: Box<[(Slot, Source)]>,
 }
 
 impl Blocks {
@@ -139,6 +167,7 @@ impl Blocks {
             outputs: &self.outputs[o..o + usize::from(h.outputs)],
             work: h.work,
             direct: usize::from(h.direct),
+            deferred: usize::from(h.deferred),
             dirty: &h.dirty,
             retirements: &self.retirements[usize::from(h.first_drop)..]
                 [..usize::from(h.drop_count)],
@@ -200,12 +229,80 @@ impl Blocks {
             }
             start = end.max(start + 1);
         }
-        Self {
+        let mut blocks = Self {
             at: at.into_boxed_slice(),
             headers: headers.into_boxed_slice(),
             actions: actions.into_boxed_slice(),
             outputs: outputs.into_boxed_slice(),
             retirements: retirements.into_boxed_slice(),
+            recovery: Box::default(),
+        };
+        blocks.plan_recovery(steps);
+        blocks
+    }
+
+    // A full piece never needs an incoming word if every read is dominated
+    // by a local write. Require this at EVERY possible entry and one stable
+    // source for the destination on ALL incoming paths. A missing definition
+    // leaves the old dirty bit unchanged. Never carry a scratch result.
+    fn plan_recovery(&mut self, steps: &[Op]) {
+        if self.headers.is_empty() {
+            return;
+        }
+        let mut blocked = [false; RESULTS];
+        let mut written = [false; RESULTS];
+        let mut recipe = [None; RESULTS];
+        let mut start = 0;
+        while start < steps.len() {
+            let piece = self.at(start);
+            let len = piece.map_or(1, |b| b.len);
+            let mut defined = [0u64; 4];
+            for &op in &steps[start..start + len] {
+                op.scalar_reads(|slot| {
+                    let i = usize::from(slot.0);
+                    blocked[i] |= defined[i / 64] & (1 << (i % 64)) == 0;
+                });
+                if let Some(dst) = op.destination() {
+                    let i = usize::from(dst.0);
+                    defined[i / 64] |= 1 << (i % 64);
+                    written[i] = true;
+                    blocked[i] |= piece.is_none();
+                }
+            }
+            if let Some(block) = piece {
+                for out in block.outputs {
+                    let i = usize::from(out.dst.0);
+                    blocked[i] |= recipe[i].is_some_and(|prior| prior != out.source);
+                    recipe[i] = Some(out.source);
+                }
+            }
+            start += len;
+        }
+
+        let mut recovery = List::new();
+        for (i, source) in recipe.into_iter().enumerate() {
+            let Some(source) = source else { continue };
+            blocked[i] |= match source.origin() {
+                Origin::Result(_) => true,
+                Origin::Entry(slot) => written[usize::from(slot.0)],
+                Origin::Unit | Origin::Literal(_) => false,
+            };
+            if !blocked[i] {
+                recovery.push((Slot(i as u8), source));
+            }
+        }
+        if recovery.is_empty() {
+            return;
+        }
+        self.recovery = recovery.into_boxed_slice();
+        for h in &mut self.headers {
+            let start = usize::from(h.output);
+            let direct = &mut self.outputs[start..start + usize::from(h.direct)];
+            // These destinations have no entry readers. Their sources cannot
+            // be destinations, either. Move them ahead of all other writes,
+            // preserving the parallel assignment order even on eager replay.
+            direct.sort_by_key(|out| blocked[usize::from(out.dst.0)]);
+            h.deferred = direct.partition_point(|out| !blocked[usize::from(out.dst.0)]) as u8;
         }
     }
 }
@@ -408,6 +505,7 @@ impl Piece<'_> {
             actions: count as u8,
             outputs: writes.len() as u8,
             direct: direct as u8,
+            deferred: 0,
             dirty,
             first_drop: first_drop as u16,
             drop_count: (retirements.len() - first_drop) as u8,

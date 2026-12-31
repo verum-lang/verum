@@ -79,6 +79,17 @@ each final slot once, with readers ordered before destructive writes.
 Only cycles need simultaneous copies, and they can reuse result scratch
 after all computed outputs have been consumed.
 
+The linker may defer a final write until the register window is published.
+Every read of that slot must follow a definition in the same block, every
+definition must belong to a linked block, and every path that writes it must
+leave the same recoverable source. Only unit, a literal or an entry register
+never written by the plan qualifies. A skipped path leaves the dirty bit
+untouched. Each retirement still charges its generation at block commit.
+Before executing a partial or refused block, restore all dirty deferred
+slots and disable deferral for the rest of the visit. A partial block might
+otherwise expose an intermediate value different from its final source.
+Apply the same restoration on exit, including a rejected store.
+
 ## Execution and publication
 
 The dispatcher already charged the header. Bound a visit by available fuel,
@@ -146,7 +157,7 @@ following counters describe the same successfully executed prefix.
 | `portable_get`, `portable_set` | Successful array reads and writes |
 | `portable_clone`, `portable_drop` | Scalar copies and individual retirements |
 | `portable_blocks`, `portable_block_steps` | Committed blocks and original steps covered by those blocks |
-| `portable_actions`, `portable_outputs` | Residual block computations or guards, and final window writes |
+| `portable_actions`, `portable_outputs` | Residual block computations or guards, and window writes including restorations |
 
 When `iteration_losses` is zero, the sum of the ten operation counts must
 equal `portable_steps`. Missing operation rows contribute zero. A pending

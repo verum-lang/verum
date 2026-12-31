@@ -823,3 +823,59 @@ fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
         assert_eq!(state.get_reg(TEMP).bits(), (-0.0f64).to_bits());
     }
 }
+
+#[test]
+fn deferred_words_restore_every_prefix_and_retirement_guard() {
+    let (module, verified) = nested_drop(0, TEMP, true);
+    let plan = Plan::lower(&module, &verified).unwrap();
+    let block = plan.blocks.at(4).unwrap();
+    assert_eq!(block.deferred, 2);
+    // The temporary ends this block as Unit. The literal must retain
+    // negative zero. The dynamic read and the store operand stay explicit.
+    assert_eq!(
+        &*plan.blocks.recovery,
+        &[(Slot(6), Source::UNIT), (Slot(7), Source::literal(1)),]
+    );
+
+    let module = Arc::new(module);
+    // At the second attempted retirement the old Unit must not overwrite
+    // the new clone from the scalar prefix. This also crosses a SetE.
+    for (generation, cap) in [(9, 50), (GEN_MAX - 1, 17)] {
+        for limit in 0..=51 {
+            let mut actual = enter(&module, &plan, generation);
+            let mut expected = enter(&module, &plan, generation);
+            for state in [&mut actual, &mut expected] {
+                state.set_reg(TEMP, Value::from_f64(12.0));
+                state.set_reg(Reg(7), Value::from_f64(0.0));
+            }
+            let n = limit.min(cap);
+            assert_eq!(wire(&mut expected, verified.exit_pcs[0], n), n);
+            let p = run(&mut actual, &plan, limit);
+            #[cfg(feature = "heap_census")]
+            if n == 50 {
+                // Four executions of the five-step piece. Materialize two
+                // dynamic words each time and two recoveries only once.
+                assert_eq!(p.as_ref().unwrap().mix.outputs, 4 * 2 + 2);
+            }
+            assert_eq!(
+                p.map(|p| (p.steps, p.next_pc)),
+                (n > 0).then_some((n, expected.pc()))
+            );
+            assert_eq!(elements(&actual), elements(&expected));
+            for reg in 0..plan.registers {
+                let abs = actual.reg_base() + u32::from(reg);
+                assert_eq!(
+                    actual.registers.get_generation_epoch(abs),
+                    expected.registers.get_generation_epoch(abs)
+                );
+                if Reg(reg) != OWNER {
+                    assert_eq!(
+                        actual.get_reg(Reg(reg)).to_bits(),
+                        expected.get_reg(Reg(reg)).to_bits(),
+                        "limit {limit} generation {generation} r{reg}"
+                    );
+                }
+            }
+        }
+    }
+}

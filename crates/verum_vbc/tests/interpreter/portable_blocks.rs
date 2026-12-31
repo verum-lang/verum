@@ -272,3 +272,49 @@ fn direct_outputs_keep_all_readers_and_leave_only_disjoint_cycles() {
         }
     }
 }
+
+#[test]
+fn recovery_requires_one_immutable_source_and_no_incoming_use() {
+    let branch = Op::Jump { target: 0 };
+    let prefix = [alias(3, 1), alias(4, 3)];
+    let link = |tail| Blocks::lower(&[prefix[0], prefix[1], branch, tail, Op::Nop], &[], &[]);
+    let stable = link(alias(3, 1));
+    assert_eq!(
+        stable.recovery.as_ref(),
+        &[
+            (Slot(3), Source::entry(Slot(1))),
+            (Slot(4), Source::entry(Slot(1))),
+        ]
+    );
+    for tail in [
+        alias(3, 2), // different reaching definition
+        alias(1, 2), // would clobber the recovery source
+        alias(5, 3), // another entry reads the old word
+        Op::Branch {
+            cond: Slot(3),
+            when: true,
+            target: 0,
+        },
+        Op::SetE {
+            view: 0,
+            arr: Reg(0),
+            idx: Slot(2),
+            value: Slot(3),
+        },
+        Op::SetE {
+            view: 0,
+            arr: Reg(0),
+            idx: Slot(3),
+            value: Slot(2),
+        },
+    ] {
+        assert!(
+            link(tail).recovery.iter().all(|&(slot, _)| slot != Slot(3)),
+            "{tail:?}"
+        );
+    }
+    // One unlinked assignment, even with the same apparent source, cannot
+    // participate in a schedule proved only for complete pieces.
+    let single = Blocks::lower(&[prefix[0], prefix[1], branch, alias(3, 1)], &[], &[]);
+    assert!(single.recovery.iter().all(|&(s, _)| s != Slot(3)));
+}

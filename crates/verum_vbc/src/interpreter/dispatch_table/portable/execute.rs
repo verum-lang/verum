@@ -85,6 +85,7 @@ struct Window {
     // One bit per actual destination in this segment, including retirements.
     dirty: [u64; MASKS],
     drops: [u16; WIDTH],
+    defer: bool,
     base: u32,
     index: usize,
     steps: usize,
@@ -101,6 +102,7 @@ impl Window {
             words: [Value::unit(); blocks::WORDS],
             dirty: [0; MASKS],
             drops: [0; WIDTH],
+            defer: false,
             base,
             index: 0,
             steps: 0,
@@ -148,6 +150,27 @@ impl Window {
         self.drops[usize::from(src.0)] = self.retired(state, src, 1)?;
         self.write(src, Value::unit());
         Some(())
+    }
+
+    // Until the first partial piece, every dirty word with a recipe was
+    // defined by a complete piece. Once scalar fallback can produce any
+    // intermediate version, never use this shortcut again on this visit.
+    #[inline]
+    fn restore(&mut self, plan: &Plan) {
+        if !self.defer {
+            return;
+        }
+        self.defer = false;
+        for &(slot, source) in &plan.blocks.recovery {
+            let i = usize::from(slot.0);
+            if self.dirty[i / 64] & (1 << (i % 64)) != 0 {
+                self.words[i] = self.words[source.index()];
+                #[cfg(feature = "heap_census")]
+                {
+                    self.mix.outputs += 1;
+                }
+            }
+        }
     }
 
     // The checked graph owns the block boundaries. All actions are pure or
@@ -208,7 +231,8 @@ impl Window {
         for (bank, mask) in self.dirty.iter_mut().zip(block.dirty) {
             *bank |= mask;
         }
-        for out in direct {
+        let deferred = if self.defer { block.deferred } else { 0 };
+        for out in &direct[deferred..] {
             self.words[usize::from(out.dst.0)] = self.words[out.source.index()];
         }
         // No Result remains live. The linker proved that each remaining
@@ -223,7 +247,7 @@ impl Window {
         self.mix.commit_block(
             &plan.steps[index..index + block.len],
             block.actions.len(),
-            block.outputs.len(),
+            block.outputs.len() - deferred,
         );
         Some(block.len)
     }
@@ -293,8 +317,13 @@ impl Window {
                             steps += n;
                             continue;
                         }
+                        self.restore(plan);
                         probe_from = steps + block.len.min(limit - steps);
                     }
+                } else if limit - steps < blocks::MIN_STEPS {
+                    // The directory probe was skipped for the final step,
+                    // which might produce an intermediate version.
+                    self.restore(plan);
                 }
                 let mut next = index + 1;
                 match op {
@@ -392,6 +421,7 @@ pub(super) fn run(state: &mut InterpreterState, plan: &Plan, limit: usize) -> Ma
     }
     let base = state.reg_base();
     let mut window = Window::new(base);
+    window.defer = !plan.blocks.recovery.is_empty();
     // Only the compact portion of the literal pool is addressable by blocks.
     // LoadK still checks the current cache at its own position before commit.
     for (slot, literal) in window.words[blocks::LITERALS..blocks::WORDS - 1]
@@ -431,6 +461,7 @@ pub(super) fn run(state: &mut InterpreterState, plan: &Plan, limit: usize) -> Ma
     }
     #[cfg(feature = "heap_census")]
     let published = window.dirty.iter().map(|bits| bits.count_ones()).sum();
+    window.restore(plan);
     window.publish(arrays.registers_mut());
     (window.steps != 0).then_some(Progress {
         next_pc: plan.resume[window.index],

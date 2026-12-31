@@ -238,8 +238,7 @@ impl Plan {
 impl Op {
     // Native OSR treats a trivial Drop as a no-op. Tier 0 retires the slot,
     // so the same destination checks must cover that write as well.
-    #[cfg(test)]
-    fn destination(self) -> Maybe<Reg> {
+    pub(super) fn destination(self) -> Maybe<Reg> {
         match self {
             Self::Mov { dst, .. }
             | Self::Load { dst, .. }
