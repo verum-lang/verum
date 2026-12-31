@@ -358,3 +358,31 @@ mod implicit_exits {
         assert!(!compute_region_liveness(&region).is_live_in(1, 2));
     }
 }
+
+// Both code caches outlive the verifier IR. Repeated guards at one PC
+// must preserve the first transfer, and unrelated rows must stay put.
+#[test]
+fn emitted_deopt_rows_move_once_and_retain_their_original_values() {
+    let m = image(true);
+    let mut osr = verify::verify_osr_loop_regions(&m, ENTRY, &m.typed_facts)
+        .pop()
+        .unwrap();
+    let region = &mut osr.region;
+    let mut pcs = aarch64::emit_region(region, true).unwrap().deopt_pcs;
+    assert!(pcs.contains(&osr.entry_pc));
+    assert!(pcs.contains(&osr.exit_pcs[0]));
+    let ptr = region.instructions[0].in_slot_kinds.as_slice().as_ptr();
+    let old = region.instructions.clone();
+    pcs.push(osr.entry_pc);
+    let maps = take_deopt_rows(region, &pcs);
+    assert_eq!(maps.len(), 2);
+    assert_eq!(maps[&osr.entry_pc].as_slice().as_ptr(), ptr);
+    for (before, after) in old.iter().zip(&region.instructions) {
+        if pcs.contains(&before.pc) {
+            assert_eq!(maps[&before.pc], before.in_slot_kinds);
+            assert!(after.in_slot_kinds.is_empty());
+        } else {
+            assert_eq!(before.in_slot_kinds, after.in_slot_kinds);
+        }
+    }
+}

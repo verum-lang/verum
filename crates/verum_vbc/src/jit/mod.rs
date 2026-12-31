@@ -349,6 +349,22 @@ fn execute_native_entry(
     })
 }
 
+// Both cache installers consume the verified IR after emission. Transfer
+// the selected rows once, including when several guards share a resume PC.
+fn take_deopt_rows(
+    region: &mut VerifiedScalarRegion,
+    pcs: &[u32],
+) -> Map<u32, List<ScalarSlotKind>> {
+    let mut rows = Map::with_capacity(pcs.len());
+    for &pc in pcs {
+        if let Some(&index) = region.pc_to_index.get(&pc) {
+            rows.entry(pc)
+                .or_insert_with(|| std::mem::take(&mut region.instructions[index].in_slot_kinds));
+        }
+    }
+    rows
+}
+
 // A backedge-free segment can visit each instruction once, including
 // the work of linked callees and both instructions of a folded getter.
 fn segment_bounds(region: &VerifiedScalarRegion, nested_frames: u8) -> (u64, u8) {
@@ -769,22 +785,15 @@ impl JitCache {
             },
         );
         let mut compiled: List<CompiledOsrLoop> = List::with_capacity(verified_loops.len());
-        for osr in verified_loops {
+        for mut osr in verified_loops {
             let Ok(emitted) = emit_host_region(&osr.region, metered) else {
                 continue;
             };
             let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
                 continue;
             };
-            let mut deopt_slot_maps: Map<u32, List<ScalarSlotKind>> =
-                Map::with_capacity(emitted.deopt_pcs.len());
-            for &pc in emitted.deopt_pcs.iter() {
-                if let Some(&instr_idx) = osr.region.pc_to_index.get(&pc) {
-                    deopt_slot_maps
-                        .insert(pc, osr.region.instructions[instr_idx].in_slot_kinds.clone());
-                }
-            }
             let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
+            let deopt_slot_maps = take_deopt_rows(&mut osr.region, &emitted.deopt_pcs);
             compiled.push(CompiledOsrLoop {
                 entry_pc: osr.entry_pc,
                 exit_pcs: osr.exit_pcs,
@@ -935,7 +944,7 @@ impl JitCache {
             },
         );
         let fallback = || pending.map_or(JitSlot::Interpreted, JitSlot::CheckLoops);
-        let region = match verified {
+        let mut region = match verified {
             Ok(r) => r,
             Err(JitRejectReason::CalleeDepthExceeded { .. }) => {
                 // Depth cutoff is caller-context-dependent: leave slot Unseen so a
@@ -963,19 +972,13 @@ impl JitCache {
             return CompileSlotOutcome::Rejected;
         };
 
-        let mut deopt_slot_maps: Map<u32, List<ScalarSlotKind>> =
-            Map::with_capacity(emitted.deopt_pcs.len());
-        for &pc in emitted.deopt_pcs.iter() {
-            if let Some(&instr_idx) = region.pc_to_index.get(&pc) {
-                deopt_slot_maps.insert(pc, region.instructions[instr_idx].in_slot_kinds.clone());
-            }
-        }
         let transitive_backedge = region.has_backedge
             || region
                 .instructions
                 .iter()
                 .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
         let (max_segment_steps, nested_frames) = segment_bounds(&region, nested_frames);
+        let deopt_slot_maps = take_deopt_rows(&mut region, &emitted.deopt_pcs);
 
         let entry_ptr = ptr.as_ptr() as usize;
         let fast_entry_ptr = emitted
