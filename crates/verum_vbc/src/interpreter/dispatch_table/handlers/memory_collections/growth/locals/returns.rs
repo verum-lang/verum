@@ -2,8 +2,8 @@
 //! temporary and its caller-side binding are distinct lifetimes. Preserve
 //! the original pair until both have ended, even across loop iterations.
 use super::{
-    Allocation, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value, eligible,
-    live_array, live_array_storage, slot_generation,
+    Allocation, ArrayAccess, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value,
+    eligible, live_array, live_array_storage, slot_generation,
 };
 use crate::{
     TypeId, TypeRef,
@@ -409,18 +409,15 @@ impl Ticket {
     }
 
     fn storage(&self, state: &InterpreterState, result: Value) -> Maybe<(Object, Object)> {
-        let (owner, backing) = live_array(
+        live_array(
             state,
-            &self.owner,
-            &self.backing,
+            (&self.owner, &self.backing),
             self.capacity,
             self.length,
             self.value,
             result,
-        )?;
-        super::super::super::direct_record(state, self.value)?;
-        super::super::super::direct_record(state, Value::from_ptr(backing.as_ptr().cast::<u8>()))?;
-        Some((owner, backing))
+            ArrayAccess::Direct,
+        )
     }
 
     fn release(self, state: &mut InterpreterState, depth: usize, result: Value) -> Maybe<()> {

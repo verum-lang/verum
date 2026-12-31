@@ -71,10 +71,22 @@ impl ReaderGuard {
     }
 }
 
-/// Temporary proof search. The resulting plan carries only ReaderGuard.
+/// Join in declaration order. A possible SetE dominates a route whose
+/// implicit operands are known only at dispatch. Absent is the identity for
+/// an empty graph and has meaning only once all the loan proofs succeed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FieldStores {
+    #[default]
+    Absent,
+    Unresolved,
+    Possible,
+}
+
+/// Temporary proof search. Only its guard and store summary survive.
 #[derive(Debug, Default)]
 pub(super) struct RecordReaders {
     guard: ReaderGuard,
+    stores: FieldStores,
     readers: List<Loan>,
     reader_sites: usize,
     caller_sites: usize,
@@ -82,6 +94,14 @@ pub(super) struct RecordReaders {
 }
 
 impl RecordReaders {
+    pub(super) fn field_stores(&self) -> FieldStores {
+        if self.guard.observed.is_empty() {
+            self.stores
+        } else {
+            self.stores.max(FieldStores::Unresolved)
+        }
+    }
+
     pub(super) fn finish(self) -> Maybe<ReaderGuard> {
         self.guard.highest?;
         Some(self.guard)
@@ -115,6 +135,7 @@ impl RecordReaders {
         let first = self.readers.len();
         let observed = self.guard.observed.len();
         let highest = self.guard.highest;
+        let stores = self.stores;
         let reader_sites = self.reader_sites;
         self.enqueue(Loan {
             callee,
@@ -130,6 +151,7 @@ impl RecordReaders {
                 self.readers.truncate(first);
                 self.guard.observed.truncate(observed);
                 self.guard.highest = highest;
+                self.stores = stores;
                 self.reader_sites = reader_sites;
                 return None;
             }
@@ -227,10 +249,13 @@ impl RecordReaders {
                     self.require_verified(
                         super::record_calls::direct_call(module, &body, index)?.0,
                     );
-                } else if let Some(target) = step.exact_call {
-                    self.require_verified(target);
-                } else if !(step.plain_method && args.count == 0) {
-                    return None;
+                } else {
+                    self.stores = self.stores.max(FieldStores::Unresolved);
+                    if let Some(target) = step.exact_call {
+                        self.require_verified(target);
+                    } else if !(step.plain_method && args.count == 0) {
+                        return None;
+                    }
                 }
             }
         }
@@ -280,6 +305,9 @@ impl RecordReaders {
                                 && value != slot =>
                         {
                             numeric_store(&body, &labels, body.index(s.pc)?, value)?;
+                            // A numeric producer can still change the erased
+                            // word. Include cold edges and forwarded parameters.
+                            self.stores = FieldStores::Possible;
                         }
                         I::Call { func_id, args, .. }
                             if forwarding && args.count == 1 && args.start == slot =>

@@ -1,10 +1,11 @@
 //! Proof-carrying ownership for the arrays moved by a terminal constructor.
 //! Store allocation identities, never pointers to a stack frame. A missed
 //! check retains storage and cannot change ordinary typed destruction.
-use super::super::super::{check_direct_array, direct_record};
+use super::super::super::DirectRecord;
 use super::{
-    Allocation, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
-    Value, eligible, live_array, slot_generation, transfer::MAX_FIELDS,
+    Allocation, ArrayAccess, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE,
+    Object, Reg, Value, check_direct_header, direct_record_traced, eligible, slot_generation,
+    transfer::MAX_FIELDS,
 };
 use crate::{TypeId, interpreter::transient::RecordPlan};
 
@@ -28,7 +29,12 @@ pub(super) struct Field {
 }
 
 impl Field {
-    pub(super) fn issued(owner: &Object, backing: &Object, length: usize) -> Self {
+    pub(super) fn reissued(pair: super::transfer::ScannedField) -> Self {
+        let (owner, backing, length) = pair.into_parts();
+        Self::issued(&owner, &backing, length)
+    }
+
+    fn issued(owner: &Object, backing: &Object, length: usize) -> Self {
         Self {
             owner: Allocation::issued(owner),
             backing: Allocation::issued(backing),
@@ -192,6 +198,7 @@ impl Locals {
             .position(|t| t.depth == depth && t.binding == src)?;
         let ticket = records.active.remove(index);
         let (site, plan) = &state.transient.local_lists.records.plans[ticket.index];
+        let plan = plan.as_ref()?;
         let frame = state.call_stack.current()?;
         if !value.is_regular_ptr()
             || frame.reg_base != ticket.base
@@ -202,31 +209,45 @@ impl Locals {
             || ticket.generation != slot_generation(state, ticket.base, src)?
             || ticket.record.epoch != state.heap.current_epoch()
             || state.heap.has_projections(ticket.record.address)
-            || !plan.as_ref()?.handler_absent(state)
-            || !plan.as_ref()?.permitted(state, site.caller)
+            || !plan.handler_absent(state)
+            || !plan.permitted(state, site.caller)
         {
             return None;
         }
         let count = ticket.fields.iter().flatten().count();
-        ticket.record.live(
+        let record = ticket.record.live(
             state,
             value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
             count,
         )?;
-        let object = direct_record(state, value)?;
+        if direct_record_traced() {
+            return None;
+        }
+        check_direct_header(state, record.header())?;
+        // The regular pointer above was resolved once by Allocation::live.
+        // Keep the read view local to this immutable borrow of the VM.
+        let object = DirectRecord {
+            header: record.header(),
+            data: record.data_ptr().cast(),
+        };
         let mut retired = Retired([const { None }; MAX_FIELDS]);
         for (i, field) in ticket.fields.iter().flatten().enumerate() {
             let child = object.field(i)?;
-            let pair = live_array(
+            let pair = super::checked_array_storage(
                 state,
-                &field.owner,
-                &field.backing,
+                (&field.owner, &field.backing),
                 field.capacity,
                 field.length,
                 child,
                 value,
+                ArrayAccess::Direct,
             )?;
-            check_direct_array(state, &pair)?;
+            // Each field came from a fully scanned, exclusive pair. Only a
+            // closed graph of positional readers can preserve that fact.
+            // All allocation, projection and CBGR checks above still apply.
+            if !plan.fields_unchanged() {
+                super::scalar_prefix(&pair.1, field.length)?;
+            }
             retired.0[i] = Some(pair);
         }
         Some(retired)

@@ -4,23 +4,27 @@ use super::{Heap, OBJECT_HEADER_SIZE, Object, TypeId, Value};
 use verum_common::Maybe;
 
 impl Heap {
-    /// Only for an uninterrupted counted fill. The old buffer is still live
-    /// here. The caller must install the result and release that buffer.
+    pub(in crate::interpreter) const MAX_COUNTED_LENGTH: usize = 1024;
+
+    /// For an uninterrupted counted fill. At NewList only the descriptor
+    /// exists. At ListPush the caller still owns and must release the old buffer.
     #[track_caller]
     pub(in crate::interpreter) fn counted_growth(
         &mut self,
         initial: usize,
         length: usize,
         value: Value,
+        old: Maybe<&Object>,
     ) -> Maybe<(Object, usize)> {
         // Bound both uninterruptible work and all size arithmetic below.
-        if initial == 0 || initial >= length || length > 1024 {
+        if initial == 0 || initial >= length || length > Self::MAX_COUNTED_LENGTH {
             return None;
         }
         let bytes = |n| OBJECT_HEADER_SIZE + n * size_of::<Value>();
         let mut cap = initial;
-        let mut skipped = 0u32;
-        let mut saved = 0u64;
+        let live = if old.is_some() { bytes(initial) } else { 0 };
+        let mut skipped = u32::from(old.is_none());
+        let mut saved = (bytes(initial) - live) as u64;
         loop {
             cap *= 2;
             if cap >= length {
@@ -35,7 +39,7 @@ impl Heap {
         // changes and generation rollover to the original instructions.
         let peak = self
             .allocated
-            .checked_sub(bytes(initial))?
+            .checked_sub(live)?
             .checked_add(bytes(cap / 2) + bytes(cap))?;
         let last = self.generation.checked_add(skipped)?;
         if peak > self.threshold || last >= verum_common::cbgr::GEN_MAX {
@@ -43,7 +47,9 @@ impl Heap {
         }
         let count = u64::from(skipped);
         self.stats.total_allocs.checked_add(count + 1)?;
-        self.stats.total_frees.checked_add(count + 1)?;
+        self.stats
+            .total_frees
+            .checked_add(count + u64::from(old.is_some()))?;
         self.stats
             .total_bytes
             .checked_add(saved + bytes(cap) as u64)?;

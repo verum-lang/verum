@@ -47,6 +47,18 @@ impl Storage {
         state: &mut InterpreterState,
         capacity: usize,
     ) -> InterpreterResult<(heap::Object, heap::Object)> {
+        self.allocate_with(state, capacity, |_| None)
+    }
+
+    /// A verified, uninterrupted fill can construct the final backing after
+    /// owner allocation. A miss must leave no logical charge or register write.
+    #[inline]
+    pub(super) fn allocate_with(
+        self,
+        state: &mut InterpreterState,
+        mut capacity: usize,
+        fill: impl FnOnce(&mut InterpreterState) -> Maybe<(heap::Object, usize, usize)>,
+    ) -> InterpreterResult<(heap::Object, heap::Object)> {
         let (kind, slots) = match self {
             Self::List => (TypeId::LIST, 3),
             Self::Map => (TypeId::MAP, 3),
@@ -56,8 +68,16 @@ impl Storage {
         };
         let owner = state.heap.alloc(kind, slots * size_of::<Value>())?;
         state.record_allocation();
+        let mut length = 0;
         let reservation = match self {
-            Self::List => state.heap.alloc_array(TypeId::LIST, capacity),
+            Self::List => match fill(state) {
+                Some((backing, cap, len)) => {
+                    capacity = cap;
+                    length = len;
+                    Ok(backing)
+                }
+                None => state.heap.alloc_array(TypeId::LIST, capacity),
+            },
             _ => state.heap.alloc_hash_buckets(capacity),
         };
         let backing = match reservation {
@@ -74,7 +94,7 @@ impl Storage {
         // SAFETY: the fresh descriptor has exactly 'slots' aligned Values.
         // Both allocations are live and no other writer can observe the header.
         unsafe {
-            data.write(Value::from_i64(0));
+            data.write(Value::from_i64(length as i64));
             data.add(1).write(Value::from_i64(capacity as i64));
             data.add(2)
                 .write(Value::from_ptr(backing.as_ptr().cast::<u8>()));

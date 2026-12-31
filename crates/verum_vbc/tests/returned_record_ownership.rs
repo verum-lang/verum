@@ -774,3 +774,34 @@ fn a_poll_inside_a_transfer_replays_the_precise_instruction_on_cancel() {
     }
     assert_eq!(observations[0], observations[1]);
 }
+
+#[test]
+fn direct_initial_backings_do_not_grant_retirement_across_a_caller_alias() {
+    for usage in [Use::Read, Use::Alias, Use::ExportField] {
+        let escaped = !matches!(usage, Use::Read);
+        for mut vm in fixture(2, usage) {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            // Keep a cold OSR probe and caller history outside the three
+            // repeated measurements on the same unreset VM.
+            assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(74));
+            for _ in 0..3 {
+                let before = vm.state.heap.stats().clone();
+                let live = vm.state.heap.allocated();
+                assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(74));
+                let heap = &vm.state.heap;
+                let after = heap.stats();
+                // Both 16-slot buffers, one 32-slot intermediate, and the
+                // four logical field allocations. No change to the charges.
+                assert_eq!(after.total_allocs - before.total_allocs, 12);
+                assert_eq!(after.elided_allocs - before.elided_allocs, 7);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    if escaped { 8 } else { 12 }
+                );
+                let kept = 4 * OBJECT_HEADER_SIZE + (6 + 32 + 64) * size_of::<Value>();
+                assert_eq!(heap.allocated() - live, if escaped { kept } else { 0 });
+            }
+        }
+    }
+}

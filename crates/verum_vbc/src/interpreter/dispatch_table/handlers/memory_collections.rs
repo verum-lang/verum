@@ -187,7 +187,7 @@ impl DirectRecord<'_> {
             // Backing addresses may need conversion and an export receipt.
             return None;
         }
-        // SAFETY: direct_record establishes a live, aligned allocation. The
+        // SAFETY: construction establishes a live, aligned allocation. The
         // quotient above bounds the whole initialized slot without multiplying
         // an untrusted field number. The VM is borrowed until the last read.
         Some(unsafe { self.data.add(index).read() })
@@ -226,24 +226,6 @@ fn check_direct_header(state: &InterpreterState, header: &heap::ObjectHeader) ->
         return None;
     }
     Some(())
-}
-
-/// Only for the pair just authenticated by live_array in this heap. Both
-/// words were regular pointers and both headers were looked up by exact
-/// address and generation. Apply the remaining direct-record guards before
-/// either allocation can be reissued or retired. Never cache this decision.
-#[inline]
-fn check_direct_array(
-    state: &InterpreterState,
-    (owner, backing): &(heap::Object, heap::Object),
-) -> Maybe<()> {
-    if direct_record_traced() {
-        return None;
-    }
-    debug_assert!(state.heap.contains(owner.as_ptr()));
-    debug_assert!(state.heap.contains(backing.as_ptr()));
-    check_direct_header(state, owner.header())?;
-    check_direct_header(state, backing.header())
 }
 
 /// Speculative, read-only subset of GetF. A miss, even a rejected register
@@ -2457,19 +2439,7 @@ pub(in super::super) fn handle_new_list(
 
     // List layout: [len: Value, cap: Value, backing_ptr: Value]
     let cap = if capacity_hint == 0 { DEFAULT_CAP } else { capacity_hint };
-    let (obj, backing) = Storage::List.allocate(state, cap)?;
-
-    // Both fresh allocations have committed. A failed construction must
-    // leave a previous temporary in the destination untouched.
-    let retired = Locals::overwriting(state, dst);
-    state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-    state.transient.growth = Growth::issue(state, dst, cap, &obj, &backing);
-    if state.transient.growth.is_none() {
-        Locals::builder(state, dst, cap, &obj, &backing, retired);
-    }
-    if state.transient.growth.is_none() && state.call_stack.depth() > 1 {
-        Locals::return_candidate(state, dst, cap, &obj, &backing);
-    }
+    Growth::construct(state, dst, cap)?;
     Ok(DispatchResult::Continue)
 }
 

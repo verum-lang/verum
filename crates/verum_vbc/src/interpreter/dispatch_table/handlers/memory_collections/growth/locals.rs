@@ -2,6 +2,7 @@
 //! or a proven scope exit. A successful DropTyped alone leaves the producer
 //! slot intact and cannot invalidate it.
 
+use super::super::{check_direct_header, direct_record_traced};
 use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
     Value, eligible, slot_generation,
@@ -465,6 +466,12 @@ impl Locals {
                 || leaf && self.returned.suspends_constructor(state, depth, args, dst))
     }
 
+    // The first backing is normally live while overwriting an older owner.
+    // Do not move the fill across a retirement or text handoff.
+    pub(super) fn independent_constructor(&self, depth: usize) -> bool {
+        depth != self.borrow_depth && !(depth == 1 && self.text.departing(1))
+    }
+
     pub(in crate::interpreter) fn overwriting(
         state: &mut InterpreterState,
         dst: Reg,
@@ -594,7 +601,7 @@ impl Local {
     fn release(&self, state: &mut InterpreterState, result: Value) {
         if self.dropped
             && state.get_reg(self.binding).is_unit()
-            && let Some((owner, backing)) = self.storage(state, result)
+            && let Some((owner, backing)) = self.storage(state, result, ArrayAccess::LocalDrop)
         {
             state.set_reg(self.producer.list, Value::unit());
             // SAFETY: both live identities still belong to the private
@@ -608,7 +615,13 @@ impl Local {
         }
     }
 
-    fn storage(&self, state: &InterpreterState, result: Value) -> Maybe<(Object, Object)> {
+    #[inline]
+    fn storage(
+        &self,
+        state: &InterpreterState,
+        result: Value,
+        access: ArrayAccess,
+    ) -> Maybe<(Object, Object)> {
         let p = &self.producer;
         if !eligible(state, p.function) || !matches_frame(state, p, self.binding) {
             return None;
@@ -618,7 +631,13 @@ impl Local {
             return None;
         }
         live_array(
-            state, &p.owner, &p.backing, p.capacity, self.len, value, result,
+            state,
+            (&p.owner, &p.backing),
+            p.capacity,
+            self.len,
+            value,
+            result,
+            access,
         )
     }
 }
@@ -634,7 +653,8 @@ fn live_array_storage(
     value: Value,
     result: Value,
 ) -> Maybe<(Object, Object)> {
-    if !value.is_regular_ptr()
+    if len > capacity
+        || !value.is_regular_ptr()
         || result.to_bits() == value.to_bits()
         || state.heap.has_projections(allocation.address)
         || state.heap.has_projections(buffer.address)
@@ -665,17 +685,40 @@ fn live_array_storage(
     Some((owner, backing))
 }
 
-fn live_array(
+enum ArrayAccess {
+    // No copy or receiver access at the end of a private local's lifetime.
+    LocalDrop,
+    // Returns and record transfers also need both direct receiver guards.
+    Direct,
+}
+
+#[inline]
+fn checked_array_storage(
     state: &InterpreterState,
-    allocation: &Allocation,
-    buffer: &Allocation,
+    (allocation, buffer): (&Allocation, &Allocation),
     capacity: usize,
     len: usize,
     value: Value,
     result: Value,
+    access: ArrayAccess,
 ) -> Maybe<(Object, Object)> {
     let (owner, backing) =
         live_array_storage(state, allocation, buffer, capacity, len, value, result)?;
+    // Both words were regular pointers. Allocation::live checked exact
+    // membership, tag, generation and epoch in this heap. Apply the same
+    // CBGR guards as GetF while those identities are still borrowed.
+    if matches!(access, ArrayAccess::Direct) {
+        if direct_record_traced() {
+            return None;
+        }
+        check_direct_header(state, owner.header())?;
+        check_direct_header(state, backing.header())?;
+    }
+    Some((owner, backing))
+}
+
+#[inline]
+fn scalar_prefix(backing: &Object, len: usize) -> Maybe<()> {
     // A nominal element declaration alone does not describe erased writes.
     for slot in backing
         .data_slice()
@@ -687,7 +730,22 @@ fn live_array(
             return None;
         }
     }
-    Some((owner, backing))
+    Some(())
+}
+
+#[inline]
+fn live_array(
+    state: &InterpreterState,
+    pair: (&Allocation, &Allocation),
+    capacity: usize,
+    len: usize,
+    value: Value,
+    result: Value,
+    access: ArrayAccess,
+) -> Maybe<(Object, Object)> {
+    let storage = checked_array_storage(state, pair, capacity, len, value, result, access)?;
+    scalar_prefix(&storage.1, len)?;
+    Some(storage)
 }
 
 impl Locals {

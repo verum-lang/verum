@@ -5,7 +5,7 @@
 use super::{
     Body, FunctionId, I, Maybe, Opcode, ReceiverHistory, Reg, RegRange, TypeRef, VbcModule,
     Vocabulary, decode_instruction,
-    record_readers::{ReaderGuard, RecordReaders},
+    record_readers::{FieldStores, ReaderGuard, RecordReaders},
 };
 use crate::{TypeId, interpreter::InterpreterState};
 
@@ -13,6 +13,9 @@ pub(in crate::interpreter) struct RecordPlan {
     pub binding: Reg,
     caller: FunctionId,
     loans: ReaderGuard,
+    // Static summary for this image only. Neither storage identity nor
+    // permission to retire a particular record follows from it.
+    stores: FieldStores,
     // A cleanup for a previous receiver may name the output slot. Only
     // the live handler stack at retirement can discharge this obligation.
     absent_handler: Maybe<u16>,
@@ -22,6 +25,12 @@ pub(in crate::interpreter) struct RecordPlan {
 }
 
 impl RecordPlan {
+    // Only used for a transferred field after the ordinary per-ticket
+    // checks, including the verified prefix of this exact image.
+    pub fn fields_unchanged(&self) -> bool {
+        self.stores == FieldStores::Absent
+    }
+
     pub fn handler_absent(&self, state: &InterpreterState) -> bool {
         self.absent_handler.is_none_or(|pc| {
             state.exception_handlers.excludes_target(
@@ -100,6 +109,7 @@ impl RecordPlan {
             binding,
             caller,
             loans: ReaderGuard::default(),
+            stores: FieldStores::Absent,
             absent_handler: None,
             check: Default::default(),
         };
@@ -118,6 +128,14 @@ impl RecordPlan {
         }
         let mut drop_seen = false;
         for (i, step) in body.steps.iter().enumerate() {
+            // Keep the second scan for addressable slots, methods and
+            // implicit inputs, even if dispatch ultimately selects a scalar.
+            if step.borrow.is_some()
+                || step.receiver.is_some()
+                || matches!(step.prefix, super::Prefix::Observer)
+            {
+                plan.stores = FieldStores::Unresolved;
+            }
             if step.receiver.is_some()
                 && let Some(target) = step.exact_call
             {
@@ -149,6 +167,7 @@ impl RecordPlan {
                 _ => return None,
             }
         }
+        plan.stores = plan.stores.max(loans.field_stores());
         plan.loans = loans.finish()?;
         drop_seen.then_some(plan)
     }

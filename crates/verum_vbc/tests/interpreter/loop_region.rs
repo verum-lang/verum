@@ -1512,3 +1512,134 @@ fn indexed_header_text_query_uses_the_post_retirement_generation_inside_try() {
     );
     assert_eq!(state.call_stack.current().unwrap().operand_end, u32::MAX);
 }
+
+#[test]
+fn exact_seed_at_new_list_reaches_the_same_last_push_as_individual_steps() {
+    for overwritten_flag in [false, true] {
+        let mut seq = append_body(2, 8);
+        let copy = if overwritten_flag { Reg(5) } else { Reg(4) };
+        seq[5] = I::CloneTyped {
+            dst: copy,
+            src: Reg(1),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        };
+        seq[6] = I::ListPush {
+            list: LIST,
+            val: copy,
+        };
+        seq.insert(
+            2,
+            I::LoadF {
+                dst: Reg(1),
+                value: -0.0,
+            },
+        );
+        let (mut vm, _, _) = frame(&seq, 0);
+        let (mut reference, _, _) = frame(&seq, 0);
+        let s = &mut vm.state;
+        let oracle = &mut reference.state;
+        s.config.timeout_ms = 0;
+        oracle.config.count_instructions = true;
+        // Stop immediately after dispatching NewList. The committed endpoint
+        // must be the last push, before the final increment and exit branch.
+        ordinary(s, 2);
+        ordinary(oracle, 8 + 7 * 6);
+        compare_lists(s, oracle);
+        assert!(s.transient.growth.is_none());
+        let actual = s.heap.stats();
+        let expected = oracle.heap.stats();
+        assert_eq!(actual.total_allocs, expected.total_allocs);
+        assert_eq!(actual.total_frees, expected.total_frees);
+        assert_eq!(actual.total_bytes, expected.total_bytes);
+        assert_eq!(actual.peak_bytes, expected.peak_bytes);
+        assert_eq!(actual.elided_allocs, 2);
+        assert_eq!(expected.elided_allocs, 0);
+        assert_eq!(elements(s).as_slice(), &[(-0.0f64).to_bits(); 8]);
+    }
+}
+
+#[test]
+fn a_reused_native_scalar_slot_rechecks_growth_after_new_list_commits() {
+    use crate::module::CType;
+
+    let mut seq = append_body(2, 8);
+    seq.insert(
+        2,
+        I::LoadF {
+            dst: Reg(1),
+            value: -0.0,
+        },
+    );
+    for other_live in [false, true] {
+        let (mut vm, _, _) = frame(&seq, 0);
+        let s = &mut vm.state;
+        s.config.timeout_ms = 0;
+        ordinary(s, 1); // Load the loop bound.
+        let slot = u32::from(LIST.0);
+        s.set_reg(LIST, Value::from_i64(9));
+        let previous = s.registers.expose_scalar(slot, CType::I64, 8).unwrap();
+        if other_live {
+            s.registers.expose_scalar(2, CType::F64, 8).unwrap();
+        }
+        let generation = s.registers.get_generation_epoch(slot);
+        assert!(!s.registers.direct_access());
+
+        // NewList ends the numeric cell. Its destination is the only write
+        // allowed here. A surviving second cell must still bar a growth grant.
+        ordinary(s, 1);
+        assert!(s.registers.is_retired_scalar_address(previous as usize));
+        assert!(s.registers.exposed_scalar(slot).is_none());
+        assert_eq!(s.registers.get_generation_epoch(slot), generation);
+        assert_eq!(s.registers.direct_access(), !other_live);
+        assert_eq!(s.transient.growth.is_some(), !other_live);
+        assert_eq!(s.heap.stats().total_allocs, 2);
+        assert_eq!(s.heap.stats().elided_allocs, 0);
+        if other_live {
+            assert!(s.registers.exposed_scalar(2).is_some());
+            continue;
+        }
+        ordinary(s, 6); // The first push may now commit the existing fill.
+        assert_eq!(elements(s).as_slice(), &[(-0.0f64).to_bits(); 8]);
+        assert_eq!(s.heap.stats().total_allocs, 4);
+        assert_eq!(s.heap.stats().total_frees, 2);
+        assert_eq!(s.heap.stats().elided_allocs, 1);
+        assert_eq!(s.global_instruction_count, 51);
+    }
+}
+
+#[test]
+fn an_observable_or_incomplete_prefix_keeps_the_original_new_list() {
+    for case in 0..7 {
+        let mut seq = append_body(2, 8);
+        if case != 0 {
+            seq.insert(
+                2,
+                I::LoadF {
+                    dst: Reg(1),
+                    value: -0.0,
+                },
+            );
+        }
+        let (mut vm, _, _) = frame(&seq, 0);
+        let (mut reference, _, _) = frame(&seq, 0);
+        let s = &mut vm.state;
+        s.config.timeout_ms = 0;
+        match case {
+            0 => {} // Live incoming scalar without an exact definition here.
+            1 => s.config.timeout_ms = 1,
+            2 => s.config.cancel_flag = Some(std::sync::atomic::AtomicBool::new(false).into()),
+            3 => s.config.count_instructions = true,
+            4 => s.config.typed_copy_limits.max_work = 0,
+            5 => s.config.max_instructions = 50, // Last push is step 51.
+            6 => s.dispatch_deadline = Some(std::time::Instant::now()),
+            _ => unreachable!(),
+        }
+        reference.state.config.count_instructions = true;
+        ordinary(s, 2);
+        ordinary(&mut reference.state, 2);
+        compare_lists(s, &reference.state);
+        assert_eq!(s.heap.stats().total_allocs, 2);
+        assert_eq!(s.heap.stats().elided_allocs, 0);
+        assert!(elements(s).is_empty());
+    }
+}

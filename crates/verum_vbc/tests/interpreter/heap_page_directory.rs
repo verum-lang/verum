@@ -4,6 +4,56 @@ use super::{HINTS, Objects, PAGE_BYTES, SizeClass};
 use crate::{TypeId, Value};
 
 #[test]
+fn failed_initial_backing_reservation_restores_generation_before_an_ordinary_push() {
+    use super::OBJECT_HEADER_SIZE;
+    let mut heap = Heap::new();
+    let descriptor = heap.alloc(TypeId::LIST, 3 * size_of::<Value>()).unwrap();
+    let first = heap.generation;
+    let before = heap.stats().clone();
+    let live = heap.allocated();
+    let seed = Value::from_i64(9);
+    // Eight words occupy the last small class. Only that page reservation
+    // fails. No medium standalone allocation can bypass the injected miss.
+    heap.objects.deny_next_page = true;
+    assert!(heap.counted_growth(2, 8, seed, None).is_none());
+    assert!(!heap.objects.deny_next_page);
+    assert_eq!(heap.generation, first);
+    assert_eq!(heap.object_count(), 1);
+    assert!(heap.contains(descriptor.as_ptr()));
+    assert_eq!(heap.allocated(), live);
+    let rejected = heap.stats();
+    assert_eq!(rejected.total_allocs, before.total_allocs);
+    assert_eq!(rejected.total_frees, before.total_frees);
+    assert_eq!(rejected.total_bytes, before.total_bytes);
+    assert_eq!(rejected.peak_bytes, before.peak_bytes);
+    assert_eq!(rejected.elided_allocs, before.elided_allocs);
+    assert_eq!(rejected.elided_bytes, before.elided_bytes);
+
+    let original = heap.alloc_array(TypeId::LIST, 2).unwrap();
+    assert_eq!(original.generation(), first);
+    let (last, capacity) = heap.counted_growth(2, 8, seed, Some(&original)).unwrap();
+    assert_eq!(capacity, 8);
+    assert_eq!(last.generation(), first + 2);
+    // SAFETY: the test owns the original allocation exclusively. No guest
+    // or descriptor received its address.
+    unsafe { heap.free(original) };
+    assert_eq!(heap.object_count(), 2);
+    let stats = heap.stats();
+    assert_eq!(
+        (stats.total_allocs, stats.total_frees, stats.elided_allocs),
+        (4, 2, 1)
+    );
+    assert_eq!(
+        stats.total_bytes,
+        (4 * OBJECT_HEADER_SIZE + (3 + 2 + 4 + 8) * size_of::<Value>()) as u64
+    );
+    assert_eq!(
+        stats.elided_bytes,
+        (OBJECT_HEADER_SIZE + 4 * size_of::<Value>()) as u64
+    );
+}
+
+#[test]
 fn reservation_rejects_invalid_header_layouts_before_creating_storage() {
     use super::{Layout, MIN_ALIGNMENT, OBJECT_HEADER_SIZE};
 

@@ -319,7 +319,9 @@ fn an_intercept_or_a_resolved_external_name_does_not_prove_local_dispatch() {
     let intercepted = module.intern_string("foreign.Char.make_ascii_uppercase");
     module.functions[2].name = intercepted;
     let state = cold_state(module);
-    assert!(!prove(&state.module).unwrap().permitted(&state, CALLER));
+    let plan = prove(&state.module).unwrap();
+    assert_eq!(plan.stores, FieldStores::Unresolved);
+    assert!(!plan.permitted(&state, CALLER));
 
     let mut ops = caller();
     ops[5] = I::Call {
@@ -337,6 +339,10 @@ fn an_intercept_or_a_resolved_external_name_does_not_prove_local_dispatch() {
     assert_eq!(
         vm.state.module.resolve_band_id(XMOD_CALL_ID_BAND_BASE),
         Some(READER)
+    );
+    assert_eq!(
+        prove(&vm.state.module).unwrap().stores,
+        FieldStores::Unresolved
     );
     // Only the first real Call may establish the external site's history.
     // It cannot justify the transfer that already happened on that visit.
@@ -360,6 +366,7 @@ fn no_loan_still_requires_the_producer_and_preserves_the_site_limit() {
     };
     let mut state = cold_state(fixture(&ops, shared(), Reg(3)));
     let proof = prove(&state.module).unwrap();
+    assert!(proof.fields_unchanged());
     state.transient.verified = 2;
     assert!(proof.permitted(&state, CALLER));
     state.transient.verified = 1;
@@ -383,6 +390,7 @@ fn no_loan_still_requires_the_producer_and_preserves_the_site_limit() {
 fn adjacent_shared_argument_checks_the_reader() {
     let ops = caller();
     let proof = plan(&ops, shared(), Reg(3)).unwrap();
+    assert!(proof.fields_unchanged());
     assert_eq!(proof.binding, BINDING);
     assert_eq!(proof.caller, CALLER);
     for escaped in [Reg(0), Reg(1)] {
@@ -489,4 +497,101 @@ fn direct_loan_requires_an_isolated_local_and_the_exact_unary_call() {
     let mut ops = caller();
     ops.swap(3, 4);
     assert!(plan(&ops, shared(), Reg(3)).is_none());
+}
+
+#[test]
+fn indirect_store_rechecks_the_issued_words_at_drop() {
+    let mut ops = List::from(caller().as_slice());
+    ops[3] = I::TryBegin { handler_offset: 7 };
+    ops[4] = I::Mov {
+        src: Reg(5),
+        dst: ARG,
+    };
+    ops.insert(
+        4,
+        I::RefLocal {
+            src: BINDING,
+            dst: Reg(5),
+        },
+    );
+    let parameter = TypeRef::reference(
+        TypeRef::Concrete(OWNER),
+        Mutability::Mutable,
+        CbgrTier::Tier0,
+    );
+    let mut module = fixture(&ops, parameter, Reg(3));
+    assert_eq!(prove(&module).unwrap().stores, FieldStores::Unresolved);
+    // Forward the mutable parameter. The leaf stores an ordinary Float
+    // or a boxed quiet NaN, then reads the actual element back.
+    let mut leaf = module.functions[READER.0 as usize].clone();
+    leaf.name = module.intern_string("write");
+    leaf.id = FunctionId(3);
+    let f = &mut module.functions[READER.0 as usize];
+    module.bytecode.truncate(f.bytecode_offset as usize);
+    f.bytecode_length = encode_instructions_with_fixup(
+        &[
+            I::Mov {
+                src: Reg(0),
+                dst: Reg(1),
+            },
+            I::Call {
+                dst: Reg(3),
+                func_id: leaf.id.0,
+                args: RegRange::new(Reg(1), 1),
+            },
+            I::Ret { value: Reg(3) },
+        ],
+        &mut module.bytecode,
+    ) as u32;
+    for (value, retained) in [
+        (7.25_f64, 0usize),
+        (f64::from_bits(0x7ff8_0000_0000_0001), 2),
+    ] {
+        let mut program = module.clone();
+        let mut writer = leaf.clone();
+        writer.bytecode_offset = program.bytecode.len() as u32;
+        writer.bytecode_length = encode_instructions_with_fixup(
+            &[
+                I::GetF {
+                    obj: Reg(0),
+                    field_idx: 0,
+                    dst: Reg(1),
+                },
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 0,
+                },
+                I::LoadF { dst: Reg(3), value },
+                I::SetE {
+                    arr: Reg(1),
+                    idx: Reg(2),
+                    value: Reg(3),
+                },
+                I::GetE {
+                    arr: Reg(1),
+                    idx: Reg(2),
+                    dst: Reg(3),
+                },
+                I::Ret { value: Reg(3) },
+            ],
+            &mut program.bytecode,
+        ) as u32;
+        program.add_function(writer);
+        program.finalize_header();
+        let mut vm = machine(program);
+        let proof = prove(&vm.state.module).unwrap();
+        assert_eq!(proof.stores, FieldStores::Possible);
+        assert!(!proof.fields_unchanged());
+        for _ in 0..2 {
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.object_count();
+            let result = vm
+                .execute_function_with_args(CALLER, &[Value::from_bool(false)])
+                .unwrap();
+            assert_eq!(result.to_bits(), Value::from_f64(value).to_bits());
+            let heap = &vm.state.heap;
+            assert_eq!(heap.stats().elided_allocs - before.elided_allocs, 2);
+            assert_eq!(heap.object_count() - live, retained);
+        }
+    }
 }

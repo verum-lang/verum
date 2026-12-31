@@ -1,12 +1,14 @@
 //! A NewList can give up a replaced buffer while construction is private.
 //! The register alone grants no rights. Prove the path up to a specific
 //! growth, then check the live allocations at that push. An invariant fill
-//! may publish the last buffer directly after the first scalar copy.
+//! may publish its last backing at NewList when every prefix write is
+//! known, or at ListPush once the seed and numeric copy have succeeded.
 //! No permission survives an error, nested dispatch or exit to the host
 //! (transient::Sites::cancel). Debug dispatch never enters a verified site.
 
 use super::{InterpreterState, Maybe, TypeId, Value};
 mod locals;
+mod seed;
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{self, CopyNode},
@@ -55,6 +57,13 @@ impl Allocation {
             && h.refcount == 1)
             .then_some(object)
     }
+}
+
+struct Start {
+    visit: Visit,
+    function: FunctionId,
+    base: u32,
+    slot: (u32, u16),
 }
 
 struct Visit {
@@ -145,8 +154,15 @@ fn next(code: &[u8], pc: &mut usize) -> Maybe<I> {
 
 // The bounded prefix defines only scalars, and may append them to the fresh
 // list. No field read, address, call or arbitrary control edge is admitted.
-fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> Maybe<Visit> {
-    const WIDTH: usize = 24;
+const WIDTH: usize = 24;
+
+fn schedule(
+    state: &InterpreterState,
+    list: Reg,
+    mut len: usize,
+    cap: usize,
+    mut seed: Maybe<&mut seed::Seed>,
+) -> Maybe<Visit> {
     let frame = state.call_stack.current()?;
     let code = state.current_bytecode()?;
     let mut pc = frame.pc as usize;
@@ -180,25 +196,56 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
         let scalar = |r| fact(r).is_some();
         let head = pc;
         let (dst, kind) = match next(code, &mut pc)? {
-            I::LoadI { dst, value: 0 } => (dst, Scalar::Zero),
-            I::LoadI { dst, .. } => (dst, Scalar::Other),
-            I::LoadF { dst, .. } => (dst, Scalar::Float),
+            I::LoadI { dst, value } => {
+                if let Some(seed) = seed.as_deref_mut() {
+                    seed.integer(dst, value);
+                }
+                (
+                    dst,
+                    if value == 0 {
+                        Scalar::Zero
+                    } else {
+                        Scalar::Other
+                    },
+                )
+            }
+            I::LoadF { dst, value } => {
+                if let Some(seed) = seed.as_deref_mut() {
+                    seed.float(dst, value);
+                }
+                (dst, Scalar::Float)
+            }
             I::LoadK { dst, const_id }
                 if !matches!(state.literal_cache.get(const_id as usize), Some(Some(_))) =>
             {
                 match state.module.get_constant(ConstId(const_id))? {
-                    Constant::Float(_) => (dst, Scalar::Float),
-                    Constant::Int(_) => (dst, Scalar::Other),
+                    Constant::Float(value) => {
+                        if let Some(seed) = seed.as_deref_mut() {
+                            seed.float(dst, *value);
+                        }
+                        (dst, Scalar::Float)
+                    }
+                    Constant::Int(value) => {
+                        if let Some(seed) = seed.as_deref_mut() {
+                            seed.integer(dst, *value);
+                        }
+                        (dst, Scalar::Other)
+                    }
                     _ => return None,
                 }
             }
             // NegF carries the decoded UnaryFloatOp. Dispatch still evaluates
             // it exactly once, before the first push can consume the receipt.
             I::UnaryF { dst, src, .. } if fact(src) == Some(Scalar::Float) => (dst, Scalar::Float),
-            I::Mov { dst, src } | I::CloneTyped { dst, src, .. } => match fact(src)? {
-                Scalar::Float => (dst, Scalar::Float),
-                _ => (dst, Scalar::Other),
-            },
+            I::Mov { dst, src } | I::CloneTyped { dst, src, .. } => {
+                if let Some(seed) = seed.as_deref_mut() {
+                    seed.copy(dst, src);
+                }
+                match fact(src)? {
+                    Scalar::Float => (dst, Scalar::Float),
+                    _ => (dst, Scalar::Other),
+                }
+            }
             I::ListPush { list: owner, val } if owner == list && scalar(val) => {
                 if len == cap {
                     return Some(Visit {
@@ -289,6 +336,15 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                     Some((dst, src)) => val == dst && ![counter, flag, dst].contains(&src),
                     None => ![counter, flag].contains(&val),
                 };
+                // Retain the ordinary header visit for any potential OSR,
+                // including the first lookup in a cold JIT cache.
+                if len == 0
+                    && invariant
+                    && let Some(seed) = seed
+                    && !state.baseline_jit_may_osr(frame.function, head.try_into().ok()?)
+                {
+                    seed.finish(index, flag, copied, val);
+                }
                 return Some(Visit {
                     after_push,
                     due: state
@@ -312,14 +368,50 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
     None
 }
 
+struct Fill {
+    counter: Reg,
+    len: usize,
+    end: u64,
+}
+
+impl Visit {
+    // The first replacement is due one period per slot after the first
+    // push. Both construction and ordinary dispatch end at the last push.
+    fn window(
+        &self,
+        state: &InterpreterState,
+        capacity: usize,
+        value: Value,
+        at_push: bool,
+    ) -> Maybe<Fill> {
+        let repeat = self.repeat.as_ref()?;
+        let counter = repeat.fill_counter?;
+        let len = repeat.final_len;
+        let start = state.global_instruction_count;
+        let first = self
+            .due
+            .checked_sub(repeat.period.checked_mul(capacity as u64)?)?;
+        let end = first.checked_add(repeat.period.checked_mul(len.checked_sub(1)? as u64)?)?;
+        if state.config.count_instructions
+            || state.config.typed_copy_limits.max_work == 0
+            || !(value.is_inline_int() || value.is_float())
+            || first < start
+            || at_push != (first == start)
+            || state.config.max_instructions != 0 && end > state.config.max_instructions
+        {
+            return None;
+        }
+        Some(Fill { counter, len, end })
+    }
+}
+
 impl Growth {
-    pub(super) fn issue(
+    fn prepare(
         state: &InterpreterState,
         list: Reg,
         capacity: usize,
-        owner: &Object,
-        backing: &Object,
-    ) -> Maybe<Self> {
+        seed: Maybe<&mut seed::Seed>,
+    ) -> Maybe<Start> {
         let frame = state.call_stack.current()?;
         if !eligible(state, frame.function)
             || !frame.parameter_convention_checked
@@ -330,15 +422,11 @@ impl Growth {
         {
             return None;
         }
-        Some(Self {
-            visit: schedule(state, list, 0, capacity)?,
+        Some(Start {
+            visit: schedule(state, list, 0, capacity, seed)?,
             function: frame.function,
             base: frame.reg_base,
             slot: slot_generation(state, frame.reg_base, list)?,
-            list,
-            capacity,
-            owner: Allocation::issued(owner),
-            backing: Allocation::issued(backing),
         })
     }
 
@@ -388,27 +476,20 @@ impl Growth {
         data: *mut u8,
     ) -> Maybe<()> {
         let proof = state.transient.growth.as_ref()?;
-        let repeat = proof.visit.repeat.as_ref()?;
-        let counter = repeat.fill_counter?;
-        let len = repeat.final_len;
-        let start = state.global_instruction_count;
-        let end = start.checked_add(repeat.period.checked_mul(len.checked_sub(1)? as u64)?)?;
-        if state.config.count_instructions
-            || state.config.typed_copy_limits.max_work == 0
-            || !(value.is_inline_int() || value.is_float())
-            || proof.visit.due != start.checked_add(repeat.period.checked_mul(cap as u64)?)?
-            || state.get_reg(counter).to_bits() != Value::from_i64(0).to_bits()
-            || state.config.max_instructions != 0 && end > state.config.max_instructions
+        let fill = proof.visit.window(state, cap, value, true)?;
+        if state.get_reg(fill.counter).to_bits() != Value::from_i64(0).to_bits()
             || proof.owner.epoch != state.heap.current_epoch()
             || proof.backing.epoch != state.heap.current_epoch()
         {
             return None;
         }
         let (owner, old) = proof.private_storage(state, list, cap, data)?;
-        if !may_publish(state, start, end) {
+        if !may_publish(state, state.global_instruction_count, fill.end) {
             return None;
         }
-        let (new, capacity) = state.heap.counted_growth(cap, len, value)?;
+        let (new, capacity) = state
+            .heap
+            .counted_growth(cap, fill.len, value, Some(&old))?;
         // SAFETY: private_storage checked both identities and their exact
         // sizes. No admitted step can expose the initial empty buffer. The
         // new, fully initialized object is live before we publish or free.
@@ -418,14 +499,19 @@ impl Growth {
                 .add(2)
                 .write(Value::from_ptr(new.as_ptr().cast::<u8>()));
             slots.add(1).write(Value::from_i64(capacity as i64));
-            slots.write(Value::from_i64(len as i64));
+            slots.write(Value::from_i64(fill.len as i64));
             state.heap.free(old);
         }
-        state.set_reg(counter, Value::from_i64((len - 1) as i64));
-        state.global_instruction_count = end;
         let permit = state.transient.growth.take().expect("validated fill");
-        Locals::track(state, permit, &new, capacity, len);
+        permit.commit(state, &new, capacity, fill);
         Some(())
+    }
+
+    fn commit(self, state: &mut InterpreterState, backing: &Object, capacity: usize, fill: Fill) {
+        state.set_reg(fill.counter, Value::from_i64((fill.len - 1) as i64));
+        state.set_pc(self.visit.after_push);
+        state.global_instruction_count = fill.end;
+        Locals::track(state, self, backing, capacity, fill.len);
     }
 
     pub(super) fn replaced(
@@ -463,7 +549,7 @@ impl Growth {
                 .due
                 .checked_add(repeat.period.checked_mul(cap as u64)?)?;
         } else {
-            self.visit = schedule(state, list, len + 1, next_cap)?;
+            self.visit = schedule(state, list, len + 1, next_cap, None)?;
         }
         self.capacity = next_cap;
         self.backing = Allocation::issued(new);

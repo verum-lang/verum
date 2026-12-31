@@ -3164,3 +3164,247 @@ fn terminal_glue_can_end_a_borrowed_constructor_after_its_last_iteration() {
         );
     }
 }
+
+#[test]
+fn direct_counted_seed_preserves_charge_generation_and_non_power_of_two_hints() {
+    for (hint, cap, count) in [(0, 64usize, 2u64), (3, 96, 5)] {
+        let mut ops = repeat_ops(49, hint);
+        ops[2] = I::LoadF {
+            dst: Reg(4),
+            value: -0.0,
+        };
+        ops[7] = I::CloneTyped {
+            dst: Reg(4),
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        };
+        let peak = 3 * OBJECT_HEADER_SIZE + (3 + cap / 2 + cap) * size_of::<Value>();
+        let initial = if hint == 0 { 16 } else { usize::from(hint) };
+        let skipped = count as usize * OBJECT_HEADER_SIZE + (cap - initial) * size_of::<Value>();
+        let retained = 2 * OBJECT_HEADER_SIZE + (3 + cap) * size_of::<Value>();
+        for threshold in [peak, peak - 1] {
+            let mut generation = None;
+            for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+                vm.state.config.timeout_ms = 0;
+                vm.state.config.max_instructions = 0;
+                vm.state.heap = Heap::with_threshold(threshold);
+                let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+                let heap = &vm.state.heap;
+                let backing = heap.get_object(data).unwrap();
+                let stats = heap.stats();
+                let direct = index != 0 && threshold == peak;
+                assert_eq!(vm.state.global_instruction_count, 303);
+                assert_eq!(
+                    *generation.get_or_insert(backing.generation()),
+                    backing.generation()
+                );
+                assert_eq!(stats.total_allocs, count + 2);
+                assert_eq!(stats.total_bytes, (skipped + retained) as u64);
+                assert_eq!(stats.total_frees, if index == 0 { 0 } else { count });
+                assert_eq!(stats.elided_allocs, if direct { count } else { 0 });
+                assert_eq!(stats.elided_bytes, if direct { skipped as u64 } else { 0 });
+                assert_eq!(
+                    stats.peak_bytes,
+                    if index == 0 { skipped + retained } else { peak }
+                );
+                assert_eq!(backing.type_id(), TypeId::UNIT);
+                assert_eq!(backing.size() as usize, cap * size_of::<Value>());
+                for (i, slot) in backing
+                    .data_slice()
+                    .chunks_exact(size_of::<Value>())
+                    .enumerate()
+                {
+                    let expected = if i < 49 { (-0.0_f64).to_bits() } else { 0 };
+                    assert_eq!(slot, expected.to_ne_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrepresentable_redefinition_must_not_resurrect_the_old_seed() {
+    let mut ops = repeat_ops(49, 0);
+    // A later copy would find the previous 73 in the partial seed log.
+    // Discard the entire prefix before publishing any of its writes.
+    ops.insert(
+        3,
+        I::LoadF {
+            dst: Reg(4),
+            value: f64::from_bits(0x7ff9_0000_0000_0042),
+        },
+    );
+    for mut vm in machines(&ops, TypeId::INT) {
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::UnsupportedRuntimeOperation { operation, .. }) if operation == "LoadF"
+        ));
+        assert_eq!(vm.state.global_instruction_count, 4);
+        assert_eq!(vm.state.get_reg(Reg(4)).try_as_i64(), Some(73));
+        let data = observe_backing(&vm, 0);
+        assert_contents(&vm, data, 16, 0);
+        let stats = vm.state.heap.stats();
+        assert_eq!(
+            (stats.total_allocs, stats.total_frees, stats.elided_allocs),
+            (2, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn direct_seed_respects_the_last_push_fuel_boundary_and_copy_failure() {
+    for (fuel, work, steps, length, capacity, skipped) in [
+        (296, 1, 297, 48, 64, 0),
+        (297, 1, 298, 49, 64, 2),
+        (0, 0, 8, 0, 16, 0),
+    ] {
+        for mut vm in machines(&repeat_ops(49, 0), TypeId::INT)
+            .into_iter()
+            .skip(1)
+        {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = fuel;
+            vm.state.config.typed_copy_limits.max_work = work;
+            let failure = vm.execute_function(ID).unwrap_err();
+            if work == 0 {
+                assert!(matches!(failure, InterpreterError::InvalidOperand { .. }));
+            } else {
+                assert!(
+                    matches!(failure, InterpreterError::InstructionLimitExceeded { count, .. } if count == steps)
+                );
+            }
+            assert_eq!(vm.state.global_instruction_count, steps);
+            let data = observe_backing(&vm, length);
+            assert_contents(&vm, data, capacity, length as usize);
+            assert_eq!(vm.state.heap.stats().elided_allocs, skipped);
+        }
+    }
+}
+
+#[test]
+fn an_ambient_scalar_keeps_the_initial_backing_until_the_first_paid_push() {
+    let mut ops = repeat_ops(49, 0);
+    // LoadI now precedes NewList. Mov reads an existing register, so the
+    // earlier prefix cannot authorize a fill at the constructor.
+    ops.swap(1, 2);
+    for fuel in [8, 0] {
+        for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = fuel;
+            let result = vm.execute_function(ID);
+            if fuel == 8 {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::InstructionLimitExceeded { count: 9, limit: 8 })
+                ));
+                let data = observe_backing(&vm, 0);
+                assert_contents(&vm, data, 16, 0);
+                assert_eq!(vm.state.get_reg(Reg(4)).try_as_i64(), Some(73));
+                assert_eq!(vm.state.heap.stats().total_allocs, 2);
+                assert_eq!(vm.state.heap.stats().elided_allocs, 0);
+            } else {
+                let data = result.unwrap().try_as_i64().unwrap() as *mut u8;
+                assert_contents(&vm, data, 64, 49);
+                assert_eq!(vm.state.global_instruction_count, 303);
+                // The validated first push can still elide the middle buffer.
+                assert_eq!(vm.state.heap.stats().elided_allocs, u64::from(index != 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_seed_never_hides_an_exposed_or_changing_buffer() {
+    for exposed in [false, true] {
+        let mut ops = repeat_ops(49, 0);
+        if exposed {
+            ops.insert(
+                2,
+                I::GetF {
+                    dst: Reg(6),
+                    obj: ARRAY,
+                    field_idx: 2,
+                },
+            );
+        } else {
+            ops[7] = I::CloneTyped {
+                dst: Reg(4),
+                src: Reg(3),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            };
+        }
+        for mut vm in machines_with_registers(&ops, TypeId::INT, 7) {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+            let heap = &vm.state.heap;
+            assert_eq!(heap.stats().elided_allocs, 0);
+            if exposed {
+                assert_eq!(heap.stats().total_frees, 0);
+                assert_contents(&vm, data, 64, 49);
+            } else {
+                let contents = heap.get_object(data).unwrap();
+                for (index, slot) in contents
+                    .data_slice()
+                    .chunks_exact(size_of::<Value>())
+                    .take(49)
+                    .enumerate()
+                {
+                    assert_eq!(slot, Value::from_i64(index as i64).to_bits().to_ne_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counted_literal_requires_the_live_load_k_source_before_new_list_can_fill() {
+    use verum_vbc::module::Constant;
+
+    let mut module = VbcModule::new("repeat_literal".into());
+    let mut f = FunctionDescriptor::new(module.intern_string("seed"));
+    f.id = ID;
+    f.register_count = 6;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut ops = repeat_ops(49, 0);
+    let id = module.add_constant(Constant::Float(-0.0));
+    ops[2] = I::LoadK {
+        dst: Reg(4),
+        const_id: id.0,
+    };
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    f.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+    module.add_function(f);
+    module.header.constant_pool_count = module.constants.len() as u32;
+    for cached in [false, true] {
+        for (index, mut vm) in module_machines(module.clone()).into_iter().enumerate() {
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            if cached {
+                vm.state.literal_cache.resize(id.0 as usize + 1, None);
+                vm.state.literal_cache[id.0 as usize] = Some(Value::from_f64(3.25));
+            }
+            let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+            let heap = &vm.state.heap;
+            let backing = heap.get_object(data).unwrap();
+            let expected = Value::from_f64(if cached { 3.25 } else { -0.0 });
+            for slot in backing
+                .data_slice()
+                .chunks_exact(size_of::<Value>())
+                .take(49)
+            {
+                assert_eq!(slot, expected.to_bits().to_ne_bytes());
+            }
+            assert_eq!(vm.state.global_instruction_count, 303);
+            let direct = index != 0 && !cached;
+            assert_eq!(heap.stats().elided_allocs, if direct { 2 } else { 0 });
+            assert_eq!(heap.stats().total_frees, if direct { 2 } else { 0 });
+        }
+    }
+}

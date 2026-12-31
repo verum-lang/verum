@@ -263,6 +263,11 @@ fn unbound_methods_must_not_observe_an_alias() {
         value: 0,
     };
     assert!(allows(Mutability::Immutable, &ops, false));
+    let mut module = fixture();
+    let id = reader(&mut module, Mutability::Immutable, &ops);
+    let mut proof = RecordReaders::default();
+    proof.add(&module, id, ROOT, RECORD, false).unwrap();
+    assert_eq!(proof.field_stores(), FieldStores::Unresolved);
     ops[2] = I::CallM {
         dst: VALUE,
         receiver: Reg(6),
@@ -383,6 +388,7 @@ fn forwarded_loan_requires_the_full_reader_graph_and_rolls_back_on_miss() {
             assert_eq!(proofs.readers.len(), if ok { 3 } else { 0 });
             assert_eq!(proofs.reader_sites, if ok { 2 } else { 0 });
             assert_eq!(proofs.guard.highest, ok.then_some(target));
+            assert_eq!(proofs.field_stores(), FieldStores::Absent);
             assert!(proofs.guard.observed.is_empty());
         }
     }
@@ -468,4 +474,72 @@ fn excluded_cleanup_is_still_reachable_from_an_outer_handler() {
     assert!(safe_failure(&ops, 6));
     ops[10] = I::Nop;
     assert!(!safe_failure(&ops, 6));
+}
+
+#[test]
+fn cold_store_through_forwarded_loans_is_sticky_only_after_graph_success() {
+    let mut module = fixture();
+    let mode = Mutability::Mutable;
+    let mut proofs = RecordReaders::default();
+    let root = reader(&mut module, mode, &[I::RetV]);
+    proofs.add(&module, root, ROOT, RECORD, true).unwrap();
+    for escaped in [true, false] {
+        let mut target = reader(
+            &mut module,
+            mode,
+            &[
+                project(),
+                I::LoadI {
+                    dst: INDEX,
+                    value: 0,
+                },
+                I::LoadTrue { dst: Reg(6) },
+                I::JmpIf {
+                    cond: Reg(6),
+                    offset: 3,
+                },
+                I::LoadI {
+                    dst: VALUE,
+                    value: 7,
+                },
+                store(),
+                if escaped {
+                    I::Ret { value: FIELD }
+                } else {
+                    I::RetV
+                },
+            ],
+        );
+        for _ in 0..2 {
+            target = reader(
+                &mut module,
+                mode,
+                &[
+                    I::Mov {
+                        src: ROOT,
+                        dst: FIELD,
+                    },
+                    I::Call {
+                        dst: VALUE,
+                        func_id: target.0,
+                        args: RegRange::new(FIELD, 1),
+                    },
+                    I::RetV,
+                ],
+            );
+        }
+        assert_eq!(
+            proofs.add(&module, target, ROOT, RECORD, true).is_some(),
+            !escaped
+        );
+        if escaped {
+            assert_eq!(proofs.field_stores(), FieldStores::Absent);
+            assert_eq!(proofs.readers.len(), 1);
+        } else {
+            // Reusing a checked node or adding a dynamic edge cannot clear a write.
+            proofs.add(&module, target, ROOT, RECORD, true).unwrap();
+            proofs.require_observed(root, 1).unwrap();
+            assert_eq!(proofs.field_stores(), FieldStores::Possible);
+        }
+    }
 }

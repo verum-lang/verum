@@ -2,7 +2,9 @@
 //! a fresh record. The destination storage is still private at New. All
 //! guards precede every field write and the first change to an allocation.
 //! The cache holds only declaration and wire facts, never an object or slot.
-use super::{FunctionId, InterpreterState, Locals, Map, Maybe, Object, Reg, Value, eligible};
+use super::{
+    ArrayAccess, FunctionId, InterpreterState, Locals, Map, Maybe, Object, Reg, Value, eligible,
+};
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{CopyNode, direct_node},
@@ -183,6 +185,20 @@ impl Plan {
     }
 }
 
+// Issued only after the full Direct check. Header reissue changes no
+// element. The length travels with the checked pair through publication.
+pub(super) struct ScannedField {
+    owner: Object,
+    backing: Object,
+    length: usize,
+}
+
+impl ScannedField {
+    pub(super) fn into_parts(self) -> (Object, Object, usize) {
+        (self.owner, self.backing, self.length)
+    }
+}
+
 impl Locals {
     pub(in crate::interpreter) fn transfer_fields(
         state: &mut InterpreterState,
@@ -269,10 +285,12 @@ impl Locals {
             {
                 return None;
             }
-            let pair = local.storage(state, state.get_reg(dst))?;
-            // The generic copy follows reference metadata before reading. A
-            // live heap address alone does not exclude a CBGR bridge slot.
-            super::super::super::check_direct_array(state, &pair)?;
+            let (owner, backing) = local.storage(state, state.get_reg(dst), ArrayAccess::Direct)?;
+            let pair = ScannedField {
+                owner,
+                backing,
+                length: local.len,
+            };
             let payload = (3 + producer.capacity) * size_of::<Value>();
             if payload > state.config.typed_copy_limits.max_allocation_bytes {
                 return None;
@@ -292,13 +310,13 @@ impl Locals {
         }
         let mut next = state.heap.transfer_budget(2 * count as u32, total)?;
         let mut fields = [const { None }; MAX_FIELDS];
-        for (index, ((mut owner, mut backing), root)) in pairs.into_iter().flatten().enumerate() {
+        for (index, (mut pair, root)) in pairs.into_iter().flatten().enumerate() {
             let value = state.get_reg(root);
             // SAFETY: exclusive live allocations from Local::storage, with
             // no intervening dispatch. New just allocated all record fields.
             unsafe {
-                owner.header_mut().generation = next;
-                let header = backing.header_mut();
+                pair.owner.header_mut().generation = next;
+                let header = pair.backing.header_mut();
                 header.generation = next + 1;
                 // Match the physical layout of a copied list. LIST already
                 // denotes slots, so discard only the UNIT layout receipt.
@@ -308,14 +326,10 @@ impl Locals {
             }
             #[cfg(feature = "heap_census")]
             {
-                state.heap.census_reissue(&owner);
-                state.heap.census_reissue(&backing);
+                state.heap.census_reissue(&pair.owner);
+                state.heap.census_reissue(&pair.backing);
             }
-            fields[index] = Some(super::records::Field::issued(
-                &owner,
-                &backing,
-                usize::from(plan.fields[index].length),
-            ));
+            fields[index] = Some(super::records::Field::reissued(pair));
             state.set_reg(root, Value::unit());
             next += 2;
         }
