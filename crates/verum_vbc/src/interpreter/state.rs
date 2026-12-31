@@ -4360,6 +4360,14 @@ impl InterpreterState {
         (self.config.jit_policy == crate::jit::JitPolicy::AllowNative).then_some(cache)
     }
 
+    /// Enforce the current policy where the executor actually borrows the
+    /// cache. Individual dispatchers may have cached an earlier decision.
+    #[inline]
+    pub(crate) fn take_active_baseline_jit(&mut self) -> Option<Box<crate::jit::JitCache>> {
+        self.active_baseline_jit()?;
+        self.baseline_jit.take()
+    }
+
     /// Cheap O(1) check before entering mid-function baseline JIT loop OSR.
     #[inline]
     pub(in crate::interpreter) fn baseline_jit_may_osr(

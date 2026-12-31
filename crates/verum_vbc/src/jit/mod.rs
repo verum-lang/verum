@@ -1067,7 +1067,7 @@ pub(crate) fn try_execute_direct_call(
     dst: Reg,
     max_reg_room: usize,
 ) -> InterpreterResult<bool> {
-    let Some(mut cache) = state.baseline_jit.take() else {
+    let Some(mut cache) = state.take_active_baseline_jit() else {
         return Ok(false);
     };
 
@@ -1202,7 +1202,7 @@ pub(crate) fn try_execute_live_frame(
 
     // Temporarily move `baseline_jit` out of `state` to avoid aliasing borrows
     // while reading `state.module` and `state.registers`.
-    let Some(mut cache) = state.baseline_jit.take() else {
+    let Some(mut cache) = state.take_active_baseline_jit() else {
         return Ok(LiveJitStep::Skipped);
     };
 
@@ -1431,7 +1431,7 @@ pub(crate) fn try_execute_live_osr_loop(
     let reg_base = frame.reg_base;
     let frame_reg_count = frame.reg_count;
 
-    let Some(mut cache) = state.baseline_jit.take() else {
+    let Some(mut cache) = state.take_active_baseline_jit() else {
         return Ok(LiveJitStep::Skipped);
     };
 

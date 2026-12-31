@@ -214,6 +214,20 @@ fn portable_waits_for_osr_and_a_skipped_segment_keeps_the_charge() {
     };
     let before = snapshot(s);
     assert!(!run(s, ID, &m.bytecode, header));
+    // Admission was cached before the policy change. Even a direct call
+    // to the executor must leave the pending decision intact on revocation.
+    s.config.jit_policy = JitPolicy::Disabled;
+    assert!(matches!(
+        try_execute_live_osr_loop(s, ID, header, paid, None).unwrap(),
+        LiveJitStep::Skipped
+    ));
+    assert_eq!(snapshot(s), before);
+    assert_eq!((s.pc(), s.global_instruction_count), (header, paid));
+    let cache = s.baseline_jit().unwrap();
+    assert!(cache.may_have_osr_at(&m, ID, header));
+    assert_eq!(cache.arena_code_bytes(), 0);
+    s.config.jit_policy = JitPolicy::AllowNative;
+
     // No full native segment fits a single paid step. Skipped does not
     // turn an emitted loop into a rejected one.
     assert!(matches!(
