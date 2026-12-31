@@ -46,8 +46,8 @@ enum Action {
     Retire(Reg),
     Compare(Opcode, Reg, Reg, Reg),
     Branch(Opcode, Reg, u32),
-    Begin,
-    TextQuery,
+    Begin(u32),
+    TextQuery(TextSubOpcode, Reg, Reg),
     Trim(text_extended::IndexedTrim),
 }
 
@@ -119,10 +119,7 @@ impl Decode<'_> {
             op @ (Opcode::JmpIf | Opcode::JmpNot) => {
                 Action::Branch(op, self.reg()?, self.target()?)
             }
-            Opcode::TryBegin => {
-                self.target()?;
-                Action::Begin
-            }
+            Opcode::TryBegin => Action::Begin(self.target()?),
             Opcode::TextExtended => {
                 let sub = TextSubOpcode::from_byte(self.byte()?)?;
                 let range = encoding::decode_payload_range(self.bytes, &mut self.pc).ok()?;
@@ -132,13 +129,11 @@ impl Decode<'_> {
                         Action::Trim(text_extended::IndexedTrim::decode(bytes, self.slots)?)
                     }
                     TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity => {
-                        let mut payload = Decode { bytes, pc: 0, slots: self.slots };
-                        payload.reg()?;
-                        payload.reg()?;
-                        if payload.pc != payload.bytes.len() {
+                        let [dst, src] = encoding::decode_text_binary(bytes, "Text query").ok()?;
+                        if dst.0 >= self.slots || src.0 >= self.slots {
                             return None;
                         }
-                        Action::TextQuery
+                        Action::TextQuery(sub, dst, src)
                     }
                     _ => return None,
                 }
@@ -333,19 +328,21 @@ impl Plan {
                     state.global_instruction_count += 1;
                     return Some((node.pc as usize, Opcode::TextExtended, trim.execute(state, end)));
                 }
-                Action::Begin | Action::TextQuery => {
-                    state.set_pc(node.pc + 1);
+                Action::Begin(target) => {
+                    // push_handler observes the cursor after the signed offset.
+                    state.set_pc(end);
                     state.global_instruction_count += 1;
-                    let (op, result) = if matches!(node.action, Action::Begin) {
-                        (Opcode::TryBegin, exceptions::handle_try_begin(state))
-                    } else {
-                        (
-                            Opcode::TextExtended,
-                            text_extended::handle_text_extended(state),
-                        )
-                    };
-                    if !matches!(result, Ok(DispatchResult::Continue)) {
-                        return Some((node.pc as usize, op, result));
+                    exceptions::push_handler(state, target as usize);
+                    continue;
+                }
+                Action::TextQuery(query, dst, src) => {
+                    // The image-bound plan validated the whole envelope
+                    // and both registers. No operand read or nested dispatch
+                    // remains, including on the failing receiver path.
+                    state.set_pc(end);
+                    state.global_instruction_count += 1;
+                    if let Err(error) = text_extended::write_extent(state, query, dst, src) {
+                        return Some((node.pc as usize, Opcode::TextExtended, Err(error)));
                     }
                     continue;
                 }

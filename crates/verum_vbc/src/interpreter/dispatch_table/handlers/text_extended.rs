@@ -85,6 +85,26 @@ impl IndexedTrim {
     }
 }
 
+/// Resolve the current receiver even if earlier operations in a
+/// decoded region replaced the original allocation.
+#[inline]
+pub(super) fn write_extent(
+    state: &mut InterpreterState,
+    query: crate::instruction::TextSubOpcode,
+    dst: crate::instruction::Reg,
+    src: crate::instruction::Reg,
+) -> InterpreterResult<()> {
+    use crate::instruction::TextSubOpcode;
+    let (len, capacity) = super::text_storage::extents(state, state.get_reg(src))?;
+    let result = match query {
+        TextSubOpcode::IsEmpty => Value::from_bool(len == 0),
+        TextSubOpcode::Capacity => Value::from_i64(capacity as i64),
+        _ => Value::from_i64(len as i64),
+    };
+    state.set_reg(dst, result);
+    Ok(())
+}
+
 /// `TextExtended` sub-op arms. Invoked through
 /// [`dispatch_enveloped`](super::envelope::dispatch_enveloped), which owns the
 /// sub-op byte, the operand-length envelope and the pc reposition — an arm may
@@ -367,13 +387,7 @@ fn text_extended_body(
         }
         Some(query @ (TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)) => {
             let src = read_reg(state)?;
-            let (len, capacity) = super::text_storage::extents(state, state.get_reg(src))?;
-            let result = match query {
-                TextSubOpcode::IsEmpty => Value::from_bool(len == 0),
-                TextSubOpcode::Capacity => Value::from_i64(capacity as i64),
-                _ => Value::from_i64(len as i64),
-            };
-            state.set_reg(dst, result);
+            write_extent(state, query, dst, src)?;
         }
         Some(TextSubOpcode::CharLen) => {
             // Get Text length in characters — canonical extraction, same
