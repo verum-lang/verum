@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/interrupt/token/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, interrupt, token
+
+mount core.database.sqlite.native.interrupt.token.{
+    InterruptReason, new_token, reason_name,
+};
+
+@test
+fn test_interrupt_token_lifecycle_and_reasons() {
+    assert_eq(reason_name(&InterruptReason.IrUser), "user");
+    assert_eq(reason_name(&InterruptReason.IrTimeout), "timeout");
+    assert_eq(reason_name(&InterruptReason.IrAuthorizer), "authorizer");
+    assert_eq(reason_name(&InterruptReason.IrProgressHandler), "progress");
+    assert_eq(reason_name(&InterruptReason.IrExtension("custom".clone())), "custom");
+
+    let mut tok = new_token();
+    assert(!tok.is_pending());
+    tok.fire(InterruptReason.IrTimeout);
+    assert(tok.is_pending());
+    tok.acknowledge(1);
+    assert(!tok.is_pending());
+    tok.rearm();
+    assert(!tok.is_pending());
+    tok.fire(InterruptReason.IrUser);
+    assert(tok.is_pending());
+}

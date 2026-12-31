@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/iter/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, iter, outcome
+
+mount core.database.sqlite.native.iter.outcome.{
+    RawStepOutcome, outcome_code, outcome_kind_name,
+    has_row, is_terminal, is_retriable, from_code,
+};
+
+@test
+fn test_raw_step_outcome_codes_and_predicates() {
+    let row = from_code(100, "".clone());
+    let done = from_code(101, "".clone());
+    let busy = from_code(5, "".clone());
+    let err = from_code(1, "boom".clone());
+    let misuse = from_code(21, "".clone());
+    let other = from_code(19, "".clone());
+
+    assert_eq(outcome_code(&row), 100);
+    assert_eq(outcome_code(&done), 101);
+    assert_eq(outcome_code(&busy), 5);
+    assert_eq(outcome_code(&err), 1);
+    assert_eq(outcome_code(&misuse), 21);
+    assert_eq(outcome_code(&other), 19);
+
+    assert_eq(outcome_kind_name(&row), "row");
+    assert_eq(outcome_kind_name(&done), "done");
+    assert_eq(outcome_kind_name(&busy), "busy");
+    assert_eq(outcome_kind_name(&err), "error");
+    assert_eq(outcome_kind_name(&misuse), "misuse");
+    assert_eq(outcome_kind_name(&other), "other");
+
+    assert(has_row(&row) && !is_terminal(&row) && !is_retriable(&row));
+    assert(!has_row(&done) && is_terminal(&done) && !is_retriable(&done));
+    assert(!has_row(&busy) && !is_terminal(&busy) && is_retriable(&busy));
+    assert(is_terminal(&err) && is_terminal(&misuse) && is_terminal(&other));
+}

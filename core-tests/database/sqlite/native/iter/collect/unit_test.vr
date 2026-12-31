@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/iter/collect/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, iter, collect
+
+mount core.database.sqlite.native.iter.outcome.{RawStepOutcome};
+mount core.database.sqlite.native.iter.cursor.{cursor_open};
+mount core.database.sqlite.native.iter.collect.{
+    collect_stats_zero, collect_all, step_once,
+};
+
+fn step_row(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawRow }
+fn step_done(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawDone }
+fn step_busy(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawBusy }
+fn noop_row(_id: Int64) {}
+
+@test
+fn test_collect_all_step_once_and_stats() {
+    let z = collect_stats_zero();
+    assert_eq(z.rows_yielded(), 0_i64);
+    assert_eq(z.steps_taken(), 0_i64);
+    assert_eq(z.busy_count(), 0);
+
+    let mut c1 = cursor_open(1_i64);
+    assert(step_once(&mut c1, step_row));
+    assert(!step_once(&mut c1, step_done));
+
+    let mut c2 = cursor_open(2_i64);
+    let st_done = collect_all(&mut c2, step_done, noop_row);
+    assert_eq(st_done.rows_yielded(), 0_i64);
+    assert_eq(st_done.steps_taken(), 1_i64);
+    assert_eq(st_done.busy_count(), 0);
+
+    let mut c3 = cursor_open(3_i64);
+    let st_busy = collect_all(&mut c3, step_busy, noop_row);
+    assert_eq(st_busy.rows_yielded(), 0_i64);
+    assert_eq(st_busy.steps_taken(), 1_i64);
+    assert_eq(st_busy.busy_count(), 1);
+}

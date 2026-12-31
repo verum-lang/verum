@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/json_each_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_each_api, mode
+
+mount core.database.sqlite.native.json_each_api.mode.{
+    WalkMode, mode_name, recursive, emits_non_leaf_rows,
+};
+
+@test
+fn test_json_each_vs_json_tree_modes() {
+    let each = WalkMode.WmEach;
+    let tree = WalkMode.WmTree;
+
+    assert_eq(mode_name(&each), "json_each");
+    assert_eq(mode_name(&tree), "json_tree");
+    assert(!recursive(&each));
+    assert(recursive(&tree));
+    assert(!emits_non_leaf_rows(&each));
+    assert(emits_non_leaf_rows(&tree));
+}

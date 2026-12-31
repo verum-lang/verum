@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/io_methods/version/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, io_methods, version
+
+mount core.database.sqlite.native.io_methods.method_set.{
+    minimal_v1_set, wal_capable_v2_set, mmap_capable_v3_set,
+};
+mount core.database.sqlite.native.io_methods.version.{
+    version_one, version_two, version_three,
+    supports_shm, supports_fetch, set_consistent_with_version,
+};
+
+@test
+fn test_io_methods_version_gating() {
+    let v1 = version_one();
+    let v2 = version_two();
+    let v3 = version_three();
+
+    assert(!supports_shm(&v1) && !supports_fetch(&v1));
+    assert(supports_shm(&v2) && !supports_fetch(&v2));
+    assert(supports_shm(&v3) && supports_fetch(&v3));
+
+    let m1 = minimal_v1_set();
+    let m2 = wal_capable_v2_set();
+    let m3 = mmap_capable_v3_set();
+
+    assert(set_consistent_with_version(&m1, &v1));
+    assert(!set_consistent_with_version(&m2, &v1));
+    assert(set_consistent_with_version(&m2, &v2));
+    assert(!set_consistent_with_version(&m3, &v2));
+    assert(set_consistent_with_version(&m3, &v3));
+}

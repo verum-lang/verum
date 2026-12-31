@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/interrupt_deadline/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, interrupt_deadline, engine
+
+mount core.database.sqlite.native.interrupt_deadline.engine.{new_engine};
+
+fn noop_fire() {}
+
+@test
+fn test_deadline_engine_ticks_fire_once_and_disarm() {
+    let mut eng = new_engine();
+    assert(!eng.has_fired());
+    assert_eq(eng.ticks_observed(), 0_i64);
+    assert_eq(eng.remaining_ns_at(100_i64), 0_i64);
+
+    eng.arm(1000_i64);
+    assert_eq(eng.remaining_ns_at(400_i64), 600_i64);
+    assert(!eng.tick(400_i64, noop_fire));
+    assert(!eng.has_fired());
+    assert_eq(eng.ticks_observed(), 1_i64);
+
+    assert(eng.tick(1000_i64, noop_fire));
+    assert(eng.has_fired());
+    assert_eq(eng.ticks_observed(), 2_i64);
+
+    // Subsequent ticks never re-fire
+    assert(!eng.tick(2000_i64, noop_fire));
+    assert_eq(eng.ticks_observed(), 3_i64);
+
+    eng.arm(5000_i64);
+    eng.disarm();
+    assert(!eng.tick(9000_i64, noop_fire));
+    assert(!eng.has_fired());
+}

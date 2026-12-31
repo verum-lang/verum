@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/journal_header_api/header/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, journal_header_api, header
+
+mount core.database.sqlite.native.journal_header_api.constants.{magic_bytes};
+mount core.database.sqlite.native.journal_header_api.header.{
+    new, size_on_disk, is_unknown_length, is_valid_page_size,
+    is_valid_sector, magic_matches,
+};
+
+@test
+fn test_journal_header_validation_and_magic() {
+    assert_eq(size_on_disk(), 28);
+
+    let h_ok = new(4 as u32, 0x1234 as u32, 10 as u32, 4096 as u32, 4096 as u32);
+    assert(!is_unknown_length(&h_ok));
+    assert(is_valid_page_size(&h_ok));
+    assert(is_valid_sector(&h_ok));
+
+    let h_64k = new(0xFFFFFFFF as u32, 0 as u32, 1 as u32, 512 as u32, 1 as u32);
+    assert(is_unknown_length(&h_64k));
+    assert(is_valid_page_size(&h_64k));
+    assert(is_valid_sector(&h_64k));
+
+    let h_bad = new(1 as u32, 0 as u32, 1 as u32, 300 as u32, 3000 as u32);
+    assert(!is_valid_page_size(&h_bad));
+    assert(!is_valid_sector(&h_bad));
+
+    let m = magic_bytes();
+    assert(magic_matches(&m));
+    let mut short: List<u8> = List.new();
+    short.push(0xD9 as u8);
+    assert(!magic_matches(&short));
+}

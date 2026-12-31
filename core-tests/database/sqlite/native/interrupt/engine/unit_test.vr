@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/interrupt/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, interrupt, engine
+
+mount core.database.sqlite.native.interrupt.token.{
+    InterruptReason, new_token,
+};
+mount core.database.sqlite.native.interrupt.engine.{
+    sqlite3_interrupt, sqlite3_interrupt_with, sqlite3_is_interrupted, check_vdbe_tick,
+};
+
+@test
+fn test_interrupt_engine_facade_and_vdbe_ticks() {
+    let mut tok = new_token();
+    assert_eq(sqlite3_is_interrupted(&tok), 0);
+    assert(!check_vdbe_tick(&tok, 10, 10));
+
+    sqlite3_interrupt(&mut tok);
+    assert_eq(sqlite3_is_interrupted(&tok), 1);
+    assert(!check_vdbe_tick(&tok, 0, 10));
+    assert(!check_vdbe_tick(&tok, 10, 0));
+    assert(!check_vdbe_tick(&tok, 10, 7));
+    assert(check_vdbe_tick(&tok, 10, 20));
+
+    tok.rearm();
+    assert_eq(sqlite3_is_interrupted(&tok), 0);
+    sqlite3_interrupt_with(&mut tok, InterruptReason.IrAuthorizer);
+    assert_eq(sqlite3_is_interrupted(&tok), 1);
+}

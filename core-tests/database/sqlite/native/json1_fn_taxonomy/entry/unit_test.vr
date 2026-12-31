@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/json1_fn_taxonomy/entry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json1_fn_taxonomy, entry
+
+mount core.database.sqlite.native.json1_fn_taxonomy.kind.{JsonFnKind};
+mount core.database.sqlite.native.json1_fn_taxonomy.entry.{
+    entry, is_variadic, accepts_arity, registry, find,
+};
+
+@test
+fn test_json1_fn_registry_lookup_and_arity() {
+    let e_var = entry("json_array".clone(), JsonFnKind.JfConstructor, 0, -1);
+    assert(is_variadic(&e_var));
+    assert(accepts_arity(&e_var, 0));
+    assert(accepts_arity(&e_var, 99));
+
+    let e_fix = entry("json_patch".clone(), JsonFnKind.JfMutator, 2, 2);
+    assert(!is_variadic(&e_fix));
+    assert(!accepts_arity(&e_fix, 1));
+    assert(accepts_arity(&e_fix, 2));
+    assert(!accepts_arity(&e_fix, 3));
+
+    let reg = registry();
+    assert_eq(reg.len(), 16);
+
+    match find(&"json_extract".clone()) {
+        Maybe.Some(f) => {
+            assert(is_variadic(&f));
+            assert(!accepts_arity(&f, 1));
+            assert(accepts_arity(&f, 2));
+        },
+        Maybe.None => assert(false),
+    }
+    assert(find(&"no_such_json_fn".clone()) is Maybe.None);
+}

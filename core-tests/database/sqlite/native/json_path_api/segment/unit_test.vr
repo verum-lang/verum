@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/json_path_api/segment/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_path_api, segment
+
+mount core.database.sqlite.native.json_path_api.segment.{
+    PathSegment, segment_kind, is_indexed, is_keyed, is_wildcard,
+    is_only_valid_at_position_zero,
+};
+
+@test
+fn test_json_path_segments() {
+    let root = PathSegment.PsRoot;
+    let key = PathSegment.PsKey("user".clone());
+    let idx = PathSegment.PsIndex(0_i64);
+    let last = PathSegment.PsLastIndex(1_i64);
+    let wc = PathSegment.PsWildcardKey;
+
+    assert_eq(segment_kind(&root), "root");
+    assert_eq(segment_kind(&key), "key");
+    assert_eq(segment_kind(&idx), "index");
+    assert_eq(segment_kind(&last), "last_index");
+    assert_eq(segment_kind(&wc), "wildcard");
+
+    assert(is_only_valid_at_position_zero(&root));
+    assert(!is_only_valid_at_position_zero(&key));
+    assert(is_keyed(&key) && !is_keyed(&idx));
+    assert(is_indexed(&idx) && is_indexed(&last) && !is_indexed(&key));
+    assert(is_wildcard(&wc) && !is_wildcard(&root));
+}

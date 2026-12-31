@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/interrupt_deadline/deadline/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, interrupt_deadline, deadline
+
+mount core.database.sqlite.native.interrupt_deadline.deadline.{
+    disarmed, armed_at, disarm, has_elapsed, remaining_ns,
+};
+
+@test
+fn test_interrupt_deadline_arming_elapsing_and_disarm() {
+    let d0 = disarmed();
+    assert(!has_elapsed(&d0, 1000_i64));
+    assert_eq(remaining_ns(&d0, 0_i64), 0_i64);
+
+    let mut d1 = armed_at(500_i64);
+    assert(!has_elapsed(&d1, 499_i64));
+    assert_eq(remaining_ns(&d1, 200_i64), 300_i64);
+    assert(has_elapsed(&d1, 500_i64));
+    assert(has_elapsed(&d1, 900_i64));
+    assert_eq(remaining_ns(&d1, 500_i64), 0_i64);
+
+    disarm(&mut d1);
+    assert(!has_elapsed(&d1, 900_i64));
+    assert_eq(remaining_ns(&d1, 0_i64), 0_i64);
+
+    let clamped = armed_at(-50_i64);
+    assert(has_elapsed(&clamped, 0_i64));
+}

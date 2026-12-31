@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/io_methods/method_set/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, io_methods, method_set
+
+mount core.database.sqlite.native.io_methods.method_set.{
+    minimal_v1_set, wal_capable_v2_set, mmap_capable_v3_set,
+    missing_v1_method, is_viable_v1, supports_wal, supports_mmap,
+};
+
+@test
+fn test_io_methods_capability_sets() {
+    let v1 = minimal_v1_set();
+    assert_eq(missing_v1_method(&v1), "");
+    assert(is_viable_v1(&v1));
+    assert(!supports_wal(&v1));
+    assert(!supports_mmap(&v1));
+
+    let v2 = wal_capable_v2_set();
+    assert(is_viable_v1(&v2));
+    assert(supports_wal(&v2));
+    assert(!supports_mmap(&v2));
+
+    let v3 = mmap_capable_v3_set();
+    assert(is_viable_v1(&v3));
+    assert(supports_wal(&v3));
+    assert(supports_mmap(&v3));
+}

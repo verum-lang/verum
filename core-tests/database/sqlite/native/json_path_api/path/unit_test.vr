@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/json_path_api/path/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_path_api, path
+
+mount core.database.sqlite.native.json_path_api.segment.{PathSegment};
+mount core.database.sqlite.native.json_path_api.path.{
+    root_only, push, len, is_root, is_well_formed, has_wildcard, is_concrete,
+};
+
+@test
+fn test_json_path_construction_and_well_formedness() {
+    let r = root_only();
+    assert_eq(len(&r), 1);
+    assert(is_root(&r));
+    assert(is_well_formed(&r));
+    assert(!has_wildcard(&r));
+    assert(is_concrete(&r));
+
+    let p = push(push(r, PathSegment.PsKey("items".clone())), PathSegment.PsIndex(2_i64));
+    assert_eq(len(&p), 3);
+    assert(!is_root(&p));
+    assert(is_well_formed(&p));
+    assert(!has_wildcard(&p));
+    assert(is_concrete(&p));
+
+    let wild = push(root_only(), PathSegment.PsWildcardKey);
+    assert(is_well_formed(&wild));
+    assert(has_wildcard(&wild));
+    assert(!is_concrete(&wild));
+
+    let bad = push(root_only(), PathSegment.PsRoot);
+    assert(!is_well_formed(&bad));
+    assert(!is_concrete(&bad));
+}

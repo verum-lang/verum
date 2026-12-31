@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/json1_fn_taxonomy/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json1_fn_taxonomy, kind
+
+mount core.database.sqlite.native.json1_fn_taxonomy.kind.{
+    JsonFnKind, kind_name, is_pure, produces_json,
+};
+
+@test
+fn test_json1_fn_kinds_purity_and_output() {
+    let ctor = JsonFnKind.JfConstructor;
+    let acc = JsonFnKind.JfAccessor;
+    let mut_ = JsonFnKind.JfMutator;
+    let val = JsonFnKind.JfValidator;
+    let agg = JsonFnKind.JfAggregate;
+
+    assert_eq(kind_name(&ctor), "constructor");
+    assert_eq(kind_name(&acc), "accessor");
+    assert_eq(kind_name(&mut_), "mutator");
+    assert_eq(kind_name(&val), "validator");
+    assert_eq(kind_name(&agg), "aggregate");
+
+    assert(is_pure(&ctor) && is_pure(&acc) && is_pure(&mut_) && is_pure(&val));
+    assert(!is_pure(&agg));
+
+    assert(produces_json(&ctor) && produces_json(&mut_) && produces_json(&agg));
+    assert(!produces_json(&acc) && !produces_json(&val));
+}

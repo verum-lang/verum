@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/iter/cursor/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, iter, cursor
+
+mount core.database.sqlite.native.iter.outcome.{RawStepOutcome, outcome_code};
+mount core.database.sqlite.native.iter.cursor.{
+    CursorState, cursor_state_name, cursor_open,
+};
+
+fn step_row(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawRow }
+fn step_done(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawDone }
+fn step_busy(_id: Int64) -> RawStepOutcome { RawStepOutcome.RawBusy }
+fn noop_row(_id: Int64) {}
+
+@test
+fn test_stmt_cursor_transitions_and_terminal_guard() {
+    assert_eq(cursor_state_name(&CursorState.CsReady), "ready");
+    assert_eq(cursor_state_name(&CursorState.CsRowAvailable), "row");
+    assert_eq(cursor_state_name(&CursorState.CsDone), "done");
+    assert_eq(cursor_state_name(&CursorState.CsBusy), "busy");
+    assert_eq(cursor_state_name(&CursorState.CsFailed("e".clone())), "failed");
+
+    let mut cur = cursor_open(7_i64);
+    assert(!cur.is_done());
+    assert_eq(cur.rows_returned(), 0_i64);
+    assert_eq(cursor_state_name(&cur.current_state()), "ready");
+
+    let o1 = cur.step(step_row);
+    assert_eq(outcome_code(&o1), 100);
+    assert_eq(cur.rows_returned(), 1_i64);
+    assert_eq(cursor_state_name(&cur.current_state()), "row");
+
+    let o2 = cur.step(step_busy);
+    assert_eq(outcome_code(&o2), 5);
+    assert(!cur.is_done());
+    assert_eq(cursor_state_name(&cur.current_state()), "busy");
+
+    let drained = cur.drain(step_done, noop_row);
+    assert_eq(drained, 0_i64);
+    assert(cur.is_done());
+
+    // Terminal cursor rejects further steps with SQLITE_MISUSE (21)
+    let after = cur.step(step_row);
+    assert_eq(outcome_code(&after), 21);
+}

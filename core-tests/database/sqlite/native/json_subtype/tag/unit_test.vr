@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/json_subtype/tag/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_subtype, tag
+
+mount core.database.sqlite.native.json_subtype.tag.{
+    JsonbKind, kind_numeric, kind_name, is_reserved, from_nibble,
+};
+
+@test
+fn test_jsonb_kind_nibbles_and_reserved() {
+    let k0 = from_nibble(0x0);
+    let k7 = from_nibble(0x7);
+    let k8 = from_nibble(0x8);
+    let kc = from_nibble(0xC);
+    let kf = from_nibble(0xF);
+
+    assert_eq(kind_numeric(&k0), 0x0);
+    assert_eq(kind_name(&k0), "null");
+    assert_eq(kind_numeric(&k7), 0x7);
+    assert_eq(kind_name(&k7), "text");
+    assert_eq(kind_numeric(&k8), 0x8);
+    assert_eq(kind_name(&k8), "textJ");
+    assert_eq(kind_numeric(&kc), 0xC);
+    assert_eq(kind_name(&kc), "object");
+    assert(!is_reserved(&kc));
+
+    assert_eq(kind_numeric(&kf), 0xF);
+    assert_eq(kind_name(&kf), "reserved");
+    assert(is_reserved(&kf));
+    assert_eq(kind_name(&JsonbKind.JkArray), "array");
+    assert_eq(kind_numeric(&JsonbKind.JkArray), 0xB);
+}

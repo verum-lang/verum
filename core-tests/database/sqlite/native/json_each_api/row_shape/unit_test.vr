@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/json_each_api/row_shape/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_each_api, row_shape
+
+mount core.database.sqlite.native.json_each_api.row_shape.{
+    JsonTypeName, type_name, is_container, is_scalar,
+    make_row, is_root_row, atom_is_null, column_count,
+};
+
+@test
+fn test_json_each_row_shape_and_types() {
+    assert_eq(column_count(), 8);
+    assert_eq(type_name(&JsonTypeName.JtNull), "null");
+    assert_eq(type_name(&JsonTypeName.JtTrue), "true");
+    assert_eq(type_name(&JsonTypeName.JtFalse), "false");
+    assert_eq(type_name(&JsonTypeName.JtInteger), "integer");
+    assert_eq(type_name(&JsonTypeName.JtReal), "real");
+    assert_eq(type_name(&JsonTypeName.JtText), "text");
+    assert_eq(type_name(&JsonTypeName.JtArray), "array");
+    assert_eq(type_name(&JsonTypeName.JtObject), "object");
+
+    assert(is_container(&JsonTypeName.JtArray) && is_container(&JsonTypeName.JtObject));
+    assert(!is_container(&JsonTypeName.JtText) && is_scalar(&JsonTypeName.JtInteger));
+
+    let root = make_row(
+        "".clone(), "{}".clone(), JsonTypeName.JtObject, "".clone(),
+        0_i64, -1_i64, "$".clone(), "$".clone(),
+    );
+    assert(is_root_row(&root));
+    assert(atom_is_null(&root));
+
+    let leaf = make_row(
+        "a".clone(), "42".clone(), JsonTypeName.JtInteger, "42".clone(),
+        1_i64, 0_i64, "$.a".clone(), "$".clone(),
+    );
+    assert(!is_root_row(&leaf));
+    assert(!atom_is_null(&leaf));
+}

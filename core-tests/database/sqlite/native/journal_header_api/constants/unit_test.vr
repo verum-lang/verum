@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/journal_header_api/constants/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, journal_header_api, constants
+
+mount core.database.sqlite.native.journal_header_api.constants.{
+    header_size, magic_bytes, magic_size, min_sector_size,
+    max_sector_size, is_valid_sector_size,
+};
+
+@test
+fn test_journal_header_constants_and_sector_validation() {
+    assert_eq(header_size(), 28);
+    assert_eq(magic_size(), 8);
+    let m = magic_bytes();
+    assert_eq(m.len(), 8);
+    assert_eq(m[0], 0xD9 as u8);
+    assert_eq(m[7], 0xD7 as u8);
+
+    assert_eq(min_sector_size(), 512);
+    assert_eq(max_sector_size(), 65536);
+
+    assert(is_valid_sector_size(512));
+    assert(is_valid_sector_size(4096));
+    assert(is_valid_sector_size(65536));
+    assert(!is_valid_sector_size(256));
+    assert(!is_valid_sector_size(3000));
+    assert(!is_valid_sector_size(131072));
+}

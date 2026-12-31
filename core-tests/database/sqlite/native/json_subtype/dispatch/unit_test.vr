@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/json_subtype/dispatch/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_subtype, dispatch
+
+mount core.database.sqlite.native.json_subtype.dispatch.{
+    new_flags, json_function_flags, propagates_subtype,
+    effective_subtype, is_json_tag,
+};
+
+@test
+fn test_json_subtype_propagation_rules() {
+    let jf = json_function_flags();
+    assert(propagates_subtype(&jf));
+    assert_eq(effective_subtype(&jf, 0x4A), 0x4A);
+    assert(is_json_tag(0x4A));
+    assert(!is_json_tag(0));
+
+    let strip = new_flags(true, false);
+    assert(!propagates_subtype(&strip));
+    assert_eq(effective_subtype(&strip, 0x4A), 0);
+}
