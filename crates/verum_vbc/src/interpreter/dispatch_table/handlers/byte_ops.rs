@@ -18,7 +18,7 @@ use crate::value::Value;
 use std::cmp::Ordering;
 
 mod borrowed;
-pub(super) use borrowed::BorrowedBytes;
+pub(super) use borrowed::{BorrowedBytes, TextReads};
 
 fn invalid(message: &str) -> InterpreterError {
     InterpreterError::InvalidOperand {

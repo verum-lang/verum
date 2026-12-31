@@ -8,14 +8,13 @@ use crate::{
     interpreter::{
         dispatch_table::{
             handlers::{
-                byte_ops::BorrowedBytes,
+                byte_ops::{BorrowedBytes, TextReads},
                 cbgr, exceptions, scalar_run,
-                text_storage::{TextStorage, trim_bytes},
+                text_storage::trim_bytes,
             },
             may_publish,
         },
         env_flags::{self, Flag},
-        heap::ObjectFlags,
         transient::{
             ProofSlots,
             trim::{Op, Program, WIDTH},
@@ -174,7 +173,8 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
     if !source.is_regular_ptr() {
         return None;
     }
-    let loan = BorrowedBytes::from_text(state, source)?;
+    let mut reads = TextReads::new(state);
+    let loan = reads.read(source)?;
     let bytes = trim_bytes(loan.bytes(), state.get_reg(p.mode)).ok()?;
     if bytes.len() <= 6 {
         return None;
@@ -272,7 +272,7 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                 let pattern = if v.is_small_string() {
                     BorrowedBytes::Inline(v.as_small_string())
                 } else if v.is_regular_ptr() {
-                    BorrowedBytes::from_text(state, v)?
+                    reads.read(v)?
                 } else {
                     return None;
                 };
@@ -315,18 +315,8 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                     out.resume = u32::from(end);
                     return Some(out);
                 }
-                let v = read(r)?;
-                if !v.is_unit() && !v.is_small_string() {
-                    let text = TextStorage::checked(state, v).ok()?;
-                    text.validate_release(state).ok()?;
-                    if !text
-                        .object
-                        .header()
-                        .flags
-                        .contains(ObjectFlags::MODULE_LITERAL)
-                    {
-                        return None;
-                    }
+                if !reads.storage_unchanged(read(r)?) {
+                    return None;
                 }
                 (r, Value::unit())
             }

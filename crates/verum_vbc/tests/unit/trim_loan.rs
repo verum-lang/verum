@@ -422,3 +422,89 @@ fn trim_replays_a_cold_heap_literal_and_uses_the_verified_warm_owner() {
     };
     assert_eq!(run(true), run(false));
 }
+
+#[test]
+fn trim_a_literal_receipt_does_not_follow_a_register_overwrite() {
+    let mut vm = fixture(true, false, |module, code| {
+        let name = module.intern_string("long prefix");
+        let id = module.add_constant(Constant::String(name));
+        code[7] = I::LoadK {
+            dst: Reg(9),
+            const_id: id.0,
+        };
+        code[8] = I::TextExtended {
+            sub_op: TextSubOpcode::HasPrefix as u8,
+            operands: vec![10, 5, 9],
+        };
+        // Same bytes and register as the previously validated literal.
+        // This owner is independently allocated and must actually die.
+        code[9] = I::Mov {
+            dst: Reg(9),
+            src: Reg(2),
+        };
+        code[11] = I::Mov {
+            dst: Reg(6),
+            src: Reg(10),
+        };
+    });
+    let (list, _) = parts(&mut vm, b"abcdefgh/item two");
+    let before = vm.state.heap.object_count();
+    for _ in 0..2 {
+        let owner = vm.alloc_string("long prefix").unwrap();
+        let result = vm
+            .execute_function_with_args(FunctionId(0), &[list, Value::from_i64(0), owner])
+            .unwrap();
+        assert_eq!(result.try_as_bool(), Some(false));
+        let literal = vm.state.literal_cache[1].unwrap();
+        assert_ne!(owner.to_bits(), literal.to_bits());
+        assert!(!vm.state.heap.contains(owner.as_ptr()));
+        assert!(vm.state.heap.contains(literal.as_ptr()));
+        assert_eq!(vm.state.heap.object_count(), before + 1);
+        assert_eq!(vm.state.heap.stats().elided_allocs, 0);
+    }
+}
+
+#[test]
+fn trim_throw_reaches_the_same_handler_before_or_after_commit() {
+    for (prefix, after_drop) in [("ab", false), ("z", true)] {
+        let run = |verified| {
+            let mut vm = fixture(verified, false, |_, code| {
+                // The selected branch throws either while the result is
+                // live or at the first instruction following its drop.
+                code[13] = I::Throw { error: Reg(6) };
+                code[16] = I::Throw { error: Reg(6) };
+            });
+            let (list, first) = parts(&mut vm, b"abcdefgh/item two");
+            let before = vm.state.heap.object_count();
+            let err = vm
+                .execute_function_with_args(
+                    FunctionId(0),
+                    &[
+                        list,
+                        Value::from_i64(0),
+                        Value::from_small_string(prefix).unwrap(),
+                    ],
+                )
+                .unwrap_err();
+            let message = format!("{err:?}");
+            assert!(message.contains("unhandled exception"), "{message}");
+            assert!(vm.state.exception_handlers.is_empty());
+            assert_eq!(vm.state.heap.object_count(), before);
+            assert_eq!(
+                vm.state.list_elements(list).unwrap()[0].to_bits(),
+                first.to_bits()
+            );
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs,
+                u64::from(verified && after_drop)
+            );
+            (
+                message,
+                vm.state.pc(),
+                vm.state.global_instruction_count,
+                vm.state.heap.stats().total_frees,
+            )
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
