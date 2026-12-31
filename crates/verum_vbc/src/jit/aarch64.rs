@@ -21,10 +21,12 @@
 //! - `2` = `DivisionByZero`
 //! - `3` = `DeoptToTier0`
 
-use super::verify::{decode_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion};
+use super::verify::{
+    decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
+};
 use crate::instruction::{
-    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, UnaryFloatOp,
-    UnaryIntOp,
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, FloatToIntMode, Instruction, MathSubOpcode,
+    UnaryFloatOp, UnaryIntOp,
 };
 use crate::typed_facts::ValueRep;
 use verum_common::List;
@@ -955,7 +957,7 @@ fn instr_uses_defs(
             on_def(dst.0);
         }
         Instruction::MathExtended { sub_op, operands } => {
-            if let Some((_, dst, src)) = decode_unary_math_f64(*sub_op, operands) {
+            if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
                 on_use(src.0);
                 on_def(dst.0);
             } else {
@@ -2485,6 +2487,32 @@ fn retire(asm: &mut AArch64Assembler, mut steps: usize) {
     }
 }
 
+/// Pure-Rust IEEE-754 `f64::exp` trampoline invoked by native baseline JIT
+/// regions for `MathSubOpcode::ExpF64` (exact parity with Tier-0, zero C/C++).
+extern "C" fn jit_math_exp_f64(x: f64) -> f64 {
+    x.exp()
+}
+
+/// Pure-Rust IEEE-754 `f64::ln` trampoline invoked by native baseline JIT
+/// regions for `MathSubOpcode::LogF64` (exact parity with Tier-0, zero C/C++).
+extern "C" fn jit_math_ln_f64(x: f64) -> f64 {
+    x.ln()
+}
+
+fn has_math_helper_calls(region: &VerifiedScalarRegion) -> bool {
+    region.instructions.iter().any(|item| {
+        !item.deopt_to_tier0
+            && matches!(
+                &item.instr,
+                Instruction::MathExtended { sub_op, operands }
+                    if matches!(
+                        decode_pure_unary_math_f64(*sub_op, operands),
+                        Some((MathSubOpcode::ExpF64 | MathSubOpcode::LogF64, _, _))
+                    )
+            )
+    })
+}
+
 pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedAArch64 {
     // X5 and X6 are caller-saved. A metered child uses a fresh VM frame.
     assert!(!metered || !region.has_calls);
@@ -2494,10 +2522,11 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
 
     let mut asm = AArch64Assembler::new();
 
-    // Pure loopless viewless leaf functions (!has_calls && !has_backedge && !has_views)
-    // need zero stack frame and zero callee-saved spills.
+    // Pure loopless viewless leaf functions (!has_calls && !has_backedge && !has_views
+    // && !has_math_calls) need zero stack frame and zero callee-saved spills.
     let has_views = !region.view_params.is_empty();
-    let is_leaf = !region.has_calls && !region.has_backedge && !has_views;
+    let has_math_calls = has_math_helper_calls(region);
+    let is_leaf = !region.has_calls && !region.has_backedge && !has_views && !has_math_calls;
     let track_fuel = region.has_backedge;
     let save_x23_x24 = track_fuel || has_views;
     let regs_reg = if is_leaf { X0 } else { X19 };
@@ -3086,18 +3115,49 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
                 asm.emit_str_d(dd, regs_reg, dst.0);
             }
             Instruction::MathExtended { sub_op, operands } => {
-                let (op, dst, src) = decode_unary_math_f64(*sub_op, operands)
+                let (op, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)
                     .expect("verified MathExtended unary f64");
-                let ds = cache.read_float_cached(&mut asm, regs_reg, src.0, 31);
-                let cur_out = cache.find_fp_hw(dst.0);
-                let avoid = if cur_out == Some(ds) { 31 } else { ds };
-                let dd = cache.alloc_float_dst(dst.0, avoid, 31);
                 match op {
-                    UnaryFloatOp::Abs => asm.emit_fabs_d(dd, ds),
-                    UnaryFloatOp::Sqrt => asm.emit_fsqrt_d(dd, ds),
+                    MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64 => {
+                        let ds = cache.read_float_cached(&mut asm, regs_reg, src.0, 31);
+                        let cur_out = cache.find_fp_hw(dst.0);
+                        let avoid = if cur_out == Some(ds) { 31 } else { ds };
+                        let dd = cache.alloc_float_dst(dst.0, avoid, 31);
+                        match op {
+                            MathSubOpcode::AbsF64 => asm.emit_fabs_d(dd, ds),
+                            MathSubOpcode::SqrtF64 => asm.emit_fsqrt_d(dd, ds),
+                            _ => unreachable!(),
+                        }
+                        asm.emit_str_d(dd, regs_reg, dst.0);
+                    }
+                    MathSubOpcode::ExpF64 | MathSubOpcode::LogF64 => {
+                        if let Some(ds) = cache.find_fp_hw(src.0) {
+                            if ds != D0 {
+                                asm.emit_fmov_d(D0, ds);
+                            }
+                        } else {
+                            asm.emit_ldr_d(D0, regs_reg, src.0);
+                        }
+                        if metered {
+                            asm.emit_stp_pre(X5, X6, SP, -16);
+                        }
+                        let helper_ptr = match op {
+                            MathSubOpcode::ExpF64 => jit_math_exp_f64 as *const () as usize as i64,
+                            MathSubOpcode::LogF64 => jit_math_ln_f64 as *const () as usize as i64,
+                            _ => unreachable!(),
+                        };
+                        asm.emit_mov_i64(X12, helper_ptr);
+                        asm.emit_blr(X12);
+                        if metered {
+                            asm.emit_ldp_post(X5, X6, SP, 16);
+                        }
+                        cache.clear();
+                        asm.emit_str_d(D0, regs_reg, dst.0);
+                        let dd = cache.alloc_float_dst(dst.0, 31, 31);
+                        asm.emit_fmov_d(dd, D0);
+                    }
                     _ => unreachable!("verified MathExtended unary f64"),
                 }
-                asm.emit_str_d(dd, regs_reg, dst.0);
             }
             Instruction::CmpF { op, dst, a, b } => {
                 let da = cache.read_float_cached(&mut asm, regs_reg, a.0, 31);

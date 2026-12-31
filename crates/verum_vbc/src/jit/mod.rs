@@ -34,7 +34,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
     CalleeResolution, JitRejectReason, MAX_JIT_VIEWS, ScalarSlotKind, VerifiedArrayViewParam,
-    VerifiedNativeCall, VerifiedOsrLoop, VerifiedScalarRegion, verify_osr_loop_regions,
+    VerifiedNativeCall, VerifiedOsrLoop, VerifiedScalarRegion, verify_osr_loop_regions_with_callees,
     verify_scalar_region_with_callees,
 };
 use verum_common::{List, Map, Text};
@@ -501,6 +501,7 @@ pub struct CompiledOsrLoop {
     view_params: List<VerifiedArrayViewParam>,
     live_in_scalars: List<(u16, ScalarSlotKind)>,
     written_regs: List<u16>,
+    nested_frames: u8,
     max_segment_steps: u64,
     deopt_slot_maps: Map<u32, List<ScalarSlotKind>>,
 }
@@ -681,8 +682,28 @@ impl JitCache {
             return;
         }
         let metered = *self.metered.get_or_insert(false);
-        let verified_loops: List<VerifiedOsrLoop> =
-            verify_osr_loop_regions(module, func_id, &module.typed_facts);
+        let mut nested_frames = 0u8;
+        let verified_loops: List<VerifiedOsrLoop> = verify_osr_loop_regions_with_callees(
+            module,
+            func_id,
+            &module.typed_facts,
+            &mut |callee_id| {
+                if let Some((kind, bits)) =
+                    verify::classify_const_getter(module, callee_id, &module.typed_facts)
+                {
+                    return CalleeResolution::ConstGetter { bits, kind };
+                }
+                if metered {
+                    return CalleeResolution::Unavailable;
+                }
+                match self.compile_callee(module, callee_id, 1, &mut nested_frames) {
+                    CalleeResolution::Native(nc) if nc.callee_view_count == 0 => {
+                        CalleeResolution::Native(nc)
+                    }
+                    _ => CalleeResolution::Unavailable,
+                }
+            },
+        );
         if verified_loops.is_empty() {
             self.osr_slots[idx] = OsrCacheSlot::None;
             return;
@@ -701,7 +722,21 @@ impl JitCache {
                         .insert(pc, osr.region.instructions[instr_idx].in_slot_kinds.clone());
                 }
             }
-            let max_segment_steps = (osr.region.instructions.len() as u64).max(1);
+            let const_getter_steps: u64 = osr
+                .region
+                .instructions
+                .iter()
+                .filter(|item| {
+                    matches!(item.instr, crate::instruction::Instruction::Call { .. })
+                        && item.native_callee.is_none()
+                        && item.const_bits.is_some()
+                })
+                .count() as u64
+                * 2;
+            let max_segment_steps = (osr.region.instructions.len() as u64)
+                .saturating_add(const_getter_steps)
+                .max(1);
+            let loop_nested = if osr.region.has_calls { nested_frames } else { 0 };
             compiled.push(CompiledOsrLoop {
                 entry_pc: osr.entry_pc,
                 exit_pcs: osr.exit_pcs,
@@ -710,6 +745,7 @@ impl JitCache {
                 view_params: osr.region.view_params,
                 live_in_scalars: osr.live_in_scalars,
                 written_regs: osr.written_regs,
+                nested_frames: loop_nested,
                 max_segment_steps,
                 deopt_slot_maps,
             });
@@ -1261,7 +1297,9 @@ pub(crate) fn try_execute_live_osr_loop(
         else {
             return Ok(LiveJitStep::Skipped);
         };
-        if loop_entry.register_count > frame_reg_count {
+        if loop_entry.register_count > frame_reg_count
+            || !state.call_stack.can_push_frames(usize::from(loop_entry.nested_frames))
+        {
             return Ok(LiveJitStep::Skipped);
         }
 
@@ -1353,7 +1391,31 @@ pub(crate) fn try_execute_live_osr_loop(
         for &wr in loop_entry.written_regs.iter() {
             let i = usize::from(wr);
             let kind = slot_kinds.get(i).copied().unwrap_or(ScalarSlotKind::Unknown);
-            if let ScalarSlotKind::ArrayView { param_idx, .. } = kind {
+            if let ScalarSlotKind::ArrayView {
+                param_idx,
+                source_field,
+                ..
+            } = kind
+            {
+                if let Some((owner_view_idx, field_idx)) = source_field {
+                    let parent = active_views[usize::from(owner_view_idx)];
+                    debug_assert!(!parent.data.is_null() && u64::from(field_idx) < parent.len);
+                    // SAFETY: `parent` was validated live for `parent.len` Value slots at entry.
+                    let field_val = unsafe {
+                        parent
+                            .data
+                            .cast::<Value>()
+                            .add(usize::from(field_idx))
+                            .read_unaligned()
+                    };
+                    state.registers.set(reg_base, Reg(wr), field_val);
+                } else if wr != param_idx {
+                    let orig = state.registers.get(reg_base, Reg(param_idx));
+                    state.registers.set(reg_base, Reg(wr), orig);
+                }
+                continue;
+            }
+            if let ScalarSlotKind::RecordView { param_idx, .. } = kind {
                 if wr != param_idx {
                     let orig = state.registers.get(reg_base, Reg(param_idx));
                     state.registers.set(reg_base, Reg(wr), orig);

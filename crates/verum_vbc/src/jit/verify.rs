@@ -42,23 +42,6 @@ pub(crate) fn decode_pure_unary_math_f64(
     Some((op, dst, src))
 }
 
-/// Decode a pure unary f64 `MathExtended` instruction supported directly by the
-/// AArch64 baseline JIT (`SqrtF64` or `AbsF64`) with exact `[dst, src]`
-/// register operands, failing closed on trailing bytes or unsupported
-/// sub-opcodes.
-pub(crate) fn decode_unary_math_f64(
-    sub_op: u8,
-    operands: &[u8],
-) -> Option<(UnaryFloatOp, Reg, Reg)> {
-    let (sub, dst, src) = decode_pure_unary_math_f64(sub_op, operands)?;
-    let op = match sub {
-        MathSubOpcode::SqrtF64 => UnaryFloatOp::Sqrt,
-        MathSubOpcode::AbsF64 => UnaryFloatOp::Abs,
-        _ => return None,
-    };
-    Some((op, dst, src))
-}
-
 /// Maximum VBC register window admitted by the compact baseline emitter.
 /// Keeps every scaled 64-bit load/store offset (`reg * 8 <= 2040`) inside
 /// AArch64's single-instruction 12-bit unsigned offset range (`<= 32760`) and
@@ -70,7 +53,7 @@ pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
 
 /// Maximum borrowed container/record views (including derived record-field
 /// array views) admitted into one baseline JIT region.
-pub const MAX_JIT_VIEWS: usize = 8;
+pub const MAX_JIT_VIEWS: usize = 12;
 
 /// Maximum fields in a concrete record view (fits AArch64 scaled imm12).
 const MAX_RECORD_VIEW_FIELDS: usize = 256;
@@ -1015,7 +998,7 @@ pub(super) fn verify_resolved_region(
                 check_reg(pc, *src)?;
             }
             Instruction::MathExtended { sub_op, operands } => {
-                if let Some((_, dst, src)) = decode_unary_math_f64(*sub_op, operands) {
+                if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
                     check_reg(pc, dst)?;
                     check_reg(pc, src)?;
                 } else if allow_cold_deopt {
@@ -1723,7 +1706,7 @@ pub(super) fn verify_resolved_region(
                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
             }
             Instruction::MathExtended { sub_op, operands } => {
-                let (_, dst, src) = decode_unary_math_f64(*sub_op, operands)
+                let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)
                     .expect("verified MathExtended unary f64");
                 check_not_view_param(pc, dst)?;
                 require_read(pc, &out, src, ScalarSlotKind::Float)?;
@@ -2103,6 +2086,20 @@ enum OsrEntryKind {
         elem: Option<ArrayElemKind>,
         writable: bool,
     },
+    Record {
+        type_id: TypeId,
+        field_count: u16,
+        writable: bool,
+    },
+}
+
+fn rep_to_osr_entry_kind(rep: ValueRep) -> Option<OsrEntryKind> {
+    match rep {
+        ValueRep::UnboxedI64 => Some(OsrEntryKind::Int),
+        ValueRep::UnboxedF64 => Some(OsrEntryKind::Float),
+        ValueRep::UnboxedBool => Some(OsrEntryKind::Bool),
+        _ => None,
+    }
 }
 
 /// An incoming value may survive to an OSR exit without ever being read
@@ -2194,15 +2191,13 @@ fn compute_function_liveness(
             // Apply instruction def / use transfer conservatively.
             let mut def: Option<usize> = None;
             let mut use_all = false;
-            let mut uses_buf = [Reg(0); 3];
             let mut extra_uses: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
 
             if let Some(d) = osr_instr_def(instr) {
                 def = Some(usize::from(d.0));
-                let n = osr_instr_uses(instr, &mut uses_buf);
-                for u in &uses_buf[..n] {
+                osr_instr_uses(instr, |u| {
                     extra_uses.push(usize::from(u.0));
-                }
+                });
             } else {
                 match instr {
                     Instruction::Nop
@@ -2410,15 +2405,17 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
         | Instruction::CmpI { dst, .. }
         | Instruction::CmpF { dst, .. }
         | Instruction::Len { dst, .. }
-        | Instruction::GetE { dst, .. } => Some(*dst),
+        | Instruction::GetE { dst, .. }
+        | Instruction::GetF { dst, .. }
+        | Instruction::Call { dst, .. } => Some(*dst),
         Instruction::MathExtended { sub_op, operands } => {
-            decode_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
+            decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
         }
         _ => None,
     }
 }
 
-fn osr_instr_uses(instr: &Instruction, out: &mut [Reg; 3]) -> usize {
+fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
     match instr {
         Instruction::Mov { src, .. }
         | Instruction::CloneTyped { src, .. }
@@ -2430,15 +2427,11 @@ fn osr_instr_uses(instr: &Instruction, out: &mut [Reg; 3]) -> usize {
         | Instruction::CvtToI { src, .. }
         | Instruction::UnaryI { src, .. }
         | Instruction::UnaryF { src, .. } => {
-            out[0] = *src;
-            1
+            on_use(*src);
         }
         Instruction::MathExtended { sub_op, operands } => {
-            if let Some((_, _, src)) = decode_unary_math_f64(*sub_op, operands) {
-                out[0] = src;
-                1
-            } else {
-                0
+            if let Some((_, _, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
+                on_use(src);
             }
         }
         Instruction::BinaryI { a, b, .. }
@@ -2446,39 +2439,39 @@ fn osr_instr_uses(instr: &Instruction, out: &mut [Reg; 3]) -> usize {
         | Instruction::CmpI { a, b, .. }
         | Instruction::CmpF { a, b, .. }
         | Instruction::JmpCmp { a, b, .. } => {
-            out[0] = *a;
-            out[1] = *b;
-            2
+            on_use(*a);
+            on_use(*b);
         }
         Instruction::Bitwise { op, a, b, .. } => {
-            out[0] = *a;
-            if matches!(op, BitwiseOp::Not) {
-                1
-            } else {
-                out[1] = *b;
-                2
+            on_use(*a);
+            if !matches!(op, BitwiseOp::Not) {
+                on_use(*b);
             }
         }
         Instruction::Len { arr, .. } => {
-            out[0] = *arr;
-            1
+            on_use(*arr);
         }
         Instruction::GetE { arr, idx, .. } => {
-            out[0] = *arr;
-            out[1] = *idx;
-            2
+            on_use(*arr);
+            on_use(*idx);
         }
         Instruction::SetE { arr, idx, value } => {
-            out[0] = *arr;
-            out[1] = *idx;
-            out[2] = *value;
-            3
+            on_use(*arr);
+            on_use(*idx);
+            on_use(*value);
+        }
+        Instruction::GetF { obj, .. } => {
+            on_use(*obj);
+        }
+        Instruction::Call { args, .. } => {
+            for k in 0..u16::from(args.count) {
+                on_use(Reg(args.start.0.saturating_add(k)));
+            }
         }
         Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
-            out[0] = *cond;
-            1
+            on_use(*cond);
         }
-        _ => 0,
+        _ => {}
     }
 }
 
@@ -2545,6 +2538,43 @@ pub fn verify_osr_loop_regions(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> List<VerifiedOsrLoop> {
+    verify_osr_loop_regions_with_callees(module, func_id, facts, &mut |_| {
+        CalleeResolution::Unavailable
+    })
+}
+
+/// Discover and strictly verify outermost OSR loop subgraphs inside `func_id`,
+/// optionally resolving pure-scalar direct callees (`ConstGetter` or viewless
+/// native callees) via `resolve_callee` and permitting `GetF` on verified
+/// parameter `RecordView`s (T6607).
+pub fn verify_osr_loop_regions_with_callees(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+) -> List<VerifiedOsrLoop> {
+    let mut safe_resolve = |callee: FunctionId| -> CalleeResolution {
+        if callee == func_id {
+            return CalleeResolution::Unavailable;
+        }
+        let candidate = resolve_callee(callee);
+        match candidate {
+            CalleeResolution::ConstGetter { bits, kind }
+                if classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
+            {
+                CalleeResolution::Unavailable
+            }
+            CalleeResolution::Native(ref nc)
+                if nc.callee_view_count != 0
+                    || !module
+                        .get_function(callee)
+                        .is_some_and(|f| permits_native_body(module, f)) =>
+            {
+                CalleeResolution::Unavailable
+            }
+            _ => candidate,
+        }
+    };
     let mut results: List<VerifiedOsrLoop> = List::new();
     let Some(fact) = facts.get(func_id) else {
         return results;
@@ -2682,7 +2712,7 @@ pub fn verify_osr_loop_regions(
                     && reg_ok(*src)
             }
             Instruction::MathExtended { sub_op, operands } => {
-                decode_unary_math_f64(*sub_op, operands)
+                decode_pure_unary_math_f64(*sub_op, operands)
                     .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
             }
             Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
@@ -2693,6 +2723,24 @@ pub fn verify_osr_loop_regions(
             Instruction::GetE { dst, arr, idx } => reg_ok(*dst) && reg_ok(*arr) && reg_ok(*idx),
             Instruction::SetE { arr, idx, value } => {
                 reg_ok(*arr) && reg_ok(*idx) && reg_ok(*value)
+            }
+            Instruction::GetF { dst, obj, .. } => reg_ok(*dst) && reg_ok(*obj),
+            Instruction::Call {
+                dst,
+                func_id: callee_raw,
+                args,
+            } => {
+                let callee_id = FunctionId(*callee_raw);
+                reg_ok(*dst)
+                    && (0..u16::from(args.count))
+                        .all(|k| reg_ok(Reg(args.start.0.saturating_add(k))))
+                    && callee_id != func_id
+                    && facts.get(callee_id).is_some_and(|cf| {
+                        cf.pure_no_alloc
+                            && cf.param_reps.len() == usize::from(args.count)
+                            && is_scalar_rep(cf.return_rep)
+                            && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                    })
             }
             Instruction::Jmp { .. } => true,
             Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => reg_ok(*cond),
@@ -2767,8 +2815,10 @@ pub fn verify_osr_loop_regions(
 
         let body_len = end_idx - start_idx + 1;
         // Pass 1: check every instruction in [start_idx..=end_idx] against the
-        // pure scalar + array-view OSR whitelist and resolve exit PCs.
+        // pure scalar + array/record-view + pure-callee OSR whitelist and resolve exit PCs.
         let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
+        let mut loop_native_callees: Vec<Option<VerifiedNativeCall>> = vec![None; body_len];
+        let mut loop_has_calls = false;
         let mut written_mask: Vec<bool> = vec![false; n_regs];
         let mut exit_pcs: List<u32> = List::new();
         let mut exit_pc_to_slot: Map<u32, usize> = Map::new();
@@ -2857,7 +2907,7 @@ pub fn verify_osr_loop_regions(
                         && reg_ok(*src)
                 }
                 Instruction::MathExtended { sub_op, operands } => {
-                    decode_unary_math_f64(*sub_op, operands)
+                    decode_pure_unary_math_f64(*sub_op, operands)
                         .is_some_and(|(_, dst, src)| reg_ok(dst) && reg_ok(src))
                 }
                 Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
@@ -2868,6 +2918,41 @@ pub fn verify_osr_loop_regions(
                 Instruction::GetE { dst, arr, idx } => reg_ok(*dst) && reg_ok(*arr) && reg_ok(*idx),
                 Instruction::SetE { arr, idx, value } => {
                     reg_ok(*arr) && reg_ok(*idx) && reg_ok(*value)
+                }
+                Instruction::GetF { dst, obj, .. } => reg_ok(*dst) && reg_ok(*obj),
+                Instruction::Call {
+                    dst,
+                    func_id: callee_raw,
+                    args,
+                } => {
+                    let callee_id = FunctionId(*callee_raw);
+                    if !reg_ok(*dst)
+                        || !(0..u16::from(args.count))
+                            .all(|k| reg_ok(Reg(args.start.0.saturating_add(k))))
+                        || callee_id == func_id
+                    {
+                        false
+                    } else if let Some(cf) = facts.get(callee_id)
+                        && cf.pure_no_alloc
+                        && cf.param_reps.len() == usize::from(args.count)
+                        && is_scalar_rep(cf.return_rep)
+                        && cf.param_reps.iter().all(|&r| is_scalar_rep(r))
+                    {
+                        match safe_resolve(callee_id) {
+                            CalleeResolution::ConstGetter { bits, .. } if args.count == 0 => {
+                                loop_consts[rel] = Some(bits);
+                                true
+                            }
+                            CalleeResolution::Native(nc) if nc.callee_view_count == 0 => {
+                                loop_native_callees[rel] = Some(nc);
+                                loop_has_calls = true;
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
                 }
                 Instruction::Jmp { .. } => true,
                 Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => reg_ok(*cond),
@@ -2931,10 +3016,15 @@ pub fn verify_osr_loop_regions(
             for rel in (0..body_len).rev() {
                 let instr = &decoded[start_idx + rel].2;
                 let def = osr_instr_def(instr).map(|r| usize::from(r.0));
-                let mut uses = [Reg(0); 3];
-                let use_n = osr_instr_uses(instr, &mut uses);
+                let mut used_mask = vec![false; n_regs];
+                osr_instr_uses(instr, |u| {
+                    let ui = usize::from(u.0);
+                    if ui < n_regs {
+                        used_mask[ui] = true;
+                    }
+                });
                 for r in 0..n_regs {
-                    let mut needed = uses[..use_n].iter().any(|u| usize::from(u.0) == r);
+                    let mut needed = used_mask[r];
                     if !needed && def != Some(r) {
                         for s in succs[rel].iter().flatten() {
                             if live_in[*s][r] {
@@ -2962,17 +3052,26 @@ pub fn verify_osr_loop_regions(
                 continue;
             }
             if let Some(vp) = classify_view_param(module, desc, p, fact, 0) {
-                let elem = match vp.kind {
+                match vp.kind {
                     ViewKind::List { elem }
                     | ViewKind::FixedArray { elem, .. }
-                    | ViewKind::DynamicArray { elem } => Some(elem),
-                    ViewKind::Record { .. } | ViewKind::RecordFieldArray { .. } => None,
-                };
-                if let Some(elem) = elem {
-                    entry_kinds[p] = Some(OsrEntryKind::Array {
-                        elem: Some(elem),
-                        writable: false,
-                    });
+                    | ViewKind::DynamicArray { elem } => {
+                        entry_kinds[p] = Some(OsrEntryKind::Array {
+                            elem: Some(elem),
+                            writable: false,
+                        });
+                    }
+                    ViewKind::Record {
+                        type_id,
+                        field_count,
+                    } => {
+                        entry_kinds[p] = Some(OsrEntryKind::Record {
+                            type_id,
+                            field_count,
+                            writable: vp.writable,
+                        });
+                    }
+                    ViewKind::RecordFieldArray { .. } => {}
                 }
             }
         }
@@ -3021,10 +3120,27 @@ pub fn verify_osr_loop_regions(
                         }
                     }
                     Instruction::MathExtended { sub_op, operands } => {
-                        if let Some((_, _, src)) = decode_unary_math_f64(*sub_op, operands)
+                        if let Some((_, _, src)) = decode_pure_unary_math_f64(*sub_op, operands)
                             && usize::from(src.0) == reg
                         {
                             req = Some(OsrEntryKind::Float);
+                        }
+                    }
+                    Instruction::Call {
+                        func_id: callee_raw,
+                        args,
+                        ..
+                    } => {
+                        if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
+                            for k in 0..u16::from(args.count) {
+                                if usize::from(args.start.0.saturating_add(k)) == reg
+                                    && let Some(&rep) = cf.param_reps.get(usize::from(k))
+                                    && let Some(ek) = rep_to_osr_entry_kind(rep)
+                                    && !osr_merge_entry_kind(&mut entry_kinds[r], ek)
+                                {
+                                    continue 'interval;
+                                }
+                            }
                         }
                     }
                     Instruction::Not { src, .. } | Instruction::CvtBI { src, .. } => {
@@ -3103,9 +3219,13 @@ pub fn verify_osr_loop_regions(
 
         // Stage 2: resolve `elem` (`Float` or `Int`) for every live-in Array
         // register and any live-in scalar whose only use is `SetE.value`.
-        // Ensure no live-in Array register is overwritten inside the loop.
+        // Ensure no live-in Array or Record register is overwritten inside the loop.
         for r in 0..n_regs {
-            if matches!(entry_kinds[r], Some(OsrEntryKind::Array { .. })) && written_mask[r] {
+            if matches!(
+                entry_kinds[r],
+                Some(OsrEntryKind::Array { .. } | OsrEntryKind::Record { .. })
+            ) && written_mask[r]
+            {
                 continue 'interval;
             }
         }
@@ -3140,9 +3260,52 @@ pub fn verify_osr_loop_regions(
                         cur[usize::from(dst.0)] = Some(OsrEntryKind::Float);
                     }
                     Instruction::MathExtended { sub_op, operands } => {
-                        if let Some((_, dst, _)) = decode_unary_math_f64(*sub_op, operands) {
+                        if let Some((_, dst, _)) = decode_pure_unary_math_f64(*sub_op, operands) {
                             cur[usize::from(dst.0)] = Some(OsrEntryKind::Float);
                         }
+                    }
+                    Instruction::Call {
+                        dst,
+                        func_id: callee_raw,
+                        ..
+                    } => {
+                        if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
+                            cur[usize::from(dst.0)] = rep_to_osr_entry_kind(cf.return_rep);
+                        }
+                    }
+                    Instruction::GetF {
+                        dst,
+                        obj,
+                        field_idx,
+                    } => {
+                        cur[usize::from(dst.0)] = match cur[usize::from(obj.0)] {
+                            Some(OsrEntryKind::Record {
+                                type_id,
+                                field_count,
+                                writable,
+                            }) if *field_idx < u32::from(field_count) => {
+                                match classify_record_field(module, type_id, *field_idx as u16) {
+                                    Some(RecordFieldKind::Scalar(ScalarSlotKind::Float)) => {
+                                        Some(OsrEntryKind::Float)
+                                    }
+                                    Some(RecordFieldKind::Scalar(ScalarSlotKind::Int)) => {
+                                        Some(OsrEntryKind::Int)
+                                    }
+                                    Some(RecordFieldKind::Scalar(ScalarSlotKind::Bool)) => {
+                                        Some(OsrEntryKind::Bool)
+                                    }
+                                    Some(
+                                        RecordFieldKind::FixedArray(elem, _)
+                                        | RecordFieldKind::List(elem),
+                                    ) => Some(OsrEntryKind::Array {
+                                        elem: Some(elem),
+                                        writable,
+                                    }),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
                     }
                     Instruction::LoadK { dst, const_id } => {
                         cur[usize::from(dst.0)] = match module.constants.get(*const_id as usize) {
@@ -3285,10 +3448,43 @@ pub fn verify_osr_loop_regions(
                                 Some(ArrayElemKind::Float)
                             }
                             Instruction::MathExtended { sub_op, operands }
-                                if decode_unary_math_f64(*sub_op, operands)
+                                if decode_pure_unary_math_f64(*sub_op, operands)
                                     .is_some_and(|(_, _, src)| usize::from(src.0) == u_reg) =>
                             {
                                 Some(ArrayElemKind::Float)
+                            }
+                            Instruction::Call {
+                                func_id: callee_raw,
+                                args,
+                                ..
+                            } => {
+                                let mut call_elem = None;
+                                if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
+                                    for k in 0..u16::from(args.count) {
+                                        if usize::from(args.start.0.saturating_add(k)) == u_reg {
+                                            let k_elem = match cf.param_reps.get(usize::from(k)) {
+                                                Some(ValueRep::UnboxedF64) => {
+                                                    Some(ArrayElemKind::Float)
+                                                }
+                                                Some(ValueRep::UnboxedI64) => {
+                                                    Some(ArrayElemKind::Int)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(ke) = k_elem {
+                                                match call_elem {
+                                                    None => call_elem = Some(ke),
+                                                    Some(prev) if prev == ke => {}
+                                                    Some(_) => {
+                                                        conflict = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                call_elem
                             }
                             Instruction::BinaryI { a, b, .. }
                             | Instruction::CmpI { a, b, .. }
@@ -3441,6 +3637,32 @@ pub fn verify_osr_loop_regions(
                         writable,
                     };
                 }
+                OsrEntryKind::Record {
+                    type_id,
+                    field_count,
+                    writable,
+                } => {
+                    if view_params.len() >= MAX_JIT_VIEWS {
+                        continue 'interval;
+                    }
+                    let view_idx = view_params.len() as u8;
+                    view_params.push(VerifiedArrayViewParam {
+                        param_idx: r as u16,
+                        view_idx,
+                        kind: ViewKind::Record {
+                            type_id,
+                            field_count,
+                        },
+                        writable,
+                    });
+                    entry_state[r] = ScalarSlotKind::RecordView {
+                        view_idx,
+                        param_idx: r as u16,
+                        type_id,
+                        field_count,
+                        writable,
+                    };
+                }
             }
         }
 
@@ -3477,7 +3699,7 @@ pub fn verify_osr_loop_regions(
                 branch_target: branch_target_mapped,
                 const_bits: loop_consts[rel],
                 deopt_to_tier0: false,
-                native_callee: None,
+                native_callee: loop_native_callees[rel],
                 call_view_map: None,
                 resolved_field_kind: None,
                 in_slot_kinds: List::new(),
@@ -3516,6 +3738,7 @@ pub fn verify_osr_loop_regions(
         in_wl[0] = true;
         let mut wl = vec![0usize];
         let pinned_views: List<u16> = view_params.iter().map(|vp| vp.param_idx).collect();
+        let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = vec![None; total_region_len];
 
         let mut verify_ok = true;
         while let Some(idx) = wl.pop() {
@@ -3699,7 +3922,7 @@ pub fn verify_osr_loop_regions(
                     }
                 }
                 Instruction::MathExtended { sub_op, operands } => {
-                    if let Some((_, dst, src)) = decode_unary_math_f64(*sub_op, operands)
+                    if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands)
                         && not_view(dst)
                         && req_read(&out, src, ScalarSlotKind::Float)
                     {
@@ -3780,6 +4003,146 @@ pub fn verify_osr_loop_regions(
                             ArrayElemKind::Int => ScalarSlotKind::Int,
                         };
                         req_read(&out, *value, exp)
+                    } else {
+                        false
+                    }
+                }
+                Instruction::GetF {
+                    dst,
+                    obj,
+                    field_idx,
+                } => {
+                    if not_view(*dst)
+                        && let ScalarSlotKind::RecordView {
+                            view_idx: owner_view_idx,
+                            param_idx: owner_param_idx,
+                            type_id,
+                            field_count,
+                            writable,
+                        } = out[usize::from(obj.0)]
+                        && *field_idx < u32::from(field_count)
+                        && let Some(fk) = classify_record_field(module, type_id, *field_idx as u16)
+                    {
+                        let field_slot = *field_idx as u16;
+                        let dst_kind_opt = match fk {
+                            RecordFieldKind::Scalar(sk) => Some(sk),
+                            RecordFieldKind::FixedArray(elem, len) => {
+                                let derived_idx = if let Some(existing) = view_params.iter().find(|vp| {
+                                    vp.writable == writable
+                                        && vp.kind
+                                            == ViewKind::RecordFieldArray {
+                                                owner_view_idx,
+                                                field_idx: field_slot,
+                                                elem,
+                                                fixed_len: Some(len),
+                                            }
+                                }) {
+                                    Some(existing.view_idx)
+                                } else if view_params.len() < MAX_JIT_VIEWS {
+                                    let next_idx = view_params.len() as u8;
+                                    view_params.push(VerifiedArrayViewParam {
+                                        param_idx: owner_param_idx,
+                                        view_idx: next_idx,
+                                        kind: ViewKind::RecordFieldArray {
+                                            owner_view_idx,
+                                            field_idx: field_slot,
+                                            elem,
+                                            fixed_len: Some(len),
+                                        },
+                                        writable,
+                                    });
+                                    Some(next_idx)
+                                } else {
+                                    None
+                                };
+                                derived_idx.map(|view_idx| ScalarSlotKind::ArrayView {
+                                    view_idx,
+                                    param_idx: owner_param_idx,
+                                    source_field: Some((owner_view_idx, field_slot)),
+                                    elem,
+                                    writable,
+                                })
+                            }
+                            RecordFieldKind::List(elem) => {
+                                let derived_idx = if let Some(existing) = view_params.iter().find(|vp| {
+                                    vp.writable == writable
+                                        && vp.kind
+                                            == ViewKind::RecordFieldArray {
+                                                owner_view_idx,
+                                                field_idx: field_slot,
+                                                elem,
+                                                fixed_len: None,
+                                            }
+                                }) {
+                                    Some(existing.view_idx)
+                                } else if view_params.len() < MAX_JIT_VIEWS {
+                                    let next_idx = view_params.len() as u8;
+                                    view_params.push(VerifiedArrayViewParam {
+                                        param_idx: owner_param_idx,
+                                        view_idx: next_idx,
+                                        kind: ViewKind::RecordFieldArray {
+                                            owner_view_idx,
+                                            field_idx: field_slot,
+                                            elem,
+                                            fixed_len: None,
+                                        },
+                                        writable,
+                                    });
+                                    Some(next_idx)
+                                } else {
+                                    None
+                                };
+                                derived_idx.map(|view_idx| ScalarSlotKind::ArrayView {
+                                    view_idx,
+                                    param_idx: owner_param_idx,
+                                    source_field: Some((owner_view_idx, field_slot)),
+                                    elem,
+                                    writable,
+                                })
+                            }
+                        };
+                        if let Some(dst_kind) = dst_kind_opt
+                            && resolved_field_kinds[idx].is_none_or(|prev| prev == dst_kind)
+                        {
+                            resolved_field_kinds[idx] = Some(dst_kind);
+                            out[usize::from(dst.0)] = dst_kind;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Instruction::Call {
+                    dst,
+                    func_id: callee_raw,
+                    args,
+                } => {
+                    if !not_view(*dst) {
+                        false
+                    } else if item.native_callee.is_none() && item.const_bits.is_some() {
+                        if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
+                            out[usize::from(dst.0)] = rep_to_slot_kind(cf.return_rep);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some(nc) = item.native_callee
+                        && nc.callee_view_count == 0
+                        && let Some(cf) = facts.get(FunctionId(*callee_raw))
+                        && cf.param_reps.len() == usize::from(args.count)
+                    {
+                        let args_ok = (0..u16::from(args.count)).all(|k| {
+                            let arg_reg = Reg(args.start.0.saturating_add(k));
+                            req_read(&out, arg_reg, rep_to_slot_kind(cf.param_reps[usize::from(k)]))
+                        });
+                        if args_ok {
+                            out[usize::from(dst.0)] = nc.callee_return_kind;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -3868,11 +4231,16 @@ pub fn verify_osr_loop_regions(
             if !visited[idx] {
                 continue;
             }
-            let resume = if item.deopt_to_tier0 || matches!(
-                item.instr,
-                Instruction::GetE { .. } | Instruction::SetE { .. }
-                    | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. }
-            ) {
+            let resume = if item.deopt_to_tier0
+                || item.native_callee.is_some()
+                || matches!(
+                    item.instr,
+                    Instruction::GetE { .. }
+                        | Instruction::SetE { .. }
+                        | Instruction::GetF { .. }
+                        | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. }
+                )
+            {
                 idx
             } else if let Some((target, _, true)) = item.branch_target {
                 // Fuel is checked at the branch and resumes at its target.
@@ -3917,6 +4285,7 @@ pub fn verify_osr_loop_regions(
         let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
         for (idx, item) in region_instrs.iter_mut().enumerate() {
             item.in_slot_kinds = states[idx].clone();
+            item.resolved_field_kind = resolved_field_kinds[idx];
             if visited[idx] {
                 for r in 0..n_regs {
                     summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
@@ -3933,7 +4302,7 @@ pub fn verify_osr_loop_regions(
             return_rep: ValueRep::TaggedValue,
             returns_unit: true,
             has_backedge: true,
-            has_calls: false,
+            has_calls: loop_has_calls,
             has_deopt_ops: true,
             slot_kinds: summary_kinds,
             bytecode_digest: actual_digest,
