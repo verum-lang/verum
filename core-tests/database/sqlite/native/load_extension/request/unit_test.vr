@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/load_extension/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, load_extension, request
+
+mount core.database.sqlite.native.load_extension.entry_point.{new_entry_point};
+mount core.database.sqlite.native.load_extension.request.{
+    LoadOutcome, new_request, outcome_name, outcome_is_ok, outcome_reason,
+};
+
+@test
+fn test_load_request_and_outcomes() {
+    let _req = new_request(new_entry_point("libvec.so"));
+
+    let ok = LoadOutcome.LoOk;
+    let denied = LoadOutcome.LoDenied("policy off");
+    let missing = LoadOutcome.LoMissingFile("not found");
+    let bad = LoadOutcome.LoBadEntry("missing symbol");
+    let init_err = LoadOutcome.LoInitFailed("rc=1");
+
+    assert(outcome_is_ok(&ok));
+    assert_eq(outcome_name(&ok), "ok");
+    assert_eq(outcome_reason(&ok), "");
+
+    assert(!outcome_is_ok(&denied));
+    assert_eq(outcome_name(&denied), "denied");
+    assert_eq(outcome_reason(&denied), "policy off");
+
+    assert_eq(outcome_name(&missing), "missing-file");
+    assert_eq(outcome_reason(&missing), "not found");
+
+    assert_eq(outcome_name(&bad), "bad-entry");
+    assert_eq(outcome_reason(&bad), "missing symbol");
+
+    assert_eq(outcome_name(&init_err), "init-failed");
+    assert_eq(outcome_reason(&init_err), "rc=1");
+}

@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/recover/stats/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recover, stats
+
+mount core.database.sqlite.native.recover.stats.{new_stats};
+
+@test
+fn test_recovery_stats_counters() {
+    let mut st = new_stats();
+    assert_eq(st.total_rows(), 0_i64);
+
+    st.note_page();
+    st.note_page();
+    st.note_row();
+    st.note_row();
+    st.note_row();
+    st.note_rejected();
+    st.note_error();
+
+    assert_eq(st.total_rows(), 4_i64);
+}

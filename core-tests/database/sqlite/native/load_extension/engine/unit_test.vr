@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/load_extension/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, load_extension, engine
+
+mount core.database.sqlite.native.load_extension.entry_point.{new_entry_point};
+mount core.database.sqlite.native.load_extension.policy.{default_policy, c_level_enable};
+mount core.database.sqlite.native.load_extension.request.{new_request, outcome_is_ok, outcome_name};
+mount core.database.sqlite.native.load_extension.engine.{new_registry, new_engine};
+
+@test
+fn test_auto_extension_registry_and_load_engine_gate() {
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+    reg.auto_extension(new_entry_point("/usr/lib/libfts5.so"));
+    reg.auto_extension(new_entry_point("/usr/lib/libuuid.so"));
+    assert_eq(reg.len(), 2);
+
+    assert(reg.cancel_auto_extension(&"/usr/lib/libfts5.so"));
+    assert(!reg.cancel_auto_extension(&"/usr/lib/libmissing.so"));
+    assert_eq(reg.len(), 1);
+
+    reg.reset_auto_extension();
+    assert_eq(reg.len(), 0);
+
+    let req = new_request(new_entry_point("libext.so"));
+
+    // Denied under default policy
+    let mut denied_eng = new_engine(default_policy());
+    let o_denied = denied_eng.gate(&req);
+    assert(!outcome_is_ok(&o_denied));
+    assert_eq(outcome_name(&o_denied), "denied");
+
+    // Allowed when C-level loading is enabled
+    let mut allow_pol = default_policy();
+    c_level_enable(&mut allow_pol, true);
+    let mut ok_eng = new_engine(allow_pol);
+    let o_ok = ok_eng.gate(&req);
+    assert(outcome_is_ok(&o_ok));
+    assert_eq(outcome_name(&o_ok), "ok");
+}

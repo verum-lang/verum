@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/load_extension/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, load_extension, policy
+
+mount core.database.sqlite.native.load_extension.policy.{
+    default_policy, c_level_enable, sql_level_enable, allows_c_level, allows_sql_level,
+};
+
+@test
+fn test_load_extension_policy_independent_toggles() {
+    let mut pol = default_policy();
+    assert(!allows_c_level(&pol));
+    assert(!allows_sql_level(&pol));
+
+    c_level_enable(&mut pol, true);
+    assert(allows_c_level(&pol));
+    assert(!allows_sql_level(&pol));
+
+    sql_level_enable(&mut pol, true);
+    assert(allows_c_level(&pol));
+    assert(allows_sql_level(&pol));
+
+    c_level_enable(&mut pol, false);
+    assert(!allows_c_level(&pol));
+    assert(allows_sql_level(&pol));
+}

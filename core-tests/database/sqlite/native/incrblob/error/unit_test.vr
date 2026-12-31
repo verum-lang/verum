@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/incrblob/error/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, incrblob, error
+
+mount core.database.sqlite.native.incrblob.error.{
+    BlobError, blob_error_kind, sqlite_error_code,
+};
+
+@test
+fn test_blob_error_kinds_codes_eq_and_formatting() {
+    let e_tbl = BlobError.BeNoTable("items");
+    let e_col = BlobError.BeNoColumn("data");
+    let e_row = BlobError.BeNoRow(42_i64);
+    let e_not = BlobError.BeNotABlob;
+    let e_ro = BlobError.BeReadOnly;
+    let e_rng = BlobError.BeOutOfRange(10, 20);
+    let e_abt = BlobError.BeAborted;
+
+    assert_eq(blob_error_kind(&e_tbl), "no_table");
+    assert_eq(blob_error_kind(&e_col), "no_column");
+    assert_eq(blob_error_kind(&e_row), "no_row");
+    assert_eq(blob_error_kind(&e_not), "not_a_blob");
+    assert_eq(blob_error_kind(&e_ro), "read_only");
+    assert_eq(blob_error_kind(&e_rng), "out_of_range");
+    assert_eq(blob_error_kind(&e_abt), "aborted");
+
+    assert_eq(sqlite_error_code(&e_tbl), 12);
+    assert_eq(sqlite_error_code(&e_col), 12);
+    assert_eq(sqlite_error_code(&e_row), 12);
+    assert_eq(sqlite_error_code(&e_not), 20);
+    assert_eq(sqlite_error_code(&e_ro), 8);
+    assert_eq(sqlite_error_code(&e_rng), 25);
+    assert_eq(sqlite_error_code(&e_abt), 4);
+
+    assert(e_rng == BlobError.BeOutOfRange(10, 20));
+    assert(e_rng != BlobError.BeOutOfRange(10, 21));
+    assert(e_ro == BlobError.BeReadOnly);
+    assert(e_ro != e_abt);
+
+    let disp = f"{e_ro}";
+    assert(disp.contains("read-only"));
+    let dbg = f"{e_abt:?}";
+    assert_eq(dbg, "BeAborted");
+}

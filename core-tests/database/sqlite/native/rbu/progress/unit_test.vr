@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/rbu/progress/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rbu, progress
+
+mount core.database.sqlite.native.rbu.progress.{new_progress, progressed};
+
+@test
+fn test_rbu_progress_counters() {
+    let p0 = new_progress();
+    let mut p1 = new_progress();
+    assert(!progressed(&p0, &p1));
+
+    p1.note_source(25_i64);
+    assert(progressed(&p0, &p1));
+
+    let mut p2 = new_progress();
+    p2.note_checkpoint(4_i64);
+    assert(progressed(&p0, &p2));
+    assert(progressed(&p1, &p2));
+}

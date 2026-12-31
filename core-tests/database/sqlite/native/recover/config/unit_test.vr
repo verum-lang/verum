@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/recover/config/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recover, config
+
+mount core.database.sqlite.native.recover.config.{
+    SQLITE_RECOVER_LOST_AND_FOUND, SQLITE_RECOVER_FREELIST_CORRUPT,
+    SQLITE_RECOVER_ROWIDS, SQLITE_RECOVER_SLOWINDEXES,
+    ConfigOp, op_numeric, op_name, op_takes_string,
+};
+
+@test
+fn test_recover_config_ops() {
+    assert_eq(op_numeric(&ConfigOp.CoLostAndFound), SQLITE_RECOVER_LOST_AND_FOUND);
+    assert_eq(op_numeric(&ConfigOp.CoFreelistCorrupt), SQLITE_RECOVER_FREELIST_CORRUPT);
+    assert_eq(op_numeric(&ConfigOp.CoRowids), SQLITE_RECOVER_ROWIDS);
+    assert_eq(op_numeric(&ConfigOp.CoSlowIndexes), SQLITE_RECOVER_SLOWINDEXES);
+
+    assert_eq(op_name(&ConfigOp.CoLostAndFound), "LOST_AND_FOUND");
+    assert_eq(op_name(&ConfigOp.CoFreelistCorrupt), "FREELIST_CORRUPT");
+    assert_eq(op_name(&ConfigOp.CoRowids), "ROWIDS");
+    assert_eq(op_name(&ConfigOp.CoSlowIndexes), "SLOWINDEXES");
+
+    assert(op_takes_string(&ConfigOp.CoLostAndFound));
+    assert(!op_takes_string(&ConfigOp.CoFreelistCorrupt));
+    assert(!op_takes_string(&ConfigOp.CoRowids));
+    assert(!op_takes_string(&ConfigOp.CoSlowIndexes));
+}

@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/wal_index/reader/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_index, reader
+
+mount core.database.sqlite.native.wal_index.reader.{
+    READER_SLOT_COUNT, empty_slot, slot_for, marks_new,
+};
+
+@test
+fn test_wal_index_reader_marks_and_low_water() {
+    assert_eq(READER_SLOT_COUNT, 5);
+    assert(!empty_slot().is_active());
+    assert(slot_for(10).is_active());
+
+    let mut marks = marks_new();
+    assert_eq(marks.slot_count(), 5);
+    assert_eq(marks.active_count(), 0);
+    assert_eq(marks.checkpoint_low_water_mark(), 0);
+
+    let s1 = marks.claim(10);
+    assert(s1 == Maybe.Some(1));
+    // Re-claiming same frame shares slot 1
+    assert(marks.claim(10) == Maybe.Some(1));
+
+    let s2 = marks.claim(4);
+    let s3 = marks.claim(20);
+    let s4 = marks.claim(30);
+    assert(s2 == Maybe.Some(2));
+    assert(s3 == Maybe.Some(3));
+    assert(s4 == Maybe.Some(4));
+    assert_eq(marks.active_count(), 4);
+    assert_eq(marks.checkpoint_low_water_mark(), 4);
+
+    // All 4 dynamic slots occupied with distinct frames => None
+    assert(marks.claim(50) is Maybe.None);
+
+    // Release slot 2 (frame 4) raises low water mark to 10
+    assert(marks.release(2));
+    assert(!marks.release(2));
+    assert(!marks.release(0));
+    assert_eq(marks.active_count(), 3);
+    assert_eq(marks.checkpoint_low_water_mark(), 10);
+}

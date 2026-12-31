@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/recover/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recover, outcome
+
+mount core.database.sqlite.native.recover.outcome.{
+    RecoverStepOutcome, FinishOutcome,
+    step_is_ok, step_is_done, finish_is_ok, finish_numeric,
+};
+
+@test
+fn test_recover_step_and_finish_outcomes() {
+    let more = RecoverStepOutcome.SoMoreWork;
+    let done = RecoverStepOutcome.RawDone;
+
+    assert(step_is_ok(&more));
+    assert(!step_is_done(&more));
+    assert(step_is_ok(&done));
+    assert(step_is_done(&done));
+
+    let f_ok = FinishOutcome.FoOk;
+
+    assert(finish_is_ok(&f_ok));
+    assert_eq(finish_numeric(&f_ok), 0);
+}

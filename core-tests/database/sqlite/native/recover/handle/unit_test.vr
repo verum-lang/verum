@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/recover/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, recover, handle
+
+mount core.database.sqlite.native.recover.handle.{
+    new_recover, new_callback_recover,
+};
+
+@test
+fn test_recover_handle_forms_and_finish() {
+    let mut uri_rec = new_recover(1_i64, "main", "file:/tmp/salvaged.db");
+    assert(uri_rec.is_live());
+    uri_rec.finish();
+    assert(!uri_rec.is_live());
+
+    let mut cb_rec = new_callback_recover(2_i64, "main");
+    assert(cb_rec.is_live());
+    cb_rec.finish();
+    assert(!cb_rec.is_live());
+}

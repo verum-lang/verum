@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/rbu/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rbu, outcome
+
+mount core.database.sqlite.native.rbu.outcome.{
+    RbuStepOutcome, CloseOutcome,
+    step_is_ok, step_is_done, close_is_ok, close_numeric,
+};
+
+@test
+fn test_rbu_step_and_close_outcomes() {
+    let more = RbuStepOutcome.SoMoreWork;
+    let done = RbuStepOutcome.RawDone;
+
+    assert(step_is_ok(&more));
+    assert(!step_is_done(&more));
+    assert(step_is_ok(&done));
+    assert(step_is_done(&done));
+
+    let c_ok = CloseOutcome.CoOk;
+    let c_done = CloseOutcome.CoDoneAtLast;
+
+    assert(close_is_ok(&c_ok));
+    assert_eq(close_numeric(&c_ok), 0);
+    assert(close_is_ok(&c_done));
+    assert_eq(close_numeric(&c_done), 101);
+}

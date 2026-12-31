@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/incrblob/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, incrblob, handle
+
+mount core.database.sqlite.native.incrblob.flags.{BlobOpenMode};
+mount core.database.sqlite.native.incrblob.handle.{blob_handle};
+
+@test
+fn test_blob_handle_bounds_close_and_reopen() {
+    let mut h = blob_handle(1_i64, "main", "files", "bytes", 10_i64, BlobOpenMode.BomReadWrite, 100);
+    assert(h.is_open());
+    assert_eq(h.byte_len(), 100);
+    assert(h.permits_write());
+
+    assert(h.in_bounds(0, 100));
+    assert(h.in_bounds(100, 0));
+    assert(!h.in_bounds(-1, 10));
+    assert(!h.in_bounds(0, -1));
+    assert(!h.in_bounds(90, 11));
+
+    h.close();
+    assert(!h.is_open());
+
+    h.reopen(20_i64, 50);
+    assert(h.is_open());
+    assert_eq(h.byte_len(), 50);
+    assert(!h.in_bounds(40, 11));
+    assert(h.in_bounds(40, 10));
+
+    let ro = blob_handle(2_i64, "main", "files", "bytes", 1_i64, BlobOpenMode.BomReadOnly, 8);
+    assert(!ro.permits_write());
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/incrblob/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, incrblob, flags
+
+mount core.database.sqlite.native.incrblob.flags.{
+    BlobOpenMode, open_mode_text, flag_int, permits_write, from_int,
+};
+
+@test
+fn test_blob_open_mode_roundtrip() {
+    assert_eq(open_mode_text(&BlobOpenMode.BomReadOnly), "ro");
+    assert_eq(open_mode_text(&BlobOpenMode.BomReadWrite), "rw");
+
+    assert_eq(flag_int(&BlobOpenMode.BomReadOnly), 0);
+    assert_eq(flag_int(&BlobOpenMode.BomReadWrite), 1);
+
+    assert(!permits_write(&BlobOpenMode.BomReadOnly));
+    assert(permits_write(&BlobOpenMode.BomReadWrite));
+
+    assert_eq(flag_int(&from_int(0)), 0);
+    assert_eq(flag_int(&from_int(1)), 1);
+    assert_eq(flag_int(&from_int(7)), 1);
+}

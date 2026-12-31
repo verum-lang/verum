@@ -1,0 +1,54 @@
+// =============================================================================
+// database/sqlite/native/wal_index/hash/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_index, hash
+
+mount core.database.sqlite.native.wal_index.hash.{
+    HASHTABLE_SIZE, FRAMES_PER_GROUP, HASH_PRIME,
+    empty_slot, slot_with, hash_group_new, hash_for,
+    group_for_frame, frame_position_in_group,
+};
+
+@test
+fn test_wal_index_hash_group_and_frame_mapping() {
+    assert_eq(HASHTABLE_SIZE, 8192);
+    assert_eq(FRAMES_PER_GROUP, 4096);
+    assert_eq(HASH_PRIME, 383);
+
+    let es = empty_slot();
+    assert(es.is_empty());
+    assert_eq(es.frame_in_group(), 0);
+
+    let fs = slot_with(17);
+    assert(!fs.is_empty());
+    assert_eq(fs.frame_in_group(), 17);
+
+    assert_eq(hash_for(1), 383);
+    assert_eq(group_for_frame(1), 0);
+    assert_eq(frame_position_in_group(1), 1);
+    assert_eq(group_for_frame(4096), 0);
+    assert_eq(frame_position_in_group(4096), 4096);
+    assert_eq(group_for_frame(4097), 1);
+    assert_eq(frame_position_in_group(4097), 1);
+    assert_eq(group_for_frame(0), 0);
+    assert_eq(frame_position_in_group(0), 0);
+
+    let mut grp = hash_group_new(0);
+    assert_eq(grp.frame_count(), 0);
+    assert(grp.lookup(5) is Maybe.None);
+
+    // Rewriting page 5 across frames 2 and 9 returns the latest frame (9)
+    grp.insert(2, 5);
+    grp.insert(4, 12);
+    grp.insert(9, 5);
+    // Out-of-range frame_in_group is ignored
+    grp.insert(0, 77);
+    assert_eq(grp.frame_count(), 3);
+
+    assert(grp.lookup(5) == Maybe.Some(9));
+    assert(grp.lookup(12) == Maybe.Some(4));
+    assert(grp.lookup(77) is Maybe.None);
+}

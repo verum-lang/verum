@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/rbu/stage/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rbu, stage
+
+mount core.database.sqlite.native.rbu.stage.{
+    SQLITE_RBU_STATE_OAL, SQLITE_RBU_STATE_MOVE, SQLITE_RBU_STATE_CHECKPOINT,
+    SQLITE_RBU_STATE_DONE, SQLITE_RBU_STATE_ERROR,
+    RbuStage, stage_numeric, stage_name, is_terminal, from_numeric,
+};
+
+@test
+fn test_rbu_stage_codes_names_and_terminal_flags() {
+    assert_eq(stage_numeric(&RbuStage.RsOal), SQLITE_RBU_STATE_OAL);
+    assert_eq(stage_numeric(&RbuStage.RsMove), SQLITE_RBU_STATE_MOVE);
+    assert_eq(stage_numeric(&RbuStage.RsCheckpoint), SQLITE_RBU_STATE_CHECKPOINT);
+    assert_eq(stage_numeric(&RbuStage.RsDone), SQLITE_RBU_STATE_DONE);
+    assert_eq(stage_numeric(&RbuStage.RsError), SQLITE_RBU_STATE_ERROR);
+
+    assert_eq(stage_name(&RbuStage.RsOal), "oal");
+    assert_eq(stage_name(&RbuStage.RsMove), "move");
+    assert_eq(stage_name(&RbuStage.RsCheckpoint), "checkpoint");
+    assert_eq(stage_name(&RbuStage.RsDone), "done");
+    assert_eq(stage_name(&RbuStage.RsError), "error");
+
+    assert(!is_terminal(&RbuStage.RsOal));
+    assert(!is_terminal(&RbuStage.RsMove));
+    assert(!is_terminal(&RbuStage.RsCheckpoint));
+    assert(is_terminal(&RbuStage.RsDone));
+    assert(is_terminal(&RbuStage.RsError));
+
+    assert_eq(stage_name(&from_numeric(1)), "oal");
+    assert_eq(stage_name(&from_numeric(2)), "move");
+    assert_eq(stage_name(&from_numeric(3)), "checkpoint");
+    assert_eq(stage_name(&from_numeric(4)), "done");
+    assert_eq(stage_name(&from_numeric(5)), "error");
+    assert_eq(stage_name(&from_numeric(99)), "oal");
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/rbu/handle/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, rbu, handle
+
+mount core.database.sqlite.native.rbu.stage.{RbuStage};
+mount core.database.sqlite.native.rbu.handle.{new_rbu};
+
+@test
+fn test_rbu_handle_lifecycle() {
+    let mut h = new_rbu(1_i64, "/tmp/target.db", "/tmp/delta.rbu");
+    assert(h.is_live());
+
+    h.with_state_db("/tmp/state.db");
+    h.note_step();
+    h.advance_to(RbuStage.RsMove);
+    h.note_step();
+    h.advance_to(RbuStage.RsCheckpoint);
+    h.advance_to(RbuStage.RsDone);
+    assert(h.is_live());
+
+    h.close();
+    assert(!h.is_live());
+}

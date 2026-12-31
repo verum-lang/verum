@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/wal_index/header/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_index, header
+
+mount core.database.sqlite.native.wal_index.header.{
+    HEADER_BYTES, header_default, dual_copies_agree, serialize,
+};
+
+@test
+fn test_wal_index_header_dual_copy_and_serialize() {
+    assert_eq(HEADER_BYTES, 48);
+
+    let mut a = header_default(4096);
+    let mut b = header_default(4096);
+    assert(a.is_version_supported());
+    assert(dual_copies_agree(&a, &b));
+
+    a.bump_change_counter();
+    a.note_committed_frame(5, 12);
+    assert(!dual_copies_agree(&a, &b));
+
+    b.bump_change_counter();
+    b.note_committed_frame(5, 12);
+    assert(dual_copies_agree(&a, &b));
+
+    let raw = serialize(&a);
+    assert_eq(raw.len(), HEADER_BYTES);
+    // Page size 4096 = 0x1000 at bytes 14..16 (big-endian)
+    assert_eq(raw[14], 0x10_u8);
+    assert_eq(raw[15], 0x00_u8);
+    // mx_frame = 5 at bytes 16..20 (big-endian)
+    assert_eq(raw[19], 5_u8);
+    // n_page = 12 at bytes 20..24 (big-endian)
+    assert_eq(raw[23], 12_u8);
+}

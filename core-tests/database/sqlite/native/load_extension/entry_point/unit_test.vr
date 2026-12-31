@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/load_extension/entry_point/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, load_extension, entry_point
+
+mount core.database.sqlite.native.load_extension.entry_point.{
+    new_entry_point, with_symbol, default_symbol,
+};
+
+@test
+fn test_entry_point_default_symbol_derivation() {
+    assert_eq(default_symbol(&"/usr/local/lib/libfoo.so"), "sqlite3_foo_init");
+    assert_eq(default_symbol(&"libspellfix.dylib"), "sqlite3_spellfix_init");
+    assert_eq(default_symbol(&"csv.dll"), "sqlite3_csv_init");
+    assert_eq(default_symbol(&"ext_no_dot"), "sqlite3_ext_no_dot_init");
+
+    let mut ep = new_entry_point("/opt/libcustom.so");
+    with_symbol(&mut ep, "sqlite3_custom_v2_init");
+}

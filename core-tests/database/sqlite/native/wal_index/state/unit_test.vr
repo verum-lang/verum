@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/wal_index/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_index, state
+
+mount core.database.sqlite.native.wal_index.state.{state_new};
+
+@test
+fn test_wal_index_state_register_lookup_and_dual_copy() {
+    let mut st = state_new(4096);
+    assert_eq(st.group_count(), 0);
+    assert(st.dual_copies_consistent());
+    assert(st.lookup_page(1) is Maybe.None);
+
+    // Register frames in group 0 (frames 1, 2, 5)
+    st.register_frame(1, 3, 10);
+    st.register_frame(2, 7, 10);
+    st.register_frame(5, 3, 11);
+    assert_eq(st.group_count(), 1);
+    assert(st.dual_copies_consistent());
+    assert(st.lookup_page(3) == Maybe.Some(5));
+    assert(st.lookup_page(7) == Maybe.Some(2));
+    assert(st.lookup_page(99) is Maybe.None);
+
+    // Frame in group 1 (4097) overrides earlier group 0 write for page 7
+    st.register_frame(4097, 7, 12);
+    assert_eq(st.group_count(), 2);
+    assert(st.lookup_page(7) == Maybe.Some(4097));
+
+    st.sync_backup();
+    assert(st.dual_copies_consistent());
+}

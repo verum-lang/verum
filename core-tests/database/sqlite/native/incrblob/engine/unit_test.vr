@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/incrblob/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, incrblob, engine
+
+mount core.database.sqlite.native.incrblob.flags.{BlobOpenMode};
+mount core.database.sqlite.native.incrblob.error.{BlobError};
+mount core.database.sqlite.native.incrblob.engine.{engine_new};
+
+@test
+fn test_blob_engine_lifecycle_bounds_and_modes() {
+    let mut eng = engine_new();
+    assert_eq(eng.open_handle_count(), 0);
+
+    let ro = eng.open("main", "docs", "body", 1_i64, BlobOpenMode.BomReadOnly, 64);
+    let rw = eng.open("main", "docs", "body", 2_i64, BlobOpenMode.BomReadWrite, 128);
+    assert_eq(eng.open_handle_count(), 2);
+    assert(eng.lookup_size(ro) == Maybe.Some(64));
+    assert(eng.lookup_size(rw) == Maybe.Some(128));
+    assert(eng.lookup_size(999_i64) is Maybe.None);
+
+    // Read bounds checks
+    assert(eng.validate_read(ro, 0, 64) is Result.Ok(_));
+    assert(eng.validate_read(ro, 32, 33) is Result.Err(BlobError.BeOutOfRange(32, 33)));
+    assert(eng.validate_read(999_i64, 0, 1) is Result.Err(BlobError.BeAborted));
+
+    // Write mode enforcement
+    assert(eng.validate_write(ro, 0, 8) is Result.Err(BlobError.BeReadOnly));
+    assert(eng.validate_write(rw, 16, 16) is Result.Ok(_));
+    assert(eng.validate_write(rw, 120, 16) is Result.Err(BlobError.BeOutOfRange(120, 16)));
+
+    // Reopen updates cached byte_size
+    assert(eng.reopen(rw, 3_i64, 256) is Result.Ok(_));
+    assert(eng.lookup_size(rw) == Maybe.Some(256));
+    assert(eng.validate_write(rw, 200, 56) is Result.Ok(_));
+    assert(eng.reopen(999_i64, 4_i64, 10) is Result.Err(BlobError.BeAborted));
+
+    // Close removes handle
+    assert(eng.close(ro));
+    assert(!eng.close(ro));
+    assert_eq(eng.open_handle_count(), 1);
+    assert(eng.lookup_size(ro) is Maybe.None);
+}
