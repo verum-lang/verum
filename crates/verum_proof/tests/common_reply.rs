@@ -419,3 +419,118 @@ fn high_key_bit_and_empty_menu_are_distinct_from_an_unknown_menu() {
         Failure::Open
     );
 }
+
+#[test]
+fn approve_readers_then_pin_the_tree_before_replaying_a_paid_loss() {
+    use verum_proof::one_loss_execution::{
+        self as execution, Approval, Entry, Offer, Reason, Status,
+    };
+
+    fn proposal<'a>(nodes: &'a [Node<'a>]) -> Evidence<'a> {
+        Evidence {
+            inventory: Inventory {
+                keys: &KEYS,
+                frames: &["X", "Y"],
+                readers: &[BC, AC, FIXED],
+            },
+            strategy: one_loss::Evidence {
+                input: TABLE,
+                nodes,
+                worst_cost: 3,
+            },
+        }
+    }
+    // The reviewer fixes the roster and probe order independently of the tree.
+    let goal = Goal::Closed {
+        table: TABLE,
+        inventory: INVENTORY,
+    };
+    let admitted = common_reply::replay(goal, &proposal(&TREE)).unwrap();
+    let plan = execution::plan_digest(admitted.strategy());
+    let trial = Approval {
+        plan,
+        world: "right",
+    };
+
+    // The channel recorded p lost and q returning 1. Construct the journal
+    // separately from the next offers which the replay is expected to issue.
+    let p = Offer {
+        plan,
+        node: 0,
+        probe: "p",
+        cost: 1,
+    };
+    let q = Offer {
+        plan,
+        node: 3,
+        probe: "q",
+        cost: 2,
+    };
+    let log = [
+        Entry {
+            issued: p,
+            observed: None,
+        },
+        Entry {
+            issued: q,
+            observed: Some("1"),
+        },
+    ];
+    let start = execution::replay(trial, admitted.strategy(), "right", &[]).unwrap();
+    assert_eq!(start.status(), Status::Pending(p));
+    let prefix = start.advance(log[0]).unwrap();
+    assert_eq!(prefix.status(), Status::Pending(q));
+    assert_eq!((prefix.live(), prefix.remaining()), (0b11, 2));
+    let end = execution::replay(trial, admitted.strategy(), "right", &log).unwrap();
+    assert_eq!(end.status(), Status::Determined("R"));
+    assert_eq!(end.status(), prefix.advance(log[1]).unwrap().status());
+    assert_eq!((end.live(), end.spent(), end.remaining()), (0b10, 3, 0));
+
+    // s has p's price and predictions. The bare tree accepts it, but its
+    // reader intersection is empty, so there can be no approved paid loss.
+    let mut blocked = TREE;
+    blocked[0] = Node::Ask {
+        probe: 2,
+        cost: 1,
+        branches: &[("0", 1), ("1", 2)],
+        absent: Some(3),
+    };
+    let candidate = proposal(&blocked);
+    assert!(one_loss::replay(one_loss::Goal::Closed(TABLE), &candidate.strategy).is_ok());
+    assert_eq!(
+        common_reply::replay(goal, &candidate).unwrap_err(),
+        Failure::Incompatible {
+            node: 0,
+            probe: 2,
+            first_empty: 2
+        }
+    );
+
+    // An equally priced admissible tree moves the loss continuation to 1.
+    // Neither the whole tree nor its q offer can replace the approved prefix.
+    let mut other = TREE;
+    other.swap(1, 3);
+    other[0] = Node::Ask {
+        probe: 0,
+        cost: 1,
+        branches: &[("0", 3), ("1", 2)],
+        absent: Some(1),
+    };
+    let rival = common_reply::replay(goal, &proposal(&other)).unwrap();
+    assert_eq!(
+        execution::replay(trial, rival.strategy(), "right", &log)
+            .unwrap_err()
+            .reason,
+        Reason::Plan
+    );
+    let mut spliced = log;
+    spliced[1].issued.node = 1;
+    assert_eq!(
+        execution::replay(trial, admitted.strategy(), "right", &spliced).unwrap_err(),
+        execution::Failure {
+            at: 1,
+            reason: Reason::Prefix,
+            spent: 1
+        }
+    );
+}
