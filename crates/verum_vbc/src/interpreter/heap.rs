@@ -55,6 +55,7 @@ pub(super) struct ByteTrace {
     starts: Option<verum_common::List<usize>>,
 }
 
+mod addr_table;
 mod pages;
 mod counted_growth;
 #[cfg(feature = "heap_census")]
@@ -1159,9 +1160,9 @@ pub struct Heap {
     /// Exact live allocations, including the original allocator pointers.
     objects: pages::Objects,
     /// Issued by the closure producer only; object tags cannot create evidence.
-    callables: verum_common::Map<usize, callables::CallableReceipt>,
+    callables: addr_table::AddrTable<usize, callables::CallableReceipt>,
     /// Opaque runtime owners keep the exact declaration issued by formation.
-    owned_packets: verum_common::Map<usize, owned_packets::PacketReceipt>,
+    owned_packets: addr_table::AddrTable<usize, owned_packets::PacketReceipt>,
     /// Active projection tickets. Their global uniqueness excludes address
     /// reuse across owner removal, rehash and interpreter replacement.
     projections: projections::ProjectionTable,

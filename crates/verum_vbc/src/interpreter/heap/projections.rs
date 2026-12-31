@@ -1,6 +1,7 @@
 //! Heap-local, revocable handles to typed elements and sequence ranges.
 //! Distinct issuer tickets and allocation generations prevent address reuse
 //! from reviving a borrow.
+use super::addr_table::AddrTable;
 use super::{Heap, OBJECT_HEADER_SIZE, ObjectHeader};
 use crate::interpreter::{CbgrViolationKind, InterpreterError, InterpreterResult};
 use crate::value::{Capabilities, FatRef, ThinRef, Value};
@@ -13,15 +14,15 @@ pub(super) struct ProjectionTable {
     // tickets. A private buffer reader must observe the same unsaturated
     // counter before and after its call, even if individual tickets expired.
     address_exports: std::sync::atomic::AtomicU64,
-    owners: Map<usize, OwnerProjections>,
-    slots: Map<u64, HeapSlotRef>,
+    owners: AddrTable<usize, OwnerProjections>,
+    slots: AddrTable<u64, HeapSlotRef>,
     /// Physical addresses exported to unsafe code remain usable by the native
     /// ABI. Only the field producer can associate one with a managed place.
-    exposed_fields: Map<usize, Value>,
+    exposed_fields: AddrTable<usize, Value>,
     /// Live Value-slot backing arrays exported as raw pointers (e.g. `List.as_ptr()`).
     /// Keyed by backing `ObjectHeader` owner address -> `(data_start, byte_len)`.
     /// Removed in `revoke_projections(owner)` before the backing allocation is freed.
-    exposed_value_arrays: Map<usize, (usize, usize)>,
+    exposed_value_arrays: AddrTable<usize, (usize, usize)>,
 }
 #[derive(Debug, Default)]
 struct OwnerProjections {
@@ -626,7 +627,10 @@ impl Heap {
     fn cache_projection(&mut self, target: HeapSlotRef) -> InterpreterResult<Value> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
-        let owner_slots = self.projections.owners.entry(target.owner).or_default();
+        let owner_slots = self
+            .projections
+            .owners
+            .get_or_insert_default(target.owner);
         owner_slots.exclusive |= target.caps.has(Capabilities::WRITE);
         let grants = owner_slots.slots.entry(target.place()).or_default();
         let id = if let Some((_, id)) = grants.iter().find(|(caps, _)| *caps == target.caps) {

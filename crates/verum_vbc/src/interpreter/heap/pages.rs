@@ -1,13 +1,14 @@
 //! Small, fixed-stride allocations. The address index selects a page;
 //! its occupancy bitmap alone grants access to an individual slot. All
 //! pointers come from the owning allocation, never from an integer key.
+use super::addr_table::AddrTable;
 #[cfg(feature = "heap_census")]
 use super::census::{Issue, MAX_LIVE};
 use super::{MIN_ALIGNMENT, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader};
 use crate::types::TypeId;
 use std::alloc::{Layout, alloc, dealloc};
 use std::ptr::NonNull;
-use verum_common::{List, Map, OrderedMap};
+use verum_common::{List, OrderedMap};
 
 const PAGE_BYTES: usize = 16 * 1024;
 const HINTS: usize = 32;
@@ -175,7 +176,7 @@ pub(super) struct Objects {
     pages: List<Page>,
     #[cfg(test)]
     deny_next_page: bool,
-    index: Map<usize, usize>,
+    index: AddrTable<usize, usize>,
     // One-based dense indices only. Zero is a cold line. A hint never
     // records an object, occupancy bit, pointer or permission.
     hints: [u32; HINTS],
@@ -184,7 +185,7 @@ pub(super) struct Objects {
     // reservation volume justifies a page. Counters saturate at one page.
     warmup: [u8; MEDIUM_CLASSES],
     medium_pages: [u8; MEDIUM_CLASSES],
-    standalone: Map<usize, Storage>,
+    standalone: AddrTable<usize, Storage>,
     #[cfg(feature = "heap_census")]
     standalone_issues: indexmap::IndexMap<usize, Option<Issue>>,
     #[cfg(feature = "heap_census")]
@@ -510,6 +511,9 @@ impl Objects {
 
     #[inline]
     fn standalone_backing(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
+        if self.standalone.is_empty() {
+            return None;
+        }
         let storage = self.standalone.get(&address).or_else(|| {
             self.standalone
                 .get(&address.checked_sub(OBJECT_HEADER_SIZE)?)
@@ -616,8 +620,14 @@ impl Objects {
             let storage = self.standalone.remove(&address)?;
             #[cfg(feature = "heap_census")]
             self.standalone_issues.swap_remove(&address);
-            self.byte_ends
-                .remove(&(address + storage.layout.size() - 1));
+            if !self.byte_ends.is_empty()
+                // SAFETY: exact standalone owner, still held by storage.
+                && byte_offset(unsafe { storage.base.cast::<ObjectHeader>().as_ref() }.type_id)
+                    .is_some()
+            {
+                self.byte_ends
+                    .remove(&(address + storage.layout.size() - 1));
+            }
             let object = Object {
                 ptr: storage.base.cast(),
             };
