@@ -469,3 +469,155 @@ fn counterexample_does_not_cover_a_missing_tail_or_clear_a_group() {
     ));
     assert_eq!(audit.int_components_replayed, 0);
 }
+
+// One correct native proof can be paired with an incorrect occurrence.
+// Change a single physical span, keeping the approved hash, slot,
+// component ID, declaration and original proof bytes.
+#[test]
+fn mixed_review_checks_the_guard_span_before_requesting_a_worker() {
+    let file = FilePlan::prepare(SOURCE, Scope::WholeFile).unwrap();
+    let owner = Approved::whole(SOURCE, &pin(SOURCE, Scope::WholeFile)).unwrap();
+    let review = owner.prepare(&NAMES).unwrap();
+    let data = evidence(&review);
+    let mut sent = submitted(&review, &data);
+    let header = review.guard_header(2).unwrap();
+    let proof = data[2].strip_prefix(header).unwrap();
+    assert_eq!(
+        verum_proof::admission::replay(proof).outcome,
+        ReplayOutcome::Accepted
+    );
+    let before = review.replay(&sent, None).unwrap();
+    assert!(matches!(before.records[2].status, Status::NoWorker));
+    let member = |slot: usize| {
+        let span = &file.plans()[2].ensures[slot].conjuncts[0].formula.span;
+        format!(
+            "\"component_span\":{}",
+            serde_json::to_string(span).unwrap()
+        )
+    };
+    let moved = std::str::from_utf8(header)
+        .unwrap()
+        .replacen(&member(0), &member(1), 1);
+    assert_ne!(moved.as_bytes(), header);
+    let mut packet = List::from(moved.as_bytes());
+    packet.extend_from_slice(proof);
+    sent[2].evidence = Some(&packet);
+    let after = review.replay(&sent, None).unwrap();
+    assert!(matches!(
+        after.records[2].status,
+        Status::Refused(Failure::Packet)
+    ));
+    assert_eq!(after.int_clear, 10);
+    assert_eq!(after.guard_accepted, 0);
+}
+
+#[test]
+fn mixed_review_checks_guard_premises_even_under_the_original_header() {
+    let owner = Approved::whole(SOURCE, &pin(SOURCE, Scope::WholeFile)).unwrap();
+    let review = owner.prepare(&NAMES).unwrap();
+    let data = evidence(&review);
+    let original = FilePlan::prepare(SOURCE, Scope::WholeFile).unwrap();
+    let before = original.selections().nth(2).unwrap();
+    let expected = Obligation::from_selection(before, 0, 0).unwrap();
+    // The receiver checks a regular file's pin, then compares the exact
+    // statement locally. No child process is needed for these mismatches.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let hash = sha256(include_bytes!("../../Cargo.toml"));
+    let worker = Worker {
+        path: &fixture,
+        sha256: &hash,
+    };
+    let requires = "cur_fence >= 0 && req_fence >= 0";
+    for replacement in ["req_fence >= 0 && cur_fence >= 0", "cur_fence >= 0"] {
+        let padded = format!("{replacement:width$}", width = requires.len());
+        let source = SOURCE.replacen(requires, &padded, 1);
+        let changed = FilePlan::prepare(&source, Scope::WholeFile).unwrap();
+        let guard = changed.selections().nth(2).unwrap();
+        assert_eq!(before.plan().ensures[0].span, guard.plan().ensures[0].span);
+        assert_ne!(before.plan().input_domain, guard.plan().input_domain);
+        let other = Obligation::from_selection(guard, 0, 0).unwrap();
+        assert_ne!(expected.statement(), other.statement());
+        let proof = serde_json::to_vec(&other.produce().unwrap()).unwrap();
+        assert_eq!(
+            verum_proof::admission::replay(&proof).outcome,
+            ReplayOutcome::Accepted
+        );
+        let mut packet = List::from(review.guard_header(2).unwrap());
+        packet.extend_from_slice(&proof);
+        packet.push(b'\n');
+        let mut sent = submitted(&review, &data);
+        sent[2].evidence = Some(&packet);
+        sent[3].evidence = None;
+        sent[4].evidence = None;
+        let audit = review.replay(&sent, Some(worker)).unwrap();
+        let Status::Native { report, .. } = &audit.records[2].status else {
+            panic!("expected a local statement check");
+        };
+        assert_eq!(report.outcome, ReplayOutcome::Rejected);
+        assert_eq!(
+            report.diagnostic.as_ref().unwrap().code,
+            "projection_mismatch"
+        );
+        assert!(report.worker.is_none());
+        assert_eq!((audit.int_clear, audit.guard_accepted), (10, 0));
+    }
+}
+
+#[test]
+fn mixed_review_checks_the_final_domain_rows_even_with_the_same_model() {
+    use verum_proof::difference::Conclusion::Sat;
+    let owner = Approved::whole(SOURCE, &pin(SOURCE, Scope::WholeFile)).unwrap();
+    let review = owner.prepare(&NAMES).unwrap();
+    let data = evidence(&review);
+    let lines: List<_> = data[6].split_inclusive(|&b| b == b'\n').collect();
+    assert_eq!(lines.len(), 4);
+    let file = FilePlan::prepare(SOURCE, Scope::WholeFile).unwrap();
+    let release = Complete::from_selection(file.selections().nth(4).unwrap()).unwrap();
+    let key = release.selectors().last().unwrap();
+    release
+        .with_request(key, Domain, |request| {
+            // The last Domain has just the lower and upper bounds. Keep the
+            // original manifest and SAT model, including the unused result slot.
+            let original = lines[2].strip_suffix(b"\n").unwrap();
+            assert_eq!(wire::replay(request, original), Ok(Sat));
+            let [lower, upper] = request.rows else {
+                panic!("expected two bounds")
+            };
+            let rows = [*upper, *lower];
+            for changed in [&rows[..], &rows[..1], &rows[1..]] {
+                let other = Request {
+                    rows: changed,
+                    ..request
+                };
+                let mut fresh = List::new();
+                packet(&mut fresh, other, &[Model(&[42, -1])]);
+                let bytes = fresh.strip_suffix(b"\n").unwrap();
+                assert_eq!(wire::replay(other, bytes), Ok(Sat));
+                assert_eq!(
+                    wire::replay(request, bytes),
+                    Err(wire::Error::WrongInputOrEncoding)
+                );
+                let mut altered = List::new();
+                for row in [lines[0], lines[1], fresh.as_slice(), lines[3]] {
+                    altered.extend_from_slice(row);
+                }
+                let mut sent = submitted(&review, &data);
+                sent[6].evidence = Some(&altered);
+                let audit = review.replay(&sent, None).unwrap();
+                assert!(matches!(
+                    audit.records[6].status,
+                    Status::Refused(Failure::Packet)
+                ));
+                // A refusal on the last leaf withholds credit from the entire stream.
+                assert_eq!(
+                    (
+                        audit.expected_components,
+                        audit.int_components_replayed,
+                        audit.int_clear
+                    ),
+                    (13, 8, 8)
+                );
+            }
+        })
+        .unwrap();
+}
