@@ -1,6 +1,6 @@
 //! Wave 15 verification suite (T6607):
 //! - Deopt-aware dead-store elision (`StoreElisionPlan`) + dirty-slot eviction
-//!   spilling + cold-deopt dead-Int zeroing,
+//!   spilling + preservation of verified deopt values,
 //! - Basic-block value numbering & CSE (`Add`/`Sub`/`Mul`, `GetE`, `GetF`),
 //! - Redundant bounds-check elimination + fixed-length immediate bounds checks,
 //! - Compact 2-insn AArch64 `UBFX #51,#12` & x86_64 shift-based Float NaN check,

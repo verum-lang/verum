@@ -116,3 +116,245 @@ fn direct_entry_respects_live_poll_limits_before_an_uncached_call() {
     state.global_instruction_count -= 1;
     assert!(!cache.skip_direct_entry(&state, ENTRY));
 }
+
+mod implicit_exits {
+    use super::*;
+    use crate::{
+        instruction::BinaryIntOp,
+        module::ParamDescriptor,
+        types::{CbgrTier, Mutability},
+    };
+    use backend::{
+        compute_branch_pred_counts, compute_region_liveness, compute_store_elision_plan,
+    };
+
+    const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+
+    fn image(first: TypeRef, code: &[I]) -> VbcModule {
+        let mut m = VbcModule::new("implicit_exits".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("checked_overwrite"));
+        f.id = ENTRY;
+        f.return_type = INT;
+        f.register_count = 5;
+        for type_ref in [first, INT] {
+            f.params.push(ParamDescriptor {
+                type_ref,
+                ..Default::default()
+            });
+        }
+        f.bytecode_length = encode_instructions_with_fixup(code, &mut m.bytecode) as u32;
+        m.add_function(f);
+        m.header.function_table_count = 1;
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        m
+    }
+
+    #[test]
+    fn division_fault_observes_the_previous_definition_and_unrelated_scalars() {
+        for op in [BinaryIntOp::Div, BinaryIntOp::Mod] {
+            for replace in [false, true] {
+                let m = image(
+                    INT,
+                    &[
+                        I::LoadI {
+                            dst: Reg(2),
+                            value: 91,
+                        },
+                        I::LoadF {
+                            dst: Reg(3),
+                            value: -0.0,
+                        },
+                        I::LoadTrue { dst: Reg(4) },
+                        if replace {
+                            I::LoadI {
+                                dst: Reg(2),
+                                value: 92,
+                            }
+                        } else {
+                            I::Nop
+                        },
+                        I::Nop,
+                        I::BinaryI {
+                            op,
+                            dst: Reg(2),
+                            a: Reg(0),
+                            b: Reg(1),
+                        },
+                        I::Ret { value: Reg(2) },
+                    ],
+                );
+                let region = verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).unwrap();
+                let live = compute_region_liveness(&region);
+                let plan = compute_store_elision_plan(
+                    &region,
+                    &compute_branch_pred_counts(&region),
+                    &live,
+                );
+                if host_supports_native_jit() {
+                    let code = CompiledScalarRegion::compile(
+                        JitPolicy::AllowNative,
+                        &m,
+                        ENTRY,
+                        &m.typed_facts,
+                    )
+                    .unwrap();
+                    let NativeExit::DivisionByZero { vbc_pc, regs } =
+                        code.execute(&[50, 0], 100).unwrap()
+                    else {
+                        panic!("expected a zero divisor exit");
+                    };
+                    assert_eq!(vbc_pc, region.instructions[5].pc);
+                    assert_eq!(
+                        regs.as_slice(),
+                        &[50, 0, if replace { 92 } else { 91 }, i64::MIN, 1]
+                    );
+                    assert_eq!(
+                        code.execute(&[50, 7], 100).unwrap(),
+                        NativeExit::Returned {
+                            value: if op == BinaryIntOp::Div { 7 } else { 1 },
+                            remaining_fuel: 100,
+                        }
+                    );
+                }
+                assert_eq!(plan.needs_mem_store[0], !replace);
+                assert!(plan.needs_mem_store[1] && plan.needs_mem_store[2]);
+                if replace {
+                    assert!(plan.needs_mem_store[3]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn element_guard_preserves_the_old_float_before_an_integer_load() {
+        let list = TypeRef::Reference {
+            inner: Box::new(TypeRef::Instantiated {
+                base: TypeId::LIST,
+                args: vec![INT],
+            }),
+            mutability: Mutability::Immutable,
+            tier: CbgrTier::Tier0,
+        };
+        let m = image(
+            list,
+            &[
+                I::LoadF {
+                    dst: Reg(2),
+                    value: -1.25,
+                },
+                I::Nop,
+                I::GetE {
+                    dst: Reg(2),
+                    arr: Reg(0),
+                    idx: Reg(1),
+                },
+                I::Ret { value: Reg(2) },
+            ],
+        );
+        let region = verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).unwrap();
+        let guard = &region.instructions[2];
+        assert_eq!(guard.in_slot_kinds[2], ScalarSlotKind::Float);
+        if host_supports_native_jit() {
+            let code =
+                CompiledScalarRegion::compile(JitPolicy::AllowNative, &m, ENTRY, &m.typed_facts)
+                    .unwrap();
+            let mut element = Value::from_i64(42).bits();
+            let views = [JitArrayView {
+                data: &mut element,
+                len: 1,
+            }];
+            let NativeExit::DeoptToTier0 {
+                vbc_pc,
+                regs,
+                remaining_fuel,
+            } = code.execute_with_views(&[0, 1], &views, 100).unwrap()
+            else {
+                panic!("expected bounds failure");
+            };
+            assert_eq!(vbc_pc, guard.pc);
+            assert_eq!(remaining_fuel, 100);
+            assert_eq!(regs[2], (-1.25f64).to_bits() as i64);
+            assert_eq!(
+                code.execute_with_views(&[0, 0], &views, 100).unwrap(),
+                NativeExit::Returned {
+                    value: 42,
+                    remaining_fuel: 100,
+                }
+            );
+        }
+        assert!(compute_region_liveness(&region).is_live_in(2, 2));
+    }
+
+    #[test]
+    fn fuel_exit_observes_the_target_before_its_first_overwrite() {
+        let m = image(
+            INT,
+            &[
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 91,
+                },
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 92,
+                },
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(0),
+                    src: Reg(0),
+                },
+                I::JmpCmp {
+                    op: CompareOp::Lt,
+                    a: Reg(0),
+                    b: Reg(1),
+                    offset: -2,
+                },
+                I::Ret { value: Reg(0) },
+            ],
+        );
+        let region = verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).unwrap();
+        assert_eq!(
+            region.instructions[3].branch_target,
+            Some((1, region.instructions[1].pc, true))
+        );
+        if host_supports_native_jit() {
+            let code =
+                CompiledScalarRegion::compile(JitPolicy::AllowNative, &m, ENTRY, &m.typed_facts)
+                    .unwrap();
+            let NativeExit::FuelExhausted { vbc_pc, regs } = code.execute(&[0, 3], 0).unwrap()
+            else {
+                panic!("expected a fuel exit on the first taken backedge");
+            };
+            assert_eq!(vbc_pc, region.instructions[1].pc);
+            assert_eq!(&regs.as_slice()[..3], &[1, 3, 92]);
+        }
+        assert!(compute_region_liveness(&region).is_live_in(1, 2));
+    }
+
+    #[test]
+    fn loop_local_written_only_after_entry_is_not_an_input_to_its_own_header() {
+        let m = image(
+            INT,
+            &[
+                I::Nop,
+                I::LoadI { dst: Reg(2), value: 92 },
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(0),
+                    src: Reg(0),
+                },
+                I::JmpCmp {
+                    op: CompareOp::Lt,
+                    a: Reg(0),
+                    b: Reg(1),
+                    offset: -2,
+                },
+                I::Ret { value: Reg(2) },
+            ],
+        );
+        let region = verify::verify_scalar_region(&m, ENTRY, &m.typed_facts).unwrap();
+        assert_eq!(region.instructions[1].in_slot_kinds[2], ScalarSlotKind::Dead);
+        assert_eq!(region.instructions[4].in_slot_kinds[2], ScalarSlotKind::Int);
+        assert!(!compute_region_liveness(&region).is_live_in(1, 2));
+    }
+}

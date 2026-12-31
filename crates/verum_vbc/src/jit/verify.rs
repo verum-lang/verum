@@ -174,6 +174,29 @@ pub struct VerifiedInstruction {
     pub in_slot_kinds: List<ScalarSlotKind>,
 }
 
+impl VerifiedInstruction {
+    /// Guards hand Tier 0 the state before committing the instruction. A fuel
+    /// stop retires the branch and resumes before the target instruction.
+    pub(super) fn deopt_resume_index(&self, idx: usize) -> Option<usize> {
+        if self.deopt_to_tier0
+            || self.native_callee.is_some_and(|callee| callee.fast_entry_ptr.is_none())
+            || match self.instr {
+                Instruction::GetE { .. }
+                | Instruction::SetE { .. }
+                | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
+                Instruction::GetF { .. } => {
+                    !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
+                }
+                Instruction::SetF { .. } => self.resolved_field_kind != Some(ScalarSlotKind::Bool),
+                _ => false,
+            }
+        {
+            return Some(idx);
+        }
+        self.branch_target.and_then(|(target, _, backedge)| backedge.then_some(target))
+    }
+}
+
 /// Statically verified scalar representation of a VBC register slot inside a
 /// [`VerifiedScalarRegion`], enabling exact deopt-to-Tier-0 `Value` marshaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2033,7 +2056,12 @@ pub(super) fn verify_resolved_region(
             } else {
                 let mut changed = false;
                 for r in 0..n_regs {
-                    let joined = ScalarSlotKind::join(states[succ][r], out[r]);
+                    // Both predecessors are reachable. An unassigned slot on
+                    // either edge cannot be restored as a scalar at the join.
+                    // A loop temporary first written in the body is not an
+                    // initialized input of its own header.
+                    let prior = states[succ][r];
+                    let joined = if prior == out[r] { prior } else { ScalarSlotKind::Dead };
                     if joined != states[succ][r] {
                         states[succ][r] = joined;
                         changed = true;
@@ -4847,21 +4875,7 @@ fn verify_loop_regions(
             if !visited[idx] {
                 continue;
             }
-            let resume = if item.deopt_to_tier0
-                || item.native_callee.is_some()
-                || matches!(
-                    item.instr,
-                    Instruction::GetE { .. }
-                        | Instruction::SetE { .. }
-                        | Instruction::GetF { .. }
-                        | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. }
-                )
-            {
-                idx
-            } else if let Some((target, _, true)) = item.branch_target {
-                // Fuel is checked at the branch and resumes at its target.
-                target
-            } else {
+            let Some(resume) = item.deopt_resume_index(idx) else {
                 continue;
             };
             let full_resume_idx = if resume < body_len {

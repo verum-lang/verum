@@ -498,6 +498,17 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
     defs.resize(n * words, 0u64);
     for (i, item) in region.instructions.iter().enumerate() {
         let base = i * words;
+        // A failing guard observes the incoming destination as well as every
+        // other scalar the verifier requires Tier 0 to restore. Seed uses at
+        // the resume PC so ordinary def/use propagation still kills values
+        // overwritten earlier, including across branches and register reuse.
+        if !item.deopt_to_tier0 && let Some(resume) = item.deopt_resume_index(i) {
+            for (r, kind) in region.instructions[resume].in_slot_kinds.iter().enumerate() {
+                if kind.is_live_value() {
+                    uses[resume * words + r / 64] |= 1u64 << (r & 63);
+                }
+            }
+        }
         instr_uses_defs(
             item,
             reg_count,
@@ -1144,33 +1155,21 @@ pub(crate) fn compute_loop_reg_plan(
 /// Returns `true` when `item` can deoptimize, exit, or clear the basic-block
 /// register cache (helper call / native call / `CvtFI` / `CvtToI(Float)`).
 #[inline]
-fn instr_is_deopt_or_cache_barrier(item: &VerifiedInstruction) -> bool {
-    if item.deopt_to_tier0 {
+fn instr_is_deopt_or_cache_barrier(item: &VerifiedInstruction, idx: usize) -> bool {
+    if item.deopt_resume_index(idx).is_some() {
         return true;
     }
     match &item.instr {
-        Instruction::GetE { .. }
-        | Instruction::SetE { .. }
-        | Instruction::SetF { .. }
-        | Instruction::CvtFI { .. } => true,
-        Instruction::GetF { .. } => {
-            !matches!(item.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
-        }
+        Instruction::CvtFI { .. } => true,
         Instruction::CvtToI { src, .. } => {
             item.in_slot_kinds.get(usize::from(src.0)).copied() == Some(ScalarSlotKind::Float)
         }
-        Instruction::BinaryI {
-            op: BinaryIntOp::Div | BinaryIntOp::Mod,
-            ..
-        } => true,
         Instruction::Call { .. } => item.native_callee.is_some(),
         Instruction::MathExtended { sub_op, operands } => !matches!(
             decode_pure_unary_math_f64(*sub_op, operands),
             Some((MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64, _, _))
         ),
-        _ => item
-            .branch_target
-            .is_some_and(|(_, _, is_backedge)| is_backedge),
+        _ => false,
     }
 }
 
@@ -1244,10 +1243,7 @@ impl StoreElisionPlan {
                 return false;
             }
             let item = &region.instructions[j];
-            if item.deopt_to_tier0 {
-                return true;
-            }
-            if instr_is_deopt_or_cache_barrier(item) {
+            if instr_is_deopt_or_cache_barrier(item, j) {
                 return true;
             }
             match &item.instr {

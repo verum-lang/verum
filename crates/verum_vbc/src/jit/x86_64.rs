@@ -819,7 +819,6 @@ struct X86RegCache {
     promoted_gpr: Option<(u16, u8)>,
     promoted_fps: [(u16, u8); 6],
     promoted_fps_len: usize,
-    store_elided_mask: [u64; 4],
 }
 
 impl X86RegCache {
@@ -854,23 +853,7 @@ impl X86RegCache {
             promoted_gpr: None,
             promoted_fps: [(0, 0); 6],
             promoted_fps_len: 0,
-            store_elided_mask: [0; 4],
         }
-    }
-
-    #[inline]
-    fn record_store_elided(&mut self, vbc_reg: u16) {
-        let idx = usize::from(vbc_reg) / 64;
-        if idx < self.store_elided_mask.len() {
-            self.store_elided_mask[idx] |= 1u64 << (usize::from(vbc_reg) & 63);
-        }
-    }
-
-    #[inline]
-    fn was_store_elided(&self, vbc_reg: u16) -> bool {
-        let idx = usize::from(vbc_reg) / 64;
-        idx < self.store_elided_mask.len()
-            && (self.store_elided_mask[idx] & (1u64 << (usize::from(vbc_reg) & 63))) != 0
     }
 
     fn push_promoted_fp(&mut self, vbc_reg: u16, hw: u8) {
@@ -1176,9 +1159,7 @@ impl X86RegCache {
                     marked = true;
                 }
             }
-            if marked {
-                self.record_store_elided(dst);
-            } else {
+            if !marked {
                 asm.emit_store_i64(regs_base, i32::from(dst) * 8, hw);
             }
         }
@@ -1215,9 +1196,7 @@ impl X86RegCache {
                     marked = true;
                 }
             }
-            if marked {
-                self.record_store_elided(dst);
-            } else {
+            if !marked {
                 asm.emit_movsd_store(regs_base, i32::from(dst) * 8, xmm);
             }
         }
@@ -1254,9 +1233,7 @@ impl X86RegCache {
                     marked = true;
                 }
             }
-            if marked {
-                self.record_store_elided(dst);
-            } else {
+            if !marked {
                 asm.emit_store_i64(regs_base, i32::from(dst) * 8, gpr);
             }
         }
@@ -1267,7 +1244,6 @@ impl X86RegCache {
         if let Some(c) = self.known_const.get_mut(usize::from(dst)) {
             *c = Some(val);
         }
-        self.record_store_elided(dst);
     }
 
     fn clear(&mut self) {
@@ -3720,7 +3696,6 @@ pub fn emit_region_for_abi(
                     .is_some_and(|(bi, _)| is_fused_cmp_dst_dead(region, &liveness, bi, dst.0));
                 if dst_dead {
                     cache.invalidate(dst.0);
-                    cache.record_store_elided(dst.0);
                 } else {
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                     // SETcc, MOVZX, MOV store, and metered LEA all preserve RFLAGS.
@@ -3867,7 +3842,6 @@ pub fn emit_region_for_abi(
                         });
                         if dst_dead {
                             cache.invalidate(dst.0);
-                            cache.record_store_elided(dst.0);
                         } else {
                             let rd =
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
@@ -4674,23 +4648,10 @@ pub fn emit_region_for_abi(
         let stub_pos = asm.pos();
         asm.patch_rel32(stub.patch_off, stub_pos);
         let sidx = *region.pc_to_index.get(&stub.vbc_pc).expect("verified exit PC");
-        // Zero dead store-elided `Int` slots in cold deopt stubs so Tier-0
-        // `restore_scalar` never observes stale Float/wide bits in dead regs.
-        let slot_kinds = &region.instructions[sidx].in_slot_kinds;
-        let mut zeroed_any = false;
-        for r in 0..region.register_count {
-            if cache.was_store_elided(r)
-                && !cache.is_promoted_gpr(r)
-                && !liveness.is_live_in(sidx, r)
-                && slot_kinds.get(usize::from(r)).copied() == Some(ScalarSlotKind::Int)
-            {
-                if !zeroed_any {
-                    asm.emit_mov_i64(R10, 0);
-                    zeroed_any = true;
-                }
-                asm.emit_store_i64(RBX, i32::from(r) * 8, R10);
-            }
-        }
+        // The common liveness pass must preserve every scalar restored at this PC.
+        debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(
+            |(r, kind)| !kind.is_live_value() || liveness.is_live_in(sidx, r as u16)
+        ));
         if track_fuel {
             asm.emit_load_i64(R11, RBP, fuel_slot);
             asm.emit_store_i64(R11, 0, R13);
