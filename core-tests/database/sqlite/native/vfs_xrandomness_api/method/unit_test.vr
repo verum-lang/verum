@@ -1,0 +1,56 @@
+// =============================================================================
+// database/sqlite/native/vfs_xrandomness_api/method/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_xrandomness_api, method
+
+mount core.database.sqlite.native.vfs_xrandomness_api.method.{
+    RandomnessSource, SrcDevUrandom, SrcGetrandom, SrcArc4Random,
+    SrcCryptGenRandom, SrcRdrand, SrcMockSeed,
+    source_name, well_known_source_count, quality_for, quality_name,
+    is_production_acceptable, RandomnessOutcome, OkBytes, ErrShortRead,
+    ErrUnavailable, outcome_name, is_ok, bytes_actually_filled,
+    is_valid_request_size,
+};
+
+@test
+fn test_vfs_xrandomness_sources_quality_and_outcomes() {
+    assert_eq(well_known_source_count(), 6);
+    assert_eq(source_name(&SrcDevUrandom), "/dev/urandom");
+    assert_eq(source_name(&SrcGetrandom), "getrandom");
+    assert_eq(source_name(&SrcArc4Random), "arc4random");
+    assert_eq(source_name(&SrcCryptGenRandom), "CryptGenRandom");
+    assert_eq(source_name(&SrcRdrand), "rdrand");
+    assert_eq(source_name(&SrcMockSeed), "mock");
+
+    let q_hi = quality_for(&SrcArc4Random);
+    let q_med = quality_for(&SrcDevUrandom);
+    let q_lo = quality_for(&SrcRdrand);
+    let q_mock = quality_for(&SrcMockSeed);
+    assert_eq(quality_name(&q_hi), "high");
+    assert_eq(quality_name(&q_med), "medium");
+    assert_eq(quality_name(&q_lo), "low");
+    assert_eq(quality_name(&q_mock), "mock_only");
+
+    assert(is_production_acceptable(&q_hi));
+    assert(is_production_acceptable(&q_med));
+    assert(!is_production_acceptable(&q_lo));
+    assert(!is_production_acceptable(&q_mock));
+
+    let ok = OkBytes(32);
+    let sr = ErrShortRead(16);
+    assert_eq(outcome_name(&ok), "ok");
+    assert(is_ok(&ok));
+    assert_eq(bytes_actually_filled(&ok), 32);
+    assert_eq(outcome_name(&sr), "short_read");
+    assert(!is_ok(&sr));
+    assert_eq(bytes_actually_filled(&sr), 16);
+    assert_eq(bytes_actually_filled(&ErrUnavailable), 0);
+
+    assert(is_valid_request_size(1));
+    assert(is_valid_request_size(256));
+    assert(!is_valid_request_size(0));
+    assert(!is_valid_request_size(257));
+}

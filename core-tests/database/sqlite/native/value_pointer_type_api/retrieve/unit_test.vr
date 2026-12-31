@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/value_pointer_type_api/retrieve/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_pointer_type_api, retrieve
+
+mount core.database.sqlite.native.value_pointer_type_api.retrieve.{
+    StoredKind, SkNoPointer, SkPointer, stored_name, retrieve, outcome_name,
+    returned_non_null, tag_carray, tag_pointer_passthrough, tag_jsonb,
+    is_valid_tag,
+};
+
+@test
+fn test_value_pointer_type_tag_matching() {
+    assert_eq(tag_carray(), "carray");
+    assert_eq(tag_pointer_passthrough(), "carray");
+    assert_eq(tag_jsonb(), "jsonb");
+    assert(is_valid_tag("carray".clone()));
+    assert(!is_valid_tag("".clone()));
+
+    let p = SkPointer("carray".clone());
+    assert_eq(stored_name(&SkNoPointer), "no_pointer");
+    assert_eq(stored_name(&p), "pointer");
+
+    let o_ok = retrieve(&p, "carray".clone());
+    let o_diff = retrieve(&p, "jsonb".clone());
+    let o_none = retrieve(&SkNoPointer, "carray".clone());
+
+    assert_eq(outcome_name(&o_ok), "ok_match");
+    assert(returned_non_null(&o_ok));
+    assert_eq(outcome_name(&o_diff), "ok_null_different_tag");
+    assert(!returned_non_null(&o_diff));
+    assert_eq(outcome_name(&o_none), "ok_null_no_pointer");
+    assert(!returned_non_null(&o_none));
+}

@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/xshm_barrier_doc/memory_order/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, xshm_barrier_doc, memory_order
+
+mount core.database.sqlite.native.xshm_barrier_doc.memory_order.{
+    XshmMemoryOrder, MoRelaxed, MoAcquire, MoRelease, MoAcqRel, MoSeqCst,
+    order_name, xshmbarrier_required_order, is_strong_enough_for_xshmbarrier,
+    provides_acquire, provides_release, double_check_pattern_safe,
+    known_orders_count,
+};
+
+@test
+fn test_xshm_barrier_memory_orders_and_fencing() {
+    assert_eq(known_orders_count(), 5);
+    assert_eq(order_name(&MoRelaxed), "relaxed");
+    assert_eq(order_name(&MoAcquire), "acquire");
+    assert_eq(order_name(&MoRelease), "release");
+    assert_eq(order_name(&MoAcqRel), "acq_rel");
+    assert_eq(order_name(&MoSeqCst), "seq_cst");
+
+    let req = xshmbarrier_required_order();
+    assert_eq(order_name(&req), "seq_cst");
+    assert(is_strong_enough_for_xshmbarrier(&MoSeqCst));
+    assert(!is_strong_enough_for_xshmbarrier(&MoAcqRel));
+
+    assert(!provides_acquire(&MoRelaxed));
+    assert(provides_acquire(&MoAcquire));
+    assert(!provides_acquire(&MoRelease));
+    assert(provides_acquire(&MoAcqRel));
+    assert(provides_acquire(&MoSeqCst));
+
+    assert(!provides_release(&MoAcquire));
+    assert(provides_release(&MoRelease));
+    assert(provides_release(&MoAcqRel));
+    assert(provides_release(&MoSeqCst));
+
+    assert(double_check_pattern_safe(&MoSeqCst, &MoSeqCst));
+    assert(!double_check_pattern_safe(&MoAcquire, &MoRelease));
+}

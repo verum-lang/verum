@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/zeroblob_fill_api/region/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, zeroblob_fill_api, region
+
+mount core.database.sqlite.native.zeroblob_fill_api.region.{
+    new, max_size, is_valid_size, materialise, is_fully_materialised,
+    read_byte_at, byte_length, remaining_to_materialise,
+};
+
+@test
+fn test_zeroblob_region_materialisation_and_reads() {
+    assert_eq(max_size(), 0x7FFFFFFF_i64);
+    assert(is_valid_size(0_i64));
+    assert(is_valid_size(max_size()));
+    assert(!is_valid_size(-1_i64));
+    assert(!is_valid_size(max_size() + 1_i64));
+
+    let r0 = new(1024_i64);
+    assert_eq(byte_length(&r0), 1024_i64);
+    assert_eq(remaining_to_materialise(&r0), 1024_i64);
+    assert(!is_fully_materialised(&r0));
+
+    assert_eq(read_byte_at(&r0, 0_i64), 0);
+    assert_eq(read_byte_at(&r0, 1023_i64), 0);
+    assert_eq(read_byte_at(&r0, -1_i64), -1);
+    assert_eq(read_byte_at(&r0, 1024_i64), -1);
+
+    let r1 = materialise(r0, 400_i64);
+    assert_eq(remaining_to_materialise(&r1), 624_i64);
+    assert(!is_fully_materialised(&r1));
+
+    let r2 = materialise(r1, 900_i64);
+    assert(is_fully_materialised(&r2));
+    assert_eq(remaining_to_materialise(&r2), 0_i64);
+}

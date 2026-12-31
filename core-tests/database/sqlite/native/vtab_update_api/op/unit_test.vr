@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/vtab_update_api/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_update_api, op
+
+mount core.database.sqlite.native.vtab_update_api.op.{
+    op_name, is_insert, is_delete, is_update, changes_rowid, classify,
+    value_column_offset,
+};
+
+@test
+fn test_vtab_update_op_classification() {
+    assert_eq(value_column_offset(), 2);
+
+    let d = classify(true, false, false);
+    assert_eq(op_name(&d), "DELETE");
+    assert(is_delete(&d));
+    assert(!is_insert(&d));
+    assert(!is_update(&d));
+
+    let ins = classify(false, true, false);
+    assert_eq(op_name(&ins), "INSERT");
+    assert(is_insert(&ins));
+    assert(!changes_rowid(&ins));
+
+    let upd = classify(false, false, true);
+    assert_eq(op_name(&upd), "UPDATE");
+    assert(is_update(&upd));
+    assert(!changes_rowid(&upd));
+
+    let upd_mv = classify(false, false, false);
+    assert_eq(op_name(&upd_mv), "UPDATE_ROWID");
+    assert(is_update(&upd_mv));
+    assert(changes_rowid(&upd_mv));
+}

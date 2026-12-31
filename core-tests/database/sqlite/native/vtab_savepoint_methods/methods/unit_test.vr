@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/vtab_savepoint_methods/methods/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_savepoint_methods, methods
+
+mount core.database.sqlite.native.vtab_savepoint_methods.methods.{
+    VtabSavepointMethod, MSavepoint, MRelease, MRollbackTo,
+    method_name, well_known_count, writes_state, is_optional,
+    VtabSavepointOutcome, OOk, OErrUnsupported, OErrCorrupt, OErrIo,
+    outcome_name, is_ok, classify_failure, StackOp, SoPush, SoPopThrough,
+    SoRestoreTo, op_for,
+};
+
+@test
+fn test_vtab_savepoint_methods_outcomes_and_stack_ops() {
+    assert_eq(well_known_count(), 3);
+    assert_eq(method_name(&MSavepoint), "xSavepoint");
+    assert_eq(method_name(&MRelease), "xRelease");
+    assert_eq(method_name(&MRollbackTo), "xRollbackTo");
+
+    assert(writes_state(&MSavepoint));
+    assert(writes_state(&MRollbackTo));
+    assert(!writes_state(&MRelease));
+    assert(is_optional(&MSavepoint));
+
+    assert(is_ok(&OOk));
+    assert(!is_ok(&OErrCorrupt));
+    assert_eq(outcome_name(&OOk), "ok");
+    assert_eq(outcome_name(&OErrUnsupported), "err_unsupported");
+    assert_eq(outcome_name(&OErrCorrupt), "err_corrupt");
+    assert_eq(outcome_name(&OErrIo), "err_io");
+    assert_eq(classify_failure(&OOk), "none");
+    assert_eq(classify_failure(&OErrUnsupported), "user");
+    assert_eq(classify_failure(&OErrCorrupt), "data");
+    assert_eq(classify_failure(&OErrIo), "transient");
+
+    assert(op_for(&MSavepoint, 1) is SoPush(1));
+    assert(op_for(&MRelease, 2) is SoPopThrough(2));
+    assert(op_for(&MRollbackTo, 1) is SoRestoreTo(1));
+}

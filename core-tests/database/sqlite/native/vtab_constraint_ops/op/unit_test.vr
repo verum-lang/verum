@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/vtab_constraint_ops/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_constraint_ops, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.vtab_constraint_ops.op.{
+    ConstraintOp, CoEq, CoGt, CoLt, CoMatch, CoLike, CoIsNull, CoIs,
+    CoLimit, CoOffset, CoFunction, op_code, from_code, op_name,
+    is_equality, is_ordering, is_null_test, is_string_pattern,
+    is_limit_offset, well_known_count,
+};
+
+@test
+fn test_vtab_constraint_ops_codes_and_predicates() {
+    assert_eq(well_known_count(), 16);
+    assert_eq(op_code(&CoEq), 2);
+    assert_eq(op_code(&CoLimit), 73);
+    assert_eq(op_code(&CoOffset), 74);
+    assert_eq(op_code(&CoFunction(155)), 155);
+
+    assert_eq(op_name(&CoEq), "=");
+    assert_eq(op_name(&CoLike), "LIKE");
+    assert_eq(op_name(&CoIsNull), "IS NULL");
+    assert_eq(op_name(&CoFunction(155)), "FUNCTION");
+
+    assert(is_equality(&CoEq));
+    assert(is_equality(&CoIs));
+    assert(!is_equality(&CoGt));
+    assert(is_ordering(&CoGt));
+    assert(is_ordering(&CoLt));
+    assert(is_null_test(&CoIsNull));
+    assert(is_string_pattern(&CoMatch));
+    assert(is_string_pattern(&CoLike));
+    assert(is_limit_offset(&CoLimit));
+    assert(is_limit_offset(&CoOffset));
+
+    match from_code(66) {
+        Maybe.Some(op) => assert_eq(op_name(&op), "GLOB"),
+        Maybe.None => assert(false),
+    }
+    match from_code(150) {
+        Maybe.Some(op) => assert_eq(op_code(&op), 150),
+        Maybe.None => assert(false),
+    }
+    assert(from_code(99) is Maybe.None);
+}

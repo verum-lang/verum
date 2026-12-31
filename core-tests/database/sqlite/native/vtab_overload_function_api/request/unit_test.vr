@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/vtab_overload_function_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_overload_function_api, request
+
+mount core.database.sqlite.native.vtab_overload_function_api.request.{
+    new, is_variadic, outcome_name, is_success, is_retryable, classify,
+};
+
+@test
+fn test_vtab_overload_function_requests_and_classification() {
+    let r_fixed = new("matchinfo".clone(), 2, "fts4".clone());
+    let r_var = new("snippet".clone(), -1, "fts5".clone());
+    assert(!is_variadic(&r_fixed));
+    assert(is_variadic(&r_var));
+
+    let o_ok = classify(true, false, true);
+    let o_nat = classify(true, true, true);
+    let o_oom = classify(true, false, false);
+    let o_unsup = classify(false, false, true);
+
+    assert_eq(outcome_name(&o_ok), "installed");
+    assert(is_success(&o_ok));
+    assert(!is_retryable(&o_ok));
+
+    assert_eq(outcome_name(&o_nat), "already_native");
+    assert(!is_success(&o_nat));
+
+    assert_eq(outcome_name(&o_oom), "out_of_memory");
+    assert(is_retryable(&o_oom));
+
+    assert_eq(outcome_name(&o_unsup), "not_supported");
+    assert(!is_retryable(&o_unsup));
+}

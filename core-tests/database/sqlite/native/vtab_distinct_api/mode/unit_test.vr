@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/vtab_distinct_api/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_distinct_api, mode
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.vtab_distinct_api.mode.{
+    DistinctMode, DmNone, DmOrderByOnly, DmGroupBy, DmAggressiveSkip,
+    code, from_code, mode_name, permits_skip, permits_class_skip,
+    stricter_than,
+};
+
+@test
+fn test_vtab_distinct_modes_and_skip_permissions() {
+    assert_eq(code(&DmNone), 0);
+    assert_eq(code(&DmOrderByOnly), 1);
+    assert_eq(code(&DmGroupBy), 2);
+    assert_eq(code(&DmAggressiveSkip), 3);
+
+    assert_eq(mode_name(&DmNone), "NONE");
+    assert_eq(mode_name(&DmOrderByOnly), "ORDER_BY");
+    assert_eq(mode_name(&DmGroupBy), "GROUP_BY");
+    assert_eq(mode_name(&DmAggressiveSkip), "AGGRESSIVE");
+
+    assert(!permits_skip(&DmNone));
+    assert(permits_skip(&DmOrderByOnly));
+    assert(permits_skip(&DmGroupBy));
+    assert(!permits_class_skip(&DmOrderByOnly));
+    assert(permits_class_skip(&DmGroupBy));
+    assert(permits_class_skip(&DmAggressiveSkip));
+    assert(stricter_than(&DmAggressiveSkip, &DmGroupBy));
+    assert(!stricter_than(&DmNone, &DmOrderByOnly));
+
+    let mut c = 0;
+    while c < 4 {
+        match from_code(c) {
+            Maybe.Some(m) => assert_eq(code(&m), c),
+            Maybe.None => assert(false),
+        }
+        c = c + 1;
+    }
+    assert(from_code(4) is Maybe.None);
+}

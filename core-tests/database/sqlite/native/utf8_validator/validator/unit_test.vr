@@ -1,0 +1,53 @@
+// =============================================================================
+// database/sqlite/native/utf8_validator/validator/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, utf8_validator, validator
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.utf8_validator.validator.{
+    classify_lead, sequence_length, is_continuation_byte, is_surrogate,
+    max_codepoint, is_overlong, validate, is_valid, codepoint_count,
+};
+
+@test
+fn test_utf8_validator_multibyte_overlong_and_surrogates() {
+    assert_eq(max_codepoint(), 0x10FFFF);
+    assert_eq(sequence_length(&classify_lead(0x41 as u8)), 1);
+    assert_eq(sequence_length(&classify_lead(0xC3 as u8)), 2);
+    assert_eq(sequence_length(&classify_lead(0xE2 as u8)), 3);
+    assert_eq(sequence_length(&classify_lead(0xF0 as u8)), 4);
+    assert_eq(sequence_length(&classify_lead(0x80 as u8)), 0);
+    assert_eq(sequence_length(&classify_lead(0xFE as u8)), 0);
+
+    assert(is_continuation_byte(0xBF as u8));
+    assert(!is_continuation_byte(0x41 as u8));
+    assert(is_surrogate(0xD800));
+    assert(!is_surrogate(0x0041));
+    assert(is_overlong(0x2F, 2));
+    assert(!is_overlong(0x80, 2));
+
+    // Valid: 'A' (1B) + 'é' (C3 A9, 2B) + '€' (E2 82 AC, 3B) + U+1F600 (F0 9F 98 80, 4B)
+    let mut ok: List<u8> = List.new();
+    ok.push(0x41 as u8);
+    ok.push(0xC3 as u8); ok.push(0xA9 as u8);
+    ok.push(0xE2 as u8); ok.push(0x82 as u8); ok.push(0xAC as u8);
+    ok.push(0xF0 as u8); ok.push(0x9F as u8); ok.push(0x98 as u8); ok.push(0x80 as u8);
+    let (v_ok, cnt) = validate(&ok);
+    assert(v_ok);
+    assert_eq(cnt, 4);
+    assert(is_valid(&ok));
+    assert_eq(codepoint_count(&ok), 4);
+
+    // Overlong '/' (C0 AF) rejected.
+    let mut bad_overlong: List<u8> = List.new();
+    bad_overlong.push(0xC0 as u8); bad_overlong.push(0xAF as u8);
+    assert(!is_valid(&bad_overlong));
+
+    // Surrogate U+D800 (ED A0 80) rejected.
+    let mut bad_surr: List<u8> = List.new();
+    bad_surr.push(0xED as u8); bad_surr.push(0xA0 as u8); bad_surr.push(0x80 as u8);
+    assert(!is_valid(&bad_surr));
+}

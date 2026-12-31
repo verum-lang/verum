@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/vtab_nochange_api/detect/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_nochange_api, detect
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.vtab_nochange_api.detect.{
+    ColumnState, CsExplicitNew, CsExplicitNull, CsUnchanged, state_name,
+    value_nochange, CallContext, CtUpdate, CtDefaultValueGenerator,
+    vtab_nochange_returns, xupdate_action, action_name, skips_write,
+    count_unchanged,
+};
+
+@test
+fn test_vtab_nochange_detection_and_column_counting() {
+    assert_eq(state_name(&CsExplicitNew), "explicit_new");
+    assert_eq(state_name(&CsExplicitNull), "explicit_null");
+    assert_eq(state_name(&CsUnchanged), "unchanged");
+
+    assert_eq(value_nochange(&CsUnchanged), 1);
+    assert_eq(value_nochange(&CsExplicitNew), 0);
+    assert_eq(value_nochange(&CsExplicitNull), 0);
+
+    assert_eq(vtab_nochange_returns(&CtUpdate, &CsUnchanged), 1);
+    assert_eq(vtab_nochange_returns(&CtDefaultValueGenerator, &CsExplicitNull), 0);
+
+    let a_skip = xupdate_action(&CsUnchanged);
+    let a_wr = xupdate_action(&CsExplicitNew);
+    assert_eq(action_name(&a_skip), "skip");
+    assert(skips_write(&a_skip));
+    assert_eq(action_name(&a_wr), "write");
+    assert(!skips_write(&a_wr));
+
+    let mut cols: List<ColumnState> = List.new();
+    cols.push(CsExplicitNew);
+    cols.push(CsUnchanged);
+    cols.push(CsExplicitNull);
+    cols.push(CsUnchanged);
+    assert_eq(count_unchanged(&cols), 2);
+}

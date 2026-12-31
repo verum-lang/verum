@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/xfilecontrol_opcodes/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, xfilecontrol_opcodes, op
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.xfilecontrol_opcodes.op.{
+    FcntlOp, FoLockstate, FoBeginAtomicWrite, FoCommitAtomicWrite,
+    FoRollbackAtomicWrite, FoCkptStart, FoCkptDone, FoCkpts, FoCksmFile,
+    op_code, op_name, is_atomic_write, is_checkpoint_ctrl, from_code,
+    well_known_count,
+};
+
+@test
+fn test_xfilecontrol_opcodes_roundtrip_and_families() {
+    assert_eq(well_known_count(), 40);
+    assert_eq(op_code(&FoLockstate), 1);
+    assert_eq(op_code(&FoCkpts), 41);
+    assert_eq(op_code(&FoCksmFile), 41);
+    assert_eq(op_name(&FoLockstate), "LOCKSTATE");
+    assert_eq(op_name(&FoCksmFile), "CKSM_FILE");
+
+    assert(is_atomic_write(&FoBeginAtomicWrite));
+    assert(is_atomic_write(&FoCommitAtomicWrite));
+    assert(is_atomic_write(&FoRollbackAtomicWrite));
+    assert(!is_atomic_write(&FoLockstate));
+
+    assert(is_checkpoint_ctrl(&FoCkptStart));
+    assert(is_checkpoint_ctrl(&FoCkptDone));
+    assert(is_checkpoint_ctrl(&FoCkpts));
+    assert(!is_checkpoint_ctrl(&FoLockstate));
+
+    // Gap at code 17 returns None; 1..16 and 18..41 round-trip.
+    assert(from_code(17) is Maybe.None);
+    assert(from_code(0) is Maybe.None);
+    assert(from_code(42) is Maybe.None);
+
+    let mut c = 1;
+    while c <= 41 {
+        if c != 17 {
+            match from_code(c) {
+                Maybe.Some(op) => assert_eq(op_code(&op), c),
+                Maybe.None => assert(false),
+            }
+        }
+        c = c + 1;
+    }
+}

@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/vfs_xsleep_api/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_xsleep_api, request
+
+mount core.database.sqlite.native.vfs_xsleep_api.request.{
+    ClockResolution, CrMicroseconds, CrMilliseconds, CrCentiseconds,
+    resolution_microseconds, actual_sleep_us, is_subsecond,
+    is_yield_request, default_resolution,
+};
+
+@test
+fn test_vfs_xsleep_granularity_rounding_and_yield() {
+    assert_eq(resolution_microseconds(&CrMicroseconds), 1_i64);
+    assert_eq(resolution_microseconds(&CrMilliseconds), 1000_i64);
+    assert_eq(resolution_microseconds(&CrCentiseconds), 10000_i64);
+    assert_eq(resolution_microseconds(&default_resolution()), 1000_i64);
+
+    assert_eq(actual_sleep_us(0_i64, &CrMilliseconds), 0_i64);
+    assert_eq(actual_sleep_us(-5_i64, &CrMilliseconds), 0_i64);
+    assert_eq(actual_sleep_us(1500_i64, &CrMilliseconds), 2000_i64);
+    assert_eq(actual_sleep_us(2000_i64, &CrMilliseconds), 2000_i64);
+    assert_eq(actual_sleep_us(1_i64, &CrCentiseconds), 10000_i64);
+    assert_eq(actual_sleep_us(37_i64, &CrMicroseconds), 37_i64);
+
+    assert(is_subsecond(999_999_i64));
+    assert(!is_subsecond(1_000_000_i64));
+    assert(is_yield_request(0_i64));
+    assert(!is_yield_request(1_i64));
+}

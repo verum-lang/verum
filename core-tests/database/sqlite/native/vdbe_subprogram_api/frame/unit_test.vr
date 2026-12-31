@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/vdbe_subprogram_api/frame/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vdbe_subprogram_api, frame
+
+mount core.database.sqlite.native.vdbe_subprogram_api.frame.{
+    FrameKind, FkTrigger, FkInsteadOfView, FkRecursiveCte, FkInlineSubquery,
+    frame_kind_name, new, empty_stack, depth, is_empty, push, pop,
+    default_max_trigger_depth, would_exceed_max_depth, top_is_kind,
+};
+
+@test
+fn test_vdbe_subprogram_frame_stack_and_depth_checks() {
+    assert_eq(default_max_trigger_depth(), 1000);
+    assert_eq(frame_kind_name(&FkTrigger), "trigger");
+    assert_eq(frame_kind_name(&FkInsteadOfView), "instead_of_view");
+    assert_eq(frame_kind_name(&FkRecursiveCte), "recursive_cte");
+    assert_eq(frame_kind_name(&FkInlineSubquery), "inline_subquery");
+
+    let s0 = empty_stack();
+    assert(is_empty(&s0));
+    assert_eq(depth(&s0), 0);
+    assert(!top_is_kind(&s0, &FkTrigger));
+
+    let f1 = new(FkTrigger, 1, 10, 0, 8, 1);
+    let f2 = new(FkRecursiveCte, 2, 20, 8, 4, 2);
+    let s1 = push(s0, f1);
+    let s2 = push(s1, f2);
+    assert(!is_empty(&s2));
+    assert_eq(depth(&s2), 2);
+    assert(top_is_kind(&s2, &FkRecursiveCte));
+    assert(!top_is_kind(&s2, &FkTrigger));
+    assert(would_exceed_max_depth(&s2, 2));
+    assert(!would_exceed_max_depth(&s2, 3));
+
+    let s3 = pop(s2);
+    assert_eq(depth(&s3), 1);
+    assert(top_is_kind(&s3, &FkTrigger));
+    let s4 = pop(s3);
+    assert(is_empty(&s4));
+}

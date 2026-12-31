@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/value_frombind_api/probe/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, value_frombind_api, probe
+
+mount core.database.sqlite.native.value_frombind_api.probe.{
+    Origin, OrBindParam, OrLiteral, OrInternal, origin_name, frombind_int,
+    is_bind_param, tag_for, tag_name, is_taintable_input, requires_sanitisation,
+};
+
+@test
+fn test_value_frombind_origins_and_audit_tags() {
+    assert_eq(origin_name(&OrBindParam), "bind_param");
+    assert_eq(origin_name(&OrLiteral), "literal");
+    assert_eq(origin_name(&OrInternal), "internal");
+
+    assert_eq(frombind_int(&OrBindParam), 1);
+    assert_eq(frombind_int(&OrLiteral), 0);
+    assert_eq(frombind_int(&OrInternal), 0);
+    assert(is_bind_param(&OrBindParam));
+    assert(!is_bind_param(&OrLiteral));
+
+    let t_b = tag_for(&OrBindParam);
+    let t_l = tag_for(&OrLiteral);
+    let t_i = tag_for(&OrInternal);
+    assert_eq(tag_name(&t_b), "user_supplied");
+    assert_eq(tag_name(&t_l), "compiled_in");
+    assert_eq(tag_name(&t_i), "engine_derived");
+
+    assert(is_taintable_input(&t_b));
+    assert(!is_taintable_input(&t_l));
+    assert(requires_sanitisation(&OrBindParam));
+    assert(!requires_sanitisation(&OrLiteral));
+    assert(!requires_sanitisation(&OrInternal));
+}

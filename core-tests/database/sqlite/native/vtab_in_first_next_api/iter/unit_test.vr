@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/vtab_in_first_next_api/iter/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_in_first_next_api, iter
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.vtab_in_first_next_api.iter.{
+    VtabInPosition, PFresh, PAtRow, PExhausted, position_name,
+    VtabInFirstNextOutcome, OkRow, OkDone, OkErrNotInList,
+    outcome_name, returned_row, first_call, next_call, current_value,
+    is_streaming_beneficial,
+};
+
+@test
+fn test_vtab_in_first_next_positions_and_values() {
+    let mut vals: List<Int64> = List.new();
+    vals.push(10_i64);
+    vals.push(20_i64);
+
+    assert_eq(position_name(&PFresh), "fresh");
+    assert_eq(position_name(&PAtRow(0)), "at_row");
+    assert_eq(position_name(&PExhausted), "exhausted");
+
+    assert_eq(outcome_name(&OkRow), "row");
+    assert_eq(outcome_name(&OkDone), "done");
+    assert_eq(outcome_name(&OkErrNotInList), "err_not_in_list");
+    assert(returned_row(&OkRow));
+    assert(!returned_row(&OkDone));
+
+    assert_eq(current_value(&PFresh, &vals), 0_i64);
+    assert_eq(current_value(&PAtRow(0), &vals), 10_i64);
+    assert_eq(current_value(&PAtRow(1), &vals), 20_i64);
+    assert_eq(current_value(&PExhausted, &vals), 0_i64);
+
+    let _r0 = first_call(&vals, true);
+    let _r1 = next_call(&PAtRow(0), &vals);
+    let _r2 = next_call(&PAtRow(1), &vals);
+
+    assert(!is_streaming_beneficial(15));
+    assert(is_streaming_beneficial(16));
+}

@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/vfs_xcurrenttime_api/clock/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vfs_xcurrenttime_api, clock
+
+mount core.database.sqlite.native.vfs_xcurrenttime_api.clock.{
+    VfsCurrentTimeMethod, MFloatJulian, MInt64Millis, method_name,
+    is_deprecated, unix_epoch_julian_x10000, ms_per_day,
+    millis_to_julian_x10000, julian_x10000_to_millis,
+    VfsCurrentTimeOutcome, OkTime, ErrUnavailable, outcome_name, is_ok,
+    millis_value, resolution_for, resolution_name,
+};
+
+@test
+fn test_vfs_xcurrenttime_julian_roundtrip_and_outcomes() {
+    assert_eq(method_name(&MFloatJulian), "xCurrentTime");
+    assert_eq(method_name(&MInt64Millis), "xCurrentTimeInt64");
+    assert(is_deprecated(&MFloatJulian));
+    assert(!is_deprecated(&MInt64Millis));
+
+    assert_eq(ms_per_day(), 86_400_000_i64);
+    let epoch_jd = unix_epoch_julian_x10000();
+    assert_eq(millis_to_julian_x10000(0_i64), epoch_jd);
+    let one_day_jd = millis_to_julian_x10000(86_400_000_i64);
+    assert_eq(one_day_jd, epoch_jd + 10_000_i64);
+    assert_eq(julian_x10000_to_millis(one_day_jd), 86_400_000_i64);
+    assert_eq(julian_x10000_to_millis(epoch_jd - 5_i64), 0_i64);
+
+    let ok = OkTime(1_700_000_000_000_i64);
+    assert_eq(outcome_name(&ok), "ok");
+    assert(is_ok(&ok));
+    assert_eq(millis_value(&ok), 1_700_000_000_000_i64);
+    assert_eq(outcome_name(&ErrUnavailable), "unavailable");
+    assert(!is_ok(&ErrUnavailable));
+    assert_eq(millis_value(&ErrUnavailable), 0_i64);
+
+    assert_eq(resolution_name(&resolution_for(&MFloatJulian)), "seconds");
+    assert_eq(resolution_name(&resolution_for(&MInt64Millis)), "millis");
+}

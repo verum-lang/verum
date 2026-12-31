@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/vacuum_truncate_api/plan/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vacuum_truncate_api, plan
+
+mount core.database.sqlite.native.vacuum_truncate_api.plan.{
+    TruncateMode, TmReleaseAll, TmIncremental, TmNoTruncate,
+    mode_name, releases_to_fs, keeps_in_freelist,
+    new, pages_freed, bytes_freed, new_file_size, is_effective, savings_fraction,
+};
+
+@test
+fn test_vacuum_truncate_modes_and_savings() {
+    assert_eq(mode_name(&TmReleaseAll), "release_all");
+    assert_eq(mode_name(&TmIncremental), "incremental");
+    assert_eq(mode_name(&TmNoTruncate), "no_truncate");
+    assert(releases_to_fs(&TmReleaseAll));
+    assert(!releases_to_fs(&TmIncremental));
+    assert(!keeps_in_freelist(&TmReleaseAll));
+    assert(keeps_in_freelist(&TmIncremental));
+    assert(keeps_in_freelist(&TmNoTruncate));
+
+    let p = new(TmReleaseAll, 100_i64, 60_i64, 4096_i64);
+    assert_eq(pages_freed(&p), 40_i64);
+    assert_eq(bytes_freed(&p), 163_840_i64);
+    assert_eq(new_file_size(&p), 245_760_i64);
+    assert(is_effective(&p));
+    assert(savings_fraction(&p) > 0.39);
+
+    let noop = new(TmNoTruncate, 50_i64, 50_i64, 4096_i64);
+    assert_eq(pages_freed(&noop), 0_i64);
+    assert(!is_effective(&noop));
+    assert_eq(savings_fraction(&noop), 0.0);
+}

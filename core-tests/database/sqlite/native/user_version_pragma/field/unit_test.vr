@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/user_version_pragma/field/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, user_version_pragma, field
+
+mount core.database.sqlite.native.user_version_pragma.field.{
+    header_offset, field_width, default_value, from_pragma_value,
+    to_pragma_value, is_unset, compare, compat_name, matches,
+    decide, decision_name,
+};
+
+@test
+fn test_user_version_pragma_header_and_migration_decisions() {
+    assert_eq(header_offset(), 60);
+    assert_eq(field_width(), 4);
+    assert_eq(default_value(), 0);
+    assert(is_unset(0));
+    assert(!is_unset(3));
+    assert_eq(to_pragma_value(from_pragma_value(7)), 7);
+
+    let eq = compare(5, 5);
+    let old = compare(3, 5);
+    let nw = compare(7, 5);
+    assert_eq(compat_name(&eq), "exact");
+    assert(matches(&eq));
+    assert_eq(compat_name(&old), "older");
+    assert(!matches(&old));
+    assert_eq(compat_name(&nw), "newer");
+
+    assert_eq(decision_name(&decide(5, 5, false)), "proceed");
+    assert_eq(decision_name(&decide(3, 5, false)), "upgrade");
+    assert_eq(decision_name(&decide(7, 5, false)), "refuse");
+    assert_eq(decision_name(&decide(7, 5, true)), "proceed");
+}

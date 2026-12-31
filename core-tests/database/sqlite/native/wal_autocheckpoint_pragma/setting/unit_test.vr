@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/wal_autocheckpoint_pragma/setting/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, wal_autocheckpoint_pragma, setting
+
+mount core.database.sqlite.native.wal_autocheckpoint_pragma.setting.{
+    default_threshold, new, default_setting, is_enabled, record_frame,
+    record_commit, should_checkpoint, reset_after_checkpoint,
+    frames_until_checkpoint, mode_name,
+};
+
+@test
+fn test_wal_autocheckpoint_thresholds_and_reset() {
+    assert_eq(default_threshold(), 1000);
+    let def = default_setting();
+    assert(is_enabled(&def));
+    assert_eq(mode_name(&def), "enabled");
+    assert_eq(frames_until_checkpoint(&def), 1000_i64);
+
+    let dis = new(-5);
+    assert(!is_enabled(&dis));
+    assert_eq(mode_name(&dis), "disabled");
+    assert(!should_checkpoint(&dis));
+    assert_eq(frames_until_checkpoint(&dis), -1_i64);
+
+    let s0 = new(5);
+    let s1 = record_frame(s0);
+    assert_eq(frames_until_checkpoint(&s1), 4_i64);
+    assert(!should_checkpoint(&s1));
+
+    let s2 = record_commit(s1, 4_i64);
+    assert(should_checkpoint(&s2));
+    assert_eq(frames_until_checkpoint(&s2), 0_i64);
+
+    let s3 = reset_after_checkpoint(s2);
+    assert(!should_checkpoint(&s3));
+    assert_eq(frames_until_checkpoint(&s3), 5_i64);
+}

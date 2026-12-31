@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/vtab_rename_api/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, vtab_rename_api, outcome
+
+mount core.database.sqlite.native.vtab_rename_api.outcome.{
+    RenameOutcome, RoOk, RoReadonlyModule, RoShadowLocked, RoInvalidName,
+    RoIoError, outcome_name, is_success, is_retryable, is_module_defect,
+    is_caller_fault, when_xrename_is_null,
+};
+
+@test
+fn test_vtab_rename_outcomes_and_fault_classification() {
+    assert_eq(outcome_name(&RoOk), "OK");
+    assert_eq(outcome_name(&RoReadonlyModule), "READONLY_MODULE");
+    assert_eq(outcome_name(&RoShadowLocked), "SHADOW_LOCKED");
+    assert_eq(outcome_name(&RoInvalidName), "INVALID_NAME");
+    assert_eq(outcome_name(&RoIoError), "IO_ERROR");
+
+    assert(is_success(&RoOk));
+    assert(!is_success(&RoShadowLocked));
+    assert(is_retryable(&RoIoError));
+    assert(!is_retryable(&RoInvalidName));
+    assert(is_module_defect(&RoReadonlyModule));
+    assert(is_caller_fault(&RoInvalidName));
+    assert_eq(outcome_name(&when_xrename_is_null()), "READONLY_MODULE");
+}
