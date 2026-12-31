@@ -13,9 +13,11 @@ pub mod graph_provenance;
 pub mod ground;
 pub mod lean_export;
 pub mod limits;
+pub mod offset_proof;
 #[cfg(feature = "process")]
 pub mod process;
 pub mod projection;
 pub mod proof_checker;
 pub mod proof_checker_nbe;
 pub mod transition_table;
+pub mod uniform_reading;
