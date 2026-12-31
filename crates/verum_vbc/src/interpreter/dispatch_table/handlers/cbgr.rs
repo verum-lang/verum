@@ -1847,16 +1847,45 @@ fn release_drop_owner(state: &mut InterpreterState, owner: Value, generation: u3
     Ok(())
 }
 
+fn reserve_drop_work(work: &mut DropStack<'_>, count: usize, budget: &mut usize)
+    -> InterpreterResult<()>
+{
+    let remaining = budget.checked_sub(count).ok_or_else(|| InterpreterError::InvalidOperand {
+        message: "typed destruction exceeds its runtime work budget".into(),
+    })?;
+    work.try_reserve(count).map_err(|_| InterpreterError::InvalidOperand {
+        message: "cannot allocate typed destruction workspace".into(),
+    })?;
+    *budget = remaining;
+    Ok(())
+}
+
 fn push_drop_work<'a>(work: &mut DropStack<'a>, item: DropWork<'a>, budget: &mut usize)
     -> InterpreterResult<()>
 {
-    *budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
-        message: "typed destruction exceeds its runtime work budget".into(),
-    })?;
-    work.try_reserve(1).map_err(|_| InterpreterError::InvalidOperand {
-        message: "cannot allocate typed destruction workspace".into(),
-    })?;
+    reserve_drop_work(work, 1, budget)?;
     work.push(item);
+    Ok(())
+}
+
+fn queue_list_drop<'a>(
+    work: &mut DropStack<'a>,
+    budget: &mut usize,
+    binding: &WorkPlan<'a>,
+    owner: Value,
+    generation: u32,
+    list: super::list_storage::OwnedElements<'_, '_>,
+) -> InterpreterResult<()> {
+    let values = list.values();
+    // Nontrivial elements occupy complete Value slots in a checked byte
+    // extent, so one additional owner visit always fits in usize.
+    reserve_drop_work(work, values.len() + 1, budget)?;
+    let element = binding.element(list.element);
+    work.push(DropWork::Free { owner, generation });
+    // Stack order runs the last initialized element first, then the owner.
+    for value in values {
+        work.push(DropWork::Value(value, element.clone()));
+    }
     Ok(())
 }
 
@@ -2094,14 +2123,9 @@ fn execute_drop_plan(
             push_drop_work(&mut work, DropWork::Value(payload, WorkPlan::generated(element)), &mut budget)?;
             continue;
         }
-        if let Some((plan, elements)) = super::list_storage::take_owned_elements(state, value, plan)? {
-            // SAFETY: take_owned_elements validated the owner and detached its initialized prefix.
-            let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
-            push_drop_work(&mut work, DropWork::Free { owner: value, generation }, &mut budget)?;
-            let plan = binding.element(plan);
-            for value in elements.into_iter().rev() {
-                push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
-            }
+        if super::list_storage::take_owned_elements(state, value, plan, |generation, list| {
+            queue_list_drop(&mut work, &mut budget, &binding, value, generation, list)
+        })? {
             continue;
         }
         if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {

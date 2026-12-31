@@ -186,3 +186,97 @@ fn queued_generated_elements_hold_one_cursor_independent_of_depth() {
         assert!(std::ptr::eq(last.plan(), element.plan()));
     }
 }
+
+#[test]
+fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
+    use super::super::{list_storage, text_storage};
+    use crate::value::Capabilities;
+
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("split_drop".into())));
+    let source = state.heap.alloc_text(b"first long//last long").unwrap();
+    let value = text_storage::split_checked(
+        &mut state,
+        Value::from_ptr(source.as_ptr()),
+        Value::from_small_string("/").unwrap(),
+    ).unwrap();
+    // Only a native List without a declared destructor takes this path.
+    let declared = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+    };
+    let plan = crate::drop_plan::build(&state.module, &declared).unwrap();
+    assert!(matches!(&plan, CleanupPlan::SequenceStorage { element, .. }
+        if matches!(&**element, CleanupPlan::Text)));
+    let fields = state.list_elements(value).unwrap();
+    assert_eq!(fields.len(), 3);
+    let ticket = state.heap.project_object_field(
+        value.as_ptr::<u8>().addr(), 0, Capabilities::READ_ONLY,
+    ).unwrap();
+    let mut place = super::super::cbgr_helpers::resolve_receiver_place(&state, value).unwrap();
+    place.capabilities = Capabilities::READ_ONLY;
+    let element = list_storage::project_element(&mut state, &place, 2).unwrap().unwrap();
+    let before = state.heap.stats().total_frees;
+    let intact = |state: &InterpreterState| {
+        assert_eq!(state.list_elements(value).unwrap(), fields);
+        assert!(state.heap.thin_ref(ticket).is_ok());
+        assert_eq!(state.heap.read_projected_element(element).unwrap().to_bits(), fields[2].to_bits());
+        assert_eq!(state.heap.stats().total_frees, before);
+    };
+
+    // Only the validation pass is normally called with insufficient work.
+    // Also exercise the independent execution guard before any detachment.
+    let required = 1 + fields.len() + 1;
+    state.config.typed_copy_limits.max_work = required - 1;
+    for rejected in [
+        validate_typed_drop(&state, value, &plan),
+        execute_typed_drop(&mut state, value, &plan),
+    ] {
+        assert!(matches!(rejected, Err(InterpreterError::InvalidOperand { message })
+            if message.contains("runtime work budget")));
+    }
+    intact(&state);
+
+    // Even a refusal after staging every word cannot consume the owner.
+    let mut work = DropStack::new();
+    let mut budget = required - 1;
+    let refused = list_storage::take_owned_elements(&mut state, value, &plan, |gen_id, list| {
+        super::queue_list_drop(
+            &mut work, &mut budget, &WorkPlan::Borrowed(&plan), value, gen_id, list,
+        )?;
+        Err(InterpreterError::InvalidOperand { message: "after staging".into() })
+    });
+    assert!(matches!(refused, Err(InterpreterError::InvalidOperand { message })
+        if message == "after staging"));
+    assert_eq!(budget, 0);
+    for field in fields.iter().rev() {
+        let Some(DropWork::Value(word, binding)) = work.pop() else { unreachable!() };
+        assert_eq!(word.to_bits(), field.to_bits());
+        assert!(matches!(binding.plan(), CleanupPlan::Text));
+    }
+    assert!(matches!(work.pop(), Some(DropWork::Free { owner, .. }) if owner == value));
+    assert!(work.is_empty());
+    intact(&state);
+
+    state.config.typed_copy_limits.max_work = required;
+    validate_typed_drop(&state, value, &plan).unwrap();
+    execute_typed_drop(&mut state, value, &plan).unwrap();
+    assert!(state.heap.thin_ref(ticket).is_err());
+    assert!(state.heap.read_projected_element(element).is_err());
+    assert!(!state.heap.contains(value.as_ptr()));
+    for field in [fields[0], fields[2]] {
+        assert!(!state.heap.contains(field.as_ptr()));
+    }
+    assert!(state.heap.contains(source.as_ptr()));
+    // A second split can reuse the former descriptor or field slots.
+    // Its own live element cannot revalidate a retired ticket.
+    let next = text_storage::split_checked(
+        &mut state,
+        Value::from_ptr(source.as_ptr()),
+        Value::from_small_string("/").unwrap(),
+    ).unwrap();
+    let next_place = super::super::cbgr_helpers::resolve_receiver_place(&state, next).unwrap();
+    let live = list_storage::project_element(&mut state, &next_place, 2).unwrap().unwrap();
+    assert!(state.heap.read_projected_element(live).is_ok());
+    assert!(state.heap.read_projected_element(element).is_err());
+    assert!(state.heap.thin_ref(ticket).is_err());
+}

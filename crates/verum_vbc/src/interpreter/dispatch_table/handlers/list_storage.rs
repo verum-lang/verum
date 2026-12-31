@@ -479,7 +479,9 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
     // The checked allocation is owned by the borrowed heap, not this
     // descriptor. The iterator keeps the heap loan even if the caller moves
     // the element plan out of the descriptor before walking the prefix.
-    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = Value> + 'heap + use<'heap> {
+    pub(super) fn values(&self)
+        -> impl DoubleEndedIterator<Item = Value> + ExactSizeIterator + 'heap + use<'heap>
+    {
         // A packed Byte or a trivial element has no component destructor.
         let count = if matches!(&*self.element, crate::drop_plan::DropPlan::Ignore) {
             0
@@ -494,35 +496,39 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
     }
 }
 
-/// Detach before invoking user Drop. Reverse order matches List.clear's pop loop.
-pub(super) fn take_owned_elements<'plan>(
+/// Queue the checked prefix directly while borrowing the heap. No guest
+/// code can run here. A refusal leaves the descriptor, its projections and
+/// its backing unchanged. The caller must discard its private queue then.
+pub(super) fn take_owned_elements(
     state: &mut InterpreterState,
     value: Value,
-    plan: &'plan crate::drop_plan::DropPlan,
-) -> InterpreterResult<Option<(std::borrow::Cow<'plan, crate::drop_plan::DropPlan>, verum_common::List<Value>)>> {
+    plan: &crate::drop_plan::DropPlan,
+    queue: impl FnOnce(u32, OwnedElements<'_, '_>) -> InterpreterResult<()>,
+) -> InterpreterResult<bool> {
     if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(list) = OwnedElements::resolve(state, value, plan)? else {
-        return Ok(None);
+        return Ok(false);
     };
-    let elements = list.values().rev().collect();
+    let owner = list.owner;
     let backing = list.storage.data as usize;
-    // SAFETY: exclusive access to state and the validated extent precede all callbacks.
+    // SAFETY: resolve checked the exact live List header and its extent.
+    let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
+    queue(generation, list)?;
+    // SAFETY: the private queue holds only values and declarations. No
+    // borrow into this prefix survives, and no callback has run.
     unsafe {
-        list.owner.write_unaligned(Value::from_i64(0));
-        list.owner.add(1).write_unaligned(Value::from_i64(0));
-        list.owner
-            .add(2)
-            .write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
+        owner.write_unaligned(Value::from_i64(0));
+        owner.add(1).write_unaligned(Value::from_i64(0));
+        owner.add(2).write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
     }
-    let element = list.element;
     state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
     // VM backing uses the same ownership transfer as resize. Bridge storage is explicit.
     if state.cbgr_bridge_extents.contains_key(&backing) {
         super::ffi_extended::cbgr_user_deallocate(state, backing as i64);
     }
-    Ok(Some((element, elements)))
+    Ok(true)
 }
 
 /// Only the closed RepeatedUpdate region retains this descriptor. No
