@@ -168,3 +168,68 @@ fn binary_concat_retires_temporary_operands_and_observes_shared_places() {
         }
     "#);
 }
+
+#[test]
+fn empty_interpolation_segments_preserve_ownership_without_copying_the_accumulator() {
+    let source = r#"
+        fn as_digits(n: Int) -> Text { f"{n}" }
+        fn as_label(n: Int, line: Text) -> Text { f"{n}\t{line}" }
+        fn adjacent(n: Int, m: Int) -> Text { f"{n}{m}" }
+        fn copy_named(line: Text) -> Text { f"{line}" }
+        fn text_prefix(line: Text) -> Text { f"{line}!" }
+        fn flag_prefix(flag: Bool) -> Text { f"{flag}!" }
+        fn surrounded(n: Int) -> Text { f"pre{n}post" }
+        fn probe() -> Int {
+            let original = as_digits(123456789);
+            let duplicate = copy_named(original);
+            let heading = as_label(12, original);
+            if duplicate == "123456789" && heading == "12\t123456789"
+                && adjacent(1234, 56789) == original && surrounded(42) == "pre42post"
+                && text_prefix(original) == "123456789!" && flag_prefix(true) == "true!"
+                && original.len() == 9 { 73 } else { 0 }
+        }
+    "#;
+    exercise(source);
+
+    // Check lowering separately. The same output alone cannot distinguish
+    // an owned transfer from an unnecessary trailing allocation.
+    let ast = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("format_lifetime"))
+        .compile_module(&ast)
+        .unwrap();
+    for (name, expected) in [
+        ("as_digits", 1),
+        ("as_label", 2),
+        ("adjacent", 2),
+        ("copy_named", 1),
+        ("text_prefix", 2),
+        ("flag_prefix", 2),
+        ("surrounded", 2),
+    ] {
+        let id = module.find_function_by_name(&format!("format_lifetime.{name}")).unwrap();
+        let f = module.get_function(id).unwrap();
+        let start = f.bytecode_offset as usize;
+        let code = &module.bytecode[start..start + f.bytecode_length as usize];
+        let concats = verum_vbc::bytecode::decode_relocatable(code)
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, verum_vbc::Instruction::Concat { .. }))
+            .count();
+        assert_eq!(concats, expected, "{name}");
+    }
+}
+
+#[test]
+fn interpolation_takes_a_snapshot_before_the_next_expression_replaces_the_source() {
+    exercise(r#"
+        fn replace(source: &mut Text) -> Int {
+            *source = f"{987654321}";
+            7
+        }
+        fn probe() -> Int {
+            let mut source: Text = f"{123456789}";
+            let rendered = f"{source}{replace(&mut source)}";
+            if rendered == "1234567897" && source == "987654321" { 73 } else { 0 }
+        }
+    "#);
+}

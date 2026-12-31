@@ -148,11 +148,13 @@ enum DirectTextConversion {
 enum TextConversion {
     Borrowed(Reg),
     Owned(Reg),
+    /// Fresh output from a numeric Text intrinsic. No user formatter ran.
+    Number(Reg),
 }
 
 impl TextConversion {
     fn register(self) -> Reg {
-        match self { Self::Borrowed(reg) | Self::Owned(reg) => reg }
+        match self { Self::Borrowed(reg) | Self::Owned(reg) | Self::Number(reg) => reg }
     }
 }
 
@@ -47905,27 +47907,33 @@ impl VbcCodegen {
             return Ok(TextConversion::Borrowed(expr_reg));
         }
         let str_reg = self.ctx.alloc_temp();
-        if matches!(direct, Some(DirectTextConversion::Character)) {
-            self.ctx.emit(Instruction::CharToStr { dst: str_reg, src: expr_reg });
-        } else if matches!(direct, Some(DirectTextConversion::Float)) {
-            self.emit_intrinsic_library_call("verum_float_to_text", &[expr_reg], str_reg)?;
-        } else if matches!(direct, Some(DirectTextConversion::Unsigned)) {
-            self.emit_intrinsic_library_call("verum_uint_to_text", &[expr_reg], str_reg)?;
-        } else if matches!(direct, Some(DirectTextConversion::Signed)) {
-            self.emit_intrinsic_library_call("verum_int_to_text", &[expr_reg], str_reg)?;
-        } else if matches!(direct, Some(DirectTextConversion::Boolean))
-            || !self.try_emit_display_dispatch(expr, expr_reg, str_reg)?
-        {
-            self.ctx.emit(Instruction::ToString { dst: str_reg, src: expr_reg });
-        }
+        let number = match direct {
+            Some(DirectTextConversion::Float) => Some("verum_float_to_text"),
+            Some(DirectTextConversion::Unsigned) => Some("verum_uint_to_text"),
+            Some(DirectTextConversion::Signed) => Some("verum_int_to_text"),
+            _ => None,
+        };
+        let converted = if let Some(intrinsic) = number {
+            self.emit_intrinsic_library_call(intrinsic, &[expr_reg], str_reg)?;
+            TextConversion::Number(str_reg)
+        } else {
+            if matches!(direct, Some(DirectTextConversion::Character)) {
+                self.ctx.emit(Instruction::CharToStr { dst: str_reg, src: expr_reg });
+            } else if matches!(direct, Some(DirectTextConversion::Boolean))
+                || !self.try_emit_display_dispatch(expr, expr_reg, str_reg)?
+            {
+                self.ctx.emit(Instruction::ToString { dst: str_reg, src: expr_reg });
+            }
+            TextConversion::Owned(str_reg)
+        };
         if let Some(word) = read {
             self.ctx.free_temp(word);
         }
-        Ok(TextConversion::Owned(str_reg))
+        Ok(converted)
     }
 
     fn retire_text_conversion(&mut self, converted: TextConversion) {
-        if let TextConversion::Owned(reg) = converted {
+        if let TextConversion::Owned(reg) | TextConversion::Number(reg) = converted {
             self.emit_local_drop(reg, Some(&crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)));
             self.ctx.free_temp(reg);
         }
@@ -47941,39 +47949,23 @@ impl VbcCodegen {
         result
     }
 
+    fn formatted_literal(&mut self, text: &str) -> Reg {
+        let dst = self.ctx.alloc_temp();
+        let literal = self.ctx.add_const_string(text);
+        self.ctx.emit(Instruction::LoadK { dst, const_id: literal.0 });
+        dst
+    }
+
     fn compile_interpolated_string(
         &mut self,
         _handler: &verum_common::Text,
         parts: &verum_common::List<verum_common::Text>,
         exprs: &verum_common::List<Expr>,
     ) -> CodegenResult<Option<Reg>> {
-        // Build string by concatenating parts and expressions
-        let mut dest = self.ctx.alloc_temp();
-
-        if parts.is_empty() && exprs.is_empty() {
-            // Empty string
-            let const_id = self.ctx.add_const_string("");
-            self.ctx.emit(Instruction::LoadK {
-                dst: dest,
-                const_id: const_id.0,
-            });
-            return Ok(Some(dest));
-        }
-
-        // Start with first part
-        if !parts.is_empty() {
-            let const_id = self.ctx.add_const_string(parts[0].as_str());
-            self.ctx.emit(Instruction::LoadK {
-                dst: dest,
-                const_id: const_id.0,
-            });
-        } else {
-            let const_id = self.ctx.add_const_string("");
-            self.ctx.emit(Instruction::LoadK {
-                dst: dest,
-                const_id: const_id.0,
-            });
-        }
+        // Empty separators delimit expressions in the AST. Emitting a Concat
+        // for one would duplicate the entire owned prefix only to retire it.
+        let first = parts.first().map_or("", |part| part.as_str());
+        let mut dest = (!first.is_empty() || exprs.is_empty()).then(|| self.formatted_literal(first));
 
         // Interleave expressions and parts
         for (i, expr) in exprs.iter().enumerate() {
@@ -47987,22 +47979,27 @@ impl VbcCodegen {
                 expr, Some(expr_reg), start, self.ctx.instructions.len(),
             );
             let converted = self.emit_value_to_text(expr, expr_reg, input_type.as_ref())?;
-            dest = self.append_formatted_text(dest, converted);
+            let following = parts.get(i + 1).filter(|s| !s.is_empty());
+            // Only a numeric intrinsic can feed the very next literal directly.
+            // Always finish with Concat before evaluating another expression
+            // or returning. Borrowed Text and Display keep their snapshot.
+            let mut text = match (dest, converted) {
+                (None, TextConversion::Number(reg)) if following.is_some() => reg,
+                (previous, suffix) => {
+                    let prefix = previous.unwrap_or_else(|| self.formatted_literal(""));
+                    self.append_formatted_text(prefix, suffix)
+                }
+            };
             self.retire_observed_operand(expr, expr_reg, input_type.as_ref());
 
-            // Add next part if available
-            if i + 1 < parts.len() {
-                let part_reg = self.ctx.alloc_temp();
-                let const_id = self.ctx.add_const_string(parts[i + 1].as_str());
-                self.ctx.emit(Instruction::LoadK {
-                    dst: part_reg,
-                    const_id: const_id.0,
-                });
-                dest = self.append_formatted_text(dest, TextConversion::Owned(part_reg));
+            if let Some(part) = following {
+                let suffix = self.formatted_literal(part.as_str());
+                text = self.append_formatted_text(text, TextConversion::Owned(suffix));
             }
+            dest = Some(text);
         }
 
-        Ok(Some(dest))
+        Ok(dest)
     }
 
     /// Route `f"{expr}"` (and `print(expr)` via the same path when the
