@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/page_struct/page/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, page_struct, page
+
+mount core.database.sqlite.native.page_struct.page.{
+    empty_page, new_page, is_allocated, has_extra,
+};
+
+@test
+fn test_pcache_page_allocation_and_extra() {
+    let e = empty_page();
+    assert(!is_allocated(&e));
+    assert(!has_extra(&e));
+
+    let p_no_extra = new_page(10_i64, 4096, 0_i64, 0);
+    assert(is_allocated(&p_no_extra));
+    assert(!has_extra(&p_no_extra));
+
+    let p_full = new_page(11_i64, 4096, 12_i64, 24);
+    assert(is_allocated(&p_full));
+    assert(has_extra(&p_full));
+}

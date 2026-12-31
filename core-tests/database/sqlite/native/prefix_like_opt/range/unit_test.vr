@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/prefix_like_opt/range/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prefix_like_opt, range
+
+mount core.database.sqlite.native.prefix_like_opt.range.{
+    single_prefix, is_open_ended, lower_bound_empty, useful_for_planner,
+};
+
+@test
+fn test_prefix_range_bounds_for_planner() {
+    let empty = single_prefix(&"".clone());
+    assert(is_open_ended(&empty));
+    assert(lower_bound_empty(&empty));
+    assert(!useful_for_planner(&empty));
+
+    let abc = single_prefix(&"abc".clone());
+    assert(!is_open_ended(&abc));
+    assert(!lower_bound_empty(&abc));
+    assert(useful_for_planner(&abc));
+}

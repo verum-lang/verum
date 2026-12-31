@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/prepare/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prepare, request
+
+mount core.database.sqlite.native.prepare.flags.{new_flags};
+mount core.database.sqlite.native.prepare.request.{
+    PrepareApiVersion, api_version_name, new_request, new_v3_request,
+};
+
+@test
+fn test_prepare_request_versions_and_builders() {
+    assert_eq(api_version_name(&PrepareApiVersion.PavV1), "v1");
+    assert_eq(api_version_name(&PrepareApiVersion.PavV2), "v2");
+    assert_eq(api_version_name(&PrepareApiVersion.PavV3), "v3");
+
+    let _r2 = new_request("SELECT 1".clone());
+    let _r3 = new_v3_request("SELECT 2".clone(), new_flags(0x01));
+    assert(true);
+}

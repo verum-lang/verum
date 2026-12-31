@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/pcache_methods/vtable/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_methods, vtable
+
+mount core.database.sqlite.native.pcache_methods.vtable.{
+    default_method_set, is_viable, missing,
+};
+
+@test
+fn test_pcache_methods_default_vtable_viability() {
+    let m = default_method_set();
+    assert(is_viable(&m));
+    assert_eq(missing(&m), "");
+}

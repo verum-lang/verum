@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/pragma_op_list/category/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_op_list, category
+
+mount core.database.sqlite.native.pragma_op_list.category.{
+    PragmaCategory, category_name, is_mutating,
+};
+
+@test
+fn test_pragma_categories() {
+    assert_eq(category_name(&PragmaCategory.PcConfig), "config");
+    assert_eq(category_name(&PragmaCategory.PcQuery), "query");
+    assert_eq(category_name(&PragmaCategory.PcSchema), "schema");
+    assert_eq(category_name(&PragmaCategory.PcDiagnostic), "diagnostic");
+    assert_eq(category_name(&PragmaCategory.PcLegacy), "legacy");
+
+    assert(is_mutating(&PragmaCategory.PcConfig));
+    assert(is_mutating(&PragmaCategory.PcSchema));
+    assert(!is_mutating(&PragmaCategory.PcQuery));
+    assert(!is_mutating(&PragmaCategory.PcDiagnostic));
+    assert(!is_mutating(&PragmaCategory.PcLegacy));
+}

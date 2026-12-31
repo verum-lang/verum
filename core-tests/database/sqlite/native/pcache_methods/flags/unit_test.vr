@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/pcache_methods/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_methods, flags
+
+mount core.database.sqlite.native.pcache_methods.flags.{
+    new_create_flags, FetchDemand, fetch_demand_numeric, fetch_demand_from_numeric,
+};
+
+@test
+fn test_pcache_methods_flags_and_demands() {
+    let _cf = new_create_flags(true);
+    assert_eq(fetch_demand_numeric(&FetchDemand.FdNoAllocate), 0);
+    assert_eq(fetch_demand_numeric(&FetchDemand.FdAllocateUnderLimit), 1);
+    assert_eq(fetch_demand_numeric(&FetchDemand.FdAllocateAlways), 2);
+
+    assert_eq(fetch_demand_numeric(&fetch_demand_from_numeric(0)), 0);
+    assert_eq(fetch_demand_numeric(&fetch_demand_from_numeric(1)), 1);
+    assert_eq(fetch_demand_numeric(&fetch_demand_from_numeric(2)), 2);
+    assert_eq(fetch_demand_numeric(&fetch_demand_from_numeric(9)), 2);
+}

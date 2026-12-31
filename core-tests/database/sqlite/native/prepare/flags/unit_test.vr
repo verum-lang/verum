@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/prepare/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prepare, flags
+
+mount core.database.sqlite.native.prepare.flags.{
+    new_flags, empty_flags, has, wants_persistent, wants_normalize, forbids_vtab,
+};
+
+@test
+fn test_prepare_v3_flags() {
+    let e = empty_flags();
+    assert(!wants_persistent(&e));
+    assert(!wants_normalize(&e));
+    assert(!forbids_vtab(&e));
+
+    let all = new_flags(0x01 | 0x02 | 0x04);
+    assert(has(&all, 0x01));
+    assert(wants_persistent(&all));
+    assert(wants_normalize(&all));
+    assert(forbids_vtab(&all));
+}

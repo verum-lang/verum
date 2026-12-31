@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/partial_index_api/applicability/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, partial_index_api, applicability
+
+mount core.database.sqlite.native.partial_index_api.applicability.{
+    Applicability, applicability_name, is_usable, classify,
+};
+
+@test
+fn test_partial_index_applicability_classification() {
+    let u = classify(true, false);
+    let rej = classify(true, true);
+    let inc = classify(false, false);
+
+    assert_eq(applicability_name(&u), "usable");
+    assert_eq(applicability_name(&rej), "unusable");
+    assert_eq(applicability_name(&inc), "inconclusive");
+
+    assert(is_usable(&u));
+    assert(!is_usable(&rej));
+    assert(!is_usable(&inc));
+    assert_eq(applicability_name(&Applicability.AppUsable), "usable");
+}

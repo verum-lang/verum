@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/pager_state_machine/transition/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pager_state_machine, transition
+
+mount core.database.sqlite.native.pager_state_machine.state.{PagerState, state_name};
+mount core.database.sqlite.native.pager_state_machine.transition.{
+    PagerEvent, event_name, step, is_legal,
+};
+
+@test
+fn test_pager_state_machine_full_commit_and_fault_paths() {
+    assert_eq(event_name(&PagerEvent.PeBeginRead), "begin_read");
+    assert_eq(event_name(&PagerEvent.PeSyncJournal), "sync_journal");
+    assert_eq(event_name(&PagerEvent.PeFault), "fault");
+
+    let s0 = PagerState.PsOpen;
+    assert(!is_legal(&s0, &PagerEvent.PeCommit));
+    let s1 = step(&s0, &PagerEvent.PeBeginRead);
+    assert_eq(state_name(&s1), "READER");
+    let s2 = step(&s1, &PagerEvent.PeBeginWrite);
+    assert_eq(state_name(&s2), "WRITER_LOCKED");
+    let s3 = step(&s2, &PagerEvent.PeWriteCache);
+    assert_eq(state_name(&s3), "WRITER_CACHEMOD");
+    let s4 = step(&s3, &PagerEvent.PeSyncJournal);
+    assert_eq(state_name(&s4), "WRITER_DBMOD");
+    let s5 = step(&s4, &PagerEvent.PeCommit);
+    assert_eq(state_name(&s5), "WRITER_FINISHED");
+    let s6 = step(&s5, &PagerEvent.PeRelease);
+    assert_eq(state_name(&s6), "READER");
+
+    let err = step(&s3, &PagerEvent.PeFault);
+    assert_eq(state_name(&err), "ERROR");
+    assert(!is_legal(&err, &PagerEvent.PeRelease));
+    assert_eq(state_name(&step(&err, &PagerEvent.PeClose)), "OPEN");
+}

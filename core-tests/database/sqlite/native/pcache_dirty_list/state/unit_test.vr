@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/pcache_dirty_list/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_dirty_list, state
+
+mount core.database.sqlite.native.pcache_dirty_list.state.{
+    DirtyState, state_name, is_dirty, is_evictable, needs_flush, is_in_flight,
+};
+
+@test
+fn test_pcache_dirty_states() {
+    let cl = DirtyState.DsClean;
+    let di = DirtyState.DsDirty;
+    let wr = DirtyState.DsWriting;
+    let pi = DirtyState.DsPinned;
+
+    assert_eq(state_name(&cl), "clean");
+    assert_eq(state_name(&di), "dirty");
+    assert_eq(state_name(&wr), "writing");
+    assert_eq(state_name(&pi), "pinned");
+
+    assert(is_evictable(&cl) && !is_evictable(&di) && !is_evictable(&wr) && !is_evictable(&pi));
+    assert(is_dirty(&di) && needs_flush(&di));
+    assert(!is_dirty(&cl) && !needs_flush(&wr));
+    assert(is_in_flight(&wr) && !is_in_flight(&di));
+}

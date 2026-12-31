@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/pragma_op_list/names/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pragma_op_list, names
+
+mount core.database.sqlite.native.pragma_op_list.category.{PragmaCategory, category_name};
+mount core.database.sqlite.native.pragma_op_list.names.{
+    entry, all_pragmas, pragma_count, find,
+};
+
+@test
+fn test_pragma_name_table_and_case_insensitive_lookup() {
+    let all = all_pragmas();
+    assert_eq(all.len(), pragma_count());
+    assert(pragma_count() >= 60);
+    let _e = entry("custom".clone(), PragmaCategory.PcConfig);
+
+    match find(&"JOURNAL_MODE".clone()) {
+        Maybe.Some(c) => assert_eq(category_name(&c), "config"),
+        Maybe.None => assert(false),
+    }
+    match find(&"table_info".clone()) {
+        Maybe.Some(c) => assert_eq(category_name(&c), "query"),
+        Maybe.None => assert(false),
+    }
+    match find(&"integrity_check".clone()) {
+        Maybe.Some(c) => assert_eq(category_name(&c), "diagnostic"),
+        Maybe.None => assert(false),
+    }
+    assert(find(&"no_such_pragma".clone()) is Maybe.None);
+}

@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/pcache_methods/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_methods, engine
+
+mount core.database.sqlite.native.pcache_methods.flags.{FetchDemand};
+mount core.database.sqlite.native.pcache_methods.vtable.{default_method_set};
+mount core.database.sqlite.native.pcache_methods.engine.{new_engine};
+
+@test
+fn test_pcache_methods_engine_install_and_fetch_allocation() {
+    let mut eng = new_engine();
+    assert(eng.install(default_method_set()));
+    eng.note_create();
+
+    assert(!eng.will_allocate(&FetchDemand.FdNoAllocate, true));
+    assert(eng.will_allocate(&FetchDemand.FdAllocateUnderLimit, true));
+    assert(!eng.will_allocate(&FetchDemand.FdAllocateUnderLimit, false));
+    assert(eng.will_allocate(&FetchDemand.FdAllocateAlways, false));
+}

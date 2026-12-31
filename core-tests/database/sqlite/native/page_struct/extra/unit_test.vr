@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/page_struct/extra/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, page_struct, extra
+
+mount core.database.sqlite.native.page_struct.extra.{
+    round_up, new_slot, default_slot, slot_wastes_bytes,
+};
+
+@test
+fn test_pcache_extra_slot_alignment() {
+    assert_eq(round_up(0, 8), 0);
+    assert_eq(round_up(1, 8), 8);
+    assert_eq(round_up(8, 8), 8);
+    assert_eq(round_up(13, 8), 16);
+    assert_eq(round_up(24, 8), 24);
+
+    let def = default_slot();
+    assert_eq(slot_wastes_bytes(&def), 0);
+
+    let odd = new_slot(11);
+    assert_eq(slot_wastes_bytes(&odd), 5);
+}

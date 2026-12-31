@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/pcache_dirty_list/list/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_dirty_list, list
+
+mount core.database.sqlite.native.pcache_dirty_list.state.{DirtyState};
+mount core.database.sqlite.native.pcache_dirty_list.list.{
+    new, touch, size, dirty_count, lru_page, mru_page,
+    first_evictable, count_needing_flush,
+};
+
+@test
+fn test_pcache_dirty_list_lru_mru_and_eviction() {
+    let mut l = new();
+    assert_eq(size(&l), 0);
+    assert_eq(lru_page(&l), 0 as u32);
+    assert_eq(mru_page(&l), 0 as u32);
+    assert_eq(first_evictable(&l), 0 as u32);
+
+    l = touch(l, 1 as u32, DirtyState.DsDirty);
+    l = touch(l, 2 as u32, DirtyState.DsClean);
+    l = touch(l, 3 as u32, DirtyState.DsPinned);
+    assert_eq(size(&l), 3);
+    assert_eq(mru_page(&l), 3 as u32);
+    assert_eq(lru_page(&l), 1 as u32);
+    assert_eq(dirty_count(&l), 1_i64);
+    assert_eq(count_needing_flush(&l), 1_i64);
+    assert_eq(first_evictable(&l), 2 as u32);
+
+    // Re-touching page 1 as clean moves it to MRU and decrements dirty_count
+    l = touch(l, 1 as u32, DirtyState.DsClean);
+    assert_eq(mru_page(&l), 1 as u32);
+    assert_eq(dirty_count(&l), 0_i64);
+}

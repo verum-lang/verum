@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/pcache_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_api, engine
+
+mount core.database.sqlite.native.pcache_api.cache.{new_cache};
+mount core.database.sqlite.native.pcache_api.engine.{
+    FetchOutcome, is_hit, sqlite3_pcache_fetch, sqlite3_pcache_unpin,
+    sqlite3_pcache_truncate, sqlite3_pcache_mark_dirty,
+};
+
+@test
+fn test_pcache_engine_fetch_unpin_dirty_and_truncate() {
+    let mut c = new_cache(2);
+    let o1 = sqlite3_pcache_fetch(&mut c, 1_i64);
+    assert(!is_hit(&o1));
+    let o1_hit = sqlite3_pcache_fetch(&mut c, 1_i64);
+    assert(is_hit(&o1_hit));
+    assert(sqlite3_pcache_mark_dirty(&mut c, 1_i64));
+    assert(sqlite3_pcache_unpin(&mut c, 1_i64));
+
+    let _o2 = sqlite3_pcache_fetch(&mut c, 5_i64);
+    assert_eq(sqlite3_pcache_truncate(&mut c, 2_i64), 1);
+    assert(!is_hit(&FetchOutcome.FoRefused));
+}

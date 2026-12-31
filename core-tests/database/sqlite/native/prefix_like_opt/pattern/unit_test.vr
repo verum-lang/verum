@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/prefix_like_opt/pattern/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prefix_like_opt, pattern
+
+mount core.database.sqlite.native.prefix_like_opt.pattern.{
+    PatternOp, is_wildcard_char, is_escape_char, extract_prefix,
+    has_non_empty_prefix, is_pure_literal,
+};
+
+@test
+fn test_prefix_like_and_glob_pattern_analysis() {
+    let like = PatternOp.PoLike;
+    let glob = PatternOp.PoGlob;
+
+    assert(is_wildcard_char(&like, 0x25 as u8));
+    assert(is_wildcard_char(&like, 0x5F as u8));
+    assert(!is_wildcard_char(&like, 0x2A as u8));
+    assert(is_wildcard_char(&glob, 0x2A as u8));
+    assert(is_wildcard_char(&glob, 0x3F as u8));
+    assert(is_wildcard_char(&glob, 0x5B as u8));
+    assert(is_escape_char(0x5C as u8));
+    assert(!is_escape_char(0x2F as u8));
+
+    assert_eq(extract_prefix(&like, &"abc%def".clone()), "abc");
+    assert_eq(extract_prefix(&like, &"%abc".clone()), "");
+    assert_eq(extract_prefix(&glob, &"usr_[0-9]*".clone()), "usr_");
+
+    assert(has_non_empty_prefix(&like, &"foo_bar".clone()));
+    assert(!has_non_empty_prefix(&like, &"%bar".clone()));
+    assert(is_pure_literal(&like, &"exact".clone()));
+    assert(!is_pure_literal(&like, &"ex_ct".clone()));
+}

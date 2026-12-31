@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/pcache_api/cache/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_api, cache
+
+mount core.database.sqlite.native.pcache_api.cache.{new_cache};
+
+@test
+fn test_pcache_lru_eviction_and_truncate() {
+    let mut c = new_cache(2);
+    assert(!c.pin_page(1_i64));
+    assert(c.pin_page(1_i64));
+    assert(!c.pin_page(2_i64));
+    assert_eq(c.len(), 2);
+    assert_eq(c.pin_count(), 2);
+
+    // Unpin page 1 twice so it becomes LRU evictable, keep page 2 dirty
+    assert(c.unpin_page(1_i64));
+    assert(c.unpin_page(1_i64));
+    assert(c.mark_dirty_page(2_i64));
+    assert(c.unpin_page(2_i64));
+    assert(!c.unpin_page(99_i64));
+    assert(c.mark_clean_page(1_i64));
+
+    // Pinning page 3 evicts clean unpinned page 1
+    assert(!c.pin_page(3_i64));
+    assert_eq(c.len(), 2);
+
+    // Truncate above watermark 2 removes page 3
+    assert_eq(c.truncate(2_i64), 1);
+    assert_eq(c.len(), 1);
+}

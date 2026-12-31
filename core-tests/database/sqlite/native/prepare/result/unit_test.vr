@@ -1,0 +1,22 @@
+// =============================================================================
+// database/sqlite/native/prepare/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, prepare, result
+
+mount core.database.sqlite.native.prepare.result.{
+    PrepareResult, result_name, is_success, extended_code,
+    tail_offset_or_zero, error_offset_or_neg1,
+};
+
+@test
+fn test_prepare_result_empty_semantics() {
+    let empty = PrepareResult.PrEmpty;
+    assert_eq(result_name(&empty), "empty");
+    assert(is_success(&empty));
+    assert_eq(extended_code(&empty), 0);
+    assert_eq(tail_offset_or_zero(&empty), 0);
+    assert_eq(error_offset_or_neg1(&empty), -1);
+}

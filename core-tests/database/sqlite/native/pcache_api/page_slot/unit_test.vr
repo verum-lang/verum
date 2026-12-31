@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/pcache_api/page_slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pcache_api, page_slot
+
+mount core.database.sqlite.native.pcache_api.page_slot.{
+    new_slot, is_pinned, is_evictable, pin, unpin, mark_dirty, mark_clean,
+};
+
+@test
+fn test_pcache_page_slot_pin_dirty_and_eviction() {
+    let mut s = new_slot(1_i64, 1_i64);
+    assert(is_pinned(&s));
+    assert(!is_evictable(&s));
+
+    pin(&mut s, 2_i64);
+    unpin(&mut s);
+    assert(is_pinned(&s));
+    unpin(&mut s);
+    assert(!is_pinned(&s));
+    assert(is_evictable(&s));
+
+    mark_dirty(&mut s);
+    assert(!is_evictable(&s));
+    mark_clean(&mut s);
+    assert(is_evictable(&s));
+}

@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/pager_state_machine/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, pager_state_machine, state
+
+mount core.database.sqlite.native.pager_state_machine.state.{
+    PagerState, state_name, is_writer, has_reserved_lock,
+    has_exclusive_lock, can_read, can_write, is_error,
+};
+
+@test
+fn test_pager_states_and_lock_invariants() {
+    assert_eq(state_name(&PagerState.PsOpen), "OPEN");
+    assert_eq(state_name(&PagerState.PsReader), "READER");
+    assert_eq(state_name(&PagerState.PsWriterLocked), "WRITER_LOCKED");
+    assert_eq(state_name(&PagerState.PsWriterCacheMod), "WRITER_CACHEMOD");
+    assert_eq(state_name(&PagerState.PsWriterDbMod), "WRITER_DBMOD");
+    assert_eq(state_name(&PagerState.PsWriterFinished), "WRITER_FINISHED");
+    assert_eq(state_name(&PagerState.PsError), "ERROR");
+
+    assert(!can_read(&PagerState.PsOpen) && can_read(&PagerState.PsReader));
+    assert(is_writer(&PagerState.PsWriterLocked) && has_reserved_lock(&PagerState.PsWriterLocked));
+    assert(!can_write(&PagerState.PsWriterLocked) && can_write(&PagerState.PsWriterCacheMod));
+    assert(has_exclusive_lock(&PagerState.PsWriterFinished));
+    assert(!has_exclusive_lock(&PagerState.PsWriterDbMod));
+    assert(is_error(&PagerState.PsError) && !is_error(&PagerState.PsOpen));
+}

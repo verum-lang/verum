@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/partial_index_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, partial_index_api, spec
+
+mount core.database.sqlite.native.partial_index_api.spec.{new, is_partial, arity};
+
+@test
+fn test_partial_index_spec_arity_and_predicate() {
+    let p = new(
+        "idx_active_orders".clone(),
+        "orders".clone(),
+        ["customer_id".clone(), "created_at".clone()],
+        "status = 'open'".clone(),
+    );
+    assert(is_partial(&p));
+    assert_eq(arity(&p), 2);
+
+    let full = new("idx_all".clone(), "orders".clone(), ["id".clone()], "".clone());
+    assert(!is_partial(&full));
+    assert_eq(arity(&full), 1);
+}
