@@ -6,6 +6,8 @@
 //! Every backend emits machine code matching the exact same `JitEntryFn` ABI,
 //! exit status codes, PC map layout, and deterministic Tier-0 parity semantics.
 
+mod loop_profile;
+
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedInstruction,
     VerifiedScalarRegion, ViewKind,
@@ -656,28 +658,7 @@ pub(crate) fn compute_loop_reg_plan(
         return LoopRegPlan::default();
     }
 
-    // 1. Exponential loop-nest instruction weighting (1 outside loops; 8, 64, 512... inside).
-    let mut weights: List<u32> = List::with_capacity(n);
-    weights.resize(n, 1u32);
-    let mut backedge_targets: List<usize> = List::new();
-    for (idx, item) in region.instructions.iter().enumerate() {
-        if let Some((target_idx, _, true)) = item.branch_target
-            && target_idx < n
-        {
-            if !backedge_targets.contains(&target_idx) {
-                backedge_targets.push(target_idx);
-            }
-            let lo = target_idx.min(idx);
-            let hi = idx.min(n - 1);
-            for k in lo..=hi {
-                weights[k] = weights[k].saturating_mul(8).min(4096);
-            }
-        }
-    }
-    if backedge_targets.is_empty() {
-        return LoopRegPlan::default();
-    }
-
+    // 1. Compute loop weights and the union of live-ins at loop headers.
     let owned_liveness;
     let liv = match liveness {
         Some(l) => l,
@@ -687,15 +668,21 @@ pub(crate) fn compute_loop_reg_plan(
         }
     };
 
-    let mut live_at_header: List<bool> = List::with_capacity(reg_count);
-    live_at_header.resize(reg_count, false);
-    for &t in backedge_targets.iter() {
-        for r in 0..reg_count {
-            if liv.is_live_in(t, r as u16) {
-                live_at_header[r] = true;
-            }
-        }
+    let mut weights = List::from_elem(0u32, n);
+    let mut headers = List::from_elem(0u64, reg_count.div_ceil(64));
+    if !loop_profile::summarize(
+        &mut weights,
+        |idx| match region.instructions[idx].branch_target {
+            Some((target, _, true)) => Some(target),
+            _ => None,
+        },
+        liv.words_per_instr,
+        &liv.live_in,
+        &mut headers,
+    ) {
+        return LoopRegPlan::default();
     }
+    let live_at_header = |r: usize| headers[r / 64] & (1u64 << (r & 63)) != 0;
 
     // 2. Strict whole-region monomorphism analysis + loop-weighted use/def scoring.
     let mut int_ok: List<bool> = List::with_capacity(reg_count);
@@ -1112,10 +1099,10 @@ pub(crate) fn compute_loop_reg_plan(
             }
             // Don't spend a precious callee-saved GPR on a short-lived temp whose
             // writes are all dead-store-elided or small constants folded by RegCache.
-            if !live_at_header[r] && (!int_non_small_const_def[r] || !reg_needs_mem_in_loop[r]) {
+            if !live_at_header(r) && (!int_non_small_const_def[r] || !reg_needs_mem_in_loop[r]) {
                 continue;
             }
-            let score = if live_at_header[r] {
+            let score = if live_at_header(r) {
                 base.saturating_add(16)
             } else {
                 base / 2
@@ -1152,10 +1139,10 @@ pub(crate) fn compute_loop_reg_plan(
                 continue;
             }
             // Don't waste a callee-saved FP reg on a dead-store-elided basic-block temp.
-            if !live_at_header[r] && !reg_needs_mem_in_loop[r] {
+            if !live_at_header(r) && !reg_needs_mem_in_loop[r] {
                 continue;
             }
-            let score = if live_at_header[r] {
+            let score = if live_at_header(r) {
                 base.saturating_add(64)
             } else {
                 base
