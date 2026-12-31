@@ -1,4 +1,4 @@
-//! One source component, unbounded mathematical Int. No fixed arguments.
+//! One source component or a complete Int function. No fixed arguments.
 //! P is the SHA-256 of exact "int_plan NAME" stdout including its final LF.
 //! Select zero-based ensures S and conjunct C before requesting evidence.
 //! Read the complete source on stdin in every mode.
@@ -6,6 +6,12 @@
 //! symbolic-int --statement NAME P S C
 //! symbolic-int --request Domain|Direct|Then|Else NAME P S C
 //! symbolic-int --replay NAME P S C DOMAIN.packet [ARM.packet ...]
+//! symbolic-int --statement-all NAME P
+//! symbolic-int --replay-all NAME P PACKETS.jsonl
+//!
+//! For the complete function supply one packet per line, each ending in LF.
+//! In selector order, give Domain then Direct or Then, Else. For an empty
+//! domain give just Domain for every selector. The byte limit is shared.
 //!
 //! Requests are compact JSON with NO LF. Supply difference_branch_load
 //! packets in the reviewed order: Domain, then Direct or both Then and Else.
@@ -18,6 +24,10 @@
 //! checked Counterexample or EmptyDomain. Exit 2 with a diagnostic on stderr
 //! gives no conclusion. Neither inspection nor a single verified component
 //! certifies source operators, machine arithmetic, any sibling VC or CLI run.
+//! On exit 2, code and reason are the same stable token. Address indices
+//! are zero-based and null when unknown. Ordinal, slot and component name
+//! the expected occurrence. Branch counts disjunctive cases within one
+//! packet (not Then/Else), row is the index reported by the checker.
 use serde_json::{Value, json};
 use std::{
     env,
@@ -30,30 +40,25 @@ use verum_proof::{
     admission::MAX_BYTES, difference_branch as branch, difference_branch_load as wire,
 };
 use verum_source_proof::{
-    guard_intent::{
-        Error,
-        plan::{
-            build_integer,
-            difference::{
-                ARITHMETIC,
-                symbolic::{Arm, Outcome, Query, Symbolic},
+    guard_intent::plan::{
+        Plan, build_integer,
+        difference::{
+            ARITHMETIC,
+            symbolic::{
+                Arm, Complete, CompleteOutcome, Outcome, Query, Selector, Submission, Symbolic,
             },
         },
     },
     sha256,
 };
 
-fn invalid(error: impl std::fmt::Debug) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
-}
-fn projection(e: Error) -> io::Error {
-    if e == Error::Unsupported {
-        io::Error::new(io::ErrorKind::Unsupported, "unsupported_projection")
-    } else {
-        invalid(e)
-    }
-}
-fn read(input: impl Read, left: &mut usize) -> io::Result<List<u8>> {
+#[path = "symbolic_int/diagnostics.rs"]
+mod diagnostics;
+use diagnostics::{Diagnostic, invalid, projection};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+fn read(input: impl Read, left: &mut usize) -> Result<List<u8>> {
     let mut bytes = List::new();
     io::copy(&mut input.take(*left as u64 + 1), &mut bytes)?;
     *left = left
@@ -62,7 +67,7 @@ fn read(input: impl Read, left: &mut usize) -> io::Result<List<u8>> {
     Ok(bytes)
 }
 
-fn query(name: &str) -> io::Result<Query> {
+fn query(name: &str) -> Result<Query> {
     Ok(match name {
         "Domain" => Query::Domain,
         "Direct" => Query::Violation(Arm::Direct),
@@ -72,17 +77,17 @@ fn query(name: &str) -> io::Result<Query> {
     })
 }
 
-fn request(bound: &Symbolic<'_>, q: Query) -> io::Result<List<u8>> {
+fn request(bound: &Symbolic<'_>, q: Query) -> Result<List<u8>> {
     let bytes = bound
         .with_request(q, |req| serde_json::to_vec(&req))
-        .map_err(projection)??;
+        .map_err(diagnostics::query)??;
     if bytes.len() > MAX_BYTES {
         return Err(invalid("request_limit"));
     }
     Ok(bytes.into())
 }
 
-fn line(code: u8, value: &Value) -> io::Result<(u8, List<u8>)> {
+fn line(code: u8, value: &Value) -> Result<(u8, List<u8>)> {
     let mut b = serde_json::to_vec(value)?;
     b.push(b'\n');
     if b.len() > MAX_BYTES {
@@ -91,26 +96,114 @@ fn line(code: u8, value: &Value) -> io::Result<(u8, List<u8>)> {
     Ok((code, b.into()))
 }
 
-fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
+fn approved(source: &str, name: &str, pin: &str) -> Result<Plan> {
+    let plan = build_integer(source, name).map_err(projection)?;
+    let mut bytes = serde_json::to_vec(&plan)?;
+    bytes.push(b'\n');
+    if sha256(&bytes) != pin {
+        return Err(invalid("plan_mismatch"));
+    }
+    Ok(plan)
+}
+
+fn complete(source: &str, name: &str, pin: &str, file: Option<&str>) -> Result<(u8, List<u8>)> {
+    let plan = approved(source, name, pin)?;
+    let scope = Complete::prepare(source, &plan, &plan).map_err(projection)?;
+    let selectors: List<_> = scope.selectors().collect();
+    let mut reply = json!({
+        "claim":"all_symbolic_int_components","profile":branch::PROFILE,
+        "checker":branch::checker_identity().to_hex().as_str(),
+        "reader":wire::reader_identity().to_hex().as_str(),"arithmetic":ARITHMETIC,
+        "int_plan_sha256":pin,"elaborator":plan.context.elaborator,
+        "source":plan.context.owner,"input_domain":plan.input_domain,
+        "selectors":selectors.as_slice(),"arms":scope.arms()
+    });
+    let Some(file) = file else {
+        return line(0, &reply);
+    };
+    let mut left = MAX_BYTES;
+    let bytes = read(File::open(file)?, &mut left)?;
+    let (outcome, stride) = replay_inventory(&scope, selectors.as_slice(), bytes.as_slice())?;
+    reply["outcome"] = json!(outcome);
+    reply["evidence_sha256"] = json!(sha256(bytes.as_slice()));
+    reply["packets_per_component"] = json!(stride);
+    line(
+        u8::from(outcome != CompleteOutcome::NoViolationInDomain),
+        &reply,
+    )
+}
+
+fn replay_inventory(
+    scope: &Complete<'_>,
+    selectors: &[Selector<'_>],
+    bytes: &[u8],
+) -> Result<(CompleteOutcome, usize)> {
+    let raw = bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(|| invalid("truncated_packet"))?;
+    let width = 1 + scope.arms().len();
+    let max = selectors
+        .len()
+        .checked_mul(width)
+        .ok_or_else(|| invalid("count_limit"))?;
+    let mut packets = List::new();
+    for item in raw.split(|&b| b == b'\n') {
+        if item.is_empty() || item.contains(&b'\r') || packets.len() >= max {
+            return Err(invalid("invalid_packet_sequence"));
+        }
+        packets.push(item);
+    }
+    let stride = match packets.len() {
+        n if n == selectors.len() => 1,
+        n if n == max => width,
+        _ => return Err(invalid("incomplete_inventory")),
+    };
+    let submitted: List<_> = scope
+        .selectors()
+        .zip(packets.as_slice().chunks_exact(stride))
+        .map(|(selector, group)| Submission {
+            selector,
+            domain: group[0],
+            violations: &group[1..],
+        })
+        .collect();
+    let outcome = scope
+        .replay(submitted.as_slice())
+        .map_err(|e| diagnostics::inventory(e, selectors))?;
+    Ok((outcome, stride))
+}
+
+fn run(args: &[&str], source: &str) -> Result<(u8, List<u8>)> {
     let (selector, rest) = match args {
+        ["--statement-all", name, pin] => return complete(source, name, pin, None),
+        ["--replay-all", name, pin, path] => return complete(source, name, pin, Some(path)),
         ["--request", label, rest @ ..] => (Some(query(label)?), rest),
         ["--statement" | "--replay", rest @ ..] => (None, rest),
         _ => return Err(invalid("unknown_mode")),
     };
     let [name, pin, slot, part, paths @ ..] = rest else {
-        return Err(invalid("expected_NAME_PIN_SLOT_COMPONENT"));
+        return Err(invalid("expected_name_pin_slot_component"));
     };
-    let plan = build_integer(source, name).map_err(projection)?;
-    let mut bytes = serde_json::to_vec(&plan)?;
-    bytes.push(b'\n');
-    if sha256(&bytes) != *pin {
-        return Err(invalid("plan_mismatch"));
-    }
-    drop(bytes);
-    let slot = slot.parse::<usize>().map_err(invalid)?;
-    let part = part.parse::<usize>().map_err(invalid)?;
-    let bound = Symbolic::prepare(source, &plan, &plan, slot, part).map_err(projection)?;
-    if args[0] != "--replay" && !paths.is_empty() {
+    let plan = approved(source, name, pin)?;
+    let slot = slot.parse::<usize>().map_err(|_| invalid("invalid_slot"))?;
+    let part = part
+        .parse::<usize>()
+        .map_err(|_| invalid("invalid_component"))?;
+    selected(args[0], selector, paths, &plan, pin, (slot, part), source)
+        .map_err(|e| e.at_selection(&plan, slot, part))
+}
+
+fn selected(
+    mode: &str,
+    selector: Option<Query>,
+    paths: &[&str],
+    plan: &Plan,
+    pin: &str,
+    (slot, part): (usize, usize),
+    source: &str,
+) -> Result<(u8, List<u8>)> {
+    let bound = Symbolic::prepare(source, plan, plan, slot, part).map_err(projection)?;
+    if mode != "--replay" && !paths.is_empty() {
         return Err(invalid("unexpected_evidence"));
     }
     if let Some(q) = selector {
@@ -131,7 +224,7 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
         "component_index":part,"component_id":component.id,"component_span":component.formula.span,
         "arms":bound.arms()
     });
-    if args[0] == "--statement" {
+    if mode == "--statement" {
         let mut requests = List::new();
         for q in
             std::iter::once(Query::Domain).chain(bound.arms().iter().copied().map(Query::Violation))
@@ -157,7 +250,7 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
     let packets: List<_> = proofs.iter().map(List::as_slice).collect();
     let outcome = bound
         .replay(domain.as_slice(), packets.as_slice())
-        .map_err(invalid)?;
+        .map_err(diagnostics::replay)?;
     let digests: List<_> = packets
         .iter()
         .map(|bytes| Text::from(sha256(bytes)))
@@ -168,7 +261,7 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
     line(u8::from(outcome != Outcome::NoViolationInDomain), &reply)
 }
 
-fn command() -> io::Result<ExitCode> {
+fn command() -> Result<ExitCode> {
     let mut args = List::<Text>::new();
     for arg in env::args_os().skip(1) {
         if args.len() >= 8 {
@@ -183,7 +276,7 @@ fn command() -> io::Result<ExitCode> {
     let args: List<_> = args.iter().map(Text::as_str).collect();
     let mut left = MAX_BYTES;
     let source = read(io::stdin().lock(), &mut left)?;
-    let source = std::str::from_utf8(source.as_slice()).map_err(invalid)?;
+    let source = std::str::from_utf8(source.as_slice()).map_err(|_| invalid("non_utf8_source"))?;
     let (code, output) = run(args.as_slice(), source)?;
     let mut out = io::stdout().lock();
     out.write_all(output.as_slice())?;
@@ -193,12 +286,11 @@ fn command() -> io::Result<ExitCode> {
 
 fn main() -> ExitCode {
     command().unwrap_or_else(|e| {
-        let outcome = if e.kind() == io::ErrorKind::Unsupported {
-            "unsupported"
-        } else {
-            "unknown"
-        };
-        eprintln!("{}", json!({"outcome":outcome,"reason":e.to_string()}));
+        eprintln!("{}", e.response());
         ExitCode::from(2)
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/difference_plan/diagnostics.rs"]
+mod tests;

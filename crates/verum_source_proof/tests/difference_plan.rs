@@ -18,6 +18,8 @@ use verum_source_proof::guard_intent::{
     },
 };
 
+#[path = "difference_plan/complete.rs"]
+mod complete;
 #[path = "difference_plan/coverage.rs"]
 mod coverage;
 #[path = "difference_plan/domain.rs"]

@@ -1,7 +1,7 @@
-//! One symbolic postcondition component over unbounded mathematical Int.
+//! One component or the entire ordered inventory over mathematical Int.
 //!
 //! No argument assignments or hidden variable bounds are added. The receiver
-//! first approves the complete source inventory and selects the component.
+//! first approves the complete source inventory and selects the scope.
 //! Domain contains only requires. A violation adds one body equation, its
 //! exact guard when applicable, and denial of that one component. Sibling
 //! postconditions are never premises. Guard and complement partition all
@@ -41,13 +41,47 @@ pub enum Outcome {
     NoViolationInDomain,
 }
 
-pub struct Symbolic<'a> {
+mod complete;
+pub use complete::{Complete, CompleteError, CompleteOutcome, Selector, Submission};
+
+/// Validated once for one complete declaration. The digest of the full plan,
+/// the input premises and the selected body's syntax are shared by all leaves.
+struct Common<'a> {
     variables: List<(&'a str, Sort)>,
     premises: List<(Text, Atom)>,
-    denied: List<(Text, Atom)>,
     result: Term,
     body: Selection,
     prefix: Manifest,
+}
+
+struct Target<'a> {
+    selector: Selector<'a>,
+    denied: List<(Text, Atom)>,
+}
+
+impl<'a> Target<'a> {
+    fn prepare(plan: &'a Plan, index: u16, slot: usize, component: usize) -> Result<Self> {
+        let target = plan
+            .ensures
+            .get(slot)
+            .and_then(|s| s.conjuncts.get(component))
+            .ok_or(Error::Missing)?;
+        let atoms = comparisons(&target.formula, index, Op::Or)?;
+        let id = target.id.as_str();
+        Ok(Self {
+            selector: Selector {
+                slot,
+                component,
+                id,
+            },
+            denied: super::deny(id, atoms.as_slice()),
+        })
+    }
+}
+
+pub struct Symbolic<'a> {
+    common: Common<'a>,
+    target: Target<'a>,
 }
 
 impl<'a> Symbolic<'a> {
@@ -63,30 +97,51 @@ impl<'a> Symbolic<'a> {
         component: usize,
     ) -> Result<Self> {
         let index = check_plan(source, approved, reported)?;
-        let target = approved
-            .ensures
-            .get(slot)
-            .and_then(|s| s.conjuncts.get(component))
-            .ok_or(Error::Missing)?;
+        let target = Target::prepare(approved, index, slot, component)?;
+        let common = Common::prepare(approved, index)?;
+        Ok(Self { common, target })
+    }
+
+    pub fn arms(&self) -> &'static [Arm] {
+        self.common.arms()
+    }
+
+    /// Domain leaves the last (result) coordinate free. This permits even
+    /// constant comparisons without synthesizing a new constrained variable.
+    pub fn with_request<T>(
+        &self,
+        query: Query,
+        receive: impl FnOnce(Request<'_>) -> T,
+    ) -> Result<T> {
+        self.common.with_request(&self.target, query, receive)
+    }
+
+    /// A nonempty domain requires every arm, even after a counterexample.
+    pub fn replay(
+        &self,
+        domain: &[u8],
+        violations: &[&[u8]],
+    ) -> std::result::Result<Outcome, ReplayError> {
+        let mut remaining = MAX_BYTES;
+        self.common
+            .replay(&self.target, domain, violations, &mut remaining)
+    }
+}
+
+impl<'a> Common<'a> {
+    fn prepare(approved: &'a Plan, index: u16) -> Result<Self> {
         let mut premises = List::new();
         append_requires(approved, index, &mut premises)?;
-        let body = selection(&approved.context.result_equals, index)?;
-        let atoms = comparisons(&target.formula, index, Op::Or)?;
-        let denied = super::deny(target.id.as_str(), atoms.as_slice());
-        let mut prefix = Manifest::start(approved, "verum-int-symbolic-component/1")?;
-        prefix.element((slot, component))?;
         Ok(Self {
             variables: variables(approved),
             premises,
-            denied,
             result: Term::Var(index),
-            body,
-            prefix,
+            body: selection(&approved.context.result_equals, index)?,
+            prefix: Manifest::start(approved, "verum-int-symbolic-component/1")?,
         })
     }
-
     /// The verifier selects the arm inventory and its ordering.
-    pub fn arms(&self) -> &'static [Arm] {
+    fn arms(&self) -> &'static [Arm] {
         match self.body {
             Selection::Direct(_) => &[Arm::Direct],
             Selection::Select { .. } => &[Arm::Then, Arm::Else],
@@ -95,8 +150,9 @@ impl<'a> Symbolic<'a> {
 
     /// Domain leaves the last (result) coordinate free. This permits even
     /// constant comparisons without synthesizing a new constrained variable.
-    pub fn with_request<T>(
+    fn with_request<T>(
         &self,
+        target: &Target<'_>,
         query: Query,
         receive: impl FnOnce(Request<'_>) -> T,
     ) -> Result<T> {
@@ -124,10 +180,12 @@ impl<'a> Symbolic<'a> {
                     any: &condition,
                 });
             }
-            rows.extend(fixed_rows(self.denied.as_slice()));
+            rows.extend(fixed_rows(target.denied.as_slice()));
         }
+        let mut prefix = self.prefix.clone();
+        prefix.element((target.selector.slot, target.selector.component))?;
         Ok(receive(Request {
-            source_manifest_sha256: self.prefix.finish(query)?,
+            source_manifest_sha256: prefix.finish(query)?,
             variables: self.variables.as_slice(),
             rows: rows.as_slice(),
         }))
@@ -136,17 +194,18 @@ impl<'a> Symbolic<'a> {
     /// Require a separately checked nonempty domain before accepting all
     /// arm packets in source order. Do not stop at an early counterexample:
     /// even a satisfiable first arm cannot conceal a missing second packet.
-    pub fn replay(
+    fn replay(
         &self,
+        target: &Target<'_>,
         domain: &[u8],
         violations: &[&[u8]],
+        remaining: &mut usize,
     ) -> std::result::Result<Outcome, ReplayError> {
-        let mut remaining = MAX_BYTES;
         let mut check = |query, bytes: &[u8]| {
-            remaining = remaining
+            *remaining = remaining
                 .checked_sub(bytes.len())
                 .ok_or(ReplayError::Packet(wire::Error::ResourceExhausted))?;
-            self.with_request(query, |request| wire::replay(request, bytes))
+            self.with_request(target, query, |request| wire::replay(request, bytes))
                 .map_err(ReplayError::Projection)?
                 .map_err(ReplayError::Packet)
         };
