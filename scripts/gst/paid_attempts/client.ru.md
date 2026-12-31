@@ -13,6 +13,56 @@
 * E содержит `run,events,claims`. Элементы `events` содержат `ordinal,key,action` с непрерывной нумерацией от 1. Порядок по ключу фиксирован. Сначала `publish(pin,probe)`, `ack(pin)`, `read(pin,probe,reply)`, `record(pin,probe,reply)`, затем `commit(id,cost,observed_sha256,source_pin_sha256)`. В JSON тип действия задаётся полем `kind`. Каждый элемент `claims` содержит `key,commit,source,row`, где commit совпадает с ID регистратора, source содержит полный исходник, а row использует формат свидетельства paid-replay с байтовыми адресами.
 * Результаты `projected`, `unmeasured`, `empty`, `loss` различают проекцию, полученный ответ вне рамки, пустую строку и возвращённый null. Для loss данный профиль требует отдельно закреплённого полного исходника и обеих квитанций. Если у источника GST отсутствует квитанция при null, сохраняйте unknown. Пропуск события или обрыв перед фиксацией не считается loss.
 
+### Идентичность попытки
+
+Поля `run.sender`, `run.instance`, `attempts[].key` и `rows[].id` имеют тип JSON string. Каждое значение занимает от 1 до 256 байт UTF-8 после разбора JSON. Обязателен хотя бы один символ, отличный от Unicode White_Space и U+FEFF. Сопоставление точное, без нормализации регистра, пробелов и Unicode. Числа и null запрещены. В пределах запуска ключи попыток попарно различны. То же требование независимо действует для идентификаторов commit. Отправитель до публикации фиксирует пару sender и instance и обеспечивает её уникальность во внешнем реестре. Проверяющий не хранит другие запуски.
+
+Вектор `other-physical-context` даёт следующий полный пример P.
+
+```json
+{
+  "checker": "d0e1ec844aedb62ad9ecc4d96f401f107fe78bc7d3d66f0dd40725aa901ba50e",
+  "profile": "verum-paid-attempts/1",
+  "run": {
+    "sender": "sender/alpha",
+    "instance": "serial/1"
+  },
+  "attempts": [
+    {
+      "key": "attempt-1",
+      "cost": 2,
+      "context": {
+        "pin": "b8d01456af092b1b1371111cdffcfc3a04c2c54f692be36d70e9c78adce28f4f",
+        "probe": "p1",
+        "owner": "o1",
+        "fact": "R T fit here.",
+        "question": "Who fit here?",
+        "question_start": 14,
+        "synthesize": true
+      }
+    }
+  ]
+}
+```
+
+Соответствующее последнее событие E имеет вид
+
+```json
+{
+  "ordinal": 5,
+  "key": "attempt-1",
+  "action": {
+    "kind": "commit",
+    "id": "persisted-1",
+    "cost": 2,
+    "observed_sha256": "3587ed1d568df5586ce1098e8b6885e0b4f88892b36b5527a0c2434036602381",
+    "source_pin_sha256": "7349b3f332e6c41e05beb26637bddb14d71f2d63fdf0253b9de96f8d3fcd6a41"
+  }
+}
+```
+
+Примеры показаны с отступами. При вычислении PPIN и JPIN используйте точные байты файлов `P.json` и `J.json` из `vectors/other-physical-context/` комплекта, включая любые завершающие переводы строк. В том же каталоге доступны `E.json`, оба пина и полный ожидаемый ответ.
+
 ## Воспроизведение
 
 ```sh
