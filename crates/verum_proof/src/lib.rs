@@ -23,6 +23,7 @@ pub mod offset_proof;
 pub mod one_loss;
 pub mod one_loss_execution;
 pub mod one_loss_source;
+pub mod one_loss_utf16;
 #[cfg(feature = "process")]
 pub mod process;
 pub mod projection;
