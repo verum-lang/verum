@@ -19,6 +19,7 @@ pub mod horn_finite;
 pub mod lean_export;
 pub mod limits;
 pub mod offset_proof;
+pub mod one_loss;
 #[cfg(feature = "process")]
 pub mod process;
 pub mod projection;
