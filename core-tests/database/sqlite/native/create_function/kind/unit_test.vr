@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/create_function/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_function, kind
+
+mount core.database.sqlite.native.create_function.kind.{
+    FunctionKind, kind_name, requires_step_and_final,
+    requires_value_and_inverse, callback_count,
+};
+
+@test
+fn test_function_kind_callbacks_and_predicates() {
+    assert_eq(kind_name(&FunctionKind.FkScalar), "scalar");
+    assert_eq(kind_name(&FunctionKind.FkAggregate), "aggregate");
+    assert_eq(kind_name(&FunctionKind.FkWindow), "window");
+
+    assert(!requires_step_and_final(&FunctionKind.FkScalar));
+    assert(requires_step_and_final(&FunctionKind.FkAggregate));
+    assert(requires_step_and_final(&FunctionKind.FkWindow));
+
+    assert(!requires_value_and_inverse(&FunctionKind.FkScalar));
+    assert(!requires_value_and_inverse(&FunctionKind.FkAggregate));
+    assert(requires_value_and_inverse(&FunctionKind.FkWindow));
+
+    assert_eq(callback_count(&FunctionKind.FkScalar), 1);
+    assert_eq(callback_count(&FunctionKind.FkAggregate), 2);
+    assert_eq(callback_count(&FunctionKind.FkWindow), 4);
+}

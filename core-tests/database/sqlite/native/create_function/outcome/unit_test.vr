@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/create_function/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_function, outcome
+
+mount core.database.sqlite.native.create_function.outcome.{
+    CreateFnOutcome, is_ok, outcome_numeric, validate_n_arg,
+};
+
+@test
+fn test_create_function_n_arg_validation() {
+    assert(is_ok(&validate_n_arg(-1)));
+    assert(is_ok(&validate_n_arg(0)));
+    assert(is_ok(&validate_n_arg(127)));
+    assert_eq(outcome_numeric(&validate_n_arg(3)), 0);
+
+    let too_low = validate_n_arg(-2);
+    assert(!is_ok(&too_low));
+    assert_eq(outcome_numeric(&too_low), 21);
+
+    let too_high = validate_n_arg(128);
+    assert(!is_ok(&too_high));
+    assert_eq(outcome_numeric(&too_high), 21);
+
+    assert(is_ok(&CreateFnOutcome.CfOk));
+    assert_eq(outcome_numeric(&CreateFnOutcome.CfMisuse("invalid")), 21);
+}

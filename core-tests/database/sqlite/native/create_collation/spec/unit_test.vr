@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/create_collation/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_collation, spec
+
+mount core.database.sqlite.native.create_collation.spec.{
+    new_spec, with_encoding, mark_lazy, is_utf8,
+};
+
+@test
+fn test_collation_spec_encoding_and_lazy_flag() {
+    let mut s = new_spec("BINARY_CI");
+    assert(is_utf8(&s));
+
+    with_encoding(&mut s, 2);
+    assert(!is_utf8(&s));
+
+    mark_lazy(&mut s);
+    with_encoding(&mut s, 1);
+    assert(is_utf8(&s));
+}

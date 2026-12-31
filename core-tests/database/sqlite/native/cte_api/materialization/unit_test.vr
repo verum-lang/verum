@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/cte_api/materialization/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cte_api, materialization
+
+mount core.database.sqlite.native.cte_api.materialization.{
+    MaterializeHint, hint_name, is_explicit,
+    forces_materialization, forces_inlining, default_hint,
+};
+
+@test
+fn test_cte_materialization_hints() {
+    let def = default_hint();
+    let mat = MaterializeHint.MhMaterialized;
+    let inl = MaterializeHint.MhNotMaterialized;
+
+    assert_eq(hint_name(&def), "default");
+    assert_eq(hint_name(&mat), "MATERIALIZED");
+    assert_eq(hint_name(&inl), "NOT MATERIALIZED");
+
+    assert(!is_explicit(&def));
+    assert(is_explicit(&mat));
+    assert(is_explicit(&inl));
+
+    assert(!forces_materialization(&def));
+    assert(forces_materialization(&mat));
+    assert(!forces_materialization(&inl));
+
+    assert(!forces_inlining(&def));
+    assert(!forces_inlining(&mat));
+    assert(forces_inlining(&inl));
+}

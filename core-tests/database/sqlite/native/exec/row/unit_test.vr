@@ -1,0 +1,21 @@
+// =============================================================================
+// database/sqlite/native/exec/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, exec, row
+
+mount core.database.sqlite.native.exec.row.{exec_column, new_row};
+
+@test
+fn test_exec_row_push_and_len() {
+    let _c = exec_column("id", "1");
+    let mut row = new_row();
+    assert_eq(row.len(), 0);
+
+    row.push("id", "1");
+    row.push("name", "alice");
+    row.push("note", "");
+    assert_eq(row.len(), 3);
+}

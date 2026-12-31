@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/exec/callback/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, exec, callback
+
+mount core.database.sqlite.native.exec.callback.{
+    CallbackDecision, decision_numeric, decision_aborts, from_numeric,
+};
+
+@test
+fn test_exec_callback_decision_roundtrip() {
+    assert_eq(decision_numeric(&CallbackDecision.CdContinue), 0);
+    assert_eq(decision_numeric(&CallbackDecision.CdAbort), 1);
+
+    assert(!decision_aborts(&CallbackDecision.CdContinue));
+    assert(decision_aborts(&CallbackDecision.CdAbort));
+
+    assert(!decision_aborts(&from_numeric(0)));
+    assert(decision_aborts(&from_numeric(1)));
+    assert(decision_aborts(&from_numeric(-7)));
+}

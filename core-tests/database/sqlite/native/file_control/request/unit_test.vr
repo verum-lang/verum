@@ -1,0 +1,18 @@
+// =============================================================================
+// database/sqlite/native/file_control/request/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, file_control, request
+
+mount core.database.sqlite.native.file_control.opcode.{FileCtrlOp};
+mount core.database.sqlite.native.file_control.request.{
+    new_request, main_db_request,
+};
+
+@test
+fn test_file_control_request_constructors() {
+    let _r1 = new_request("temp", FileCtrlOp.FcSync, 0_i64);
+    let _r2 = main_db_request(FileCtrlOp.FcPersistWal, 1_i64);
+}

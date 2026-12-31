@@ -1,0 +1,20 @@
+// =============================================================================
+// database/sqlite/native/create_collation/needed/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_collation, needed
+
+mount core.database.sqlite.native.create_collation.needed.{
+    new_hook, new_request, NeededOutcome, was_fulfilled,
+};
+
+@test
+fn test_collation_needed_hook_and_outcomes() {
+    let _hook = new_hook("icu_loader");
+    let _req = new_request("NOCASE_FR", 1);
+
+    assert(was_fulfilled(&NeededOutcome.NoFulfilled));
+    assert(!was_fulfilled(&NeededOutcome.NoUnknown));
+}

@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/create_function/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_function, spec
+
+mount core.database.sqlite.native.ext.fn_flags.{flags_pure};
+mount core.database.sqlite.native.create_function.spec.{new_spec, pure_spec};
+
+@test
+fn test_function_spec_arity_encoding_and_purity() {
+    let mut s = new_spec("my_concat", -1);
+    assert_eq(s.encoding(), 1);
+    assert(s.is_variadic());
+    assert(!s.is_pure());
+
+    s.with_encoding(4);
+    s.with_flags(flags_pure());
+    assert_eq(s.encoding(), 4);
+    assert(s.is_pure());
+
+    let p = pure_spec("square", 1);
+    assert(!p.is_variadic());
+    assert(p.is_pure());
+    assert_eq(p.encoding(), 1);
+}

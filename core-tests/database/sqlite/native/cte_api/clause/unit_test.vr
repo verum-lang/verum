@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/cte_api/clause/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cte_api, clause
+
+mount core.database.sqlite.native.cte_api.definition.{new as cte_def};
+mount core.database.sqlite.native.cte_api.clause.{
+    new, new_recursive, push, len, is_empty, find, has_duplicate_name,
+};
+
+@test
+fn test_with_clause_lookup_and_duplicate_detection() {
+    let w0 = new();
+    assert(is_empty(&w0));
+    assert_eq(len(&w0), 0);
+    assert(!has_duplicate_name(&w0));
+    assert(find(&w0, &"a") is Maybe.None);
+
+    let w1 = push(w0, cte_def("a", "SELECT 1"));
+    let w2 = push(w1, cte_def("b", "SELECT 2"));
+    assert(!is_empty(&w2));
+    assert_eq(len(&w2), 2);
+    assert(find(&w2, &"a") == Maybe.Some(0));
+    assert(find(&w2, &"b") == Maybe.Some(1));
+    assert(find(&w2, &"c") is Maybe.None);
+    assert(!has_duplicate_name(&w2));
+
+    let w3 = push(w2, cte_def("a", "SELECT 3"));
+    assert(has_duplicate_name(&w3));
+
+    let wr = new_recursive();
+    assert(is_empty(&wr));
+}

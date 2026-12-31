@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/file_control/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, file_control, result
+
+mount core.database.sqlite.native.file_control.result.{
+    FileCtrlResult, is_ok, should_cascade, result_code,
+};
+
+@test
+fn test_file_control_results_and_cascade() {
+    let ok = FileCtrlResult.FrOk;
+    let nf = FileCtrlResult.FrNotFound;
+
+    assert(is_ok(&ok));
+    assert(!should_cascade(&ok));
+    assert_eq(result_code(&ok), 0);
+
+    assert(!is_ok(&nf));
+    assert(should_cascade(&nf));
+    assert_eq(result_code(&nf), 12);
+}

@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/context_api/result/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, context_api, result
+
+mount core.collections.List;
+mount core.database.sqlite.native.context_api.result.{
+    FnResult, result_kind_name, is_error, error_numeric,
+};
+
+@test
+fn test_fn_result_variants_and_predicates() {
+    let r_null = FnResult.FrNull;
+    let r_int = FnResult.FrInt(42_i64);
+    let r_dbl = FnResult.FrDouble(3.5);
+    let r_txt = FnResult.FrText("ok");
+    let mut b: List<u8> = List.new();
+    b.push(1_u8);
+    let r_blob = FnResult.FrBlob(b);
+    let r_zb = FnResult.FrZeroBlob(16_i64);
+
+    assert_eq(result_kind_name(&r_null), "null");
+    assert_eq(result_kind_name(&r_int), "int");
+    assert_eq(result_kind_name(&r_dbl), "double");
+    assert_eq(result_kind_name(&r_txt), "text");
+    assert_eq(result_kind_name(&r_blob), "blob");
+    assert_eq(result_kind_name(&r_zb), "zeroblob");
+
+    assert(!is_error(&r_null));
+    assert(!is_error(&r_int));
+    assert_eq(error_numeric(&r_int), 0);
+}

@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/create_collation/outcome/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_collation, outcome
+
+mount core.database.sqlite.native.create_collation.outcome.{
+    CreateCollationOutcome, is_ok, outcome_numeric, validate,
+};
+
+@test
+fn test_create_collation_validation_and_outcomes() {
+    let ok = validate(&"NATURAL", 1);
+    assert(is_ok(&ok));
+    assert_eq(outcome_numeric(&ok), 0);
+
+    let ok16 = validate(&"NATURAL", 4);
+    assert(is_ok(&ok16));
+
+    let bad_empty = validate(&"", 1);
+    assert(!is_ok(&bad_empty));
+    assert_eq(outcome_numeric(&bad_empty), 21);
+
+    let bad_enc = validate(&"NATURAL", 99);
+    assert(!is_ok(&bad_enc));
+    assert_eq(outcome_numeric(&bad_enc), 21);
+
+    assert(is_ok(&CreateCollationOutcome.CcOk));
+    assert_eq(outcome_numeric(&CreateCollationOutcome.CcMisuse("bad")), 21);
+}

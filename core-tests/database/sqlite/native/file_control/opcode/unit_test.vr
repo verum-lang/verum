@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/file_control/opcode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, file_control, opcode
+
+mount core.database.sqlite.native.file_control.opcode.{
+    FileCtrlOp, op_numeric, op_name, is_writable,
+};
+
+@test
+fn test_file_control_opcodes_names_and_writability() {
+    assert_eq(op_numeric(&FileCtrlOp.FcLockstate), 1);
+    assert_eq(op_name(&FileCtrlOp.FcLockstate), "SQLITE_FCNTL_LOCKSTATE");
+    assert(!is_writable(&FileCtrlOp.FcLockstate));
+
+    assert_eq(op_numeric(&FileCtrlOp.FcPersistWal), 10);
+    assert_eq(op_name(&FileCtrlOp.FcPersistWal), "SQLITE_FCNTL_PERSIST_WAL");
+    assert(is_writable(&FileCtrlOp.FcPersistWal));
+
+    assert_eq(op_numeric(&FileCtrlOp.FcPragma), 14);
+    assert_eq(op_name(&FileCtrlOp.FcPragma), "SQLITE_FCNTL_PRAGMA");
+
+    assert_eq(op_numeric(&FileCtrlOp.FcMmapSize), 18);
+    assert_eq(op_name(&FileCtrlOp.FcMmapSize), "SQLITE_FCNTL_MMAP_SIZE");
+    assert(is_writable(&FileCtrlOp.FcMmapSize));
+
+    assert_eq(op_numeric(&FileCtrlOp.FcDataVersion), 36);
+    assert_eq(op_name(&FileCtrlOp.FcDataVersion), "SQLITE_FCNTL_DATA_VERSION");
+    assert(!is_writable(&FileCtrlOp.FcDataVersion));
+
+    assert_eq(op_numeric(&FileCtrlOp.FcReserveBytes), 39);
+    assert(is_writable(&FileCtrlOp.FcReserveBytes));
+
+    assert_eq(op_numeric(&FileCtrlOp.FcUnknown(999)), 999);
+    assert_eq(op_name(&FileCtrlOp.FcUnknown(999)), "SQLITE_FCNTL");
+}

@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/context_api/auxdata/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, context_api, auxdata
+
+mount core.database.sqlite.native.context_api.auxdata.{new_slot, new_registry};
+
+@test
+fn test_aux_registry_set_overwrite_get_and_clear() {
+    let _s = new_slot(0, 100_i64);
+    let mut reg = new_registry();
+    assert_eq(reg.len(), 0);
+    assert_eq(reg.get(0), 0_i64);
+
+    assert_eq(reg.set(0, 0x100_i64), 0_i64);
+    assert_eq(reg.set(2, 0x200_i64), 0_i64);
+    assert_eq(reg.len(), 2);
+    assert_eq(reg.get(0), 0x100_i64);
+    assert_eq(reg.get(2), 0x200_i64);
+
+    // Overwrite returns previous handle
+    assert_eq(reg.set(0, 0x300_i64), 0x100_i64);
+    assert_eq(reg.get(0), 0x300_i64);
+    assert_eq(reg.len(), 2);
+
+    reg.clear();
+    assert_eq(reg.len(), 0);
+    assert_eq(reg.get(0), 0_i64);
+}

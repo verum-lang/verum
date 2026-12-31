@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/context_api/context/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, context_api, context
+
+mount core.database.sqlite.native.context_api.result.{FnResult, result_kind_name};
+mount core.database.sqlite.native.context_api.context.{new_context};
+
+@test
+fn test_function_context_aggregate_auxdata_and_result() {
+    let mut ctx = new_context(7_i64, 0xABCD_i64);
+    assert_eq(ctx.sqlite3_context_db_handle(), 7_i64);
+    assert_eq(ctx.sqlite3_user_data(), 0xABCD_i64);
+    assert_eq(result_kind_name(ctx.current_result()), "null");
+
+    // Aggregate context: n == 0 queries without allocating; first n > 0 allocates once
+    assert_eq(ctx.sqlite3_aggregate_context(0), 0);
+    assert_eq(ctx.sqlite3_aggregate_context(64), 64);
+    assert_eq(ctx.sqlite3_aggregate_context(128), 64);
+
+    assert_eq(ctx.sqlite3_set_auxdata(1, 0x55_i64), 0_i64);
+    assert_eq(ctx.sqlite3_get_auxdata(1), 0x55_i64);
+    assert_eq(ctx.sqlite3_set_auxdata(1, 0x66_i64), 0x55_i64);
+
+    ctx.set_result(FnResult.FrText("hello"));
+    ctx.sqlite3_result_subtype(74);
+    assert_eq(result_kind_name(ctx.current_result()), "text");
+}

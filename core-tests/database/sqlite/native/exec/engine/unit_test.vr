@@ -1,0 +1,17 @@
+// =============================================================================
+// database/sqlite/native/exec/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, exec, engine
+
+mount core.database.sqlite.native.exec.engine.{ExecOutcome, outcome_name};
+
+@test
+fn test_exec_outcome_variants_and_names() {
+    assert_eq(outcome_name(&ExecOutcome.EoOk), "ok");
+    assert_eq(outcome_name(&ExecOutcome.EoAborted), "aborted");
+    assert_eq(outcome_name(&ExecOutcome.EoError("prepare failed")), "error");
+    assert_eq(outcome_name(&ExecOutcome.EoError("constraint")), "error");
+}

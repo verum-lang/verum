@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/cte_api/definition/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cte_api, definition
+
+mount core.collections.List;
+mount core.database.sqlite.native.cte_api.materialization.{MaterializeHint};
+mount core.database.sqlite.native.cte_api.definition.{
+    new, with_columns, with_hint, as_recursive,
+    has_explicit_columns, arity, forces_materialize, forces_inline,
+};
+
+@test
+fn test_cte_definition_columns_hints_and_recursive() {
+    let d0 = new("recent_orders", "SELECT id, total FROM orders");
+    assert(!has_explicit_columns(&d0));
+    assert_eq(arity(&d0), 0);
+    assert(!forces_materialize(&d0));
+    assert(!forces_inline(&d0));
+
+    let mut cols: List<Text> = List.new();
+    cols.push("id");
+    cols.push("total");
+    let d1 = with_hint(with_columns(d0, cols), MaterializeHint.MhMaterialized);
+    assert(has_explicit_columns(&d1));
+    assert_eq(arity(&d1), 2);
+    assert(forces_materialize(&d1));
+    assert(!forces_inline(&d1));
+
+    let d2 = as_recursive(with_hint(new("tree", "SELECT 1"), MaterializeHint.MhNotMaterialized));
+    assert(!forces_materialize(&d2));
+    assert(forces_inline(&d2));
+}
