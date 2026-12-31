@@ -304,14 +304,17 @@ impl<'s> CompilationPipeline<'s> {
         // Step 2: Create VBC interpreter with output capture enabled
         let mut image = InterpreterImage::from_linked(vbc_module)?;
         image.prepare_dispatch();
-        let mut interpreter = image.instantiate(InterpreterConfig {
+        let config = InterpreterConfig {
             program_arguments: self.session.program_arguments(List::new()),
             target_capabilities: self.session.execution_target()?,
             count_instructions: true,
             max_instructions: 1_000_000_000,
             cancel_flag: self.session.options().cancel_flag.clone(),
+            // Keep ambient process flags out of instruction-counted tests.
+            jit_policy: verum_vbc::jit::JitPolicy::Disabled,
             ..InterpreterConfig::default()
-        })?;
+        };
+        let mut interpreter = self.session.instantiate_interpreter(image, config)?;
         interpreter.state.enable_output_capture();
 
         // Step 2b: Global constructors, exactly as `phase_interpret` and

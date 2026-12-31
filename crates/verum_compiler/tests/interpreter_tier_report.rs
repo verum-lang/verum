@@ -28,9 +28,12 @@ fn run() -> Session {
         output: dir.path().join("out"),
         ..Default::default()
     });
+    session.set_jit_reporting(true);
     let result = CompilationPipeline::new_interpreter(&mut session).run_interpreter(List::new());
     if verum_compiler::embedded_stdlib_vbc::has_runtime_archive() {
         result.unwrap();
+        let report = session.take_jit_report().unwrap();
+        assert!(report.run_ok && !report.runtime_diagnostics);
         assert_eq!(session.take_exit_code(), Some(42));
     } else {
         // Source-only bootstrap still type checks and builds the VBC tier
@@ -43,6 +46,7 @@ fn run() -> Session {
         );
         assert_eq!(session.take_exit_code(), None);
         assert!(session.take_compiled_vbc().is_none());
+        assert!(session.take_jit_report().is_none());
     }
     assert_eq!(session.error_count(), 0);
     // No file or reparse is available when a report is requested.

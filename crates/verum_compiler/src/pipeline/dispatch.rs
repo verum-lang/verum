@@ -224,6 +224,7 @@ impl<'s> CompilationPipeline<'s> {
 
     /// Run complete compilation (all phases)
     pub fn run_full_compilation(&mut self) -> Result<()> {
+        self.session.begin_execution();
         let start = Instant::now();
 
         // Phase 1: Lexing

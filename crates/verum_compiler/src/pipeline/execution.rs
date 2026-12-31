@@ -3,7 +3,7 @@
 //! Project hits additionally verify the declaration in the requested source.
 
 use super::CompilationPipeline;
-use crate::session::Session;
+use crate::session::{JitReport, Session};
 use anyhow::Result;
 use verum_common::{List, Text};
 use verum_vbc::interpreter::{Interpreter as VbcInterpreter, InterpreterConfig, InterpreterImage};
@@ -71,6 +71,51 @@ impl Session {
         std::iter::once(program).chain(arguments).collect()
     }
 
+    /// Apply session permission before VM creation can allocate a code cache.
+    /// The caller owns all other settings, including budgets and cancellation.
+    pub(crate) fn instantiate_interpreter(
+        &self,
+        image: InterpreterImage,
+        mut config: InterpreterConfig,
+    ) -> verum_vbc::interpreter::InterpreterResult<VbcInterpreter> {
+        if let Some(policy) = self.options().baseline_jit_policy {
+            config.jit_policy = policy;
+        }
+        image.instantiate(config)
+    }
+
+    pub(crate) fn configure_interpreter_diagnostics(
+        &self,
+        interpreter: &mut VbcInterpreter,
+    ) -> Result<()> {
+        if self.options().runtime_diagnostics {
+            interpreter
+                .state
+                .enable_cbgr_diagnostics(verum_vbc::interpreter::diagnostics::MAX_CBGR_EVENTS)?;
+            interpreter.state.enable_method_dispatch_profile(
+                verum_common::runtime_diagnostics::MAX_METHOD_DISPATCH_SITES,
+            )?;
+            interpreter
+                .state
+                .tasks
+                .enable_diagnostics(verum_common::runtime_diagnostics::MAX_ASYNC_TASK_ROWS)?;
+        }
+        Ok(())
+    }
+
+    /// A short constructor or the whole entry can fit between dispatch polls.
+    pub(crate) fn check_execution_cancelled(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .options()
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+            "VBC execution cancelled"
+        );
+        Ok(())
+    }
+
     /// One execution path for freshly compiled, cached and argument-bearing
     /// programs. Constructors, permissions and diagnostic capture share the
     /// same lifecycle, including failures before the entry body returns.
@@ -88,7 +133,8 @@ impl Session {
         // standalone program without machine queries needs no backend.
         let needs_machine = self.explicit_machine() || verum_vbc::target::may_query_machine(image.module());
         let target_capabilities = if needs_machine { self.execution_target()? } else { None };
-        if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+        let trace_phases = std::env::var_os("VERUM_TRACE_PHASES").is_some();
+        if trace_phases {
             eprintln!("[vm] execution target requested={needs_machine}");
         }
         let config = InterpreterConfig {
@@ -107,7 +153,7 @@ impl Session {
             ..InterpreterConfig::default()
         };
         let admitted = image.module().clone();
-        let mut interpreter = image.instantiate(config)?;
+        let mut interpreter = self.instantiate_interpreter(image, config)?;
         if let Some(policy) = self.take_script_permission_policy() {
             interpreter.state.permission_router.set_policy(policy.0);
             if let Some(target_policy) = policy.1 {
@@ -117,44 +163,35 @@ impl Session {
                     .set_target_policy(target_policy);
             }
         }
-        if self.options().runtime_diagnostics {
-            interpreter
-                .state
-                .enable_cbgr_diagnostics(verum_vbc::interpreter::diagnostics::MAX_CBGR_EVENTS)?;
-            interpreter.state.enable_method_dispatch_profile(
-                verum_common::runtime_diagnostics::MAX_METHOD_DISPATCH_SITES,
-            )?;
-            interpreter
-                .state
-                .tasks
-                .enable_diagnostics(verum_common::runtime_diagnostics::MAX_ASYNC_TASK_ROWS)?;
-        }
-        // Even an entire short constructor can fit between two polls of
-        // the dispatch loop. Check cancellation at the entry boundaries.
-        let check_cancelled = || {
-            anyhow::ensure!(
-                !self
-                    .options()
-                    .cancel_flag
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
-                "VBC execution cancelled"
-            );
-            Ok::<(), anyhow::Error>(())
-        };
+        self.configure_interpreter_diagnostics(&mut interpreter)?;
+        let mut capture_jit = false;
         let result = (|| {
             let main = Self::find_main_function_id(&interpreter.state.module, entry_name)?;
-            check_cancelled()?;
+            self.check_execution_cancelled()?;
+            capture_jit = self.jit_reporting();
             mark("constructors_begin");
             interpreter
                 .run_global_ctors()
                 .map_err(|error| anyhow::anyhow!("VBC global_ctors error: {error:?}"))?;
-            check_cancelled()?;
+            self.check_execution_cancelled()?;
             mark("entry_call");
             let result = Self::invoke_application(&mut interpreter, main);
             mark("entry_return");
             self.finalize_run_result(result)
         })();
+        if trace_phases || capture_jit {
+            let report = baseline_jit_report(
+                &interpreter,
+                self.options().runtime_diagnostics,
+                result.is_ok(),
+            );
+            if capture_jit {
+                self.record_jit_report(report);
+            }
+            if trace_phases {
+                trace_baseline_jit(&report);
+            }
+        }
         if let Some(cbgr) = interpreter.state.cbgr_report()
             && let Some(method_dispatch) = interpreter.state.method_dispatch_report()
             && let Some(async_tasks) = interpreter.state.tasks.diagnostics_report()
@@ -288,4 +325,68 @@ impl Session {
             )),
         }
     }
+}
+
+#[cold]
+fn baseline_jit_report(vm: &VbcInterpreter, runtime_diagnostics: bool, run_ok: bool) -> JitReport {
+    use verum_vbc::jit::JitPolicy;
+
+    let config = &vm.state.config;
+    let cache = vm.state.baseline_jit();
+    let exits = cache.map(|c| c.live_frame_exits()).unwrap_or_default();
+    let code_bytes = cache.map_or(0, |c| c.arena_code_bytes());
+    let status = match config.jit_policy {
+        JitPolicy::Disabled => "disabled",
+        JitPolicy::AllowNative if cache.is_none() => "no_cache",
+        JitPolicy::AllowNative if exits.returned > 0 => "returned",
+        JitPolicy::AllowNative if exits.deoptimized > 0 => "deoptimized_only",
+        JitPolicy::AllowNative if code_bytes > 0 => "code_no_exit",
+        JitPolicy::AllowNative => "cache_no_exit",
+    };
+    JitReport {
+        policy: match config.jit_policy {
+            JitPolicy::Disabled => "Disabled",
+            JitPolicy::AllowNative => "AllowNative",
+        },
+        status,
+        cache: cache.is_some(),
+        cache_verified_functions: cache.map_or(0, |c| c.verified_functions()),
+        typed_facts: vm.state.module.typed_facts.len(),
+        code_bytes,
+        returned: exits.returned,
+        deoptimized: exits.deoptimized,
+        runtime_diagnostics,
+        count_instructions: config.count_instructions,
+        cancel_flag: config.cancel_flag.is_some(),
+        timeout_ms: config.timeout_ms,
+        max_instructions: config.max_instructions,
+        run_ok,
+    }
+}
+
+#[cold]
+fn trace_baseline_jit(report: &JitReport) {
+    use std::io::Write;
+
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "[vm] baseline_jit policy={} status={} cache={} cache_verified_functions={} \
+         typed_facts={} code_bytes={} returned={} deoptimized={} \
+         runtime_diagnostics={} count_instructions={} cancel_flag={} \
+         timeout_ms={} max_instructions={} run_ok={}",
+        report.policy,
+        report.status,
+        report.cache,
+        report.cache_verified_functions,
+        report.typed_facts,
+        report.code_bytes,
+        report.returned,
+        report.deoptimized,
+        report.runtime_diagnostics,
+        report.count_instructions,
+        report.cancel_flag,
+        report.timeout_ms,
+        report.max_instructions,
+        report.run_ok,
+    );
 }

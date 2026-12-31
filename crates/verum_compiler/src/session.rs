@@ -482,6 +482,7 @@ pub struct Session {
     pending_exit_code: Shared<RwLock<Option<i32>>>,
 
     runtime_report: Shared<RwLock<Option<RuntimeMeasurements>>>,
+    jit_report: Option<Shared<RwLock<Option<JitReport>>>>,
 
     /// AOT permission policy serialised as data (rather than a
     /// closure) so the LLVM lowerer can bake it into the generated
@@ -533,6 +534,29 @@ pub struct RuntimeMeasurements {
     pub async_tasks: verum_common::runtime_diagnostics::AsyncTaskReport,
 }
 
+/// Final baseline JIT snapshot for one VM invocation, including constructors.
+/// A populated arena is evidence of code generation. Zero code and zero
+/// exits leave compilation attempts unknown. A deoptimization can be an
+/// entry guard with no guest progress. Returns include clean loop exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct JitReport {
+    pub policy: &'static str,
+    pub status: &'static str,
+    pub cache: bool,
+    pub cache_verified_functions: usize,
+    pub typed_facts: usize,
+    pub code_bytes: usize,
+    pub returned: u64,
+    pub deoptimized: u64,
+    pub runtime_diagnostics: bool,
+    pub count_instructions: bool,
+    pub cancel_flag: bool,
+    pub timeout_ms: u64,
+    pub max_instructions: u64,
+    /// Includes a guest-requested process exit, even with a nonzero code.
+    pub run_ok: bool,
+}
+
 impl Session {
     /// Create a new compilation session.
     ///
@@ -569,6 +593,7 @@ impl Session {
             last_compiled_vbc: Shared::new(RwLock::new(None)),
             pending_exit_code: Shared::new(RwLock::new(None)),
             runtime_report: Shared::new(RwLock::new(None)),
+            jit_report: None,
             script_permission_policy: Shared::new(RwLock::new(None)),
             #[cfg(feature = "aot")]
             aot_permission_policy: Shared::new(RwLock::new(None)),
@@ -802,6 +827,31 @@ impl Session {
         self.pending_exit_code.write().take();
         self.last_compiled_vbc.write().take();
         self.runtime_report.write().take();
+        let _ = self.take_jit_report();
+    }
+
+    /// Request a final JIT snapshot on each execution, independently of
+    /// runtime diagnostics. Disabling also drops any unread snapshot.
+    pub fn set_jit_reporting(&mut self, enabled: bool) {
+        if enabled != self.jit_report.is_some() {
+            self.jit_report = enabled.then(|| Shared::new(RwLock::new(None)));
+        }
+    }
+
+    /// Consume the latest snapshot once. Each new execution request clears
+    /// it before admission. A failure during VM execution has run_ok=false.
+    pub fn take_jit_report(&self) -> Option<JitReport> {
+        self.jit_report.as_ref()?.write().take()
+    }
+
+    pub(crate) fn jit_reporting(&self) -> bool {
+        self.jit_report.is_some()
+    }
+
+    pub(crate) fn record_jit_report(&self, report: JitReport) {
+        if let Some(slot) = &self.jit_report {
+            *slot.write() = Some(report);
+        }
     }
 
     pub(crate) fn record_runtime_report(&self, report: RuntimeMeasurements) {
@@ -1316,6 +1366,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             last_compiled_vbc: Shared::new(RwLock::new(None)),
             pending_exit_code: Shared::new(RwLock::new(None)),
             runtime_report: Shared::new(RwLock::new(None)),
+            jit_report: None,
             script_permission_policy: Shared::new(RwLock::new(None)),
             #[cfg(feature = "aot")]
             aot_permission_policy: Shared::new(RwLock::new(None)),

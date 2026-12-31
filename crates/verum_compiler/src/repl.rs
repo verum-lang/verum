@@ -29,11 +29,15 @@ use tracing::debug;
 use verum_ast::{FileId, ItemKind};
 use verum_common::Text;
 use verum_lexer::Lexer;
-use verum_vbc::interpreter::Interpreter;
+use verum_vbc::interpreter::{Interpreter, InterpreterConfig, InterpreterImage};
 
 use crate::options::CompilerOptions;
 use crate::pipeline::CompilationPipeline;
 use crate::session::Session;
+
+#[cfg(test)]
+#[path = "../tests/unit/repl_image.rs"]
+mod image_tests;
 
 const MAX_HISTORY_ENTRIES: usize = 500;
 
@@ -726,14 +730,43 @@ impl Repl {
         opts
     }
 
-    fn validate_session_source(&self) -> Result<()> {
-        let source = self.assemble_source(None);
+    fn compile_session_source(&self, source: &str) -> Result<std::sync::Arc<verum_vbc::VbcModule>> {
+        // Drop the private session's recorded Arc before image admission
+        // needs exclusive access to the finalized module.
         let mut session = Session::new(self.repl_compiler_options());
         let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
         pipeline
-            .compile_string_to_vbc(&source)
-            .map(|_| ())
+            .compile_string_to_vbc(source)
             .map_err(|e| anyhow::anyhow!("{}", format_session_errors(&session, e)))
+    }
+
+    fn validate_session_source(&self) -> Result<()> {
+        self.compile_session_source(&self.assemble_source(None)).map(drop)
+    }
+
+    fn compile_cell_image(&self, source: &str) -> Result<InterpreterImage> {
+        let mut image = InterpreterImage::from_linked(self.compile_session_source(source)?)?;
+        image.prepare_dispatch();
+        Ok(image)
+    }
+
+    fn start_cell_vm(&self, image: InterpreterImage) -> Result<Interpreter> {
+        let config = InterpreterConfig {
+            timeout_ms: 0,
+            max_instructions: 0,
+            cancel_flag: self.session.options().cancel_flag.clone(),
+            target_capabilities: self.session.execution_target()?,
+            ..InterpreterConfig::default()
+        };
+        let mut interpreter = self.session.instantiate_interpreter(image, config)?;
+        interpreter.state.enable_output_capture();
+        self.session.configure_interpreter_diagnostics(&mut interpreter)?;
+        self.session.check_execution_cancelled()?;
+        interpreter
+            .run_global_ctors()
+            .map_err(|e| anyhow::anyhow!("runtime init error: {e:?}"))?;
+        self.session.check_execution_cancelled()?;
+        Ok(interpreter)
     }
 
     fn compile_and_run_cell(&mut self, cell_code: &str) -> Result<(String, f64, f64)> {
@@ -747,13 +780,10 @@ impl Repl {
         let source = self.assemble_source(Some(&wrapped_cell));
 
         let t_compile = Instant::now();
-        let mut session = Session::new(self.repl_compiler_options());
-        let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
-        let vbc_module = pipeline
-            .compile_string_to_vbc(&source)
-            .map_err(|e| anyhow::anyhow!("{}", format_session_errors(&session, e)))?;
+        let image = self.compile_cell_image(&source)?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
+        let vbc_module = image.module();
         let entry_id = match vbc_module.entry_main_for(None) {
             verum_vbc::module::EntryMain::Unique { index } => vbc_module.functions[index].id,
             verum_vbc::module::EntryMain::None => {
@@ -768,14 +798,7 @@ impl Repl {
         };
 
         let t_run = Instant::now();
-        let mut interpreter = Interpreter::new(vbc_module);
-        interpreter.state.enable_output_capture();
-        interpreter.state.config.timeout_ms = 0;
-        interpreter.state.config.max_instructions = 0;
-        interpreter.state.config.target_capabilities = self.session.execution_target()?;
-        interpreter
-            .run_global_ctors()
-            .map_err(|e| anyhow::anyhow!("runtime init error: {e:?}"))?;
+        let mut interpreter = self.start_cell_vm(image)?;
         interpreter
             .execute_function(entry_id)
             .map_err(|e| anyhow::anyhow!("runtime error: {e:?}"))?;

@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use verum_common::{List, Text};
+pub use verum_vbc::jit::JitPolicy;
 
 use crate::language_features::LanguageFeatures;
 use crate::lint::LintConfig;
@@ -355,6 +356,13 @@ pub struct CompilerOptions {
     /// Disabled by default; no implication of complete memory-safety coverage.
     pub runtime_diagnostics: bool,
 
+    /// Baseline JIT permission for this session. An explicit choice takes
+    /// precedence over `VERUM_BASELINE_JIT`, including `Some(JitPolicy::Disabled)`.
+    /// With `None`, ordinary runs and REPL cells inherit the VM default.
+    /// The instruction-counting test harness defaults to disabled.
+    /// Permission alone does not imply a native transition.
+    pub baseline_jit_policy: Option<JitPolicy>,
+
     /// Output file (binary/executable)
     pub output: PathBuf,
 
@@ -678,6 +686,7 @@ impl Default for CompilerOptions {
         Self {
             input: PathBuf::new(),
             runtime_diagnostics: false,
+            baseline_jit_policy: None,
             output: PathBuf::new(),
             verify_mode: VerifyMode::default(),
             verify_strategy: VerifyStrategy::default(),

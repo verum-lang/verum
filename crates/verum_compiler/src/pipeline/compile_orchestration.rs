@@ -73,6 +73,9 @@ impl<'s> CompilationPipeline<'s> {
     /// This is a convenience method for testing and simple use cases.
     /// It compiles the given source code as a single module.
     pub fn compile_string(&mut self, source: &str) -> Result<()> {
+        if self.mode == CompilationMode::Interpret {
+            self.session.begin_execution();
+        }
         let start = Instant::now();
 
         info!("Compiling source string ({} bytes)", source.len());
