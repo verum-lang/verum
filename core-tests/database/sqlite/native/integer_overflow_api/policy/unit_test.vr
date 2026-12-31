@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/integer_overflow_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, integer_overflow_api, policy
+
+mount core.database.sqlite.native.integer_overflow_api.policy.{
+    int64_max, int64_min, OverflowPolicy, policy_name,
+    default_for_arith, default_for_bitwise, default_for_cast,
+    can_silently_promote, is_deterministic_on_overflow,
+};
+
+@test
+fn test_integer_overflow_policies_and_bounds() {
+    assert(int64_max() > 0_i64);
+    assert(int64_min() < 0_i64);
+
+    let arith = default_for_arith();
+    let bit = default_for_bitwise();
+    let cast = default_for_cast();
+
+    assert_eq(policy_name(&arith), "promote_real");
+    assert_eq(policy_name(&bit), "wrap");
+    assert_eq(policy_name(&cast), "error");
+
+    assert(can_silently_promote(&arith));
+    assert(!can_silently_promote(&bit));
+    assert(!can_silently_promote(&cast));
+
+    assert(is_deterministic_on_overflow(&OverflowPolicy.OpError));
+    assert(is_deterministic_on_overflow(&OverflowPolicy.OpPromoteReal));
+    assert(is_deterministic_on_overflow(&OverflowPolicy.OpWrap));
+}

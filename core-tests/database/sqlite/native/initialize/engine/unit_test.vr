@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/initialize/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, initialize, engine
+
+mount core.database.sqlite.native.shutdown.subsystem.{ShutdownSubsystem};
+mount core.database.sqlite.native.initialize.engine.{
+    new_engine, drive_full,
+};
+
+@test
+fn test_init_engine_bringup_idempotence_and_failure() {
+    let mut eng = new_engine();
+    assert(!eng.is_ready());
+    assert(eng.total_subsystems() > 0);
+    assert(drive_full(&mut eng));
+    assert(eng.is_ready());
+
+    // Once running, begin() is an idempotent no-op returning false
+    assert(!eng.begin(ShutdownSubsystem.SsMutex));
+
+    let mut failing = new_engine();
+    assert(failing.begin(ShutdownSubsystem.SsMem));
+    failing.fail("allocator init failed".clone());
+    assert(!failing.is_ready());
+}

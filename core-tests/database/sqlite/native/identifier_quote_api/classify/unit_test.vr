@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/identifier_quote_api/classify/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, identifier_quote_api, classify
+
+mount core.database.sqlite.native.identifier_quote_api.style.{style_name};
+mount core.database.sqlite.native.identifier_quote_api.classify.{
+    classify, bare_is_valid,
+};
+
+@test
+fn test_identifier_classify_and_bare_validation() {
+    assert_eq(style_name(&classify(&"users".clone())), "bare");
+    assert_eq(style_name(&classify(&"x".clone())), "bare");
+    assert_eq(style_name(&classify(&"\"select\"".clone())), "double_quote");
+    assert_eq(style_name(&classify(&"[my col]".clone())), "bracket");
+    assert_eq(style_name(&classify(&"`orders`".clone())), "backtick");
+    assert_eq(style_name(&classify(&"[unclosed".clone())), "bare");
+
+    assert(bare_is_valid(&"user_id1$".clone()));
+    assert(bare_is_valid(&"_tmp".clone()));
+    assert(!bare_is_valid(&"".clone()));
+    assert(!bare_is_valid(&"1abc".clone()));
+    assert(!bare_is_valid(&"bad-name".clone()));
+}

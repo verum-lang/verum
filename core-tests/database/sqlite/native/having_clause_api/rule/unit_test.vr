@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/having_clause_api/rule/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, having_clause_api, rule
+
+mount core.database.sqlite.native.having_clause_api.reference.{ExprRefKind};
+mount core.database.sqlite.native.having_clause_api.rule.{
+    verdict_name, is_accepted, classify,
+};
+
+@test
+fn test_having_clause_validation_verdicts() {
+    let ok_grp = classify(&[ExprRefKind.ErkGroupByColumn, ExprRefKind.ErkConstantExpr], true);
+    assert(is_accepted(&ok_grp));
+    assert_eq(verdict_name(&ok_grp), "ok");
+
+    let ok_agg = classify(&[ExprRefKind.ErkAggregateCall, ExprRefKind.ErkConstantExpr], false);
+    assert(is_accepted(&ok_agg));
+    assert_eq(verdict_name(&ok_agg), "ok");
+
+    let bad_bare = classify(&[ExprRefKind.ErkAggregateCall, ExprRefKind.ErkBareColumn], true);
+    assert(!is_accepted(&bad_bare));
+    assert_eq(verdict_name(&bad_bare), "bare_column");
+
+    let no_agg = classify(&[ExprRefKind.ErkConstantExpr], false);
+    assert(!is_accepted(&no_agg));
+    assert_eq(verdict_name(&no_agg), "no_group_by_no_agg");
+}

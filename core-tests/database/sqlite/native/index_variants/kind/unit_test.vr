@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/index_variants/kind/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_variants, kind
+
+mount core.database.sqlite.native.index_variants.kind.{
+    IndexKind, kind_name, is_unique, is_partial, partial_predicate,
+};
+
+@test
+fn test_index_kind_taxonomy_and_partial_predicate() {
+    let plain = IndexKind.IkPlain;
+    let uniq = IndexKind.IkUnique;
+    let part = IndexKind.IkPartial("active = 1".clone());
+    let expr = IndexKind.IkExpression;
+    let cov = IndexKind.IkCovering;
+
+    assert_eq(kind_name(&plain), "PLAIN");
+    assert_eq(kind_name(&uniq), "UNIQUE");
+    assert_eq(kind_name(&part), "PARTIAL");
+    assert_eq(kind_name(&expr), "EXPRESSION");
+    assert_eq(kind_name(&cov), "COVERING");
+
+    assert(is_unique(&uniq));
+    assert(!is_unique(&plain));
+    assert(is_partial(&part));
+    assert(!is_partial(&cov));
+
+    assert_eq(partial_predicate(&part), Maybe.Some("active = 1".clone()));
+    assert_eq(partial_predicate(&plain), Maybe.None);
+}

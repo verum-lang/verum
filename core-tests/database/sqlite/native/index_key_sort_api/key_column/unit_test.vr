@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/index_key_sort_api/key_column/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_key_sort_api, key_column
+
+mount core.database.sqlite.native.index_key_sort_api.nulls_policy.{
+    NullsPolicy, policy_name,
+};
+mount core.database.sqlite.native.index_key_sort_api.key_column.{
+    asc, desc, with_nulls, with_collation, effective_nulls_policy,
+    has_explicit_nulls_policy, has_custom_collation,
+};
+
+@test
+fn test_key_column_builders_and_effective_policies() {
+    let c_asc = asc("created_at".clone());
+    assert_eq(policy_name(&effective_nulls_policy(&c_asc)), "NULLS FIRST");
+    assert(!has_explicit_nulls_policy(&c_asc));
+    assert(!has_custom_collation(&c_asc));
+
+    let c_desc = with_collation(
+        with_nulls(desc("email".clone()), NullsPolicy.NpFirst),
+        "NOCASE".clone(),
+    );
+    assert_eq(policy_name(&effective_nulls_policy(&c_desc)), "NULLS FIRST");
+    assert(has_explicit_nulls_policy(&c_desc));
+    assert(has_custom_collation(&c_desc));
+
+    let c_desc_def = desc("rank".clone());
+    assert_eq(policy_name(&effective_nulls_policy(&c_desc_def)), "NULLS LAST");
+}

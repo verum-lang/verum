@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/initialize/phase/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, initialize, phase
+
+mount core.database.sqlite.native.shutdown.subsystem.{ShutdownSubsystem};
+mount core.database.sqlite.native.initialize.phase.{
+    InitPhase, phase_name, is_ready, is_terminal,
+};
+
+@test
+fn test_init_phase_states_and_predicates() {
+    let fresh = InitPhase.IpFresh;
+    let bringing = InitPhase.IpBringing(ShutdownSubsystem.SsMutex);
+    let running = InitPhase.IpRunning;
+    let failed = InitPhase.IpFailed("oom".clone());
+
+    assert_eq(phase_name(&fresh), "fresh");
+    assert_eq(phase_name(&bringing), "bringing");
+    assert_eq(phase_name(&running), "running");
+    assert_eq(phase_name(&failed), "failed");
+
+    assert(!is_ready(&fresh) && !is_terminal(&fresh));
+    assert(!is_ready(&bringing) && !is_terminal(&bringing));
+    assert(is_ready(&running) && is_terminal(&running));
+    assert(!is_ready(&failed) && is_terminal(&failed));
+}

@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/get_table_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, get_table_api, engine
+
+mount core.database.sqlite.native.get_table_api.matrix.{ResultMatrix, new_matrix};
+mount core.database.sqlite.native.get_table_api.engine.{
+    GetTableOutcome, is_ok, sqlite3_get_table, sqlite3_free_table,
+};
+
+@test
+fn test_sqlite3_get_table_and_free() {
+    let ok = sqlite3_get_table(
+        ["k".clone(), "v".clone()],
+        [["a".clone(), "1".clone()], ["b".clone(), "2".clone()]],
+    );
+    assert(is_ok(&ok));
+    match ok {
+        GetTableOutcome.GtoOk(mut m) => {
+            sqlite3_free_table(&mut m);
+        },
+        GetTableOutcome.GtoError(_) => assert(false),
+    }
+
+    let mut direct = new_matrix(["x".clone()]);
+    assert(direct.push_row(["1".clone()]));
+    assert(direct.is_live());
+    sqlite3_free_table(&mut direct);
+    assert(!direct.is_live());
+
+    let err = sqlite3_get_table(
+        ["k".clone(), "v".clone()],
+        [["only_one".clone()]],
+    );
+    assert(!is_ok(&err));
+}

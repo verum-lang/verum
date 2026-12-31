@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/index_variants/estimator/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_variants, estimator
+
+mount core.database.sqlite.native.index_variants.kind.{IndexKind};
+mount core.database.sqlite.native.index_variants.estimator.{
+    no_adjustment, adjust_for, cheaper_than,
+};
+
+@test
+fn test_index_cost_adjustment_ordering() {
+    let base = no_adjustment();
+    let plain = adjust_for(&IndexKind.IkPlain, 0.5);
+    let uniq = adjust_for(&IndexKind.IkUnique, 0.5);
+    let part = adjust_for(&IndexKind.IkPartial("x > 0".clone()), 0.25);
+    let expr = adjust_for(&IndexKind.IkExpression, 0.5);
+    let cov = adjust_for(&IndexKind.IkCovering, 0.5);
+
+    assert(!cheaper_than(&plain, &base, 100.0));
+    assert(cheaper_than(&uniq, &plain, 100.0));
+    assert(cheaper_than(&part, &cov, 100.0));
+    assert(cheaper_than(&cov, &plain, 100.0));
+    assert(cheaper_than(&plain, &expr, 100.0));
+
+    // Partial overlap clamps outside [0, 1]
+    let part_hi = adjust_for(&IndexKind.IkPartial("p".clone()), 3.5);
+    assert(!cheaper_than(&part_hi, &plain, 100.0));
+}

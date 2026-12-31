@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/index_key_sort_api/nulls_policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_key_sort_api, nulls_policy
+
+mount core.database.sqlite.native.index_key_sort_api.nulls_policy.{
+    NullsPolicy, policy_name, resolve, is_explicit, compare_null_vs_val,
+};
+
+@test
+fn test_index_nulls_policy_resolution_and_cmp() {
+    let first = NullsPolicy.NpFirst;
+    let last = NullsPolicy.NpLast;
+    let def = NullsPolicy.NpDefault;
+
+    assert_eq(policy_name(&first), "NULLS FIRST");
+    assert_eq(policy_name(&last), "NULLS LAST");
+    assert_eq(policy_name(&def), "DEFAULT");
+
+    assert(is_explicit(&first));
+    assert(is_explicit(&last));
+    assert(!is_explicit(&def));
+
+    assert_eq(policy_name(&resolve(&def, true)), "NULLS FIRST");
+    assert_eq(policy_name(&resolve(&def, false)), "NULLS LAST");
+    assert_eq(policy_name(&resolve(&first, false)), "NULLS FIRST");
+    assert_eq(policy_name(&resolve(&last, true)), "NULLS LAST");
+
+    assert_eq(compare_null_vs_val(true, true, &def, true), 0);
+    assert_eq(compare_null_vs_val(true, false, &def, true), -1);
+    assert_eq(compare_null_vs_val(false, true, &def, true), 1);
+    assert_eq(compare_null_vs_val(true, false, &def, false), 1);
+    assert_eq(compare_null_vs_val(false, true, &def, false), -1);
+}

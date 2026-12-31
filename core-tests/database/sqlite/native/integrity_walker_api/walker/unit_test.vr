@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/integrity_walker_api/walker/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, integrity_walker_api, walker
+
+mount core.database.sqlite.native.integrity_walker_api.finding.{
+    FindingKind, ok_sentinel, finding,
+};
+mount core.database.sqlite.native.integrity_walker_api.walker.{
+    fresh, record, count_page, finding_count, has_issues,
+    pragma_output_line_count, first_finding_or_ok,
+};
+
+@test
+fn test_integrity_walker_report_accumulation() {
+    let mut r = fresh();
+    assert_eq(finding_count(&r), 0);
+    assert(!has_issues(&r));
+    assert_eq(pragma_output_line_count(&r), 1);
+    let _ok0 = first_finding_or_ok(&r);
+
+    r = count_page(r);
+    r = record(r, ok_sentinel());
+    assert_eq(finding_count(&r), 1);
+    assert(!has_issues(&r));
+    assert_eq(pragma_output_line_count(&r), 1);
+
+    r = count_page(r);
+    r = record(r, finding(FindingKind.FkMissingIndex, "row 42".clone()));
+    r = record(r, finding(FindingKind.FkOverflowChain, "page 9".clone()));
+    assert_eq(finding_count(&r), 3);
+    assert(has_issues(&r));
+    assert_eq(pragma_output_line_count(&r), 2);
+    let _first = first_finding_or_ok(&r);
+}

@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/integer_overflow_api/arithmetic/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, integer_overflow_api, arithmetic
+
+mount core.database.sqlite.native.integer_overflow_api.policy.{int64_max, int64_min};
+mount core.database.sqlite.native.integer_overflow_api.arithmetic.{
+    add_overflows, sub_overflows, mul_overflows, div_overflows,
+    neg_overflows, within_range,
+};
+
+@test
+fn test_checked_int64_overflow_probes() {
+    let hi = int64_max();
+    let lo = int64_min();
+
+    assert(within_range(hi));
+    assert(within_range(lo));
+    assert(within_range(0_i64));
+
+    assert(add_overflows(hi, 1_i64));
+    assert(!add_overflows(hi, 0_i64));
+    assert(add_overflows(lo, -1_i64));
+    assert(!add_overflows(lo, 1_i64));
+
+    assert(sub_overflows(lo, 1_i64));
+    assert(sub_overflows(hi, -1_i64));
+    assert(!sub_overflows(hi, 0_i64));
+    assert(!sub_overflows(10_i64, 20_i64));
+
+    assert(!mul_overflows(0_i64, hi));
+    assert(!mul_overflows(lo, 0_i64));
+    assert(!mul_overflows(lo, 1_i64));
+    assert(mul_overflows(lo, 2_i64));
+    assert(mul_overflows(lo, -1_i64));
+    assert(mul_overflows(2_i64, lo));
+    assert(mul_overflows(hi, 2_i64));
+    assert(!mul_overflows(1000_i64, 2000_i64));
+
+    assert(div_overflows(lo, -1_i64));
+    assert(!div_overflows(lo, 1_i64));
+    assert(!div_overflows(hi, -1_i64));
+
+    assert(neg_overflows(lo));
+    assert(!neg_overflows(hi));
+    assert(!neg_overflows(0_i64));
+}

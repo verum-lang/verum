@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/integrity_walker_api/finding/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, integrity_walker_api, finding
+
+mount core.database.sqlite.native.integrity_walker_api.finding.{
+    FindingKind, kind_name, is_ok, is_structural, is_logical,
+    severity_rank, ok_sentinel, finding,
+};
+
+@test
+fn test_integrity_finding_kinds_and_severity() {
+    let ok = FindingKind.FkOk;
+    let page = FindingKind.FkPageAllocation;
+    let tree = FindingKind.FkTreeStructure;
+    let ovf = FindingKind.FkOverflowChain;
+    let cons = FindingKind.FkConstraintViolated;
+    let midx = FindingKind.FkMissingIndex;
+    let row = FindingKind.FkRowFormat;
+    let enc = FindingKind.FkEncoding;
+
+    assert_eq(kind_name(&ok), "ok");
+    assert_eq(kind_name(&page), "page_allocation");
+    assert_eq(kind_name(&tree), "tree_structure");
+    assert_eq(kind_name(&ovf), "overflow_chain");
+    assert_eq(kind_name(&cons), "constraint");
+    assert_eq(kind_name(&midx), "missing_index");
+    assert_eq(kind_name(&row), "row_format");
+    assert_eq(kind_name(&enc), "encoding");
+
+    assert(is_ok(&ok) && !is_ok(&enc));
+    assert(is_structural(&page) && is_structural(&tree) && is_structural(&ovf));
+    assert(!is_structural(&cons) && !is_structural(&enc));
+    assert(is_logical(&cons) && is_logical(&midx) && is_logical(&row));
+    assert(!is_logical(&tree) && !is_logical(&enc));
+
+    assert_eq(severity_rank(&ok), 0);
+    assert_eq(severity_rank(&enc), 1);
+    assert_eq(severity_rank(&cons), 2);
+    assert_eq(severity_rank(&row), 3);
+    assert_eq(severity_rank(&ovf), 4);
+    assert_eq(severity_rank(&tree), 5);
+    assert_eq(severity_rank(&page), 5);
+
+    let _s = ok_sentinel();
+    let _f = finding(FindingKind.FkTreeStructure, "orphan page 7".clone());
+}

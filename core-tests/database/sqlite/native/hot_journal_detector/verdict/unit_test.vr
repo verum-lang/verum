@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/hot_journal_detector/verdict/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, hot_journal_detector, verdict
+
+mount core.database.sqlite.native.hot_journal_detector.signal.{empty_snapshot};
+mount core.database.sqlite.native.hot_journal_detector.verdict.{
+    HotJournalVerdict, verdict_name, requires_replay, safe_to_read_directly, classify,
+};
+
+@test
+fn test_hot_journal_verdicts_and_classification() {
+    let no_j = HotJournalVerdict.VdNoJournal;
+    let empty = HotJournalVerdict.VdStaleEmpty;
+    let owned = HotJournalVerdict.VdOwnedByWriter;
+    let bad = HotJournalVerdict.VdMalformed;
+    let hot = HotJournalVerdict.VdHot;
+
+    assert_eq(verdict_name(&no_j), "no_journal");
+    assert_eq(verdict_name(&empty), "stale_empty");
+    assert_eq(verdict_name(&owned), "owned_by_writer");
+    assert_eq(verdict_name(&bad), "malformed");
+    assert_eq(verdict_name(&hot), "hot");
+
+    assert(requires_replay(&hot));
+    assert(!requires_replay(&no_j));
+    assert(!requires_replay(&bad));
+
+    assert(safe_to_read_directly(&no_j));
+    assert(safe_to_read_directly(&empty));
+    assert(safe_to_read_directly(&owned));
+    assert(!safe_to_read_directly(&bad));
+    assert(!safe_to_read_directly(&hot));
+
+    let classified = classify(&empty_snapshot());
+    assert_eq(verdict_name(&classified), "no_journal");
+    assert(safe_to_read_directly(&classified));
+}

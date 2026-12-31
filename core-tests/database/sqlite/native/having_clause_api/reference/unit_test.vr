@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/having_clause_api/reference/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, having_clause_api, reference
+
+mount core.database.sqlite.native.having_clause_api.reference.{
+    ExprRefKind, kind_name, is_legal_in_having, is_aggregate,
+    survives_constant_folding,
+};
+
+@test
+fn test_having_expr_ref_kinds() {
+    let bare = ExprRefKind.ErkBareColumn;
+    let grp = ExprRefKind.ErkGroupByColumn;
+    let agg = ExprRefKind.ErkAggregateCall;
+    let cnst = ExprRefKind.ErkConstantExpr;
+    let sub = ExprRefKind.ErkSubquery;
+
+    assert_eq(kind_name(&bare), "bare_column");
+    assert_eq(kind_name(&grp), "group_by_column");
+    assert_eq(kind_name(&agg), "aggregate");
+    assert_eq(kind_name(&cnst), "constant");
+    assert_eq(kind_name(&sub), "subquery");
+
+    assert(!is_legal_in_having(&bare));
+    assert(is_legal_in_having(&grp));
+    assert(is_legal_in_having(&agg));
+    assert(is_legal_in_having(&cnst));
+    assert(is_legal_in_having(&sub));
+
+    assert(is_aggregate(&agg));
+    assert(!is_aggregate(&grp));
+    assert(survives_constant_folding(&cnst));
+    assert(!survives_constant_folding(&sub));
+}

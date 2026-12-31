@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/identifier_quote_api/style/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, identifier_quote_api, style
+
+mount core.database.sqlite.native.identifier_quote_api.style.{
+    QuoteStyle, style_name, is_quoted, is_standard,
+    open_char, close_char, supports_doubling_escape,
+};
+
+@test
+fn test_identifier_quote_styles() {
+    let bare = QuoteStyle.QsBare;
+    let dq = QuoteStyle.QsDoubleQuote;
+    let br = QuoteStyle.QsBracket;
+    let bt = QuoteStyle.QsBacktick;
+
+    assert_eq(style_name(&bare), "bare");
+    assert_eq(style_name(&dq), "double_quote");
+    assert_eq(style_name(&br), "bracket");
+    assert_eq(style_name(&bt), "backtick");
+
+    assert(!is_quoted(&bare));
+    assert(is_quoted(&dq) && is_quoted(&br) && is_quoted(&bt));
+    assert(is_standard(&dq));
+    assert(!is_standard(&br) && !is_standard(&bt) && !is_standard(&bare));
+
+    assert_eq(open_char(&bare), 0 as u8);
+    assert_eq(close_char(&bare), 0 as u8);
+    assert_eq(open_char(&dq), 0x22 as u8);
+    assert_eq(close_char(&dq), 0x22 as u8);
+    assert_eq(open_char(&br), 0x5B as u8);
+    assert_eq(close_char(&br), 0x5D as u8);
+    assert_eq(open_char(&bt), 0x60 as u8);
+    assert_eq(close_char(&bt), 0x60 as u8);
+
+    assert(supports_doubling_escape(&dq));
+    assert(supports_doubling_escape(&bt));
+    assert(!supports_doubling_escape(&br));
+    assert(!supports_doubling_escape(&bare));
+}

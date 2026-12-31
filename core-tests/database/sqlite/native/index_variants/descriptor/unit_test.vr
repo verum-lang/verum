@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/index_variants/descriptor/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_variants, descriptor
+
+mount core.database.sqlite.native.index_variants.kind.{IndexKind};
+mount core.database.sqlite.native.index_variants.descriptor.{
+    SortDirection, sort_dir_name, indexed_column, descriptor_new, describe_short,
+};
+
+@test
+fn test_index_descriptor_columns_coverage_and_format() {
+    assert_eq(sort_dir_name(&SortDirection.SdAsc), "ASC");
+    assert_eq(sort_dir_name(&SortDirection.SdDesc), "DESC");
+
+    let mut d = descriptor_new("idx_users_email".clone(), "users".clone(), IndexKind.IkUnique);
+    d.add_column(indexed_column("tenant_id".clone()));
+    d.add_column(indexed_column("email".clone()).descending().with_collation("NOCASE".clone()));
+
+    assert_eq(d.arity(), 2);
+    assert(d.is_unique_index());
+    assert(!d.is_partial_index());
+    assert(d.covers_columns(&["email".clone(), "tenant_id".clone()]));
+    assert(!d.covers_columns(&["tenant_id".clone(), "missing".clone()]));
+
+    let first1 = d.first_n_columns(1);
+    assert_eq(first1.len(), 1);
+    assert_eq(first1[0], "tenant_id");
+    assert_eq(d.first_n_columns(10).len(), 2);
+
+    assert_eq(describe_short(&d), "UNIQUE idx_users_email(tenant_id, email)");
+}
