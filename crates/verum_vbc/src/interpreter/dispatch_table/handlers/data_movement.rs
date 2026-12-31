@@ -71,8 +71,8 @@ pub(in super::super) fn handle_loadi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    let value = read_signed_varint(state)?;
-    set_constant(state, dst, Value::from_i64(value));
+    let value = Value::try_from_i64(read_signed_varint(state)?)?;
+    set_constant(state, dst, value);
     Ok(DispatchResult::Continue)
 }
 

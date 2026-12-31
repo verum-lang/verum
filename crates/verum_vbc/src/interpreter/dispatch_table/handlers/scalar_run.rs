@@ -184,7 +184,12 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 let Ok(n) = encoding::decode_signed_varint(code, &mut next) else {
                     break;
                 };
-                data_movement::set_constant(state, Reg(dst.into()), Value::from_i64(n));
+                // A failed admission must leave this instruction at the cursor.
+                // Ordinary dispatch charges it and reports the precise fault.
+                let Ok(value) = Value::try_from_i64(n) else {
+                    break;
+                };
+                data_movement::set_constant(state, Reg(dst.into()), value);
             }
             Opcode::AddI
             | Opcode::SubI
@@ -213,7 +218,10 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                     {
                         return true;
                     }
-                    Value::from_i64(n)
+                    let Ok(value) = Value::try_from_i64(n) else {
+                        break;
+                    };
+                    value
                 } else if let Some(value) = binary(op, a, b) {
                     value
                 } else {

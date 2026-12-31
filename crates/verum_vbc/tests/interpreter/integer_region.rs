@@ -363,6 +363,46 @@ fn materialize_once_per_live_version_including_moved_scratch_slots() {
 }
 
 #[test]
+fn capacity_covers_the_dead_first_result_before_any_region_write() {
+    use crate::value::{BoxedIntegerCapacityGuard, ValueTableUsage};
+
+    let mut vm = frame(&[
+        expr(Mul, 2, 0, 1),
+        I::LoadI { dst: Reg(3), value: -PRODUCT },
+        I::LoadI { dst: Reg(2), value: PRODUCT + 1 },
+        I::Mov { dst: Reg(4), src: Reg(2) },
+        I::Ret { value: Reg(4) },
+    ]);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let count = || ValueTableUsage::current_thread().boxed_i64.entries as u64;
+    let before = count();
+    let outputs = |s: &InterpreterState| {
+        [2u16, 3, 4].map(|r| {
+            (s.get_reg(Reg(r)).bits(), s.registers.get_generation_epoch(r.into()))
+        })
+    };
+    let initial = outputs(s);
+    // Two boxes suffice for the survivors, but ordinary Mul and both
+    // loads need three. Reject before publishing even the first survivor.
+    for free in 0..3 {
+        let _guard = BoxedIntegerCapacityGuard::with_max_entries(before + free, 0);
+        assert!(super::run(s, &image.bytecode, 0, 0, 2, PRODUCT).is_none());
+        assert_eq!(count(), before);
+        assert_eq!(outputs(s), initial);
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+    }
+    // A move costs a step without needing a fresh handle.
+    let _guard = BoxedIntegerCapacityGuard::with_max_entries(before + 3, 0);
+    assert!(super::run(s, &image.bytecode, 0, 0, 2, PRODUCT).is_some());
+    assert_eq!(count(), before + 2);
+    assert_eq!(s.get_reg(Reg(2)).as_i64(), PRODUCT + 1);
+    assert_eq!(s.get_reg(Reg(3)).as_i64(), -PRODUCT);
+    assert_eq!(s.get_reg(Reg(4)).bits(), s.get_reg(Reg(2)).bits());
+    assert_eq!(s.global_instruction_count, 4);
+}
+
+#[test]
 fn an_alias_of_the_first_result_outlives_its_original_register() {
     let mut vm = frame(&[
         expr(Mul, 2, 0, 1),

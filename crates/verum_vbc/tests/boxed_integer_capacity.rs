@@ -283,3 +283,79 @@ fn interpreter_cached_word_path_and_uncached_arith_paths_have_fail_closed_parity
     .join()
     .expect("test thread panicked");
 }
+
+#[test]
+fn literal_loads_share_a_limit_and_publish_only_after_admission() {
+    use Instruction::{LoadI, LoadK, Ret};
+
+    for miss in [
+        LoadI {
+            dst: Reg(2),
+            value: MIN_SMALL_INT - 1,
+        },
+        LoadK {
+            dst: Reg(2),
+            const_id: 1,
+        },
+    ] {
+        let program = build_module(
+            &[
+                LoadK {
+                    dst: Reg(0),
+                    const_id: 0,
+                },
+                // The table is now full. A validated cache hit and an inline
+                // write still succeed before the second wide value is needed.
+                LoadK {
+                    dst: Reg(1),
+                    const_id: 0,
+                },
+                LoadI {
+                    dst: Reg(2),
+                    value: MAX_SMALL_INT,
+                },
+                miss,
+                Ret { value: Reg(2) },
+            ],
+            &[
+                Constant::Int(MAX_SMALL_INT + 1),
+                Constant::Int(MIN_SMALL_INT - 1),
+            ],
+            3,
+        );
+        let mut vm = Interpreter::new(program);
+        let before = ValueTableUsage::current_thread();
+        let first = {
+            let _guard = BoxedIntegerCapacityGuard::with_max_entries(
+                before.boxed_i64.entries as u64 + 1,
+                before.boxed_i128.entries as u64,
+            );
+            assert!(matches!(
+                vm.execute_function(FunctionId(0)),
+                Err(InterpreterError::OutOfMemory {
+                    requested: 8,
+                    available: 0
+                })
+            ));
+            assert_eq!(vm.state.global_instruction_count, 4);
+            assert_eq!(
+                ValueTableUsage::current_thread().boxed_i64.entries,
+                before.boxed_i64.entries + 1
+            );
+            let first = vm.state.get_reg(Reg(0));
+            assert_eq!(first.try_as_i64(), Some(MAX_SMALL_INT + 1));
+            assert_eq!(vm.state.get_reg(Reg(1)).to_bits(), first.to_bits());
+            assert_eq!(vm.state.get_reg(Reg(2)).try_as_i64(), Some(MAX_SMALL_INT));
+            assert_eq!(vm.state.literal_cache.len(), 1);
+            assert_eq!(
+                vm.state.literal_cache[0].unwrap().to_bits(),
+                first.to_bits()
+            );
+            first
+        };
+        vm.reset();
+        let second = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(second.try_as_i64(), Some(MIN_SMALL_INT - 1));
+        assert_eq!(first.try_as_i64(), Some(MAX_SMALL_INT + 1));
+    }
+}

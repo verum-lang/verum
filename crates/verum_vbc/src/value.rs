@@ -399,6 +399,20 @@ pub fn admit_boxed_integer_index(
     Ok(index)
 }
 
+/// Can this thread still issue a whole window of boxed words? This is a
+/// read-only query. Keep the zero-capacity sentinel and the representable
+/// index check identical to `try_from_i64_boxed`.
+pub(crate) fn boxed_words_fit(count: u64) -> bool {
+    let Some(last) = count.checked_sub(1) else { return true };
+    let Ok(offset) = usize::try_from(last) else { return false };
+    BOXED_INTS.with(|table| {
+        let Some(index) = table.borrow().len().checked_add(offset) else {
+            return false;
+        };
+        BOXED_I64_MAX_INDEX.with(|limit| admit_thread_boxed_index(index, limit, 64).is_ok())
+    })
+}
+
 /// Scoped thread-local capacity bound for deterministic boundary testing of
 /// `BOXED_INTS` and `BOXED_I128S` without large allocations (T6749).
 ///

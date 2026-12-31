@@ -268,6 +268,13 @@ pub(super) fn run(
     if state.config.max_instructions != 0 && end > state.config.max_instructions {
         return None;
     }
+    // Each definition can consume a box in ordinary dispatch, even one
+    // overwritten before the exit. Include the first arithmetic result.
+    // Mov shares a version and the optional float tail creates no integers.
+    // No guest code or callbacks run between this check and publication.
+    if !crate::value::boxed_words_fit(1 + plan.operations.len() as u64) {
+        return None;
+    }
     let mut lanes = [0i64; LANES];
     lanes[FIRST] = first;
     for (slot, &input) in lanes.iter_mut().zip(&plan.inputs) {
