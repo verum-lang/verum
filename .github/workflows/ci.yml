@@ -313,6 +313,10 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked -p verum_proof --features process
 
+      - name: Check independent prefix inputs and bound Horn evidence
+        timeout-minutes: 5
+        run: cargo test --locked -p verum_proof --example horn-credit-replay
+
       # Source correspondence tests live in tests/, so the workspace's
       # --lib --bins job does not cover this proof-admission boundary.
       - name: Exact Verum source elaboration and proof admission
@@ -545,7 +549,10 @@ jobs:
       # The ordinary --tests run does not enable the source code generator.
       - name: Check register placement and validated project image replay
         timeout-minutes: 10
-        run: cargo test --locked -p verum_vbc --features codegen --test direct_registers --example measure_project_image
+        run: >
+          cargo test --locked -p verum_vbc --features codegen
+          --test direct_registers --test formatting_storage_lifecycle
+          --example measure_project_image
 
       # Keep opt-in execution separate from the ordinary dispatcher suite.
       - name: Check portable VBC loop exits, stores and execution counts
