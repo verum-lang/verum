@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/bind_parameter_api/table/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_parameter_api, table
+
+mount core.database.sqlite.native.bind_parameter_api.descriptor.{
+    PkAnonymous, PkColon, PkAt, new_spec,
+};
+mount core.database.sqlite.native.bind_parameter_api.table.{new_table};
+
+@test
+fn test_bind_parameter_table_lookup_and_bounds() {
+    let mut tbl = new_table();
+    assert_eq(tbl.sqlite3_bind_parameter_count(), 0);
+
+    tbl.push(new_spec(1, PkAnonymous));
+    tbl.push(new_spec(2, PkColon("user".clone())));
+    tbl.push(new_spec(3, PkAt("limit".clone())));
+
+    assert_eq(tbl.sqlite3_bind_parameter_count(), 3);
+    assert(tbl.sqlite3_bind_parameter_name(0) is None);
+    assert(tbl.sqlite3_bind_parameter_name(1) is None);
+    assert_eq(tbl.sqlite3_bind_parameter_name(2), Some(":user".clone()));
+    assert_eq(tbl.sqlite3_bind_parameter_name(3), Some("@limit".clone()));
+    assert(tbl.sqlite3_bind_parameter_name(4) is None);
+
+    let q_user = ":user".clone();
+    let q_limit = "@limit".clone();
+    let q_missing = ":nope".clone();
+    assert_eq(tbl.sqlite3_bind_parameter_index(&q_user), 2);
+    assert_eq(tbl.sqlite3_bind_parameter_index(&q_limit), 3);
+    assert_eq(tbl.sqlite3_bind_parameter_index(&q_missing), 0);
+}

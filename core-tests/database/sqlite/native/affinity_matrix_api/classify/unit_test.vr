@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/affinity_matrix_api/classify/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, affinity_matrix_api, classify
+
+mount core.database.sqlite.native.affinity_matrix_api.affinity.{affinity_name};
+mount core.database.sqlite.native.affinity_matrix_api.classify.{classify};
+
+@test
+fn test_affinity_classify_sqlite_section_3_1_rules() {
+    let empty = "".clone();
+    assert_eq(affinity_name(&classify(&empty)), "BLOB");
+
+    let int_decl = "UNSIGNED BIG INT".clone();
+    assert_eq(affinity_name(&classify(&int_decl)), "INTEGER");
+
+    // Rule 1 (INT) takes precedence over Rule 4 (FLOA)
+    let floating_point = "FLOATING POINT".clone();
+    assert_eq(affinity_name(&classify(&floating_point)), "INTEGER");
+
+    let varchar_decl = "nvarchar(64)".clone();
+    let clob_decl = "CLOB".clone();
+    let text_decl = "text".clone();
+    assert_eq(affinity_name(&classify(&varchar_decl)), "TEXT");
+    assert_eq(affinity_name(&classify(&clob_decl)), "TEXT");
+    assert_eq(affinity_name(&classify(&text_decl)), "TEXT");
+
+    let blob_decl = "Blob".clone();
+    assert_eq(affinity_name(&classify(&blob_decl)), "BLOB");
+
+    let real_decl = "REAL".clone();
+    let flt_decl = "float".clone();
+    let dbl_decl = "DOUBLE PRECISION".clone();
+    assert_eq(affinity_name(&classify(&real_decl)), "REAL");
+    assert_eq(affinity_name(&classify(&flt_decl)), "REAL");
+    assert_eq(affinity_name(&classify(&dbl_decl)), "REAL");
+
+    let dec_decl = "DECIMAL(10,5)".clone();
+    let date_decl = "DATETIME".clone();
+    assert_eq(affinity_name(&classify(&dec_decl)), "NUMERIC");
+    assert_eq(affinity_name(&classify(&date_decl)), "NUMERIC");
+}

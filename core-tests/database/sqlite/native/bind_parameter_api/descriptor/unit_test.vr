@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/bind_parameter_api/descriptor/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_parameter_api, descriptor
+
+mount core.database.sqlite.native.bind_parameter_api.descriptor.{
+    ParamKind, PkAnonymous, PkQuestion, PkColon, PkAt, PkDollar,
+    new_spec, spec_name, is_named,
+};
+
+@test
+fn test_bind_parameter_descriptor_sigils_and_naming() {
+    let s_anon = new_spec(1, PkAnonymous);
+    let s_q = new_spec(2, PkQuestion(2));
+    let s_colon = new_spec(3, PkColon("id".clone()));
+    let s_at = new_spec(4, PkAt("ts".clone()));
+    let s_dollar = new_spec(5, PkDollar("val".clone()));
+
+    assert(spec_name(&s_anon) is None);
+    assert(spec_name(&s_q) is None);
+    assert_eq(spec_name(&s_colon), Some(":id".clone()));
+    assert_eq(spec_name(&s_at), Some("@ts".clone()));
+    assert_eq(spec_name(&s_dollar), Some("$val".clone()));
+
+    assert(!is_named(&PkAnonymous));
+    assert(!is_named(&PkQuestion(3)));
+    assert(is_named(&PkColon("x".clone())));
+    assert(is_named(&PkAt("y".clone())));
+    assert(is_named(&PkDollar("z".clone())));
+}

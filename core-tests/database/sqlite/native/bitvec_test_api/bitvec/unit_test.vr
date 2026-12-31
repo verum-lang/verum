@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/bitvec_test_api/bitvec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bitvec_test_api, bitvec
+
+mount core.database.sqlite.native.bitvec_test_api.bitvec.{
+    new_bitvec, get, set, clear, reset,
+};
+
+@test
+fn test_pager_bitmap_set_clear_reset_and_bounds() {
+    let mut bm = new_bitvec(10);
+    assert_eq(bm.capacity_bits(), 16);
+    assert_eq(bm.population(), 0);
+
+    assert(!get(&bm, -1));
+    assert(!get(&bm, 16));
+    assert(!set(&mut bm, -1));
+    assert(!set(&mut bm, 16));
+
+    assert(set(&mut bm, 0));
+    assert(!set(&mut bm, 0)); // duplicate set
+    assert(set(&mut bm, 9));
+    assert(set(&mut bm, 15));
+    assert_eq(bm.population(), 3);
+    assert(get(&bm, 0));
+    assert(get(&bm, 9));
+    assert(!get(&bm, 8));
+
+    assert(clear(&mut bm, 9));
+    assert(!clear(&mut bm, 9)); // already clear
+    assert_eq(bm.population(), 2);
+
+    reset(&mut bm);
+    assert_eq(bm.population(), 0);
+    assert(!get(&bm, 0));
+    assert(!get(&bm, 15));
+}

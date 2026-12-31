@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/bitvec_test_api/harness/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bitvec_test_api, harness
+
+mount core.database.sqlite.native.bitvec_test_api.bitvec.{new_bitvec};
+mount core.database.sqlite.native.bitvec_test_api.harness.{
+    TestOp, ToSet, ToClear, new_result, apply_op, finalize,
+};
+
+@test
+fn test_bitvec_harness_tracks_duplicates_misses_and_population() {
+    let mut bm = new_bitvec(32);
+    let mut res = new_result();
+
+    apply_op(&mut bm, &ToSet(1), &mut res);
+    apply_op(&mut bm, &ToSet(1), &mut res); // duplicate
+    apply_op(&mut bm, &ToSet(17), &mut res);
+    apply_op(&mut bm, &ToClear(5), &mut res); // miss
+    apply_op(&mut bm, &ToClear(1), &mut res);
+    finalize(&bm, &mut res);
+
+    assert_eq(res.ops_applied(), 5_i64);
+    assert_eq(res.set_duplicates(), 1_i64);
+    assert_eq(res.clear_misses(), 1_i64);
+    assert_eq(res.final_population(), 1);
+    assert_eq(res.assertion_count(), 1_i64);
+}

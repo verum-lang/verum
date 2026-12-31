@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/alter_table_api/restriction/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, alter_table_api, restriction
+
+mount core.database.sqlite.native.alter_table_api.restriction.{
+    Rejection, RjAllowed, RjAddColumnWithPrimaryKey, RjAddColumnWithUnique,
+    RjAddColumnNotNullWithoutDefault, RjDropColumnPrimaryKeyPart,
+    RjDropColumnUnique, RjDropColumnForeignKey, RjRenameColumnView,
+    rejection_name, is_allowed, classify_add_column, classify_drop_column,
+};
+
+@test
+fn test_alter_table_add_and_drop_restrictions() {
+    assert(is_allowed(&RjAllowed));
+    assert(!is_allowed(&RjRenameColumnView));
+    assert_eq(rejection_name(&RjAllowed), "allowed");
+    assert_eq(
+        rejection_name(&RjRenameColumnView),
+        "RENAME COLUMN: column is referenced by a VIEW",
+    );
+
+    let add_ok = classify_add_column(false, false, false);
+    let add_pk = classify_add_column(true, true, true);
+    let add_uq = classify_add_column(false, true, true);
+    let add_nn = classify_add_column(false, false, true);
+    assert(is_allowed(&add_ok));
+    assert_eq(rejection_name(&add_pk), "ADD COLUMN cannot have PRIMARY KEY");
+    assert_eq(rejection_name(&add_uq), "ADD COLUMN cannot have UNIQUE");
+    assert_eq(rejection_name(&add_nn), "ADD COLUMN NOT NULL requires DEFAULT");
+
+    let drop_ok = classify_drop_column(false, false, false);
+    let drop_pk = classify_drop_column(true, true, true);
+    let drop_uq = classify_drop_column(false, true, true);
+    let drop_fk = classify_drop_column(false, false, true);
+    assert(is_allowed(&drop_ok));
+    assert_eq(rejection_name(&drop_pk), "cannot DROP part of a PRIMARY KEY");
+    assert_eq(rejection_name(&drop_uq), "cannot DROP a UNIQUE column");
+    assert_eq(rejection_name(&drop_fk), "cannot DROP a FOREIGN KEY column");
+}

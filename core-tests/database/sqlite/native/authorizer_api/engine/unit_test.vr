@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/authorizer_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, authorizer_api, engine
+
+mount core.database.sqlite.native.authorizer_api.decision.{DOk, DDeny, DIgnore};
+mount core.database.sqlite.native.authorizer_api.engine.{
+    empty_slot, is_installed, new_engine,
+};
+
+@test
+fn test_authorizer_engine_slot_lifecycle_and_verdicts() {
+    let slot = empty_slot();
+    assert(!is_installed(&slot));
+
+    let mut eng = new_engine();
+    assert(!eng.authorizer_installed());
+
+    eng.sqlite3_set_authorizer(empty_slot());
+    assert(!eng.authorizer_installed());
+    eng.clear();
+    assert(!eng.authorizer_installed());
+
+    eng.observe(&DOk);
+    eng.observe(&DDeny);
+    eng.observe(&DIgnore);
+
+    assert(!eng.should_reject_prepare(&DOk));
+    assert(eng.should_reject_prepare(&DDeny));
+    assert(!eng.should_reject_prepare(&DIgnore));
+}

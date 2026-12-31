@@ -1,0 +1,33 @@
+// =============================================================================
+// database/sqlite/native/bitvec_api/node/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bitvec_api, node
+
+mount core.database.sqlite.native.bitvec_api.node.{
+    node_size_bytes, bits_per_leaf, max_children_per_internal, hash_linear_capacity,
+    NodeKind, NkLeaf, NkInternal, NkHash,
+    kind_name, choose_kind, should_promote_to_internal,
+};
+
+@test
+fn test_bitvec_node_constants_and_promotion_thresholds() {
+    assert_eq(node_size_bytes(), 512);
+    assert_eq(bits_per_leaf(), 4096);
+    assert_eq(max_children_per_internal(), 126);
+    assert_eq(hash_linear_capacity(), 125);
+
+    assert_eq(kind_name(&NkLeaf), "leaf");
+    assert_eq(kind_name(&NkInternal), "internal");
+    assert_eq(kind_name(&NkHash), "hash");
+
+    assert_eq(kind_name(&choose_kind(4096_i64, 500_i64)), "leaf");
+    assert_eq(kind_name(&choose_kind(10000_i64, 125_i64)), "hash");
+    assert_eq(kind_name(&choose_kind(10000_i64, 126_i64)), "internal");
+
+    assert(!should_promote_to_internal(4096_i64, 200_i64));
+    assert(!should_promote_to_internal(10000_i64, 125_i64));
+    assert(should_promote_to_internal(10000_i64, 126_i64));
+}

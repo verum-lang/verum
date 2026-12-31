@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/bitvec_api/bitvec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bitvec_api, bitvec
+
+mount core.database.sqlite.native.bitvec_api.bitvec.{
+    new, size, is_empty, is_full, record_insert, record_hash_collision,
+    density, should_be_internal,
+};
+
+@test
+fn test_bitvec_handle_counters_density_and_internal_transition() {
+    let mut small = new(4_i64);
+    assert(is_empty(&small));
+    assert(!is_full(&small));
+    assert_eq(size(&small), 0_i64);
+    assert_eq(density(&small), 0.0);
+
+    small = record_insert(small);
+    small = record_insert(small);
+    assert_eq(size(&small), 2_i64);
+    assert(!is_empty(&small));
+    assert(!is_full(&small));
+    assert_eq(density(&small), 0.5);
+
+    small = record_insert(small);
+    small = record_insert(small);
+    small = record_insert(small); // clamped at universe_size
+    assert_eq(size(&small), 4_i64);
+    assert(is_full(&small));
+    assert(!should_be_internal(&small));
+
+    let mut large = new(10000_i64);
+    large = record_hash_collision(large);
+    let mut i: Int = 0;
+    while i < 125 {
+        large = record_insert(large);
+        i = i + 1;
+    }
+    assert(!should_be_internal(&large));
+    large = record_insert(large);
+    assert(should_be_internal(&large));
+}

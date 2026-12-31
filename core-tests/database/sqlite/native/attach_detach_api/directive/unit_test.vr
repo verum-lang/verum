@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/attach_detach_api/directive/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, attach_detach_api, directive
+
+mount core.database.sqlite.native.attach_detach_api.directive.{
+    new_attach, new_attach_uri, new_detach, is_reserved_alias,
+};
+
+@test
+fn test_attach_detach_directive_constructors_and_reserved_aliases() {
+    let a = new_attach("aux.db".clone(), "aux".clone());
+    assert_eq(a.filename, "aux.db");
+    assert_eq(a.alias, "aux");
+    assert(!a.uri_mode);
+
+    let u = new_attach_uri("file:memdb1?mode=memory".clone(), "mem1".clone());
+    assert_eq(u.filename, "file:memdb1?mode=memory");
+    assert_eq(u.alias, "mem1");
+    assert(u.uri_mode);
+
+    let d = new_detach("aux".clone());
+    assert_eq(d.alias, "aux");
+
+    let main_lo = "main".clone();
+    let main_hi = "MAIN".clone();
+    let temp_mix = "Temp".clone();
+    let custom = "archive".clone();
+    assert(is_reserved_alias(&main_lo));
+    assert(is_reserved_alias(&main_hi));
+    assert(is_reserved_alias(&temp_mix));
+    assert(!is_reserved_alias(&custom));
+}

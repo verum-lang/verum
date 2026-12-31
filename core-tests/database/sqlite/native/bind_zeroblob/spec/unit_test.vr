@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/bind_zeroblob/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_zeroblob, spec
+
+mount core.database.sqlite.native.bind_zeroblob.spec.{
+    v1_spec, v2_spec, is_valid,
+};
+
+@test
+fn test_bind_zeroblob_spec_v1_and_v2_ranges() {
+    assert(is_valid(&v1_spec(0)));
+    assert(is_valid(&v1_spec(-10)));
+    assert(is_valid(&v1_spec(2147483647)));
+    assert(!is_valid(&v1_spec(2147483648)));
+
+    assert(is_valid(&v2_spec(0_i64)));
+    assert(is_valid(&v2_spec(65536_i64)));
+    assert(!is_valid(&v2_spec(-1_i64)));
+}

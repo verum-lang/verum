@@ -1,0 +1,30 @@
+// =============================================================================
+// database/sqlite/native/bind_blob_v2/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_blob_v2, spec
+
+mount core.database.sqlite.native.destructor_api.kind.{DStatic, DTransient, DCustom};
+mount core.database.sqlite.native.bind_blob_v2.spec.{
+    v1_spec, v2_spec, is_valid,
+};
+
+@test
+fn test_bind_blob_spec_v1_and_v2_validation() {
+    let ok_v1 = v1_spec(0, DStatic);
+    let max_v1 = v1_spec(2147483647, DTransient);
+    let over_v1 = v1_spec(2147483648, DStatic);
+    let neg_v1 = v1_spec(-1, DStatic);
+
+    assert(is_valid(&ok_v1));
+    assert(is_valid(&max_v1));
+    assert(!is_valid(&over_v1));
+    assert(!is_valid(&neg_v1));
+
+    let large_v2 = v2_spec(3000000000_i64, DCustom(77_i64));
+    let neg_v2 = v2_spec(-5_i64, DTransient);
+    assert(is_valid(&large_v2));
+    assert(!is_valid(&neg_v2));
+}

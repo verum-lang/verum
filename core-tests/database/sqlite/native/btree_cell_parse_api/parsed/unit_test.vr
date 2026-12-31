@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/btree_cell_parse_api/parsed/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, btree_cell_parse_api, parsed
+
+mount core.database.sqlite.native.btree_cell_parse_api.parsed.{
+    table_leaf, table_interior, index_leaf, index_interior,
+    has_overflow, layout_is_consistent, cell_kind_invariant,
+};
+
+@test
+fn test_btree_parsed_cell_invariants_and_overflow_consistency() {
+    let tl_inline = table_leaf(10_i64, 64_i64, 64, 0 as u32);
+    assert(!has_overflow(&tl_inline));
+    assert(layout_is_consistent(&tl_inline));
+    assert(cell_kind_invariant(&tl_inline));
+
+    let tl_ovf = table_leaf(11_i64, 4096_i64, 200, 42 as u32);
+    assert(has_overflow(&tl_ovf));
+    assert(layout_is_consistent(&tl_ovf));
+    assert(cell_kind_invariant(&tl_ovf));
+
+    let tl_bad = table_leaf(12_i64, 4096_i64, 200, 0 as u32);
+    assert(!layout_is_consistent(&tl_bad));
+
+    let ti = table_interior(7 as u32, 100_i64);
+    assert(!has_overflow(&ti));
+    assert(layout_is_consistent(&ti));
+    assert(cell_kind_invariant(&ti));
+
+    let ti_bad = table_interior(0 as u32, 100_i64);
+    assert(!cell_kind_invariant(&ti_bad));
+
+    let il = index_leaf(32_i64, 32, 0 as u32);
+    assert(layout_is_consistent(&il));
+    assert(cell_kind_invariant(&il));
+
+    let ii = index_interior(9 as u32, 512_i64, 128, 15 as u32);
+    assert(has_overflow(&ii));
+    assert(layout_is_consistent(&ii));
+    assert(cell_kind_invariant(&ii));
+}

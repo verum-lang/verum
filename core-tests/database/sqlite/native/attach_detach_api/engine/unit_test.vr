@@ -1,0 +1,61 @@
+// =============================================================================
+// database/sqlite/native/attach_detach_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, attach_detach_api, engine
+
+mount core.database.sqlite.native.attach_detach_api.directive.{
+    new_attach, new_detach,
+};
+mount core.database.sqlite.native.attach_detach_api.engine.{
+    DEFAULT_MAX_ATTACHED, new_engine,
+    AttachOutcome, AoOk, AoReservedAlias, AoDuplicateAlias, AoAtLimit, attach_is_ok,
+    DetachOutcome, DoOk, DoReservedAlias, DoUnknownAlias, detach_is_ok,
+};
+
+@test
+fn test_attach_detach_engine_limits_and_case_insensitive_lookup() {
+    assert_eq(DEFAULT_MAX_ATTACHED, 10);
+    let mut eng = new_engine();
+    assert(!eng.set_max_attached(-1));
+    assert(eng.set_max_attached(2));
+
+    let res_main = eng.attach(new_attach("a.db".clone(), "MAIN".clone()));
+    assert(!attach_is_ok(&res_main));
+    assert(res_main is AoReservedAlias);
+
+    let ok1 = eng.attach(new_attach("a.db".clone(), "aux1".clone()));
+    assert(attach_is_ok(&ok1));
+    assert_eq(eng.len(), 1);
+
+    let dup = eng.attach(new_attach("b.db".clone(), "AUX1".clone()));
+    assert(dup is AoDuplicateAlias);
+
+    let ok2 = eng.attach(new_attach("b.db".clone(), "aux2".clone()));
+    assert(attach_is_ok(&ok2));
+    assert_eq(eng.len(), 2);
+
+    let lim = eng.attach(new_attach("c.db".clone(), "aux3".clone()));
+    assert(lim is AoAtLimit);
+
+    let lookup_key = "Aux1".clone();
+    match eng.get(&lookup_key) {
+        Some(dir) => assert_eq(dir.filename, "a.db"),
+        None => panic("expected attached schema aux1"),
+    }
+
+    let d_res = eng.detach(&new_detach("temp".clone()));
+    assert(!detach_is_ok(&d_res));
+    assert(d_res is DoReservedAlias);
+
+    let d_unk = eng.detach(&new_detach("missing".clone()));
+    assert(d_unk is DoUnknownAlias);
+
+    let d_ok = eng.detach(&new_detach("AUX1".clone()));
+    assert(detach_is_ok(&d_ok));
+    assert_eq(eng.len(), 1);
+    assert_eq(eng.attach_count(), 2_i64);
+    assert_eq(eng.detach_count(), 1_i64);
+}

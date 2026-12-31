@@ -1,0 +1,24 @@
+// =============================================================================
+// database/sqlite/native/bind_text_v2/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_text_v2, spec
+
+mount core.database.sqlite.native.destructor_api.kind.{DStatic, DTransient};
+mount core.database.sqlite.native.bind_text_v2.spec.{
+    utf8_spec, utf16le_spec, is_valid,
+};
+
+@test
+fn test_bind_text_spec_utf8_and_utf16_even_byte_rule() {
+    assert(is_valid(&utf8_spec(-1_i64, DStatic)));
+    assert(is_valid(&utf8_spec(0_i64, DStatic)));
+    assert(is_valid(&utf8_spec(5_i64, DTransient)));
+
+    assert(is_valid(&utf16le_spec(-1_i64, DStatic)));
+    assert(is_valid(&utf16le_spec(0_i64, DStatic)));
+    assert(is_valid(&utf16le_spec(8_i64, DTransient)));
+    assert(!is_valid(&utf16le_spec(5_i64, DTransient)));
+}

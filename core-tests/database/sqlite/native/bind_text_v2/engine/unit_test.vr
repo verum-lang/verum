@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/bind_text_v2/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_text_v2, engine
+
+mount core.database.sqlite.native.destructor_api.kind.{DStatic, DTransient};
+mount core.database.sqlite.native.bind_text_v2.spec.{utf8_spec, utf16le_spec};
+mount core.database.sqlite.native.bind_text_v2.engine.{empty_slot, new_engine};
+
+@test
+fn test_bind_text_engine_slot_binding_and_rejections() {
+    let _ = empty_slot(0);
+    let mut eng = new_engine(2);
+
+    assert_eq(eng.sqlite3_bind_text(0, utf8_spec(3_i64, DStatic)), 25);
+    assert_eq(eng.sqlite3_bind_text(3, utf8_spec(3_i64, DStatic)), 25);
+    assert_eq(eng.sqlite3_bind_text(1, utf16le_spec(3_i64, DTransient)), 1);
+    assert_eq(eng.rejection_count(), 3_i64);
+
+    assert_eq(eng.sqlite3_bind_text(1, utf8_spec(0_i64, DStatic)), 0);
+    assert_eq(eng.bound_size(1), Some(0_i64));
+    assert_eq(eng.byte_len(1), 0_i64);
+
+    assert_eq(eng.sqlite3_bind_text(2, utf16le_spec(12_i64, DTransient)), 0);
+    assert_eq(eng.bound_size(2), Some(12_i64));
+    assert_eq(eng.byte_len(2), 12_i64);
+
+    assert(!eng.clear(0));
+    assert(eng.clear(2));
+    assert(eng.bound_size(2) is None);
+    assert_eq(eng.byte_len(2), 0_i64);
+}

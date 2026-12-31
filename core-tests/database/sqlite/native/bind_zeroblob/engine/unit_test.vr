@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/bind_zeroblob/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_zeroblob, engine
+
+mount core.database.sqlite.native.limits_api.category.{LimitCategory};
+mount core.database.sqlite.native.limits_api.budget.{new_budget};
+mount core.database.sqlite.native.bind_zeroblob.spec.{v1_spec, v2_spec};
+mount core.database.sqlite.native.bind_zeroblob.engine.{empty_slot, new_engine};
+
+@test
+fn test_bind_zeroblob_engine_limits_and_negative_v1_clamping() {
+    let _ = empty_slot(0);
+    let mut eng = new_engine(2);
+
+    assert_eq(eng.sqlite3_bind_zeroblob(0, v1_spec(8)), 25);
+    assert_eq(eng.sqlite3_bind_zeroblob(1, v2_spec(-1_i64)), 18);
+    assert_eq(eng.sqlite3_bind_zeroblob(1, v1_spec(2147483648)), 18);
+
+    // Negative V1 size binds an empty zero-length BLOB
+    assert_eq(eng.sqlite3_bind_zeroblob(1, v1_spec(-7)), 0);
+    assert_eq(eng.bound_size(1), Some(0_i64));
+    assert_eq(eng.slot_size(1), 0_i64);
+
+    let mut budget = new_budget();
+    let _ = budget.sqlite3_limit(&LimitCategory.LcLength, 100);
+    assert_eq(eng.bind_with_budget(2, v2_spec(101_i64), &budget), 18);
+    assert_eq(eng.bind_with_budget(2, v2_spec(100_i64), &budget), 0);
+    assert_eq(eng.bound_size(2), Some(100_i64));
+    assert_eq(eng.slot_size(2), 100_i64);
+    assert_eq(eng.rejection_count(), 4_i64);
+
+    assert(!eng.clear(0));
+    assert(eng.clear(2));
+    assert(eng.bound_size(2) is None);
+}

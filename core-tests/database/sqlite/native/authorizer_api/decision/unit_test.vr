@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/authorizer_api/decision/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, authorizer_api, decision
+
+mount core.database.sqlite.native.authorizer_api.decision.{
+    SQLITE_OK, SQLITE_DENY, SQLITE_IGNORE,
+    Decision, DOk, DDeny, DIgnore,
+    decision_numeric, decision_name, from_numeric, blocks_prepare,
+};
+
+@test
+fn test_authorizer_decision_codes_and_roundtrip() {
+    assert_eq(SQLITE_OK, 0);
+    assert_eq(SQLITE_DENY, 1);
+    assert_eq(SQLITE_IGNORE, 2);
+
+    assert_eq(decision_numeric(&DOk), 0);
+    assert_eq(decision_numeric(&DDeny), 1);
+    assert_eq(decision_numeric(&DIgnore), 2);
+
+    assert_eq(decision_name(&DOk), "SQLITE_OK");
+    assert_eq(decision_name(&DDeny), "SQLITE_DENY");
+    assert_eq(decision_name(&DIgnore), "SQLITE_IGNORE");
+
+    assert_eq(decision_numeric(&from_numeric(0)), 0);
+    assert_eq(decision_numeric(&from_numeric(1)), 1);
+    assert_eq(decision_numeric(&from_numeric(2)), 2);
+    assert_eq(decision_numeric(&from_numeric(99)), 0);
+
+    assert(!blocks_prepare(&DOk));
+    assert(blocks_prepare(&DDeny));
+    assert(!blocks_prepare(&DIgnore));
+}

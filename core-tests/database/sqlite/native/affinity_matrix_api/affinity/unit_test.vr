@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/affinity_matrix_api/affinity/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, affinity_matrix_api, affinity
+
+mount core.database.sqlite.native.affinity_matrix_api.affinity.{
+    MatrixAffinity, AfInteger, AfText, AfBlob, AfReal, AfNumeric,
+    affinity_name, stores_numbers_directly, allows_free_form_blob,
+    allowed_in_strict, coercion_priority,
+};
+
+@test
+fn test_affinity_matrix_taxonomy_and_strict_rules() {
+    assert_eq(affinity_name(&AfInteger), "INTEGER");
+    assert_eq(affinity_name(&AfText), "TEXT");
+    assert_eq(affinity_name(&AfBlob), "BLOB");
+    assert_eq(affinity_name(&AfReal), "REAL");
+    assert_eq(affinity_name(&AfNumeric), "NUMERIC");
+
+    assert(stores_numbers_directly(&AfInteger));
+    assert(stores_numbers_directly(&AfReal));
+    assert(stores_numbers_directly(&AfNumeric));
+    assert(!stores_numbers_directly(&AfText));
+    assert(!stores_numbers_directly(&AfBlob));
+
+    assert(allows_free_form_blob(&AfBlob));
+    assert(!allows_free_form_blob(&AfText));
+
+    assert(allowed_in_strict(&AfInteger));
+    assert(allowed_in_strict(&AfReal));
+    assert(allowed_in_strict(&AfText));
+    assert(allowed_in_strict(&AfBlob));
+    assert(!allowed_in_strict(&AfNumeric));
+
+    assert_eq(coercion_priority(&AfInteger), 5);
+    assert_eq(coercion_priority(&AfReal), 4);
+    assert_eq(coercion_priority(&AfNumeric), 3);
+    assert_eq(coercion_priority(&AfText), 2);
+    assert_eq(coercion_priority(&AfBlob), 1);
+}
