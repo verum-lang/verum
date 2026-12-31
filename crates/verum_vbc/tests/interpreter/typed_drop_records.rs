@@ -207,7 +207,10 @@ fn flat_map_repeated_typed_text_copies_release_only_their_own_storage() {
     for _ in 0..8 {
         let copy = copy_typed::copy_declared(&mut f.state, source, &map).unwrap();
         assert_ne!(copy, source);
-        assert_eq!(live(&f).2, populated.2 + 1);
+        // Single managed TEXT_INLINE clone (T6962) allocates no CBGR bridge extent
+        // while still creating an independent Map + backing + Text copy (+3 objects).
+        assert_eq!(live(&f).0, populated.0 + 3);
+        assert_eq!(live(&f).2, populated.2);
         run(&mut f, copy, work).unwrap();
         assert_eq!(live(&f), populated);
         assert!(f.state.heap.has_projections(source.as_ptr::<u8>() as usize));

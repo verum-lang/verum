@@ -1121,11 +1121,14 @@ fn copying_a_split_field_for_return_checks_both_read_grants_before_publication()
     assert_ne!(copy.to_bits(), field.to_bits());
     assert_eq!(CheckedTextBytes::resolve(&vm.state, copy).unwrap().as_slice(), b"abc\0defgh");
 
-    // A caller-owned copy uses separate CBGR bytes. Revoking their read
-    // grant must not prevent Drop from retiring the independent owner.
+    // A caller-owned copy uses one managed TEXT_INLINE allocation (T6962).
+    // Revoking its READ capability must reject subsequent copies without
+    // preventing Drop from retiring the independent owner.
     let returned = TextStorage::checked(&vm.state, copy).unwrap();
-    let addr = returned.data as i64;
-    assert!(super::super::ffi_extended::cbgr_user_invalidate(&mut vm.state, addr).is_some());
+    assert!(returned.object.header().flags.contains(crate::interpreter::ObjectFlags::TEXT_INLINE));
+    assert!(vm.state.cbgr_bridge_extents.is_empty());
+    // SAFETY: fixture revokes READ on the independent copy before re-copying.
+    unsafe { (*returned.object.as_ptr()).capabilities = Capabilities::WRITE };
     let before = vm.state.heap.stats().total_allocs;
     let err = super::super::copy_typed::copy_declared(
         &mut vm.state, copy, &TypeRef::Concrete(TypeId::TEXT),
@@ -1133,6 +1136,18 @@ fn copying_a_split_field_for_return_checks_both_read_grants_before_publication()
     assert!(err.to_string().contains(CopyFailure::InvalidStorage.message()));
     assert_eq!(vm.state.heap.stats().total_allocs, before);
     returned.destroy(&mut vm.state).unwrap();
+
+    // Also verify the raw CBGR invalidation path on a TEXT_OWNED_BUFFER owner.
+    let raw_owned = owned(&mut vm, b"abc\0defgh", 9);
+    let raw_storage = TextStorage::checked(&vm.state, raw_owned).unwrap();
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(&mut vm.state, raw_storage.data as i64).is_some());
+    let err = super::super::copy_typed::copy_declared(
+        &mut vm.state, raw_owned, &TypeRef::Concrete(TypeId::TEXT),
+    ).unwrap_err();
+    assert!(err.to_string().contains(CopyFailure::InvalidStorage.message()));
+    assert_eq!(vm.state.heap.stats().total_allocs, before + 1);
+    raw_storage.destroy(&mut vm.state).unwrap();
+    let before = vm.state.heap.stats().total_allocs;
 
     // The same wire site now sees a non-readable field. No destination
     // write, new owner or backing may be issued before permission succeeds.

@@ -1784,6 +1784,58 @@ impl Heap {
         Ok(obj)
     }
 
+    /// Allocates a single managed `TEXT_INLINE` object for an eligible typed
+    /// `Text` clone (T6962).
+    ///
+    /// Non-empty clones carry `cap = len` and a terminating NUL byte inside the
+    /// same managed allocation (`size = 24 + len + 1`), avoiding a separate raw
+    /// CBGR allocation and bridge-extent entry. Empty heap clones allocate a
+    /// 24-byte `TEXT_INLINE` record with `len = 0, cap = 0`.
+    #[inline]
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(super) fn alloc_text_copy(&mut self, bytes: &[u8]) -> InterpreterResult<Object> {
+        let len = bytes.len();
+        let size = if len == 0 {
+            TEXT_RECORD_SIZE
+        } else {
+            TEXT_RECORD_SIZE
+                .checked_add(len)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(InterpreterError::AllocationTooLarge {
+                    requested: usize::MAX,
+                    max_allowed: MAX_ALLOCATION_SIZE,
+                })?
+        };
+        const _: () = assert!(TEXT_RECORD_SIZE == size_of::<[Value; 3]>());
+        // SAFETY: for `len == 0`, the three Value words cover `TEXT_RECORD_SIZE`
+        // bytes and `empty_byte_slice_ptr()` is never written; for `len > 0`,
+        // the three Value words, `len` copied bytes, and the trailing NUL byte
+        // cover exactly `TEXT_RECORD_SIZE + len + 1` bytes.
+        let mut obj = unsafe {
+            self.alloc_initialized(TypeId::TEXT, size, false, |data| {
+                if len == 0 {
+                    data.cast::<[Value; 3]>().write([
+                        Value::from_ptr(empty_byte_slice_ptr()),
+                        Value::from_i64(0),
+                        Value::from_i64(0),
+                    ]);
+                } else {
+                    let dst = data.add(TEXT_RECORD_SIZE);
+                    data.cast::<[Value; 3]>().write([
+                        Value::from_ptr(dst),
+                        Value::from_i64(len as i64),
+                        Value::from_i64(len as i64),
+                    ]);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len);
+                    dst.add(len).write(0);
+                }
+            })?
+        };
+        // SAFETY: sole owner of the freshly published record.
+        unsafe { obj.header_mut() }.flags.insert(ObjectFlags::TEXT_INLINE);
+        Ok(obj)
+    }
+
     /// Allocates the canonical CAPACITY-CARRYING heap Text record
     /// (the `Text.with_capacity` / `Text.reserve` intercept surface):
     /// `[ObjectHeader(TEXT, size = 24 + cap + 1)]{ptr, len, cap}[storage…]`

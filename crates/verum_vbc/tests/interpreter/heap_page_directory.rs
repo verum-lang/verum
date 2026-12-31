@@ -262,8 +262,8 @@ fn real_collisions_preserve_exact_owners_and_padding_rejection() {
 #[test]
 fn swapping_page_metadata_repairs_the_hint_without_moving_the_live_object() {
     let mut heap = Heap::new();
-    heap.objects.add_page(SizeClass::exact(8).unwrap()).unwrap();
-    heap.objects.add_page(SizeClass::exact(8).unwrap()).unwrap();
+    heap.objects.add_page(SizeClass::for_size(8).unwrap(), false).unwrap();
+    heap.objects.add_page(SizeClass::for_size(8).unwrap(), false).unwrap();
     let removed = heap.objects.pages[0].pointer(0).as_ptr();
     let live = heap.alloc(TypeId::U64, 16).unwrap();
     let ptr = live.as_ptr();
@@ -316,10 +316,10 @@ fn a_relocated_full_page_reopens_its_slot_without_reviving_the_old_owner() {
     // Keep an empty sibling when removing the first page. Force a real
     // collision among fully populated pages, independent of their addresses.
     heap.objects
-        .add_page(SizeClass::exact(16).unwrap())
+        .add_page(SizeClass::for_size(16).unwrap(), false)
         .unwrap();
     heap.objects
-        .add_page(SizeClass::exact(16).unwrap())
+        .add_page(SizeClass::for_size(16).unwrap(), false)
         .unwrap();
     let per_page = PAGE_BYTES / (super::OBJECT_HEADER_SIZE + 64);
     for _ in 0..(HINTS + 1) * per_page {
@@ -391,22 +391,25 @@ fn a_relocated_full_page_reopens_its_slot_without_reviving_the_old_owner() {
 
 #[test]
 fn only_exact_dense_classes_can_share_a_page() {
-    let mut expected = 0;
+    let expected_classes = [
+        0usize, 8, 16, 24, 32, 40, 48, 56, 64,
+        80, 96, 112, 128,
+        160, 192, 224, 256,
+        320, 384, 448, 512,
+    ];
+    assert_eq!(expected_classes.len(), super::CLASSES);
     for size in 0..=super::PAGED_MAX * 2 {
-        let class = SizeClass::exact(size);
-        let paged = matches!(
-            size,
-            0 | 8 | 16 | 24 | 32 | 40 | 48 | 56 | 64 | 128 | 256 | 512
-        );
-        assert_eq!(class.is_some(), paged, "{size}");
+        let class = SizeClass::for_size(size);
+        assert_eq!(class.is_some(), size <= super::PAGED_MAX, "{size}");
         if let Some(class) = class {
-            assert_eq!(class.bytes(), size);
-            assert_eq!(class.index(), expected);
-            expected += 1;
+            let expected_idx = expected_classes.partition_point(|&cap| cap < size);
+            let expected_bytes = expected_classes[expected_idx];
+            assert_eq!(class.bytes(), expected_bytes, "{size}");
+            assert_eq!(class.index(), expected_idx, "{size}");
+            assert!(expected_bytes - size <= super::MAX_CLASS_SLACK, "{size}");
         }
     }
-    assert_eq!(expected, super::CLASSES);
-    assert!(SizeClass::exact(usize::MAX).is_none());
+    assert!(SizeClass::for_size(usize::MAX).is_none());
 }
 
 #[test]
@@ -597,7 +600,9 @@ fn sparse_medium_owners_have_a_page_budget_and_reuse_vacancies() {
     let mut heap = Heap::new();
     let limit = usize::from(MEDIUM_PAGE_LIMIT);
     let mut survivors = List::new();
-    for (index, size) in [128, 256, 512].into_iter().enumerate() {
+    let medium_sizes = [80usize, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512];
+    assert_eq!(medium_sizes.len(), MEDIUM_CLASSES);
+    for (index, size) in medium_sizes.into_iter().enumerate() {
         let capacity = PAGE_BYTES / (OBJECT_HEADER_SIZE + size);
         for _ in 0..capacity {
             let warm = heap.alloc(TypeId::U8, size).unwrap();
@@ -646,22 +651,29 @@ fn sparse_medium_owners_have_a_page_budget_and_reuse_vacancies() {
 
 #[test]
 fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
-    use super::{super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, MIN_ALIGNMENT, OBJECT_HEADER_SIZE};
+    use super::{super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, OBJECT_HEADER_SIZE};
     use crate::value::Capabilities;
     use verum_common::List;
 
+    // Exercise a medium unaligned split field (> SMALL_MAX, <= FRAGMENT_MAX)
+    // so fragment overflow pages, rounded class stride, and exact per-slot
+    // extents are all verified together.
     let mut heap = Heap::new();
     let fields = FRAGMENT_MIN_FIELDS;
-    let bytes = b"abcde\0\xffgh";
-    let size = TEXT_RECORD_SIZE + bytes.len();
+    let mut bytes = [b'a'; 73];
+    bytes[5] = 0;
+    bytes[6] = 0xff;
+    let size = TEXT_RECORD_SIZE + bytes.len(); // 97 -> rounded class 112 (slack 15)
+    let class = SizeClass::for_size(size).unwrap();
+    assert_eq!(class.bytes(), 112);
     let charge = OBJECT_HEADER_SIZE + size;
-    let stride = charge.next_multiple_of(MIN_ALIGNMENT);
+    let stride = class.stride();
     let per_page = PAGE_BYTES / stride;
     let warm = (PAGE_BYTES / 4).div_ceil(charge);
     let total = warm + per_page + 1;
     let mut live = List::new();
     for _ in 0..total {
-        live.push(heap.alloc_split_text(bytes, fields).unwrap());
+        live.push(heap.alloc_split_text(&bytes, fields).unwrap());
     }
     assert_eq!(heap.objects.fragment_pages, 2);
     assert_eq!(heap.objects.standalone.len(), warm);
@@ -679,9 +691,9 @@ fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
         .unwrap();
     let data = live[warm].data_ptr();
     let text = data.wrapping_add(TEXT_RECORD_SIZE);
-    // A forged header must never expose any alignment padding.
+    // A forged header must never expose any rounding or alignment slack.
     // SAFETY: exclusively change the size word of this live test object.
-    unsafe { live[warm].header_mut().size = (stride - OBJECT_HEADER_SIZE) as u32 };
+    unsafe { live[warm].header_mut().size = class.bytes() as u32 };
     assert_eq!(
         heap.backing_view_for(data, usize::MAX).payload_size,
         Some(size)
@@ -703,13 +715,26 @@ fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
     assert!(heap.thin_ref(other).is_ok());
     assert_eq!(heap.allocated(), (total - 1) * charge);
 
-    let replacement = heap.alloc_split_text(b"123456789", fields).unwrap();
+    // Replace with a DIFFERENT length (77 bytes -> size 101, same 112B class)
+    // to prove per-slot slack updates independently on slot reuse.
+    let rep_bytes = [b'9'; 77];
+    let rep_size = TEXT_RECORD_SIZE + rep_bytes.len();
+    let rep_charge = OBJECT_HEADER_SIZE + rep_size;
+    let replacement = heap.alloc_split_text(&rep_bytes, fields).unwrap();
     assert_eq!(replacement.as_ptr(), base);
     assert!(heap.validate_reference(&replacement, old.0, old.1).is_err());
     assert!(heap.thin_ref(loan).is_err());
     assert!(heap.thin_ref(other).is_ok());
-    assert_eq!(&replacement.data_slice()[TEXT_RECORD_SIZE..], b"123456789");
-    assert_eq!(&live[warm].data_slice()[TEXT_RECORD_SIZE..], bytes);
+    assert_eq!(&replacement.data_slice()[TEXT_RECORD_SIZE..], &rep_bytes);
+    assert_eq!(&live[warm].data_slice()[TEXT_RECORD_SIZE..], &bytes);
+    assert_eq!(
+        heap.backing_view_for(replacement.data_ptr(), usize::MAX).payload_size,
+        Some(rep_size)
+    );
+    assert_eq!(
+        heap.backing_view_for(live[warm].data_ptr(), usize::MAX).payload_size,
+        Some(size)
+    );
     // SAFETY: every handle is removed once. Removing the first page
     // relocates metadata for the live slot on the second page.
     unsafe { heap.free(replacement) };
@@ -737,7 +762,7 @@ fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
     assert_eq!(heap.objects.fragment_pages, 0);
     assert_eq!(heap.allocated(), 0);
     assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
-    assert_eq!(heap.stats().total_bytes, ((total + 1) * charge) as u64);
+    assert_eq!(heap.stats().total_bytes, (total * charge + rep_charge) as u64);
     #[cfg(feature = "heap_census")]
     assert!(heap.census().complete);
 }
@@ -745,81 +770,80 @@ fn split_fragments_share_pages_without_sharing_bounds_or_authority() {
 #[test]
 fn fragment_policy_never_changes_ordinary_or_transient_slot_selection() {
     use super::{
-        super::TEXT_RECORD_SIZE, CLASSES, FRAGMENT_MAX, FRAGMENT_MIN_FIELDS, OBJECT_HEADER_SIZE,
+        super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, OBJECT_HEADER_SIZE,
     };
 
+    // Medium unaligned text (> SMALL_MAX) stays warm-gated for fragment pages,
+    // falls back to standalone when page creation is denied, and releases
+    // fragment pages immediately when empty while never perturbing transient_text
+    // on a cold/empty fragment page.
     let mut heap = Heap::new();
-    for size in 0..=FRAGMENT_MAX + 1 {
-        let class = SizeClass::fragment(size);
-        assert_eq!(
-            class.is_some(),
-            size > TEXT_RECORD_SIZE && size <= FRAGMENT_MAX && SizeClass::exact(size).is_none()
-        );
-        if let Some(class) = class {
-            assert_eq!(class.bytes(), size);
-            assert_eq!(class.index(), CLASSES + size - TEXT_RECORD_SIZE - 1);
-            assert!(class.medium().is_none());
-        }
-    }
-    let bytes = b"unaligned";
+    let bytes = [b'u'; 73]; // size = 97 -> medium class 112
     let size = TEXT_RECORD_SIZE + bytes.len();
+    let class = SizeClass::for_size(size).unwrap();
     let fields = FRAGMENT_MIN_FIELDS;
     let charge = OBJECT_HEADER_SIZE + size;
     let warm = (PAGE_BYTES / 4).div_ceil(charge);
     for _ in 0..warm {
-        let small = heap.alloc_split_text(bytes, fields - 1).unwrap();
-        let ordinary = heap.alloc_text(bytes).unwrap();
+        let small = heap.alloc_split_text(&bytes, fields - 1).unwrap();
+        let ordinary = heap.alloc_text(&bytes).unwrap();
         // SAFETY: both test allocations are distinct and exclusive.
         unsafe {
             heap.free(small);
             heap.free(ordinary);
         }
     }
-    assert!(heap.objects.available.fragments.is_empty());
+    assert_eq!(heap.objects.fragment_pages, 0);
     for _ in 0..warm {
-        let prior = heap.alloc_split_text(bytes, fields).unwrap();
+        let prior = heap.alloc_split_text(&bytes, fields).unwrap();
         // SAFETY: one fresh standalone warm-up extent.
         unsafe { heap.free(prior) };
     }
     heap.objects.deny_next_page = true;
-    let fallback = heap.alloc_split_text(bytes, fields).unwrap();
+    let fallback = heap.alloc_split_text(&bytes, fields).unwrap();
     assert!(!heap.objects.deny_next_page);
     assert_eq!(heap.objects.standalone.len(), 1);
     assert_eq!(heap.objects.fragment_pages, 0);
-    let first = heap.alloc_split_text(bytes, fields).unwrap();
+    let first = heap.alloc_split_text(&bytes, fields).unwrap();
     assert_eq!(heap.objects.fragment_pages, 1);
-    let ordinary = heap.alloc_text(bytes).unwrap();
-    assert_eq!(heap.objects.standalone.len(), 2);
-    assert!(heap.objects.private_slot(size).is_none());
+    // While `first` pins the fragment page (count == 1), a declined transient
+    // probe must leave generation and next vacancy untouched.
     let ordinal = heap.generation;
     assert!(heap.transient_text(bytes.len(), |_| false).is_none());
     assert_eq!(heap.generation, ordinal);
-    let second = heap.alloc_split_text(bytes, fields).unwrap();
-    let stride = charge.next_multiple_of(super::MIN_ALIGNMENT);
+    let second = heap.alloc_split_text(&bytes, fields).unwrap();
+    let stride = class.stride();
     assert_eq!(second.as_ptr().addr(), first.as_ptr().addr() + stride);
     assert_eq!(second.generation(), ordinal);
-    assert_eq!(heap.allocated(), 4 * charge);
-    for owner in [fallback, first, ordinary, second] {
+    assert_eq!(heap.allocated(), 3 * charge);
+    for owner in [fallback, first, second] {
         // SAFETY: the test still owns one live handle per object.
         unsafe { heap.free(owner) };
     }
     assert_eq!(heap.allocated(), 0);
     assert_eq!(heap.objects.fragment_pages, 0);
+    assert!(heap.objects.pages.is_empty());
 }
 
 #[test]
 fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor() {
     use super::{
-        super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, FRAGMENT_PAGE_LIMIT, MIN_ALIGNMENT,
+        super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, FRAGMENT_PAGE_LIMIT,
         OBJECT_HEADER_SIZE,
     };
     use crate::value::Capabilities;
     use verum_common::List;
 
-    // The last page has 66 slots. Its survivor occupies the second bitmap word.
-    let lengths = [203usize, 193, 227];
-    let bytes = [b'x'; 227];
+    // Three distinct medium rounded classes:
+    //   len 91  -> size 115 -> class 128 (stride 152, capacity 107)
+    //   len 155 -> size 179 -> class 192 (stride 216, capacity 75)
+    //   len 203 -> size 227 -> class 256 (stride 280, capacity 58)
+    // `last = 511`, `511 % 3 == 1` -> uses class 192 (capacity 75 > 64 ->
+    // survivor occupies bitmap word 1!).
+    let lengths = [91usize, 155, 203];
+    let bytes = [b'x'; 203];
     let charge = |len: usize| OBJECT_HEADER_SIZE + TEXT_RECORD_SIZE + len;
+    let class_of = |len: usize| SizeClass::for_size(TEXT_RECORD_SIZE + len).unwrap();
     let mut heap = Heap::new();
     let mut pages = List::new();
     let mut overflow = List::new();
@@ -836,7 +860,7 @@ fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor
 
     for index in 0..FRAGMENT_PAGE_LIMIT {
         let len = lengths[index % lengths.len()];
-        let capacity = PAGE_BYTES / charge(len).next_multiple_of(MIN_ALIGNMENT);
+        let capacity = PAGE_BYTES / class_of(len).stride();
         let mut fields = List::with_capacity(capacity);
         for _ in 0..capacity {
             fields.push(
@@ -874,6 +898,8 @@ fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor
     // Refill the only vacancy at the global limit before opening all pages.
     let last = FRAGMENT_PAGE_LIMIT - 1;
     let len = lengths[last % lengths.len()];
+    let expected_slot = PAGE_BYTES / class_of(len).stride() - 1;
+    assert!(expected_slot >= 64);
     let retired = pages[last].pop().unwrap();
     let address = retired.as_ptr().addr();
     let old = (retired.generation(), retired.epoch());
@@ -907,8 +933,8 @@ fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor
     assert_eq!(heap.objects.index.get(&number), Some(&0));
     let page = &heap.objects.pages[0];
     assert_eq!(page.count, 1);
-    assert_eq!(page.locate(address), Some(65));
-    assert_eq!(page.live[1], 2);
+    assert_eq!(page.locate(address), Some(expected_slot));
+    assert_eq!(page.live[expected_slot / 64], 1u64 << (expected_slot % 64));
     assert_eq!(page.iter().count(), 1);
     assert_eq!(heap.objects.available[page.class.index()].as_slice(), &[0]);
     assert!(heap.thin_ref(loan).is_ok());

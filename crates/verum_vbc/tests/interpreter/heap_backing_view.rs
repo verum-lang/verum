@@ -291,8 +291,9 @@ fn data_candidates_cannot_wrap_into_an_occupied_page_tail() {
 #[test]
 fn tracing_raw_backing_does_not_grant_byte_access_or_index_canonical_storage() {
     let mut heap = Heap::new();
-    for n in [8usize, 9] {
-        let canonical = heap.alloc_byte_literal(&[0; 9][..n]).unwrap();
+    let probe = [0u8; 513];
+    for n in [8usize, 9, 513] {
+        let canonical = heap.alloc_byte_literal(&probe[..n]).unwrap();
         let mut trace = ByteTrace::default();
         let tail = canonical.data_ptr().wrapping_add(17);
         assert_eq!(
@@ -318,7 +319,7 @@ fn tracing_raw_backing_does_not_grant_byte_access_or_index_canonical_storage() {
                     .as_ptr(),
                 owner.as_ptr()
             );
-            assert_eq!(trace.starts.is_some(), n == 9);
+            assert_eq!(trace.starts.is_some(), n > 512);
             assert!(!heap.covers_byte_view(data, n));
             assert!(!heap.covers_byte_view(tail, n - 1));
             assert!(heap.byte_view_owner(tail, n, &mut trace).is_none());

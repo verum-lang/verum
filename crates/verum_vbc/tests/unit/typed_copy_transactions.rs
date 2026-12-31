@@ -503,17 +503,18 @@ fn inline_copy_journal_respects_the_preflight_bound_and_unwinds_both_owners() {
     let value = Value::from_ptr(source.as_ptr().cast::<u8>());
     let mut budget = Budget::new(copy_plan::DEFAULT_COPY_LIMITS);
     let (operation, count) = text(&vm.state, value, &mut budget).unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 1);
     let live = (vm.state.heap.allocated(), vm.state.heap.object_count());
     let bridges = vm.state.cbgr_bridge_extents.len();
 
-    for limit in [0, 1, count, count + 1] {
+    for limit in [0, count, count + 1, count + 2] {
         let before = vm.state.heap.stats().total_allocs;
         let failure = transact(&mut vm.state, limit, |tx, state| {
-            assert_eq!(tx.entries.spilled(), limit > count);
+            assert_eq!(tx.entries.spilled(), limit > 2);
             tx.prepare(state, &operation)?;
-            assert_eq!(state.cbgr_bridge_extents.len(), bridges + 1);
-            if limit > count {
+            // Single-allocation TEXT_INLINE clone never registers a raw CBGR bridge.
+            assert_eq!(state.cbgr_bridge_extents.len(), bridges);
+            for _ in count..limit {
                 tx.managed(state, TypeId::TEXT, heap::TEXT_RECORD_SIZE)?;
             }
             assert_eq!(tx.entries.len(), limit);
@@ -526,8 +527,7 @@ fn inline_copy_journal_respects_the_preflight_bound_and_unwinds_both_owners() {
             failure.to_string().contains("reserved journal"),
             "{failure}"
         );
-        let expected = u64::from(limit > 0) + u64::from(limit > count);
-        assert_eq!(vm.state.heap.stats().total_allocs - before, expected);
+        assert_eq!(vm.state.heap.stats().total_allocs - before, limit as u64);
         assert_eq!(
             (vm.state.heap.allocated(), vm.state.heap.object_count()),
             live
@@ -587,11 +587,19 @@ fn text_copy_separates_managed_and_raw_byte_buffers() {
                 ]), Some(address))
             }
         };
+        let bridges_before = vm.state.cbgr_bridge_extents.len();
+        let allocs_before = vm.state.heap.stats().total_allocs;
         let copied = execute(&mut vm.state, source, &plan, copy_plan::DEFAULT_COPY_LIMITS).unwrap();
         assert_ne!(copied, source);
+        assert_eq!(vm.state.heap.stats().total_allocs - allocs_before, 1);
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges_before);
         // SAFETY: both results remain live checked Text records; the initialized
         // prefix has bytes.len() bytes, followed by the copy's own NUL slot.
         unsafe {
+            let copied_hdr = &*copied.as_ptr::<heap::ObjectHeader>();
+            assert!(copied_hdr.flags.contains(heap::ObjectFlags::TEXT_INLINE));
+            assert!(!copied_hdr.flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER));
+            assert_eq!(copied_hdr.size as usize, heap::TEXT_RECORD_SIZE + bytes.len() + 1);
             let (original_bytes, _) = heap::text_record_payload(source.as_ptr()).unwrap();
             let (copied_bytes, len) = heap::text_record_payload(copied.as_ptr()).unwrap();
             assert_ne!(copied_bytes, original_bytes);
@@ -606,10 +614,10 @@ fn text_copy_separates_managed_and_raw_byte_buffers() {
             super::super::ffi_extended::cbgr_user_deallocate(&mut vm.state, address);
         }
         free(&mut vm, source);
-        // The fixture cleans its receipts explicitly; automatic Text lifetime
-        // cleanup is a separate contract from this copy transaction.
-        super::super::ffi_extended::cbgr_user_deallocate(&mut vm.state, field(copied, 0).as_i64());
-        free(&mut vm, copied);
+        super::super::text_storage::TextStorage::checked(&vm.state, copied)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
     }
 }
 
@@ -641,14 +649,28 @@ fn text_backing_refusal_rolls_back_the_prepared_wrapper() {
     }).unwrap_err();
     assert!(error.to_string().contains(CopyFailure::AllocationLimit.message()), "{error}");
     assert_eq!(vm.state.heap.stats().total_allocs, before_allocs);
+    // Test rollback of a prepared single-alloc TEXT_INLINE inside a multi-step
+    // transaction when a subsequent allocation fails (OOM / journal exhaustion).
+    let live = (vm.state.heap.allocated(), vm.state.heap.object_count());
     let allocations = vm.state.cbgr_allocations.len();
-    vm.state.cbgr_generation_counter = u64::from(verum_common::cbgr::GEN_MAX);
-    let error = execute(&mut vm.state, source, &plan, copy_plan::DEFAULT_COPY_LIMITS).unwrap_err();
+    let bridges = vm.state.cbgr_bridge_extents.len();
+    let mut budget = Budget::new(copy_plan::DEFAULT_COPY_LIMITS);
+    let (op, count) = text(&vm.state, source, &mut budget).unwrap();
+    assert_eq!(count, 1);
+    let error = transact(&mut vm.state, count, |tx, state| {
+        let prepared = tx.prepare(state, &op)?;
+        assert_ne!(prepared.value, source);
+        // Simulate a subsequent step in the same transaction failing.
+        Err::<(), _>(failed(CopyFailure::AllocationFailure))
+    })
+    .unwrap_err();
     assert!(error.to_string().contains(CopyFailure::AllocationFailure.message()), "{error}");
     let after = vm.state.heap.stats();
     assert_eq!(after.total_allocs - before_allocs, 1);
     assert_eq!(after.total_frees - before_frees, 1);
+    assert_eq!((vm.state.heap.allocated(), vm.state.heap.object_count()), live);
     assert_eq!(vm.state.cbgr_allocations.len(), allocations);
+    assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges);
     assert_eq!(field(source, 1).as_i64(), 9);
 }
 
@@ -658,12 +680,153 @@ fn text_copy_budget_counts_initialized_bytes_not_spare_reservation() {
     let plan = copy_plan::build(&vm.state.module, &TypeRef::Concrete(TypeId::TEXT)).unwrap();
     let source = Value::from_ptr(vm.state.heap.alloc_text_with_capacity(b"retained!", 1 << 20)
         .unwrap().as_ptr().cast::<u8>());
+    let bridges_before = vm.state.cbgr_bridge_extents.len();
     let copied = execute(&mut vm.state, source, &plan, CopyLimits {
         max_work: 1, max_allocation_bytes: 24 + 9 + 1,
     }).unwrap();
+    assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges_before);
     assert_eq!(field(copied, 1).as_i64(), 9);
     assert_eq!(field(copied, 2).as_i64(), 9);
     assert_eq!(field(source, 2).as_i64(), 1 << 20);
-    super::super::ffi_extended::cbgr_user_deallocate(&mut vm.state, field(copied, 0).as_i64());
-    free(&mut vm, copied);
+    super::super::text_storage::TextStorage::checked(&vm.state, copied)
+        .unwrap()
+        .destroy(&mut vm.state)
+        .unwrap();
+}
+
+#[test]
+fn t6962_single_alloc_text_clone_covers_empty_utf8_slabs_forgery_projections_and_reuse() {
+    use crate::value::Capabilities;
+
+    let mut vm = fixture();
+    let plan = copy_plan::build(&vm.state.module, &TypeRef::Concrete(TypeId::TEXT)).unwrap();
+
+    // 1. Empty heap Text (both cap=0 and spare cap=1024) -> 1 managed 24B TEXT_INLINE, 0 bridges.
+    for cap in [0usize, 1024] {
+        let src_obj = if cap == 0 {
+            vm.state.heap.alloc_text(b"").unwrap()
+        } else {
+            vm.state.heap.alloc_text_with_capacity(b"", cap).unwrap()
+        };
+        let src = Value::from_ptr(src_obj.as_ptr().cast::<u8>());
+        let allocs_before = vm.state.heap.stats().total_allocs;
+        let bridges_before = vm.state.cbgr_bridge_extents.len();
+        let copy = execute(&mut vm.state, src, &plan, copy_plan::DEFAULT_COPY_LIMITS).unwrap();
+        assert_ne!(copy, src);
+        assert_eq!(vm.state.heap.stats().total_allocs - allocs_before, 1);
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges_before);
+        // SAFETY: freshly created live TEXT_INLINE record.
+        let hdr = unsafe { &*copy.as_ptr::<heap::ObjectHeader>() };
+        assert!(hdr.flags.contains(heap::ObjectFlags::TEXT_INLINE));
+        assert!(!hdr.flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER));
+        assert_eq!(hdr.size as usize, heap::TEXT_RECORD_SIZE);
+        assert_eq!(field(copy, 1).as_i64(), 0);
+        assert_eq!(field(copy, 2).as_i64(), 0);
+        assert_eq!(
+            vm.state.heap.exact_backing(copy.as_ptr()).unwrap().payload_size,
+            Some(heap::TEXT_RECORD_SIZE)
+        );
+        super::super::text_storage::TextStorage::checked(&vm.state, copy)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+        super::super::text_storage::TextStorage::checked(&vm.state, src)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+    }
+
+    // 2. All slab tiers: small (7..40), medium (41..487), standalone (>487),
+    // with multi-byte UTF-8, embedded NUL, and forged-header slack rejection.
+    let lengths = [
+        7usize, 8, 15, 16, 23, 31, 39, 40, 41, 55, 72, 103, 135, 167, 231, 295, 423, 487, 488,
+        600, 2048,
+    ];
+    let seed = "Привет\0λ-🚀/route/".as_bytes();
+    for &len in &lengths {
+        let mut payload = Vec::with_capacity(len);
+        while payload.len() < len {
+            let take = (len - payload.len()).min(seed.len());
+            payload.extend_from_slice(&seed[..take]);
+        }
+        let src_obj = vm.state.heap.alloc_text_with_capacity(&payload, len + 4096).unwrap();
+        let src = Value::from_ptr(src_obj.as_ptr().cast::<u8>());
+        let allocs_before = vm.state.heap.stats().total_allocs;
+        let bridges_before = vm.state.cbgr_bridge_extents.len();
+
+        let copy = execute(&mut vm.state, src, &plan, copy_plan::DEFAULT_COPY_LIMITS).unwrap();
+        assert_ne!(copy, src);
+        assert_eq!(vm.state.heap.stats().total_allocs - allocs_before, 1);
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), bridges_before);
+
+        let expected_size = heap::TEXT_RECORD_SIZE + len + 1;
+        let copy_base = copy.as_ptr::<heap::ObjectHeader>();
+        let data_ptr = field(copy, 0).as_ptr::<u8>();
+        // SAFETY: live TEXT_INLINE clone owned solely by this test.
+        unsafe {
+            let hdr = &*copy_base;
+            assert!(hdr.flags.contains(heap::ObjectFlags::TEXT_INLINE));
+            assert!(!hdr.flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER));
+            assert_eq!(hdr.size as usize, expected_size);
+            assert_eq!(field(copy, 1).as_i64() as usize, len);
+            assert_eq!(field(copy, 2).as_i64() as usize, len);
+            assert_eq!(std::slice::from_raw_parts(data_ptr, len), payload.as_slice());
+            assert_eq!(*data_ptr.add(len), 0);
+        }
+        // Exact per-slot bounds: forging header.size into rounded slab slack MUST fail.
+        assert_eq!(
+            vm.state.heap.exact_backing(copy_base.cast()).unwrap().payload_size,
+            Some(expected_size)
+        );
+        assert!(vm.state.heap.covers_byte_view(data_ptr, len + 1));
+        assert!(!vm.state.heap.covers_byte_view(data_ptr, len + 2));
+        // SAFETY: test perturbs and immediately restores live header.size.
+        unsafe { (*copy_base).size = (expected_size + 63) as u32 };
+        assert_eq!(
+            vm.state.heap.exact_backing(copy_base.cast()).unwrap().payload_size,
+            Some(expected_size),
+            "rounded slab slack must never be exposed for len={len}"
+        );
+        assert!(!vm.state.heap.covers_byte_view(data_ptr, len + 2));
+        // SAFETY: restore exact size.
+        unsafe { (*copy_base).size = expected_size as u32 };
+
+        // Project a field loan and verify destruction revokes both loan and byte view.
+        let loan = vm
+            .state
+            .heap
+            .project_object_field(copy_base.addr(), 0, Capabilities::READ_ONLY)
+            .unwrap();
+        assert!(vm.state.heap.thin_ref(loan).is_ok());
+
+        // Destroy copy and verify generation/epoch advances on slot reuse.
+        let old_gen = unsafe { (*copy_base).generation };
+        let old_epoch = unsafe { (*copy_base).epoch };
+        super::super::text_storage::TextStorage::checked(&vm.state, copy)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+        assert!(vm.state.heap.thin_ref(loan).is_err());
+        assert!(!vm.state.heap.covers_byte_view(data_ptr, 1));
+
+        let copy2 = execute(&mut vm.state, src, &plan, copy_plan::DEFAULT_COPY_LIMITS).unwrap();
+        let copy2_obj = super::super::text_storage::TextStorage::checked(&vm.state, copy2)
+            .unwrap()
+            .object;
+        if copy2.as_ptr::<heap::ObjectHeader>() == copy_base {
+            assert!(vm.state.heap.validate_reference(&copy2_obj, old_gen, old_epoch).is_err());
+        }
+        super::super::text_storage::TextStorage::checked(&vm.state, copy2)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+        super::super::text_storage::TextStorage::checked(&vm.state, src)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+    }
+
+    assert_eq!(vm.state.heap.allocated(), 0);
+    assert_eq!(vm.state.heap.object_count(), 0);
+    assert!(vm.state.cbgr_bridge_extents.is_empty());
 }

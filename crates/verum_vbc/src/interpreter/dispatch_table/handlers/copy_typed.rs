@@ -225,6 +225,7 @@ enum Operation {
         len: usize,
         capacity: usize,
         extent: usize,
+        inline: bool,
     },
     Object(ObjectCopy),
     PackedArray { data: *const u8, bytes: usize, owner: TypeId },
@@ -311,7 +312,24 @@ fn text(
     };
     budget.allocation(heap::TEXT_RECORD_SIZE)?;
     budget.allocation(extent)?;
-    Ok((Operation::Text { source: data, len, capacity, extent }, 1 + usize::from(extent != 0)))
+    let inline = heap::TEXT_RECORD_SIZE
+        .checked_add(extent)
+        .is_some_and(|total| total <= heap::MAX_ALLOCATION_SIZE);
+    let allocations = if inline {
+        1
+    } else {
+        1 + usize::from(extent != 0)
+    };
+    Ok((
+        Operation::Text {
+            source: data,
+            len,
+            capacity,
+            extent,
+            inline,
+        },
+        allocations,
+    ))
 }
 fn fields<'a>(
     state: &InterpreterState,
@@ -972,7 +990,23 @@ impl Transaction {
                 self.entries.push(Entry::CallablePrepared(*owner));
                 Ok(Output::scalar(*value))
             }
-            Operation::Text { source, len, capacity, extent } => {
+            Operation::Text {
+                source,
+                len,
+                capacity,
+                extent,
+                inline,
+            } => {
+                if *inline {
+                    let bytes = if *len == 0 {
+                        &[][..]
+                    } else {
+                        // SAFETY: preflight proved the live initialized source prefix
+                        // of `*len` bytes, and no callback can retire it before copy.
+                        unsafe { std::slice::from_raw_parts(*source, *len) }
+                    };
+                    return self.managed_with(state, |heap| heap.alloc_text_copy(bytes));
+                }
                 let output = self.managed(state, TypeId::TEXT, heap::TEXT_RECORD_SIZE)?;
                 let pointer = if *extent == 0 {
                     Value::nil()

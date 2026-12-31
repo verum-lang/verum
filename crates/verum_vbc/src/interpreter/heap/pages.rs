@@ -13,29 +13,33 @@ use verum_common::{List, OrderedMap};
 const PAGE_BYTES: usize = 16 * 1024;
 const HINTS: usize = 32;
 const _: () = assert!(HINTS.is_power_of_two());
-// Pack aligned small objects and geometric backing stores. Only exact
-// sizes qualify: a guest header cannot claim alignment padding as capacity.
-// One retained empty page per added class bounds idle medium storage.
+// Pack small and medium objects into dense rounded size classes while storing
+// each slot's exact logical extent in allocator-owned `Page::slack` so a guest
+// header can never claim alignment or rounding padding as capacity.
+// Classes:
+//   small  (0..=64, 9 classes):  0, 8, 16, 24, 32, 40, 48, 56, 64
+//   medium (65..=512, 12 classes):
+//     16B step: 80, 96, 112, 128
+//     32B step: 160, 192, 224, 256
+//     64B step: 320, 384, 448, 512
+// One retained empty ordinary page per class bounds idle medium storage.
 const SMALL_MAX: usize = 8 * MIN_ALIGNMENT;
-const MEDIUM_CLASSES: usize = 3;
-// A single live object can pin its whole page. Bound even fragmented
-// medium storage to 144 KiB per heap. Further allocations use their
-// exact standalone layout until a slot becomes available.
+const MEDIUM_CLASSES: usize = 12;
+// A single live object can pin its whole page. Bound ordinary medium pages per
+// class; overflow allocations use standalone storage until a slot frees up.
 const MEDIUM_PAGE_LIMIT: u8 = 3;
-const PAGED_MAX: usize = SMALL_MAX << MEDIUM_CLASSES;
+const PAGED_MAX: usize = 512;
 const SMALL_CLASSES: usize = SMALL_MAX / MIN_ALIGNMENT + 1;
 const CLASSES: usize = SMALL_CLASSES + MEDIUM_CLASSES;
-// Split fields can have a different byte length at every position. Keep a
-// distinct logical size per class and round only the distance to the next
-// header. A lone escaped field can pin at most its own page. Bound all of
-// these pages together, and release pages when their last field retires.
+// Large Split batches may acquire additional `fragment: true` medium pages
+// beyond `MEDIUM_PAGE_LIMIT`, bounded globally and released as soon as empty.
 const FRAGMENT_MAX: usize = PAGED_MAX / 2;
-const FRAGMENT_CLASSES: usize = FRAGMENT_MAX - super::TEXT_RECORD_SIZE;
 const FRAGMENT_PAGE_LIMIT: usize = super::DEFAULT_HEAP_SIZE / 2 / PAGE_BYTES;
 pub(super) const FRAGMENT_MIN_FIELDS: usize = PAGE_BYTES / size_of::<super::Value>();
-const _: () = assert!(CLASSES + FRAGMENT_CLASSES <= u8::MAX as usize);
+const MAX_CLASS_SLACK: usize = 63;
+const _: () = assert!(MAX_CLASS_SLACK <= u8::MAX as usize);
 const _: () = assert!(PAGE_BYTES / 4 + OBJECT_HEADER_SIZE + FRAGMENT_MAX <= u16::MAX as usize);
-const _: () = assert!(PAGE_BYTES / (2 * SMALL_MAX + OBJECT_HEADER_SIZE) <= u8::MAX as usize);
+const _: () = assert!(PAGE_BYTES / (SMALL_MAX + 16 + OBJECT_HEADER_SIZE) <= u8::MAX as usize);
 const _: () = assert!(PAGED_MAX <= u16::MAX as usize && CLASSES <= u8::MAX as usize);
 const _: () = assert!(PAGE_BYTES / (OBJECT_HEADER_SIZE + PAGED_MAX) >= 30);
 const WORDS: usize = (PAGE_BYTES / (OBJECT_HEADER_SIZE + MIN_ALIGNMENT)).div_ceil(64);
@@ -46,8 +50,9 @@ const _: () = assert!(MIN_ALIGNMENT.is_multiple_of(ObjectHeader::ALIGN));
 const _: () = assert!(PAGE_BYTES.is_multiple_of(ObjectHeader::ALIGN));
 const _: () = assert!(OBJECT_HEADER_SIZE.is_multiple_of(ObjectHeader::ALIGN));
 
-/// Keep the physical payload length with the allocation. The dense index
-/// only selects an availability list and no longer measures payload words.
+/// Dense rounded slab class. `bytes` is the rounded physical payload slot
+/// capacity; each occupied slot records its exact logical payload size via
+/// `Page::slack` so rounding slack is never exposed as guest capacity.
 #[derive(Clone, Copy)]
 struct SizeClass {
     bytes: u16,
@@ -56,49 +61,49 @@ struct SizeClass {
 
 impl SizeClass {
     #[inline]
-    fn exact(bytes: usize) -> Option<Self> {
-        let index = if bytes <= SMALL_MAX {
-            if !bytes.is_multiple_of(MIN_ALIGNMENT) {
-                return None;
-            }
-            bytes / MIN_ALIGNMENT
+    fn for_size(bytes: usize) -> Option<Self> {
+        let (rounded, index) = if bytes == 0 {
+            (0, 0)
+        } else if bytes <= SMALL_MAX {
+            let rounded = bytes.next_multiple_of(MIN_ALIGNMENT);
+            (rounded, rounded / MIN_ALIGNMENT)
+        } else if bytes <= 128 {
+            let rounded = bytes.next_multiple_of(16);
+            (rounded, SMALL_CLASSES + (rounded - 80) / 16)
+        } else if bytes <= 256 {
+            let rounded = bytes.next_multiple_of(32);
+            (rounded, SMALL_CLASSES + 4 + (rounded - 160) / 32)
+        } else if bytes <= PAGED_MAX {
+            let rounded = bytes.next_multiple_of(64);
+            (rounded, SMALL_CLASSES + 8 + (rounded - 320) / 64)
         } else {
-            if bytes > PAGED_MAX || !bytes.is_power_of_two() {
-                return None;
-            }
-            SMALL_MAX / MIN_ALIGNMENT + (bytes.ilog2() - SMALL_MAX.ilog2()) as usize
+            return None;
         };
         Some(Self {
-            bytes: bytes as u16,
+            bytes: rounded as u16,
             index: index as u8,
         })
     }
 
-    fn fragment(bytes: usize) -> Option<Self> {
-        let length = bytes.checked_sub(super::TEXT_RECORD_SIZE)?;
-        if !(1..=FRAGMENT_CLASSES).contains(&length) || Self::exact(bytes).is_some() {
-            return None;
-        }
-        Some(Self {
-            bytes: bytes as u16,
-            index: (CLASSES + length - 1) as u8,
-        })
+    #[inline]
+    fn stride(self) -> usize {
+        // A zero-length payload must not alias the following header.
+        OBJECT_HEADER_SIZE + self.bytes().max(MIN_ALIGNMENT)
     }
 
-    fn is_fragment(self) -> bool {
-        self.index() >= CLASSES
-    }
-
+    #[inline]
     fn medium(self) -> Option<usize> {
         self.index()
             .checked_sub(SMALL_CLASSES)
             .filter(|&i| i < MEDIUM_CLASSES)
     }
 
+    #[inline]
     fn bytes(self) -> usize {
         self.bytes as usize
     }
 
+    #[inline]
     fn index(self) -> usize {
         self.index as usize
     }
@@ -127,8 +132,12 @@ impl Drop for Storage {
 struct Page {
     storage: Storage,
     class: SizeClass,
+    fragment: bool,
     count: usize,
     live: [u64; WORDS],
+    // Exact per-slot slack: logical payload bytes == class.bytes() - slack[slot].
+    // Owned by the allocator so a forged guest header cannot claim slab slack.
+    slack: List<u8>,
     first_free_word: usize,
     // Index in the class's non-full list. Ignored for full pages.
     position: usize,
@@ -139,18 +148,19 @@ struct Page {
 }
 
 impl Page {
+    #[inline]
     fn stride(&self) -> usize {
-        // A zero-length payload must not alias the following header.
-        OBJECT_HEADER_SIZE
-            + self
-                .class
-                .bytes()
-                .max(MIN_ALIGNMENT)
-                .next_multiple_of(MIN_ALIGNMENT)
+        self.class.stride()
     }
 
+    #[inline]
     fn capacity(&self) -> usize {
         PAGE_BYTES / self.stride()
+    }
+
+    #[inline]
+    fn slot_bytes(&self, slot: usize) -> usize {
+        self.class.bytes() - usize::from(self.slack[slot])
     }
 
     // A non-full page always has a free bit below its capacity, even if
@@ -203,37 +213,29 @@ pub(super) struct Vacancy {
 }
 
 enum Location {
-    Paged { index: usize, slot: usize },
+    Paged { index: usize, slot: usize, size: u16 },
     Standalone(Storage),
 }
 
-// Keep the ordinary directory inline. Create the bounded secondary
-// directory only for heaps that issue noncanonical split field sizes.
+// Dense per-class availability directory (all 21 small + medium classes inline).
 #[derive(Default)]
 struct Available {
     dense: [List<usize>; CLASSES],
-    fragments: List<(List<usize>, u16)>,
 }
 
 impl std::ops::Index<usize> for Available {
     type Output = List<usize>;
 
+    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
-        if index < CLASSES {
-            &self.dense[index]
-        } else {
-            &self.fragments[index - CLASSES].0
-        }
+        &self.dense[index]
     }
 }
 
 impl std::ops::IndexMut<usize> for Available {
+    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        if index < CLASSES {
-            &mut self.dense[index]
-        } else {
-            &mut self.fragments[index - CLASSES].0
-        }
+        &mut self.dense[index]
     }
 }
 
@@ -251,6 +253,7 @@ pub(super) struct Objects {
     // Medium classes first use standalone storage until the aggregate
     // reservation volume justifies a page. Counters saturate at one page.
     warmup: [u8; MEDIUM_CLASSES],
+    fragment_warmup: [u16; MEDIUM_CLASSES],
     medium_pages: [u8; MEDIUM_CLASSES],
     standalone: AddrTable<usize, Storage>,
     #[cfg(feature = "heap_census")]
@@ -293,7 +296,8 @@ impl Objects {
         let (base, bytes) = if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
             let start = address - address % PAGE_BYTES % page.stride();
-            (page.pointer(page.locate(start)?), page.class.bytes())
+            let slot = page.locate(start)?;
+            (page.pointer(slot), page.slot_bytes(slot))
         } else {
             let owner = match self.byte_ends.range(address..).next() {
                 Some((_, &start)) if start <= address => start,
@@ -363,12 +367,13 @@ impl Objects {
     }
 
     #[cold]
-    fn add_page(&mut self, class: SizeClass) -> Option<usize> {
-        if class.is_fragment() && self.fragment_pages >= FRAGMENT_PAGE_LIMIT {
-            return None;
-        }
+    fn add_page(&mut self, class: SizeClass, fragment: bool) -> Option<usize> {
         let medium = class.medium();
-        if let Some(i) = medium
+        if fragment {
+            if self.fragment_pages >= FRAGMENT_PAGE_LIMIT {
+                return None;
+            }
+        } else if let Some(i) = medium
             && self.medium_pages[i] >= MEDIUM_PAGE_LIMIT
         {
             return None;
@@ -377,6 +382,10 @@ impl Objects {
         if std::mem::take(&mut self.deny_next_page) {
             return None;
         }
+        let capacity = PAGE_BYTES / class.stride();
+        let mut slack = List::new();
+        slack.try_reserve_exact(capacity).ok()?;
+        slack.resize(capacity, 0);
         let storage = Storage::new(Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).ok()?)?;
         self.pages.try_reserve(1).ok()?;
         self.available[class.index()].try_reserve(1).ok()?;
@@ -386,18 +395,20 @@ impl Objects {
         self.pages.push(Page {
             storage,
             class,
+            fragment,
             count: 0,
             live: [0; WORDS],
+            slack,
             first_free_word: 0,
             position: self.available[class.index()].len(),
             #[cfg(feature = "heap_census")]
             issues: List::new(),
         });
         self.available[class.index()].push(index);
-        if let Some(i) = medium {
-            self.medium_pages[i] += 1;
-        } else if class.is_fragment() {
+        if fragment {
             self.fragment_pages += 1;
+        } else if let Some(i) = medium {
+            self.medium_pages[i] += 1;
         }
         Some(index)
     }
@@ -417,59 +428,66 @@ impl Objects {
             return None;
         }
         let size = layout.size().checked_sub(OBJECT_HEADER_SIZE)?;
-        let Some(class) = SizeClass::exact(size) else {
+        let Some(class) = SizeClass::for_size(size) else {
             return Self::reserve_standalone(layout);
         };
-        if size > SMALL_MAX {
-            let issued = &mut self.warmup[class.index() - SMALL_CLASSES];
-            if (usize::from(*issued) + 1) * layout.size() <= PAGE_BYTES {
+        if let Some(m) = class.medium() {
+            let issued = &mut self.warmup[m];
+            if (usize::from(*issued) + 1) * class.stride() <= PAGE_BYTES {
                 let vacancy = Self::reserve_standalone(layout)?;
                 *issued += 1;
                 return Some(vacancy);
             }
         }
-        self.reserve_class(layout, class)
+        self.reserve_class(layout, class, size, false)
     }
 
     /// Private Split fields have normal independent headers and lifetimes.
-    /// Sharing a page only avoids an allocation and two directory entries
-    /// per field. Never change the ordinary vacancy order used by Trim.
+    /// Small fields (`<= SMALL_MAX`) share the ordinary small slabs immediately;
+    /// medium split fields (`SMALL_MAX < size <= FRAGMENT_MAX`) may acquire
+    /// `fragment: true` overflow pages beyond `MEDIUM_PAGE_LIMIT`, bounded
+    /// globally by `FRAGMENT_PAGE_LIMIT` and released immediately when empty.
     pub(super) fn reserve_fragment(&mut self, layout: Layout) -> Option<Vacancy> {
-        let size = layout.size().checked_sub(OBJECT_HEADER_SIZE)?;
         if layout.align() != MIN_ALIGNMENT {
             return None;
         }
-        let Some(class) = SizeClass::fragment(size) else {
+        let size = layout.size().checked_sub(OBJECT_HEADER_SIZE)?;
+        if size <= SMALL_MAX || size > FRAGMENT_MAX {
+            return self.reserve(layout);
+        }
+        let Some(class) = SizeClass::for_size(size) else {
+            return Self::reserve_standalone(layout);
+        };
+        let Some(m) = class.medium() else {
             return self.reserve(layout);
         };
-        if self.available.fragments.is_empty() {
-            let entries = &mut self.available.fragments;
-            if entries.try_reserve_exact(FRAGMENT_CLASSES).is_err() {
-                return Self::reserve_standalone(layout);
-            }
-            entries.resize_with(FRAGMENT_CLASSES, Default::default);
-        }
-        // A rare size should not immediately pin a whole page. As with
-        // medium classes, only successful reservations warm the class.
-        let issued = &mut self.available.fragments[class.index() - CLASSES].1;
-        if usize::from(*issued) < PAGE_BYTES / 4 {
+        // A rare split length should not immediately pin a whole page. As with
+        // ordinary medium classes, only successful reservations warm the class.
+        let issued = &mut self.fragment_warmup[m];
+        if self.available[class.index()].is_empty() && usize::from(*issued) < PAGE_BYTES / 4 {
             let vacancy = Self::reserve_standalone(layout)?;
             *issued += layout.size() as u16;
             return Some(vacancy);
         }
-        self.reserve_class(layout, class)
+        self.reserve_class(layout, class, size, true)
     }
 
-    fn reserve_class(&mut self, layout: Layout, class: SizeClass) -> Option<Vacancy> {
-        debug_assert_eq!(layout.size(), OBJECT_HEADER_SIZE + class.bytes());
+    fn reserve_class(
+        &mut self,
+        layout: Layout,
+        class: SizeClass,
+        size: usize,
+        fragment: bool,
+    ) -> Option<Vacancy> {
+        debug_assert!(size <= class.bytes());
         let index = match self.available[class.index()].last() {
             Some(&index) => index,
             None => {
                 // Extra page classes are opportunistic. Large aligned storage
                 // may be unavailable while one object still fits. Nothing
                 // was issued or published if page acquisition failed.
-                let Some(index) = self.add_page(class) else {
-                    return if class.is_fragment() || class.bytes() > SMALL_MAX {
+                let Some(index) = self.add_page(class, fragment) else {
+                    return if fragment || class.bytes() > SMALL_MAX {
                         Self::reserve_standalone(layout)
                     } else {
                         None
@@ -483,7 +501,11 @@ impl Objects {
         page.first_free_word = slot / 64;
         Some(Vacancy {
             ptr: page.pointer(slot),
-            location: Location::Paged { index, slot },
+            location: Location::Paged {
+                index,
+                slot,
+                size: size as u16,
+            },
         })
     }
 
@@ -492,11 +514,11 @@ impl Objects {
     /// classes are disjoint before consulting them independently.
     #[inline]
     pub(super) fn private_slot(&self, size: usize) -> Option<(usize, usize, usize)> {
-        let class = SizeClass::exact(size)?;
+        let class = SizeClass::for_size(size)?;
         let available = &self.available[class.index()];
         let &index = available.last()?;
         let page = &self.pages[index];
-        if page.count == 0 && available.len() > 1 {
+        if page.count == 0 && (page.fragment || available.len() > 1) {
             // Ordinary retirement would remove this page and relocate another.
             return None;
         }
@@ -513,7 +535,7 @@ impl Objects {
         size: usize,
         allow: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
-        if SizeClass::exact(size).is_none() {
+        if SizeClass::for_size(size).is_none() {
             // Keep the same allocation failure boundary and retired address
             // for arbitrary byte lengths. Drop the raw reservation without
             // constructing, copying or publishing a guest object.
@@ -538,8 +560,9 @@ impl Objects {
     /// payload, with no intervening reserve, retirement or heap replacement.
     pub(super) unsafe fn publish(&mut self, vacancy: Vacancy) {
         match vacancy.location {
-            Location::Paged { index, slot } => {
+            Location::Paged { index, slot, size } => {
                 let page = &mut self.pages[index];
+                page.slack[slot] = (page.class.bytes() - usize::from(size)) as u8;
                 page.live[slot / 64] |= 1 << (slot % 64);
                 page.count += 1;
                 if page.count == page.capacity() {
@@ -592,7 +615,8 @@ impl Objects {
     fn exact_header(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
         if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
-            return Some((page.pointer(page.locate(address)?), page.class.bytes()));
+            let slot = page.locate(address)?;
+            return Some((page.pointer(slot), page.slot_bytes(slot)));
         }
         let storage = self.standalone.get(&address)?;
         Some((
@@ -601,11 +625,12 @@ impl Objects {
         ))
     }
 
-    /// Return the allocation's own header and physical payload bound. A
-    /// container may store either the header or its first data byte. A page
-    /// owns both addresses even for its zero-size class (see Page::stride).
-    /// The requested span selects lookup order only; an overstated capacity
-    /// must still resolve a small managed buffer, never a raw address.
+    /// Return the allocation's own header and exact allocator-owned logical
+    /// payload bound. A container may store either the header or its first data
+    /// byte. A page owns both addresses even for its zero-size class (see
+    /// Page::stride). The requested span selects lookup order only; an
+    /// overstated capacity must still resolve a small managed buffer, never a
+    /// raw address.
     #[inline]
     pub(super) fn backing(
         &self,
@@ -627,7 +652,7 @@ impl Objects {
                 let offset = (address % PAGE_BYTES).checked_sub(OBJECT_HEADER_SIZE)?;
                 page.locate(offset)
             })?;
-            return Some((page.pointer(slot), page.class.bytes()));
+            return Some((page.pointer(slot), page.slot_bytes(slot)));
         }
         if large {
             None
@@ -730,7 +755,7 @@ impl Objects {
                 object.retire_tensor();
                 (*object.as_ptr()).flags |= ObjectFlags::FREED;
             }
-            let size = OBJECT_HEADER_SIZE + page.class.bytes();
+            let size = OBJECT_HEADER_SIZE + page.slot_bytes(slot);
             if page.count == page.capacity() {
                 page.position = self.available[page.class.index()].len();
                 self.available[page.class.index()].push(index);
@@ -739,7 +764,7 @@ impl Objects {
             page.first_free_word = page.first_free_word.min(slot / 64);
             page.count -= 1;
             if page.count == 0
-                && (page.class.is_fragment() || self.available[page.class.index()].len() > 1)
+                && (page.fragment || self.available[page.class.index()].len() > 1)
             {
                 self.remove_empty(index);
             }
@@ -779,10 +804,10 @@ impl Objects {
         {
             self.issue_slots -= page.issues.len();
         }
-        if let Some(i) = page.class.medium() {
-            self.medium_pages[i] -= 1;
-        } else if page.class.is_fragment() {
+        if page.fragment {
             self.fragment_pages -= 1;
+        } else if let Some(i) = page.class.medium() {
+            self.medium_pages[i] -= 1;
         }
         let position = page.position;
         let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
