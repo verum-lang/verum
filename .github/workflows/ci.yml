@@ -547,6 +547,11 @@ jobs:
         timeout-minutes: 10
         run: cargo test --locked -p verum_vbc --features codegen --test direct_registers --example measure_project_image
 
+      # Keep opt-in execution separate from the ordinary dispatcher suite.
+      - name: Check portable VBC loop exits, stores and execution counts
+        timeout-minutes: 15
+        run: cargo test --locked -p verum_vbc --features codegen,portable_loops,heap_census --lib 'portable::' -- --test-threads=1
+
       # These source-to-bytecode tests require the optional codegen feature.
       - name: Declaration and target query execution
         timeout-minutes: 10

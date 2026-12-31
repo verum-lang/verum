@@ -133,13 +133,21 @@ fn nested_branches_keep_wire_steps_and_direct_views() {
     let (m, verified) = nested(0);
     let plan = Plan::lower(&m, &verified).unwrap();
     assert_eq!(plan.steps.len(), 15);
-    for (step, wire) in plan.steps.iter().zip(&verified.region.instructions) {
-        assert_eq!((step.pc, step.next_pc), (wire.pc, wire.next_pc));
-        assert_eq!(matches!(step.op, Op::Exit), wire.deopt_to_tier0);
+    for (i, (step, wire)) in plan
+        .steps
+        .iter()
+        .zip(&verified.region.instructions)
+        .enumerate()
+    {
+        assert_eq!(plan.resume[i], wire.pc);
+        if !wire.deopt_to_tier0 && !matches!(wire.instr, I::Jmp { .. }) {
+            assert_eq!(plan.resume[i + 1], wire.next_pc);
+        }
+        assert_eq!(matches!(step, Op::Exit), wire.deopt_to_tier0);
     }
     let steps = &plan.steps;
     assert!(matches!(
-        steps[1].op,
+        steps[1],
         Op::Branch {
             when: false,
             target: 14,
@@ -147,20 +155,20 @@ fn nested_branches_keep_wire_steps_and_direct_views() {
         }
     ));
     assert!(matches!(
-        steps[3].op,
+        steps[3],
         Op::JmpCmp {
             op: Opcode::GeI,
             target: 12,
             ..
         }
     ));
-    assert!(matches!(steps[11].op, Op::Jump { target: 3 }));
-    assert!(matches!(steps[13].op, Op::Jump { target: 0 }));
-    assert_eq!(steps[14].pc, verified.exit_pcs[0]);
+    assert!(matches!(steps[11], Op::Jump { target: 3 }));
+    assert!(matches!(steps[13], Op::Jump { target: 0 }));
+    assert_eq!(plan.resume[14], verified.exit_pcs[0]);
     assert_eq!(plan.views.len(), 1);
     assert!(plan.views[0].writable);
     assert!(matches!(
-        steps[4].op,
+        steps[4],
         Op::GetE {
             view: 0,
             arr: Reg(2),
@@ -168,7 +176,7 @@ fn nested_branches_keep_wire_steps_and_direct_views() {
         }
     ));
     assert!(matches!(
-        steps[8].op,
+        steps[8],
         Op::SetE {
             view: 0,
             arr: Reg(2),
@@ -176,16 +184,16 @@ fn nested_branches_keep_wire_steps_and_direct_views() {
         }
     ));
     assert!(matches!(
-        steps[5].op,
+        steps[5],
         Op::CloneTyped { ty, .. } if ty.id() == TypeId::FLOAT
     ));
     assert!(matches!(
-        steps[9].op,
-        Op::DropTyped { src: Reg(6), ty } if ty.id() == TypeId::FLOAT
+        steps[9],
+        Op::DropTyped { src: Slot(6), ty } if ty.id() == TypeId::FLOAT
     ));
     let writes: List<_> = steps
         .iter()
-        .filter_map(|s| s.op.destination())
+        .filter_map(|s| s.destination())
         .map(|r| r.0)
         .collect();
     assert_eq!(writes.as_slice(), &[3, 4, 5, 6, 7, 8, 6, 4, 0]);
@@ -194,7 +202,7 @@ fn nested_branches_keep_wire_steps_and_direct_views() {
 #[test]
 fn compact_steps_keep_immediate_and_cached_loads_distinct() {
     assert!(size_of::<Op>() <= 8);
-    assert!(size_of::<Step>() <= 16);
+    assert!(size_of::<Op>() + size_of::<u32>() <= 12);
     assert!(size_of::<Literal>() <= 16);
     let (m, verified) = nested(MIN_SMALL_INT);
     let plan = Plan::lower(&m, &verified).unwrap();
@@ -203,7 +211,7 @@ fn compact_steps_keep_immediate_and_cached_loads_distinct() {
         (2, None, Value::from_i64(MIN_SMALL_INT).to_bits()),
         (6, Some(0), (-0.0f64).to_bits()),
     ] {
-        let Op::Load { literal, .. } = plan.steps[i].op else {
+        let Op::Load { literal, .. } = plan.steps[i] else {
             panic!("expected load at step {i}");
         };
         let entry = plan.literals[usize::from(literal)];
@@ -251,7 +259,7 @@ fn drop_is_a_write_even_without_a_native_definition() {
         let plan = Plan::lower(&m, &verified);
         assert_eq!(plan.is_some(), admitted);
         if let Some(plan) = plan {
-            assert_eq!(plan.steps[9].op.destination(), Some(src));
+            assert_eq!(plan.steps[9].destination(), Some(src));
         }
     }
 }
@@ -282,4 +290,155 @@ fn osr_span_filter_matches_every_subrange_and_visits_each_opcode_once() {
         }
         assert_eq!(visits, [1; N]);
     }
+}
+
+#[test]
+fn compact_reads_reject_pinned_and_out_of_frame_slots_before_narrowing() {
+    let (module, verified) = nested(0);
+    let registers = verified.region.register_count;
+    let owner = verified.region.view_params[0].param_idx;
+    assert_eq!((registers, owner), (10, 2));
+    assert!(Plan::lower(&module, &verified).is_some());
+
+    // Change just the named read. Keep the original relocated branch targets
+    // and first establish a positive control for each instruction shape.
+    let check = |step: usize, valid: u16, make: &dyn Fn(Reg) -> I| {
+        let mut control = verified.clone();
+        control.region.instructions[step].instr = make(Reg(valid));
+        assert!(Plan::lower(&module, &control).is_some(), "step {step}");
+        for bad in [owner, registers, 256, 257, u16::MAX] {
+            let mut changed = control.clone();
+            let item = &mut changed.region.instructions[step];
+            item.instr = make(Reg(bad));
+            if matches!(item.instr, I::Mov { .. }) {
+                // Give Mov a plausible scalar kind even for a pinned or
+                // out-of-frame source. A kind lookup alone must not suffice.
+                let kind = &mut item.in_slot_kinds;
+                let i = usize::from(bad);
+                if i >= kind.len() {
+                    kind.resize(i + 1, K::Float);
+                }
+                kind[i] = K::Float;
+            }
+            assert!(
+                Plan::lower(&module, &changed).is_none(),
+                "step {step} accepted r{bad} in {:?}",
+                changed.region.instructions[step].instr
+            );
+        }
+    };
+    check(5, 5, &|src| I::Mov { dst: Reg(6), src });
+    check(4, 4, &|idx| I::GetE {
+        dst: Reg(5),
+        arr: Reg(2),
+        idx,
+    });
+    check(8, 4, &|idx| I::SetE {
+        arr: Reg(2),
+        idx,
+        value: Reg(8),
+    });
+    check(8, 8, &|value| I::SetE {
+        arr: Reg(2),
+        idx: Reg(4),
+        value,
+    });
+    let I::JmpCmp { op, offset, .. } = verified.region.instructions[3].instr else {
+        panic!("missing inner conditional");
+    };
+    for left in [true, false] {
+        check(7, if left { 6 } else { 7 }, &|src| I::BinaryF {
+            op: BinaryFloatOp::Mul,
+            dst: Reg(8),
+            a: if left { src } else { Reg(6) },
+            b: if left { Reg(7) } else { src },
+        });
+        check(10, if left { 4 } else { 1 }, &|src| I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(4),
+            a: if left { src } else { Reg(4) },
+            b: if left { Reg(1) } else { src },
+        });
+        check(3, if left { 4 } else { 1 }, &|src| I::JmpCmp {
+            op,
+            a: if left { src } else { Reg(4) },
+            b: if left { Reg(1) } else { src },
+            offset,
+        });
+    }
+    let I::JmpNot { offset, .. } = verified.region.instructions[1].instr else {
+        panic!("missing outer conditional");
+    };
+    check(1, 3, &|cond| I::JmpNot { cond, offset });
+}
+
+#[test]
+fn verified_wire_reads_keep_the_highest_scalar_slot() {
+    let (mut module, _) = nested(0);
+    let mut body = crate::bytecode::decode_relocatable(&module.bytecode).unwrap();
+    // Re-encode the real function so widening the registers also relocates
+    // the branches. The verifier derives every slot kind from the new bytes.
+    for instr in &mut body {
+        match instr {
+            I::CmpI { dst, .. } | I::JmpNot { cond: dst, .. } => *dst = Reg(253),
+            I::LoadI { dst: r, .. } if *r == Reg(4) => *r = Reg(254),
+            I::JmpCmp { a, .. } => *a = Reg(254),
+            I::GetE { dst, idx, .. } => {
+                *dst = Reg(255);
+                *idx = Reg(254);
+            }
+            I::CloneTyped { .. } => {
+                *instr = I::Mov {
+                    dst: Reg(6),
+                    src: Reg(255),
+                }
+            }
+            I::BinaryF { dst, .. } => *dst = Reg(255),
+            I::SetE { idx, value, .. } => {
+                *idx = Reg(254);
+                *value = Reg(255);
+            }
+            I::UnaryI { dst, src, .. } if *src == Reg(4) => {
+                *dst = Reg(254);
+                *src = Reg(254);
+            }
+            _ => {}
+        }
+    }
+    module.bytecode.clear();
+    let len = encode_instructions_with_fixup(&body, &mut module.bytecode);
+    let id = FunctionId(0);
+    let f = module.get_function_mut(id).unwrap();
+    f.bytecode_length = len as u32;
+    f.register_count = 256;
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let plan = Plan::lower(&module, &loops[0]).unwrap();
+    assert!(matches!(
+        plan.steps[1],
+        Op::Branch {
+            cond: Slot(253),
+            ..
+        }
+    ));
+    assert!(matches!(
+        plan.steps[4],
+        Op::GetE {
+            dst: Slot(255),
+            idx: Slot(254),
+            ..
+        }
+    ));
+    assert!(matches!(plan.steps[5], Op::Mov { src: Slot(255), .. }));
+    assert!(matches!(plan.steps[7], Op::BinaryF { dst: Slot(255), .. }));
+    assert!(matches!(
+        plan.steps[8],
+        Op::SetE {
+            arr: Reg(2),
+            idx: Slot(254),
+            value: Slot(255),
+            ..
+        }
+    ));
 }

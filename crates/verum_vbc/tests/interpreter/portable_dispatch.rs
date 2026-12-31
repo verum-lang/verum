@@ -117,7 +117,55 @@ fn charged_header_consumes_fuel_once_and_rejects_a_foreign_body() {
     let plan = s.transient.portable.plans.get(&(ID, header)).unwrap();
     assert_eq!(
         (s.pc(), s.global_instruction_count),
-        (plan.steps[8].pc, SETUP + 8)
+        (plan.resume[8], SETUP + 8)
     );
     s.transient.leave(false);
+    #[cfg(feature = "heap_census")]
+    {
+        let report = s.heap.census();
+        assert_eq!(report.iteration_losses, 0);
+        assert!(
+            report
+                .iteration_probes
+                .iter()
+                .all(|(key, _)| { key.header != header || key.reason != "portable_set" })
+        );
+        assert_eq!(steps(&vm, header), 8);
+    }
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn one_dispatch_accounts_for_the_executed_suffix_and_final_publication() {
+    let (mut vm, header) = machine();
+    assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+    let report = vm.state.heap.census();
+    assert_eq!(report.iteration_losses, 0);
+    let count = |reason| {
+        report
+            .iteration_probes
+            .iter()
+            .filter(|(p, _)| {
+                p.caller == ID && p.header == header && p.target == ID && p.reason == reason
+            })
+            .map(|(_, n)| *n)
+            .sum::<u64>()
+    };
+    // One complete outer turn including two stores, then the exit guard.
+    // Repeated writes and retirements of the same slot publish only once.
+    assert_eq!(count("portable_visits"), 1);
+    assert_eq!(count("portable_published_slots"), 7);
+    assert_eq!(count("portable_steps"), 26);
+    assert_eq!(count("portable_load"), 3);
+    assert_eq!(count("portable_arithmetic"), 5);
+    assert_eq!(count("portable_compare"), 2);
+    assert_eq!(count("portable_branch"), 8);
+    for reason in [
+        "portable_get",
+        "portable_set",
+        "portable_clone",
+        "portable_drop",
+    ] {
+        assert_eq!(count(reason), 2, "{reason}");
+    }
 }

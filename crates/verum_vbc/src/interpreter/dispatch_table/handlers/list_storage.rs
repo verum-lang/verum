@@ -929,6 +929,42 @@ pub(super) fn get_index(
     Ok(())
 }
 
+/// Direct SetE inside an exclusive frame visit. Admission via
+/// DirectList::borrow_frame_output established disjoint, unprojected
+/// allocations. The caller checks the pinned owner and interior loans.
+/// No guest call, growth, projection or capability change may intervene.
+/// Reacquire both allocations with write access before checking the old
+/// slot. The saved address is solely an identity, never a pointer source.
+#[cfg(feature = "portable_loops")]
+#[inline]
+pub(super) fn store_frame_word(
+    state: &mut InterpreterState,
+    owner: Value,
+    backing: usize,
+    len: usize,
+    index: i64,
+    value: Value,
+) -> bool {
+    let Ok(storage) = Storage::from_owner(state, owner, Extent::ManagedWrite) else {
+        return false;
+    };
+    if storage.len != len
+        || !usize::try_from(index).is_ok_and(|i| i < len)
+        || storage.width != size_of::<Value>()
+        || storage.backing.as_ptr::<u8>().addr() != backing
+        || backing.checked_add(heap::OBJECT_HEADER_SIZE) != Some(storage.data.addr())
+    {
+        return false;
+    }
+    let Ok(old) = storage.read(index) else {
+        return false;
+    };
+    // The incoming word has the plan's element kind. Never overwrite
+    // a non-scalar or a different kind, even on a write-only path.
+    ((value.is_inline_int() && old.is_inline_int()) || (value.is_float() && old.is_float()))
+        && storage.write(index, value).is_ok()
+}
+
 /// SetE can update only the initialized prefix. The physical storage
 /// intrinsic has a distinct capacity contract for initialization.
 pub(super) fn set_index(

@@ -3,6 +3,8 @@
 //! one image, contains no heap or frame pointers and never allocates code.
 mod arrays;
 mod execute;
+#[cfg(feature = "heap_census")]
+mod mix;
 mod plan;
 
 use crate::{
@@ -16,6 +18,10 @@ use verum_common::{Map, Maybe, Shared};
 struct Progress {
     next_pc: u32,
     steps: usize,
+    #[cfg(feature = "heap_census")]
+    mix: mix::Mix,
+    #[cfg(feature = "heap_census")]
+    published: u32,
 }
 
 // Cap both the number of verifications (including misses) and retained IR.
@@ -146,9 +152,7 @@ pub(in crate::interpreter) fn run(
     state.global_instruction_count += progress.steps as u64 - 1;
     state.set_pc(progress.next_pc);
     #[cfg(feature = "heap_census")]
-    state
-        .heap
-        .record_probe(id, pc, id, "portable_steps", progress.steps as u64);
+    progress.record(&mut state.heap, id, pc);
     #[cfg(feature = "dispatch_samples")]
     crate::interpreter::samples::region("portable_loop");
     true

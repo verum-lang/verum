@@ -1,9 +1,12 @@
 //! Admit disjoint List owners once per run. Only their identities and
-//! bounds cross SetE. Each physical read loan ends before publication.
-use super::super::{arith_helpers::inline_int_i64, list_storage::DirectList, memory_collections};
+//! bounds cross SetE. Each physical read loan ends before the next write.
+use super::super::{
+    arith_helpers::inline_int_i64,
+    list_storage::{self, DirectList},
+};
 use crate::{
     instruction::Reg,
-    interpreter::{DispatchResult, OBJECT_HEADER_SIZE, RegisterFile, state::InterpreterState},
+    interpreter::{OBJECT_HEADER_SIZE, RegisterFile, state::InterpreterState},
     jit::verify::{ArrayElemKind, MAX_JIT_VIEWS, VerifiedArrayViewParam, ViewKind},
     value::Value,
 };
@@ -25,6 +28,33 @@ impl View {
             ArrayElemKind::Int => word.is_inline_int(),
             ArrayElemKind::Float => word.is_float(),
         }
+    }
+
+    #[inline]
+    fn index(&self, state: &InterpreterState, arr: Reg, idx: Value) -> Maybe<i64> {
+        if self.register != arr || !idx.is_inline_int() {
+            return None;
+        }
+        let index = inline_int_i64(idx);
+        let slot = usize::try_from(index).ok()?;
+        if slot >= self.len {
+            return None;
+        }
+        // A loan can name the interior slot even if neither allocation
+        // header was borrowed. Check it before reading the previous value.
+        if !state.cbgr_mutable_ptrs.is_empty() || !state.cbgr_ref_creation_epoch.is_empty() {
+            let offset = slot.checked_mul(size_of::<Value>())?;
+            let address = self
+                .backing
+                .checked_add(OBJECT_HEADER_SIZE)?
+                .checked_add(offset)?;
+            if state.cbgr_mutable_ptrs.contains(&address)
+                || state.cbgr_ref_creation_epoch.contains_key(&address)
+            {
+                return None;
+            }
+        }
+        Some(index)
     }
 }
 
@@ -126,54 +156,40 @@ impl<'a> Arrays<'a> {
         &mut self.state.registers
     }
 
-    /// Immediately after permits_store and publication. The ordinary direct
-    /// SetE checks the current rights and live range before the final write.
-    /// It cannot replace the descriptor or backing, or issue a new loan.
+    /// The read segment has ended. The index and new word come from the
+    /// private window, including any uncommitted slot retirements. Only the
+    /// pinned List owner may be read from the physical frame. On refusal
+    /// leave the store itself to dispatch after publishing that prefix.
     #[inline]
-    pub(super) fn store(&mut self, view: u8, arr: Reg, idx: Reg, value: Reg) -> bool {
+    pub(super) fn store_word(&mut self, view: u8, arr: Reg, idx: Value, value: Value) -> bool {
         let Some(Some(target)) = self.views.get(usize::from(view)) else {
             return false;
         };
-        target.writable
-            && target.register == arr
-            && self.state.get_reg(arr).to_bits() == target.owner_bits
-            && matches!(
-                memory_collections::set_index(self.state, arr, idx, value),
-                Ok(DispatchResult::Continue)
+        if !target.writable || !target.accepts(value) {
+            return false;
+        }
+        let Some(index) = target.index(self.state, arr, idx) else {
+            return false;
+        };
+        let owner = self.state.get_reg(arr);
+        owner.to_bits() == target.owner_bits
+            && list_storage::store_frame_word(
+                self.state,
+                owner,
+                target.backing,
+                target.len,
+                index,
+                value,
             )
     }
 }
 
 impl Segment<'_> {
     #[inline]
-    fn element(&mut self, view: u8, arr: Reg, idx: Value) -> Maybe<(&View, Value)> {
+    pub(super) fn get(&mut self, view: u8, arr: Reg, idx: Value) -> Maybe<Value> {
         let slot = usize::from(view);
         let input = self.views.get(slot)?.as_ref()?;
-        if input.register != arr || !idx.is_inline_int() {
-            return None;
-        }
-        let index = inline_int_i64(idx);
-        if usize::try_from(index).ok()? >= input.len {
-            return None;
-        }
-        // The complete live prefix was checked by DirectList. A loan
-        // can name the interior slot even if neither header was borrowed.
-        if !self.state.cbgr_mutable_ptrs.is_empty()
-            || !self.state.cbgr_ref_creation_epoch.is_empty()
-        {
-            let offset = usize::try_from(index)
-                .ok()?
-                .checked_mul(size_of::<Value>())?;
-            let address = input
-                .backing
-                .checked_add(OBJECT_HEADER_SIZE)?
-                .checked_add(offset)?;
-            if self.state.cbgr_mutable_ptrs.contains(&address)
-                || self.state.cbgr_ref_creation_epoch.contains_key(&address)
-            {
-                return None;
-            }
-        }
+        let index = input.index(self.state, arr, idx)?;
         // Bind only the lists this segment actually touches. Neither the
         // owner word nor a backing key serves as a pointer to dereference.
         let loan = &mut self.lists[slot];
@@ -189,18 +205,7 @@ impl Segment<'_> {
             *loan = Some(list);
         }
         let value = loan.as_ref()?.get(index)?;
-        input.accepts(value).then_some((input, value))
-    }
-
-    #[inline]
-    pub(super) fn get(&mut self, view: u8, arr: Reg, idx: Value) -> Maybe<Value> {
-        Some(self.element(view, arr, idx)?.1)
-    }
-
-    #[inline]
-    pub(super) fn permits_store(&mut self, view: u8, arr: Reg, idx: Value, value: Value) -> bool {
-        self.element(view, arr, idx)
-            .is_some_and(|(input, _)| input.writable && input.accepts(value))
+        input.accepts(value).then_some(value)
     }
 }
 

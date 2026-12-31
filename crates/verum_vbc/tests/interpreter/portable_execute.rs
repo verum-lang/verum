@@ -111,14 +111,14 @@ fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
     let mut s = enter(&module, &plan, 4);
     s.config.typed_copy_limits.max_work = 0;
     let p = run(&mut s, &plan, 80).unwrap();
-    assert_eq!((p.steps, p.next_pc), (5, plan.steps[5].pc));
+    assert_eq!((p.steps, p.next_pc), (5, plan.resume[5]));
     assert!(s.get_reg(TEMP).is_unit());
 
     let mut s = enter(&module, &plan, 4);
     s.literal_cache.resize(1, None);
     s.literal_cache[0] = Some(Value::from_f64(0.0));
     let p = run(&mut s, &plan, 80).unwrap();
-    assert_eq!((p.steps, p.next_pc), (6, plan.steps[6].pc));
+    assert_eq!((p.steps, p.next_pc), (6, plan.resume[6]));
     assert_eq!(s.get_reg(TEMP).to_bits(), 1.0f64.to_bits());
     assert!(s.get_reg(Reg(7)).is_unit());
 
@@ -127,7 +127,7 @@ fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
     let epoch = s.registers.get_epoch(slot);
     let p = run(&mut s, &plan, 80).unwrap();
     // The second store completes. The second drop would roll the epoch.
-    assert_eq!((p.steps, p.next_pc), (18, plan.steps[9].pc));
+    assert_eq!((p.steps, p.next_pc), (18, plan.resume[9]));
     assert_eq!(s.registers.get_generation_epoch(slot), (GEN_MAX, epoch));
     assert_eq!(s.get_reg(TEMP).to_bits(), 1.0f64.to_bits());
     assert_eq!(elements(&s), [(-0.0f64).to_bits(); 2]);
@@ -136,7 +136,7 @@ fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
     let short = alloc_list_from_values(&mut s, [Value::from_f64(1.0)]).unwrap();
     s.set_reg(OWNER, short);
     let p = run(&mut s, &plan, 80).unwrap();
-    assert_eq!((p.steps, p.next_pc), (13, plan.steps[4].pc));
+    assert_eq!((p.steps, p.next_pc), (13, plan.resume[4]));
     assert_eq!(
         DirectList::borrow(&s, short)
             .unwrap()
@@ -152,7 +152,7 @@ fn decline_only_the_first_unsafe_operation_and_preserve_prior_stores() {
     s.set_reg(OWNER, list);
     let p = run(&mut s, &plan, 80).unwrap();
     // Multiplying infinity by negative zero requires ordinary NaN handling.
-    assert_eq!((p.steps, p.next_pc), (16, plan.steps[7].pc));
+    assert_eq!((p.steps, p.next_pc), (16, plan.resume[7]));
     assert_eq!(elements(&s), [(-0.0f64).to_bits(), f64::INFINITY.to_bits()]);
     assert_eq!(s.get_reg(TEMP).to_bits(), f64::INFINITY.to_bits());
 }
@@ -198,7 +198,7 @@ fn drop_only_slot_is_checked_when_reached_after_a_store() {
             assert_eq!((p.steps, p.next_pc), (2, verified.exit_pcs[0]));
             assert_eq!(elements(&s), [1.0f64.to_bits(); 2]);
         } else {
-            assert_eq!((p.steps, p.next_pc), (9, plan.steps[9].pc));
+            assert_eq!((p.steps, p.next_pc), (9, plan.resume[9]));
             assert_eq!(elements(&s), [(-0.0f64).to_bits(), 1.0f64.to_bits()]);
         }
         assert_eq!(s.get_reg(extra).to_bits(), old.to_bits());
@@ -210,7 +210,7 @@ fn drop_only_slot_is_checked_when_reached_after_a_store() {
     let slot = s.reg_base() + u32::from(extra.0);
     let before = s.registers.get_generation_epoch(slot);
     let p = run(&mut s, &plan, 10).unwrap();
-    assert_eq!((p.steps, p.next_pc), (10, plan.steps[10].pc));
+    assert_eq!((p.steps, p.next_pc), (10, plan.resume[10]));
     assert!(s.get_reg(extra).is_unit());
     assert_eq!(
         s.registers.get_generation_epoch(slot),
@@ -225,15 +225,15 @@ fn sparse_publication_preserves_both_ends_of_each_bank_and_drains_retirements() 
     s.registers.push_frame(5);
     let base = s.registers.push_frame(MAX_JIT_REGISTERS);
     s.registers.prepare_entry();
-    let mut window = Window::new(base, 0);
+    let mut window = Window::new(base);
     let untouched = Value::from_bool(true);
     for slot in 0..MAX_JIT_REGISTERS {
         s.registers.set(base, Reg(slot), untouched);
     }
     let (initial, epoch) = s.registers.get_generation_epoch(base);
     for bank in (0..MASKS).rev() {
-        let first = Reg((bank * 64) as u16);
-        let last = Reg(first.0 + 63);
+        let first = Slot((bank * 64) as u8);
+        let last = Slot(first.0 + 63);
         window.write(first, Value::from_i64(1));
         window.retire(&s, first).unwrap();
         window.write(first, Value::from_i64(i64::from(first.0)));
@@ -261,7 +261,7 @@ fn sparse_publication_preserves_both_ends_of_each_bank_and_drains_retirements() 
     // A new segment changes just one of the previously retired slots.
     // A stale mask or a stale retirement count would be visible here.
     s.registers.set(base, Reg(0), untouched);
-    window.write(Reg(255), Value::from_i64(7));
+    window.write(Slot(255), Value::from_i64(7));
     window.publish(&mut s.registers);
     assert_eq!(s.registers.get(base, Reg(0)).to_bits(), untouched.to_bits());
     assert_eq!(s.registers.get(base, Reg(255)).try_as_i64(), Some(7));
@@ -281,7 +281,7 @@ fn drop_uses_the_unpublished_clone_before_the_first_store() {
     let slot = s.reg_base() + u32::from(TEMP.0);
     let before = s.registers.get_generation_epoch(slot);
     let p = run(&mut s, &plan, 9).unwrap();
-    assert_eq!((p.steps, p.next_pc), (9, plan.steps[9].pc));
+    assert_eq!((p.steps, p.next_pc), (9, plan.resume[9]));
     assert!(s.get_reg(TEMP).is_unit());
     assert_eq!(
         s.registers.get_generation_epoch(slot),
@@ -367,5 +367,101 @@ fn multiple_retirements_in_one_segment_stop_before_boxing_or_rollover() {
             expected.get_reg(TEMP).to_bits()
         );
         assert_eq!(actual.registers.get_generation(slot), generation + drops);
+    }
+}
+
+#[test]
+fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
+    use crate::{
+        bytecode::{decode_relocatable, encode_instructions_with_fixup},
+        instruction::Instruction as I,
+        interpreter::OBJECT_HEADER_SIZE,
+        jit::verify::verify_osr_loop_regions,
+        typed_facts::TypedExecutionFacts,
+    };
+    let (mut module, original) = nested_drop(0, TEMP, true);
+    let id = original.region.func_id;
+    let mut body = decode_relocatable(&module.bytecode).unwrap();
+    // Read by outer index, write by inner index. The second GetE must
+    // observe the first store and must never touch the refused destination.
+    for op in &mut body {
+        if let I::GetE { idx, .. } = op {
+            *idx = Reg(0);
+        }
+    }
+    module.bytecode.clear();
+    let len = encode_instructions_with_fixup(&body, &mut module.bytecode);
+    module.get_function_mut(id).unwrap().bytecode_length = len as u32;
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let plan = Plan::lower(&module, &loops[0]).unwrap();
+    let module = Arc::new(module);
+    let store_pc = loops[0].region.instructions[9].pc;
+    assert_eq!(module.bytecode[store_pc as usize], Opcode::SetE as u8);
+    let exit = loops[0].exit_pcs[0];
+
+    for loan in [false, true] {
+        let second = if loan {
+            Value::from_f64(7.0)
+        } else {
+            Value::from_bool(true)
+        };
+        let prepare = |s: &mut InterpreterState| {
+            let list = alloc_list_from_values(s, [Value::from_f64(1.0), second]).unwrap();
+            s.set_reg(OWNER, list);
+            let (_, backing) = DirectList::borrow_frame_output(s, list).unwrap();
+            let address = backing + OBJECT_HEADER_SIZE + size_of::<Value>();
+            if loan {
+                assert!(s.cbgr_mutable_ptrs.insert(address));
+            }
+            (list.to_bits(), address)
+        };
+        let mut actual = enter(&module, &plan, 7);
+        let mut expected = enter(&module, &plan, 7);
+        let (owner, address) = prepare(&mut actual);
+        let (reference, other_address) = prepare(&mut expected);
+        // The first twelve instructions include the inner backedge. The
+        // following six include the next DropTyped, immediately before SetE.
+        assert_eq!(wire(&mut expected, exit, 18), 18);
+        assert_eq!(expected.pc(), store_pc);
+        let p = run(&mut actual, &plan, 80).unwrap();
+        assert_eq!((p.steps, p.next_pc), (18, expected.pc()));
+        assert_eq!(
+            (actual.pc(), actual.global_instruction_count),
+            (plan.entry_pc, 1)
+        );
+        assert_eq!(actual.get_reg(OWNER).to_bits(), owner);
+        assert_eq!(expected.get_reg(OWNER).to_bits(), reference);
+        assert_eq!(actual.get_reg(Reg(5)).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(actual.get_reg(Reg(8)).to_bits(), 0.0f64.to_bits());
+        let base = actual.reg_base();
+        assert!(actual.get_reg(TEMP).is_unit());
+        assert_eq!(actual.registers.get_generation(base + u32::from(TEMP.0)), 9);
+        for slot in 0..actual.registers.top() as u32 {
+            assert_eq!(
+                actual.registers.get_generation_epoch(slot),
+                expected.registers.get_generation_epoch(slot)
+            );
+            if slot != base + u32::from(OWNER.0) {
+                assert_eq!(
+                    actual.registers.get_absolute(slot).to_bits(),
+                    expected.registers.get_absolute(slot).to_bits(),
+                    "slot {slot}, loan {loan}"
+                );
+            }
+        }
+        if loan {
+            assert!(actual.cbgr_mutable_ptrs.remove(&address));
+            assert!(expected.cbgr_mutable_ptrs.remove(&other_address));
+        }
+        assert_eq!(elements(&actual), [(-0.0f64).to_bits(), second.to_bits()]);
+        assert_eq!(elements(&actual), elements(&expected));
+        // Resume just the refused operation with the now published operands.
+        actual.set_pc(p.next_pc);
+        assert_eq!(wire(&mut actual, exit, 1), 1);
+        assert_eq!(actual.pc(), loops[0].region.instructions[9].next_pc);
+        assert_eq!(elements(&actual), [(-0.0f64).to_bits(), 0.0f64.to_bits()]);
+        assert_eq!(actual.registers.get_generation(base + u32::from(TEMP.0)), 9);
     }
 }

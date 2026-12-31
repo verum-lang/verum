@@ -33,11 +33,19 @@ return boundary. Recheck these conditions at entry even on a cache hit.
 
 ## Plan representation
 
-Lowering rejects the whole candidate on an unsupported operation.
-Each executable step keeps the wire PC and the sequential successor PC.
-Branches use checked indices into the plan. Each target must agree with both
-the verified PC and the original relative offset. A synthetic exit carries
-the exact continuation PC and consumes no instruction.
+Lowering rejects the whole candidate on an unsupported operation. It also
+checks every scalar source and destination against the physical frame and
+the set of pinned owners before converting it to a one-byte slot number.
+Array owners retain their physical register identity. Only checked scalar
+inputs and results enter the window, so a move can forward a word directly.
+
+Two parallel arrays hold executable operations and resume PCs. There is
+one entry per verified instruction in each array, including synthetic exits.
+The execution cursor advances by index. The linker checks fallthrough PCs
+and checks each jump against both the verified PC and the original relative
+offset. A synthetic exit consumes no instruction. The interpreter reads the
+resume table once, when it hands control back to ordinary dispatch. The wire
+encoding and instruction accounting are unchanged.
 
 The plan owns scalar literals, live input descriptions and view descriptors.
 It holds no guest addresses, register borrows or boxed integer handles.
@@ -71,10 +79,18 @@ List views require disjoint managed descriptors and backing allocations.
 Pin owner registers against every scalar destination. Check access rights,
 the live extent, element kinds and conflicting loans, including interior
 addresses. Only the current visit retains owner identity and bounds.
-Borrow a touched list for one read segment. End all read borrows before
-publishing registers. Recheck the owner and use the ordinary checked
-`SetE` operation. Advance past the store only on success. A later read
-must see that store, and a later failure must never replay it.
+Borrow each touched list for one read segment. End all read borrows before
+a store. Take its index and payload from the private window. Recheck owner,
+backing, write access, live extent, interior loans and the old element's
+kind before writing. Only managed, fixed-extent scalar overwrites qualify.
+Advance past the store only on success. A later read must see that store,
+and a later failure must never replay it.
+
+Keep scalar writes and pending retirements private across successful stores.
+Only the list owner comes from the physical frame, and no scalar operation
+can write it. On refusal publish the completed prefix and resume at the
+unexecuted store. Ordinary exits, polling and fuel exhaustion use the same
+publication boundary.
 
 ## Extending the instruction set or porting the interpreter
 
@@ -94,6 +110,23 @@ writes, foreign code and observer changes after warm-up. Confirm plan entry
 separately from result equality. The optional `portable_steps` census counts
 completed wire instructions and cannot establish whole-loop completion alone.
 
+With `heap_census`, group `iteration_probes` by function and header. The
+following counters describe the same successfully executed prefix.
+
+| Counters | What they count |
+| --- | --- |
+| `portable_visits` | Dispatches that committed at least one operation |
+| `portable_published_slots` | Distinct written scalar slots summed over those visits |
+| `portable_move`, `portable_load`, `portable_nop` | Moves, literal loads and explicit no-ops |
+| `portable_arithmetic`, `portable_compare`, `portable_branch` | Arithmetic, standalone comparisons and branches, including combined compare-and-branch |
+| `portable_get`, `portable_set` | Successful array reads and writes |
+| `portable_clone`, `portable_drop` | Scalar copies and individual retirements |
+
+When `iteration_losses` is zero, the sum of the ten operation counts must
+equal `portable_steps`. Missing operation rows contribute zero. A pending
+store that failed a guard contributes no store. A synthetic continuation
+is free. Neither visits nor published slots contribute to the sum.
+
 ## Local verification
 
 With a private Cargo target directory, run the focused instruction, array,
@@ -107,3 +140,10 @@ Use a separate optimized build without the census for timing. Compare
 identical program images and workloads, check outputs on every invocation
 and keep first entries separate from repeats. Fewer physical dispatches
 alone do not justify enabling this feature by default.
+
+Measure the work inside the dispatcher as well. A physical dispatch can
+already execute a scalar run, an indexed region or a whole portable visit.
+Compare physical dispatch counts with logical instructions completed by
+each executor. Attribute each visit's setup, operations, stores and final
+publication to that visit. Include process CPU, elapsed time and allocation
+traffic in comparisons. A stable live heap can still have substantial churn.

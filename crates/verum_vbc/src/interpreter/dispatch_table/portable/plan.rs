@@ -21,7 +21,10 @@ pub(super) struct Plan {
     pub(super) function: FunctionId,
     pub(super) registers: u16,
     pub(super) entry_pc: u32,
-    pub(super) steps: List<Step>,
+    pub(super) steps: Box<[Op]>,
+    // Indexed only when resuming the ordinary dispatcher. A store or a
+    // branch never has to load a bytecode PC to advance the live cursor.
+    pub(super) resume: Box<[u32]>,
     pub(super) literals: Box<[Literal]>,
     pub(super) views: List<VerifiedArrayViewParam>,
     pub(super) live: List<(u16, K)>,
@@ -45,15 +48,17 @@ impl Scalar {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Step {
-    pub(super) pc: u32,
-    pub(super) next_pc: u32,
-    pub(super) op: Op,
+/// A scalar operand, checked once against the frame and pinned owners.
+/// The representation makes a window index valid without narrowing at use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Slot(pub(super) u8);
+
+impl Slot {
+    pub(super) fn reg(self) -> Reg {
+        Reg(u16::from(self.0))
+    }
 }
 
-// A one-byte selector or view shares the first word with the tag. The
-// remaining three words fit a full binary operation or a compare and jump.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub(super) enum Op {
@@ -61,70 +66,70 @@ pub(super) enum Op {
     Exit,
     Nop,
     Mov {
-        dst: Reg,
-        src: Reg,
+        dst: Slot,
+        src: Slot,
     },
     Load {
-        dst: Reg,
+        dst: Slot,
         literal: u16,
     },
     BinaryI {
         op: Opcode,
-        dst: Reg,
-        a: Reg,
-        b: Reg,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
     },
     BinaryF {
         op: Opcode,
-        dst: Reg,
-        a: Reg,
-        b: Reg,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
     },
     UnaryI {
         op: Opcode,
-        dst: Reg,
-        src: Reg,
+        dst: Slot,
+        src: Slot,
     },
     CmpI {
         op: Opcode,
-        dst: Reg,
-        a: Reg,
-        b: Reg,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
     },
     Jump {
         target: u16,
     },
     Branch {
         when: bool,
-        cond: Reg,
+        cond: Slot,
         target: u16,
     },
     JmpCmp {
         op: Opcode,
-        a: Reg,
-        b: Reg,
+        a: Slot,
+        b: Slot,
         target: u16,
     },
     GetE {
         view: u8,
-        dst: Reg,
+        dst: Slot,
         arr: Reg,
-        idx: Reg,
+        idx: Slot,
     },
     SetE {
         view: u8,
         arr: Reg,
-        idx: Reg,
-        value: Reg,
+        idx: Slot,
+        value: Slot,
     },
     CloneTyped {
         ty: Scalar,
-        dst: Reg,
-        src: Reg,
+        dst: Slot,
+        src: Slot,
     },
     DropTyped {
         ty: Scalar,
-        src: Reg,
+        src: Slot,
     },
 }
 
@@ -170,7 +175,14 @@ impl Plan {
         {
             return None;
         }
+        let slot = |reg: Reg| {
+            if reg.0 >= registers || pinned[usize::from(reg.0)] {
+                return None;
+            }
+            Some(Slot(u8::try_from(reg.0).ok()?))
+        };
         let mut steps = List::with_capacity(code.len());
+        let mut resume = List::with_capacity(code.len());
         let mut literals = List::new();
         for (i, item) in code.iter().enumerate() {
             let pc = item.pc;
@@ -182,25 +194,22 @@ impl Plan {
                 {
                     return None;
                 }
-                Op::lower(module, input, item, &mut literals)?
+                Op::lower(module, input, item, &mut literals, slot)?
             } else {
                 if !item.deopt_to_tier0 || pc != next_pc || input.exit_pcs[i - body] != pc {
                     return None;
                 }
                 Op::Exit
             };
-            if let Some(Reg(r)) = op.destination()
-                && (r >= registers || pinned[usize::from(r)])
-            {
-                return None;
-            }
-            steps.push(Step { pc, next_pc, op });
+            steps.push(op);
+            resume.push(pc);
         }
         Some(Self {
             function,
             registers,
             entry_pc: input.entry_pc,
-            steps,
+            steps: steps.into_boxed_slice(),
+            resume: resume.into_boxed_slice(),
             literals: literals.into_boxed_slice(),
             live: input.live_in_scalars.clone(),
             views: region.view_params.clone(),
@@ -211,6 +220,7 @@ impl Plan {
 impl Op {
     // Native OSR treats a trivial Drop as a no-op. Tier 0 retires the slot,
     // so the same destination checks must cover that write as well.
+    #[cfg(test)]
     fn destination(self) -> Maybe<Reg> {
         match self {
             Self::Mov { dst, .. }
@@ -221,7 +231,7 @@ impl Op {
             | Self::CmpI { dst, .. }
             | Self::GetE { dst, .. }
             | Self::CloneTyped { dst, .. }
-            | Self::DropTyped { src: dst, .. } => Some(dst),
+            | Self::DropTyped { src: dst, .. } => Some(dst.reg()),
             Self::Nop
             | Self::Exit
             | Self::Branch { .. }
@@ -236,6 +246,7 @@ impl Op {
         input: &VerifiedOsrLoop,
         item: &VerifiedInstruction,
         literals: &mut List<Literal>,
+        slot: impl Fn(Reg) -> Maybe<Slot>,
     ) -> Maybe<Self> {
         let kind = |r: Reg| item.in_slot_kinds.get(usize::from(r.0)).copied();
         let target = |offset: i32| {
@@ -248,7 +259,10 @@ impl Op {
         let mut load = |dst, value, const_id| {
             let literal = u16::try_from(literals.len()).ok()?;
             literals.push(Literal { value, const_id });
-            Some(Self::Load { dst, literal })
+            Some(Self::Load {
+                dst: slot(dst)?,
+                literal,
+            })
         };
         let view = |r: Reg, store: bool| {
             let K::ArrayView {
@@ -271,7 +285,10 @@ impl Op {
         };
         Some(match item.instr {
             I::Nop => Self::Nop,
-            I::Mov { dst, src } if kind(src)?.is_live_value() => Self::Mov { dst, src },
+            I::Mov { dst, src } if kind(src)?.is_live_value() => Self::Mov {
+                dst: slot(dst)?,
+                src: slot(src)?,
+            },
             I::LoadI { dst, value } => load(dst, immediate(value)?, None)?,
             I::LoadSmallI { dst, value } => load(dst, Value::from_i64(value.into()), None)?,
             I::LoadF { dst, value } => load(dst, Value::try_from_f64_bits(value.to_bits())?, None)?,
@@ -296,7 +313,12 @@ impl Op {
                     BinaryIntOp::Mul => Opcode::MulI,
                     _ => return None,
                 };
-                Self::BinaryI { op, dst, a, b }
+                Self::BinaryI {
+                    op,
+                    dst: slot(dst)?,
+                    a: slot(a)?,
+                    b: slot(b)?,
+                }
             }
             I::BinaryF { op, dst, a, b } => {
                 let op = match op {
@@ -305,7 +327,12 @@ impl Op {
                     BinaryFloatOp::Mul => Opcode::MulF,
                     _ => return None,
                 };
-                Self::BinaryF { op, dst, a, b }
+                Self::BinaryF {
+                    op,
+                    dst: slot(dst)?,
+                    a: slot(a)?,
+                    b: slot(b)?,
+                }
             }
             I::UnaryI { op, dst, src } => {
                 let op = match op {
@@ -313,38 +340,42 @@ impl Op {
                     UnaryIntOp::Dec => Opcode::Dec,
                     _ => return None,
                 };
-                Self::UnaryI { op, dst, src }
+                Self::UnaryI {
+                    op,
+                    dst: slot(dst)?,
+                    src: slot(src)?,
+                }
             }
             I::CmpI { op, dst, a, b } => Self::CmpI {
                 op: comparison(op),
-                dst,
-                a,
-                b,
+                dst: slot(dst)?,
+                a: slot(a)?,
+                b: slot(b)?,
             },
             I::Jmp { offset } => Self::Jump {
                 target: target(offset)?,
             },
             I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => Self::Branch {
-                cond,
+                cond: slot(cond)?,
                 when: matches!(item.instr, I::JmpIf { .. }),
                 target: target(offset)?,
             },
             I::JmpCmp { op, a, b, offset } => Self::JmpCmp {
                 op: comparison(op),
-                a,
-                b,
+                a: slot(a)?,
+                b: slot(b)?,
                 target: target(offset)?,
             },
             I::GetE { dst, arr, idx } => Self::GetE {
-                dst,
+                dst: slot(dst)?,
                 arr,
-                idx,
+                idx: slot(idx)?,
                 view: view(arr, false)?,
             },
             I::SetE { arr, idx, value } => Self::SetE {
                 arr,
-                idx,
-                value,
+                idx: slot(idx)?,
+                value: slot(value)?,
                 view: view(arr, true)?,
             },
             I::CloneTyped {
@@ -353,14 +384,14 @@ impl Op {
                 ref type_ref,
             } if matches!(copy_plan::direct_node(type_ref), Some(CopyNode::Identity)) => {
                 Self::CloneTyped {
-                    dst,
-                    src,
+                    dst: slot(dst)?,
+                    src: slot(src)?,
                     ty: scalar_type(type_ref)?,
                 }
             }
             I::DropTyped { src, ref type_ref } if drop_plan::has_trivial_cleanup(type_ref) => {
                 Self::DropTyped {
-                    src,
+                    src: slot(src)?,
                     ty: scalar_type(type_ref)?,
                 }
             }
