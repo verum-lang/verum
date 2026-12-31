@@ -5,7 +5,7 @@ use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, Value, VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::RegRange,
+    instruction::{RegRange, TextSubOpcode},
     interpreter::{
         Interpreter, InterpreterConfig, InterpreterError, InterpreterImage, OBJECT_HEADER_SIZE,
         dispatch_loop_table,
@@ -334,6 +334,8 @@ fn an_unselected_branch_cannot_revoke_or_extend_the_next_builders_grant() {
 #[derive(Clone, Copy, Debug)]
 enum Local {
     Private,
+    TextReaders,
+    TextOwner,
     Direct,
     Caught,
     CopyHeader,
@@ -385,6 +387,26 @@ fn local_builder(case: Local) -> Interpreter {
         Local::HandlerEntry => ops.push(I::TryBegin { handler_offset: 3 }),
         _ => {}
     }
+    if matches!(case, Local::TextReaders | Local::TextOwner) {
+        let text = m.intern_string("label");
+        let const_id = m.add_constant(verum_vbc::module::Constant::String(text)).0;
+        ops.extend([
+            I::LoadK {
+                dst: Reg(5),
+                const_id,
+            },
+            // A different list can be materialized before the constructor.
+            // Keep this edge cold so only the tested builder allocates lists.
+            I::JmpNot {
+                cond: Reg(6),
+                offset: 2,
+            },
+            I::TextExtended {
+                sub_op: TextSubOpcode::Split as u8,
+                operands: vec![8, 5, 5],
+            },
+        ]);
+    }
     let constructor = ops.len() as i32;
     ops.extend([
         I::NewList {
@@ -400,6 +422,37 @@ fn local_builder(case: Local) -> Interpreter {
         ops.push(I::LoadI { dst: Reg(3), value });
         if value == 2 {
             match case {
+                Local::TextReaders | Local::TextOwner => ops.extend([
+                    I::LoadSmallI {
+                        dst: Reg(7),
+                        value: 0,
+                    },
+                    I::TextExtended {
+                        sub_op: TextSubOpcode::Trim as u8,
+                        operands: vec![8, 5, 7],
+                    },
+                    I::TextExtended {
+                        sub_op: TextSubOpcode::HasPrefix as u8,
+                        operands: vec![7, 8, 5],
+                    },
+                    // Only the second input on the untaken arm changes.
+                    I::JmpNot {
+                        cond: Reg(6),
+                        offset: 2,
+                    },
+                    I::TextExtended {
+                        sub_op: TextSubOpcode::HasSuffix as u8,
+                        operands: vec![
+                            7,
+                            8,
+                            if matches!(case, Local::TextOwner) {
+                                1
+                            } else {
+                                5
+                            },
+                        ],
+                    },
+                ]),
                 Local::Direct => ops.push(I::Call {
                     dst: Reg(3),
                     func_id: 1,
@@ -536,7 +589,7 @@ fn local_builder(case: Local) -> Interpreter {
 
 #[test]
 fn a_local_prefix_can_release_replaced_buffers_before_a_final_read() {
-    for case in [Local::Private, Local::Direct] {
+    for case in [Local::Private, Local::Direct, Local::TextReaders] {
         let mut vm = local_builder(case);
         for _ in 0..3 {
             let before = vm.state.heap.stats().total_frees;
@@ -573,6 +626,7 @@ fn a_suspended_local_append_cannot_reuse_the_entry_proof() {
 fn a_local_prefix_rejects_aliases_bypasses_and_unconfirmed_operands() {
     for case in [
         Local::Caught,
+        Local::TextOwner,
         Local::CopyHeader,
         Local::CopyLoan,
         Local::AddressReceiver,

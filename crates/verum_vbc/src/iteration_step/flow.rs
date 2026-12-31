@@ -38,6 +38,7 @@ pub(crate) enum Vocabulary {
     Record,
     Views,
     Detached,
+    Append,
     Iteration,
     LastUse,
 }
@@ -79,6 +80,7 @@ impl Step {
         vocabulary: Vocabulary,
     ) -> Maybe<Self> {
         let views = vocabulary == Vocabulary::Views;
+        let detached = matches!(vocabulary, Vocabulary::Detached | Vocabulary::Append);
         let step_consumer = matches!(vocabulary, Vocabulary::Iteration | Vocabulary::LastUse);
         let mut step = Self {
             prefix: match op {
@@ -112,7 +114,11 @@ impl Step {
         };
         let relative = |offset: i32| end.checked_add_signed(offset as isize);
         step.writes = match *op {
-            I::LoadSmallI { dst, .. } if vocabulary == Vocabulary::Iteration => Some(dst),
+            I::LoadSmallI { dst, .. }
+                if matches!(vocabulary, Vocabulary::Iteration | Vocabulary::Append) =>
+            {
+                Some(dst)
+            }
             I::JmpCmp { a, b, offset, .. } if vocabulary == Vocabulary::Iteration => {
                 inputs(&[a, b]);
                 step.target = Some(relative(offset)?);
@@ -170,7 +176,7 @@ impl Step {
                 step.prefix = Prefix::Witness;
                 None
             }
-            I::SetCallWitness { .. } if vocabulary == Vocabulary::Detached => None,
+            I::SetCallWitness { .. } if detached => None,
             // LastUse additionally requires a witnessed consumer and
             // checked frame. Neither operation can transfer a register
             // address. Assertions can still throw to any handler root.
@@ -183,7 +189,7 @@ impl Step {
                 inputs(&[cond]);
                 None
             }
-            I::CmpG { dst, a, b, .. } if vocabulary == Vocabulary::Detached => {
+            I::CmpG { dst, a, b, .. } if detached => {
                 inputs(&[a, b]);
                 Some(dst)
             }
@@ -205,11 +211,11 @@ impl Step {
             }
             // These are the *explicit* registers. Only the detached proof
             // also checks the actual referent at dispatch, before use.
-            I::ChkRef { ref_reg } if vocabulary == Vocabulary::Detached => {
+            I::ChkRef { ref_reg } if detached => {
                 inputs(&[ref_reg]);
                 None
             }
-            I::Deref { dst, ref_reg } if vocabulary == Vocabulary::Detached => {
+            I::Deref { dst, ref_reg } if detached => {
                 inputs(&[ref_reg]);
                 Some(dst)
             }
@@ -234,6 +240,27 @@ impl Step {
                 step.prefix = Prefix::Observer;
                 Some(dst)
             }
+            // Both operands are borrowed synchronously. Affix tests produce a
+            // scalar, trim and split materialize independent storage. Neither
+            // input may be the live builder or a loan, even on a cold edge.
+            I::TextExtended {
+                sub_op,
+                ref operands,
+            } if vocabulary == Vocabulary::Append
+                && matches!(
+                    TextSubOpcode::from_byte(sub_op)?,
+                    TextSubOpcode::HasPrefix
+                        | TextSubOpcode::HasSuffix
+                        | TextSubOpcode::Trim
+                        | TextSubOpcode::Split
+                ) =>
+            {
+                let [dst, text, other] =
+                    crate::encoding::decode_text_ternary(operands, "Text reader").ok()?;
+                inputs(&[text, other]);
+                step.prefix = Prefix::Observer;
+                Some(dst)
+            }
             I::TextExtended {
                 sub_op,
                 ref operands,
@@ -249,14 +276,15 @@ impl Step {
                     // extents only reads the source and returns scalars. A
                     // view of the bytes would need its own lifetime proof.
                     TextSubOpcode::ByteLen | TextSubOpcode::Capacity | TextSubOpcode::IsEmpty
-                        if vocabulary == Vocabulary::Detached => {}
+                        if detached => {}
                     _ => return None,
                 }
                 let mut cursor = 0;
                 let dst = decode_reg(operands, &mut cursor).ok()?;
                 let src = decode_reg(operands, &mut cursor).ok()?;
                 if cursor != operands.len()
-                    || (vocabulary == Vocabulary::LastUse && cursor != reg_size(dst) + reg_size(src))
+                    || (vocabulary == Vocabulary::LastUse
+                        && cursor != reg_size(dst) + reg_size(src))
                 {
                     return None;
                 }
@@ -350,9 +378,7 @@ impl Step {
                 inputs(&[a, b]);
                 Some(dst)
             }
-            I::CallG { dst, args, .. }
-                if views || vocabulary == Vocabulary::Detached || step_consumer =>
-            {
+            I::CallG { dst, args, .. } if views || detached || step_consumer => {
                 if args.start.0.checked_add(u16::from(args.count))? > width {
                     return None;
                 }

@@ -327,7 +327,7 @@ impl AppendPlan {
         if !f.params.is_empty() || f.register_count > 64 || f.bytecode_length > 4096 {
             return None;
         }
-        let body = super::Body::read_with(m, f, super::Vocabulary::Detached, None)?;
+        let body = super::Body::read_with(m, f, super::Vocabulary::Append, None)?;
         let steps = &body.steps;
         let start = body.index(after as usize)?;
         let new = start.checked_sub(1)?;
@@ -480,6 +480,7 @@ impl AppendPlan {
             // of the selected operands, including empty argument ranges.
             match op(i)? {
                 I::Nop
+                | I::LoadSmallI { .. }
                 | I::LoadI { .. }
                 | I::LoadK { .. }
                 | I::LoadUnit { .. }

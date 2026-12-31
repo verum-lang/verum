@@ -97,7 +97,7 @@ impl DetachedSlots {
         {
             return None;
         }
-        let body = Body::read_with(m, f, Vocabulary::Detached, None)?;
+        let body = Body::read_with(m, f, Vocabulary::Append, None)?;
         let steps = &body.steps;
         let start = body.index(last as usize)?;
         let after = body.index(resume as usize)?;
@@ -163,6 +163,7 @@ impl DetachedSlots {
             }
             match instr {
                 I::Nop
+                | I::LoadSmallI { .. }
                 | I::LoadI { .. }
                 | I::LoadUnit { .. }
                 | I::LoadK { .. }
