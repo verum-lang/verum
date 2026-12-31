@@ -8,9 +8,13 @@
 
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedInstruction,
-    VerifiedScalarRegion,
+    VerifiedScalarRegion, ViewKind,
 };
-use crate::instruction::{BitwiseOp, Instruction, MathSubOpcode};
+use crate::instruction::{
+    BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, Instruction, MathSubOpcode, UnaryFloatOp,
+    UnaryIntOp,
+};
+use crate::typed_facts::ValueRep;
 use verum_common::List;
 
 /// Native baseline JIT exit status codes shared by all target backends.
@@ -164,6 +168,116 @@ pub(crate) extern "C" fn jit_f64_to_i64_ceil(x: f64) -> i64 {
 /// matching Tier-0 and AArch64 `fcvtas` identically on NaN/±Inf/overflow.
 pub(crate) extern "C" fn jit_f64_to_i64_round(x: f64) -> i64 {
     x.round() as i64
+}
+
+/// Returns the runtime-validated exact element count for `view_idx` when
+/// `region.view_params` guarantees a fixed compile-time length (`FixedArray`
+/// or `RecordFieldArray { fixed_len: Some(len) }`), enabling immediate bounds
+/// checks (`cmp ridx, #N`) without loading or pinning `JitArrayView.len`.
+#[inline]
+pub(crate) fn view_fixed_len(region: &VerifiedScalarRegion, view_idx: u8) -> Option<u64> {
+    region.view_params.iter().find_map(|vp| {
+        if vp.view_idx != view_idx {
+            return None;
+        }
+        match vp.kind {
+            ViewKind::FixedArray { length, .. } => Some(length),
+            ViewKind::RecordFieldArray { fixed_len, .. } => fixed_len,
+            _ => None,
+        }
+    })
+}
+
+/// True iff `region` qualifies for the zero-frame, register-only Float fast
+/// leaf ABI (`(D0..D3) -> D0` on AArch64, `(XMM0..XMM3) -> XMM0` on x86_64):
+/// pure, deopt-free, loop-free, call-free, helper-free, `<= 4` `UnboxedF64`
+/// params, `UnboxedF64` return, `<= 14` registers, and only inline Float/Bool
+/// scalar ops (covering `clampf`, `minf`, `maxf`, `lerp`, `hypotf`, etc.).
+pub(crate) fn is_float_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
+    if region.has_calls
+        || region.has_backedge
+        || region.has_deopt_ops
+        || !region.view_params.is_empty()
+        || region.returns_unit
+        || region.param_count > 4
+        || usize::from(region.register_count) > 14
+        || region.return_rep != ValueRep::UnboxedF64
+        || !region
+            .param_reps
+            .iter()
+            .all(|r| *r == ValueRep::UnboxedF64)
+        || has_math_helper_calls(region)
+    {
+        return false;
+    }
+    for (idx, item) in region.instructions.iter().enumerate() {
+        if item.deopt_to_tier0 {
+            return false;
+        }
+        match &item.instr {
+            Instruction::Nop
+            | Instruction::DropTyped { .. }
+            | Instruction::Jmp { .. }
+            | Instruction::JmpIf { .. }
+            | Instruction::JmpNot { .. }
+            | Instruction::LoadF { .. }
+            | Instruction::LoadTrue { .. }
+            | Instruction::LoadFalse { .. }
+            | Instruction::LoadUnit { .. }
+            | Instruction::Not { .. }
+            | Instruction::CmpF { .. }
+            | Instruction::Ret { .. } => {}
+            Instruction::Mov { src, .. } | Instruction::CloneTyped { src, .. } => {
+                let sk = item
+                    .in_slot_kinds
+                    .get(usize::from(src.0))
+                    .copied()
+                    .unwrap_or(ScalarSlotKind::Unknown);
+                if !matches!(sk, ScalarSlotKind::Float | ScalarSlotKind::Bool) {
+                    return false;
+                }
+            }
+            Instruction::LoadK { dst, .. } => {
+                let is_float = region
+                    .instructions
+                    .get(idx + 1)
+                    .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
+                    .is_some_and(|k| *k == ScalarSlotKind::Float);
+                if !is_float || item.const_bits.is_none() {
+                    return false;
+                }
+            }
+            Instruction::BinaryF { op, .. } => {
+                if !matches!(
+                    op,
+                    BinaryFloatOp::Add
+                        | BinaryFloatOp::Sub
+                        | BinaryFloatOp::Mul
+                        | BinaryFloatOp::Div
+                ) {
+                    return false;
+                }
+            }
+            Instruction::UnaryF { op, .. } => {
+                if !matches!(
+                    op,
+                    UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt
+                ) {
+                    return false;
+                }
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                if !matches!(
+                    decode_pure_unary_math_f64(*sub_op, operands),
+                    Some((MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64, _, _))
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Returns `true` when `region` contains an active (non-deopt) unary `ExpF64`
@@ -495,6 +609,7 @@ pub(crate) struct LoopRegPlan {
 pub(crate) fn compute_loop_reg_plan(
     region: &VerifiedScalarRegion,
     liveness: Option<&RegionLiveness>,
+    store_elision: Option<&StoreElisionPlan>,
     max_gprs: usize,
     max_floats: usize,
 ) -> LoopRegPlan {
@@ -559,6 +674,8 @@ pub(crate) fn compute_loop_reg_plan(
     int_def.resize(reg_count, 0);
     let mut int_non_small_const_def: List<bool> = List::with_capacity(reg_count);
     int_non_small_const_def.resize(reg_count, false);
+    let mut reg_needs_mem_in_loop: List<bool> = List::with_capacity(reg_count);
+    reg_needs_mem_in_loop.resize(reg_count, false);
     let mut float_use: List<u32> = List::with_capacity(reg_count);
     float_use.resize(reg_count, 0);
     let mut float_def: List<u32> = List::with_capacity(reg_count);
@@ -657,6 +774,9 @@ pub(crate) fn compute_loop_reg_plan(
                     }
                     if in_loop {
                         int_def[r] = int_def[r].saturating_add(w);
+                        if store_elision.is_none_or(|se| se.needs_mem_store[idx]) {
+                            reg_needs_mem_in_loop[r] = true;
+                        }
                     }
                 }
             }};
@@ -668,6 +788,9 @@ pub(crate) fn compute_loop_reg_plan(
                     int_ok[r] = false;
                     if in_loop {
                         float_def[r] = float_def[r].saturating_add(w);
+                        if store_elision.is_none_or(|se| se.needs_mem_store[idx]) {
+                            reg_needs_mem_in_loop[r] = true;
+                        }
                     }
                 }
             }};
@@ -813,6 +936,7 @@ pub(crate) fn compute_loop_reg_plan(
                 if let ScalarSlotKind::ArrayView { view_idx, .. } = kind_of(arr.0)
                     && in_loop
                     && usize::from(view_idx) < num_views
+                    && !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096)
                 {
                     view_len_score[usize::from(view_idx)] =
                         view_len_score[usize::from(view_idx)].saturating_add(w);
@@ -827,7 +951,9 @@ pub(crate) fn compute_loop_reg_plan(
                     if in_loop && usize::from(view_idx) < num_views {
                         let vi = usize::from(view_idx);
                         view_data_score[vi] = view_data_score[vi].saturating_add(w);
-                        view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                        if !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096) {
+                            view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                        }
                     }
                     match elem {
                         ArrayElemKind::Float => def_float!(dst.0),
@@ -844,7 +970,9 @@ pub(crate) fn compute_loop_reg_plan(
                     if in_loop && usize::from(view_idx) < num_views {
                         let vi = usize::from(view_idx);
                         view_data_score[vi] = view_data_score[vi].saturating_add(w);
-                        view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                        if !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096) {
+                            view_len_score[vi] = view_len_score[vi].saturating_add(w);
+                        }
                     }
                     match elem {
                         ArrayElemKind::Float => use_float!(value.0),
@@ -916,17 +1044,10 @@ pub(crate) fn compute_loop_reg_plan(
                             _ => disq!(ar),
                         }
                     }
-                    if nc.fast_entry_ptr.is_some()
-                        || matches!(
-                            nc.callee_return_kind,
-                            ScalarSlotKind::Int | ScalarSlotKind::Bool
-                        )
-                    {
-                        def_int!(dst.0, true);
-                    } else if nc.callee_return_kind == ScalarSlotKind::Float {
-                        def_float!(dst.0);
-                    } else {
-                        disq!(dst.0);
+                    match nc.callee_return_kind {
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                        ScalarSlotKind::Float => def_float!(dst.0),
+                        _ => disq!(dst.0),
                     }
                 } else {
                     disqualify_all(&mut int_ok, &mut float_ok);
@@ -955,9 +1076,9 @@ pub(crate) fn compute_loop_reg_plan(
             if base < 8 {
                 continue;
             }
-            // Don't spend a precious callee-saved GPR on a short-lived small
-            // constant temp that basic-block `known_const` already folds.
-            if !live_at_header[r] && !int_non_small_const_def[r] {
+            // Don't spend a precious callee-saved GPR on a short-lived temp whose
+            // writes are all dead-store-elided or small constants folded by RegCache.
+            if !live_at_header[r] && (!int_non_small_const_def[r] || !reg_needs_mem_in_loop[r]) {
                 continue;
             }
             let score = if live_at_header[r] {
@@ -996,6 +1117,10 @@ pub(crate) fn compute_loop_reg_plan(
             if base < 8 {
                 continue;
             }
+            // Don't waste a callee-saved FP reg on a dead-store-elided basic-block temp.
+            if !live_at_header[r] && !reg_needs_mem_in_loop[r] {
+                continue;
+            }
             let score = if live_at_header[r] {
                 base.saturating_add(64)
             } else {
@@ -1010,4 +1135,1015 @@ pub(crate) fn compute_loop_reg_plan(
     }
 
     plan
+}
+
+// ============================================================================
+// Target-neutral deopt-aware dead-store analysis (Wave 15, T6607)
+// ============================================================================
+
+/// Returns `true` when `item` can deoptimize, exit, or clear the basic-block
+/// register cache (helper call / native call / `CvtFI` / `CvtToI(Float)`).
+#[inline]
+fn instr_is_deopt_or_cache_barrier(item: &VerifiedInstruction) -> bool {
+    if item.deopt_to_tier0 {
+        return true;
+    }
+    match &item.instr {
+        Instruction::GetE { .. }
+        | Instruction::SetE { .. }
+        | Instruction::SetF { .. }
+        | Instruction::CvtFI { .. } => true,
+        Instruction::GetF { .. } => {
+            !matches!(item.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
+        }
+        Instruction::CvtToI { src, .. } => {
+            item.in_slot_kinds.get(usize::from(src.0)).copied() == Some(ScalarSlotKind::Float)
+        }
+        Instruction::BinaryI {
+            op: BinaryIntOp::Div | BinaryIntOp::Mod,
+            ..
+        } => true,
+        Instruction::Call { .. } => item.native_callee.is_some(),
+        Instruction::MathExtended { sub_op, operands } => !matches!(
+            decode_pure_unary_math_f64(*sub_op, operands),
+            Some((MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64, _, _))
+        ),
+        _ => item
+            .branch_target
+            .is_some_and(|(_, _, is_backedge)| is_backedge),
+    }
+}
+
+/// Returns `Some(dst)` when executing `item` unconditionally overwrites `dst`.
+#[inline]
+pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16> {
+    if item.deopt_to_tier0 {
+        return None;
+    }
+    match &item.instr {
+        Instruction::Mov { dst, src }
+        | Instruction::CloneTyped { dst, src, .. }
+        | Instruction::CvtToF { dst, src }
+        | Instruction::CvtToI { dst, src } => (dst != src).then_some(dst.0),
+        Instruction::LoadI { dst, .. }
+        | Instruction::LoadSmallI { dst, .. }
+        | Instruction::LoadF { dst, .. }
+        | Instruction::LoadK { dst, .. }
+        | Instruction::LoadUnit { dst }
+        | Instruction::LoadTrue { dst }
+        | Instruction::LoadFalse { dst }
+        | Instruction::Not { dst, .. }
+        | Instruction::CvtIF { dst, .. }
+        | Instruction::CvtBI { dst, .. }
+        | Instruction::CvtFI { dst, .. }
+        | Instruction::BinaryI { dst, .. }
+        | Instruction::UnaryI { dst, .. }
+        | Instruction::Bitwise { dst, .. }
+        | Instruction::CmpI { dst, .. }
+        | Instruction::BinaryF { dst, .. }
+        | Instruction::UnaryF { dst, .. }
+        | Instruction::CmpF { dst, .. }
+        | Instruction::Len { dst, .. }
+        | Instruction::GetE { dst, .. }
+        | Instruction::GetF { dst, .. }
+        | Instruction::Call { dst, .. } => Some(dst.0),
+        Instruction::MathExtended { sub_op, operands } => {
+            decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst.0)
+        }
+        _ => None,
+    }
+}
+
+/// Per-instruction store-elision plan for a [`VerifiedScalarRegion`].
+pub(crate) struct StoreElisionPlan {
+    /// `needs_mem_store[idx] == false` proves that the register written at `idx`
+    /// cannot be observed by any deopt, call, cache-clearing helper, or other
+    /// basic block before it is overwritten or dies, so the write-through store
+    /// to `[regs + dst*8]` may be omitted (marking the cache slot `dirty` for
+    /// automatic spill-on-eviction if still live).
+    pub needs_mem_store: List<bool>,
+}
+
+impl StoreElisionPlan {
+    /// Check whether a register written just before `start_idx` needs a memory
+    /// store given the straight-line basic block starting at `start_idx`.
+    pub(crate) fn reg_needs_mem_from(
+        region: &VerifiedScalarRegion,
+        pred_counts: &[u32],
+        liveness: &RegionLiveness,
+        start_idx: usize,
+        dst: u16,
+    ) -> bool {
+        let n = region.instructions.len();
+        let mut j = start_idx;
+        while j < n {
+            if j > start_idx && pred_counts[j] > 0 {
+                return liveness.is_live_in(j, dst);
+            }
+            if !liveness.is_live_in(j, dst) {
+                return false;
+            }
+            let item = &region.instructions[j];
+            if item.deopt_to_tier0 {
+                return true;
+            }
+            if instr_is_deopt_or_cache_barrier(item) {
+                return true;
+            }
+            match &item.instr {
+                Instruction::Ret { value } => {
+                    if value.0 == dst {
+                        let kind = item
+                            .in_slot_kinds
+                            .get(usize::from(dst))
+                            .copied()
+                            .unwrap_or(ScalarSlotKind::Unknown);
+                        return !matches!(
+                            kind,
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::Float
+                        );
+                    }
+                    return false;
+                }
+                Instruction::RetV => return false,
+                Instruction::Jmp { .. } => {
+                    return item
+                        .branch_target
+                        .is_none_or(|(t, _, _)| t < n && liveness.is_live_in(t, dst));
+                }
+                Instruction::JmpIf { .. }
+                | Instruction::JmpNot { .. }
+                | Instruction::JmpCmp { .. } => {
+                    let live_target = item
+                        .branch_target
+                        .is_some_and(|(t, _, _)| t < n && liveness.is_live_in(t, dst));
+                    let live_fall = j + 1 < n && liveness.is_live_in(j + 1, dst);
+                    return live_target || live_fall;
+                }
+                Instruction::Mov { src, .. } | Instruction::CloneTyped { src, .. }
+                    if src.0 == dst =>
+                {
+                    let kind = item
+                        .in_slot_kinds
+                        .get(usize::from(dst))
+                        .copied()
+                        .unwrap_or(ScalarSlotKind::Unknown);
+                    if !matches!(
+                        kind,
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::Float
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            if instr_unconditional_def(item) == Some(dst) {
+                return false;
+            }
+            j += 1;
+        }
+        false
+    }
+}
+
+pub(crate) fn compute_store_elision_plan(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    liveness: &RegionLiveness,
+) -> StoreElisionPlan {
+    let n = region.instructions.len();
+    let mut needs_mem_store = List::with_capacity(n);
+    for (idx, item) in region.instructions.iter().enumerate() {
+        let needs = if let Some(dst) = instr_unconditional_def(item) {
+            if idx + 1 < n && pred_counts[idx + 1] > 0 {
+                liveness.is_live_in(idx + 1, dst)
+            } else {
+                StoreElisionPlan::reg_needs_mem_from(region, pred_counts, liveness, idx + 1, dst)
+            }
+        } else {
+            true
+        };
+        needs_mem_store.push(needs);
+    }
+    StoreElisionPlan { needs_mem_store }
+}
+
+/// Look past zero-emission instructions (`Nop`, `DropTyped`) after `CmpI`/`CmpF`
+/// at `idx` to see if a forward `JmpIf`/`JmpNot` consumes `dst` directly with no
+/// intervening branch target. Returns `(branch_instr_idx, invert_condition)`:
+/// `invert_condition == true` for `JmpNot`, `false` for `JmpIf`.
+pub(crate) fn find_fused_branch_target(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    idx: usize,
+    dst: u16,
+) -> Option<(usize, bool)> {
+    let mut j = idx + 1;
+    while j < region.instructions.len() {
+        if pred_counts[j] > 0 || region.instructions[j].deopt_to_tier0 {
+            return None;
+        }
+        match &region.instructions[j].instr {
+            Instruction::Nop => j += 1,
+            Instruction::DropTyped { src, .. } if src.0 != dst => j += 1,
+            Instruction::JmpNot { cond, .. } if cond.0 == dst => {
+                let (_, _, is_backedge) = region.instructions[j].branch_target?;
+                return (!is_backedge).then_some((j, true));
+            }
+            Instruction::JmpIf { cond, .. } if cond.0 == dst => {
+                let (_, _, is_backedge) = region.instructions[j].branch_target?;
+                return (!is_backedge).then_some((j, false));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// True when `dst` written by a fused `CmpI`/`CmpF` is dead on both outgoing
+/// edges of the fused forward branch at `branch_idx`, allowing backends to omit
+/// materializing the boolean register (`CSET`/`SETcc` + store).
+#[inline]
+pub(crate) fn is_fused_cmp_dst_dead(
+    region: &VerifiedScalarRegion,
+    liveness: &RegionLiveness,
+    branch_idx: usize,
+    dst: u16,
+) -> bool {
+    let n = region.instructions.len();
+    let live_target = region.instructions[branch_idx]
+        .branch_target
+        .is_some_and(|(t, _, _)| t < n && liveness.is_live_in(t, dst));
+    let live_fall = branch_idx + 1 < n && liveness.is_live_in(branch_idx + 1, dst);
+    !live_target && !live_fall
+}
+
+// ============================================================================
+// Target-neutral branchless diamond if-conversion matcher (shared by AArch64 & x86_64)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmIntLeaf {
+    Input(u16),
+    Const(i64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmIntUnOp {
+    Neg,
+    Abs,
+    Inc,
+    Dec,
+    BitNot,
+    LogicNot,
+    BoolToInt,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmIntBinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmIntDepth1 {
+    Unary(ArmIntUnOp, ArmIntLeaf),
+    Binary(ArmIntBinOp, ArmIntLeaf, ArmIntLeaf),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmIntExpr {
+    Leaf(ArmIntLeaf),
+    Depth1(ArmIntDepth1),
+    BinaryLeft(ArmIntBinOp, ArmIntDepth1, ArmIntLeaf),
+    BinaryRight(ArmIntBinOp, ArmIntLeaf, ArmIntDepth1),
+    UnaryDepth1(ArmIntUnOp, ArmIntDepth1),
+}
+
+impl ArmIntExpr {
+    fn as_leaf(self) -> Option<ArmIntLeaf> {
+        match self {
+            Self::Leaf(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn as_depth1(self) -> Option<ArmIntDepth1> {
+        match self {
+            Self::Depth1(d1) => Some(d1),
+            _ => None,
+        }
+    }
+
+    fn check_inputs(self, pred: &impl Fn(u16) -> bool) -> bool {
+        let chk_leaf = |l: ArmIntLeaf| match l {
+            ArmIntLeaf::Input(r) => pred(r),
+            ArmIntLeaf::Const(_) => true,
+        };
+        let chk_d1 = |d1: ArmIntDepth1| match d1 {
+            ArmIntDepth1::Unary(_, l) => chk_leaf(l),
+            ArmIntDepth1::Binary(_, a, b) => chk_leaf(a) && chk_leaf(b),
+        };
+        match self {
+            Self::Leaf(l) => chk_leaf(l),
+            Self::Depth1(d1) => chk_d1(d1),
+            Self::BinaryLeft(_, d1, l) => chk_d1(d1) && chk_leaf(l),
+            Self::BinaryRight(_, l, d1) => chk_leaf(l) && chk_d1(d1),
+            Self::UnaryDepth1(_, d1) => chk_d1(d1),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmFloatLeaf {
+    Input(u16),
+    Const(i64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmFloatUnOp {
+    Neg,
+    Abs,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmFloatBinOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmFloatDepth1 {
+    Unary(ArmFloatUnOp, ArmFloatLeaf),
+    Binary(ArmFloatBinOp, ArmFloatLeaf, ArmFloatLeaf),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmFloatExpr {
+    Leaf(ArmFloatLeaf),
+    Depth1(ArmFloatDepth1),
+    BinaryLeft(ArmFloatBinOp, ArmFloatDepth1, ArmFloatLeaf),
+    BinaryRight(ArmFloatBinOp, ArmFloatLeaf, ArmFloatDepth1),
+    UnaryDepth1(ArmFloatUnOp, ArmFloatDepth1),
+}
+
+impl ArmFloatExpr {
+    fn as_leaf(self) -> Option<ArmFloatLeaf> {
+        match self {
+            Self::Leaf(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn as_depth1(self) -> Option<ArmFloatDepth1> {
+        match self {
+            Self::Depth1(d1) => Some(d1),
+            _ => None,
+        }
+    }
+
+    fn check_inputs(self, pred: &impl Fn(u16) -> bool) -> bool {
+        let chk_leaf = |l: ArmFloatLeaf| match l {
+            ArmFloatLeaf::Input(r) => pred(r),
+            ArmFloatLeaf::Const(_) => true,
+        };
+        let chk_d1 = |d1: ArmFloatDepth1| match d1 {
+            ArmFloatDepth1::Unary(_, l) => chk_leaf(l),
+            ArmFloatDepth1::Binary(_, a, b) => chk_leaf(a) && chk_leaf(b),
+        };
+        match self {
+            Self::Leaf(l) => chk_leaf(l),
+            Self::Depth1(d1) => chk_d1(d1),
+            Self::BinaryLeft(_, d1, l) => chk_d1(d1) && chk_leaf(l),
+            Self::BinaryRight(_, l, d1) => chk_leaf(l) && chk_d1(d1),
+            Self::UnaryDepth1(_, d1) => chk_d1(d1),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DiamondCmp {
+    Int { op: CompareOp, a: u16, b: u16 },
+    Float { op: CompareOp, a: u16, b: u16 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DiamondValue {
+    Int {
+        then_expr: ArmIntExpr,
+        else_expr: ArmIntExpr,
+    },
+    Float {
+        then_expr: ArmFloatExpr,
+        else_expr: ArmFloatExpr,
+    },
+}
+
+pub(crate) struct DiamondPlan {
+    pub join_idx: usize,
+    pub cmp: DiamondCmp,
+    /// `false` when `then_expr` (fallthrough arm) runs when `cmp.op` is TRUE
+    /// (i.e. `Cmp` + `JmpNot`); `true` when `then_expr` runs when `cmp.op` is
+    /// FALSE (i.e. `Cmp` + `JmpIf` or `JmpCmp`).
+    pub invert_for_then: bool,
+    pub cond_reg: Option<u16>,
+    pub cond_reg_live_at_join: bool,
+    pub out_reg: u16,
+    pub value: DiamondValue,
+    pub live_unit_outs: [u16; 4],
+    pub live_unit_outs_len: usize,
+    pub arm_defs: [u16; 16],
+    pub arm_defs_len: usize,
+}
+
+#[derive(Clone, Copy)]
+enum IntArmSlot {
+    Expr(ArmIntExpr),
+    Unit,
+}
+
+fn eval_int_arm(
+    region: &VerifiedScalarRegion,
+    range: std::ops::Range<usize>,
+    out_reg: u16,
+) -> Option<ArmIntExpr> {
+    let mut env: [(u16, IntArmSlot); 8] = [(0, IntArmSlot::Unit); 8];
+    let mut len = 0usize;
+    let lookup = |env: &[(u16, IntArmSlot); 8], len: usize, r: u16| -> Option<ArmIntExpr> {
+        for &(k, v) in &env[..len] {
+            if k == r {
+                return match v {
+                    IntArmSlot::Expr(e) => Some(e),
+                    IntArmSlot::Unit => None,
+                };
+            }
+        }
+        Some(ArmIntExpr::Leaf(ArmIntLeaf::Input(r)))
+    };
+    let set = |env: &mut [(u16, IntArmSlot); 8], len: &mut usize, r: u16, v: IntArmSlot| -> bool {
+        for slot in &mut env[..*len] {
+            if slot.0 == r {
+                slot.1 = v;
+                return true;
+            }
+        }
+        if *len >= 8 {
+            return false;
+        }
+        env[*len] = (r, v);
+        *len += 1;
+        true
+    };
+
+    for idx in range {
+        let item = &region.instructions[idx];
+        if item.deopt_to_tier0 || item.branch_target.is_some() {
+            return None;
+        }
+        match &item.instr {
+            Instruction::Nop | Instruction::DropTyped { .. } => {}
+            Instruction::LoadUnit { dst } => {
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Unit) {
+                    return None;
+                }
+            }
+            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                let v = lookup(&env, len, src.0)?;
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(v)) {
+                    return None;
+                }
+            }
+            Instruction::LoadI { dst, value } => {
+                let e = ArmIntExpr::Leaf(ArmIntLeaf::Const(*value));
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::LoadSmallI { dst, value } => {
+                let e = ArmIntExpr::Leaf(ArmIntLeaf::Const(i64::from(*value)));
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::LoadK { dst, .. } => {
+                let is_float = region
+                    .instructions
+                    .get(idx + 1)
+                    .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
+                    .is_some_and(|k| *k == ScalarSlotKind::Float);
+                if is_float {
+                    return None;
+                }
+                let bits = item.const_bits?;
+                let e = ArmIntExpr::Leaf(ArmIntLeaf::Const(bits));
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::LoadTrue { dst } => {
+                let e = ArmIntExpr::Leaf(ArmIntLeaf::Const(1));
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::LoadFalse { dst } => {
+                let e = ArmIntExpr::Leaf(ArmIntLeaf::Const(0));
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::Not { dst, src } => {
+                let s = lookup(&env, len, src.0)?;
+                let e = match s {
+                    ArmIntExpr::Leaf(ArmIntLeaf::Const(c)) => {
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(i64::from(c == 0)))
+                    }
+                    ArmIntExpr::Leaf(l) => {
+                        ArmIntExpr::Depth1(ArmIntDepth1::Unary(ArmIntUnOp::LogicNot, l))
+                    }
+                    ArmIntExpr::Depth1(d1) => ArmIntExpr::UnaryDepth1(ArmIntUnOp::LogicNot, d1),
+                    _ => return None,
+                };
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::CvtBI { dst, src } => {
+                let s = lookup(&env, len, src.0)?;
+                let e = match s {
+                    ArmIntExpr::Leaf(ArmIntLeaf::Const(c)) => {
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(i64::from(c != 0)))
+                    }
+                    ArmIntExpr::Leaf(l) => {
+                        ArmIntExpr::Depth1(ArmIntDepth1::Unary(ArmIntUnOp::BoolToInt, l))
+                    }
+                    ArmIntExpr::Depth1(d1) => ArmIntExpr::UnaryDepth1(ArmIntUnOp::BoolToInt, d1),
+                    _ => return None,
+                };
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::UnaryI { op, dst, src } => {
+                let s = lookup(&env, len, src.0)?;
+                let uop = match op {
+                    UnaryIntOp::Neg => ArmIntUnOp::Neg,
+                    UnaryIntOp::Abs => ArmIntUnOp::Abs,
+                    UnaryIntOp::Inc => ArmIntUnOp::Inc,
+                    UnaryIntOp::Dec => ArmIntUnOp::Dec,
+                };
+                let e = match s {
+                    ArmIntExpr::Leaf(ArmIntLeaf::Const(c)) => {
+                        let folded = match op {
+                            UnaryIntOp::Neg => c.wrapping_neg(),
+                            UnaryIntOp::Abs => c.wrapping_abs(),
+                            UnaryIntOp::Inc => c.wrapping_add(1),
+                            UnaryIntOp::Dec => c.wrapping_sub(1),
+                        };
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(folded))
+                    }
+                    ArmIntExpr::Leaf(l) => ArmIntExpr::Depth1(ArmIntDepth1::Unary(uop, l)),
+                    ArmIntExpr::Depth1(d1) => ArmIntExpr::UnaryDepth1(uop, d1),
+                    _ => return None,
+                };
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::BinaryI { op, dst, a, b } => {
+                let bop = match op {
+                    BinaryIntOp::Add => ArmIntBinOp::Add,
+                    BinaryIntOp::Sub => ArmIntBinOp::Sub,
+                    BinaryIntOp::Mul => ArmIntBinOp::Mul,
+                    _ => return None,
+                };
+                let ea = lookup(&env, len, a.0)?;
+                let eb = lookup(&env, len, b.0)?;
+                let e = match (ea, eb) {
+                    (
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(ca)),
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(cb)),
+                    ) => {
+                        let folded = match op {
+                            BinaryIntOp::Add => ca.wrapping_add(cb),
+                            BinaryIntOp::Sub => ca.wrapping_sub(cb),
+                            BinaryIntOp::Mul => ca.wrapping_mul(cb),
+                            _ => unreachable!(),
+                        };
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(folded))
+                    }
+                    _ => {
+                        if let (Some(la), Some(lb)) = (ea.as_leaf(), eb.as_leaf()) {
+                            ArmIntExpr::Depth1(ArmIntDepth1::Binary(bop, la, lb))
+                        } else if let (Some(d1), Some(lb)) = (ea.as_depth1(), eb.as_leaf()) {
+                            ArmIntExpr::BinaryLeft(bop, d1, lb)
+                        } else if let (Some(la), Some(d1)) = (ea.as_leaf(), eb.as_depth1()) {
+                            ArmIntExpr::BinaryRight(bop, la, d1)
+                        } else {
+                            return None;
+                        }
+                    }
+                };
+                if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::Bitwise { op, dst, a, b } => {
+                if *op == BitwiseOp::Not {
+                    let s = lookup(&env, len, a.0)?;
+                    let e = match s {
+                        ArmIntExpr::Leaf(ArmIntLeaf::Const(c)) => {
+                            ArmIntExpr::Leaf(ArmIntLeaf::Const(!c))
+                        }
+                        ArmIntExpr::Leaf(l) => {
+                            ArmIntExpr::Depth1(ArmIntDepth1::Unary(ArmIntUnOp::BitNot, l))
+                        }
+                        ArmIntExpr::Depth1(d1) => ArmIntExpr::UnaryDepth1(ArmIntUnOp::BitNot, d1),
+                        _ => return None,
+                    };
+                    if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                        return None;
+                    }
+                } else {
+                    let bop = match op {
+                        BitwiseOp::And => ArmIntBinOp::And,
+                        BitwiseOp::Or => ArmIntBinOp::Or,
+                        BitwiseOp::Xor => ArmIntBinOp::Xor,
+                        BitwiseOp::Shl => ArmIntBinOp::Shl,
+                        BitwiseOp::Shr => ArmIntBinOp::Shr,
+                        BitwiseOp::Ushr => ArmIntBinOp::Ushr,
+                        BitwiseOp::Not => unreachable!(),
+                    };
+                    let ea = lookup(&env, len, a.0)?;
+                    let eb = lookup(&env, len, b.0)?;
+                    let e = if let (Some(la), Some(lb)) = (ea.as_leaf(), eb.as_leaf()) {
+                        ArmIntExpr::Depth1(ArmIntDepth1::Binary(bop, la, lb))
+                    } else if let (Some(d1), Some(lb)) = (ea.as_depth1(), eb.as_leaf()) {
+                        ArmIntExpr::BinaryLeft(bop, d1, lb)
+                    } else if let (Some(la), Some(d1)) = (ea.as_leaf(), eb.as_depth1()) {
+                        ArmIntExpr::BinaryRight(bop, la, d1)
+                    } else {
+                        return None;
+                    };
+                    if !set(&mut env, &mut len, dst.0, IntArmSlot::Expr(e)) {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    lookup(&env, len, out_reg)
+}
+
+#[derive(Clone, Copy)]
+enum FloatArmSlot {
+    Expr(ArmFloatExpr),
+    Unit,
+}
+
+fn eval_float_arm(
+    region: &VerifiedScalarRegion,
+    range: std::ops::Range<usize>,
+    out_reg: u16,
+) -> Option<ArmFloatExpr> {
+    let mut env: [(u16, FloatArmSlot); 8] = [(0, FloatArmSlot::Unit); 8];
+    let mut len = 0usize;
+    let lookup = |env: &[(u16, FloatArmSlot); 8], len: usize, r: u16| -> Option<ArmFloatExpr> {
+        for &(k, v) in &env[..len] {
+            if k == r {
+                return match v {
+                    FloatArmSlot::Expr(e) => Some(e),
+                    FloatArmSlot::Unit => None,
+                };
+            }
+        }
+        Some(ArmFloatExpr::Leaf(ArmFloatLeaf::Input(r)))
+    };
+    let set = |env: &mut [(u16, FloatArmSlot); 8], len: &mut usize, r: u16, v: FloatArmSlot| -> bool {
+        for slot in &mut env[..*len] {
+            if slot.0 == r {
+                slot.1 = v;
+                return true;
+            }
+        }
+        if *len >= 8 {
+            return false;
+        }
+        env[*len] = (r, v);
+        *len += 1;
+        true
+    };
+
+    for idx in range {
+        let item = &region.instructions[idx];
+        if item.deopt_to_tier0 || item.branch_target.is_some() {
+            return None;
+        }
+        match &item.instr {
+            Instruction::Nop | Instruction::DropTyped { .. } => {}
+            Instruction::LoadUnit { dst } => {
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Unit) {
+                    return None;
+                }
+            }
+            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+                let v = lookup(&env, len, src.0)?;
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Expr(v)) {
+                    return None;
+                }
+            }
+            Instruction::LoadF { dst, value } => {
+                let e = ArmFloatExpr::Leaf(ArmFloatLeaf::Const(value.to_bits() as i64));
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::LoadK { dst, .. } => {
+                let is_float = region
+                    .instructions
+                    .get(idx + 1)
+                    .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
+                    .is_some_and(|k| *k == ScalarSlotKind::Float);
+                if !is_float {
+                    return None;
+                }
+                let bits = item.const_bits?;
+                let e = ArmFloatExpr::Leaf(ArmFloatLeaf::Const(bits));
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::UnaryF { op, dst, src } => {
+                let uop = match op {
+                    UnaryFloatOp::Neg => ArmFloatUnOp::Neg,
+                    UnaryFloatOp::Abs => ArmFloatUnOp::Abs,
+                    _ => return None,
+                };
+                let s = lookup(&env, len, src.0)?;
+                let e = match s {
+                    ArmFloatExpr::Leaf(l) => ArmFloatExpr::Depth1(ArmFloatDepth1::Unary(uop, l)),
+                    ArmFloatExpr::Depth1(d1) => ArmFloatExpr::UnaryDepth1(uop, d1),
+                    _ => return None,
+                };
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            Instruction::BinaryF { op, dst, a, b } => {
+                let bop = match op {
+                    BinaryFloatOp::Add => ArmFloatBinOp::Add,
+                    BinaryFloatOp::Sub => ArmFloatBinOp::Sub,
+                    BinaryFloatOp::Mul => ArmFloatBinOp::Mul,
+                    _ => return None,
+                };
+                let ea = lookup(&env, len, a.0)?;
+                let eb = lookup(&env, len, b.0)?;
+                let e = if let (Some(la), Some(lb)) = (ea.as_leaf(), eb.as_leaf()) {
+                    ArmFloatExpr::Depth1(ArmFloatDepth1::Binary(bop, la, lb))
+                } else if let (Some(d1), Some(lb)) = (ea.as_depth1(), eb.as_leaf()) {
+                    ArmFloatExpr::BinaryLeft(bop, d1, lb)
+                } else if let (Some(la), Some(d1)) = (ea.as_leaf(), eb.as_depth1()) {
+                    ArmFloatExpr::BinaryRight(bop, la, d1)
+                } else {
+                    return None;
+                };
+                if !set(&mut env, &mut len, dst.0, FloatArmSlot::Expr(e)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    lookup(&env, len, out_reg)
+}
+
+/// Match a pure, single-live-output `if-else` or one-armed `if` diamond starting
+/// at `idx` (`CmpI`/`CmpF` + fused forward branch, or forward `JmpCmp`) suitable
+/// for branchless `CSEL`/`FCSEL` (AArch64) or `CMOVcc` (x86_64) if-conversion.
+pub(crate) fn try_match_diamond(
+    region: &VerifiedScalarRegion,
+    pred_counts: &[u32],
+    liveness: &RegionLiveness,
+    idx: usize,
+    allow_float: bool,
+) -> Option<DiamondPlan> {
+    let item = &region.instructions[idx];
+    if item.deopt_to_tier0 {
+        return None;
+    }
+
+    // `branch_inverted == true` means branch is taken when cmp is FALSE (`JmpNot`),
+    // so the fallthrough `then` arm runs when cmp is TRUE (`invert_for_then = false`).
+    let (cmp, cond_reg, branch_idx, invert_for_then) = match &item.instr {
+        Instruction::CmpI { op, dst, a, b } => {
+            let (bi, branch_inv) = find_fused_branch_target(region, pred_counts, idx, dst.0)?;
+            (
+                DiamondCmp::Int {
+                    op: *op,
+                    a: a.0,
+                    b: b.0,
+                },
+                Some(dst.0),
+                bi,
+                !branch_inv,
+            )
+        }
+        Instruction::CmpF { op, dst, a, b } => {
+            if !allow_float {
+                return None;
+            }
+            let (bi, branch_inv) = find_fused_branch_target(region, pred_counts, idx, dst.0)?;
+            (
+                DiamondCmp::Float {
+                    op: *op,
+                    a: a.0,
+                    b: b.0,
+                },
+                Some(dst.0),
+                bi,
+                !branch_inv,
+            )
+        }
+        Instruction::JmpCmp { op, a, b, .. } => {
+            let (_, _, is_backedge) = item.branch_target?;
+            if is_backedge {
+                return None;
+            }
+            (
+                DiamondCmp::Int {
+                    op: *op,
+                    a: a.0,
+                    b: b.0,
+                },
+                None,
+                idx,
+                true,
+            )
+        }
+        _ => return None,
+    };
+
+    let (target, _, is_backedge) = region.instructions[branch_idx].branch_target?;
+    if is_backedge || target <= branch_idx + 1 || target >= region.instructions.len() {
+        return None;
+    }
+
+    let (then_range, else_range, join_idx) = match &region.instructions[target - 1].instr {
+        Instruction::Jmp { .. }
+            if !region.instructions[target - 1].deopt_to_tier0
+                && pred_counts[target - 1] == 0
+                && pred_counts[target] == 1 =>
+        {
+            let (join, _, jmp_backedge) = region.instructions[target - 1].branch_target?;
+            if jmp_backedge || join <= target || join >= region.instructions.len() {
+                return None;
+            }
+            ((branch_idx + 1)..(target - 1), target..join, join)
+        }
+        _ => ((branch_idx + 1)..target, target..target, target),
+    };
+
+    if then_range.len() > 8 || else_range.len() > 8 {
+        return None;
+    }
+
+    for k in then_range.clone() {
+        if pred_counts[k] > 0 || region.instructions[k].deopt_to_tier0 {
+            return None;
+        }
+    }
+    for k in else_range.clone() {
+        if k != target && pred_counts[k] > 0 {
+            return None;
+        }
+        if region.instructions[k].deopt_to_tier0 {
+            return None;
+        }
+    }
+
+    let mut arm_defs = [0u16; 16];
+    let mut arm_defs_len = 0usize;
+    let mut live_unit_outs = [0u16; 4];
+    let mut live_unit_outs_len = 0usize;
+    let mut live_out: Option<u16> = None;
+    let join_kinds = &region.instructions[join_idx].in_slot_kinds;
+    for k in then_range.clone().chain(else_range.clone()) {
+        let mut too_many = false;
+        instr_uses_defs(
+            &region.instructions[k],
+            region.register_count,
+            |_| {},
+            |d| {
+                if !arm_defs[..arm_defs_len].contains(&d) {
+                    if arm_defs_len < arm_defs.len() {
+                        arm_defs[arm_defs_len] = d;
+                        arm_defs_len += 1;
+                    } else {
+                        too_many = true;
+                    }
+                }
+                if liveness.is_live_in(join_idx, d) {
+                    if join_kinds.get(usize::from(d)).copied() == Some(ScalarSlotKind::Unit) {
+                        if !live_unit_outs[..live_unit_outs_len].contains(&d) {
+                            if live_unit_outs_len < live_unit_outs.len() {
+                                live_unit_outs[live_unit_outs_len] = d;
+                                live_unit_outs_len += 1;
+                            } else {
+                                too_many = true;
+                            }
+                        }
+                    } else {
+                        match live_out {
+                            None => live_out = Some(d),
+                            Some(prev) if prev == d => {}
+                            Some(_) => too_many = true,
+                        }
+                    }
+                }
+            },
+        );
+        if too_many {
+            return None;
+        }
+    }
+
+    let out_reg = live_out?;
+    let join_kind = region.instructions[join_idx]
+        .in_slot_kinds
+        .get(usize::from(out_reg))
+        .copied()
+        .unwrap_or(ScalarSlotKind::Unknown);
+
+    // Both arms are evaluated before the fused comparison. An input
+    // defined by that comparison cannot be read from the incoming frame,
+    // even when the old condition register has the expected scalar kind.
+    let arm_input = |r: u16| {
+        if Some(r) == cond_reg {
+            return None;
+        }
+        region.instructions[idx].in_slot_kinds.get(usize::from(r)).copied()
+    };
+    let value = match join_kind {
+        ScalarSlotKind::Int | ScalarSlotKind::Bool => {
+            let then_expr = eval_int_arm(region, then_range, out_reg)?;
+            let else_expr = eval_int_arm(region, else_range, out_reg)?;
+            let valid_in = |r: u16| {
+                matches!(
+                    arm_input(r),
+                    Some(ScalarSlotKind::Int | ScalarSlotKind::Bool)
+                )
+            };
+            if !then_expr.check_inputs(&valid_in) || !else_expr.check_inputs(&valid_in) {
+                return None;
+            }
+            DiamondValue::Int {
+                then_expr,
+                else_expr,
+            }
+        }
+        ScalarSlotKind::Float if allow_float => {
+            let then_expr = eval_float_arm(region, then_range, out_reg)?;
+            let else_expr = eval_float_arm(region, else_range, out_reg)?;
+            let valid_in = |r: u16| {
+                matches!(
+                    arm_input(r),
+                    Some(ScalarSlotKind::Float)
+                )
+            };
+            if !then_expr.check_inputs(&valid_in) || !else_expr.check_inputs(&valid_in) {
+                return None;
+            }
+            DiamondValue::Float {
+                then_expr,
+                else_expr,
+            }
+        }
+        _ => return None,
+    };
+
+    let cond_reg_live_at_join =
+        cond_reg.is_some_and(|cr| cr != out_reg && liveness.is_live_in(join_idx, cr));
+
+    Some(DiamondPlan {
+        join_idx,
+        cmp,
+        invert_for_then,
+        cond_reg,
+        cond_reg_live_at_join,
+        out_reg,
+        value,
+        live_unit_outs,
+        live_unit_outs_len,
+        arm_defs,
+        arm_defs_len,
+    })
 }
