@@ -51,9 +51,18 @@ impl Cache {
     }
 }
 
+// The plan may survive a native cache reset. Check ownership again on
+// every candidate hit, before touching any guest register or array view.
+#[inline]
+fn available(state: &InterpreterState, id: FunctionId) -> bool {
+    state
+        .active_baseline_jit()
+        .is_none_or(|cache| cache.declined_function(&state.module, id))
+}
+
 #[cold]
 pub(super) fn discover(state: &mut InterpreterState, id: FunctionId) {
-    if state.baseline_jit.is_some() || !transient::verified_entry(state, id) {
+    if !available(state, id) || !transient::verified_entry(state, id) {
         return;
     }
     let Cache {
@@ -91,7 +100,7 @@ pub(super) fn discover(state: &mut InterpreterState, id: FunctionId) {
 fn select(state: &InterpreterState, id: FunctionId, code: &[u8], pc: u32) -> Maybe<Shared<Plan>> {
     let plan = state.transient.portable.plans.get(&(id, pc))?;
     if !transient::verified_entry(state, id)
-        || state.baseline_jit.is_some()
+        || !available(state, id)
         || state.config.count_instructions
         || state.config.trace_enabled
         || env_flags::is_set(env_flags::Flag::TraceEqRuntime)

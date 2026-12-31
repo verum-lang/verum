@@ -1695,7 +1695,7 @@ fn dispatch_until_return_inner(
     let scalar_runs = trace_mask == 0
         && !crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref);
     let baseline_jit = scalar_runs
-        && state.baseline_jit.is_some()
+        && state.active_baseline_jit().is_some()
         && !state.config.count_instructions
         && state.cbgr_diagnostics.is_none()
         && !state.grad_recording
@@ -1887,7 +1887,6 @@ fn dispatch_until_return_inner(
                 #[cfg(feature = "portable_loops")]
                 if comparison
                     && scalar_runs
-                    && !baseline_jit
                     && state.transient.portable.may_enter(func_id, pc as u32)
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
                     && handlers::portable::run(state, func_id, cached_bc, pc as u32)

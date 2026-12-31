@@ -799,7 +799,15 @@ fn side_loop(op: CompareOp) -> [I; 19] {
 
 fn side_graph(code: &[I]) -> (Arc<VbcModule>, List<VerifiedOsrLoop>) {
     let (module, native) = verify_as(code, TypeId::BOOL);
-    assert!(native.is_empty());
+    // Native OSR can now reach the early return through a cold side exit.
+    // Only the dispatcher may execute the return and pop the frame.
+    for region in &native {
+        for op in &region.region.instructions {
+            if matches!(op.instr, I::Ret { .. } | I::RetV) {
+                assert!(op.deopt_to_tier0, "native return at {}", op.pc);
+            }
+        }
+    }
     let loops = crate::jit::verify::verify_portable_loop_regions(
         &module,
         FunctionId(0),
@@ -956,6 +964,86 @@ fn interior_return_requires_an_exact_scalar_wire_exit_and_closed_flow() {
         }
         assert!(Plan::lower(&m, forged).is_none());
     }
+}
+
+#[test]
+fn portable_takes_over_only_after_both_native_routes_decline() {
+    use super::super::{discover, run as enter_portable};
+    use crate::jit::JitCache;
+
+    // An unused borrowed text argument excludes whole-function JIT. Its
+    // slot is overwritten by the index initializer before loop entry.
+    // The unreachable jump after the terminal Ret targets the interior
+    // UnaryF. Native OSR rejects a second entry. The portable verifier
+    // can prove the gap unreachable and discard it first.
+    let mut code = List::from_iter(side_loop(CompareOp::Gt));
+    code.push(I::Jmp { offset: -15 });
+    let module = || {
+        let mut m = Arc::into_inner(verify_as(&code, TypeId::BOOL).0).unwrap();
+        let ty = TypeRef::reference(
+            TypeRef::Concrete(TypeId::TEXT),
+            Mutability::Immutable,
+            CbgrTier::Tier0,
+        );
+        let name = m.intern_string("label");
+        let f = &mut m.functions[0];
+        f.params.push(ParamDescriptor {
+            name,
+            type_ref: ty.clone(),
+            ..Default::default()
+        });
+        f.semantic_params.as_mut().unwrap().push(Some(ty));
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        Arc::new(m)
+    };
+    let m = module();
+    assert!(verify_osr_loop_regions(&m, FunctionId(0), &m.typed_facts).is_empty());
+    let regions = crate::jit::verify::verify_portable_loop_regions(
+        &m,
+        FunctionId(0),
+        &m.typed_facts,
+    );
+    assert_eq!(regions.len(), 1);
+    let (mut s, p, _) = frame(m.clone(), &regions[0], 1);
+    s.set_reg(SUM, Value::from_f64(-1.0));
+    s.transient.admit(&m, 1);
+    assert!(!s.transient.enter(0, &m));
+    s.config.count_instructions = false;
+    s.config.max_instructions = 7;
+    s.global_instruction_count = 1;
+
+    let id = p.function;
+    let pc = p.entry_pc;
+    let mut cache = JitCache::new(&m, 1);
+    assert!(!cache.declined_function(&m, id));
+    assert!(cache.get_or_compile(&m, id).is_none());
+    assert!(!cache.declined_function(&m, id));
+    assert!(cache.may_have_osr_at(&m, id, pc));
+    assert!(cache.get_or_compile_osr_loop(&m, id, pc).is_none());
+    assert!(cache.declined_function(&m, id));
+    assert!(!cache.declined_function(&m, FunctionId(1)));
+    let other = module();
+    assert!(!cache.declined_function(&other, id));
+
+    s.config.jit_policy = crate::jit::JitPolicy::AllowNative;
+    s.baseline_jit = Some(Box::new(cache));
+    discover(&mut s, id);
+    let declined = s.baseline_jit.replace(Box::new(JitCache::new(&m, 1)));
+    assert!(!enter_portable(&mut s, id, &m.bytecode, pc));
+    assert_eq!((s.pc(), s.global_instruction_count), (pc, 1));
+    // Same function, PC and bytes, both routes rejected, different Arc.
+    // Check the actual warmed entry, not only the cache predicate.
+    let mut foreign = JitCache::new(&other, 1);
+    assert!(foreign.get_or_compile(&other, id).is_none());
+    assert!(foreign.get_or_compile_osr_loop(&other, id, pc).is_none());
+    assert!(foreign.declined_function(&other, id));
+    s.baseline_jit = Some(Box::new(foreign));
+    assert!(!enter_portable(&mut s, id, &m.bytecode, pc));
+    assert_eq!((s.pc(), s.global_instruction_count), (pc, 1));
+    s.baseline_jit = declined;
+    assert!(enter_portable(&mut s, id, &m.bytecode, pc));
+    assert_eq!((s.pc(), s.global_instruction_count), (p.resume[7], 7));
+    s.transient.leave(false);
 }
 
 #[test]

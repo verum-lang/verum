@@ -5,6 +5,7 @@
 use super::{
     Body, FunctionId, I, Maybe, Reg, TypeRef, VbcModule, decode_instruction, private_slots,
     receiver_cleanup,
+    record_readers::{ReaderGuard, RecordReaders, positional_target},
 };
 use crate::interpreter::{InterpreterState, dispatch_table::handlers::direct_calls};
 pub(super) mod borrowed;
@@ -14,8 +15,31 @@ pub(in crate::interpreter) use returns::ReturnPlan;
 pub(in crate::interpreter) struct ListPlan {
     pub(in crate::interpreter) binding: Reg,
     length: u64,
-    calls: [u16; 16],
+    calls: ReaderGuard,
     borrowed: Maybe<Box<borrowed::Reader>>,
+}
+
+// An OSR loop can execute a nested Call without ever visiting its table
+// handler. Use the same positional ABI proof as a record reader. Unresolved
+// routes still require an observed selection at the exact operand PC.
+fn private_calls(module: &VbcModule, function: FunctionId, body: &Body<'_>) -> Maybe<ReaderGuard> {
+    let mut checks = RecordReaders::default();
+    checks.require_verified(function);
+    for pc in borrowed::calls::<16>(body, false)?
+        .into_iter()
+        .take_while(|pc| *pc != 0)
+    {
+        let mut at = usize::from(pc) - 1;
+        let I::Call { func_id, args, .. } = decode_instruction(body.wire, &mut at).ok()? else {
+            return None;
+        };
+        if let Some(id) = positional_target(module, func_id, args.count) {
+            checks.require_verified(id);
+        } else {
+            checks.require_observed(function, pc)?;
+        }
+    }
+    checks.finish()
 }
 
 impl ListPlan {
@@ -34,11 +58,7 @@ impl ListPlan {
                 .borrowed
                 .as_ref()
                 .is_none_or(|reader| reader.permitted(state, caller))
-            && self
-                .calls
-                .into_iter()
-                .take_while(|pc| *pc != 0)
-                .all(|pc| direct_calls::Sites::reads_only_arguments(state, caller, pc))
+            && self.calls.permitted(state)
     }
 
     pub(in crate::interpreter) fn prove(
@@ -50,31 +70,20 @@ impl ListPlan {
         let f = module.get_function(function)?;
         let body = Body::read(module, f)?;
         let start = body.index(after_push as usize)?;
-        Self::frame_local(module, &body, root, start, after_push)
+        Self::frame_local(module, function, &body, root, start, after_push)
             .or_else(|| borrowed::prove(module, &body, root, after_push))
     }
 
     fn frame_local(
         module: &VbcModule,
+        function: FunctionId,
         body: &Body<'_>,
         root: Reg,
         start: usize,
         after_push: u32,
     ) -> Maybe<Self> {
         let mut alias = None;
-        let mut calls = [0u16; 16];
-        let mut count = 0;
-        // Require exact dispatch operands even in earlier lifetimes. A
-        // runtime intercept can otherwise take addresses implicitly.
-        for step in &body.steps {
-            if step.args.is_some() && step.exact_call.is_none() {
-                if step.receiver.is_some() {
-                    return None;
-                }
-                *calls.get_mut(count)? = (step.pc + 1).try_into().ok()?;
-                count += 1;
-            }
-        }
+        let calls = private_calls(module, function, body)?;
         body.walk_edges(start, false, None, |step| {
             if step.reads_explicitly(root) {
                 let mut pc = step.pc;

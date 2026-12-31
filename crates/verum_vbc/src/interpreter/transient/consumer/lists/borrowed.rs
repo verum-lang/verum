@@ -10,27 +10,21 @@ use crate::types::{CbgrTier, Mutability};
 pub(super) struct Reader {
     pub(super) argument: Reg,
     pub(super) after_cleanup: Maybe<u32>,
-    callee: FunctionId,
     caller_sites: [u16; 48],
-    callee_sites: [u16; 16],
 }
 
 impl Reader {
     pub(super) fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
-        let plain = |id, sites: &[u16]| {
-            sites
-                .iter()
-                .copied()
-                .take_while(|pc| *pc != 0)
-                .all(|pc| direct_calls::Sites::reads_only_arguments(state, id, pc))
-        };
-        crate::interpreter::transient::verified_entry(state, self.callee)
-            && plain(caller, &self.caller_sites)
-            && plain(self.callee, &self.callee_sites)
+        // The outer handoff itself must still have been observed.
+        self.caller_sites
+            .iter()
+            .copied()
+            .take_while(|pc| *pc != 0)
+            .all(|pc| direct_calls::Sites::reads_only_arguments(state, caller, pc))
     }
 }
 
-// Every direct site must have selected a normal frame. Bound methods must
+// Collect every direct site, including cold paths. Bound methods must
 // always resolve to an exact frame. Only the allocating frame has a live
 // dispatch guard for the remaining zero-argument calls.
 pub(in crate::interpreter::transient::consumer) fn calls<const N: usize>(body: &Body<'_>, guarded: bool) -> Maybe<[u16; N]> {
@@ -194,13 +188,11 @@ pub(super) fn prove(
     used.then_some(ListPlan {
         binding,
         length,
-        calls: [0; 16],
+        calls: super::private_calls(module, callee, &reader)?,
         borrowed: Some(Box::new(Reader {
             argument,
             after_cleanup: body.terminal_cleanup(root),
-            callee,
             caller_sites: calls(body, true)?,
-            callee_sites: calls(&reader, false)?,
         })),
     })
 }

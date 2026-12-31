@@ -13,16 +13,20 @@ const BODY: u64 = 2 * 24 + 2;
 const TOTAL: u64 = SETUP + BODY + 1;
 
 fn machine() -> (Interpreter, u32) {
+    machine_with(JitPolicy::Disabled)
+}
+
+fn machine_with(jit_policy: JitPolicy) -> (Interpreter, u32) {
     let (module, region) = nested(0);
     let vm = InterpreterImage::from_linked(module.into())
         .unwrap()
         .instantiate(InterpreterConfig {
-            jit_policy: JitPolicy::Disabled,
+            jit_policy,
             max_instructions: TOTAL,
             ..InterpreterConfig::default()
         })
         .unwrap();
-    assert!(vm.state.baseline_jit.is_none());
+    assert_eq!(vm.state.baseline_jit.is_some(), jit_policy == JitPolicy::AllowNative);
     (vm, region.entry_pc)
 }
 
@@ -168,4 +172,85 @@ fn one_dispatch_accounts_for_the_executed_suffix_and_final_publication() {
     ] {
         assert_eq!(count(reason), 2, "{reason}");
     }
+}
+
+#[test]
+fn portable_waits_for_osr_and_a_skipped_segment_keeps_the_charge() {
+    use crate::{
+        instruction::Reg,
+        interpreter::InterpreterState,
+        jit::{LiveFrameExits, LiveJitStep, try_execute_live_osr_loop},
+    };
+
+    // The list prologue rejects whole-function JIT. Stop on the first
+    // charged CmpI, before an OSR attempt or any discovery backedge.
+    let (mut vm, header) = machine_with(JitPolicy::AllowNative);
+    vm.state.config.max_instructions = SETUP;
+    assert!(matches!(
+        vm.execute_function(ID),
+        Err(InterpreterError::InstructionLimitExceeded { count, limit })
+            if count == SETUP + 1 && limit == SETUP
+    ));
+    let s = &mut vm.state;
+    let m = s.module.clone();
+    assert!(!s.transient.enter(0, &m));
+    assert!(s.baseline_jit_may_osr(ID, header));
+    super::discover(s, ID);
+    assert!(!s.transient.portable.plans.contains_key(&(ID, header)));
+
+    // Recreate a warm portable plan surviving replacement of the native
+    // cache. The real metered entry decision must still take precedence.
+    let pending = s.baseline_jit.take().unwrap();
+    super::discover(s, ID);
+    let next = s.transient.portable.plans.get(&(ID, header)).unwrap().resume[1];
+    s.baseline_jit = Some(pending);
+    let paid = SETUP + 1;
+    s.config.max_instructions = paid;
+    let snapshot = |s: &InterpreterState| {
+        [Reg(0), Reg(1), Reg(2), Reg(3)].map(|r| {
+            let slot = s.reg_base() + u32::from(r.0);
+            (s.get_reg(r).to_bits(), s.registers.get_generation_epoch(slot))
+        })
+    };
+    let before = snapshot(s);
+    assert!(!run(s, ID, &m.bytecode, header));
+    // No full native segment fits a single paid step. Skipped does not
+    // turn an emitted loop into a rejected one.
+    assert!(matches!(
+        try_execute_live_osr_loop(s, ID, header, paid, None).unwrap(),
+        LiveJitStep::Skipped
+    ));
+    let cache = s.baseline_jit().unwrap();
+    let emitted = cache.arena_code_bytes() != 0;
+    if !crate::jit::host_supports_native_jit() {
+        assert!(!emitted);
+    }
+    assert_eq!(cache.live_frame_exits(), LiveFrameExits::default());
+    assert_eq!(cache.may_have_osr_at(&m, ID, header), emitted);
+    assert!(!cache.may_have_osr_at(&m, ID, header + 1));
+    assert_eq!(cache.declined_function(&m, ID), !emitted);
+    if emitted {
+        assert!(!run(s, ID, &m.bytecode, header));
+        s.baseline_jit = None;
+    }
+    assert_eq!(snapshot(s), before);
+    assert_eq!((s.pc(), s.global_instruction_count), (header, paid));
+    assert!(run(s, ID, &m.bytecode, header));
+    assert_eq!((s.pc(), s.global_instruction_count), (next, paid));
+    s.transient.leave(false);
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn portable_suffix_runs_in_dispatch_even_with_an_unsupported_native_cache() {
+    if crate::jit::host_supports_native_jit() {
+        return;
+    }
+    let (mut vm, header) = machine_with(JitPolicy::AllowNative);
+    assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+    assert_eq!(vm.state.global_instruction_count, TOTAL);
+    let cache = vm.state.baseline_jit().unwrap();
+    assert!(cache.declined_function(&vm.state.module, ID));
+    assert_eq!(cache.arena_mapped_bytes(), 0);
+    assert_eq!(steps(&vm, header), 24 + 2);
 }

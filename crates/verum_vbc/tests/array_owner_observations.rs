@@ -2256,6 +2256,7 @@ enum BorrowUse {
     FormattingAfterScope,
     IncomingSlot,
     NestedArray,
+    ColdHelper { intercepted: bool },
     CalleeAlias,
     CallerAlias,
     Handler,
@@ -2543,7 +2544,7 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
             idx: Reg(7),
         },
     ]);
-    if usage == BorrowUse::NestedArray {
+    if matches!(usage, BorrowUse::NestedArray | BorrowUse::ColdHelper { .. }) {
         let mut nested = private_array([]);
         // The repeat bound must not overwrite the borrowed parameter.
         nested[0] = I::LoadI {
@@ -2559,6 +2560,17 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
         nested.pop();
         read.extend(nested);
     }
+    if let BorrowUse::ColdHelper { .. } = usage {
+        // No handler can populate this call site, even after repeated runs.
+        read.extend([
+            I::Jmp { offset: 2 },
+            I::Call {
+                dst: Reg(7),
+                func_id: 2,
+                args: RegRange::new(Reg(8), 1),
+            },
+        ]);
+    }
     if usage == BorrowUse::CalleeAlias {
         read.push(I::Mov {
             dst: Reg(7),
@@ -2570,6 +2582,27 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
     encode_instructions_with_fixup(&read, &mut module.bytecode);
     reader.bytecode_length = module.bytecode.len() as u32 - reader.bytecode_offset;
     module.add_function(reader);
+    if let BorrowUse::ColdHelper { intercepted } = usage {
+        let name = if intercepted {
+            "foreign.Char.make_ascii_uppercase"
+        } else {
+            "identity"
+        };
+        let mut helper = FunctionDescriptor::new(module.intern_string(name));
+        helper.id = FunctionId(2);
+        helper.register_count = 1;
+        helper.params.push(ParamDescriptor {
+            name: module.intern_string("value"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        helper.return_type = TypeRef::Concrete(TypeId::INT);
+        helper.bytecode_offset = module.bytecode.len() as u32;
+        helper.bytecode_length =
+            encode_instructions_with_fixup(&[I::Ret { value: Reg(0) }], &mut module.bytecode)
+                as u32;
+        module.add_function(helper);
+    }
     if usage == BorrowUse::FinalDrop {
         declare_drop(&mut module, true);
         if prior.is_some() {
@@ -2689,6 +2722,29 @@ fn a_read_only_call_allows_retirement_at_the_next_constructor_and_exit() {
                 if index != 0 && !cold {
                     assert_eq!(heap.allocated(), live);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cold_nested_call_needs_an_exact_route_for_both_arrays() {
+    for intercepted in [false, true] {
+        for mut vm in borrowed_loop(BorrowUse::ColdHelper { intercepted })
+            .into_iter()
+            .skip(1)
+        {
+            for cold in [true, false, false] {
+                let before = vm.state.heap.object_count();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+                // Three outer and three inner pairs. The first outer loan
+                // still lacks an observed handoff until the reader is called.
+                let kept = if intercepted {
+                    12
+                } else {
+                    2 * usize::from(cold)
+                };
+                assert_eq!(vm.state.heap.object_count(), before + kept);
             }
         }
     }

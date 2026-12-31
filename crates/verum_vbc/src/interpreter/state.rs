@@ -554,7 +554,8 @@ pub struct InterpreterState {
     /// Cold side-slot for the 1-byte `DispatchStatus` return channel (T6604).
     pub(super) dispatch_return: super::dispatch_table::return_channel::DispatchReturnSlot,
 
-    /// Opt-in Verum-owned baseline JIT code cache (`None` when `JitPolicy::Disabled`, T6607).
+    /// Cache created only on opt-in at image admission. Later revocation
+    /// retains observations but denies all native execution and compilation.
     pub(crate) baseline_jit: Option<Box<crate::jit::JitCache>>,
 
     /// Declaration-only parameter layouts for the active linked image.
@@ -4344,10 +4345,19 @@ impl InterpreterState {
         &self.module
     }
 
-    /// Returns the opt-in Verum-owned baseline JIT cache when enabled (T6607).
+    /// Return any admitted native cache, including prior observations
+    /// retained while permission is disabled.
     #[inline]
     pub fn baseline_jit(&self) -> Option<&crate::jit::JitCache> {
         self.baseline_jit.as_deref()
+    }
+
+    /// An admitted image may be reused with narrower permission. Enabling
+    /// an unadmitted image cannot manufacture a verified function prefix.
+    #[inline]
+    pub(in crate::interpreter) fn active_baseline_jit(&self) -> Option<&crate::jit::JitCache> {
+        let cache = self.baseline_jit.as_deref()?;
+        (self.config.jit_policy == crate::jit::JitPolicy::AllowNative).then_some(cache)
     }
 
     /// Cheap O(1) check before entering mid-function baseline JIT loop OSR.
@@ -4357,8 +4367,7 @@ impl InterpreterState {
         func_id: FunctionId,
         pc: u32,
     ) -> bool {
-        self.baseline_jit
-            .as_deref()
+        self.active_baseline_jit()
             .is_some_and(|cache| cache.may_have_osr_at(&self.module, func_id, pc))
     }
 

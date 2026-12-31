@@ -3155,7 +3155,11 @@ fn verify_loop_regions(
                 _ => false,
             };
             if !valid {
-                if rel == 0 {
+                // Only native OSR implements arbitrary cold side exits. The
+                // portable graph requires closed control flow and may hand
+                // off an interior return only after the whole-function
+                // check above ruled out alternate entries into its gap.
+                if rel == 0 || allow_returns {
                     continue 'interval;
                 }
                 loop_deopt[rel] = true;

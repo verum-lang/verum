@@ -647,7 +647,7 @@ fn try_direct_native_call(
 ) -> InterpreterResult<bool> {
     use crate::interpreter::env_flags::{self, Flag};
 
-    if state.baseline_jit.is_none()
+    if state.active_baseline_jit().is_none()
         || state.task_may_suspend
         || state.config.max_instructions != 0
         || state.config.timeout_ms != 0

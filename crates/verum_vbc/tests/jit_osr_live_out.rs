@@ -392,3 +392,82 @@ fn an_indirect_live_out_survives_the_native_exit() {
         }
     }
 }
+
+#[test]
+fn metering_rebuilds_distinct_osr_groups_after_deopt_and_policy_changes() {
+    if !verum_vbc::jit::host_supports_native_jit() {
+        return;
+    }
+    let mut m = module(Update::Increment);
+    // Prefix the second function with one extra increment. Its loop has
+    // the same relative branches but a different entry PC and result.
+    let mut f = m.functions[0].clone();
+    f.id = FunctionId(1);
+    f.name = m.intern_string("other_loop");
+    f.bytecode_offset = m.bytecode.len() as u32;
+    verum_vbc::bytecode::encode_instruction(
+        &I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: OUTPUT,
+            src: OUTPUT,
+        },
+        &mut m.bytecode,
+    );
+    m.bytecode.extend_from_within(..f.bytecode_offset as usize);
+    f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+    let other = m.add_function(f);
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let ids = [ENTRY, other];
+    let heads = ids.map(|id| verify_osr_loop_regions(&m, id, &m.typed_facts)[0].entry_pc);
+    assert_ne!(heads[0], heads[1]);
+
+    let mut vm = machine_for(m, JitPolicy::AllowNative);
+    let exits = |vm: &Interpreter| vm.state.baseline_jit().unwrap().live_frame_exits();
+    let run = |vm: &mut Interpreter, i: usize| {
+        let args = [8, 73, 0].map(Value::from_i64);
+        let result = vm.execute_function_with_args(ids[i], &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(81 + i as i64));
+    };
+    // A stale group index could alias the other function after an arena
+    // replacement. Check both PCs for each slot before repopulating it.
+    let check = |vm: &Interpreter, live: [bool; 2]| {
+        let cache = vm.state.baseline_jit().unwrap();
+        for (i, id) in ids.into_iter().enumerate() {
+            for (j, pc) in heads.into_iter().enumerate() {
+                assert_eq!(
+                    cache.may_have_osr_at(&vm.state.module, id, pc),
+                    live[i] && i == j
+                );
+            }
+        }
+    };
+    for (metered, order) in [(false, [0, 1]), (true, [1, 0]), (false, [0, 1])] {
+        let mut live = [false; 2];
+        for i in order {
+            let before = exits(&vm);
+            // Exact budget forces at least one native backedge fuel exit
+            // before Tier 0 completes the final comparison and return.
+            let end = vm.state.global_instruction_count + 2 + i as u64 + 8 * 5 + 2;
+            vm.state.config.max_instructions = if metered { end } else { 0 };
+            run(&mut vm, i);
+            if metered {
+                assert_eq!(vm.state.global_instruction_count, end);
+                assert!(exits(&vm).deoptimized > before.deoptimized);
+            } else {
+                assert_eq!(exits(&vm).returned, before.returned + 1);
+            }
+            live[i] = true;
+            check(&vm, live);
+        }
+        if metered {
+            let before = exits(&vm);
+            vm.state.config.jit_policy = JitPolicy::Disabled;
+            vm.state.config.max_instructions = 0;
+            run(&mut vm, 0);
+            assert_eq!(exits(&vm), before);
+            check(&vm, live);
+            vm.state.config.jit_policy = JitPolicy::AllowNative;
+        }
+    }
+}
