@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -115,6 +116,24 @@ def make_valid_bundle() -> dict:
 
 
 class QualifyVbcPerformanceTests(unittest.TestCase):
+    def test_jit_snapshot_does_not_turn_permission_into_a_native_return(self) -> None:
+        snapshot = dict(policy="AllowNative", status="code_no_exit", run_ok=True, cache=True,
+                        returned=0, deoptimized=0, code_bytes=128, typed_facts=2,
+                        cache_verified_functions=3)
+        line = b"  Baseline JIT " + json.dumps(snapshot).encode() + b"\n"
+        row = dict(ok=True)
+        qual.record_jit_report(row, b"  Run route Interpreter\n" + line, "allow-native")
+        self.assertTrue(row["ok"])
+        self.assertEqual(row["observed_jit"], snapshot)
+        for change in [dict(status="returned"), dict(returned=True), dict(code_bytes=-1),
+                       dict(cache=False), dict(run_ok=False), dict(typed_facts=0)]:
+            self.assertFalse(qual.valid_jit_report(snapshot | change, "allow-native"))
+        for blob, policy in [(line + line, "allow-native"), (line, "disabled"),
+                             (b"Baseline JIT {", "allow-native")]:
+            row = dict(ok=True)
+            qual.record_jit_report(row, blob, policy)
+            self.assertFalse(row["ok"])
+
     def test_baseline_policy_does_not_leak_across_processes(self) -> None:
         with patch.dict("os.environ", {"VERUM_BASELINE_JIT": "1"}):
             for host, policy, expected in [
@@ -159,6 +178,19 @@ class QualifyVbcPerformanceTests(unittest.TestCase):
                 records.insert(-1, dict(kind="edit", case=case, runtime=label,
                                         changed_files={"sensor.vr": "edited"}))
         self.assertEqual(qual.verify_bundle(bundle), [])
+        observed = copy.deepcopy(bundle)
+        samples = [row for row in observed["records"] if row["kind"] == "sample"]
+        for sample in samples:
+            active = sample["runtime"] == "native-permitted"
+            sample["observed_jit"] = dict(
+                policy="AllowNative" if active else "Disabled",
+                status="returned" if active else "disabled", run_ok=True, cache=active,
+                returned=int(active), deoptimized=0, code_bytes=128 if active else 0,
+                typed_facts=1, cache_verified_functions=int(active),
+            )
+        self.assertEqual(qual.verify_bundle(observed), [])
+        samples[0].pop("observed_jit")
+        self.assertTrue(qual.verify_bundle(observed))
         for kind, key, value in [
             ("runtime", "executable", "/fake/other"),
             ("runtime", "requested_jit", "allow-native"),

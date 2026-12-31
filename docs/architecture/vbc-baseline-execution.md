@@ -15,14 +15,20 @@ records the verified function range before dispatch adds wrappers.
   [`portable_loops` executor](../../crates/verum_vbc/src/interpreter/dispatch_table/portable/mod.rs)
   interprets verified multi-block loops without allocating executable
   memory. A new backedge site can request discovery when the ordinary
-  loop plan is missing or skips an arm. An installed baseline JIT cache
-  excludes this path even if native compilation fails.
+  loop plan is missing or skips an arm. With a native cache, the portable
+  executor waits until native verification or publication has declined
+  both the function and its loops. A guard failure, a retry at a shallower
+  call depth or a temporary lack of fuel leaves native priority intact.
 * The [baseline JIT](../../crates/verum_vbc/src/jit/mod.rs) is off by
   default. Set `VERUM_BASELINE_JIT=1` before launch or select
-  `JitPolicy::AllowNative` in `InterpreterConfig`. Instantiation also
+  `JitPolicy::AllowNative` in `InterpreterConfig`. A value in
+  [`CompilerOptions::baseline_jit_policy`](../../crates/verum_compiler/src/options.rs)
+  overrides the process default for that session, including explicit
+  denial. Instruction-counted tests default to disabled. Instantiation also
   requires a nonempty verified range and typed facts to install the
   cache. The [allocator](../../crates/verum_vbc/src/jit/exec_mem.rs)
-  supports AArch64 hosts on macOS and Linux subject to host permissions.
+  must be able to publish executable pages on the
+  [host backend](../../crates/verum_vbc/src/jit/backend.rs).
 * [Dispatch](../../crates/verum_vbc/src/interpreter/dispatch_table/mod.rs)
   can try native code at PC zero after validating the frame. An unmetered
   [direct call](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/calls.rs)
@@ -39,8 +45,16 @@ The feature serves [tensor kernels](../../crates/verum_vbc/src/interpreter/kerne
 independently of the baseline policy. The compiler’s [LLVM JIT](../../crates/verum_compiler/src/pipeline/tier_constructors.rs)
 and [MLIR JIT](../../crates/verum_compiler/src/pipeline/mlir.rs) run program
 entry points separately. Project Tier 1 builds and runs an AOT binary.
-The [REPL](../../crates/verum_compiler/src/repl.rs) calls `Interpreter::new`
-directly, bypassing image-based JIT cache installation.
+The [REPL](../../crates/verum_compiler/src/repl.rs) admits each cell through
+the same checked image and session policy. Cancellation applies before and
+after constructors, as well as during dispatch. Native entries belong to
+that cell's immutable image.
+
+The cache has one decision slot per verified function. Only published
+loop groups occupy the separate dense list. A change of metering mode
+clears the decisions and groups before releasing their executable arena.
+Revoking native permission on a live VM stops native entry and retains
+the previous counters for inspection.
 
 ### Measuring native execution
 
@@ -60,7 +74,17 @@ python3 -B scripts/ci/qualify_vbc_performance.py verify "$WORK/paired.json"
 The paired ratio divides the Tier 0 duration by the duration with
 native compilation permitted. A ratio above one indicates a shorter
 run with permission enabled. The process comparison records the
-requested policy. It cannot establish which functions ran natively.
+requested policy. A CLI with the timings observer also emits a single
+`Baseline JIT` JSON line on stderr after VM execution. The driver records
+it as `observed_jit`. If any sample includes this observation, the paired
+panel requires consistent observations for every sample. A panel from an
+older binary without observations measures the policy only.
+
+Embedders can opt into the same snapshot via
+[`Session::set_jit_reporting`](../../crates/verum_compiler/src/session.rs)
+and consume it once using `take_jit_report`. An execution error after
+entry gives `run_ok=false`. A failure before admission clears any old
+report. A snapshot covers the invocation, including constructors.
 
 Cache presence and code bytes show preparation only. In a live VM,
 use `state.baseline_jit()` to read `JitCache::live_frame_exits()` before

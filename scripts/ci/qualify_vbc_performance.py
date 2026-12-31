@@ -434,6 +434,49 @@ def validate_sample(
 JIT_PAIR = {"tier0": "disabled", "native-permitted": "allow-native"}
 
 
+def valid_jit_report(report: object, policy: str) -> bool:
+    """Check the VM's evidence independently of elapsed time and requested mode."""
+    if not isinstance(report, dict) or report.get("run_ok") is not True:
+        return False
+    if policy not in JIT_PAIR.values() or type(report.get("cache")) is not bool:
+        return False
+    counters = ("returned", "deoptimized", "code_bytes", "typed_facts", "cache_verified_functions")
+    if any(type(report.get(k)) is not int or not 0 <= report[k] < 2**64 for k in counters):
+        return False
+    enabled = policy == "allow-native"
+    if report.get("policy") != ("AllowNative" if enabled else "Disabled"):
+        return False
+    if report["cache"]:
+        if not enabled or not report["typed_facts"] or not report["cache_verified_functions"]:
+            return False
+        if report["returned"]:
+            expected = "returned"
+        elif report["deoptimized"]:
+            expected = "deoptimized_only"
+        else:
+            expected = "code_no_exit" if report["code_bytes"] else "cache_no_exit"
+    else:
+        if any(report[k] for k in ("returned", "deoptimized", "code_bytes", "cache_verified_functions")):
+            return False
+        expected = "no_cache" if enabled else "disabled"
+    return report.get("status") == expected
+
+
+def record_jit_report(row: dict, err: bytes, policy: str) -> None:
+    prefix = b"Baseline JIT "
+    lines = [s.strip()[len(prefix):] for s in err.splitlines() if s.strip().startswith(prefix)]
+    if not lines:
+        return  # Older matched binaries have no observer.
+    try:
+        report = json.loads(lines[0]) if len(lines) == 1 else None
+    except (ValueError, RecursionError):
+        report = None
+    if not valid_jit_report(report, policy):
+        row.update(ok=False, jit_error="invalid, duplicate or inconsistent VM snapshot")
+    else:
+        row["observed_jit"] = report
+
+
 def process_environment(home: Path, *, host: str, policy: str | None) -> dict:
     env = projects.environment(home, host=host)
     env.pop("VERUM_BASELINE_JIT", None)
@@ -586,6 +629,8 @@ def run_process_qualification(
                             interrupted[label] = step_idx
                         else:
                             validate_sample(st, phase, row, out, err, strict_uhm_sha=bool(policies))
+                            if policies:
+                                record_jit_report(row, err, policies[label])
                             if not row["ok"] and phase in ("clean", "edit"):
                                 interrupted[label] = step_idx
                     if policies:
@@ -842,6 +887,9 @@ def verify_bundle(
                 errors.append(f"unexpected source edit for {case}")
     samples = [r for r in records if r.get("kind") == "sample"]
     by_case_rt: dict[tuple[str, str], list[dict]] = {}
+    observed = any("observed_jit" in s for s in samples)
+    if observed and not jit_pair:
+        errors.append("unexpected JIT observations outside verum-jit mode")
     for s in samples:
         if s.get("unit") != manifest_unit:
             errors.append(
@@ -850,6 +898,8 @@ def verify_bundle(
             )
         label = s.get("runtime")
         if jit_pair:
+            if observed and not valid_jit_report(s.get("observed_jit"), JIT_PAIR.get(label, "")):
+                errors.append(f"missing or inconsistent JIT observation for {label!r}")
             if s.get("requested_jit") != JIT_PAIR.get(label) or s.get("engine_kind") != "verum":
                 errors.append(f"JIT policy mismatch for {label!r}")
             if s.get("case") == "uhm-m1" and s.get("stdout_sha256") != UHM_EXPECTED_STDOUT_SHA256:
