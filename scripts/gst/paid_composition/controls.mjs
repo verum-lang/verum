@@ -9,7 +9,9 @@ import {join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const [attempts, exposure, vectors, lib] = process.argv.slice(2);
-assert.equal(process.argv.length, 6, 'node controls.mjs ATTEMPTS EXPOSURE VECTORS BLAKE3_JS');
+const detailed = process.argv[6] === '--details';
+assert.equal(process.argv.length, detailed ? 7 : 6,
+             'node controls.mjs ATTEMPTS EXPOSURE VECTORS BLAKE3_JS [--details]');
 const adapter = fileURLToPath(new URL('./compose.py', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 assert.equal(sha(readFileSync(lib)), 'bc25a8f6c50acabf3781c44ec55cb364b00f6f3f4349d841813a1057a8af2f20');
@@ -28,6 +30,20 @@ assert.deepEqual(approve(read('JX')), fixed.redelivery);
 const folder = mkdtempSync(join(tmpdir(), 'paid-serial-'));
 const save = (name, bytes) => writeFileSync(join(folder, name + '.json'), bytes);
 const calls = [];
+const replays = detailed ? [] : undefined;
+
+// Keep the original call ledger intact. Only project observed worker fields.
+function detail(name, result) {
+  const {approval_sha256: approval, stage, outcome, reason, attempts: a, redelivery: x} = result;
+  const summary = part => part == null ? null : {
+    outcome: part.outcome, reason: part.reason ?? null,
+  };
+  return {
+    name, approval, stage, outcome, reason: reason ?? null,
+    attempts: summary(a),
+    redelivery: x == null ? null : {...summary(x), event: x.event ?? null},
+  };
+}
 
 function run(name, mode, approval, reason, source = 'matched', attempt = 'matched') {
   const early = reason && !['component_unknown', 'source_order'].includes(reason);
@@ -61,6 +77,7 @@ function run(name, mode, approval, reason, source = 'matched', attempt = 'matche
   if (reason) assert.ok(!('projected' in result), name);
   else if (mode === 'replay') assert.equal(result.projected, 2, name);
   calls.push({name, mode, approval, result: reason ?? result.outcome});
+  if (detailed && mode === 'replay') replays.push(detail(name, result));
   return result;
 }
 
@@ -162,7 +179,12 @@ try {
   }
   assert.deepEqual(westOpen.attempts, eastOpen.attempts);
   assert.notEqual(west.redelivery.journal_blake3, east.redelivery.journal_blake3);
-  console.log(JSON.stringify({count: calls.length, calls}));
+  if (detailed) {
+    const replayCalls = calls.filter(call => call.mode === 'replay');
+    assert.deepEqual(replays.map(r => [r.name, r.approval, r.reason ?? r.outcome]),
+                     replayCalls.map(r => [r.name, r.approval, r.result]));
+  }
+  console.log(JSON.stringify({count: calls.length, calls, replays}));
 } finally {
   rmSync(folder, {recursive: true});
 }
