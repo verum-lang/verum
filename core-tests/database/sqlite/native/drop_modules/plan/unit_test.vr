@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/drop_modules/plan/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, drop_modules, plan
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.drop_modules.keep_list.{recommended_safe_keep};
+mount core.database.sqlite.native.drop_modules.plan.{
+    build_plan, drop_count, keep_count,
+};
+
+@test
+fn test_drop_modules_plan_partitions_keep_and_drop() {
+    let keep = recommended_safe_keep();
+
+    let mut reg: List<Text> = List.new();
+    reg.push("fts5".clone());
+    reg.push("rtree".clone());
+    reg.push("custom_vtab".clone());
+    reg.push("debug_vtab".clone());
+    reg.push("json1".clone());
+
+    let plan = build_plan(&reg, &keep);
+    assert_eq(keep_count(&plan), 3);
+    assert_eq(drop_count(&plan), 2);
+}

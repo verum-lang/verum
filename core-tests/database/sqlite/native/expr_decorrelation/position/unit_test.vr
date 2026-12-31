@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/expr_decorrelation/position/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_decorrelation, position
+
+mount core.database.sqlite.native.expr_decorrelation.position.{
+    SubqueryPosition, SpWhereIn, SpWhereExists, SpWhereNotExists,
+    SpSelectScalar, SpFromTable,
+    position_name, is_semijoin_shape, is_anti_semijoin_shape,
+    requires_at_most_one_row, is_already_uncorrelated,
+};
+
+@test
+fn test_expr_decorrelation_subquery_positions() {
+    assert_eq(position_name(&SpWhereIn), "where_in");
+    assert_eq(position_name(&SpWhereExists), "where_exists");
+    assert_eq(position_name(&SpWhereNotExists), "where_not_exists");
+    assert_eq(position_name(&SpSelectScalar), "select_scalar");
+    assert_eq(position_name(&SpFromTable), "from_table");
+
+    assert(is_semijoin_shape(&SpWhereIn));
+    assert(is_semijoin_shape(&SpWhereExists));
+    assert(!is_semijoin_shape(&SpWhereNotExists));
+
+    assert(is_anti_semijoin_shape(&SpWhereNotExists));
+    assert(!is_anti_semijoin_shape(&SpWhereExists));
+
+    assert(requires_at_most_one_row(&SpSelectScalar));
+    assert(!requires_at_most_one_row(&SpWhereIn));
+
+    assert(is_already_uncorrelated(&SpFromTable));
+    assert(!is_already_uncorrelated(&SpSelectScalar));
+}

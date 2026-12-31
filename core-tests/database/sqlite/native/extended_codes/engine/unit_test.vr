@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/extended_codes/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, extended_codes, engine
+
+mount core.database.sqlite.native.extended_codes.state.{
+    new_state, is_enabled,
+};
+mount core.database.sqlite.native.extended_codes.engine.{
+    sqlite3_extended_result_codes, project_code,
+};
+
+@test
+fn test_extended_codes_engine_primary_and_extended_projection() {
+    let mut s = new_state();
+    // SQLITE_CONSTRAINT_UNIQUE = (8 << 8) | 19 = 2067
+    let ext_unique = 2067;
+
+    // Disabled by default: masks down to primary SQLITE_CONSTRAINT (19)
+    assert_eq(project_code(&s, ext_unique), 19);
+    assert_eq(project_code(&s, 0), 0);
+
+    // Enable extended result codes
+    assert_eq(sqlite3_extended_result_codes(&mut s, 1), 0);
+    assert(is_enabled(&s));
+    assert_eq(project_code(&s, ext_unique), 2067);
+
+    // Disable again
+    assert_eq(sqlite3_extended_result_codes(&mut s, 0), 0);
+    assert(!is_enabled(&s));
+    assert_eq(project_code(&s, ext_unique), 19);
+}

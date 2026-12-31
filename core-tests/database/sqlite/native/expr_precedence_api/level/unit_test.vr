@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/expr_precedence_api/level/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_precedence_api, level
+
+mount core.database.sqlite.native.expr_precedence_api.op.{
+    EoUnaryMinus, EoConcat, EoMul, EoDiv, EoAdd, EoBitAnd,
+    EoEscape, EoLt, EoEq, EoNot, EoAnd, EoOr,
+};
+mount core.database.sqlite.native.expr_precedence_api.level.{
+    precedence, assoc_name, associativity,
+    binds_tighter_than, same_precedence,
+};
+
+@test
+fn test_expr_precedence_levels_and_associativity() {
+    assert_eq(precedence(&EoUnaryMinus), 1);
+    assert_eq(precedence(&EoConcat), 2);
+    assert_eq(precedence(&EoMul), 3);
+    assert_eq(precedence(&EoAdd), 4);
+    assert_eq(precedence(&EoBitAnd), 5);
+    assert_eq(precedence(&EoEscape), 6);
+    assert_eq(precedence(&EoLt), 7);
+    assert_eq(precedence(&EoEq), 8);
+    assert_eq(precedence(&EoNot), 9);
+    assert_eq(precedence(&EoAnd), 10);
+    assert_eq(precedence(&EoOr), 11);
+
+    assert(binds_tighter_than(&EoMul, &EoAdd));
+    assert(binds_tighter_than(&EoAnd, &EoOr));
+    assert(!binds_tighter_than(&EoAdd, &EoMul));
+    assert(same_precedence(&EoMul, &EoDiv));
+    assert(!same_precedence(&EoLt, &EoEq));
+
+    assert_eq(assoc_name(&associativity(&EoUnaryMinus)), "right");
+    assert_eq(assoc_name(&associativity(&EoNot)), "right");
+    assert_eq(assoc_name(&associativity(&EoEq)), "non");
+    assert_eq(assoc_name(&associativity(&EoLt)), "non");
+    assert_eq(assoc_name(&associativity(&EoAdd)), "left");
+    assert_eq(assoc_name(&associativity(&EoAnd)), "left");
+}

@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/eqp_node_emitter/node/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, eqp_node_emitter, node
+
+mount core.database.sqlite.native.eqp_node_emitter.node.{
+    new, is_root, empty_tree, add, count,
+    has_node_with_id, depth_of, children_count,
+};
+
+@test
+fn test_eqp_node_tree_depths_children_and_cycle_guard() {
+    let n1 = new(1, 0, "COMPOUND QUERY".clone());
+    let n2 = new(2, 1, "SCAN t1".clone());
+    let n3 = new(3, 2, "SEARCH t2 USING INDEX idx".clone());
+    assert(is_root(&n1));
+    assert(!is_root(&n2));
+
+    let mut tree = empty_tree();
+    assert_eq(count(&tree), 0);
+    tree = add(tree, n1);
+    tree = add(tree, n2);
+    tree = add(tree, n3);
+
+    assert_eq(count(&tree), 3);
+    assert(has_node_with_id(&tree, 2));
+    assert(!has_node_with_id(&tree, 99));
+
+    assert_eq(depth_of(&tree, 1), 1);
+    assert_eq(depth_of(&tree, 2), 2);
+    assert_eq(depth_of(&tree, 3), 3);
+    assert_eq(depth_of(&tree, 99), -1);
+    assert_eq(children_count(&tree, 0), 1);
+    assert_eq(children_count(&tree, 1), 1);
+    assert_eq(children_count(&tree, 3), 0);
+
+    // Cycle returns -1 instead of looping forever
+    let mut cyc = empty_tree();
+    cyc = add(cyc, new(10, 11, "A".clone()));
+    cyc = add(cyc, new(11, 10, "B".clone()));
+    assert_eq(depth_of(&cyc, 10), -1);
+}

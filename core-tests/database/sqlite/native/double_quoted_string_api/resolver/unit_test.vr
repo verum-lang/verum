@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/double_quoted_string_api/resolver/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, double_quoted_string_api, resolver
+
+mount core.database.sqlite.native.double_quoted_string_api.context.{
+    defensive_default, legacy_default, fully_permissive,
+    SkDml, SkDdl, SkPragma,
+};
+mount core.database.sqlite.native.double_quoted_string_api.resolver.{
+    resolution_name, is_legacy_fallback, is_error, resolve,
+};
+
+@test
+fn test_dqs_resolver_identifier_legacy_and_pragma_rejection() {
+    let def = defensive_default();
+    let leg = legacy_default();
+    let perm = fully_permissive();
+
+    // In-scope identifier always resolves as identifier
+    let r_id = resolve(&def, &SkDml, true);
+    assert_eq(resolution_name(&r_id), "identifier");
+    assert(!is_legacy_fallback(&r_id));
+    assert(!is_error(&r_id));
+
+    // Defensive rejects unresolved in both DML and DDL
+    assert(is_error(&resolve(&def, &SkDml, false)));
+    assert(is_error(&resolve(&def, &SkDdl, false)));
+
+    // Legacy allows DDL fallback only
+    assert(is_error(&resolve(&leg, &SkDml, false)));
+    let r_ddl = resolve(&leg, &SkDdl, false);
+    assert_eq(resolution_name(&r_ddl), "string_literal_legacy");
+    assert(is_legacy_fallback(&r_ddl));
+
+    // Permissive allows DML/DDL but PRAGMA never accepts legacy DQS
+    assert(is_legacy_fallback(&resolve(&perm, &SkDml, false)));
+    assert(is_legacy_fallback(&resolve(&perm, &SkDdl, false)));
+    assert(is_error(&resolve(&perm, &SkPragma, false)));
+}

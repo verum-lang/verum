@@ -1,0 +1,26 @@
+// =============================================================================
+// database/sqlite/native/extended_codes/state/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, extended_codes, state
+
+mount core.database.sqlite.native.extended_codes.state.{
+    new_state, set_enabled, is_enabled,
+};
+
+@test
+fn test_extended_codes_state_toggle() {
+    let mut s = new_state();
+    assert(!is_enabled(&s));
+
+    set_enabled(&mut s, false); // idempotent no-op
+    assert(!is_enabled(&s));
+
+    set_enabled(&mut s, true);
+    assert(is_enabled(&s));
+
+    set_enabled(&mut s, false);
+    assert(!is_enabled(&s));
+}

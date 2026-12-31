@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/expr_const_folding/classify/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_const_folding, classify
+
+mount core.database.sqlite.native.expr_const_folding.level.{
+    ClVariable, ClStatementConst, ClConnectionConst, ClCompileConst,
+    level_name,
+};
+mount core.database.sqlite.native.expr_const_folding.classify.{
+    literal, column_ref, bind_variable, random_fn, last_insert_rowid_fn,
+    deterministic_fn_call, binary_op, cast_of, can_hoist_out_of_row_loop,
+};
+
+@test
+fn test_expr_const_classify_and_hoist_eligibility() {
+    assert_eq(level_name(&literal()), "compile_const");
+    assert_eq(level_name(&column_ref()), "variable");
+    assert_eq(level_name(&bind_variable()), "stmt_const");
+    assert_eq(level_name(&random_fn()), "variable");
+    assert_eq(level_name(&last_insert_rowid_fn()), "stmt_const");
+
+    // Deterministic fn caps compile_const args at conn_const
+    let fn_const = deterministic_fn_call(ClCompileConst, ClCompileConst);
+    assert_eq(level_name(&fn_const), "conn_const");
+    let fn_var = deterministic_fn_call(ClCompileConst, ClVariable);
+    assert_eq(level_name(&fn_var), "variable");
+
+    let bin = binary_op(ClCompileConst, ClStatementConst);
+    assert_eq(level_name(&bin), "stmt_const");
+    assert_eq(level_name(&cast_of(ClConnectionConst)), "conn_const");
+
+    assert(!can_hoist_out_of_row_loop(&ClVariable));
+    assert(can_hoist_out_of_row_loop(&ClStatementConst));
+    assert(can_hoist_out_of_row_loop(&ClConnectionConst));
+    assert(can_hoist_out_of_row_loop(&ClCompileConst));
+}

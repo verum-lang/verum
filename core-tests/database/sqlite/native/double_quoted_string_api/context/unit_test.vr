@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/double_quoted_string_api/context/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, double_quoted_string_api, context
+
+mount core.database.sqlite.native.double_quoted_string_api.context.{
+    defensive_default, legacy_default, fully_permissive,
+    dml_enabled, ddl_enabled, all_disabled,
+    DqsStmtKind, SkDml, SkDdl, SkPragma, stmt_kind_name,
+};
+
+@test
+fn test_dqs_config_presets_and_stmt_kinds() {
+    let def = defensive_default();
+    assert(!dml_enabled(&def));
+    assert(!ddl_enabled(&def));
+    assert(all_disabled(&def));
+
+    let leg = legacy_default();
+    assert(!dml_enabled(&leg));
+    assert(ddl_enabled(&leg));
+    assert(!all_disabled(&leg));
+
+    let perm = fully_permissive();
+    assert(dml_enabled(&perm));
+    assert(ddl_enabled(&perm));
+    assert(!all_disabled(&perm));
+
+    assert_eq(stmt_kind_name(&SkDml), "DML");
+    assert_eq(stmt_kind_name(&SkDdl), "DDL");
+    assert_eq(stmt_kind_name(&SkPragma), "PRAGMA");
+}

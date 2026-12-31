@@ -1,0 +1,34 @@
+// =============================================================================
+// database/sqlite/native/eqp_node_emitter/render/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, eqp_node_emitter, render
+
+mount core.database.sqlite.native.eqp_node_emitter.node.{
+    new, empty_tree, add,
+};
+mount core.database.sqlite.native.eqp_node_emitter.render.{
+    render_line, render_all, max_depth,
+};
+
+@test
+fn test_eqp_tree_renderer_indentation_and_max_depth() {
+    let n1 = new(1, 0, "SCAN users".clone());
+    let n2 = new(2, 1, "SEARCH orders".clone());
+    let n3 = new(3, 2, "USE TEMP B-TREE".clone());
+
+    let mut tree = empty_tree();
+    tree = add(tree, new(1, 0, "SCAN users".clone()));
+    tree = add(tree, new(2, 1, "SEARCH orders".clone()));
+    tree = add(tree, new(3, 2, "USE TEMP B-TREE".clone()));
+
+    assert_eq(render_line(&tree, &n1), "SCAN users");
+    assert_eq(render_line(&tree, &n2), "|--SEARCH orders");
+    assert_eq(render_line(&tree, &n3), "|--|--USE TEMP B-TREE");
+    assert_eq(max_depth(&tree), 3);
+
+    let full = render_all(&tree);
+    assert_eq(full, "SCAN users\n|--SEARCH orders\n|--|--USE TEMP B-TREE");
+}

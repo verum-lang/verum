@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/expr_precedence_api/op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_precedence_api, op
+
+mount core.database.sqlite.native.expr_precedence_api.op.{
+    ExprOp, EoUnaryBitNot, EoUnaryMinus, EoConcat, EoMul, EoAdd,
+    EoBitAnd, EoLt, EoEq, EoLike, EoNot, EoAnd, EoOr,
+    is_unary, is_comparison, is_logical, is_bitwise, is_arithmetic,
+};
+
+@test
+fn test_expr_precedence_operator_classification() {
+    assert(is_unary(&EoUnaryBitNot));
+    assert(is_bitwise(&EoUnaryBitNot));
+    assert(!is_arithmetic(&EoUnaryBitNot));
+
+    assert(is_unary(&EoUnaryMinus));
+    assert(is_arithmetic(&EoUnaryMinus));
+    assert(is_arithmetic(&EoMul));
+    assert(is_arithmetic(&EoAdd));
+    assert(!is_arithmetic(&EoConcat));
+
+    assert(is_bitwise(&EoBitAnd));
+    assert(!is_logical(&EoBitAnd));
+
+    assert(is_comparison(&EoLt));
+    assert(is_comparison(&EoEq));
+    assert(is_comparison(&EoLike));
+    assert(!is_comparison(&EoAnd));
+
+    assert(is_unary(&EoNot));
+    assert(is_logical(&EoNot));
+    assert(is_logical(&EoAnd));
+    assert(is_logical(&EoOr));
+    assert(!is_unary(&EoAnd));
+}

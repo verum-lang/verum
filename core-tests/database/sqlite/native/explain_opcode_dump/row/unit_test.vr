@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/explain_opcode_dump/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, explain_opcode_dump, row
+
+mount core.database.sqlite.native.explain_opcode_dump.row.{
+    new, with_operands, with_p4, with_p5, with_comment,
+    has_p4, has_p5, has_comment, column_count,
+};
+
+@test
+fn test_explain_opcode_row_builders_and_predicates() {
+    assert_eq(column_count(), 8);
+
+    let mut r = new(0, "Init".clone());
+    assert(!has_p4(&r));
+    assert(!has_p5(&r));
+    assert(!has_comment(&r));
+
+    r = with_operands(r, 0, 5, 0);
+    r = with_p4(r, "r[1]=42".clone());
+    r = with_p5(r, 2);
+    r = with_comment(r, "Start at 5".clone());
+
+    assert(has_p4(&r));
+    assert(has_p5(&r));
+    assert(has_comment(&r));
+}

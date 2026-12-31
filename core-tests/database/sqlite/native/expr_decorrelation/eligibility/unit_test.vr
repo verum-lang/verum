@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/expr_decorrelation/eligibility/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_decorrelation, eligibility
+
+mount core.database.sqlite.native.expr_decorrelation.position.{
+    SpFromTable, SpWhereIn, SpSelectScalar,
+};
+mount core.database.sqlite.native.expr_decorrelation.eligibility.{
+    ExprDecorrelationVerdict, VdAlreadyUncorrelated, VdSkipNotCorrelated,
+    VdDecorrelate, VdSkipAggregate, VdSkipLimit,
+    VdSkipNonEqualityCorr, VdSkipScalarUnsafe,
+    zeroed, verdict_name, is_success, classify,
+};
+
+@test
+fn test_expr_decorrelation_verdicts_and_zeroed_feature_classification() {
+    assert_eq(verdict_name(&VdAlreadyUncorrelated), "already_uncorrelated");
+    assert_eq(verdict_name(&VdSkipNotCorrelated), "skip_not_correlated");
+    assert_eq(verdict_name(&VdDecorrelate), "decorrelate");
+    assert_eq(verdict_name(&VdSkipAggregate), "skip_aggregate");
+    assert_eq(verdict_name(&VdSkipLimit), "skip_limit");
+    assert_eq(verdict_name(&VdSkipNonEqualityCorr), "skip_non_eq");
+    assert_eq(verdict_name(&VdSkipScalarUnsafe), "skip_scalar_unsafe");
+
+    assert(is_success(&VdDecorrelate));
+    assert(!is_success(&VdAlreadyUncorrelated));
+    assert(!is_success(&VdSkipLimit));
+
+    let f = zeroed();
+    assert_eq(verdict_name(&classify(&SpFromTable, &f)), "already_uncorrelated");
+    assert_eq(verdict_name(&classify(&SpWhereIn, &f)), "skip_not_correlated");
+    assert_eq(verdict_name(&classify(&SpSelectScalar, &f)), "skip_not_correlated");
+}

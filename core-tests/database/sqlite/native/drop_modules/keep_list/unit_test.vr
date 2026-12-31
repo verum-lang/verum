@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/drop_modules/keep_list/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, drop_modules, keep_list
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.drop_modules.keep_list.{
+    new_keep_list, from_names, recommended_safe_keep,
+};
+
+@test
+fn test_drop_modules_keep_list_dedup_and_recommended_defaults() {
+    let mut kl = new_keep_list();
+    assert_eq(kl.len(), 0);
+    assert(kl.add("fts5".clone()));
+    assert(!kl.add("fts5".clone()));
+    assert_eq(kl.len(), 1);
+
+    let k_fts5 = "fts5".clone();
+    let k_other = "csv".clone();
+    assert(kl.contains(&k_fts5));
+    assert(!kl.contains(&k_other));
+
+    let safe = recommended_safe_keep();
+    assert_eq(safe.len(), 5);
+    assert(safe.contains(&k_fts5));
+    let k_rtree = "rtree".clone();
+    let k_gs = "generate_series".clone();
+    assert(safe.contains(&k_rtree));
+    assert(safe.contains(&k_gs));
+
+    let mut custom: List<Text> = List.new();
+    custom.push("csv".clone());
+    let from_l = from_names(custom);
+    assert_eq(from_l.len(), 1);
+    assert(from_l.contains(&k_other));
+}

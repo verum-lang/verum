@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/expr_index_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_index_api, spec
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.expr_index_api.expr_key.{
+    ExprKey, EkColumn, EkExpr,
+};
+mount core.database.sqlite.native.expr_index_api.spec.{
+    new, as_unique, arity, has_any_expression,
+    has_any_plain_column, is_pure_expression,
+};
+
+@test
+fn test_expr_index_spec_mixed_plain_and_pure_expression() {
+    let mut pure_cols: List<ExprKey> = List.new();
+    pure_cols.push(EkColumn("id".clone()));
+    let s_col = new("idx_id".clone(), "users".clone(), pure_cols);
+    assert_eq(arity(&s_col), 1);
+    assert(has_any_plain_column(&s_col));
+    assert(!has_any_expression(&s_col));
+    assert(!is_pure_expression(&s_col));
+
+    let mut mixed_keys: List<ExprKey> = List.new();
+    mixed_keys.push(EkColumn("tenant_id".clone()));
+    mixed_keys.push(EkExpr("lower(email)".clone()));
+    let s_mixed = as_unique(new("idx_tenant_email".clone(), "users".clone(), mixed_keys));
+    assert_eq(arity(&s_mixed), 2);
+    assert(has_any_plain_column(&s_mixed));
+    assert(has_any_expression(&s_mixed));
+    assert(!is_pure_expression(&s_mixed));
+
+    let mut pure_exprs: List<ExprKey> = List.new();
+    pure_exprs.push(EkExpr("json_extract(doc, '$.id')".clone()));
+    let s_expr = new("idx_doc_id".clone(), "docs".clone(), pure_exprs);
+    assert(!has_any_plain_column(&s_expr));
+    assert(has_any_expression(&s_expr));
+    assert(is_pure_expression(&s_expr));
+}

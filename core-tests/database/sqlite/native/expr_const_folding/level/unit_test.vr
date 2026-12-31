@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/expr_const_folding/level/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_const_folding, level
+
+mount core.database.sqlite.native.expr_const_folding.level.{
+    ConstLevel, ClVariable, ClStatementConst, ClConnectionConst, ClCompileConst,
+    level_name, rank, is_constant_for_query, is_compile_time_foldable, meet,
+};
+
+@test
+fn test_expr_const_level_lattice_rank_and_meet() {
+    assert_eq(level_name(&ClVariable), "variable");
+    assert_eq(level_name(&ClStatementConst), "stmt_const");
+    assert_eq(level_name(&ClConnectionConst), "conn_const");
+    assert_eq(level_name(&ClCompileConst), "compile_const");
+
+    assert_eq(rank(&ClVariable), 0);
+    assert_eq(rank(&ClStatementConst), 1);
+    assert_eq(rank(&ClConnectionConst), 2);
+    assert_eq(rank(&ClCompileConst), 3);
+
+    assert(!is_constant_for_query(&ClVariable));
+    assert(is_constant_for_query(&ClStatementConst));
+    assert(is_constant_for_query(&ClConnectionConst));
+    assert(is_constant_for_query(&ClCompileConst));
+
+    assert(!is_compile_time_foldable(&ClConnectionConst));
+    assert(is_compile_time_foldable(&ClCompileConst));
+
+    assert_eq(rank(&meet(&ClCompileConst, &ClStatementConst)), 1);
+    assert_eq(rank(&meet(&ClStatementConst, &ClCompileConst)), 1);
+    assert_eq(rank(&meet(&ClConnectionConst, &ClVariable)), 0);
+    assert_eq(rank(&meet(&ClCompileConst, &ClCompileConst)), 3);
+}

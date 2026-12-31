@@ -1,0 +1,28 @@
+// =============================================================================
+// database/sqlite/native/expr_index_api/expr_key/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, expr_index_api, expr_key
+
+mount core.database.sqlite.native.expr_index_api.expr_key.{
+    ExprKey, EkColumn, EkExpr,
+    key_kind, is_plain_column, is_expression, raw_text,
+};
+
+@test
+fn test_expr_index_key_column_and_expression_variants() {
+    let col = EkColumn("email".clone());
+    let expr = EkExpr("lower(email)".clone());
+
+    assert_eq(key_kind(&col), "column");
+    assert(is_plain_column(&col));
+    assert(!is_expression(&col));
+    assert_eq(raw_text(&col), "email");
+
+    assert_eq(key_kind(&expr), "expression");
+    assert(!is_plain_column(&expr));
+    assert(is_expression(&expr));
+    assert_eq(raw_text(&expr), "lower(email)");
+}

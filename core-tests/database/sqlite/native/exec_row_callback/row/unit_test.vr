@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/exec_row_callback/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, exec_row_callback, row
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.exec_row_callback.row.{
+    new, column_count, arity_consistent, is_well_formed,
+};
+
+@test
+fn test_exec_callback_row_arity_and_well_formedness() {
+    let empty_n: List<Text> = List.new();
+    let empty_v: List<Text> = List.new();
+    let r_empty = new(empty_n, empty_v);
+    assert_eq(column_count(&r_empty), 0);
+    assert(arity_consistent(&r_empty));
+    assert(!is_well_formed(&r_empty));
+
+    let mut names: List<Text> = List.new();
+    names.push("id".clone());
+    names.push("name".clone());
+    let mut vals: List<Text> = List.new();
+    vals.push("1".clone());
+    vals.push("alice".clone());
+    let r_ok = new(names, vals);
+    assert_eq(column_count(&r_ok), 2);
+    assert(arity_consistent(&r_ok));
+    assert(is_well_formed(&r_ok));
+
+    let mut bad_n: List<Text> = List.new();
+    bad_n.push("id".clone());
+    let bad_v: List<Text> = List.new();
+    let r_bad = new(bad_n, bad_v);
+    assert(!arity_consistent(&r_bad));
+    assert(!is_well_formed(&r_bad));
+}
