@@ -379,7 +379,9 @@ impl ViewPlan {
             } else {
                 super::Vocabulary::Views
             };
-            Body::read_with(module, f, vocabulary, Some(&mut analysis))?
+            Body::read_with(module, f, vocabulary, Some(&mut |op, _, end| {
+                analysis.record(op, end)
+            }))?
         };
         let ops = analysis.ops;
         let plan = self;

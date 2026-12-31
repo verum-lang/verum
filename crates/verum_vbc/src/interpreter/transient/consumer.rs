@@ -58,6 +58,11 @@ fn frame_target(
     Some(target)
 }
 
+// A consumer may retain the relevant operations during the initial decode.
+// Targets are still wire offsets here. No plan is usable until read_with
+// has validated every target and the complete control-flow vocabulary.
+type Capture<'a> = dyn FnMut(&I, &Step, usize) -> Maybe<()> + 'a;
+
 struct Body<'a> {
     wire: &'a [u8],
     steps: List<Step>,
@@ -82,7 +87,7 @@ impl<'a> Body<'a> {
         module: &'a VbcModule,
         f: &Function,
         vocabulary: Vocabulary,
-        mut views: Maybe<&mut byte_views::Analysis>,
+        mut capture: Maybe<&mut Capture<'_>>,
     ) -> Maybe<Self> {
         let start = f.bytecode_offset as usize;
         let len = f.bytecode_length as usize;
@@ -98,10 +103,8 @@ impl<'a> Body<'a> {
             }
             let at = pc;
             let op = decode_instruction(wire, &mut pc).ok()?;
-            if let Some(analysis) = views.as_deref_mut() {
-                analysis.record(&op, pc)?;
-            }
-            let step = if let I::BindMethodReceiver { type_ref } = op {
+            let end = pc;
+            let step = if let I::BindMethodReceiver { ref type_ref } = op {
                 // The interpreter consumes both opcodes in one dispatch.
                 // Recording just the prefix PC also rejects every jump or
                 // exception handler that bypasses the binding.
@@ -114,7 +117,7 @@ impl<'a> Body<'a> {
                 };
                 let mut step = Step::decode(at, pc, &call, f.register_count, Vocabulary::Ordinary)?;
                 step.plain_method = false;
-                step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
+                step.exact_call = frame_target(module, type_ref, StringId(method_id), args.count);
                 step
             } else {
                 let mut step = Step::decode(at, pc, &op, f.register_count, vocabulary)?;
@@ -140,6 +143,9 @@ impl<'a> Body<'a> {
             };
             if pc <= at || pc > len {
                 return None;
+            }
+            if let Some(record) = capture.as_deref_mut() {
+                record(&op, &step, end)?;
             }
             steps.push(step);
         }

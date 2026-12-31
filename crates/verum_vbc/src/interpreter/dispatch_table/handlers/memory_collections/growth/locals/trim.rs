@@ -4,7 +4,7 @@
 
 use super::{FunctionId, InterpreterState, Locals, Maybe, Reg, Value, eligible, slot_generation};
 use crate::{
-    instruction::Opcode,
+    instruction::{Opcode, TextSubOpcode},
     interpreter::{
         dispatch_table::{
             handlers::{
@@ -19,13 +19,36 @@ use crate::{
         env_flags::{self, Flag},
         transient::{
             ProofSlots,
-            trim::{Op, Program, WIDTH},
+            trim::{Group, Op, Program, SITES, WIDTH},
         },
     },
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
-pub(super) type Cache = ProofSlots<(FunctionId, u32), Program, 32>;
+/// Both positive and negative body decisions belong to one admitted image.
+/// Maintain the original total budget of 32 retained producer windows.
+#[derive(Default)]
+pub(super) struct Groups {
+    functions: ProofSlots<FunctionId, Group, SITES>,
+    planned: usize,
+}
+
+pub(super) type Cache = Maybe<verum_common::Heap<Groups>>;
+
+impl Groups {
+    fn ensure(&mut self, module: &crate::VbcModule, id: FunctionId, operand: u32) -> Maybe<u8> {
+        let planned = &mut self.planned;
+        self.functions.slot(id.0, id, || {
+            let group = Group::lower(module, id, operand, SITES.checked_sub(*planned)?)?;
+            *planned += group.len();
+            Some(group)
+        })
+    }
+
+    fn selected(&self, slot: u8, operand: u32) -> Maybe<&Program> {
+        self.functions.selected(slot)?.1.at(operand)
+    }
+}
 
 enum Finish {
     Retire(usize),
@@ -147,15 +170,18 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
     {
         return None;
     }
-    let key = (frame.function, frame.pc);
     let slot = state
         .transient
         .local_lists
         .trims
-        .slot(key.0.0 ^ key.1, key, || {
-            Program::lower(&state.module, key.0, key.1)
-        })?;
-    let program = state.transient.local_lists.trims.selected(slot)?.1;
+        .get_or_insert_with(Default::default)
+        .ensure(&state.module, frame.function, frame.pc)?;
+    let program = state
+        .transient
+        .local_lists
+        .trims
+        .as_ref()?
+        .selected(slot, frame.pc)?;
     let output = evaluate(state, program)?;
     // Verified operands lie in the current contiguous frame. Assignments
     // do not alter the slot generation. Only typed retirements can roll it.
@@ -316,10 +342,23 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                 }
                 (dst, Value::from_bool(!v.is_truthy()))
             }
-            Op::Affix(dst, text, other, prefix) => {
+            Op::ByteLen(dst, text) => {
                 if !alias(text) {
                     return None;
                 }
+                tested = true;
+                (dst, Value::from_i64(i64::try_from(bytes.len()).ok()?))
+            }
+            Op::TextTest(dst, left, right, test) => {
+                // Only checked byte equality is symmetric. Never substitute
+                // this for generic equality, which can dispatch user code.
+                let other = if alias(left) {
+                    right
+                } else if test == TextSubOpcode::Eq && alias(right) {
+                    left
+                } else {
+                    return None;
+                };
                 let v = read(other)?;
                 let pattern = if v.is_small_string() {
                     BorrowedBytes::Inline(v.as_small_string())
@@ -329,10 +368,11 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                     return None;
                 };
                 tested = true;
-                let result = if prefix {
-                    bytes.starts_with(pattern.bytes())
-                } else {
-                    bytes.ends_with(pattern.bytes())
+                let result = match test {
+                    TextSubOpcode::HasPrefix => bytes.starts_with(pattern.bytes()),
+                    TextSubOpcode::HasSuffix => bytes.ends_with(pattern.bytes()),
+                    TextSubOpcode::Eq => bytes == pattern.bytes(),
+                    _ => return None,
                 };
                 (dst, Value::from_bool(result))
             }

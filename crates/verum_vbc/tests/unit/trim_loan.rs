@@ -770,3 +770,500 @@ fn trim_keeps_ordinary_dispatch_for_an_unrelated_clone() {
     assert_eq!(vm.state.heap.stats().total_allocs, before);
     assert_eq!(vm.state.global_instruction_count, 3);
 }
+
+#[test]
+fn checked_equal_and_extent_preserve_the_source_and_end_the_loan_at_drop() {
+    use crate::instruction::CompareOp;
+    for (input, equal, eight) in [
+        (b"abc\0defg/tail".as_slice(), true, true),
+        (b"  abc\0defg  /tail", false, true),
+        (b"longer input/tail", true, false),
+    ] {
+        for (query, reverse) in [
+            (TextSubOpcode::Eq, false),
+            (TextSubOpcode::Eq, true),
+            (TextSubOpcode::ByteLen, false),
+        ] {
+            for live_root in [false, true] {
+                let run = |verified| {
+                    let mut vm = fixture(verified, live_root, |_, ops| {
+                        let length = query == TextSubOpcode::ByteLen;
+                        ops[11] = I::TextExtended {
+                            sub_op: query as u8,
+                            operands: if length {
+                                vec![8, 5]
+                            } else if reverse {
+                                vec![6, 2, 5]
+                            } else {
+                                vec![6, 5, 2]
+                            },
+                        };
+                        ops[12] = I::DropTyped {
+                            src: Reg(5),
+                            type_ref: TEXT,
+                        };
+                        ops[13] = I::LoadI {
+                            dst: Reg(10),
+                            value: 8,
+                        };
+                        ops[14] = if length {
+                            I::CmpI {
+                                op: CompareOp::Eq,
+                                dst: Reg(6),
+                                a: Reg(8),
+                                b: Reg(10),
+                            }
+                        } else {
+                            I::Nop
+                        };
+                        ops[15] = I::Nop;
+                    });
+                    let (list, first) = parts(&mut vm, input);
+                    let count = vm.state.heap.object_count();
+                    let before = vm.state.heap.stats().clone();
+                    // The padded input is the only one whose trimmed length
+                    // first requires a new exact-size page. The allocator must
+                    // issue that cold slot normally. Check both warm calls too.
+                    let cold_page = input == b"  abc\0defg  /tail";
+                    for trial in 0..3 {
+                        let elided = vm.state.heap.stats().elided_allocs;
+                        let result = vm
+                            .execute_function_with_args(
+                                FunctionId(0),
+                                &[list, Value::from_i64(0), first],
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            result.as_bool(),
+                            if query == TextSubOpcode::Eq {
+                                equal
+                            } else {
+                                eight
+                            }
+                        );
+                        assert_eq!(vm.state.heap.object_count(), count);
+                        assert_eq!(
+                            BorrowedBytes::from_text(&vm.state, first).unwrap().bytes(),
+                            input.split(|&b| b == b'/').next().unwrap()
+                        );
+                        let expected = verified && !live_root && (trial > 0 || !cold_page);
+                        assert_eq!(
+                            vm.state.heap.stats().elided_allocs - elided,
+                            u64::from(expected),
+                            "input {input:?}, op {query:?}, reverse {reverse}, root {live_root}, verified {verified}, trial {trial}"
+                        );
+                    }
+                    let after = vm.state.heap.stats();
+                    (
+                        vm.state.global_instruction_count,
+                        vm.state.stats.instructions,
+                        after.total_allocs - before.total_allocs,
+                        after.total_frees - before.total_frees,
+                        after.total_bytes - before.total_bytes,
+                    )
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+}
+
+#[test]
+fn trim_equality_between_two_aliases_replays_without_a_partial_commit() {
+    // r4 is the producer, r5 its Mov alias. No operand supplies an
+    // independent reader. Exercise both orders and an identical slot.
+    for [left, right] in [[4, 5], [5, 4], [5, 5]] {
+        let run = |verified| {
+            let mut vm = fixture(verified, false, |_, code| {
+                code[11] = I::TextExtended {
+                    sub_op: TextSubOpcode::Eq as u8,
+                    operands: vec![6, left, right],
+                };
+                code[12] = I::DropTyped {
+                    src: Reg(5),
+                    type_ref: TEXT,
+                };
+                code[13..16].fill(I::Nop);
+            });
+            let (list, first) = parts(&mut vm, b"  abc\0defg  /tail");
+            let before = vm.state.heap.stats().clone();
+            let objects = vm.state.heap.object_count();
+            for _ in 0..2 {
+                let answer = vm
+                    .execute_function_with_args(
+                        FunctionId(0),
+                        &[
+                            list,
+                            Value::from_i64(0),
+                            Value::from_small_string("x").unwrap(),
+                        ],
+                    )
+                    .unwrap();
+                assert!(answer.as_bool());
+                assert_eq!(vm.state.heap.object_count(), objects);
+                assert_eq!(
+                    vm.state.list_elements(list).unwrap()[0].to_bits(),
+                    first.to_bits()
+                );
+                assert_eq!(
+                    BorrowedBytes::from_text(&vm.state, first).unwrap().bytes(),
+                    b"  abc\0defg  "
+                );
+            }
+            let after = vm.state.heap.stats();
+            assert_eq!(after.elided_allocs, before.elided_allocs);
+            assert_eq!(after.total_allocs - before.total_allocs, 2);
+            assert_eq!(after.total_frees - before.total_frees, 2);
+            (
+                vm.state.global_instruction_count,
+                vm.state.stats.instructions,
+                after.total_bytes - before.total_bytes,
+                after.peak_bytes,
+            )
+        };
+        assert_eq!(run(true), run(false), "Eq r{left}, r{right}");
+    }
+}
+
+#[test]
+fn bounded_trim_capture_checks_borrows_beyond_the_retained_window() {
+    use super::Groups;
+    for (later, eligible) in [(Reg(0), true), (Reg(4), false)] {
+        let mut m = VbcModule::new("bounded_reader".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("read"));
+        f.id = FunctionId(0);
+        f.register_count = 7;
+        let mut code = verum_common::List::new();
+        code.push(I::TextExtended {
+            sub_op: TextSubOpcode::Trim as u8,
+            operands: vec![4, 0, 1],
+        });
+        code.push(I::TextExtended {
+            sub_op: TextSubOpcode::ByteLen as u8,
+            operands: vec![5, 4],
+        });
+        code.push(I::DropTyped {
+            src: Reg(4),
+            type_ref: TEXT,
+        });
+        for _ in 0..160 {
+            code.push(I::Nop);
+        }
+        code.push(I::Ref {
+            dst: Reg(6),
+            src: later,
+        });
+        code.push(I::Ret { value: Reg(5) });
+        f.bytecode_length = encode_instructions_with_fixup(code.as_slice(), &mut m.bytecode) as u32;
+        let id = m.add_function(f);
+        let mut cache = Groups::default();
+        assert_eq!(lookup(&mut cache, &m, id, 1).is_some(), eligible);
+        // A byte inside the envelope is never an alternate entry.
+        assert!(lookup(&mut cache, &m, id, 2).is_none());
+    }
+}
+
+fn lookup<'a>(
+    cache: &'a mut super::Groups,
+    m: &VbcModule,
+    id: FunctionId,
+    pc: u32,
+) -> Option<&'a super::Program> {
+    let slot = cache.ensure(m, id, pc)?;
+    cache.selected(slot, pc)
+}
+
+fn paired_trims(second: u8, borrowed: Option<Reg>) -> Interpreter {
+    fixture(true, false, |_, code| {
+        if let Some(src) = borrowed {
+            // Keep the borrow beyond both reads. A barrier inside either
+            // prefix would reject that site independently of slot identity.
+            code[17] = I::Ref { dst: Reg(10), src };
+        }
+        code[11] = I::TextExtended {
+            sub_op: TextSubOpcode::ByteLen as u8,
+            operands: vec![8, 5],
+        };
+        code[12] = I::DropTyped {
+            src: Reg(5),
+            type_ref: TEXT,
+        };
+        code[13] = I::TryEnd;
+        code[14] = I::TextExtended {
+            sub_op: TextSubOpcode::Trim as u8,
+            operands: vec![second, 2, 1],
+        };
+        code[15] = I::TextExtended {
+            sub_op: TextSubOpcode::ByteLen as u8,
+            operands: vec![9, second],
+        };
+        code[16] = I::DropTyped {
+            src: Reg(u16::from(second)),
+            type_ref: TEXT,
+        };
+    })
+}
+
+fn trim_operands(module: &VbcModule) -> [u32; 2] {
+    let f = module.get_function(FunctionId(0)).unwrap();
+    let start = f.bytecode_offset as usize;
+    let wire = &module.bytecode[start..start + f.bytecode_length as usize];
+    let mut pc = 0;
+    let mut found = verum_common::List::new();
+    while pc < wire.len() {
+        let operand = pc as u32 + 1;
+        if matches!(crate::bytecode::decode_instruction(wire, &mut pc).unwrap(),
+            I::TextExtended { sub_op, .. } if sub_op == TextSubOpcode::Trim as u8)
+        {
+            found.push(operand);
+        }
+    }
+    found.as_slice().try_into().unwrap()
+}
+
+#[test]
+fn one_decode_links_both_trim_entries_and_keeps_their_exact_operands() {
+    let mut vm = paired_trims(7, None);
+    let id = FunctionId(0);
+    let [first, second] = trim_operands(&vm.state.module);
+    let mut cache = super::Groups::default();
+    let p = lookup(&mut cache, &vm.state.module, id, second).unwrap();
+    assert_eq!((p.dst, p.text), (Reg(7), Reg(2)));
+    assert_eq!(p.steps.len(), 2);
+    // The first entry is already in that same group before its first lookup.
+    let (_, group) = cache.functions.selected(0).unwrap();
+    let p = group.at(first).unwrap();
+    assert_eq!((p.dst, p.text), (Reg(4), Reg(3)));
+    assert_eq!(p.steps.len(), 10);
+    assert!(lookup(&mut cache, &vm.state.module, id, first + 1).is_none());
+    assert!(lookup(&mut cache, &vm.state.module, id, first).is_some());
+    assert_eq!(cache.planned, 2);
+    assert!(cache.functions.selected(1).is_none());
+    let (list, input) = parts(&mut vm, b"  abcdefgh  /next");
+    let objects = vm.state.heap.object_count();
+    for _ in 0..3 {
+        let result = vm
+            .execute_function_with_args(id, &[list, Value::from_i64(0), input])
+            .unwrap();
+        assert!(result.as_bool());
+        assert_eq!(vm.state.heap.object_count(), objects);
+        assert_eq!(
+            vm.state.list_elements(list).unwrap()[0].to_bits(),
+            input.to_bits()
+        );
+        let stored = vm.state.transient.local_lists.trims.as_ref().unwrap();
+        assert_eq!(stored.planned, 2);
+        assert_eq!(stored.functions.selected(0).unwrap().1.len(), 2);
+    }
+}
+
+#[test]
+fn missed_trim_does_not_poison_its_sibling_and_a_late_entry_wins_the_last_slot() {
+    let vm = paired_trims(7, Some(Reg(4)));
+    let m = &vm.state.module;
+    let id = FunctionId(0);
+    let [first, second] = trim_operands(m);
+    let mut cache = super::Groups::default();
+    for _ in 0..2 {
+        assert!(lookup(&mut cache, m, id, first).is_none());
+        assert_eq!(lookup(&mut cache, m, id, second).unwrap().dst, Reg(7));
+        assert_eq!(cache.planned, 1);
+    }
+    let vm = paired_trims(7, None);
+    let m = &vm.state.module;
+    let [first, second] = trim_operands(m);
+    let mut cache = super::Groups::default();
+    cache.planned = super::SITES - 1;
+    assert_eq!(lookup(&mut cache, m, id, second).unwrap().dst, Reg(7));
+    assert!(lookup(&mut cache, m, id, first).is_none());
+    assert_eq!(cache.planned, super::SITES);
+}
+
+#[test]
+fn changing_the_image_discards_both_positive_and_negative_trim_facts() {
+    let mut vm = paired_trims(7, Some(Reg(4)));
+    let next = paired_trims(10, Some(Reg(7)));
+    let id = FunctionId(0);
+    let [first, second] = trim_operands(&vm.state.module);
+    assert_eq!(trim_operands(&next.state.module), [first, second]);
+    let state = &mut vm.state;
+    let cache = state
+        .transient
+        .local_lists
+        .trims
+        .get_or_insert_with(Default::default);
+    assert!(lookup(cache, &state.module, id, first).is_none());
+    assert_eq!(
+        lookup(cache, &state.module, id, second).unwrap().dst,
+        Reg(7)
+    );
+    state.module = next.state.module.clone();
+    state.bind_image();
+    assert!(state.transient.local_lists.trims.is_none());
+    let cache = state
+        .transient
+        .local_lists
+        .trims
+        .get_or_insert_with(Default::default);
+    assert_eq!(lookup(cache, &state.module, id, first).unwrap().dst, Reg(4));
+    assert_eq!(
+        lookup(cache, &state.module, id, second).unwrap().dst,
+        Reg(10)
+    );
+}
+
+#[test]
+fn a_function_without_trim_never_creates_the_group_table() {
+    let mut vm = fixture(true, false, |_, code| {
+        code[2] = I::CloneTyped {
+            dst: Reg(4),
+            src: Reg(3),
+            type_ref: TEXT,
+        };
+    });
+    let (list, _) = parts(&mut vm, b"abcdefgh/next");
+    assert!(vm.state.transient.local_lists.trims.is_none());
+    let answer = vm
+        .execute_function_with_args(
+            FunctionId(0),
+            &[
+                list,
+                Value::from_i64(0),
+                Value::from_small_string("z").unwrap(),
+            ],
+        )
+        .unwrap();
+    assert!(!answer.as_bool());
+    assert!(vm.state.transient.local_lists.trims.is_none());
+}
+
+fn window_body(padding: usize, skip_drop: bool) -> VbcModule {
+    let mut m = VbcModule::new("window_limit".into());
+    let mut code = verum_common::List::new();
+    code.push(I::TextExtended {
+        sub_op: TextSubOpcode::Trim as u8,
+        operands: vec![4, 0, 1],
+    });
+    code.push(I::TextExtended {
+        sub_op: TextSubOpcode::ByteLen as u8,
+        operands: vec![5, 4],
+    });
+    for _ in 0..padding {
+        code.push(I::LoadUnit { dst: Reg(6) });
+    }
+    if skip_drop {
+        code.push(I::Jmp { offset: 2 });
+    }
+    code.push(I::DropTyped {
+        src: Reg(4),
+        type_ref: TEXT,
+    });
+    code.push(I::Ret { value: Reg(5) });
+    let mut f = FunctionDescriptor::new(m.intern_string("consumer"));
+    f.id = FunctionId(0);
+    f.register_count = 7;
+    f.bytecode_length = encode_instructions_with_fixup(code.as_slice(), &mut m.bytecode) as u32;
+    m.add_function(f);
+    m
+}
+
+#[test]
+fn an_unreachable_or_out_of_window_drop_allocates_no_site_plan() {
+    for m in [window_body(0, true), window_body(127, false)] {
+        let mut cache = super::Groups::default();
+        for _ in 0..2 {
+            assert!(lookup(&mut cache, &m, FunctionId(0), 1).is_none());
+            assert_eq!(cache.planned, 0);
+        }
+    }
+}
+
+#[test]
+fn retained_trim_payload_is_bounded_across_the_entire_image() {
+    use crate::interpreter::transient::trim::{LIMIT, SITES};
+    use std::mem::size_of;
+    assert_eq!((SITES, LIMIT), (32, 128));
+    // These include padding. Allocator and table metadata are separate.
+    assert!(size_of::<(super::Op, u16)>() <= 24);
+    assert!(size_of::<(u32, super::Program)>() <= 32);
+    let mut m = window_body(LIMIT - 2, false);
+    let original = m.get_function(FunctionId(0)).unwrap().clone();
+    let bytes = m.bytecode.clone();
+    for index in 1..=SITES {
+        let mut f = original.clone();
+        f.id = FunctionId(index as u32);
+        f.name = m.intern_string(&format!("consumer_{index}"));
+        f.bytecode_offset = m.bytecode.len() as u32;
+        m.bytecode.extend_from_slice(&bytes);
+        m.add_function(f);
+    }
+    let mut cache = super::Groups::default();
+    let mut retained = 0;
+    for index in 0..SITES {
+        let p = lookup(&mut cache, &m, FunctionId(index as u32), 1).unwrap();
+        retained += p.steps.len();
+        assert_eq!(p.steps.len(), LIMIT);
+    }
+    assert_eq!(cache.planned, SITES);
+    assert_eq!(retained, SITES * LIMIT);
+    assert!(lookup(&mut cache, &m, FunctionId(SITES as u32), 1).is_none());
+    assert_eq!(
+        lookup(&mut cache, &m, FunctionId(0), 1)
+            .unwrap()
+            .steps
+            .len(),
+        LIMIT
+    );
+}
+
+#[test]
+fn overlapping_trim_sites_keep_only_their_reachable_consumer() {
+    let mut m = VbcModule::new("overlap".into());
+    let mut code = verum_common::List::new();
+    for _ in 0..=super::SITES {
+        code.push(I::TextExtended {
+            sub_op: TextSubOpcode::Trim as u8,
+            operands: vec![4, 0, 1],
+        });
+        code.push(I::TextExtended {
+            sub_op: TextSubOpcode::ByteLen as u8,
+            operands: vec![5, 4],
+        });
+        code.push(I::DropTyped {
+            src: Reg(4),
+            type_ref: TEXT,
+        });
+    }
+    code.push(I::Ret { value: Reg(5) });
+    let mut f = FunctionDescriptor::new(m.intern_string("many"));
+    f.id = FunctionId(0);
+    f.register_count = 7;
+    f.bytecode_length = encode_instructions_with_fixup(code.as_slice(), &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    let mut pc = 0;
+    let mut entries = verum_common::List::new();
+    while pc < m.bytecode.len() {
+        let operand = pc as u32 + 1;
+        if matches!(crate::bytecode::decode_instruction(&m.bytecode, &mut pc).unwrap(),
+            I::TextExtended { sub_op, .. } if sub_op == TextSubOpcode::Trim as u8)
+        {
+            entries.push(operand);
+        }
+    }
+    let mut cache = super::Groups::default();
+    assert_eq!(entries.len(), super::SITES + 1);
+    // Visit the final producer first, after exceeding the candidate budget.
+    let last = entries[super::SITES];
+    assert_eq!(lookup(&mut cache, &m, id, last).unwrap().steps.len(), 2);
+    assert_eq!(cache.planned, super::SITES);
+    let mut retained = 0;
+    for (index, pc) in entries.into_iter().enumerate() {
+        let p = lookup(&mut cache, &m, id, pc);
+        assert_eq!(p.is_some(), index != super::SITES - 1);
+        if let Some(p) = p {
+            assert_eq!(p.steps.len(), 2);
+            retained += p.steps.len();
+        }
+    }
+    assert_eq!(retained, 64);
+}
