@@ -179,3 +179,54 @@ ensures result >= 0
     );
     assert_eq!(check.replay(&stale, &[&v]), Err(MISMATCH));
 }
+
+#[test]
+fn an_unreachable_else_still_needs_evidence_and_does_not_empty_the_domain() {
+    use verum_proof::difference::Failure::NonnegativeCycle;
+    let wide = SOURCE.replace("{ 1 }", "{ if remaining > 0 { remaining } else { ttl } }");
+    let narrow = wide.replace("remaining >= 0", "remaining > 0");
+    for source in [&narrow, &wide] {
+        let p = build_integer(source, "cap").unwrap();
+        let check = Symbolic::prepare(source, &p, &p, 2, 0).unwrap();
+        let domain = packet(source, 2, Domain, &[Model(&[1, 1, -71])]);
+        let yes = packet(source, 2, Violation(Then), &[Cycle(&[F(2), F(4)])]);
+        assert_eq!(
+            check.replay(&domain, &[&yes]),
+            Err(ReplayError::Projection(Error::Missing))
+        );
+        // Only the premise and the Else guard participate. No body or
+        // denial edge is needed. This does not witness execution of Else.
+        let no = packet(source, 2, Violation(Else), &[Cycle(&[F(1), F(3)])]);
+        let result = check.replay(&domain, &[&yes, &no]);
+        let boundary = packet(source, 2, Violation(Else), &[Model(&[1, 0, 1])]);
+        if source == &narrow {
+            assert_eq!(result, Ok(Outcome::NoViolationInDomain));
+            assert_eq!(
+                check.replay(&domain, &[&yes, &boundary]),
+                Err(ReplayError::Packet(wire::Error::Replay(
+                    super::BranchError::Branch(0, verum_proof::difference::Failure::FalseRow(1))
+                )))
+            );
+        } else {
+            // On widening only the premise, the cycle weighs zero.
+            assert_eq!(
+                result,
+                Err(ReplayError::Packet(wire::Error::Replay(
+                    super::BranchError::Branch(0, NonnegativeCycle)
+                )))
+            );
+            assert_eq!(
+                check.replay(&domain, &[&yes, &boundary]),
+                Ok(Outcome::Counterexample(Else))
+            );
+        }
+    }
+    let impossible = narrow.replace(
+        "remaining > 0\nensures",
+        "remaining > 0 && remaining <= 0\nensures",
+    );
+    let p = build_integer(&impossible, "cap").unwrap();
+    let empty = Symbolic::prepare(&impossible, &p, &p, 2, 0).unwrap();
+    let clash = packet(&impossible, 2, Domain, &[Cycle(&[F(1), F(2)])]);
+    assert_eq!(empty.replay(&clash, &[]), Ok(Outcome::EmptyDomain));
+}
