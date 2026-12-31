@@ -29,7 +29,7 @@ const folder = mkdtempSync(join(tmpdir(), 'paid-serial-'));
 const save = (name, bytes) => writeFileSync(join(folder, name + '.json'), bytes);
 const calls = [];
 
-function run(name, mode, approval, reason, source = 'matched') {
+function run(name, mode, approval, reason, source = 'matched', attempt = 'matched') {
   const early = reason && !['component_unknown', 'source_order'].includes(reason);
   const proc = spawnSync('python3', ['-IB', adapter, mode, attempts, exposure, folder, register, approval],
       {input: early ? Buffer.from('invalid receiver') : evidence, timeout: 30000});
@@ -50,7 +50,8 @@ function run(name, mode, approval, reason, source = 'matched') {
     for (const field of ['receiver_sha256', 'attempts', 'redelivery']) assert.ok(!(field in result), name);
   } else {
     assert.equal(result.receiver_sha256, fixed.receiver.sha256, name);
-    assert.equal(result.attempts.outcome, 'matched', name);
+    assert.equal(result.attempts.outcome, attempt === 'matched' ? 'matched' : 'unknown', name);
+    assert.equal(result.attempts.reason ?? result.attempts.outcome, attempt, name);
     assert.equal(result.redelivery.reason ?? result.redelivery.outcome, source, name);
     if (source === 'matched') {
       assert.equal(result.redelivery.executions, 2, name);
@@ -60,9 +61,10 @@ function run(name, mode, approval, reason, source = 'matched') {
   if (reason) assert.ok(!('projected' in result), name);
   else if (mode === 'replay') assert.equal(result.projected, 2, name);
   calls.push({name, mode, approval, result: reason ?? result.outcome});
+  return result;
 }
 
-function control(name, edit, {before, after, source, reclose = false} = {}) {
+function control(name, edit, {before, after, source, attempt, reclose = false} = {}) {
   const a = JSON.parse(read('JA')), x = JSON.parse(read('JX'));
   edit(a, x);
   if (reclose) {
@@ -75,12 +77,12 @@ function control(name, edit, {before, after, source, reclose = false} = {}) {
   save('JX', jx);
   save('APPROVAL', post);
   run(name, 'approve', sha(post), before);
-  run(name, 'replay', sha(post), before ?? after, source);
+  return run(name, 'replay', sha(post), before ?? after, source, attempt);
 }
 
 try {
   for (const name of ['REGISTER', 'PLAN', 'P']) save(name, read(name));
-  control('original', () => {});
+  const original = control('original', () => {});
   // JX transport may reorder members. The independently closed source log
   // retains the profile's canonical event order.
   control('reordered-members', (_, x) => {
@@ -109,6 +111,57 @@ try {
   control('early-start', (_, x) => x.events.splice(7, 0, ...x.events.splice(8, 3)),
           {reclose: true, after: 'source_order'});
   control('late-retry', (_, x) => x.events.splice(11, 0, {...x.events[5]}), {reclose: true});
+  // With 'original' these three cases form a 2x2 check at fixed JA, E
+  // and 16 source events. Preserve the order of the reports and commits.
+  // A valid retry to west's own slot cannot stand in for east's delivery.
+  for (const [name, deferCommit, retryWest] of [
+    ['west-commit-after-east-report', true, false],
+    ['retry-instead-of-east', false, true],
+    ['retry-instead-of-east-overlap', true, true],
+  ]) {
+    const result = control(name, (_, x) => {
+      const e = x.events;
+      assert.equal(e.length, 16);
+      assert.deepEqual([5, 7, 13, 14, 15].map(i => e[i].kind),
+                       ['delivery', 'commit', 'delivery', 'report', 'commit']);
+      assert.notEqual(e[5].key, e[13].key);
+      if (retryWest) e[13] = {...e[5]};
+      if (deferCommit) {
+        const [westCommit] = e.splice(7, 1);
+        e.splice(14, 0, westCommit);  // after east's report, before east's commit
+      }
+    }, retryWest
+      ? {reclose: true, after: 'component_unknown', source: 'delivery_unfixed'}
+      : {reclose: true, after: 'source_order'});
+    assert.equal(result.stage, retryWest ? 'replay' : 'composition', name);
+    assert.equal(result.redelivery.outcome, retryWest ? 'unknown' : 'matched', name);
+    if (retryWest) assert.equal(result.redelivery.event, deferCommit ? 13 : 14, name);
+  }
+  // Remove the report and commit for just one slot, retaining both deliveries
+  // and the other slot's full history. Reclose JX independently of JA.
+  const partial = ['west', 'east'].map((slot, i) => ['matched', 'open'].map(attempt => {
+    const name = `missing-${slot}-report-ja-${attempt}`;
+    const result = control(name, (a, x) => {
+      if (attempt === 'open') a.closed_at = null;
+      const removed = x.events.splice(8 * i + 6, 2);
+      assert.deepEqual(removed.map(e => e.kind), ['report', 'commit'], name);
+      assert.ok(removed.every(e => e.key === x.receipts[i].key), name);
+    }, {reclose: true, after: 'component_unknown', source: 'incomplete', attempt});
+    assert.equal(result.stage, 'replay', name);
+    assert.equal(result.redelivery.outcome, 'unknown', name);
+    const post = readFileSync(join(folder, 'APPROVAL.json'));
+    assert.equal(sha(post), result.approval_sha256, name);
+    assert.equal(result.redelivery.journal_blake3, JSON.parse(post).redelivery.blake3, name);
+    return result;
+  }));
+  const [[west, westOpen], [east, eastOpen]] = partial;
+  // Hold one journal constant and compare its complete native response.
+  for (const [closed, open] of partial) {
+    assert.deepEqual(closed.attempts, original.attempts);
+    assert.deepEqual(closed.redelivery, open.redelivery);
+  }
+  assert.deepEqual(westOpen.attempts, eastOpen.attempts);
+  assert.notEqual(west.redelivery.journal_blake3, east.redelivery.journal_blake3);
   console.log(JSON.stringify({count: calls.length, calls}));
 } finally {
   rmSync(folder, {recursive: true});
