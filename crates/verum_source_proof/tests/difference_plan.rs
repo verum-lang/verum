@@ -24,6 +24,8 @@ mod coverage;
 mod domain;
 #[path = "difference_plan/early.rs"]
 mod early;
+#[path = "difference_plan/physical.rs"]
+mod physical;
 #[path = "difference_plan/select.rs"]
 mod select;
 
