@@ -17,7 +17,7 @@ use crate::interpreter::dispatch_table::handlers::permits_native_body;
 use crate::module::{Constant, FunctionId, VbcModule};
 use crate::typed_facts::{OwnershipFact, TypedExecutionFacts, TypedFactsError, ValueRep};
 use crate::types::{TypeId, TypeRef};
-use verum_common::{List, Map, Set, Text};
+use verum_common::{List, Map, Set, Shared, Text};
 
 /// Decode a pure unary f64 `MathExtended` instruction (`SqrtF64`, `AbsF64`,
 /// `ExpF64`, or `LogF64`) with exact `[dst, src]` register operands, failing
@@ -127,6 +127,29 @@ pub struct VerifiedNativeCall {
     pub callee_view_count: u8,
 }
 
+/// Share the immutable call descriptor, never the result of a resolution.
+/// The resolver still runs at every call site: depth, metering, ownership,
+/// and even the nominated address may differ for one function ID. The
+/// descriptor belongs to this verification pass, never to a global cache.
+#[derive(Default)]
+struct CallDescriptors {
+    last: Option<(FunctionId, Shared<VerifiedNativeCall>)>,
+}
+
+impl CallDescriptors {
+    fn retain(&mut self, target: FunctionId, call: VerifiedNativeCall) -> Shared<VerifiedNativeCall> {
+        if let Some((last, descriptor)) = &self.last
+            && *last == target
+            && **descriptor == call
+        {
+            return descriptor.clone();
+        }
+        let descriptor = Shared::new(call);
+        self.last = Some((target, descriptor.clone()));
+        descriptor
+    }
+}
+
 /// Outcome of attempting to resolve a direct scalar callee during verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalleeResolution {
@@ -163,7 +186,7 @@ pub struct VerifiedInstruction {
     /// losslessly (e.g. trailing `DebugPrint` after a verified scalar loop).
     pub deopt_to_tier0: bool,
     /// Verified direct pure-scalar or read-only-view native callee for `Instruction::Call`.
-    pub native_callee: Option<VerifiedNativeCall>,
+    pub native_callee: Option<Shared<VerifiedNativeCall>>,
     /// For a view-forwarding `Instruction::Call`: maps each callee view index
     /// (`0..count`) to the caller's `view_params` index (`0..MAX_JIT_VIEWS`).
     pub call_view_map: Option<([u8; MAX_JIT_VIEWS], u8)>,
@@ -179,7 +202,7 @@ impl VerifiedInstruction {
     /// stop retires the branch and resumes before the target instruction.
     pub(super) fn deopt_resume_index(&self, idx: usize) -> Option<usize> {
         if self.deopt_to_tier0
-            || self.native_callee.is_some_and(|callee| callee.fast_entry_ptr.is_none())
+            || self.native_callee.as_deref().is_some_and(|callee| callee.fast_entry_ptr.is_none())
             || match self.instr {
                 Instruction::GetE { .. }
                 | Instruction::SetE { .. }
@@ -907,6 +930,7 @@ pub(super) fn verify_resolved_region(
 
     // Pass 1: decode every instruction linearly, check opcodes, register bounds,
     // and resolve constants / verified native callees.
+    let mut calls = CallDescriptors::default();
     let mut instructions: List<VerifiedInstruction> = List::new();
     let mut pc_to_index: Map<u32, usize> = Map::new();
     let mut has_calls = false;
@@ -947,7 +971,7 @@ pub(super) fn verify_resolved_region(
         let next_pc = offset as u32;
         let mut const_bits: Option<i64> = None;
         let mut deopt_to_tier0 = false;
-        let mut native_callee: Option<VerifiedNativeCall> = None;
+        let mut native_callee = None;
 
         match &instr {
             Instruction::Nop => {}
@@ -1197,7 +1221,7 @@ pub(super) fn verify_resolved_region(
                 };
                 match resolution {
                     CalleeResolution::Native(nc) => {
-                        native_callee = Some(nc);
+                        native_callee = Some(calls.retain(callee_id, nc));
                         has_calls = true;
                     }
                     CalleeResolution::ConstGetter { bits, .. } if args.count == 0 => {
@@ -1905,7 +1929,7 @@ pub(super) fn verify_resolved_region(
                     let cf = facts.get(FunctionId(*callee_raw)).expect("const getter fact");
                     out[usize::from(dst.0)] = rep_to_slot_kind(cf.return_rep);
                 } else {
-                let nc = item.native_callee.expect("verified native callee");
+                let nc = item.native_callee.as_deref().expect("verified native callee");
                 let cf = facts.get(FunctionId(*callee_raw)).expect("callee fact");
                 let cv_count = usize::from(nc.callee_view_count);
                 if cv_count == 0 {
@@ -2898,16 +2922,36 @@ fn osr_chain_spans(
     decoded: &[(u32, u32, Instruction)],
     indices: &Map<u32, usize>,
     allowed: impl Fn(&Instruction) -> bool,
+    address_taken: &RegisterSet,
 ) -> List<(usize, usize)> {
     use Instruction as I;
 
+    // Suppressing an intermediate resume must preserve any externally
+    // observable slot. Check the participating loops AND their bridges.
+    // A reference elsewhere in the function need not split every chain.
+    let has_addresses = *address_taken != RegisterSet::default();
+    let independent = |op: &Instruction| {
+        if !has_addresses {
+            return true;
+        }
+        let exposed = |r: Reg| address_taken.contains(usize::from(r.0));
+        if osr_instr_def(op).is_some_and(exposed) {
+            return false;
+        }
+        let mut borrowed = false;
+        osr_instr_uses(op, |src| borrowed |= exposed(src));
+        !borrowed
+    };
     let mut spans = List::new();
     let mut run: Option<(usize, usize, usize)> = None;
     for osr in loops {
         let start = indices[&osr.entry_pc];
         let count = osr.region.instructions.len() - osr.exit_pcs.len();
         let end = start + count - 1;
-        let clean = osr.exit_pcs.as_slice() == [decoded[end].1]
+        // A relocation can invalidate the cross-loop alias check even in
+        // the first loop. Rebuild all views on a separate OSR entry.
+        let clean = !osr.region.has_runtime_ops
+            && osr.exit_pcs.as_slice() == [decoded[end].1]
             && osr
                 .region
                 .view_params
@@ -2920,15 +2964,15 @@ fn osr_chain_spans(
                     // image resolver already required a pure scalar callee
                     // here. It cannot touch a pinned view or spend loop fuel.
                     !i.deopt_to_tier0
+                        && independent(&i.instr)
                         && (!matches!(i.instr, I::Call { .. })
-                            || i.native_callee.is_some_and(|nc| {
+                            || i.native_callee.as_deref().is_some_and(|nc| {
                                 nc.callee_view_count == 0 && !nc.callee_has_backedge
                             }))
                 });
         if let Some((first, last, tail)) = run {
             if clean
                 && !osr.region.has_calls
-                && !osr.region.has_runtime_ops
                 && tail < start
                 && decoded[tail + 1..start].iter().all(|(_, _, op)| {
                     matches!(
@@ -2946,7 +2990,7 @@ fn osr_chain_spans(
                             | I::UnaryF { .. }
                             | I::BinaryF { .. }
                             | I::BinaryI { .. }
-                    ) && allowed(op)
+                    ) && allowed(op) && independent(op)
                 })
             {
                 run = Some((first, start, end));
@@ -3070,7 +3114,7 @@ fn verify_loop_regions(
     // A reference may reach a slot indirectly through a later Deref or a
     // call. Until the last alias can be proved dead, a direct-use analysis
     // alone cannot discard the value, even after copying the reference.
-    let mut address_taken = [false; MAX_JIT_REGISTERS as usize];
+    let mut address_taken = RegisterSet::default();
     let mut offset = 0usize;
     while offset < body.len() {
         if decoded.len() >= MAX_JIT_INSTRUCTIONS {
@@ -3086,11 +3130,15 @@ fn verify_loop_regions(
             | Instruction::RefLocal { src, .. }
             | Instruction::RefObj { src, .. }
             | Instruction::RefChecked { src, .. }
-            | Instruction::RefUnsafe { src, .. } => {
-                let Some(slot) = address_taken.get_mut(usize::from(src.0)) else {
+            | Instruction::RefUnsafe { src, .. }
+            // Shared and mutable method receivers can borrow a caller
+            // register implicitly. Only dispatch knows the selected shape.
+            | Instruction::CallM { receiver: src, .. }
+            | Instruction::CallContextMethod { receiver: src, .. } => {
+                if src.0 >= desc.register_count {
                     return results;
-                };
-                *slot = true;
+                }
+                address_taken.insert(usize::from(src.0));
             }
             _ => {}
         }
@@ -3131,7 +3179,7 @@ fn verify_loop_regions(
             Instruction::DropTyped { src, type_ref } => {
                 // The native scalar drop does not revoke a CBGR slot.
                 reg_ok(*src)
-                    && !address_taken[usize::from(src.0)]
+                    && !address_taken.contains(usize::from(src.0))
                     && is_trivial_scalar_type_ref(type_ref)
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
@@ -3394,6 +3442,7 @@ fn verify_loop_regions(
 
     let n_regs = usize::from(desc.register_count);
 
+    let mut calls = CallDescriptors::default();
     let mut ranges = intervals.into_iter();
     let mut joining = false;
     'interval: loop {
@@ -3402,12 +3451,12 @@ fn verify_loop_regions(
             && !joining
             && chains.is_some()
             && results.len() > 1
-            && !address_taken.contains(&true)
         {
             // A single second pass over disjoint spans. Never join joined graphs.
             joining = true;
-            ranges = osr_chain_spans(&results, &decoded, &pc_to_full_idx, &is_osr_op_allowed)
-                .into_iter();
+            ranges = osr_chain_spans(
+                &results, &decoded, &pc_to_full_idx, &is_osr_op_allowed, &address_taken,
+            ).into_iter();
             ranges.next()
         } else {
             range
@@ -3438,7 +3487,8 @@ fn verify_loop_regions(
         // becomes a recoverable `deopt_to_tier0` exit barrier; loops whose
         // backedge cannot be reached without hitting a deopt are rejected.
         let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
-        let mut loop_native_callees: Vec<Option<VerifiedNativeCall>> = vec![None; body_len];
+        let mut loop_native_callees: List<Option<Shared<VerifiedNativeCall>>> =
+            List::from_elem(None, body_len);
         let mut loop_deopt: Vec<bool> = vec![false; body_len];
         let mut has_cold_deopt = false;
         let mut loop_has_calls = false;
@@ -3482,7 +3532,7 @@ fn verify_loop_regions(
                                     && nc.callee_view_count > 0
                                     && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
                         {
-                            loop_native_callees[rel] = Some(nc);
+                            loop_native_callees[rel] = Some(calls.retain(callee_id, nc));
                             true
                         }
                         _ => false,
@@ -3698,7 +3748,7 @@ fn verify_loop_regions(
                         ..
                     } => {
                         if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
-                            let nc_opt = loop_native_callees[rel];
+                            let nc_opt = loop_native_callees[rel].as_deref();
                             for k in 0..u16::from(args.count) {
                                 if usize::from(args.start.0.saturating_add(k)) != reg {
                                     continue;
@@ -4402,7 +4452,7 @@ fn verify_loop_regions(
                 native_callee: if is_deopt {
                     None
                 } else {
-                    loop_native_callees[rel]
+                    loop_native_callees[rel].take()
                 },
                 call_view_map: None,
                 resolved_field_kind: None,
@@ -4886,7 +4936,7 @@ fn verify_loop_regions(
                         } else {
                             false
                         }
-                    } else if let Some(nc) = item.native_callee
+                    } else if let Some(nc) = item.native_callee.as_deref()
                         && let Some(cf) = facts.get(FunctionId(*callee_raw))
                         && cf.param_reps.len() == usize::from(args.count)
                     {
@@ -5206,7 +5256,7 @@ fn verify_loop_regions(
                 };
                 for &wr in &written_regs {
                     let r = usize::from(wr);
-                    if !address_taken[r] && !fn_live[full_resume_idx].contains(r) {
+                    if !address_taken.contains(r) && !fn_live[full_resume_idx].contains(r) {
                         // Deadness depends only on the resume PC. Filter this
                         // row in place even if multiple branches name it. Live
                         // slots still need the inheritance check on every edge.

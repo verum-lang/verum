@@ -237,6 +237,20 @@ impl RegisterFile {
         }
     }
 
+    /// Preserve the physical demand from reserve() and the fixed
+    /// guest slot limit, just as for ordinary interpreted calls.
+    pub(crate) fn frame_overflow(depth: usize) -> super::InterpreterError {
+        super::InterpreterError::StackOverflow { depth, max_depth: MAX_SIZE }
+    }
+
+    /// Register capacity available to an elided call chain without
+    /// publishing frames or changing any slot generations.
+    #[inline]
+    pub(crate) fn frame_room(&self) -> usize {
+        let limit = self.pages.as_ref().map_or(MAX_SIZE, RegisterPages::active_limit);
+        limit.saturating_sub(self.top)
+    }
+
     /// Fallibly allocates registers for a new frame.
     ///
     /// Returns the base offset for the frame's registers, or the
@@ -688,6 +702,15 @@ impl RegisterFile {
         } else {
             base <= physical && (physical as usize) < self.top
         }
+    }
+
+    /// Reading an address-exposed native cell can allocate an integer handle.
+    /// A runtime bridge may only reuse already materialized register values.
+    pub(crate) fn has_native_cell_in_window(&self, base: u32, count: u16) -> bool {
+        !self.native_scalars.is_empty() && (0..count).any(|reg| {
+            let slot = self.physical_slot(base + u32::from(reg));
+            self.native_scalars.contains_key(&slot)
+        })
     }
 
     /// Gets a register value.

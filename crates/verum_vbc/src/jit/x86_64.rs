@@ -5599,7 +5599,7 @@ pub fn emit_region_for_abi(
                     continue;
                 }
                 debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
-                let nc = item.native_callee.expect("verified native callee");
+                let nc = item.native_callee.as_deref().expect("verified native callee");
                 if let Some(fast_ptr) = nc.fast_entry_ptr {
                     if nc.callee_return_kind == ScalarSlotKind::Float {
                         // Fast Float leaf call `(XMM0..XMM3) -> XMM0` (volatile on SysV + Win64).

@@ -65,6 +65,37 @@ fn check_bypass(module: VbcModule, setup: I, op: I, must_exit: bool) {
     let region = &osr.region;
     let site = &region.instructions[3];
     assert_eq!(site.deopt_to_tier0, must_exit, "{:?}", site.instr);
+    // Both a cold opcode using r2 and a synthetic exit flush earlier
+    // definitions only. Check the native spill before sparse VM writeback.
+    if must_exit {
+        assert_eq!(osr_window_words(&osr), Some(2));
+        if host_supports_native_jit() {
+            let emitted = emit_host_region(region, true).unwrap();
+            let mut arena = ExecCodeArena::new();
+            let ptr = arena.allocate(emitted.code.as_slice()).unwrap().as_ptr() as usize;
+            for (start, fuel, status, pc, result, steps) in [
+                (4, 0, STATUS_DEOPT_TO_TIER0, osr.exit_pcs[0], 4, 1),
+                (0, 0, STATUS_FUEL_EXHAUSTED, osr.entry_pc, 1, 4),
+                (0, 3, STATUS_DEOPT_TO_TIER0, site.pc, 4, 15),
+            ] {
+                for tail in [0_i64, i64::MIN] {
+                    let mut buf = [start, 4, tail, !tail];
+                    let mut retired = 0;
+                    let exit = run_native_window(
+                        ptr,
+                        &mut buf,
+                        std::ptr::null_mut(),
+                        fuel,
+                        &mut retired,
+                        std::ptr::null_mut(),
+                    ).unwrap();
+                    assert_eq!((exit.status, exit.vbc_pc), (status, pc));
+                    assert_eq!((exit.remaining_fuel, retired), (0, steps));
+                    assert_eq!(buf, [result, 4, tail, !tail]);
+                }
+            }
+        }
+    }
     for emitted in [
         aarch64::emit_region(region, true).unwrap(),
         x86_64::emit_region_for_abi(region, true, X86CallingConv::SysV),
@@ -187,7 +218,7 @@ fn many_loops_admit_header_entries_but_exclude_either_external_source_to_an_inte
 
 // r0 and r2 are live inputs, only r1 is live at the return. The high
 // temporary has been assigned before the fault but is dead at all exits.
-fn verified() -> VerifiedOsrLoop {
+fn division_image(temp: Reg) -> Arc<VbcModule> {
     let mut m = VbcModule::new("osr_resumes".into());
     let mut f = FunctionDescriptor::new(m.intern_string("divide"));
     f.id = FunctionId(0);
@@ -215,7 +246,7 @@ fn verified() -> VerifiedOsrLoop {
             offset: 5,
         },
         I::LoadI {
-            dst: Reg(MAX_JIT_REGISTERS - 1),
+            dst: temp,
             value: 91,
         },
         I::BinaryI {
@@ -233,12 +264,86 @@ fn verified() -> VerifiedOsrLoop {
         I::Ret { value: Reg(1) },
     ];
     f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
-    let id = m.add_function(f);
+    m.add_function(f);
     m.header.function_table_count = 1;
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
-    let mut loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    Arc::new(m)
+}
+
+fn verified() -> VerifiedOsrLoop {
+    let m = division_image(Reg(MAX_JIT_REGISTERS - 1));
+    let mut loops = verify_osr_loop_regions(&m, FunctionId(0), &m.typed_facts);
     assert_eq!(loops.len(), 1);
     loops.pop().unwrap()
+}
+
+#[test]
+fn osr_window_preserves_temporary_and_implicit_slots() {
+    let mut osr = verified();
+    // The temporary is dead in every resume row. It can still spill.
+    assert_eq!(osr_window_words(&osr), Some(MAX_JIT_REGISTERS));
+    // Isolate the sources of the bound. These synthetic rows are never run.
+    osr.written_regs.clear();
+    assert_eq!(osr_window_words(&osr), Some(MAX_JIT_REGISTERS));
+    osr.region.instructions.clear();
+    osr.live_in_scalars.clear();
+    assert_eq!(osr_window_words(&osr), Some(1));
+    osr.region.param_count = 4;
+    assert_eq!(osr_window_words(&osr), Some(4));
+    osr.live_in_scalars.push((61, K::Bool));
+    assert_eq!(osr_window_words(&osr), Some(62));
+    osr.written_regs.push(201);
+    assert_eq!(osr_window_words(&osr), Some(202));
+    osr.written_regs.push(MAX_JIT_REGISTERS);
+    assert_eq!(osr_window_words(&osr), None);
+}
+
+#[test]
+fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = division_image(Reg(5));
+    let mut loops = verify_osr_loop_regions(&m, FunctionId(0), &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let osr = loops.pop().unwrap();
+    let fault = osr.region.instructions[2].pc;
+    let mut arena = ExecCodeArena::new();
+    for metered in [false, true] {
+        let entry = JitCache::emit_osr_loop(&mut arena, osr.clone(), metered, &m, &[]).unwrap();
+        assert_eq!((entry.window_words, entry.register_count), (6, MAX_JIT_REGISTERS));
+        for (divisor, fuel, status, pc, expected) in [
+            (0, 2, STATUS_DIVISION_BY_ZERO, fault, 24),
+            (2, 0, STATUS_FUEL_EXHAUSTED, osr.entry_pc, 12),
+            (2, 2, STATUS_DEOPT_TO_TIER0, osr.exit_pcs[0], 6),
+        ] {
+            let run = |count| {
+                let mut storage = EMPTY_WINDOW;
+                let buf = register_window(&mut storage, count).unwrap();
+                assert_eq!(buf.len(), usize::from(count));
+                buf[..4].copy_from_slice(&[2, 24, divisor, 0]);
+                let mut retired = 0;
+                let exit = run_native_window(
+                    entry.entry_ptr,
+                    buf,
+                    std::ptr::null_mut(),
+                    fuel,
+                    &mut retired,
+                    std::ptr::null_mut(),
+                ).unwrap();
+                assert_eq!((exit.status, exit.vbc_pc), (status, pc));
+                let mut state = InterpreterState::new(m.clone());
+                state.registers.push_frame(entry.register_count);
+                let untouched = Reg(MAX_JIT_REGISTERS - 1);
+                state.registers.set(0, untouched, Value::from_i64(-9));
+                entry.resumes.restore(pc, &mut state, 0, buf, &[]).unwrap();
+                assert_eq!(state.registers.get(0, Reg(1)).try_as_i64(), Some(expected));
+                assert_eq!(state.registers.get(0, untouched).try_as_i64(), Some(-9));
+                (exit.remaining_fuel, retired, buf[1], buf[3])
+            };
+            assert_eq!(run(entry.window_words), run(entry.register_count));
+        }
+    }
 }
 
 #[test]

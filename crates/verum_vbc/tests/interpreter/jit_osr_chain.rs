@@ -22,6 +22,11 @@ enum Case {
     GapAccess,
     GapBranch,
     AddressTaken,
+    AddressedLimit,
+    AddressedBridge,
+    IndependentBorrow,
+    MethodReceiver,
+    ContextReceiver,
     MoveView,
     InvalidHandler,
     LaterView,
@@ -29,6 +34,7 @@ enum Case {
     ExtraInput,
     ArrayFault(usize),
     MoreViews { call: bool },
+    Repeated,
 }
 
 fn image(case: Case) -> Arc<VbcModule> {
@@ -44,8 +50,8 @@ fn image(case: Case) -> Arc<VbcModule> {
             ..Default::default()
         });
     }
-    let extended = matches!(case, Case::MoreViews { .. });
-    let calls = matches!(case, Case::MoreViews { call: true });
+    let extended = matches!(case, Case::MoreViews { .. } | Case::Repeated);
+    let calls = matches!(case, Case::MoreViews { call: true } | Case::Repeated);
     if extended || matches!(case, Case::ArrayFault(_) | Case::LaterView | Case::MoveView) {
         for name in ["index", "scratch", "value", "cells"] {
             f.params.push(ParamDescriptor {
@@ -84,6 +90,12 @@ fn image(case: Case) -> Arc<VbcModule> {
     ]);
     for phase in 0..3 {
         if phase > 0 {
+            if matches!(case, Case::AddressedBridge) {
+                code.push(I::LoadI {
+                    dst: Reg(3),
+                    value: 7,
+                });
+            }
             if matches!(case, Case::MoveView) {
                 code.push(I::Mov {
                     dst: Reg(4),
@@ -135,6 +147,27 @@ fn image(case: Case) -> Arc<VbcModule> {
                     dst: Reg(4),
                     src: ACC,
                 },
+                Case::AddressedLimit => I::Ref {
+                    dst: Reg(4),
+                    src: LIMIT,
+                },
+                Case::AddressedBridge | Case::IndependentBorrow => I::Ref {
+                    dst: Reg(4),
+                    src: Reg(3),
+                },
+                Case::MethodReceiver => I::CallM {
+                    dst: Reg(4),
+                    receiver: ACC,
+                    method_id: m.intern_string("observe").0,
+                    args: crate::instruction::RegRange::new(Reg(0), 0),
+                },
+                Case::ContextReceiver => I::CallContextMethod {
+                    dst: Reg(4),
+                    receiver: ACC,
+                    ctx_type: m.intern_string("Observer").0,
+                    member: 0,
+                    args: crate::instruction::RegRange::new(Reg(0), 0),
+                },
                 Case::Alternate => I::JmpCmp {
                     op: CompareOp::Lt,
                     a: LIMIT,
@@ -150,7 +183,14 @@ fn image(case: Case) -> Arc<VbcModule> {
         let array = extended
             || matches!(case, Case::ArrayFault(_) | Case::MoveView)
             || (phase > 0 && matches!(case, Case::LaterView));
-        let body = if array { 6 } else { 4 };
+        let repeated = phase == 0 && matches!(case, Case::Repeated);
+        let body = if repeated {
+            9
+        } else if array {
+            6
+        } else {
+            4
+        };
         code.push(I::JmpCmp {
             op: CompareOp::Ge,
             a: INDEX,
@@ -179,6 +219,22 @@ fn image(case: Case) -> Arc<VbcModule> {
                     src,
                 }
             });
+            if repeated {
+                // Skip only the middle site. A native backedge survives its refusal.
+                code.push(I::JmpCmp {
+                    op: CompareOp::Ne,
+                    a: src,
+                    b: INDEX,
+                    offset: 2,
+                });
+                for (input, dst) in [(src, Reg(4)), (Reg(4), src)] {
+                    code.push(I::Call {
+                        dst,
+                        func_id: 1,
+                        args: crate::instruction::RegRange::new(input, 1),
+                    });
+                }
+            }
             code.push(I::SetE {
                 arr,
                 idx: INDEX,
@@ -197,6 +253,19 @@ fn image(case: Case) -> Arc<VbcModule> {
             src: INDEX,
         });
         code.push(I::Jmp { offset: 1 - body });
+    }
+    if matches!(case, Case::IndependentBorrow) {
+        // The borrowed value is still observable after the joined loops.
+        code.push(I::Deref {
+            dst: Reg(5),
+            ref_reg: Reg(4),
+        });
+        code.push(I::BinaryI {
+            op: crate::instruction::BinaryIntOp::Add,
+            dst: ACC,
+            a: ACC,
+            b: Reg(5),
+        });
     }
     code.push(I::Ret { value: ACC });
     f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
@@ -243,6 +312,66 @@ fn image(case: Case) -> Arc<VbcModule> {
 }
 
 #[test]
+fn unavailable_middle_call_keeps_its_own_cold_pc_and_the_next_link() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = image(Case::Repeated);
+    let mut cursor = 0;
+    let mut pcs = List::new();
+    while cursor < m.get_function(ENTRY).unwrap().bytecode_length as usize {
+        let pc = cursor as u32;
+        if let I::Call { func_id: 1, .. } =
+            crate::bytecode::decode_instruction(&m.bytecode, &mut cursor).unwrap()
+        {
+            pcs.push(pc);
+        }
+    }
+    assert_eq!(pcs.len(), 3);
+    for cold in [false, true] {
+        let mut cache = JitCache::new(&m, 2);
+        let mut seen = 0;
+        let parts = verify::verify_osr_loop_regions_with_callees(
+            &m,
+            ENTRY,
+            &m.typed_facts,
+            &mut |id| {
+                assert_eq!(id, FunctionId(1));
+                seen += 1;
+                if cold && seen == 2 {
+                    CalleeResolution::Unavailable
+                } else {
+                    cache.compile_callee(&m, id, 1)
+                }
+            },
+        );
+        assert_eq!(seen, 3, "resolution must run separately at every site");
+        assert_eq!(parts.len(), 3);
+        let osr = &parts[0];
+        let region = &osr.region;
+        for (i, pc) in pcs.iter().enumerate() {
+            let op = &region.instructions[region.pc_to_index[pc]];
+            assert_eq!(op.pc, *pc);
+            assert_eq!(op.deopt_to_tier0, cold && i == 1);
+            assert_eq!(op.native_callee.is_none(), cold && i == 1);
+        }
+        let first = &region.instructions[region.pc_to_index[&pcs[0]]];
+        let last = &region.instructions[region.pc_to_index[&pcs[2]]];
+        assert!(std::ptr::eq(
+            first.native_callee.as_deref().unwrap(),
+            last.native_callee.as_deref().unwrap(),
+        ));
+        if cold {
+            let code = emit_host_region(region, false).unwrap();
+            let map = OsrResumes::compile(&mut osr.clone(), &code.deopt_pcs).unwrap();
+            let writes = map.at(pcs[1]).expect("missing cold Call resume");
+            assert!(writes.contains(&OsrWrite::Int(INDEX)));
+            assert!(writes.contains(&OsrWrite::Int(Reg(3))));
+        }
+    }
+}
+
+#[test]
 fn only_a_closed_reverified_graph_can_have_a_chain() {
     for case in [
         Case::Straight,
@@ -252,6 +381,11 @@ fn only_a_closed_reverified_graph_can_have_a_chain() {
         Case::GapBranch,
         Case::GapAccess,
         Case::AddressTaken,
+        Case::AddressedLimit,
+        Case::AddressedBridge,
+        Case::IndependentBorrow,
+        Case::MethodReceiver,
+        Case::ContextReceiver,
         Case::MoveView,
         Case::InvalidHandler,
         Case::LaterView,
@@ -285,7 +419,7 @@ fn only_a_closed_reverified_graph_can_have_a_chain() {
         );
         assert_eq!(
             chains.len(),
-            usize::from(matches!(case, Case::Straight)),
+            usize::from(matches!(case, Case::Straight | Case::IndependentBorrow)),
             "{case:?}"
         );
         if let Some(chain) = chains.first() {
@@ -306,8 +440,17 @@ fn only_a_closed_reverified_graph_can_have_a_chain() {
 
 #[test]
 fn three_loops_share_one_live_native_exit_across_repeated_calls() {
+    check_three_loops(Case::Straight, 0);
+}
+
+#[test]
+fn a_borrow_live_across_the_chain_does_not_split_unrelated_loops() {
+    check_three_loops(Case::IndependentBorrow, 2);
+}
+
+fn check_three_loops(case: Case, after: i64) {
     for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
-        let mut vm = InterpreterImage::from_linked(image(Case::Straight))
+        let mut vm = InterpreterImage::from_linked(image(case))
             .unwrap()
             .instantiate(InterpreterConfig {
                 jit_policy,
@@ -322,7 +465,7 @@ fn three_loops_share_one_live_native_exit_across_repeated_calls() {
             let result = vm
                 .execute_function_with_args(ENTRY, &[n, seed].map(Value::from_i64))
                 .unwrap();
-            assert_eq!(result.try_as_i64(), Some(seed + 3 * n));
+            assert_eq!(result.try_as_i64(), Some(seed + 3 * n + after));
             if host_supports_native_jit() && jit_policy == JitPolicy::AllowNative && n > 1 {
                 let after = vm.state.baseline_jit().unwrap().live_frame_exits();
                 assert_eq!(after.returned, before.unwrap().returned + 1);
@@ -582,7 +725,7 @@ fn emission_failures_cannot_replace_original_entries() {
             if attempts - 1 == reject {
                 return None;
             }
-            JitCache::emit_osr_loop(&mut arena, osr, false, 0)
+            JitCache::emit_osr_loop(&mut arena, osr, false, &m, &[])
         });
         assert_eq!(attempts, if reject == 3 { 4 } else { 3 });
         assert_eq!(entries.len(), if reject == 3 { 3 } else { 2 });
@@ -638,6 +781,58 @@ fn scalar_head_and_later_view_recheck_aliases_on_every_entry() {
 }
 
 #[test]
+fn a_wide_native_child_uses_its_own_window_inside_a_compact_chain() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut module = (*image(Case::MoreViews { call: true })).clone();
+    for id in [ENTRY, FunctionId(1)] {
+        module.get_function_mut(id).unwrap().register_count = verify::MAX_JIT_REGISTERS;
+    }
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let mut vm = InterpreterImage::from_linked(Arc::new(module))
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            timeout_ms: 0,
+            max_instructions: 0,
+            count_instructions: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let left = vm.alloc_list(&[Value::from_i64(10); 3]).unwrap();
+    let right = vm.alloc_list(&[Value::from_i64(20); 3]).unwrap();
+    let mut args = [3, 7, 0, 0, 0, 0, 0].map(Value::from_i64);
+    args[5] = left;
+    args[6] = right;
+    for i in 1..=2 {
+        let before = vm.state.baseline_jit().unwrap().live_frame_exits();
+        let result = vm.execute_function_with_args(ENTRY, &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(7));
+        for (cells, value) in [(left, 10 + i), (right, 20 + 2 * i)] {
+            let elements = vm.state.list_elements(cells).unwrap();
+            assert_eq!(elements.len(), 3);
+            assert!(elements.iter().all(|v| v.try_as_i64() == Some(value)));
+        }
+        let cache = vm.state.baseline_jit().unwrap();
+        let JitSlot::Compiled(child) = &cache.slots[1] else {
+            panic!("expected a native child");
+        };
+        assert!(child.fast_entry_ptr().is_none());
+        let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
+            panic!("expected an installed OSR group");
+        };
+        let head = &cache.loop_groups[group][0];
+        let chain = head.chain.as_deref().unwrap();
+        assert_eq!(chain.register_count, verify::MAX_JIT_REGISTERS);
+        assert_eq!(chain.nested_registers, u32::from(verify::MAX_JIT_REGISTERS));
+        assert_eq!((head.window_words, chain.window_words), (6, 7));
+        assert_eq!(cache.live_frame_exits().returned - before.returned, 1);
+        assert_eq!(cache.live_frame_exits().deoptimized, before.deoptimized);
+    }
+}
+
+#[test]
 fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
     if !host_supports_native_jit() {
         return;
@@ -661,10 +856,19 @@ fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
         assert_eq!((first.view_params.len(), chain.view_params.len()), (1, 2));
         assert!(first.nested_frames > 0);
         assert_eq!(first.nested_frames, chain.nested_frames);
+        // Only the head contains a native call. Joining a call-free
+        // successor cannot increase the register demand of that call.
+        assert_eq!((first.nested_registers, chain.nested_registers), (2, 2));
         let mut slots = [0_u64; 2];
         let views = slots.each_mut().map(|slot| JitArrayView { data: slot, len: 1 });
         assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views[..1])), first));
         assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views)), chain));
+        let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
+            panic!("expected independent OSR entries");
+        };
+        let entries = &cache.loop_groups[group];
+        assert!(entries.len() > 1);
+        assert!(entries.iter().skip(1).all(|e| e.nested_registers == 0));
     }
 }
 

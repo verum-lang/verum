@@ -1109,7 +1109,7 @@ pub(crate) fn compute_loop_reg_plan(
                         ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
                         _ => disq!(dst.0),
                     }
-                } else if let Some(nc) = item.native_callee {
+                } else if let Some(nc) = item.native_callee.as_deref() {
                     for k in 0..u16::from(args.count) {
                         let ar = args.start.0 + k;
                         match kind_of(ar) {

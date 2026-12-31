@@ -7,7 +7,7 @@ use crate::{
         CbgrTarget, CbgrViolationKind,
         dispatch_table::handlers::{
             jit_views::{chain_owners_disjoint, resolve_live_view_table},
-            memory_collections::set_field,
+            memory_collections::{get_index, set_field},
         },
     },
     jit::{
@@ -45,12 +45,28 @@ fn writer() -> Interpreter {
 }
 
 fn update(vm: &mut Interpreter, receiver: Value, index: Value) -> Result<(), InterpreterError> {
+    update_value(vm, receiver, index, Value::from_i64(91))
+}
+
+fn update_value(
+    vm: &mut Interpreter,
+    receiver: Value,
+    index: Value,
+    value: Value,
+) -> Result<(), InterpreterError> {
     let state = &mut vm.state;
     state.set_reg(Reg(0), receiver);
     state.set_reg(Reg(1), index);
-    state.set_reg(Reg(2), Value::from_i64(91));
+    state.set_reg(Reg(2), value);
     state.set_pc(1);
     DISPATCH_TABLE[Opcode::SetE as usize](state).map(|_| ())
+}
+
+fn read_first(vm: &mut Interpreter, receiver: Value) -> Result<Value, InterpreterError> {
+    vm.state.set_reg(Reg(0), receiver);
+    vm.state.set_reg(Reg(1), Value::from_i64(0));
+    get_index(&mut vm.state, Reg(2), Reg(0), Reg(1))?;
+    Ok(vm.state.get_reg(Reg(2)))
 }
 
 fn element(vm: &Interpreter, owner: Value) -> i64 {
@@ -68,6 +84,115 @@ fn denied(result: Result<(), InterpreterError>, bit: u16) {
         Err(InterpreterError::CapabilityDenied { required, actual })
             if required == u64::from(bit) && actual & required == 0
     ));
+}
+
+#[test]
+fn direct_and_packed_array_fallback_preserves_the_entire_loan() {
+    use super::super::{ViewStorage as Shape, resolve_live_indexed_view as resolve};
+    use crate::interpreter::heap::typed_array_element_spec;
+    let shape = Shape::Array { length: Some(1) };
+    for kind in [
+        TypeId::ARRAY,
+        TypeId::U8,
+        TypeId::U16,
+        TypeId::U32,
+        TypeId::U64,
+        TypeId::F32,
+        TypeId::F64,
+    ] {
+        let mut vm = writer();
+        let (owner, zero, next) = if let Some((width, float)) = typed_array_element_spec(kind) {
+            let object = vm
+                .state
+                .heap
+                .alloc_with_init(kind, width, |data| data.fill(0))
+                .unwrap();
+            let (zero, next) = if float {
+                (Value::from_f64(0.0), Value::from_f64(91.5))
+            } else {
+                (Value::from_i64(0), Value::from_i64(91))
+            };
+            (Value::from_ptr(object.as_ptr()), zero, next)
+        } else {
+            let zero = Value::from_i64(0);
+            (slots(&mut vm, kind, &[zero]), zero, Value::from_i64(91))
+        };
+        vm.state.set_reg(Reg(4), owner);
+        let outer = Value::cbgr_regref(3, vm.state.registers.get_generation(3), true);
+        let generation = vm.state.registers.get_generation(4);
+        for mutable in [false, true] {
+            let inner = Value::cbgr_regref(4, generation, mutable);
+            vm.state.set_reg(Reg(3), inner);
+            for loan in [inner, outer] {
+                assert_eq!(
+                    resolve(&vm.state, loan, shape, true).is_some(),
+                    kind == TypeId::ARRAY && mutable,
+                );
+                let result = update_value(&mut vm, loan, Value::from_i64(0), next);
+                if mutable {
+                    result.unwrap();
+                } else {
+                    denied(result, Capabilities::WRITE);
+                }
+                let expected = if mutable { next } else { zero };
+                assert_eq!(read_first(&mut vm, loan).unwrap().bits(), expected.bits());
+            }
+        }
+        vm.state.registers.bump_generation(4);
+        assert!(resolve(&vm.state, outer, shape, true).is_none());
+        assert!(matches!(
+            update_value(&mut vm, outer, Value::from_i64(0), zero),
+            Err(InterpreterError::CbgrPanic { failure, .. })
+                if failure.kind == CbgrViolationKind::GenerationMismatch
+        ));
+        assert_eq!(read_first(&mut vm, owner).unwrap().bits(), next.bits());
+    }
+}
+
+#[test]
+fn fallback_checks_current_owner_rights_before_touching_the_element() {
+    use super::super::{ViewStorage as Shape, resolve_live_indexed_view as resolve};
+    let shape = Shape::Array { length: None };
+    for missing in [Capabilities::READ, Capabilities::WRITE] {
+        let mut vm = writer();
+        let owner = slots(&mut vm, TypeId::ARRAY, &[Value::from_i64(73)]);
+        assert!(resolve(&vm.state, owner, shape, true).is_some());
+        let header = owner.as_ptr::<crate::interpreter::ObjectHeader>();
+        // SAFETY: the live fixture has no outstanding view.
+        unsafe { (*header).attenuate_capabilities(!missing) };
+        assert!(resolve(&vm.state, owner, shape, true).is_none());
+        assert_eq!(
+            resolve(&vm.state, owner, shape, false).is_some(),
+            missing != Capabilities::READ
+        );
+        denied(update(&mut vm, owner, Value::from_i64(0)), missing);
+        let result = read_first(&mut vm, owner);
+        if missing == Capabilities::READ {
+            denied(result.map(|_| ()), missing);
+            assert_eq!(vm.state.get_reg(Reg(2)).try_as_i64(), Some(91));
+        } else {
+            assert_eq!(result.unwrap().try_as_i64(), Some(73));
+        }
+    }
+}
+
+#[test]
+fn shared_map_index_cannot_reach_insert_or_replace() {
+    use crate::interpreter::dispatch_table::handlers::empty_collection::Storage;
+    let mut vm = writer();
+    let (object, _) = Storage::Map.allocate(&mut vm.state, 4).unwrap();
+    let owner = Value::from_ptr(object.as_ptr());
+    vm.state.set_reg(Reg(4), owner);
+    let shared = Value::cbgr_regref(4, vm.state.registers.get_generation(4), false);
+    let key = Value::from_i64(0);
+    denied(update(&mut vm, shared, key), Capabilities::WRITE);
+    assert_eq!(
+        read_first(&mut vm, shared).unwrap().bits(),
+        Value::unit().bits()
+    );
+    update_value(&mut vm, owner, key, Value::from_i64(42)).unwrap();
+    denied(update(&mut vm, shared, key), Capabilities::WRITE);
+    assert_eq!(read_first(&mut vm, owner).unwrap().try_as_i64(), Some(42));
 }
 
 #[test]
@@ -128,6 +253,7 @@ fn managed_views_recheck_both_allocations_for_each_access() {
                 Value::from_ptr(backing.as_ptr()),
             );
             assert!(resolve_live_list_view(&vm.state, owner, true).is_some());
+            assert_eq!(read_first(&mut vm, owner).unwrap().try_as_i64(), Some(73));
             let header = if descriptor {
                 owner.as_ptr::<crate::interpreter::ObjectHeader>()
             } else {
@@ -142,6 +268,13 @@ fn managed_views_recheck_both_allocations_for_each_access() {
                 missing != Capabilities::READ
             );
             denied(update(&mut vm, owner, Value::from_i64(0)), missing);
+            let read = read_first(&mut vm, owner);
+            if missing == Capabilities::READ {
+                denied(read.map(|_| ()), missing);
+                assert_eq!(vm.state.get_reg(Reg(2)).try_as_i64(), Some(91));
+            } else {
+                assert_eq!(read.unwrap().try_as_i64(), Some(73));
+            }
             // Inspect the fixture directly even when a language read is disallowed.
             // SAFETY: one_element allocated one initialized Value in this backing.
             let word = unsafe { backing.data_ptr().cast::<Value>().read_unaligned() };
@@ -533,6 +666,9 @@ fn native_backing_identity_is_recomputed_for_the_same_descriptor_and_payload() {
         // The ordinary reader accepts both references to the same extent.
         let direct = DirectList::borrow(&vm.state, owner).unwrap();
         assert_eq!(direct.get(0).unwrap().try_as_i64(), Some(73));
+        update(&mut vm, loan, Value::from_i64(0)).unwrap();
+        assert_eq!(read_first(&mut vm, loan).unwrap().try_as_i64(), Some(91));
+        update_value(&mut vm, loan, Value::from_i64(0), Value::from_i64(73)).unwrap();
         for shape in [
             Shape::List,
             Shape::Array { length: None },

@@ -84,6 +84,11 @@ pub(super) fn resolve_live_indexed_view(
     if bytes != header.size as usize || (writable && exposed(state, owner.addr())) {
         return None;
     }
+    let extent = if writable {
+        Extent::ManagedWrite
+    } else {
+        Extent::ManagedRead
+    };
     if header.type_id == crate::TypeId::ARRAY {
         // A fixed array embedded in a record must be the field's own
         // direct object. An indirect List may still use its descriptor.
@@ -94,8 +99,7 @@ pub(super) fn resolve_live_indexed_view(
             || header.flags.contains(heap::ObjectFlags::VARIANT)
             || !bytes.is_multiple_of(size_of::<Value>())
             || length.is_some_and(|_| bytes != hint)
-            || header.capabilities & Capabilities::READ == 0
-            || (writable && header.capabilities & Capabilities::WRITE == 0)
+            || !header.has_capability(extent.required())
         {
             return None;
         }
@@ -104,11 +108,6 @@ pub(super) fn resolve_live_indexed_view(
     if header.type_id != crate::TypeId::LIST {
         return None;
     }
-    let extent = if writable {
-        Extent::ManagedWrite
-    } else {
-        Extent::ManagedRead
-    };
     // SAFETY: the exact allocation, live header and physical extent were
     // verified above. Decode the descriptor before releasing the heap loan.
     let (storage, exact_backing) =
@@ -144,6 +143,7 @@ impl Extent {
 
     /// Reference authority is checked by the caller. Both allocations can
     /// further restrict access. Never treat READ alone as READ plus WRITE.
+    #[inline]
     fn required(self) -> u16 {
         match self {
             Self::Physical => 0,
@@ -152,8 +152,89 @@ impl Extent {
         }
     }
 
+    #[inline]
     fn check_access(self, actual: u16) -> InterpreterResult<()> {
         super::byte_span::require(actual, self.required() & !actual)
+    }
+}
+
+/// The register loan and the live owner independently constrain indexed
+/// access. Keep direct GetE/SetE and native array admission on the same
+/// permission mask as managed List descriptors and their backings.
+#[inline]
+pub(super) fn check_index_access(actual: u16, writable: bool) -> InterpreterResult<()> {
+    let extent = if writable {
+        Extent::LiveWrite
+    } else {
+        Extent::LiveRead
+    };
+    extent.check_access(actual)
+}
+
+/// Exact membership for one indexed operation. Only a mutable VM borrow
+/// can attach the original receiver place and make a store available.
+pub(super) struct IndexOwner<'vm, Loan = ()> {
+    state: &'vm InterpreterState,
+    owner: *mut heap::ObjectHeader,
+    loan: Loan,
+}
+
+impl<'vm> IndexOwner<'vm> {
+    #[inline]
+    pub(super) fn lookup(state: &'vm InterpreterState, value: Value) -> Option<Self> {
+        if !value.is_regular_ptr() {
+            return None;
+        }
+        let owner = value.as_ptr::<heap::ObjectHeader>();
+        (!owner.is_null() && state.heap.contains(owner)).then_some(Self { state, owner, loan: () })
+    }
+
+    #[inline]
+    pub(super) fn for_store(
+        state: &'vm mut InterpreterState,
+        place: &'vm ReceiverPlace,
+    ) -> Option<IndexOwner<'vm, &'vm ReceiverPlace>> {
+        let Self { state, owner, .. } = Self::lookup(state, place.value)?;
+        Some(IndexOwner { state, owner, loan: place })
+    }
+
+    /// GetE reads the initialized prefix. Return the address as a Hessian
+    /// identity only, before the destination register can replace the owner.
+    #[inline]
+    pub(super) fn read_list(self, index: Value) -> InterpreterResult<(Value, *mut u8)> {
+        let storage = self.storage(Extent::LiveRead)?;
+        storage.read_at(storage.live_index(index)?)
+    }
+}
+
+impl<Loan> IndexOwner<'_, Loan> {
+    #[inline]
+    pub(super) fn header(&self) -> &heap::ObjectHeader {
+        // SAFETY: lookup checked the exact header in the still-borrowed heap.
+        unsafe { &*self.owner }
+    }
+
+    #[inline]
+    fn storage(self, extent: Extent) -> InterpreterResult<Storage> {
+        // SAFETY: the live pointer and its state come from the same lookup.
+        // The descriptor and its separate backing still require validation.
+        unsafe { Storage::from_descriptor::<false>(self.state, self.owner, extent) }
+            .map(|(storage, _)| storage)
+    }
+}
+
+impl IndexOwner<'_, &ReceiverPlace> {
+    #[inline]
+    pub(super) fn write_list(self, idx: crate::instruction::Reg, value: Value) -> InterpreterResult<()> {
+        let index = self.state.get_reg(idx);
+        self.write_value(index, value)
+    }
+
+    #[inline]
+    fn write_value(self, index: Value, value: Value) -> InterpreterResult<()> {
+        self.loan.require_write()?;
+        let storage = self.storage(Extent::LiveWrite)?;
+        storage.write(storage.live_index(index)?, value)
     }
 }
 
@@ -171,17 +252,10 @@ impl Storage {
         Self::from_owner(state, resolve_receiver(state, value)?, Extent::Physical)
     }
 
-    /// GetE has already peeled its receiver. Do not dereference it again.
     fn from_owner(state: &InterpreterState, value: Value, extent: Extent) -> InterpreterResult<Self> {
-        if !value.is_regular_ptr() {
-            return Err(invalid("List storage requires a live List object"));
-        }
-        let owner = value.as_ptr::<heap::ObjectHeader>();
-        if owner.is_null() || !state.heap.contains(owner) {
-            return Err(invalid("List storage requires a live List object"));
-        }
-        // SAFETY: contains established exact membership in the borrowed heap.
-        unsafe { Self::from_descriptor::<false>(state, owner, extent) }.map(|(storage, _)| storage)
+        IndexOwner::lookup(state, value)
+            .ok_or_else(|| invalid("List storage requires a live List object"))?
+            .storage(extent)
     }
 
     /// The second result identifies an exact backing header for this lookup
@@ -1101,24 +1175,6 @@ pub(super) fn visit_live_elements(
     Ok(())
 }
 
-/// GetE reads the initialized prefix. The storage intrinsic below may also
-/// read a slot initialized by its caller above the owner's current length.
-pub(super) fn get_index(
-    state: &mut InterpreterState,
-    dst: crate::instruction::Reg,
-    owner: Value,
-    index: Value,
-) -> InterpreterResult<()> {
-    let storage = Storage::from_owner(state, owner, Extent::LiveRead)?;
-    let index = storage.live_index(index)?;
-    let (value, address) = storage.read_at(index)?;
-    state.set_reg(dst, value);
-    if state.hessian_input.is_some() && storage.encoding == crate::TypeId::LIST {
-        bind_hessian_address(state, dst, address, value)?;
-    }
-    Ok(())
-}
-
 /// Direct SetE inside an exclusive frame visit. Admission via
 /// DirectList::borrow_frame_output established disjoint, unprojected
 /// allocations. The caller checks the pinned owner and interior loans.
@@ -1155,17 +1211,18 @@ pub(super) fn store_frame_word(
         && storage.write(index, value).is_ok()
 }
 
-/// SetE can update only the initialized prefix. The physical storage
-/// intrinsic has a distinct capacity contract for initialization.
+#[cfg(test)]
 pub(super) fn set_index(
     state: &mut InterpreterState,
     place: &ReceiverPlace,
     index: Value,
     value: Value,
 ) -> InterpreterResult<()> {
-    place.require_write()?;
-    let storage = Storage::from_owner(state, place.value, Extent::LiveWrite)?;
-    storage.write(storage.live_index(index)?, value)
+    let Some(owner) = IndexOwner::for_store(state, place) else {
+        place.require_write()?;
+        return Err(invalid("List storage requires a live List object"));
+    };
+    owner.write_value(index, value)
 }
 
 /// Re-resolve the live List each step so growth can replace its backing.
@@ -1574,7 +1631,7 @@ pub(crate) fn fill_scalar_values(
     state: &mut InterpreterState,
     list_val: Value,
     elem_val: Value,
-    count_val: Value,
+    count: verum_common::Maybe<i64>,
 ) -> InterpreterResult<ListFillOutcome> {
     if state.module.header.version_minor < crate::format::LIST_FILL_VERSION {
         return Err(InterpreterError::InvalidOperand {
@@ -1584,9 +1641,7 @@ pub(crate) fn fill_scalar_values(
             ),
         });
     }
-    let count_i64 = count_val
-        .try_as_i64()
-        .ok_or_else(|| invalid("ListFill count is not Int"))?;
+    let count_i64 = count.ok_or_else(|| invalid("ListFill count is not Int"))?;
 
     if !(elem_val.is_int()
         || elem_val.is_float()
@@ -1724,7 +1779,7 @@ pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<Dis
     let list_val = state.get_reg(list_reg);
     let elem_val = state.get_reg(val_reg);
     let count_val = state.get_reg(count_reg);
-    let _ = fill_scalar_values(state, list_val, elem_val, count_val)?;
+    let _ = fill_scalar_values(state, list_val, elem_val, count_val.try_as_i64())?;
     Ok(DispatchResult::Continue)
 }
 

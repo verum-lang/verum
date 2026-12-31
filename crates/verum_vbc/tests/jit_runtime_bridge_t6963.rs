@@ -541,6 +541,32 @@ fn pre_effect_rejections_fail_closed_without_mutation() {
 }
 
 #[test]
+fn rejected_wide_list_fill_count_reuses_its_existing_integer_handle() {
+    use verum_vbc::value::ValueTableUsage;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let count = i64::MAX;
+    let (_, bytes) = build_float_fill_module(0);
+    let mut tier0 = instantiate(&bytes, false, 0, false);
+    let mut native = instantiate(&bytes, true, 0, false);
+    let args = [Value::from_f64(1.0), Value::try_from_i64(count).unwrap()];
+
+    // Count side-table entries instead of exhausting the table inside the ABI.
+    let entries = || ValueTableUsage::current_thread().boxed_i64.entries;
+    let before = entries();
+    let expected = tier0.execute_function_with_args(FunctionId(1), &args).unwrap_err();
+    assert_eq!(entries(), before);
+    let actual = native.execute_function_with_args(FunctionId(1), &args).unwrap_err();
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    let stats = native.state.baseline_jit().unwrap().runtime_bridge_stats();
+    assert!(stats.runtime_calls + stats.reentries > 0);
+    assert_eq!(stats.allocated_bytes, 0);
+    assert_eq!(entries(), before, "ListFill reboxed a rejected length");
+}
+
+#[test]
 fn failure_after_effects_preserves_state_try_catch_and_exact_metered_steps() {
     if !host_supports_native_jit() {
         return;

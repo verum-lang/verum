@@ -6,6 +6,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
 use super::empty_collection::{DEFAULT_CAP, Storage};
+use super::list_storage::IndexOwner;
 use super::ffi_extended::value_as_addr;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, peel_heap_cell};
 use crate::instruction::Reg;
@@ -1473,27 +1474,32 @@ pub(in super::super) fn fat_ref_write_element(
 /// GetE may encounter references on either side of a Shared carrier.
 /// Re-resolve each exposed value with the ordinary read authority. Do not
 /// re-read a register after checking it or reuse a borrow across instructions.
-pub(super) fn index_receiver(state: &InterpreterState, mut value: Value) -> InterpreterResult<Value> {
+#[inline]
+pub(super) fn index_receiver(state: &InterpreterState, value: Value) -> InterpreterResult<Value> {
+    checked_index_receiver(state, value).map(|(value, _)| value)
+}
+
+fn checked_index_receiver(
+    state: &InterpreterState,
+    mut value: Value,
+) -> InterpreterResult<(Value, Option<IndexOwner<'_>>)> {
     for depth in 0..=16 {
         value = super::cbgr_helpers::resolve_receiver_place(state, value)?.value;
         if !value.is_regular_ptr() {
-            return Ok(value);
+            return Ok((value, None));
         }
-        let owner = value.as_ptr::<heap::ObjectHeader>();
-        if !state.heap.contains(owner) {
-            return Err(InterpreterError::InvalidOperand {
-                message: "GetE requires a live collection owner".into(),
-            });
-        }
-        // SAFETY: exact membership establishes the aligned live header.
-        let header = unsafe { &*owner };
+        let owner = IndexOwner::lookup(state, value).ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "GetE requires a live collection owner".into(),
+        })?;
+        let header = owner.header();
+        super::list_storage::check_index_access(header.capabilities, false)?;
         if header.type_id != TypeId::SHARED {
-            return Ok(value);
+            return Ok((value, Some(owner)));
         }
         if depth == 16 {
             break;
         }
-        value = shared_index_value(state, owner.cast(), header)?;
+        value = shared_index_value(state, value.as_ptr(), header)?;
     }
     Err(InterpreterError::InvalidOperand {
         message: "GetE Shared chain is cyclic or exceeds its depth limit".into(),
@@ -1518,7 +1524,7 @@ fn shared_index_value(
         return Err(invalid());
     }
     if header.size as usize == 2 * size_of::<Value>() {
-        // SAFETY: exact managed two-slot carrier checked by index_receiver.
+        // SAFETY: exact managed two-slot carrier checked by checked_index_receiver.
         return Ok(unsafe { shared_cell_inner_value(owner) });
     }
     if header.size as usize != 3 * size_of::<Value>() {
@@ -1665,7 +1671,7 @@ pub(super) fn get_index(
     arr: Reg,
     idx: Reg,
 ) -> InterpreterResult<DispatchResult> {
-    let arr_val = index_receiver(state, state.get_reg(arr))?;
+    let (arr_val, owner) = checked_index_receiver(state, state.get_reg(arr))?;
     if let Some(length) = state.heap.projection_len(arr_val)? {
         let index = sequence_index(state.get_reg(idx), length)?;
         let value = state.heap.read_projected_index(arr_val, index)?;
@@ -1748,7 +1754,7 @@ pub(super) fn get_index(
     if arr_val.is_nil() {
         return Err(InterpreterError::NullPointer);
     }
-    if !arr_val.is_regular_ptr() {
+    let Some(owner) = owner else {
         // Transparent newtype access: .0 on a scalar value returns the value itself.
         let idx_val = state.get_reg(idx);
         if super::arith_helpers::exact_int(idx_val) == Some(0) {
@@ -1776,7 +1782,7 @@ pub(super) fn get_index(
                 backtrace.join(" <- ")
             ),
         });
-    }
+    };
     let ptr = arr_val.as_ptr::<u8>();
     if ptr.is_null() {
         return Err(InterpreterError::NullPointer);
@@ -1961,7 +1967,12 @@ pub(super) fn get_index(
                 state.set_reg(dst, Value::from_ptr(new_obj.as_ptr() as *mut u8));
             }
         } else if header.type_id.is_list_like() {
-            super::list_storage::get_index(state, dst, arr_val, idx_val)?;
+            let word_list = header.type_id == TypeId::LIST;
+            let (value, address) = owner.read_list(idx_val)?;
+            state.set_reg(dst, value);
+            if state.hessian_input.is_some() && word_list {
+                super::list_storage::bind_hessian_address(state, dst, address, value)?;
+            }
         } else {
             if let Some((stride, _is_float)) =
                 heap::typed_array_element_spec(header.type_id)
@@ -2042,25 +2053,28 @@ pub(super) fn set_index(
     let ptr = checked_collection_ptr(arr_val, "array/list/map pointer", "SetE")?;
 
     let value = state.get_reg(val);
-
-    if !state.heap.contains(ptr.cast::<heap::ObjectHeader>()) {
-        return Err(InterpreterError::InvalidOperand {
+    let owner = IndexOwner::for_store(state, &place)
+        .ok_or_else(|| InterpreterError::InvalidOperand {
             message: "SetE requires a live collection owner".into(),
-        });
-    }
-    // SAFETY: exact managed membership precedes reading the descriptor.
-    let header = unsafe { &*ptr.cast::<heap::ObjectHeader>() };
+        })?;
+    let header = owner.header();
     let header_size = header.size as usize;
 
-    // Check for Map first (index may not be an integer)
-    if header.type_id == TypeId::MAP {
+    // List checks the loan, descriptor and backing together. Other managed
+    // owners must also honor the original loan when a native view declines.
+    if header.type_id.is_list_like() {
+        owner.write_list(idx, value)?;
+        return Ok(DispatchResult::Continue);
+    }
+    place.require_write()?;
+    super::list_storage::check_index_access(header.capabilities, true)?;
+    let type_id = header.type_id;
+    if type_id == TypeId::MAP {
         let key = state.get_reg(idx);
         super::flat_map::insert(state, arr_val, key, value, true)?;
-    } else if header.type_id.is_list_like() {
-        super::list_storage::set_index(state, &place, state.get_reg(idx), value)?;
     } else {
         let idx_val = state.get_reg(idx);
-        if let Some((stride, _is_float)) = heap::typed_array_element_spec(header.type_id) {
+        if let Some((stride, _is_float)) = heap::typed_array_element_spec(type_id) {
             // TYPED-ARRAY-ITER-1 unification, write dual — see the
             // read-side comment in `handle_get_index`.
             let element_count = header_size / stride;
@@ -2068,7 +2082,7 @@ pub(super) fn set_index(
             let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) };
             // SAFETY: bounds-checked against header_size/stride above.
             unsafe {
-                heap::typed_array_store_element(header.type_id, data_ptr, index, value)
+                heap::typed_array_store_element(type_id, data_ptr, index, value)
             }
             .expect("spec matched above");
         } else {

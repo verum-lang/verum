@@ -391,27 +391,72 @@ fn take_deopt_rows(
 
 // A backedge-free segment can visit each instruction once, including
 // the work of linked callees and both instructions of a folded getter.
-fn segment_bounds(region: &VerifiedScalarRegion, nested_frames: u8) -> (u64, u8) {
-    let mut frames = if region.has_calls { nested_frames } else { 0 };
-    let steps = region
-        .instructions
-        .iter()
-        .fold(region.instructions.len() as u64, |acc, instr| {
-            match instr.native_callee {
-                Some(nc) => acc.saturating_add(nc.callee_max_segment_steps),
-                None if matches!(instr.instr, crate::instruction::Instruction::Call { .. })
-                    && instr.const_bits.is_some() =>
-                {
-                    // Folding removes the native edge, but a Call can still
-                    // overflow the guest stack. Count it in this exact loop.
-                    frames = frames.max(1);
-                    acc.saturating_add(2)
-                }
-                None => acc,
+struct SegmentBounds {
+    steps: u64,
+    backedge: bool,
+    frames: u8,
+    registers: u32,
+}
+
+fn segment_bounds(
+    region: &VerifiedScalarRegion,
+    module: &VbcModule,
+    slots: &[JitSlot],
+) -> Option<SegmentBounds> {
+    let mut bounds = SegmentBounds {
+        steps: (region.instructions.len() as u64).max(1),
+        backedge: region.has_backedge,
+        frames: 0,
+        registers: 0,
+    };
+    // Use just the calls retained in this region. A verifier pass can
+    // resolve several disjoint OSR loops and reject some candidate edges.
+    for item in &region.instructions {
+        let crate::instruction::Instruction::Call { func_id, .. } = item.instr else {
+            continue;
+        };
+        let (frames, registers) = if let Some(link) = item.native_callee.as_ref() {
+            let JitSlot::Compiled(child) = slots.get(func_id as usize)? else {
+                return None;
+            };
+            // The descriptor drives code emission, while the pinned entry
+            // owns the transitive bounds. Their duplicated fields must agree.
+            if child.entry_ptr != link.entry_ptr
+                || child.fast_entry_ptr() != link.fast_entry_ptr
+                || child.register_count != link.callee_reg_count
+                || child.return_slot_kind() != link.callee_return_kind
+                || child.has_backedge != link.callee_has_backedge
+                || child.max_segment_steps != link.callee_max_segment_steps
+                || child.view_params.len() != usize::from(link.callee_view_count)
+                || child.view_params.len() > MAX_JIT_VIEWS
+                || child.view_params.iter().enumerate().any(|(i, vp)| {
+                    link.callee_view_params[i].as_ref() != Some(vp)
+                })
+            {
+                return None;
             }
-        })
-        .max(1);
-    (steps, frames)
+            bounds.backedge |= link.callee_has_backedge;
+            bounds.steps = bounds.steps.saturating_add(link.callee_max_segment_steps);
+            (
+                child.nested_frames.checked_add(1)?,
+                child
+                    .nested_registers
+                    .checked_add(u32::from(child.register_count))?,
+            )
+        } else if item.const_bits.is_some() {
+            // A folded getter still needs its declared guest frame. Its
+            // window can exceed the native register limit.
+            let child = module.get_function(FunctionId(func_id))?;
+            bounds.steps = bounds.steps.saturating_add(2);
+            (1, u32::from(child.register_count))
+        } else {
+            continue;
+        };
+        // Sequential calls release the preceding child before the next one.
+        bounds.frames = bounds.frames.max(frames);
+        bounds.registers = bounds.registers.max(registers);
+    }
+    Some(bounds)
 }
 
 const NATIVE_FUEL: u64 = 10_000_000;
@@ -470,6 +515,8 @@ pub struct CompiledEntry {
     /// Maximum additional guest frames elided by one native call chain.
     /// Parallel branches and sequential calls take the maximum, not a sum.
     nested_frames: u8,
+    /// Peak additional register slots reserved by the same guest calls.
+    nested_registers: u32,
     has_deopt_ops: bool,
     has_runtime_ops: bool,
     bytecode_digest: [u8; 32],
@@ -719,6 +766,46 @@ impl OsrResumes {
     }
 }
 
+// Required prefix of the native OSR buffer. Slot numbers do not change.
+// Live-ins also include inherited words needed only on a fault or fuel stop.
+// Resume writes are a subset of written_regs. A dirty or promoted register
+// can spill even if every resume row subsequently discards its value.
+fn osr_window_words(osr: &VerifiedOsrLoop) -> Option<u16> {
+    let region = &osr.region;
+    let frame = usize::from(region.register_count);
+    if frame == 0 || frame > STACK_REG_WINDOW {
+        return None;
+    }
+    let end = |reg: u16| usize::from(reg) + 1;
+    let mut reads = region.param_count.max(region.param_reps.len()).max(1);
+    for &(r, _) in &osr.live_in_scalars {
+        reads = reads.max(end(r));
+    }
+    for view in &region.view_params {
+        reads = reads.max(end(view.param_idx));
+    }
+    let mut writes = osr.written_regs.iter().copied().map(end).max().unwrap_or(0);
+    // Cross-check the prefix against the backends' own operands, including
+    // the complete argument range of each native call. Children spill to
+    // their own stack windows. A cold stub only flushes earlier definitions.
+    // The original cold opcode runs in Tier 0 after restoring the frame.
+    for item in &region.instructions {
+        if reads.max(writes) >= frame {
+            break;
+        }
+        if !item.deopt_to_tier0 {
+            backend::instr_uses_defs(
+                item,
+                region.register_count,
+                |r| reads = reads.max(end(r)),
+                |r| writes = writes.max(end(r)),
+            );
+        }
+    }
+    let words = reads.max(writes);
+    (words <= frame).then_some(words as u16)
+}
+
 /// Compact runtime metadata for one verified mid-function OSR loop region
 /// stored inside [`JitCache`].
 pub struct CompiledOsrLoop {
@@ -728,9 +815,11 @@ pub struct CompiledOsrLoop {
     exit_pcs: List<u32>,
     entry_ptr: usize,
     register_count: u16,
+    window_words: u16,
     view_params: List<VerifiedArrayViewParam>,
     live_in_scalars: List<(u16, ScalarSlotKind)>,
     nested_frames: u8,
+    nested_registers: u32,
     max_segment_steps: u64,
     resumes: OsrResumes,
     joined_exits: u16,
@@ -788,6 +877,7 @@ impl CompiledOsrLoop {
         // table (including a failed tail guard) never selects the chain.
         if fits
             && chain.nested_frames <= self.nested_frames
+            && chain.nested_registers <= self.nested_registers
             && admit_views(&chain.view_params)
         {
             chain
@@ -995,7 +1085,6 @@ impl JitCache {
     ) {
         debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops(_)));
         let metered = *self.metered.get_or_insert(false);
-        let mut nested_frames = 0u8;
         let mut chains = List::new();
         let verified_loops = candidate.verify(
             module,
@@ -1012,14 +1101,14 @@ impl JitCache {
                 if metered {
                     return CalleeResolution::Unavailable;
                 }
-                match self.compile_callee(module, callee_id, 1, &mut nested_frames) {
+                match self.compile_callee(module, callee_id, 1) {
                     CalleeResolution::Native(nc) => CalleeResolution::Native(nc),
                     _ => CalleeResolution::Unavailable,
                 }
             },
         );
         let compiled = CompiledOsrLoop::install_group(verified_loops, chains, |osr| {
-            Self::emit_osr_loop(&mut self.arena, osr, metered, nested_frames)
+            Self::emit_osr_loop(&mut self.arena, osr, metered, module, &self.slots)
         });
         self.slots[idx] = if compiled.is_empty() {
             JitSlot::Interpreted
@@ -1034,22 +1123,26 @@ impl JitCache {
         arena: &mut ExecCodeArena,
         mut osr: VerifiedOsrLoop,
         metered: bool,
-        nested_frames: u8,
+        module: &VbcModule,
+        slots: &[JitSlot],
     ) -> Option<CompiledOsrLoop> {
+        let window_words = osr_window_words(&osr)?;
+        let bounds = segment_bounds(&osr.region, module, slots)?;
         let emitted = emit_host_region(&osr.region, metered).ok()?;
         let resumes = OsrResumes::compile(&mut osr, &emitted.deopt_pcs)?;
         let ptr = arena.allocate(emitted.code.as_slice()).ok()?;
-        let (max_segment_steps, loop_nested) = segment_bounds(&osr.region, nested_frames);
         Some(CompiledOsrLoop {
             chain: None,
             entry_pc: osr.entry_pc,
             exit_pcs: osr.exit_pcs,
             entry_ptr: ptr.as_ptr() as usize,
             register_count: osr.region.register_count,
+            window_words,
             view_params: osr.region.view_params,
             live_in_scalars: osr.live_in_scalars,
-            nested_frames: loop_nested,
-            max_segment_steps,
+            nested_frames: bounds.frames,
+            nested_registers: bounds.registers,
+            max_segment_steps: bounds.steps,
             resumes,
             joined_exits: 0,
             has_runtime_ops: osr.region.has_runtime_ops,
@@ -1086,7 +1179,6 @@ impl JitCache {
         module: &VbcModule,
         callee_id: FunctionId,
         depth: usize,
-        nested_frames: &mut u8,
     ) -> CalleeResolution {
         if depth > MAX_CALLEE_COMPILE_DEPTH {
             return CalleeResolution::DepthExceeded;
@@ -1122,7 +1214,6 @@ impl JitCache {
                 if usize::from(entry.nested_frames) > MAX_CALLEE_COMPILE_DEPTH - depth {
                     return CalleeResolution::DepthExceeded;
                 }
-                *nested_frames = (*nested_frames).max(1 + entry.nested_frames);
                 let mut callee_view_params = [None; MAX_JIT_VIEWS];
                 for (i, &vp) in entry.view_params.iter().enumerate() {
                     callee_view_params[i] = Some(vp);
@@ -1154,7 +1245,6 @@ impl JitCache {
         }
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
-        let mut nested_frames = 0;
         let mut pending = None;
         let verified = verify::verify_resolved_region(
             module,
@@ -1179,7 +1269,7 @@ impl JitCache {
                     // and replay the child's steps. Keep separate VM frames.
                     CalleeResolution::Unavailable
                 } else {
-                    self.compile_callee(module, callee_id, depth + 1, &mut nested_frames)
+                    self.compile_callee(module, callee_id, depth + 1)
                 }
             },
         );
@@ -1203,6 +1293,10 @@ impl JitCache {
             }
         };
 
+        let Some(bounds) = segment_bounds(&region, module, &self.slots) else {
+            self.slots[idx] = fallback();
+            return CompileSlotOutcome::Rejected;
+        };
         let Ok(emitted) = emit_host_region(&region, metered) else {
             self.slots[idx] = fallback();
             return CompileSlotOutcome::Rejected;
@@ -1211,13 +1305,6 @@ impl JitCache {
             self.slots[idx] = fallback();
             return CompileSlotOutcome::Rejected;
         };
-
-        let transitive_backedge = region.has_backedge
-            || region
-                .instructions
-                .iter()
-                .any(|i| i.native_callee.is_some_and(|nc| nc.callee_has_backedge));
-        let (max_segment_steps, nested_frames) = segment_bounds(&region, nested_frames);
         let deopt_slot_maps = take_deopt_rows(&mut region, &emitted.deopt_pcs);
 
         let entry_ptr = ptr.as_ptr() as usize;
@@ -1233,9 +1320,10 @@ impl JitCache {
             view_params: region.view_params,
             return_rep: region.return_rep,
             returns_unit: region.returns_unit,
-            has_backedge: transitive_backedge,
-            nested_frames,
-            max_segment_steps,
+            has_backedge: bounds.backedge,
+            nested_frames: bounds.frames,
+            nested_registers: bounds.registers,
+            max_segment_steps: bounds.steps,
             has_deopt_ops: region.has_deopt_ops,
             has_runtime_ops: region.has_runtime_ops,
             bytecode_digest: region.bytecode_digest,
@@ -1402,7 +1490,7 @@ pub(crate) fn try_execute_direct_call(
             || !state
                 .call_stack
                 .can_push_frames(1 + usize::from(entry.nested_frames))
-            || usize::from(entry.register_count()) > max_reg_room
+            || usize::from(entry.register_count()) + entry.nested_registers as usize > max_reg_room
         {
             return Ok(DirectOutcome::Fallback);
         }
@@ -1460,10 +1548,7 @@ pub(crate) fn try_execute_direct_call(
         let new_base = state.call_stack.push_frame(func_id, reg_count, resume_pc, dst)?;
         if let Err(new_top) = state.registers.try_push_frame(reg_count) {
             let _ = state.call_stack.pop_frame();
-            return Err(InterpreterError::StackOverflow {
-                depth: new_top,
-                max_depth: new_top,
-            });
+            return Err(crate::interpreter::RegisterFile::frame_overflow(new_top));
         }
         for idx in 0..total_args {
             let val = read_arg(&state.registers, idx);
@@ -1558,7 +1643,15 @@ fn execute_live_frame(
         // Let Tier 0 report overflow at the actual Call, after any earlier
         // branch or failure. A skipped native entry has made no writes.
         if entry.register_count() > frame_reg_count
-            || !state.call_stack.can_push_frames(usize::from(entry.nested_frames))
+            || (entry.nested_frames != 0
+                && (!state.call_stack.can_push_frames(usize::from(entry.nested_frames))
+                    || entry.nested_registers as usize > state.registers.frame_room()))
+        {
+            return Ok(LiveJitStep::Skipped);
+        }
+
+        if entry.has_runtime_ops
+            && state.registers.has_native_cell_in_window(reg_base, entry.register_count)
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -1757,8 +1850,9 @@ fn run_native_window(
     let status = {
         // SAFETY: the selected entry is W^X-sealed code emitted for this ABI.
         let entry: JitEntryFn = unsafe { std::mem::transmute(entry_ptr) };
-        // SAFETY: the initialized window spans all verified registers. The
-        // output cells are disjoint and the resolved views/ctx outlive this call.
+        // SAFETY: ordinary entries initialize the whole frame. OSR entries
+        // initialize every slot accessed by the selected region and all its
+        // exits. Output cells are disjoint and views/ctx outlive this call.
         unsafe {
             entry(
                 buf.as_mut_ptr(),
@@ -1874,7 +1968,15 @@ pub(crate) fn try_execute_live_osr_loop(
             return Ok(LiveJitStep::Skipped);
         };
         if loop_entry.register_count > frame_reg_count
-            || !state.call_stack.can_push_frames(usize::from(loop_entry.nested_frames))
+            || (loop_entry.nested_frames != 0
+                && (!state.call_stack.can_push_frames(usize::from(loop_entry.nested_frames))
+                    || loop_entry.nested_registers as usize > state.registers.frame_room()))
+        {
+            return Ok(LiveJitStep::Skipped);
+        }
+
+        if loop_entry.has_runtime_ops
+            && state.registers.has_native_cell_in_window(reg_base, loop_entry.register_count)
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -1922,7 +2024,7 @@ pub(crate) fn try_execute_live_osr_loop(
         }
 
         let mut storage = EMPTY_WINDOW;
-        let buf = register_window(&mut storage, loop_entry.register_count)?;
+        let buf = register_window(&mut storage, loop_entry.window_words)?;
 
         // Strictly validate and unbox every live-in scalar register.
         for &(reg_idx, kind) in loop_entry.live_in_scalars.iter() {
@@ -2143,10 +2245,7 @@ pub fn resume_typed_in_tier0(
         .state
         .registers
         .try_push_frame(reg_count)
-        .map_err(|used| InterpreterError::StackOverflow {
-            depth: used,
-            max_depth: used,
-        })?;
+        .map_err(crate::interpreter::RegisterFile::frame_overflow)?;
     vm.state
         .call_stack
         .push_frame(func_id, reg_count, reg_base, Reg(0))?;
@@ -2206,10 +2305,7 @@ pub fn execute_tier0_with_args(
         .state
         .registers
         .try_push_frame(reg_count)
-        .map_err(|used| InterpreterError::StackOverflow {
-            depth: used,
-            max_depth: used,
-        })?;
+        .map_err(crate::interpreter::RegisterFile::frame_overflow)?;
     vm.state
         .call_stack
         .push_frame(func_id, reg_count, reg_base, Reg(0))?;

@@ -81,3 +81,33 @@ fn slot_checks_keep_the_original_stack_bound_and_reject_mapping_changes() {
     assert_eq!(regs.top(), 1024);
     assert!(!regs.no_slot_refs(0, [Reg(0)]));
 }
+
+#[test]
+fn elided_frames_can_use_free_pages_but_never_a_suspended_tasks_last_slot() {
+    use super::{MAX_SIZE, TaskRegisters};
+    let mut file = RegisterFile::new();
+    file.push_frame(65);
+    assert_eq!(file.frame_room(), MAX_SIZE - 65);
+    let mut other = TaskRegisters::default();
+    file.switch_task(&mut other);
+    let root_pages = MAX_SIZE - file.frame_room();
+    assert_eq!(root_pages, 128);
+    // reserve rejects the first extra page before storage is grown.
+    let room = file.frame_room();
+    let demand = file.pages.as_mut().unwrap().reserve(room + 1).unwrap_err();
+    assert_eq!(demand, MAX_SIZE + 64);
+    assert!(matches!(
+        RegisterFile::frame_overflow(demand),
+        crate::interpreter::InterpreterError::StackOverflow { depth, max_depth }
+            if depth == demand && max_depth == MAX_SIZE
+    ));
+    assert_eq!(file.frame_room(), room);
+    file.push_frame(7);
+    assert_eq!(file.frame_room(), MAX_SIZE - root_pages - 7);
+    file.switch_task(&mut other);
+    assert_eq!(file.frame_room(), MAX_SIZE - 64 - 65);
+    file.switch_task(&mut other);
+    file.pop_frame(0);
+    file.switch_task(&mut other);
+    assert_eq!(file.frame_room(), MAX_SIZE - 65);
+}

@@ -31,6 +31,14 @@ impl RegisterPages {
         }
     }
 
+    // Active and free pages can serve this stack. Other tasks retain
+    // whole physical pages even when their final page is partially used.
+    #[inline]
+    pub(super) fn active_limit(&self) -> usize {
+        let suspended = self.live_slots.len() - self.free.len() - self.active.len();
+        MAX_SIZE - suspended * PAGE_SIZE
+    }
+
     pub(super) fn reserve(&mut self, top: usize) -> Result<usize, usize> {
         let count = top.div_ceil(PAGE_SIZE);
         let added = count - self.active.len();

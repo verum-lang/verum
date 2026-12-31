@@ -1056,13 +1056,15 @@ fn large_split_fields_survive_source_drop_and_remain_independently_owned() {
             bytes
         );
     }
-    let register = vm.state.registers.push_frame(1);
+    let register = vm.state.registers.push_frame(3);
+    vm.state.set_reg(crate::Reg(1), list);
     for idx in [256, 257, 256] {
-        super::super::list_storage::get_index(
+        vm.state.set_reg(crate::Reg(2), Value::from_i64(idx));
+        super::super::memory_collections::get_index(
             &mut vm.state,
             crate::Reg(0),
-            list,
-            Value::from_i64(idx),
+            crate::Reg(1),
+            crate::Reg(2),
         )
         .unwrap();
         let row = vm.state.registers.get_absolute(register);

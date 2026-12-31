@@ -242,12 +242,28 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
 
     // 2. Unpack operands and construct exact tagged Values.
     let list_param_reg = (packed_meta & 0xFF) as u16;
-    let _val_reg = ((packed_meta >> 8) & 0xFF) as u16;
+    let val_reg = ((packed_meta >> 8) & 0xFF) as u16;
     let elem_tag = ((packed_meta >> 16) & 0xF) as u8;
     let vbc_pc = (packed_meta >> 32) as u32;
 
     let elem_val = match elem_tag {
-        ELEM_KIND_INT => Value::from_i64(elem_raw),
+        ELEM_KIND_INT => {
+            use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
+
+            if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&elem_raw) {
+                Value::from_i64(elem_raw)
+            } else {
+                // The source may have changed in the native register file.
+                // Reuse only the exact live i64, otherwise resume before the
+                // fill and let ordinary restoration handle table capacity.
+                let old = state.registers.get(ctx.reg_base, Reg(val_reg));
+                if old.try_as_u64_bits() != Some(elem_raw as u64) {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    return BRIDGE_DEOPT_AT_PC;
+                }
+                old
+            }
+        }
         ELEM_KIND_FLOAT => Value::from_f64(f64::from_bits(elem_raw as u64)),
         ELEM_KIND_BOOL => Value::from_bool(elem_raw != 0),
         ELEM_KIND_UNIT => Value::unit(),
@@ -256,12 +272,11 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
             return BRIDGE_DEOPT_AT_PC;
         }
     };
-    let count_val = Value::from_i64(count_raw);
     let list_val = state.registers.get(ctx.reg_base, Reg(list_param_reg));
 
     // 3. Execute the single canonical Rust VBC intrinsic (zero C shim, zero second engine).
     //    Active reverse/Hessian autodiff taping was already rejected pre-effect above.
-    match list_storage::fill_scalar_values(state, list_val, elem_val, count_val) {
+    match list_storage::fill_scalar_values(state, list_val, elem_val, Some(count_raw)) {
         Err(error) => {
             ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
             ctx.stats.errors = ctx.stats.errors.saturating_add(1);

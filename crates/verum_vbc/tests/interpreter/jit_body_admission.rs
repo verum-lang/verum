@@ -445,3 +445,106 @@ fn emitted_deopt_rows_move_once_and_retain_their_original_values() {
         }
     }
 }
+
+#[test]
+fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
+    use crate::instruction::{BinaryIntOp, RegRange};
+    if !host_supports_native_jit() {
+        return;
+    }
+    for folded in [false, true] {
+        let mut module = VbcModule::new("register_peak".into());
+        let mut add = |name: &str, width, ops: &[I]| {
+            let mut f = FunctionDescriptor::new(module.intern_string(name));
+            f.id = FunctionId(module.functions.len() as u32);
+            f.register_count = width;
+            f.return_type = TypeRef::Concrete(TypeId::INT);
+            f.bytecode_offset = module.bytecode.len() as u32;
+            f.bytecode_length = encode_instructions_with_fixup(ops, &mut module.bytecode) as u32;
+            module.add_function(f)
+        };
+        let leaf_width = if folded { u16::MAX } else { 3 };
+        let body = [
+            I::Nop,
+            I::LoadI { dst: Reg(0), value: 37 },
+            I::Ret { value: Reg(0) },
+        ];
+        let leaf = add("child", leaf_width, &body[usize::from(folded)..]);
+        let call = |target: FunctionId, dst| I::Call {
+            dst,
+            func_id: target.0,
+            args: RegRange::new(Reg(0), 0),
+        };
+        let inner = add("inner", 5, &[call(leaf, Reg(1)), I::Ret { value: Reg(1) }]);
+        let outer = add(
+            "outer",
+            6,
+            &[
+                call(inner, Reg(2)),
+                call(inner, Reg(3)),
+                I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(2), b: Reg(3) },
+                I::Ret { value: Reg(4) },
+            ],
+        );
+        module.header.function_table_count = 3;
+        module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+        let m = Arc::new(module);
+        let mut cache = JitCache::new(&m, 3);
+        // Precompile the child at depth zero. Reuse must retain its peak.
+        let child = cache.get_or_compile(&m, inner).unwrap();
+        assert_eq!(child.nested_registers, u32::from(leaf_width));
+        let mut region = verify_scalar_region_with_callees(
+            &m,
+            outer,
+            &m.typed_facts,
+            false,
+            &mut |id| cache.compile_callee(&m, id, 1),
+        )
+        .unwrap();
+        let bounds = segment_bounds(&region, &m, &cache.slots).unwrap();
+        assert_eq!(bounds.registers, 5 + u32::from(leaf_width));
+        assert!(std::ptr::eq(
+            region.instructions[0].native_callee.as_deref().unwrap(),
+            region.instructions[1].native_callee.as_deref().unwrap(),
+        ));
+        // Only the second use of the same code address disagrees with
+        // the installed descriptor. Reject it before emission.
+        let site = &mut region.instructions[1].native_callee;
+        let mut link = *site.as_deref().unwrap();
+        link.callee_reg_count -= 1;
+        *site = Some(verum_common::Shared::new(link));
+        assert!(segment_bounds(&region, &m, &cache.slots).is_none());
+
+        let mut state = unmetered(&m);
+        state.config.jit_policy = JitPolicy::AllowNative;
+        state.baseline_jit = Some(Box::new(cache));
+        state.call_stack.push_frame(outer, 6, 0, Reg(0)).unwrap();
+        let base = state.registers.push_frame(6);
+        state.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+        state.set_reg(Reg(2), Value::from_i64(-9));
+        let run = |s: &mut InterpreterState, room| {
+            try_execute_direct_call(
+                s, base, outer, None, RegRange::new(Reg(0), 0), Reg(2), 9, room,
+            )
+            .unwrap()
+        };
+        // Pass the same remaining capacity as the dispatcher would near
+        // MAX_SIZE without allocating a 16-million-slot register file.
+        let peak = 6 + 5 + usize::from(leaf_width);
+        assert!(!run(&mut state, peak - 1));
+        assert_eq!(state.get_reg(Reg(2)).try_as_i64(), Some(-9));
+        assert_eq!(state.baseline_jit().unwrap().live_frame_exits(), LiveFrameExits::default());
+        let cache = state.baseline_jit().unwrap();
+        let JitSlot::Compiled(entry) = &cache.slots[outer.0 as usize] else {
+            panic!("outer body must have a linked native call");
+        };
+        assert_eq!(entry.nested_frames, 2);
+        assert_eq!(entry.nested_registers as usize, peak - 6);
+        assert_eq!(matches!(&cache.slots[0], JitSlot::Unseen), folded);
+        // The second sibling reuses the first one's slots.
+        assert!(run(&mut state, peak));
+        assert_eq!(state.get_reg(Reg(2)).try_as_i64(), Some(74));
+        assert_eq!(state.call_stack.depth(), 1);
+        assert_eq!(state.baseline_jit().unwrap().live_frame_exits().returned, 1);
+    }
+}

@@ -6,6 +6,24 @@ fn untraced() -> bool {
 }
 
 #[test]
+fn exposed_wide_seed_blocks_only_the_overlapping_runtime_window() {
+    use crate::value::ValueTableUsage;
+
+    let mut file = RegisterFile::new();
+    file.push_frame(2);
+    let base = file.push_frame(3);
+    file.set(base, Reg(1), Value::try_from_i64(i64::MAX).unwrap());
+    let slot = file.physical_slot(base + 1);
+    assert!(!file.has_native_cell_in_window(base, 3));
+    file.expose_scalar(slot, CType::I64, 8).unwrap();
+    let before = ValueTableUsage::current_thread().boxed_i64.entries;
+    assert!(file.has_native_cell_in_window(base, 3));
+    assert!(!file.has_native_cell_in_window(0, 2));
+    assert!(!file.has_native_cell_in_window(base, 1));
+    assert_eq!(ValueTableUsage::current_thread().boxed_i64.entries, before);
+}
+
+#[test]
 fn seeded_windows_match_slotwise_push_and_pop_across_the_inline_boundary() {
     let mut ordinary = RegisterFile::with_capacity(32);
     let mut seeded = RegisterFile::with_capacity(32);

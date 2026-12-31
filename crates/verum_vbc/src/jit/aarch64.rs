@@ -9,7 +9,7 @@
 //! Native entry ABI:
 //! ```c
 //! uint32_t entry(
-//!     int64_t  *regs,     // x0 -> x19: VBC register window [0..register_count]
+//!     int64_t  *regs,     // x0 -> x19: initialized VBC window for this entry
 //!     uint64_t *fuel,     // x1 -> x20: in/out remaining backedge fuel
 //!     int64_t  *out_val,  // x2 -> x21: out return value (status == 0)
 //!     uint32_t *deopt_pc, // x3 -> x22: out exact VBC byte PC (status != 0)
@@ -4971,7 +4971,7 @@ pub(super) fn emit_region(
                     continue;
                 }
                 debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
-                let nc = item.native_callee.expect("verified native callee");
+                let nc = item.native_callee.as_deref().expect("verified native callee");
                 if let Some(fast_ptr) = nc.fast_entry_ptr {
                     if nc.callee_return_kind == ScalarSlotKind::Float {
                         // Fast register-only Float leaf call `(D0..D3) -> D0`.

@@ -696,7 +696,7 @@ fn try_direct_native_call(
     ) {
         return Ok(false);
     }
-    let max_reg_room = crate::interpreter::registers::MAX_SIZE.saturating_sub(state.registers.top());
+    let max_reg_room = state.registers.frame_room();
     crate::jit::try_execute_direct_call(
         state,
         caller_base,
@@ -736,10 +736,7 @@ pub(super) fn admit_call_registers(
 ) -> InterpreterResult<()> {
     if let Err(new_top) = state.registers.try_push_frame(reg_count) {
         state.call_stack.pop_frame()?;
-        return Err(InterpreterError::StackOverflow {
-            depth: new_top,
-            max_depth: crate::interpreter::registers::MAX_SIZE,
-        });
+        return Err(crate::interpreter::RegisterFile::frame_overflow(new_top));
     }
     Ok(())
 }
