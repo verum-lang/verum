@@ -4357,7 +4357,11 @@ impl InterpreterState {
     #[inline]
     pub(in crate::interpreter) fn active_baseline_jit(&self) -> Option<&crate::jit::JitCache> {
         let cache = self.baseline_jit.as_deref()?;
-        (self.config.jit_policy == crate::jit::JitPolicy::AllowNative).then_some(cache)
+        // Capturing CBGR requires every call to pass through dispatch,
+        // including callees eligible for a direct, frame-free return.
+        (self.config.jit_policy == crate::jit::JitPolicy::AllowNative
+            && self.cbgr_diagnostics.is_none())
+            .then_some(cache)
     }
 
     /// Enforce the current policy where the executor actually borrows the

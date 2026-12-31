@@ -345,6 +345,14 @@ fn revoking_native_permission_blocks_cold_and_warm_entries() {
         execute(&mut machine);
         assert_eq!(exits(&machine), warm);
         assert_eq!(bytes(&machine), compiled);
+
+        // An interpreted caller must not bypass capture at its direct Call.
+        machine.state.config.jit_policy = JitPolicy::AllowNative;
+        machine.state.enable_cbgr_diagnostics(4).unwrap();
+        execute(&mut machine);
+        assert!(machine.state.cbgr_report().is_some());
+        assert_eq!(exits(&machine), warm);
+        assert_eq!(bytes(&machine), compiled);
     }
 
     let mut never_admitted = vm(image(ORDINARY, Some(97), RESULT, false), JitPolicy::Disabled, 0);

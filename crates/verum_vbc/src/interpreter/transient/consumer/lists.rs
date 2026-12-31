@@ -23,12 +23,27 @@ pub(in crate::interpreter) struct ListPlan {
 // handler. Use the same positional ABI proof as a record reader. Unresolved
 // routes still require an observed selection at the exact operand PC.
 fn private_calls(module: &VbcModule, function: FunctionId, body: &Body<'_>) -> Maybe<ReaderGuard> {
+    let sites = borrowed::calls::<16>(body, false)?;
+    call_guard(module, function, body, &sites, None)
+}
+
+// The handoff PC, when supplied, is the actual call returning an owned
+// array. It must occur in the selected history and retain its runtime check.
+fn call_guard(
+    module: &VbcModule,
+    function: FunctionId,
+    body: &Body<'_>,
+    sites: &[u16],
+    mut handoff: Maybe<u16>,
+) -> Maybe<ReaderGuard> {
     let mut checks = RecordReaders::default();
     checks.require_verified(function);
-    for pc in borrowed::calls::<16>(body, false)?
-        .into_iter()
-        .take_while(|pc| *pc != 0)
-    {
+    for pc in sites.iter().copied().take_while(|pc| *pc != 0) {
+        if handoff == Some(pc) {
+            checks.require_observed(function, pc)?;
+            handoff = None;
+            continue;
+        }
         let mut at = usize::from(pc) - 1;
         let I::Call { func_id, args, .. } = decode_instruction(body.wire, &mut at).ok()? else {
             return None;
@@ -38,6 +53,9 @@ fn private_calls(module: &VbcModule, function: FunctionId, body: &Body<'_>) -> M
         } else {
             checks.require_observed(function, pc)?;
         }
+    }
+    if handoff.is_some() {
+        return None;
     }
     checks.finish()
 }

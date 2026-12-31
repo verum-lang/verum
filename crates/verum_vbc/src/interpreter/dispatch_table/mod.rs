@@ -1697,7 +1697,6 @@ fn dispatch_until_return_inner(
     let baseline_jit = scalar_runs
         && state.active_baseline_jit().is_some()
         && !state.config.count_instructions
-        && state.cbgr_diagnostics.is_none()
         && !state.grad_recording
         && state.scalar_recording.is_none()
         && state.hessian_input.is_none();

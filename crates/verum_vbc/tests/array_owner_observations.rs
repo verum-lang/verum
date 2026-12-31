@@ -1491,6 +1491,10 @@ fn declare_drop(module: &mut VbcModule, scalar: bool) {
 }
 
 fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
+    module_machines(returned_module(case, &[], &[]))
+}
+
+fn returned_module(case: ReturnedArray, prefix: &[I], nested: &[I]) -> VbcModule {
     let mut module = VbcModule::new("returned".into());
     let mut caller = FunctionDescriptor::new(module.intern_string("read_arrays"));
     caller.id = ID;
@@ -1521,7 +1525,8 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     } else {
         TypeId::INT
     });
-    let mut ops = List::from(vec![
+    let mut ops = List::from(prefix);
+    ops.extend([
         I::LoadI {
             dst: Reg(5),
             value: 0,
@@ -1773,6 +1778,7 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
         ));
     }
     let mut make = pair(false);
+    make.extend(nested.iter().cloned());
     if throwing {
         producer.params.push(ParamDescriptor {
             name: module.intern_string("iteration"),
@@ -1836,7 +1842,7 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     if destructor {
         declare_drop(&mut module, terminal);
     }
-    module_machines(module)
+    module
 }
 
 #[test]
@@ -1856,6 +1862,140 @@ fn a_returned_fixed_array_retires_at_the_next_result_or_caller_exit() {
                 );
                 assert_eq!(vm.state.heap.allocated() == live, index != 0);
             }
+        }
+    }
+}
+
+fn returned_with_helper(case: ReturnedArray, producer: bool, name: &str, trips: i64) -> VbcModule {
+    let loop_body = [
+        I::LoadI {
+            dst: Reg(2),
+            value: 73,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: trips,
+        },
+        // Give the first comparison its own dispatch boundary.
+        I::Nop,
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(5),
+            a: Reg(3),
+            b: Reg(0),
+        },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 4,
+        },
+        I::Call {
+            dst: Reg(2),
+            func_id: 2,
+            args: RegRange::new(Reg(2), 1),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(3),
+            src: Reg(3),
+        },
+        I::Jmp { offset: -4 },
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+    ];
+    let mut m = if producer {
+        returned_module(case, &[], &loop_body)
+    } else {
+        returned_module(case, &loop_body, &[])
+    };
+    let mut f = FunctionDescriptor::new(m.intern_string(name));
+    f.id = FunctionId(2);
+    f.register_count = 2;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    f.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: f.return_type.clone(),
+        ..Default::default()
+    });
+    f.bytecode_offset = m.bytecode.len() as u32;
+    f.bytecode_length = encode_instructions_with_fixup(
+        &[
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::Ret { value: Reg(1) },
+        ],
+        &mut m.bytecode,
+    ) as u32;
+    assert_eq!(m.add_function(f), FunctionId(2));
+    m.header.function_table_count = 3;
+    m
+}
+
+#[test]
+fn a_cold_return_helper_needs_positional_arguments_and_exclusive_ownership() {
+    use ReturnedArray::{CallerAlias, ProducerAlias, ViaLocal};
+    for producer in [false, true] {
+        let alias = if producer { ProducerAlias } else { CallerAlias };
+        for (case, name, kept) in [
+            (ViaLocal, "increment", 0),
+            (ViaLocal, "foreign.Char.make_ascii_uppercase", 6),
+            (alias, "increment", 6),
+        ] {
+            let m = returned_with_helper(case, producer, name, 0);
+            for mut vm in module_machines(m).into_iter().skip(1) {
+                for _ in 0..2 {
+                    let before = vm.state.heap.object_count();
+                    assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                    assert_eq!(
+                        vm.state.heap.object_count(),
+                        before + kept,
+                        "{producer} {case:?} {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_native_helper_loop_preserves_returned_array_retirement() {
+    use verum_vbc::{
+        jit::{JitPolicy, host_supports_native_jit},
+        typed_facts::TypedExecutionFacts,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    for producer in [false, true] {
+        let mut m = returned_with_helper(ReturnedArray::ViaLocal, producer, "increment", 4);
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        let mut vm = InterpreterImage::from_linked(m.into())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: JitPolicy::AllowNative,
+                timeout_ms: 0,
+                max_instructions: 0,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        // The caller runs its prefix once. The producer runs once per
+        // pair. Each native loop executes all four Calls under one exit.
+        let (value, loops) = if producer { (77, 3) } else { (73, 1) };
+        let before = vm.state.heap.object_count();
+        for turn in 1..=2 {
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(value));
+            let exits = vm.state.baseline_jit().unwrap().live_frame_exits();
+            assert_eq!((exits.returned, exits.deoptimized), (turn * loops, 0));
+            assert_eq!(vm.state.heap.object_count(), before, "{producer}");
         }
     }
 }

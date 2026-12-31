@@ -1,8 +1,8 @@
 //! A fresh array crosses exactly one direct return. Keep the proof about
 //! wire operands separate from the grants for a particular pair of frames.
 use super::{
-    Body, FunctionId, I, InterpreterState, Maybe, Reg, TypeRef, VbcModule, borrowed,
-    decode_instruction, direct_calls,
+    Body, FunctionId, I, InterpreterState, Maybe, ReaderGuard, Reg, TypeRef, VbcModule, borrowed,
+    call_guard, decode_instruction, private_calls,
 };
 
 pub(in crate::interpreter) struct ReturnPlan {
@@ -13,25 +13,13 @@ pub(in crate::interpreter) struct ReturnPlan {
     pub after_ret: u32,
     pub after_cleanup: Maybe<u32>,
     pub length: usize,
-    producer_calls: [u16; 16],
-    caller_calls: [u16; 48],
+    producer_calls: ReaderGuard,
+    caller_calls: ReaderGuard,
 }
 
 impl ReturnPlan {
-    pub fn permitted(
-        &self,
-        state: &InterpreterState,
-        caller: FunctionId,
-        producer: FunctionId,
-    ) -> bool {
-        let allowed = |id, sites: &[u16]| {
-            sites
-                .iter()
-                .copied()
-                .take_while(|&pc| pc != 0)
-                .all(|pc| direct_calls::Sites::reads_only_arguments(state, id, pc))
-        };
-        allowed(caller, &self.caller_calls) && allowed(producer, &self.producer_calls)
+    pub fn permitted(&self, state: &InterpreterState) -> bool {
+        self.caller_calls.permitted(state) && self.producer_calls.permitted(state)
     }
 
     pub fn prove(
@@ -135,8 +123,14 @@ impl ReturnPlan {
             after_ret,
             after_cleanup: consume.terminal_cleanup(output),
             length: *length as usize,
-            producer_calls: borrowed::calls(&make, false)?,
-            caller_calls: caller_history(&consume, start)?,
+            producer_calls: private_calls(module, producer, &make)?,
+            caller_calls: call_guard(
+                module,
+                caller,
+                &consume,
+                &caller_history(&consume, start)?,
+                Some((call.pc + 1).try_into().ok()?),
+            )?,
         })
     }
 }

@@ -118,7 +118,7 @@ impl Locals {
         let (saved, plan) = state.transient.local_lists.returned.cache.selected(index)?;
         if *saved != site
             || plan.binding.0 >= parent.reg_count
-            || !plan.permitted(state, site.caller, site.producer)
+            || !plan.permitted(state)
         {
             return None;
         }

@@ -102,6 +102,7 @@ fn select(state: &InterpreterState, id: FunctionId, code: &[u8], pc: u32) -> May
     if !transient::verified_entry(state, id)
         || !available(state, id)
         || state.config.count_instructions
+        || state.cbgr_diagnostics.is_some()
         || state.config.trace_enabled
         || env_flags::is_set(env_flags::Flag::TraceEqRuntime)
         || state.task_may_suspend
