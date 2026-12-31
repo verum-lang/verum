@@ -8,6 +8,7 @@ mod derivation;
 pub mod difference;
 pub mod difference_branch;
 pub mod difference_branch_load;
+pub mod functional_dependency;
 pub mod ground;
 pub mod lean_export;
 pub mod limits;
