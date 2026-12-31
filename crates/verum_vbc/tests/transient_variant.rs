@@ -25,6 +25,8 @@ mod borrowed_pair;
 mod empty_arm;
 #[path = "transient_variant/numeric.rs"]
 mod numeric;
+#[path = "transient_variant/scalar_payload.rs"]
+mod scalar_payload;
 #[path = "transient_variant/witnessed.rs"]
 mod witnessed;
 
@@ -99,6 +101,10 @@ fn field(module: &mut VbcModule, name: &str, ty: TypeRef) -> FieldDescriptor {
 }
 
 fn declarations(module: &mut VbcModule, path: Path) {
+    declarations_for(module, path, INT);
+}
+
+fn declarations_for(module: &mut VbcModule, path: Path, payload: TypeRef) {
     let mut step = TypeDescriptor {
         id: STEP,
         name: module.intern_string("Turn"),
@@ -115,10 +121,10 @@ fn declarations(module: &mut VbcModule, path: Path) {
         tag: 1,
         kind: VariantKind::Tuple,
         arity: 1,
-        payload: Some(INT),
+        payload: Some(payload.clone()),
         ..Default::default()
     };
-    item.fields.push(field(module, "_0", INT));
+    item.fields.push(field(module, "_0", payload.clone()));
     step.variants.push(item);
     module.types.push(step);
     if matches!(path, Path::Escape | Path::Method | Path::Loop) {
@@ -131,7 +137,7 @@ fn declarations(module: &mut VbcModule, path: Path) {
         let ty = if path == Path::Escape {
             TypeRef::Concrete(STEP)
         } else {
-            INT
+            payload
         };
         cell.fields.push(field(module, "current", ty));
         if matches!(path, Path::Method | Path::Loop) {
@@ -183,6 +189,10 @@ fn add(module: &mut VbcModule, mut function: FunctionDescriptor, ops: List<I>) {
 }
 
 fn producer(module: &mut VbcModule, path: Path) {
+    producer_for(module, path, INT);
+}
+
+fn producer_for(module: &mut VbcModule, path: Path, payload: TypeRef) {
     let method = matches!(path, Path::Method | Path::Loop);
     let mut f = FunctionDescriptor::new(module.intern_string(if method {
         "Cell.advance"
@@ -206,7 +216,7 @@ fn producer(module: &mut VbcModule, path: Path) {
     } else {
         f.params.push(ParamDescriptor {
             name: module.intern_string("item"),
-            type_ref: INT,
+            type_ref: payload.clone(),
             ..Default::default()
         });
     }
@@ -250,7 +260,7 @@ fn producer(module: &mut VbcModule, path: Path) {
         }
         ops.push(I::DropTyped {
             src: Reg(0),
-            type_ref: INT,
+            type_ref: payload,
         });
         ops.push(I::Ret { value: Reg(2) });
     }

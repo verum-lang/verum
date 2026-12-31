@@ -163,8 +163,8 @@ struct Plan {
     observer: Maybe<observers::Edge>,
 }
 
-// Annotate a subset of the existing proof. Longer chains and other trivial
-// payloads remain eligible for ordinary materialization and early release.
+// Annotate a subset of the existing proof. Longer chains remain eligible
+// for ordinary materialization and early release.
 #[derive(Default)]
 struct Window {
     copies: [Reg; 4],
@@ -182,6 +182,8 @@ pub(super) struct Candidate {
     // Plans and their site keys belong to the verified image. No dispatch
     // or image replacement can intervene before commit or materialization.
     slot: u8,
+    // A scalar copied as one Value, including the original bits of a wide
+    // integer or NaN. No reference or guest object may enter this slot.
     payload: Maybe<Value>,
     due: u64,
     base: u32,
@@ -524,7 +526,12 @@ pub(super) fn prepare(
         let value = read(state, src);
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(Refusal::PayloadKind);
-        if !(value.is_int() || value.is_bool() || value.is_float() || value.is_unit()) {
+        if !(value.is_int()
+            || value.is_bool()
+            || value.is_float()
+            || value.is_unit()
+            || value.is_nan_float())
+        {
             return None;
         }
         Some(value)
@@ -785,6 +792,11 @@ impl RepeatedReturn {
         due: u64,
         poll_mask: u64,
     ) -> Maybe<Committed> {
+        // This entry bypasses prepare. The repeated cursor has only proved
+        // an inline integer, independently of the ordinary return window.
+        if !payload.is_inline_int() {
+            return None;
+        }
         Candidate {
             slot: self.slot,
             payload: Some(payload),
@@ -896,14 +908,20 @@ impl Candidate {
         }
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(Refusal::Projection);
+        // SetVariantData and GetVariantData copy a Value verbatim. Only
+        // the optional continuations beyond those operations assume an
+        // inline integer. An observer is an obligation, a read edge is not.
         let projection = match (self.payload, w.projection) {
             (None, None) => None,
-            (Some(value), Some(dst)) if value.is_inline_int() => Some((dst, value)),
+            (Some(value), Some(dst)) => Some((dst, value)),
             _ => return None,
         };
         if let Some(prefix) = &w.numeric {
             #[cfg(feature = "heap_census")]
             state.heap.variant_guard(Refusal::NumericGuard);
+            if !self.payload?.is_inline_int() {
+                return None;
+            }
             prefix.check(state, self.base, self.payload, self.due, poll_mask)?;
         }
         // Up to here we have only inspected the active frames. This is the
@@ -932,7 +950,7 @@ impl Candidate {
             retirement: w.retirement,
             condition: w.condition,
             projection,
-            edge: w.edge,
+            edge: w.edge.filter(|_| self.payload.is_some_and(|v| v.is_inline_int())),
             end: plan.after_use,
             due: self.due,
         })
@@ -1213,19 +1231,18 @@ fn prove(
             }
             Instruction::DropTyped {
                 src,
-                type_ref: TypeRef::Concrete(ty),
-            } if Some(src) == payload
-                && matches!(ty, TypeId::INT | TypeId::BOOL | TypeId::F64 | TypeId::UNIT) =>
+                type_ref: ty @ TypeRef::Concrete(_),
+            } if Some(src) == payload && drop_plan::has_trivial_cleanup(&ty) =>
             {
                 window = window.and_then(|mut w| {
-                    if w.retirement.is_some()
-                        || ty != TypeId::INT
-                        || !drop_plan::has_trivial_cleanup(&TypeRef::Concrete(ty))
-                    {
+                    if w.retirement.is_some() {
                         return None;
                     }
-                    // SetVariantData and all moves exclude this register.
-                    // The retirement commutes with the private copies.
+                    // As in handle_drop_typed, a concrete Ignore action
+                    // with positive work retires the slot without reading
+                    // the value. No type equality is inferred. References
+                    // have a different work policy and never match here.
+                    // All private copies exclude this register.
                     w.retirement = Some(src);
                     Some(w)
                 });
