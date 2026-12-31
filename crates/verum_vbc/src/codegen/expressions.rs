@@ -18556,6 +18556,45 @@ impl VbcCodegen {
         } else {
             None
         };
+        let plain_int_to_float = args.is_empty()
+            && receiver_slots == 1
+            && !reference_receiver
+            && !receiver_is_borrowed
+            && !unit_instance
+            && !write_back_receiver
+            && place_borrow.is_none()
+            && !self.ctx.is_raw_pointer(receiver_reg)
+            && !self.ctx.is_raw_pointer(actual_receiver)
+            && dynamic.is_none()
+            && type_args.is_empty()
+            && sidecar_args.is_none()
+            && member_arguments.is_none()
+            && protocol_receiver.is_none()
+            && receiver_result_declaration.as_ref()
+                == Some(&crate::types::TypeRef::Concrete(crate::types::TypeId::INT))
+            && resolved_method.as_ref().is_none_or(|m| {
+                m.external_intrinsic().is_some()
+                    || matches!(
+                        self.declared_callable_name(m.id).as_deref(),
+                        Some(
+                            "Int.to_f64"
+                                | "core.base.primitives.Int.to_f64"
+                                | "Int.to_float"
+                                | "core.base.primitives.Int.to_float"
+                        )
+                    )
+            })
+            && matches!(
+                declaration_selector
+                    .as_deref()
+                    .unwrap_or(effective_method_name.as_str()),
+                "to_f64"
+                    | "Int.to_f64"
+                    | "core.base.primitives.Int.to_f64"
+                    | "to_float"
+                    | "Int.to_float"
+                    | "core.base.primitives.Int.to_float"
+            );
         if let Some(op) = plain_float_unary {
             match op {
                 DirectFloatUnary::Abs => {
@@ -18581,6 +18620,18 @@ impl VbcCodegen {
                     });
                 }
             }
+            if let Some(span) = self.ctx.selected_call_result_span {
+                self.ctx.declared_result_types.insert(
+                    span,
+                    Some(crate::types::TypeRef::Concrete(crate::types::TypeId::FLOAT)),
+                );
+            }
+            let _ = method_id;
+        } else if plain_int_to_float {
+            self.ctx.emit(Instruction::CvtIF {
+                dst: result,
+                src: actual_receiver,
+            });
             if let Some(span) = self.ctx.selected_call_result_span {
                 self.ctx.declared_result_types.insert(
                     span,

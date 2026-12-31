@@ -1372,6 +1372,135 @@ pub(super) fn resize(state: &mut InterpreterState) -> InterpreterResult<Dispatch
     Ok(DispatchResult::Continue)
 }
 
+/// Checked bulk fill of an empty Value-slot `List` with `count` copies of a
+/// trivial scalar (`MemSubOpcode::ListFill`, 0x3C, VBC 2.166) (T6610).
+///
+/// Validates list ownership, CBGR write permissions, `len == 0`, Value-slot
+/// width, trivial scalar element, and non-negative bounded count before
+/// writing any memory.
+pub(super) fn fill_scalar(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    if state.module.header.version_minor < crate::format::LIST_FILL_VERSION {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "ListFill requires VBC 2.{}",
+                crate::format::LIST_FILL_VERSION
+            ),
+        });
+    }
+    let list_reg = read_reg(state)?;
+    let val_reg = read_reg(state)?;
+    let count_reg = read_reg(state)?;
+    super::super::super::autodiff_record::reject_hessian_store(state, val_reg);
+
+    let list_val = state.get_reg(list_reg);
+    let elem_val = state.get_reg(val_reg);
+    let count_i64 = state
+        .get_reg(count_reg)
+        .try_as_i64()
+        .ok_or_else(|| invalid("ListFill count is not Int"))?;
+
+    if !(elem_val.is_int()
+        || elem_val.is_float()
+        || elem_val.is_bool()
+        || elem_val.is_unit())
+    {
+        return Err(invalid("ListFill requires a trivial scalar element"));
+    }
+
+    let width = std::mem::size_of::<Value>();
+    let limit =
+        (u32::MAX as usize - 3 * verum_common::layout::ALLOCATION_HEADER_SIZE as usize) / width;
+    let count = usize::try_from(count_i64)
+        .ok()
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| invalid("ListFill count is negative or exceeds allocation limit"))?;
+
+    let place = super::cbgr_helpers::resolve_receiver_place(state, list_val)?;
+    place.require_write()?;
+    let storage = Storage::from_owner(state, place.value, Extent::LiveWrite)?;
+    if storage.width != width {
+        return Err(invalid("ListFill requires a Value-slot List"));
+    }
+    if storage.len != 0 {
+        return Err(invalid("ListFill requires an empty List"));
+    }
+    if count == 0 {
+        return Ok(DispatchResult::Continue);
+    }
+
+    let owner = place.value.as_ptr::<heap::ObjectHeader>();
+    // SAFETY: Storage::from_owner proved the exact live owner and 3-Value field extent.
+    let fields = unsafe { (owner as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut Value };
+    let data_ptr = if count <= storage.capacity && !storage.data.is_null() {
+        storage.data.cast::<Value>()
+    } else {
+        let managed_owner = state.heap.backing_view(storage.data).owner;
+        let managed = managed_owner.is_some();
+        let bridge = state
+            .cbgr_bridge_extents
+            .contains_key(&(storage.data as usize));
+        if !storage.data.is_null() && !managed && !bridge {
+            return Err(invalid("ListFill resize requires an owned allocation base"));
+        }
+        let allocation = state
+            .heap
+            .alloc_array(crate::types::TypeId::UNIT, count)?;
+        state.record_allocation();
+        if !storage.data.is_null() {
+            if bridge && !managed {
+                super::ffi_extended::cbgr_user_deallocate(state, storage.data as i64);
+            } else {
+                super::memory_collections::Locals::detaching(
+                    state,
+                    place.value,
+                    storage.data,
+                    storage.capacity,
+                    false,
+                );
+                if let Some(old_obj) = state.heap.get_object(storage.data) {
+                    let old_addr = old_obj.as_ptr().addr();
+                    let old_data_addr = old_obj.data_ptr().addr();
+                    let is_exclusive = managed_owner == Some(old_obj.as_ptr().cast())
+                        && storage.backing.is_regular_ptr()
+                        && storage.backing.as_ptr::<u8>() == old_obj.as_ptr().cast::<u8>()
+                        && old_obj.header().is_plain_storage()
+                        && old_obj.refcount() == 1
+                        && !state.heap.has_projections(old_addr)
+                        && !state.cbgr_mutable_ptrs.contains(&old_addr)
+                        && !state.cbgr_mutable_ptrs.contains(&old_data_addr)
+                        && !state.source_heap_slots.contains_key(&old_addr);
+                    if is_exclusive {
+                        // SAFETY: exclusive live managed backing detached from this empty list.
+                        unsafe { state.heap.free(old_obj) };
+                    }
+                }
+            }
+        }
+        state.heap.revoke_projections(owner as usize);
+        let new_ptr = Value::from_ptr(allocation.as_ptr() as *mut ());
+        // SAFETY: exact 3-Value list header fields owned exclusively.
+        unsafe {
+            fields.add(2).write_unaligned(new_ptr);
+            fields.add(1).write_unaligned(Value::from_i64(count as i64));
+        }
+        // SAFETY: allocation holds `count` Value slots immediately after ObjectHeader.
+        unsafe { (allocation.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE).cast::<Value>() }
+    };
+
+    if data_ptr.is_aligned() {
+        // SAFETY: `data_ptr` is aligned and owns at least `count` Value slots.
+        unsafe { std::slice::from_raw_parts_mut(data_ptr, count).fill(elem_val) };
+    } else {
+        // SAFETY: `data_ptr` owns at least `count` Value slots; write_unaligned handles unaligned storage.
+        for i in 0..count {
+            unsafe { data_ptr.add(i).write_unaligned(elem_val) };
+        }
+    }
+    // SAFETY: exact 3-Value list header fields owned exclusively.
+    unsafe { fields.write_unaligned(Value::from_i64(count as i64)) };
+    Ok(DispatchResult::Continue)
+}
+
 /// A checked initialized prefix used by declaration-owned copying. Unlike
 /// OwnedElements this view does not retire any part of the source allocation.
 #[derive(Clone, Copy)]

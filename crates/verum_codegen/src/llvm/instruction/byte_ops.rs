@@ -1209,3 +1209,108 @@ pub(super) fn lower_map_probe_hash<'ctx>(
     ctx.set_register(dst_reg.0, res_phi.as_basic_value());
     Ok(())
 }
+
+/// Lower `MemSubOpcode::ListFill` (0x3C, VBC 2.166):
+/// `[list_reg, val_reg, count_reg]` — bulk-fill a freshly constructed empty
+/// scalar List with `count` copies of `val`, preserving exact ListPush layout,
+/// null/non-empty/negative-count trapping, and element-type metadata stamps (no libc).
+pub(super) fn lower_list_fill<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    let [list_reg, val_reg, count_reg] = decode_canonical_regs::<3>(ctx, operands, "list_fill")?;
+    let recv_val = super::deref_marked_receiver(ctx, list_reg.0, "lf_recv")?;
+    let list_ptr = as_ptr(ctx, recv_val, "lf_list_ptr")?;
+    let value = ctx.get_register(val_reg.0)?;
+    let count = as_i64(ctx, ctx.get_register(count_reg.0)?, "lf_count")?;
+
+    let i64_ty = ctx.types().i64_type();
+    let i8_ty = ctx.llvm_context().i8_type();
+    let zero = i64_ty.const_zero();
+    let one = i64_ty.const_int(1, false);
+    let current_fn = ctx.function();
+    let denied_bb = ctx.llvm_context().append_basic_block(current_fn, "lf_denied");
+    let check_empty_bb = ctx.llvm_context().append_basic_block(current_fn, "lf_chk_empty");
+    let hdr_bb = ctx.llvm_context().append_basic_block(current_fn, "lf_hdr");
+    let body_bb = ctx.llvm_context().append_basic_block(current_fn, "lf_body");
+    let done_bb = ctx.llvm_context().append_basic_block(current_fn, "lf_done");
+
+    let non_null = ctx
+        .builder()
+        .build_is_not_null(list_ptr, "lf_non_null")
+        .or_llvm_err()?;
+    let count_nonneg = ctx
+        .builder()
+        .build_int_compare(IntPredicate::SGE, count, zero, "lf_nonneg")
+        .or_llvm_err()?;
+    let pre_ok = ctx
+        .builder()
+        .build_and(non_null, count_nonneg, "lf_pre_ok")
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_conditional_branch(pre_ok, check_empty_bb, denied_bb)
+        .or_llvm_err()?;
+
+    ctx.builder().position_at_end(check_empty_bb);
+    // SAFETY: list_ptr was verified non-null and points to a Verum List header.
+    let len_slot = unsafe {
+        ctx.builder()
+            .build_in_bounds_gep(
+                i8_ty,
+                list_ptr,
+                &[i64_ty.const_int(verum_common::layout::LIST_LEN_OFFSET, false)],
+                "lf_len_slot",
+            )
+            .or_llvm_err()?
+    };
+    let cur_len = ctx
+        .builder()
+        .build_load(i64_ty, len_slot, "lf_cur_len")
+        .or_llvm_err()?
+        .into_int_value();
+    let is_empty = ctx
+        .builder()
+        .build_int_compare(IntPredicate::EQ, cur_len, zero, "lf_is_empty")
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_conditional_branch(is_empty, hdr_bb, denied_bb)
+        .or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied_bb);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(hdr_bb);
+    let idx_phi = ctx.builder().build_phi(i64_ty, "lf_i").or_llvm_err()?;
+    let idx = idx_phi.as_basic_value().into_int_value();
+    let cond = ctx
+        .builder()
+        .build_int_compare(IntPredicate::SLT, idx, count, "lf_lt")
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_conditional_branch(cond, body_bb, done_bb)
+        .or_llvm_err()?;
+
+    ctx.builder().position_at_end(body_bb);
+    let runtime = super::RuntimeLowering::new(ctx.llvm_context());
+    runtime.lower_list_push(ctx.builder(), ctx.get_module(), list_ptr, value)?;
+    let next_idx = ctx
+        .builder()
+        .build_int_add(idx, one, "lf_next")
+        .or_llvm_err()?;
+    let latch_bb = ctx
+        .builder()
+        .get_insert_block()
+        .or_internal("lower_list_fill: no latch block")?;
+    ctx.builder().build_unconditional_branch(hdr_bb).or_llvm_err()?;
+    idx_phi.add_incoming(&[(&zero, check_empty_bb), (&next_idx, latch_bb)]);
+
+    ctx.builder().position_at_end(done_bb);
+    if ctx.is_float_register(val_reg.0) || ctx.is_prescan_float_register(val_reg.0) {
+        let type_args = vec![verum_vbc::types::TypeRef::Concrete(verum_vbc::types::TypeId::FLOAT)];
+        ctx.set_generic_type_args(list_reg.0, type_args.clone());
+        for src in ctx.refmut_chain(list_reg.0) {
+            ctx.set_generic_type_args(src, type_args.clone());
+        }
+    }
+    Ok(())
+}

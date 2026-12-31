@@ -1874,6 +1874,8 @@ impl<'a> Validator<'a> {
                         Some(("BytesCmp", crate::format::BYTES_SPAN_OPS_VERSION, 7)),
                     Some(MemSubOpcode::ListStorageTransfer) =>
                         Some(("ListStorageTransfer", crate::format::LIST_STORAGE_TRANSFER_VERSION, 6)),
+                    Some(MemSubOpcode::ListFill) =>
+                        Some(("ListFill", crate::format::LIST_FILL_VERSION, 3)),
                     Some(MemSubOpcode::MapProbeHash) => {
                         if self.module.header.version_minor < crate::format::MAP_PROBE_HASH_VERSION {
                             self.errors.push(VbcError::InvalidInstructionEncoding {

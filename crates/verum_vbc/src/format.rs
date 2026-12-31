@@ -259,12 +259,15 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.162 adds checked Map hash-table probe (`MapProbeHash`, T6610).
 /// VBC 2.164 adds checked Text split and FxHash operations (`TextExtended`, T6610).
 /// VBC 2.165 adds checked Text equality and lexicographic comparison (`TextExtended`, T6610).
-pub const VERSION_MINOR: u16 = 165;
+/// VBC 2.166 adds checked scalar List bulk-fill (`MemExtended.ListFill`, T6610).
+pub const VERSION_MINOR: u16 = 166;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with MemExtended.ListFill (T6610).
+pub const LIST_FILL_VERSION: u16 = 166;
 /// First version with TextExtended.Eq and TextExtended.Cmp (T6610).
 pub const TEXT_EQ_CMP_OPS_VERSION: u16 = 165;
 /// First version with TextExtended.Split and TextExtended.FxHash (T6610).

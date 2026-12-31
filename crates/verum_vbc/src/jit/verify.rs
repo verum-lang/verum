@@ -2324,6 +2324,23 @@ fn compute_function_liveness(
                             extra_uses.push(usize::from(src_start.0.saturating_add(k)));
                         }
                     }
+                    Instruction::MemExtended { sub_op, operands }
+                        if *sub_op == crate::instruction::MemSubOpcode::ListFill.to_byte() =>
+                    {
+                        let mut cursor = 0usize;
+                        if let (Ok(list_r), Ok(val_r), Ok(cnt_r)) = (
+                            crate::encoding::decode_reg(operands, &mut cursor),
+                            crate::encoding::decode_reg(operands, &mut cursor),
+                            crate::encoding::decode_reg(operands, &mut cursor),
+                        ) && cursor == operands.len()
+                        {
+                            extra_uses.push(usize::from(list_r.0));
+                            extra_uses.push(usize::from(val_r.0));
+                            extra_uses.push(usize::from(cnt_r.0));
+                        } else {
+                            use_all = true;
+                        }
+                    }
                     _ => {
                         use_all = true;
                     }

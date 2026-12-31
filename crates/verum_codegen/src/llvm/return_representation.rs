@@ -2556,6 +2556,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, R::Unknown));
                 }
                 I::MemExtended { sub_op, operands }
+                    if *sub_op == Mem::ListFill as u8 => {
+                    let mut pos = 0;
+                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);
+                    let (Ok(list_r), Ok(val_r), Ok(cnt_r)) = (reg(), reg(), reg()) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if pos != operands.len() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(list_r, 1, &state);
+                    use_input(val_r, 4, &state);
+                    use_input(cnt_r, 8, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                }
+                I::MemExtended { sub_op, operands }
                     if *sub_op == Mem::Replace as u8 => {
                     let mut pos = 0;
                     let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);

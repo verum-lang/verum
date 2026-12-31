@@ -5344,6 +5344,9 @@ pub enum MemSubOpcode {
     /// Checked linear-probe hash scan over canonical Map slot storage
     /// (dst_probed, entries, cap, start_probed, target_hash, slot_size: u8, hash_offset: u8) -> Int (T6610).
     MapProbeHash = 0x3B,
+    /// Checked bulk scalar fill of an empty Value-slot List
+    /// (list, value, count) -> Unit (T6610).
+    ListFill = 0x3C,
     // -- Static-mut cells (0x40-0x4F), carried over from
     //    SystemSubOpcode 0x52 / 0x6A.
     /// Address of a static-mut cell (dst, static-id operands).
@@ -5425,6 +5428,7 @@ impl MemSubOpcode {
             0x39 => Some(Self::BytesCmp),
             0x3A => Some(Self::ListStorageTransfer),
             0x3B => Some(Self::MapProbeHash),
+            0x3C => Some(Self::ListFill),
             0x40 => Some(Self::StaticMutAddr),
             0x41 => Some(Self::StaticMutAddrSized),
             _ => None,
@@ -18420,11 +18424,12 @@ mod tests {
         assert_eq!(MemSubOpcode::from_byte(0x39), Some(MemSubOpcode::BytesCmp));
         assert_eq!(MemSubOpcode::from_byte(0x3A), Some(MemSubOpcode::ListStorageTransfer));
         assert_eq!(MemSubOpcode::from_byte(0x3B), Some(MemSubOpcode::MapProbeHash));
+        assert_eq!(MemSubOpcode::from_byte(0x3C), Some(MemSubOpcode::ListFill));
         assert_wire_layout(
             MemSubOpcode::from_byte,
             MemSubOpcode::to_byte,
-            |byte| matches!(byte, 0x00..=0x2E | 0x30..=0x3B | 0x40..=0x41 | 0x50..=0x59),
-            71,
+            |byte| matches!(byte, 0x00..=0x2E | 0x30..=0x3C | 0x40..=0x41 | 0x50..=0x59),
+            72,
         );
     }
 
