@@ -70,6 +70,12 @@ same ordered inputs and keeps distinct constant-cache checks. Even a dead
 computation that can fail has to execute. A typed retirement still counts
 when another write replaces its value.
 
+Each action carries its operation and bound operands. A checked array read
+retains both the view index and the physical owner slot. Only arithmetic,
+comparison and array results occupy scratch words. Type and literal guards
+validate forwarded values without overwriting scratch. The scalar instruction
+sequence remains available for partial execution and precise error reporting.
+
 Before committing, check the work budget, all reads, arithmetic and the
 total generation change per affected slot. Failure discards scratch and
 replays from the block's first step in the indexed interpreter. No store,

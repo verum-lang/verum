@@ -4,8 +4,8 @@
 use super::super::{arith_helpers::inline_int_i64, cbgr, float_arith, scalar_run};
 use super::{
     Progress, arrays,
-    blocks::{self, Block, Source},
-    plan::{Op, Plan, Slot, fits},
+    blocks::{self, ActionKind, Block},
+    plan::{Op, Plan, Scalar, Slot, fits},
 };
 use crate::{
     instruction::{Opcode, Reg},
@@ -66,6 +66,11 @@ fn binary_float(op: Opcode, left: Value, right: Value) -> Maybe<Value> {
     let b = float_arith::direct_operand(right)?;
     let (result, _) = float_arith::binary(op, a, b)?;
     (!result.is_nan()).then(|| Value::from_f64(result))
+}
+
+#[inline(always)]
+fn accepts_drop(word: Value, ty: Scalar) -> bool {
+    word.is_unit() || fits(word, ty.id())
 }
 
 #[inline]
@@ -189,33 +194,33 @@ impl Window {
         if block.work && state.config.typed_copy_limits.max_work == 0 {
             return None;
         }
+        debug_assert!(index + block.len <= plan.steps.len());
         for action in block.actions {
             let ip = usize::from(action.ip);
             let a = || self.words[action.a.index()];
             let b = || self.words[action.b.index()];
-            let word = match plan.steps[index + ip] {
-                Op::BinaryI { op, .. } => binary_int(op, a(), b())?,
-                Op::BinaryF { op, .. } => binary_float(op, a(), b())?,
-                Op::UnaryI { op, .. } => unary_int(op, a())?,
-                Op::CmpI { op, .. } => Value::from_bool(compare(op, a(), b())?),
-                Op::GetE { view, arr, .. } => views.get(view, arr, a())?,
-                Op::Load { literal, .. } => checked_literal(state, plan, literal)?,
-                Op::CloneTyped { ty, .. } => {
-                    let word = a();
-                    fits(word, ty.id()).then_some(word)?
+            let word = match action.kind {
+                ActionKind::BinaryI(op) => binary_int(op, a(), b())?,
+                ActionKind::BinaryF(op) => binary_float(op, a(), b())?,
+                ActionKind::UnaryI(op) => unary_int(op, a())?,
+                ActionKind::CmpI(op) => Value::from_bool(compare(op, a(), b())?),
+                ActionKind::GetE { view, owner } => views.get(view, Reg(u16::from(owner)), a())?,
+                ActionKind::CheckLiteral(id) => {
+                    checked_literal(state, plan, u16::from(id))?;
+                    continue;
                 }
-                Op::DropTyped { src, ty } => {
-                    let word = if action.a == Source::entry(src) {
-                        self.before_drop(state, src)
-                    } else {
-                        a()
-                    };
-                    if !word.is_unit() && !fits(word, ty.id()) {
-                        return None;
-                    }
-                    Value::unit()
+                ActionKind::CheckClone(ty) => {
+                    fits(a(), ty.id()).then_some(())?;
+                    continue;
                 }
-                _ => return None,
+                ActionKind::CheckDropEntry { src, ty } => {
+                    accepts_drop(self.before_drop(state, src), ty).then_some(())?;
+                    continue;
+                }
+                ActionKind::CheckDropValue(ty) => {
+                    accepts_drop(a(), ty).then_some(())?;
+                    continue;
+                }
             };
             self.words[blocks::RESULTS + ip] = word;
         }
@@ -354,7 +359,7 @@ impl Window {
                     }
                     Op::DropTyped { src, ty } => {
                         let word = self.before_drop(state, src);
-                        if !work || !(word.is_unit() || fits(word, ty.id())) {
+                        if !work || !accepts_drop(word, ty) {
                             return None;
                         }
                         self.retire(state, src)?;

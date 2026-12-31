@@ -1,6 +1,9 @@
 //! Compare each observable prefix of a real lowered loop against the ordinary
 //! wire handlers. The dispatcher, not execute::run, owns polling and charging.
-use super::super::plan::tests::{nested, nested_drop};
+use super::super::{
+    blocks::Source,
+    plan::tests::{nested, nested_drop},
+};
 use super::*;
 use crate::{
     interpreter::dispatch_table::{
@@ -825,6 +828,76 @@ fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
 }
 
 #[test]
+fn guard_actions_preserve_scratch_and_replay_the_first_refused_step() {
+    let (module, verified) = nested(0);
+    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let Op::DropTyped { src, ty } = plan.steps[9] else {
+        panic!("expected retirement")
+    };
+    // The clean retirement checks the physical frame. The forwarded one
+    // must use the source of the move even if r9 holds a conflicting word.
+    plan.steps = Box::new([
+        plan.steps[6],
+        Op::DropTyped { src, ty },
+        Op::Mov {
+            dst: Slot(9),
+            src: Slot(5),
+        },
+        Op::DropTyped { src: Slot(9), ty },
+        Op::CloneTyped {
+            dst: Slot(8),
+            src: Slot(5),
+            ty,
+        },
+        Op::Exit,
+    ]);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    let block = plan.blocks.at(0).unwrap();
+    assert_eq!(block.actions.len(), 4);
+    let good = Value::from_f64(-0.0);
+    let bad = Value::from_bool(true);
+    let module = Arc::new(module);
+    for (cache, entry, forwarded, prefix) in [
+        (bad, good, good, 0),
+        (good, bad, good, 1),
+        (good, good, bad, 3),
+        (good, good, Value::unit(), 4),
+        (good, good, good, 5),
+    ] {
+        let mut state = enter(&module, &plan, 7);
+        state.set_reg(TEMP, entry);
+        state.set_reg(Reg(9), bad);
+        state.literal_cache.resize(1, None);
+        state.literal_cache[0] = Some(cache);
+        let mut w = Window::new(state.reg_base());
+        w.words[5] = forwarded;
+        w.words[blocks::LITERALS + 1] = good;
+        w.words[blocks::RESULTS..blocks::LITERALS].fill(Value::from_i64(91));
+        let arrays = arrays::Arrays::borrow(&mut state, &plan.views).unwrap();
+        assert!(w.segment(&arrays, &plan, block.len).is_none());
+        assert_eq!((w.index, w.steps), (prefix, prefix));
+        assert!(
+            w.words[blocks::RESULTS..blocks::LITERALS]
+                .iter()
+                .all(|v| v.try_as_i64() == Some(91))
+        );
+        assert_eq!(w.drops[6], u16::from(prefix >= 2));
+        assert_eq!(w.drops[9], u16::from(prefix >= 4));
+        if prefix > 0 {
+            assert_eq!(w.read(Slot(7)).to_bits(), good.to_bits());
+        }
+        if prefix == 3 {
+            assert_eq!(w.read(Slot(9)).to_bits(), bad.to_bits());
+        }
+        if prefix == 5 {
+            assert_eq!(w.read(Slot(8)).to_bits(), good.to_bits());
+        }
+        #[cfg(feature = "heap_census")]
+        assert_eq!(w.mix.blocks, u32::from(prefix == 5));
+    }
+}
+
+#[test]
 fn deferred_words_restore_every_prefix_and_retirement_guard() {
     let (module, verified) = nested_drop(0, TEMP, true);
     let plan = Plan::lower(&module, &verified).unwrap();
@@ -877,5 +950,134 @@ fn deferred_words_restore_every_prefix_and_retirement_guard() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn separate_cycles_restore_the_same_word_across_backedges_and_budgets() {
+    use crate::instruction::{CompareOp, Instruction as I};
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    // After each SetE take B on the diagonal and A otherwise. The arms swap
+    // r5 and r7 through r6 in opposite orders. Their only recoverable word
+    // is r9. A partial execution can write a counter there instead of r1.
+    let (module, plan, exit) = around_drop(
+        [
+            I::JmpCmp {
+                op: CompareOp::Eq,
+                a: Reg(0),
+                b: Reg(4),
+                offset: 7,
+            },
+            mov(6, 5),
+            mov(5, 7),
+            mov(7, 6),
+            mov(9, 0),
+            mov(9, 1),
+            I::Jmp { offset: 6 },
+            mov(6, 7),
+            mov(7, 5),
+            mov(5, 6),
+            mov(9, 4),
+            mov(9, 1),
+        ],
+        [],
+    );
+    assert_eq!(
+        plan.blocks.recovery.as_ref(),
+        &[(Slot(9), Source::entry(Slot(1)))]
+    );
+    for entry in [10, 16] {
+        let b = plan.blocks.at(entry).unwrap();
+        assert_eq!((b.len, b.direct, b.deferred, b.outputs.len()), (5, 2, 1, 4));
+        assert_eq!(b.outputs[0].dst, Slot(9));
+        assert!(b.actions.is_empty());
+    }
+    // The same wire trace has 37 steps per outer turn, then a two-step
+    // exit. At step 31 the second store and both swaps already committed,
+    // but the second retirement can still refuse at the generation limit.
+    let start = |generation| {
+        let mut s = enter(&module, &plan, generation);
+        s.set_reg(Reg(9), Value::from_i64(19));
+        s
+    };
+    let compare_frame = |actual: &InterpreterState, expected: &InterpreterState, n| {
+        assert_eq!(elements(actual), elements(expected), "after {n}");
+        for reg in 0..plan.registers {
+            let slot = actual.reg_base() + u32::from(reg);
+            assert_eq!(
+                actual.registers.get_generation_epoch(slot),
+                expected.registers.get_generation_epoch(slot),
+                "after {n} r{reg}"
+            );
+            if Reg(reg) != OWNER {
+                assert_eq!(
+                    actual.get_reg(Reg(reg)).to_bits(),
+                    expected.get_reg(Reg(reg)).to_bits(),
+                    "after {n} r{reg}"
+                );
+            }
+        }
+    };
+
+    for (generation, cap) in [(7, 76), (GEN_MAX - 1, 31)] {
+        for limit in 0..=77 {
+            let mut actual = start(generation);
+            let mut expected = start(generation);
+            let owner = actual.get_reg(OWNER).to_bits();
+            let n = limit.min(cap);
+            assert_eq!(wire(&mut expected, exit, n), n);
+            let result = run(&mut actual, &plan, limit);
+            #[cfg(feature = "heap_census")]
+            if let Some(p) = &result {
+                // Independent end positions on the wire. A partial piece
+                // uses ordinary steps, which are absent from block totals.
+                let count =
+                    |ends: [usize; 4]| ends.into_iter().filter(|&end| end <= n).count() as u32;
+                let reads = count([8, 23, 45, 61]);
+                let swaps = count([15, 30, 52, 68]);
+                let m = &p.mix;
+                assert_eq!(m.blocks, reads + swaps, "limit {limit}");
+                assert_eq!(m.block_steps, 4 * reads + 5 * swaps);
+                assert_eq!(m.actions, 3 * reads);
+                assert_eq!(
+                    m.outputs,
+                    4 * reads + 3 * swaps + u32::from(swaps > 0),
+                    "limit {limit}"
+                );
+            }
+            assert_eq!(
+                result.map(|p| (p.steps, p.next_pc)),
+                (n > 0).then_some((n, expected.pc()))
+            );
+            assert_eq!(actual.get_reg(OWNER).to_bits(), owner);
+            compare_frame(&actual, &expected, n);
+        }
+    }
+
+    // Re-enter at the actual outer header after polling. Each visit owes
+    // exactly one restoration, so the split trace has 30 outputs versus 29.
+    let mut actual = start(7);
+    let mut expected = start(7);
+    for (budget, pc, n) in [(37, plan.entry_pc, 37), (39, exit, 76)] {
+        assert_eq!(actual.pc(), plan.entry_pc);
+        assert_eq!(wire(&mut expected, exit, budget), budget);
+        let p = run(&mut actual, &plan, budget).unwrap();
+        assert_eq!((p.steps, p.next_pc, expected.pc()), (budget, pc, pc));
+        #[cfg(feature = "heap_census")]
+        assert_eq!(
+            (
+                p.mix.blocks,
+                p.mix.block_steps,
+                p.mix.actions,
+                p.mix.outputs,
+                p.published
+            ),
+            (4, 18, 6, 15, 8)
+        );
+        actual.set_pc(p.next_pc);
+        compare_frame(&actual, &expected, n);
     }
 }

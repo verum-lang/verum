@@ -1,7 +1,8 @@
 //! Forward scalar versions inside straight-line pieces of a checked plan.
 //! The original steps remain the authority for every partial execution.
-use super::plan::{Literal, Op, Slot, fits};
+use super::plan::{Literal, Op, Scalar, Slot, fits};
 use crate::{
+    instruction::Opcode,
     jit::verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
     types::TypeId,
 };
@@ -100,8 +101,26 @@ impl Source {
     }
 }
 
+// Resolve the operation together with its versioned operands. A complete
+// block can execute this stream without chasing the scalar replay tape.
+// Guards validate forwarded words. They never define a Result source.
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub(super) enum ActionKind {
+    BinaryI(Opcode),
+    BinaryF(Opcode),
+    UnaryI(Opcode),
+    CmpI(Opcode),
+    GetE { view: u8, owner: u8 },
+    CheckLiteral(u8),
+    CheckClone(Scalar),
+    CheckDropEntry { src: Slot, ty: Scalar },
+    CheckDropValue(Scalar),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Action {
+    pub(super) kind: ActionKind,
     // Index into the original steps, relative to the start of this block.
     pub(super) ip: u8,
     pub(super) a: Source,
@@ -348,11 +367,9 @@ impl Piece<'_> {
     // kind alone cannot justify a copy after a portable slot retirement.
     fn fits(&self, src: Source, ty: TypeId, prior: &[Action]) -> bool {
         match src.origin() {
-            Origin::Entry(_) => prior.iter().any(|a| {
-                a.a == src
-                    && matches!(self.code[usize::from(a.ip)],
-                    Op::CloneTyped { ty: checked, .. } if checked.id() == ty)
-            }),
+            Origin::Entry(_) => prior
+                .iter()
+                .any(|a| a.a == src && matches!(a.kind, ActionKind::CheckClone(t) if t.id() == ty)),
             Origin::Literal(i) => fits(self.literals[usize::from(i)].value, ty),
             Origin::Result(ip) => match self.code[usize::from(ip)] {
                 Op::BinaryI { .. } | Op::UnaryI { .. } => ty == TypeId::INT,
@@ -391,11 +408,13 @@ impl Piece<'_> {
                     .find(|o| o.dst == r)
                     .map_or(Source::entry(r), |o| o.source)
             };
-            let unary = |a| Action {
+            let unary = |kind, a| Action {
+                kind,
                 ip,
                 a,
                 b: Source::UNIT,
             };
+            let binary = |kind, a, b| Action { kind, ip, a, b };
             let result = Source::result(ip);
             // Resolve all operands before changing their destination. A
             // source may denote an older version of the same physical slot.
@@ -422,40 +441,73 @@ impl Piece<'_> {
                     });
                     let source = Source::literal(same.unwrap_or(compact));
                     let check = value.const_id.is_some() && same.is_none();
-                    (dst, source, check.then(|| unary(source)))
+                    (
+                        dst,
+                        source,
+                        check.then(|| unary(ActionKind::CheckLiteral(compact), source)),
+                    )
                 }
                 Op::CloneTyped { dst, src, ty } => {
                     work = true;
                     let a = read(src);
-                    (dst, a, (!self.fits(a, ty.id(), prior)).then(|| unary(a)))
+                    (
+                        dst,
+                        a,
+                        (!self.fits(a, ty.id(), prior))
+                            .then(|| unary(ActionKind::CheckClone(ty), a)),
+                    )
                 }
                 Op::DropTyped { src, ty } => {
                     work = true;
                     let a = read(src);
                     // A clean drop-only register may never have been seeded.
-                    let check = a == Source::entry(src)
-                        || (a != Source::UNIT && !self.fits(a, ty.id(), prior));
-                    (src, Source::UNIT, check.then(|| unary(a)))
-                }
-                Op::BinaryI { dst, a, b, .. }
-                | Op::BinaryF { dst, a, b, .. }
-                | Op::CmpI { dst, a, b, .. } => {
-                    let (a, b) = (read(a), read(b));
-                    let previous = if let Op::BinaryI { op: opcode, .. } = op {
-                        prior.iter().find(|p| p.a == a && p.b == b
-                            && matches!(self.code[usize::from(p.ip)], Op::BinaryI { op, .. } if op == opcode))
+                    let guard = if a == Source::entry(src) {
+                        Some(ActionKind::CheckDropEntry { src, ty })
+                    } else if a != Source::UNIT && !self.fits(a, ty.id(), prior) {
+                        Some(ActionKind::CheckDropValue(ty))
                     } else {
                         None
                     };
+                    (src, Source::UNIT, guard.map(|kind| unary(kind, a)))
+                }
+                Op::BinaryI { op, dst, a, b } => {
+                    let (a, b) = (read(a), read(b));
+                    let previous = prior.iter().find(|p| {
+                        p.a == a
+                            && p.b == b
+                            && matches!(p.kind, ActionKind::BinaryI(other) if other == op)
+                    });
                     match previous {
                         Some(p) => (dst, Source::result(p.ip), None),
-                        None => (dst, result, Some(Action { ip, a, b })),
+                        None => (dst, result, Some(binary(ActionKind::BinaryI(op), a, b))),
                     }
                 }
-                Op::UnaryI { dst, src, .. } => (dst, result, Some(unary(read(src)))),
-                Op::GetE { dst, idx, view, .. } => {
+                Op::BinaryF { op, dst, a, b } => (
+                    dst,
+                    result,
+                    Some(binary(ActionKind::BinaryF(op), read(a), read(b))),
+                ),
+                Op::CmpI { op, dst, a, b } => (
+                    dst,
+                    result,
+                    Some(binary(ActionKind::CmpI(op), read(a), read(b))),
+                ),
+                Op::UnaryI { op, dst, src } => {
+                    (dst, result, Some(unary(ActionKind::UnaryI(op), read(src))))
+                }
+                Op::GetE {
+                    dst,
+                    idx,
+                    view,
+                    arr,
+                } => {
                     self.views.get(usize::from(view))?;
-                    (dst, result, Some(unary(read(idx))))
+                    let owner = u8::try_from(arr.0).ok()?;
+                    (
+                        dst,
+                        result,
+                        Some(unary(ActionKind::GetE { view, owner }, read(idx))),
+                    )
                 }
                 Op::Jump { .. }
                 | Op::Branch { .. }

@@ -318,3 +318,48 @@ fn recovery_requires_one_immutable_source_and_no_incoming_use() {
     let single = Blocks::lower(&[prefix[0], prefix[1], branch, alias(3, 1)], &[], &[]);
     assert!(single.recovery.iter().all(|&(s, _)| s != Slot(3)));
 }
+
+#[test]
+fn linked_actions_bind_the_full_owner_and_guard_the_exact_literal() {
+    assert_eq!(size_of::<Action>(), 8);
+    let (module, verified) = nested(0);
+    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let guarded = Literal {
+        value: Value::from_f64(-0.0),
+        const_id: Some(401),
+    };
+    let pool = [guarded; 256];
+    for owner in [255u16, 256, u16::MAX] {
+        plan.views[0].param_idx = owner;
+        let ops = [
+            Op::GetE {
+                dst: Slot(1),
+                arr: Reg(owner),
+                idx: Slot(0),
+                view: 0,
+            },
+            alias(2, 1),
+            load(3, 255),
+        ];
+        let blocks = Blocks::lower(&ops, &pool, &plan.views);
+        if owner > 255 {
+            assert!(blocks.at(0).is_none());
+            continue;
+        }
+        let block = blocks.at(0).unwrap();
+        assert_eq!(action_ips(block).as_slice(), &[0, 2]);
+        assert!(matches!(
+            block.actions[0].kind,
+            ActionKind::GetE {
+                view: 0,
+                owner: 255
+            }
+        ));
+        assert!(matches!(
+            block.actions[1].kind,
+            ActionKind::CheckLiteral(255)
+        ));
+        assert_eq!(output(block, 2), (Source::result(0), 0));
+        assert_eq!(output(block, 3), (Source::literal(255), 0));
+    }
+}
