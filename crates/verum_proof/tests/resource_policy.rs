@@ -126,6 +126,14 @@ fn worker_installs_and_echoes_selected_policy_and_distinguishes_failures() {
     let receipt = good.worker.unwrap();
     assert_eq!(receipt.requested, limits);
     let installed = receipt.installed.unwrap();
+    assert_eq!(
+        installed,
+        process::effective_limits(limits.process).unwrap()
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(installed.address_space_bytes, None);
+    #[cfg(target_os = "linux")]
+    assert!(installed.address_space_bytes.is_some());
     assert!(installed.cpu_seconds <= limits.process.cpu_seconds);
     assert!(installed.stack_bytes <= limits.process.stack_bytes);
     assert!(installed.output_bytes <= limits.process.output_bytes);
@@ -175,6 +183,56 @@ fn worker_installs_and_echoes_selected_policy_and_distinguishes_failures() {
     assert_eq!(timeout.outcome, ReplayOutcome::ResourceExhausted);
     assert_eq!(timeout.diagnostic.unwrap().code, "wall_limit");
     assert_eq!(timeout.worker.unwrap().requested, limits);
+}
+
+#[test]
+fn exact_receipt_excludes_missing_or_stricter_inherited_ceilings() {
+    use verum_proof::limits::{InstalledLimits, WorkerReceipt};
+    let requested = ReplayLimits::default();
+    let p = requested.process;
+    let exact = InstalledLimits {
+        cpu_seconds: p.cpu_seconds,
+        address_space_bytes: Some(p.memory_bytes),
+        stack_bytes: p.stack_bytes,
+        output_bytes: p.output_bytes,
+    };
+    let receipt = |installed| WorkerReceipt {
+        requested,
+        installed,
+    };
+    let good = receipt(Some(exact));
+    assert!(good.has_exact_os_limits(requested));
+    let mut other = requested;
+    other.admission.max_depth -= 1;
+    assert!(!good.has_exact_os_limits(other));
+    other = requested;
+    other.process.wall_time_ms += 1;
+    assert!(!good.has_exact_os_limits(other));
+    assert!(!receipt(None).has_exact_os_limits(requested));
+    for partial in [
+        InstalledLimits {
+            address_space_bytes: None,
+            ..exact
+        },
+        InstalledLimits {
+            stack_bytes: p.stack_bytes / 2,
+            ..exact
+        },
+        InstalledLimits {
+            cpu_seconds: p.cpu_seconds + 1,
+            ..exact
+        },
+        InstalledLimits {
+            output_bytes: p.output_bytes / 2,
+            ..exact
+        },
+        InstalledLimits {
+            address_space_bytes: Some(p.memory_bytes / 2),
+            ..exact
+        },
+    ] {
+        assert!(!receipt(Some(partial)).has_exact_os_limits(requested));
+    }
 }
 
 #[cfg(feature = "process")]

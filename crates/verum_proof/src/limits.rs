@@ -107,3 +107,21 @@ pub struct WorkerReceipt {
     /// worker receipt. A child may omit it only for sandbox refusal.
     pub installed: Option<InstalledLimits>,
 }
+
+impl WorkerReceipt {
+    /// Require exact, complete OS ceilings on an already validated receipt.
+    /// A stricter inherited stack or an unavailable address-space limit fails
+    /// this test. Wall time is enforced by the supervisor, not an rlimit.
+    pub fn has_exact_os_limits(&self, expected: ReplayLimits) -> bool {
+        let p = expected.process;
+        expected.is_valid()
+            && self.requested == expected
+            && self.installed
+                == Some(InstalledLimits {
+                    cpu_seconds: p.cpu_seconds,
+                    address_space_bytes: Some(p.memory_bytes),
+                    stack_bytes: p.stack_bytes,
+                    output_bytes: p.output_bytes,
+                })
+    }
+}

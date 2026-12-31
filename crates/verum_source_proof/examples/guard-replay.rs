@@ -5,6 +5,9 @@
 //! guard-replay statement NAME P S C < file.vr > target.json
 //! guard-replay emit NAME P S C target.json T < file.vr > evidence.jsonl
 //! guard-replay replay NAME P S C target.json T WORKER W evidence.jsonl < file.vr
+//! Use replay-exact in place of replay to require every requested OS
+//! ceiling, including address space. A missing or stricter ceiling gives
+//! unknown (exit 2). The ordinary replay preserves the actual receipt.
 //!
 //! Before requesting evidence, review target.json and pin its SHA-256 T.
 //! Independently pin this example and an immutable verum-proof executable
@@ -45,8 +48,34 @@ use verum_source_proof::{
 const CLAIM: &str = "one_symbolic_bool_component";
 const MODEL: &str = "arbitrary_D_nonnegative_less_symmetric_bool_eq_ge_is_not_less";
 
-fn invalid(reason: impl std::fmt::Debug) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}"))
+#[derive(Debug)]
+struct GuardError(&'static str);
+
+impl std::fmt::Display for GuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for GuardError {}
+
+fn invalid(code: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, GuardError(code))
+}
+
+fn projection(error: verum_source_proof::guard_intent::Error) -> io::Error {
+    use verum_source_proof::guard_intent::Error::*;
+    invalid(match error {
+        Parse => "source_parse_error",
+        Limit => "resource_exhausted",
+        Unsupported => "unsupported_projection",
+        UnknownParameter => "unknown_parameter",
+        WrongType => "wrong_type",
+        Duplicate => "duplicate",
+        Missing => "missing_component",
+        InvalidSpan => "invalid_span",
+        ChangedContext => "changed_context",
+        ChangedRoot => "changed_root",
+    })
 }
 
 fn bounded(reader: impl Read, max: usize) -> io::Result<List<u8>> {
@@ -120,7 +149,7 @@ impl<'a> Review<'a> {
         };
         // The receiver holds the full plan. prepare rechecks it against source.
         // Submitted bytes can only be bound after the reviewer fixes the root.
-        let obligation = Obligation::prepare(source, plan, plan, slot, part).map_err(invalid)?;
+        let obligation = Obligation::prepare(source, plan, plan, slot, part).map_err(projection)?;
         let clause = plan
             .ensures
             .get(slot)
@@ -168,7 +197,7 @@ impl<'a> Review<'a> {
 }
 
 fn emit(review: &Review<'_>, mut header: List<u8>) -> io::Result<List<u8>> {
-    let candidate = review.obligation.produce().map_err(invalid)?;
+    let candidate = review.obligation.produce().map_err(projection)?;
     header.extend_from_slice(line(&candidate)?.as_slice());
     Ok(header)
 }
@@ -211,13 +240,13 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
     let [mode, name, plan_pin, slot, part, rest @ ..] = args else {
         return Err(invalid("usage"));
     };
-    let file = FilePlan::prepare(source, Scope::Only(&[*name])).map_err(invalid)?;
+    let file = FilePlan::prepare(source, Scope::Only(&[*name])).map_err(projection)?;
     let review = Review::prepare(
         source,
         &file,
         plan_pin,
-        slot.parse().map_err(invalid)?,
-        part.parse().map_err(invalid)?,
+        slot.parse().map_err(|_| invalid("invalid_slot"))?,
+        part.parse().map_err(|_| invalid("invalid_component"))?,
     )?;
     if *mode == "statement" && rest.is_empty() {
         return Ok((0, review.target));
@@ -233,7 +262,7 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
     let [worker, worker_pin, evidence] = more else {
         return Err(invalid("need_pinned_worker_and_evidence"));
     };
-    if *mode != "replay" {
+    if !matches!(*mode, "replay" | "replay-exact") {
         return Err(invalid("unknown_mode"));
     }
     let path = Path::new(worker).canonicalize()?;
@@ -241,6 +270,18 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
     let packet = bounded(File::open(evidence)?, header.len() + MAX_BYTES)?;
     let raw = judgment(header.as_slice(), packet.as_slice())?;
     let policy = ReplayLimits::default();
+    if *mode == "replay-exact" {
+        // Do not start a child under a known partial policy. This prediction
+        // cannot substitute for the independently checked receipt below.
+        let predicted = verum_proof::process::effective_limits(policy.process)?;
+        let predicted = verum_proof::limits::WorkerReceipt {
+            requested: policy,
+            installed: Some(predicted),
+        };
+        if !predicted.has_exact_os_limits(policy) {
+            return Err(invalid("exact_os_limits_unavailable"));
+        }
+    }
     let report = replay_supervised_at(review.obligation.statement(), &path, raw, policy);
     check_worker(&path, worker_pin)?;
     // The supervisor checks the installed ceilings against the host.
@@ -256,6 +297,9 @@ fn run(args: &[&str], source: &str) -> io::Result<(u8, List<u8>)> {
                 .is_some_and(|w| w.requested == policy && w.installed.is_some()))
     {
         return Err(invalid("unbound_worker_receipt"));
+    }
+    if *mode == "replay-exact" && !report.worker.is_some_and(|w| w.has_exact_os_limits(policy)) {
+        return Err(invalid("exact_os_limits_unavailable"));
     }
     let binding = Binding {
         target_sha256: pin,
@@ -285,7 +329,7 @@ fn command() -> io::Result<ExitCode> {
     }
     let args: List<_> = args.iter().map(Text::as_str).collect();
     let source = bounded(io::stdin().lock(), MAX_BYTES)?;
-    let source = std::str::from_utf8(source.as_slice()).map_err(invalid)?;
+    let source = std::str::from_utf8(source.as_slice()).map_err(|_| invalid("invalid_utf8"))?;
     let (code, output) = run(args.as_slice(), source)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(output.as_slice())?;
@@ -295,9 +339,18 @@ fn command() -> io::Result<ExitCode> {
 
 fn main() -> ExitCode {
     command().unwrap_or_else(|e| {
+        let code = e
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<GuardError>())
+            .map_or("io", |cause| cause.0);
+        let outcome = if code == "unsupported_projection" {
+            "unsupported"
+        } else {
+            "unknown"
+        };
         eprintln!(
             "{}",
-            serde_json::json!({"outcome":"unknown","error":e.to_string()})
+            serde_json::json!({"outcome":outcome,"code":code,"error":e.to_string()})
         );
         ExitCode::from(2)
     })

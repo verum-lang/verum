@@ -103,7 +103,7 @@ pub fn effective_limits(_limits: ProcessLimits) -> std::io::Result<InstalledLimi
 
 #[cfg(unix)]
 fn install_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
-    use nix::sys::resource::{Resource, setrlimit};
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
     let installed = effective_limits(limits)?;
     let mut resources = vec![
         (Resource::RLIMIT_CORE, 0),
@@ -116,6 +116,11 @@ fn install_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
     }
     for (resource, bound) in resources {
         setrlimit(resource, bound, bound).map_err(std::io::Error::from)?;
+        // A successful call is not a receipt. Some hosts can adjust the
+        // requested ceilings. Never advertise an unobserved policy.
+        if getrlimit(resource).map_err(std::io::Error::from)? != (bound, bound) {
+            return Err(std::io::Error::other("worker limit readback mismatch"));
+        }
     }
     Ok(installed)
 }
