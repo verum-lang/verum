@@ -4,6 +4,7 @@
 pub mod admission;
 mod binders;
 pub mod clause_intent;
+pub mod credit_invariant;
 mod derivation;
 pub mod difference;
 pub mod difference_branch;

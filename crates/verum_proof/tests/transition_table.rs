@@ -331,5 +331,8 @@ fn reject_scope_changes_bad_domains_split_sessions_and_excess_work() {
     );
 }
 
+#[path = "transition_table/credit_invariant.rs"]
+mod credit_invariant;
+
 #[path = "transition_table/intent.rs"]
 mod intent;
