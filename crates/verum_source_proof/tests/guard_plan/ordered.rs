@@ -95,3 +95,46 @@ fn explicit_positive_component_distinguishes_permanent_refusal() {
         assert_eq!(report.outcome, expected, "{report:?}");
     }
 }
+
+#[test]
+fn independent_direction_requires_both_ordered_equality_transports() {
+    let grant =
+        "has_holder && req_owner == holder_id && req_fence == cur_fence && now < expires_at";
+    let source = strengthen(SOURCE).replacen(BODY, grant, 1);
+    let plan = build(&source, NAME).unwrap();
+    let check = |j: &admission::Judgment| admission::replay(&serde_json::to_vec(j).unwrap());
+    let positive = Obligation::prepare(&source, &plan, &plan, 2, 1).unwrap();
+    let proof = positive.produce().unwrap();
+    assert_eq!(proof.statement, *positive.statement());
+    let report = check(&proof);
+    assert_eq!(report.outcome, ReplayOutcome::Accepted, "{report:?}");
+    for skip in 0..2 {
+        let mut mutated = proof.clone();
+        let mut term = &mut mutated.certificate.term;
+        while let Term::Lam(_, body) = term {
+            term = body.as_mut();
+        }
+        for _ in 0..skip {
+            let Term::J { base, .. } = term else {
+                panic!("missing outer transport")
+            };
+            term = base.as_mut();
+        }
+        let Term::J { base, .. } = term else {
+            panic!("missing transport")
+        };
+        *term = base.as_ref().clone();
+        assert_eq!(check(&mutated).outcome, ReplayOutcome::Rejected);
+    }
+    let denied = source.replacen(BODY, "false", 1);
+    let plan = build(&denied, NAME).unwrap();
+    for (slot, component, expected) in [
+        (0, 0, ReplayOutcome::Accepted),
+        (1, 0, ReplayOutcome::Accepted),
+        (2, 0, ReplayOutcome::Accepted),
+        (2, 1, ReplayOutcome::Rejected),
+    ] {
+        let gate = Obligation::prepare(&denied, &plan, &plan, slot, component).unwrap();
+        assert_eq!(check(&gate.produce().unwrap()).outcome, expected);
+    }
+}

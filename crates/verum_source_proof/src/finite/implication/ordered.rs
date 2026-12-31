@@ -65,12 +65,22 @@ fn requirements(ctx: &Context, depth: usize) -> Result<Term> {
     clauses.try_fold(first?, |lhs, rhs| Ok(and(lhs, rhs?)))
 }
 
-fn goal(ctx: &Context, post: &Formula, transport: Maybe<Predicate>) -> Result<Term> {
+fn goal(
+    ctx: &Context,
+    post: &Formula,
+    transport: Maybe<Predicate>,
+    pending: &[Predicate],
+) -> Result<Term> {
     let depth = INPUTS + ctx.parameters.len() + usize::from(transport.is_some());
     let value = formula(&ctx.result_equals, |p| Ok(atom(depth, p)))?;
     let clause = formula(post, |p| {
         Ok(if Some(p) == transport {
             Term::var(1)
+        } else if let Predicate::Equal(x, y) = p
+            && pending.contains(&p)
+        {
+            // Later transports still have the orientation used by the body.
+            atom(depth + 1, Predicate::Equal(y, x))
         } else {
             atom(depth + 1, p)
         })
@@ -120,7 +130,7 @@ impl<'a> Obligation<'a> {
         if cost > admission::MAX_DEPTH.saturating_sub(48) {
             return Err(Error::Limit);
         }
-        let root = goal(ctx, &component.formula, None)?;
+        let root = goal(ctx, &component.formula, None, &[])?;
         Ok(Self {
             context: ctx,
             component,
@@ -142,18 +152,17 @@ impl<'a> Obligation<'a> {
         let mut symbols = List::new();
         let body = formula(&ctx.result_equals, |p| variable(&mut symbols, p, 0))?;
         let body_len = symbols.len();
-        let mut reversed = None;
+        let mut reversed = List::new();
         let clause = formula(post, |mut p| {
-            // A single transport can replace every occurrence of the same
-            // reversed equality in the selected postcondition only.
+            // At most one transport per distinct body equality. The body
+            // and all premises keep their original binder order.
             if let Predicate::Equal(x, y) = p {
                 let opposite = Predicate::Equal(y, x);
                 let inputs = &symbols.as_slice()[..body_len];
                 if !inputs.contains(&p) && inputs.contains(&opposite) {
-                    if reversed.is_some_and(|old| old != p) {
-                        return Err(Error::Unsupported);
+                    if !reversed.contains(&p) {
+                        reversed.push(p);
                     }
-                    reversed = Some(p);
                     p = opposite;
                 }
             }
@@ -185,9 +194,15 @@ impl<'a> Obligation<'a> {
         for &p in symbols.iter().rev() {
             term = Term::app(term, atom(depth, p));
         }
-        if let Some(Predicate::Equal(x, y)) = reversed {
+        for (i, &predicate) in reversed.iter().enumerate() {
+            let Predicate::Equal(x, y) = predicate else {
+                return Err(Error::Unsupported);
+            };
             term = Term::j(
-                Term::lam(boolean(), goal(ctx, post, reversed)?),
+                Term::lam(
+                    boolean(),
+                    goal(ctx, post, Some(predicate), &reversed.as_slice()[i + 1..])?,
+                ),
                 term,
                 binary(depth, SYMMETRY, INPUTS + y, INPUTS + x),
             );
