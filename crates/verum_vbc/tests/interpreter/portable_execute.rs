@@ -7,6 +7,7 @@ use crate::{
         DISPATCH_TABLE, DispatchResult, alloc_list_from_values, handlers::list_storage::DirectList,
     },
     module::VbcModule,
+    types::TypeId,
 };
 use std::sync::Arc;
 
@@ -71,6 +72,14 @@ fn nested_stores_and_drops_match_the_wire_at_every_prefix() {
         let n = wire(&mut expected, verified.exit_pcs[0], limit);
         assert_eq!(n, limit.min(50));
         let result = run(&mut actual, &plan, limit);
+        #[cfg(feature = "heap_census")]
+        if limit >= 50 {
+            let m = &result.as_ref().unwrap().mix;
+            assert!(m.blocks >= 4);
+            assert!(m.actions < m.block_steps);
+            assert!(m.block_steps <= n as u32);
+            assert!(m.outputs <= m.block_steps);
+        }
         assert_eq!(
             result.map(|p| (p.steps, p.next_pc)),
             (n > 0).then_some((n, expected.pc()))
@@ -95,6 +104,65 @@ fn nested_stores_and_drops_match_the_wire_at_every_prefix() {
             }
         }
     }
+}
+
+#[test]
+fn block_directory_skips_control_stores_and_refused_scalar_tails() {
+    let (module, verified) = nested(0);
+    let plan = Plan::lower(&module, &verified).unwrap();
+    let module = Arc::new(module);
+    // Start at the inner comparison. It falls through to the four steps
+    // GetE, CloneTyped, LoadK, MulF and then to the uncommitted SetE.
+    for (limit, bad_cache, steps, probes, store) in [
+        (1, false, 1, 0, false),
+        (2, false, 2, 0, false),
+        (4, false, 4, 1, false),
+        (9, false, 5, 1, true),
+        (9, true, 3, 1, false),
+    ] {
+        let mut state = enter(&module, &plan, 7);
+        if bad_cache {
+            state.literal_cache.resize(1, None);
+            state.literal_cache[0] = Some(Value::from_f64(0.0));
+        }
+        let mut w = Window::new(state.reg_base());
+        w.index = 3;
+        w.words[1] = Value::from_i64(2);
+        w.words[4] = Value::from_i64(0);
+        for (i, literal) in plan.literals.iter().enumerate() {
+            w.words[blocks::LITERALS + i] = literal.value;
+        }
+        let arrays = arrays::Arrays::borrow(&mut state, &plan.views).unwrap();
+        let pending = w.segment(&arrays, &plan, limit);
+        assert_eq!(pending.is_some(), store);
+        assert_eq!(
+            (w.steps, w.index, w.block_lookups),
+            (steps, 3 + steps, probes)
+        );
+        if bad_cache {
+            assert_eq!(w.read(Slot(6)).to_bits(), 1.0_f64.to_bits());
+            assert!(w.read(Slot(7)).is_unit());
+        } else if store {
+            assert_eq!(w.read(Slot(8)).to_bits(), (-0.0_f64).to_bits());
+        }
+        assert_eq!(elements(&state), [1.0_f64.to_bits(); 2]);
+    }
+    // The outer branch jumps directly to Exit. Neither may probe the
+    // directory even with enough remaining fuel for a full piece.
+    let mut state = enter(&module, &plan, 7);
+    let mut w = Window::new(state.reg_base());
+    w.index = 1;
+    w.words[3] = Value::from_bool(false);
+    let arrays = arrays::Arrays::borrow(&mut state, &plan.views).unwrap();
+    assert!(w.segment(&arrays, &plan, 64).is_none());
+    assert_eq!((w.steps, w.index, w.block_lookups), (1, 14, 0));
+    // A backward jump followed by a taken inner guard is also probe-free.
+    let mut w = Window::new(w.base);
+    w.index = 11;
+    w.words[1] = Value::from_i64(2);
+    w.words[4] = Value::from_i64(2);
+    assert!(w.segment(&arrays, &plan, 2).is_none());
+    assert_eq!((w.steps, w.index, w.block_lookups), (2, 12, 0));
 }
 
 #[test]
@@ -370,6 +438,201 @@ fn multiple_retirements_in_one_segment_stop_before_boxing_or_rollover() {
     }
 }
 
+fn around_drop<const B: usize, const A: usize>(
+    before: [crate::instruction::Instruction; B],
+    after: [crate::instruction::Instruction; A],
+) -> (Arc<VbcModule>, Plan, u32) {
+    use crate::{
+        bytecode::{decode_relocatable, encode_instructions_with_fixup},
+        instruction::Instruction as I,
+        jit::verify::verify_osr_loop_regions,
+        typed_facts::TypedExecutionFacts,
+    };
+    let (mut module, original) = nested(0);
+    let id = original.region.func_id;
+    let mut body = decode_relocatable(&module.bytecode).unwrap();
+    let drop = body
+        .iter()
+        .position(|i| matches!(i, I::DropTyped { .. }))
+        .unwrap();
+    let delta = (B + A) as i32;
+    for op in &mut body {
+        match op {
+            I::JmpNot { offset, .. } | I::JmpCmp { offset, .. } => *offset += delta,
+            I::Jmp { offset } => *offset -= delta,
+            _ => {}
+        }
+    }
+    let _ = body.splice(drop + 1..drop + 1, after);
+    let _ = body.splice(drop..drop, before);
+    module.bytecode.clear();
+    let len = encode_instructions_with_fixup(&body, &mut module.bytecode);
+    module.get_function_mut(id).unwrap().bytecode_length = len as u32;
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let plan = Plan::lower(&module, &loops[0]).unwrap();
+    (Arc::new(module), plan, loops[0].exit_pcs[0])
+}
+
+#[test]
+fn a_swap_and_repeated_entry_reads_commit_only_after_the_final_drop_guard() {
+    use crate::instruction::Instruction as I;
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    // Swap r5 and r7, duplicate the old r5 in r8 and overwrite the
+    // temporary with the old r6 just before r6 is retired.
+    let extra = [mov(9, 5), mov(5, 7), mov(7, 9), mov(8, 9), mov(9, 6)];
+    let (module, plan, exit) = around_drop(extra, []);
+    let block = plan.blocks.at(9).unwrap();
+    assert_eq!((block.len, block.direct, block.outputs.len()), (7, 4, 6));
+    assert!(!block.retirements.is_empty());
+    // Both cases enter with fuel for the entire block. If the drop cannot
+    // retire, a premature direct write would corrupt the replayed swap.
+    for (generation, n) in [(7, 16), (GEN_MAX, 14)] {
+        let mut actual = enter(&module, &plan, generation);
+        let mut expected = enter(&module, &plan, generation);
+        assert_eq!(wire(&mut expected, exit, n), n);
+        let p = run(&mut actual, &plan, 16).unwrap();
+        assert_eq!((p.steps, p.next_pc), (n, expected.pc()));
+        assert_eq!(elements(&actual), elements(&expected));
+        for reg in 0..plan.registers {
+            let slot = actual.reg_base() + u32::from(reg);
+            assert_eq!(
+                actual.registers.get_generation_epoch(slot),
+                expected.registers.get_generation_epoch(slot)
+            );
+            if Reg(reg) != OWNER {
+                assert_eq!(
+                    actual.get_reg(Reg(reg)).to_bits(),
+                    expected.get_reg(Reg(reg)).to_bits(),
+                    "generation {generation}, r{reg}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cyclic_outputs_keep_retirements_on_destinations_at_every_prefix() {
+    use crate::{instruction::Instruction as I, types::TypeRef};
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let retire = |src| I::DropTyped {
+        src: Reg(src),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    // The first DropTyped is in the original body. The second reads Unit
+    // and needs no tag guard, but it still owes a generation increment.
+    // Both retired slots are overwritten by the swap. r8 and r9 retain the
+    // old r6, so they must be published before the cycle reuses scratch.
+    let (module, plan, exit) = around_drop(
+        [mov(9, 6)],
+        [retire(6), mov(6, 7), retire(7), mov(7, 9), mov(8, 7)],
+    );
+    let block = plan.blocks.at(9).unwrap();
+    assert_eq!((block.len, block.direct, block.outputs.len()), (8, 3, 5));
+    assert_eq!(block.retirements.len(), 2);
+    for (dst, drops) in [(6, 2), (7, 1)] {
+        let member = block.outputs[block.direct..]
+            .iter()
+            .find(|output| output.dst == Slot(dst))
+            .unwrap();
+        assert!(block.retirements.contains(&(member.dst, drops)));
+    }
+    for (generation, safe) in [(GEN_MAX - 2, 17), (GEN_MAX - 1, 11), (GEN_MAX, 10)] {
+        for limit in 9..=17 {
+            let mut actual = enter(&module, &plan, generation);
+            let mut expected = enter(&module, &plan, generation);
+            let n = limit.min(safe);
+            assert_eq!(wire(&mut expected, exit, n), n);
+            let p = run(&mut actual, &plan, limit).unwrap();
+            assert_eq!((p.steps, p.next_pc), (n, expected.pc()));
+            assert_eq!(elements(&actual), elements(&expected));
+            for reg in 4..plan.registers {
+                let slot = actual.reg_base() + u32::from(reg);
+                assert_eq!(
+                    actual.registers.get_generation_epoch(slot),
+                    expected.registers.get_generation_epoch(slot),
+                    "gen {generation}, limit {limit}, r{reg}"
+                );
+                assert_eq!(
+                    actual.get_reg(Reg(reg)).to_bits(),
+                    expected.get_reg(Reg(reg)).to_bits(),
+                    "gen {generation}, limit {limit}, r{reg}"
+                );
+            }
+            if n == 17 {
+                assert_eq!(actual.get_reg(TEMP).to_bits(), (-0.0_f64).to_bits());
+                for reg in [7, 8, 9] {
+                    assert_eq!(actual.get_reg(Reg(reg)).to_bits(), 1.0_f64.to_bits());
+                }
+                #[cfg(feature = "heap_census")]
+                assert!(p.mix.block_steps >= block.len as u32);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_successful_drop_of_unit_never_licenses_a_float_clone() {
+    let (module, verified) = nested(0);
+    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let Op::DropTyped { src, ty } = plan.steps[9] else {
+        panic!("missing retirement")
+    };
+    let alias = Slot(9);
+    let dst = Slot(7);
+    plan.steps = Box::new([
+        Op::Mov { dst: alias, src },
+        Op::DropTyped { src, ty },
+        Op::Mov {
+            dst: src,
+            src: alias,
+        },
+        Op::CloneTyped { dst, src, ty },
+        Op::Exit,
+    ]);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &[]);
+    let block = plan.blocks.at(0).unwrap();
+    let module = Arc::new(module);
+    for (entry, expected) in [
+        (Value::from_f64(-0.0), 4),
+        (Value::unit(), 3),
+        (Value::from_bool(true), 1),
+    ] {
+        let mut state = enter(&module, &plan, 7);
+        let mut window = Window::new(state.reg_base());
+        window.write(src, entry);
+        window.write(dst, Value::from_f64(12.0));
+        let arrays = arrays::Arrays::borrow(&mut state, &[]).unwrap();
+        if expected < block.len {
+            let (s, mut views) = arrays.segment();
+            let before = window.words.map(|v| v.to_bits());
+            let dirty = window.dirty;
+            assert_eq!(window.try_block(s, &mut views, &plan, 0, block), None);
+            assert_eq!(window.words.map(|v| v.to_bits())[..WIDTH], before[..WIDTH]);
+            assert_eq!(window.dirty, dirty);
+            assert_eq!(window.drops, [0; WIDTH]);
+        }
+        assert!(window.segment(&arrays, &plan, block.len).is_none());
+        assert_eq!((window.index, window.steps), (expected, expected));
+        assert_eq!(window.read(src).to_bits(), entry.to_bits());
+        assert_eq!(window.read(alias).to_bits(), entry.to_bits());
+        assert_eq!(window.drops[usize::from(src.0)], u16::from(expected > 1));
+        let word = if expected == 4 {
+            entry
+        } else {
+            Value::from_f64(12.0)
+        };
+        assert_eq!(window.read(dst).to_bits(), word.to_bits());
+    }
+}
+
 #[test]
 fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
     use crate::{
@@ -463,5 +726,100 @@ fn refused_second_store_publishes_both_drops_and_resumes_at_the_store() {
         assert_eq!(actual.pc(), loops[0].region.instructions[9].next_pc);
         assert_eq!(elements(&actual), [(-0.0f64).to_bits(), 0.0f64.to_bits()]);
         assert_eq!(actual.registers.get_generation(base + u32::from(TEMP.0)), 9);
+    }
+}
+
+#[test]
+fn parallel_outputs_and_reused_arithmetic_see_the_entry_versions() {
+    let (module, verified) = nested(0);
+    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let mov = |dst, src| Op::Mov {
+        dst: Slot(dst),
+        src: Slot(src),
+    };
+    let sub = |dst| Op::BinaryI {
+        op: Opcode::SubI,
+        dst: Slot(dst),
+        a: Slot(0),
+        b: Slot(1),
+    };
+    plan.steps = Box::new([
+        mov(4, 0),
+        mov(0, 1),
+        mov(1, 4),
+        sub(5),
+        sub(6),
+        mov(4, 5),
+        Op::Exit,
+    ]);
+    let blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    let block = blocks.at(0).unwrap();
+    assert_eq!(block.actions.len(), 1);
+    let mut state = enter(&Arc::new(module), &plan, 7);
+    let mut w = Window::new(state.reg_base());
+    let arrays = arrays::Arrays::borrow(&mut state, &plan.views).unwrap();
+    let (s, mut views) = arrays.segment();
+    w.write(Slot(0), Value::from_i64(13));
+    w.write(Slot(1), Value::from_i64(31));
+    for (left, right) in [(31, 13), (13, 31)] {
+        assert_eq!(w.try_block(s, &mut views, &plan, 0, block), Some(6));
+        assert_eq!(w.read(Slot(0)).try_as_i64(), Some(left));
+        assert_eq!(w.read(Slot(1)).try_as_i64(), Some(right));
+        for dst in [4, 5, 6] {
+            assert_eq!(w.read(Slot(dst)).try_as_i64(), Some(left - right));
+        }
+    }
+    // The arithmetic is evaluated before publishing either side of the swap.
+    w.write(Slot(0), Value::from_i64(-1));
+    w.write(Slot(1), Value::from_i64(MAX_SMALL_INT));
+    let before = std::array::from_fn::<_, WIDTH, _>(|i| w.words[i].to_bits());
+    assert_eq!(w.try_block(s, &mut views, &plan, 0, block), None);
+    assert_eq!(std::array::from_fn(|i| w.words[i].to_bits()), before);
+    #[cfg(feature = "heap_census")]
+    assert_eq!((w.mix.blocks, w.mix.block_steps, w.mix.actions), (2, 12, 2));
+}
+
+#[test]
+fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
+    let (module, verified) = nested(0);
+    let mut plan = Plan::lower(&module, &verified).unwrap();
+    let drop = plan
+        .steps
+        .iter()
+        .copied()
+        .find(|op| matches!(op, Op::DropTyped { src: Slot(6), .. }))
+        .unwrap();
+    let copy = Op::Mov {
+        dst: Slot(6),
+        src: Slot(5),
+    };
+    plan.steps = Box::new([copy, drop, copy, drop, copy, Op::Exit]);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    let block = plan.blocks.at(0).unwrap();
+    let module = Arc::new(module);
+    for (generation, permitted) in [(GEN_MAX - 2, true), (GEN_MAX - 1, false)] {
+        let mut state = enter(&module, &plan, generation);
+        let mut w = Window::new(state.reg_base());
+        w.words[5] = Value::from_f64(-0.0);
+        let mut arrays = arrays::Arrays::borrow(&mut state, &plan.views).unwrap();
+        let (s, mut views) = arrays.segment();
+        let result = w.try_block(s, &mut views, &plan, 0, block);
+        assert_eq!(result, permitted.then_some(5));
+        if permitted {
+            assert_eq!(w.drops[6], 2);
+            assert_eq!(w.read(Slot(6)).bits(), (-0.0f64).to_bits());
+        } else {
+            assert_eq!(w.drops, [0; WIDTH]);
+            assert_eq!(w.dirty, [0; MASKS]);
+            assert!(w.read(Slot(6)).is_unit());
+            // The ordinary operation loop recovers the prefix right up to
+            // the second retirement. No part of the first commit is lost.
+            assert!(w.segment(&arrays, &plan, 5).is_none());
+            assert_eq!((w.index, w.steps, w.drops[6]), (3, 3, 1));
+        }
+        w.publish(arrays.registers_mut());
+        let slot = w.base + u32::from(TEMP.0);
+        assert_eq!(state.registers.get_generation(slot), GEN_MAX);
+        assert_eq!(state.get_reg(TEMP).bits(), (-0.0f64).to_bits());
     }
 }

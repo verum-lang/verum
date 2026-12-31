@@ -15,9 +15,23 @@ pub(super) struct Mix {
     clones: u32,
     drops: u32,
     nops: u32,
+    pub(super) blocks: u32,
+    pub(super) block_steps: u32,
+    pub(super) actions: u32,
+    pub(super) outputs: u32,
 }
 
 impl Mix {
+    pub(super) fn commit_block(&mut self, ops: &[Op], actions: usize, outputs: usize) {
+        self.blocks += 1;
+        self.block_steps += ops.len() as u32;
+        self.actions += actions as u32;
+        self.outputs += outputs as u32;
+        for &op in ops {
+            self.complete(op);
+        }
+    }
+
     #[inline]
     pub(super) fn complete(&mut self, op: Op) {
         // A visit is bounded by MAX_STEPS, including backedges.
@@ -67,7 +81,12 @@ impl Progress {
             "portable_published_slots",
             u64::from(self.published),
         );
-        for (name, n) in counts {
+        for (name, n) in counts.into_iter().chain([
+            ("portable_blocks", m.blocks),
+            ("portable_block_steps", m.block_steps),
+            ("portable_actions", m.actions),
+            ("portable_outputs", m.outputs),
+        ]) {
             if n != 0 {
                 heap.record_probe(id, pc, id, name, u64::from(n));
             }

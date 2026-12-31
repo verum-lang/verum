@@ -4,13 +4,13 @@
 use super::super::{arith_helpers::inline_int_i64, cbgr, float_arith, scalar_run};
 use super::{
     Progress, arrays,
-    plan::{Op, Plan, Slot},
+    blocks::{self, Block, Source},
+    plan::{Op, Plan, Slot, fits},
 };
 use crate::{
     instruction::{Opcode, Reg},
     interpreter::{InterpreterState, RegisterFile, registers::GEN_MAX},
     jit::verify::{MAX_JIT_REGISTERS, ScalarSlotKind as Kind},
-    types::TypeId,
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
 };
 use verum_common::Maybe;
@@ -45,25 +45,51 @@ fn compare(op: Opcode, a: Value, b: Value) -> Maybe<bool> {
     })
 }
 
+#[inline(always)]
+fn binary_int(op: Opcode, left: Value, right: Value) -> Maybe<Value> {
+    small(scalar_run::arithmetic(op, integer(left)?, integer(right)?)?)
+}
+
+#[inline(always)]
+fn unary_int(op: Opcode, input: Value) -> Maybe<Value> {
+    let n = integer(input)?;
+    small(match op {
+        Opcode::Inc => n + 1,
+        Opcode::Dec => n - 1,
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+fn binary_float(op: Opcode, left: Value, right: Value) -> Maybe<Value> {
+    let a = float_arith::direct_operand(left)?;
+    let b = float_arith::direct_operand(right)?;
+    let (result, _) = float_arith::binary(op, a, b)?;
+    (!result.is_nan()).then(|| Value::from_f64(result))
+}
+
 #[inline]
-fn fits(word: Value, ty: TypeId) -> bool {
-    match ty {
-        TypeId::INT => word.is_inline_int(),
-        TypeId::FLOAT => word.is_float(),
-        TypeId::BOOL => word.is_bool(),
-        TypeId::UNIT => word.is_unit(),
-        _ => false,
+fn checked_literal(state: &InterpreterState, plan: &Plan, literal: u16) -> Maybe<Value> {
+    let literal = plan.literals.get(usize::from(literal))?;
+    if let Some(id) = literal.const_id
+        && let Some(Some(cached)) = state.literal_cache.get(id as usize)
+        && cached.to_bits() != literal.value.to_bits()
+    {
+        return None;
     }
+    Some(literal.value)
 }
 
 struct Window {
-    words: [Value; WIDTH],
+    words: [Value; blocks::WORDS],
     // One bit per actual destination in this segment, including retirements.
     dirty: [u64; MASKS],
     drops: [u16; WIDTH],
     base: u32,
     index: usize,
     steps: usize,
+    #[cfg(test)]
+    block_lookups: usize,
     #[cfg(feature = "heap_census")]
     mix: super::mix::Mix,
 }
@@ -72,12 +98,14 @@ impl Window {
     #[inline(always)]
     fn new(base: u32) -> Self {
         Self {
-            words: [Value::unit(); WIDTH],
+            words: [Value::unit(); blocks::WORDS],
             dirty: [0; MASKS],
             drops: [0; WIDTH],
             base,
             index: 0,
             steps: 0,
+            #[cfg(test)]
+            block_lookups: 0,
             #[cfg(feature = "heap_census")]
             mix: super::mix::Mix::default(),
         }
@@ -96,18 +124,108 @@ impl Window {
         self.dirty[i / 64] |= 1 << (i % 64);
     }
 
-    #[inline]
-    fn retire(&mut self, state: &InterpreterState, src: Slot) -> Maybe<()> {
+    #[inline(always)]
+    fn before_drop(&self, state: &InterpreterState, src: Slot) -> Value {
+        // Native live-ins omit slots used only for retirement.
         let i = usize::from(src.0);
-        let delta = self.drops[i].checked_add(1)?;
+        if self.dirty[i / 64] & (1 << (i % 64)) == 0 {
+            state.registers.get(self.base, src.reg())
+        } else {
+            self.read(src)
+        }
+    }
+
+    #[inline]
+    fn retired(&self, state: &InterpreterState, src: Slot, count: u8) -> Maybe<u16> {
+        let delta = self.drops[usize::from(src.0)].checked_add(u16::from(count))?;
         let generation = state.registers.get_generation(self.base + u32::from(src.0));
         // Leave the epoch-changing instruction itself to ordinary dispatch.
-        if generation > GEN_MAX - u32::from(delta) {
-            return None;
-        }
-        self.drops[i] = delta;
+        (generation <= GEN_MAX - u32::from(delta)).then_some(delta)
+    }
+
+    #[inline]
+    fn retire(&mut self, state: &InterpreterState, src: Slot) -> Maybe<()> {
+        self.drops[usize::from(src.0)] = self.retired(state, src, 1)?;
         self.write(src, Value::unit());
         Some(())
+    }
+
+    // The checked graph owns the block boundaries. All actions are pure or
+    // read through the current segment. A failure dirties only scratch, so
+    // ordinary execution can locate the exact failing PC without undoing a
+    // store, charging extra fuel, or losing an intermediate register version.
+    #[inline]
+    fn try_block(
+        &mut self,
+        state: &InterpreterState,
+        views: &mut arrays::Segment<'_>,
+        plan: &Plan,
+        index: usize,
+        block: Block<'_>,
+    ) -> Maybe<usize> {
+        if block.work && state.config.typed_copy_limits.max_work == 0 {
+            return None;
+        }
+        for action in block.actions {
+            let ip = usize::from(action.ip);
+            let a = || self.words[action.a.index()];
+            let b = || self.words[action.b.index()];
+            let word = match plan.steps[index + ip] {
+                Op::BinaryI { op, .. } => binary_int(op, a(), b())?,
+                Op::BinaryF { op, .. } => binary_float(op, a(), b())?,
+                Op::UnaryI { op, .. } => unary_int(op, a())?,
+                Op::CmpI { op, .. } => Value::from_bool(compare(op, a(), b())?),
+                Op::GetE { view, arr, .. } => views.get(view, arr, a())?,
+                Op::Load { literal, .. } => checked_literal(state, plan, literal)?,
+                Op::CloneTyped { ty, .. } => {
+                    let word = a();
+                    fits(word, ty.id()).then_some(word)?
+                }
+                Op::DropTyped { src, ty } => {
+                    let word = if action.a == Source::entry(src) {
+                        self.before_drop(state, src)
+                    } else {
+                        a()
+                    };
+                    if !word.is_unit() && !fits(word, ty.id()) {
+                        return None;
+                    }
+                    Value::unit()
+                }
+                _ => return None,
+            };
+            self.words[blocks::RESULTS + ip] = word;
+        }
+
+        // Complete every guard before changing any live slot or retirement.
+        let (direct, cycles) = block.outputs.split_at(block.direct);
+        for &(slot, count) in block.retirements {
+            self.retired(state, slot, count)?;
+        }
+        for &(slot, count) in block.retirements {
+            self.drops[usize::from(slot.0)] += u16::from(count);
+        }
+        for (bank, mask) in self.dirty.iter_mut().zip(block.dirty) {
+            *bank |= mask;
+        }
+        for out in direct {
+            self.words[usize::from(out.dst.0)] = self.words[out.source.index()];
+        }
+        // No Result remains live. The linker proved that each remaining
+        // source is an entry word whose destination is still untouched.
+        for (i, out) in cycles.iter().enumerate() {
+            self.words[blocks::RESULTS + i] = self.words[out.source.index()];
+        }
+        for (i, out) in cycles.iter().enumerate() {
+            self.words[usize::from(out.dst.0)] = self.words[blocks::RESULTS + i];
+        }
+        #[cfg(feature = "heap_census")]
+        self.mix.commit_block(
+            &plan.steps[index..index + block.len],
+            block.actions.len(),
+            block.outputs.len(),
+        );
+        Some(block.len)
     }
 
     fn publish(&mut self, registers: &mut RegisterFile) {
@@ -155,9 +273,29 @@ impl Window {
         // reads. A guard refusal saves the cursor of the failed instruction.
         let mut index = self.index;
         let mut steps = self.steps;
+        // A failed or partial piece has no nested entry. Skip directory
+        // probes for its remaining scalar steps only. Count consumed steps
+        // so a later backward branch can still enter an earlier piece.
+        let mut probe_from = steps;
         let stop = (|| {
             while steps < limit {
                 let op = *plan.steps.get(index)?;
+                if !op.ends_piece() && steps >= probe_from && limit - steps >= blocks::MIN_STEPS {
+                    #[cfg(test)]
+                    {
+                        self.block_lookups += 1;
+                    }
+                    if let Some(block) = plan.blocks.at(index) {
+                        if block.len <= limit - steps
+                            && let Some(n) = self.try_block(state, &mut views, plan, index, block)
+                        {
+                            index += n;
+                            steps += n;
+                            continue;
+                        }
+                        probe_from = steps + block.len.min(limit - steps);
+                    }
+                }
                 let mut next = index + 1;
                 match op {
                     Op::Exit => return None,
@@ -186,15 +324,7 @@ impl Window {
                         return Some((view, arr, idx, value));
                     }
                     Op::DropTyped { src, ty } => {
-                        // The native live-in set excludes retirements. A clean
-                        // slot still has its exact word in the physical frame.
-                        // A store ends read loans but retains pending drops.
-                        let i = usize::from(src.0);
-                        let word = if self.dirty[i / 64] & (1 << (i % 64)) != 0 {
-                            self.read(src)
-                        } else {
-                            state.registers.get(self.base, src.reg())
-                        };
+                        let word = self.before_drop(state, src);
                         if !work || !(word.is_unit() || fits(word, ty.id())) {
                             return None;
                         }
@@ -206,42 +336,16 @@ impl Window {
                     // enter the window. A move cannot introduce a new tag.
                     Op::Mov { dst, src } => self.write(dst, self.read(src)),
                     Op::Load { dst, literal } => {
-                        let literal = plan.literals.get(usize::from(literal))?;
-                        if let Some(id) = literal.const_id
-                            && let Some(Some(cached)) = state.literal_cache.get(id as usize)
-                            && cached.to_bits() != literal.value.to_bits()
-                        {
-                            return None;
-                        }
-                        self.write(dst, literal.value);
+                        self.write(dst, checked_literal(state, plan, literal)?);
                     }
                     Op::BinaryI { op, dst, a, b } => {
-                        let n = scalar_run::arithmetic(
-                            op,
-                            integer(self.read(a))?,
-                            integer(self.read(b))?,
-                        )?;
-                        self.write(dst, small(n)?);
+                        self.write(dst, binary_int(op, self.read(a), self.read(b))?);
                     }
                     Op::UnaryI { op, dst, src } => {
-                        let n = integer(self.read(src))?;
-                        self.write(
-                            dst,
-                            small(match op {
-                                Opcode::Inc => n + 1,
-                                Opcode::Dec => n - 1,
-                                _ => return None,
-                            })?,
-                        );
+                        self.write(dst, unary_int(op, self.read(src))?);
                     }
                     Op::BinaryF { op, dst, a, b } => {
-                        let a = float_arith::direct_operand(self.read(a))?;
-                        let b = float_arith::direct_operand(self.read(b))?;
-                        let (result, _) = float_arith::binary(op, a, b)?;
-                        if result.is_nan() {
-                            return None;
-                        }
-                        self.write(dst, Value::from_f64(result));
+                        self.write(dst, binary_float(op, self.read(a), self.read(b))?);
                     }
                     Op::CmpI { op, dst, a, b } => {
                         self.write(
@@ -288,6 +392,14 @@ pub(super) fn run(state: &mut InterpreterState, plan: &Plan, limit: usize) -> Ma
     }
     let base = state.reg_base();
     let mut window = Window::new(base);
+    // Only the compact portion of the literal pool is addressable by blocks.
+    // LoadK still checks the current cache at its own position before commit.
+    for (slot, literal) in window.words[blocks::LITERALS..blocks::WORDS - 1]
+        .iter_mut()
+        .zip(&plan.literals)
+    {
+        *slot = literal.value;
+    }
     // Seed only scalar reads not dominated by a definition. Views borrow
     // their owners separately and untouched destinations are never flushed.
     for &(reg, kind) in &plan.live {

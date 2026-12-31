@@ -2,6 +2,7 @@
 //! Only an executed backward edge requests verification. A plan belongs to
 //! one image, contains no heap or frame pointers and never allocates code.
 mod arrays;
+mod blocks;
 mod execute;
 #[cfg(feature = "heap_census")]
 mod mix;

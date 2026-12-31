@@ -442,3 +442,39 @@ fn verified_wire_reads_keep_the_highest_scalar_slot() {
         }
     ));
 }
+
+#[test]
+fn verified_array_reads_prove_the_copy_but_still_charge_typed_work() {
+    use super::super::blocks::Source;
+
+    for early in [false, true] {
+        let (module, verified) = nested_drop(0, Reg(6), early);
+        let plan = Plan::lower(&module, &verified).unwrap();
+        let block = plan.blocks.at(4).unwrap();
+        assert!(block.work);
+        assert_eq!(block.len, if early { 5 } else { 4 });
+        assert!(plan.blocks.at(4 + block.len).is_none());
+        assert!(matches!(plan.steps[4 + block.len], Op::SetE { .. }));
+        // GetE checks the Float element. Only LoadK needs a cache guard.
+        let ips: List<_> = block.actions.iter().map(|a| a.ip).collect();
+        assert_eq!(ips.as_slice(), &[0, 2, 3]);
+        assert_eq!(block.actions[2].a, Source::result(0));
+        let Op::Load { literal, .. } = plan.steps[6] else {
+            panic!("missing factor")
+        };
+        assert_eq!(
+            block.actions[2].b,
+            Source::literal(u8::try_from(literal).unwrap())
+        );
+        let payload = block.outputs.iter().find(|o| o.dst == Slot(6)).unwrap();
+        assert_eq!(payload.drops, u8::from(early));
+        assert_eq!(
+            payload.source,
+            if early {
+                Source::UNIT
+            } else {
+                Source::result(0)
+            }
+        );
+    }
+}

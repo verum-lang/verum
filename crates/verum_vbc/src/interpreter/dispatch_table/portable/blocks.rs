@@ -1,0 +1,422 @@
+//! Forward scalar versions inside straight-line pieces of a checked plan.
+//! The original steps remain the authority for every partial execution.
+use super::plan::{Literal, Op, Slot, fits};
+use crate::{
+    jit::verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
+    types::TypeId,
+};
+use verum_common::{List, Maybe};
+
+pub(super) const LIMIT: usize = 64;
+pub(super) const MIN_STEPS: usize = 2;
+
+impl Op {
+    /// These operations terminate a piece without becoming part of it.
+    /// Use the very same boundary in the linker and on the execution path.
+    #[inline(always)]
+    pub(super) fn ends_piece(self) -> bool {
+        matches!(
+            self,
+            Self::Exit
+                | Self::Jump { .. }
+                | Self::Branch { .. }
+                | Self::JmpCmp { .. }
+                | Self::SetE { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Entry(Slot),
+    Literal(u8),
+    Result(u8),
+    Unit,
+}
+
+// Flatten all operand classes into one address space at link time. Entry
+// words survive until parallel assignment. Only results are scratch. The
+// literal bank and Unit are invariant for a whole visit, across all stores.
+pub(super) const RESULTS: usize = crate::jit::verify::MAX_JIT_REGISTERS as usize;
+pub(super) const LITERALS: usize = RESULTS + LIMIT;
+pub(super) const WORDS: usize = LITERALS + (u8::MAX as usize + 1) + 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Source(u16);
+
+impl Source {
+    pub(super) const UNIT: Self = Self((WORDS - 1) as u16);
+    pub(super) fn entry(slot: Slot) -> Self {
+        const { assert!(RESULTS == 256 && WORDS <= u16::MAX as usize) };
+        Self(u16::from(slot.0))
+    }
+    pub(super) fn result(ip: u8) -> Self {
+        debug_assert!(usize::from(ip) < LIMIT);
+        Self(RESULTS as u16 + u16::from(ip))
+    }
+    pub(super) fn literal(id: u8) -> Self {
+        Self(LITERALS as u16 + u16::from(id))
+    }
+    #[inline(always)]
+    pub(super) fn index(self) -> usize {
+        usize::from(self.0)
+    }
+    fn origin(self) -> Origin {
+        let i = self.index();
+        if i < RESULTS {
+            Origin::Entry(Slot(i as u8))
+        } else if i < LITERALS {
+            Origin::Result((i - RESULTS) as u8)
+        } else if self == Self::UNIT {
+            Origin::Unit
+        } else {
+            Origin::Literal((i - LITERALS) as u8)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Action {
+    // Index into the original steps, relative to the start of this block.
+    pub(super) ip: u8,
+    pub(super) a: Source,
+    pub(super) b: Source,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Output {
+    pub(super) dst: Slot,
+    pub(super) source: Source,
+    pub(super) drops: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Block<'a> {
+    pub(super) len: usize,
+    pub(super) actions: &'a [Action],
+    pub(super) outputs: &'a [Output],
+    pub(super) work: bool,
+    pub(super) direct: usize,
+    pub(super) dirty: &'a [u64; 4],
+    pub(super) retirements: &'a [(Slot, u8)],
+}
+
+#[derive(Debug)]
+struct Header {
+    action: u16,
+    output: u16,
+    actions: u8,
+    outputs: u8,
+    len: u8,
+    work: bool,
+    direct: u8,
+    dirty: [u64; 4],
+    first_drop: u16,
+    drop_count: u8,
+}
+
+// Disjoint blocks emit at most one action and one output per input step.
+// Keep the lookup, headers and both streams flat under the plan node cap.
+#[derive(Default, Debug)]
+pub(super) struct Blocks {
+    at: Box<[u16]>,
+    headers: Box<[Header]>,
+    actions: Box<[Action]>,
+    outputs: Box<[Output]>,
+    retirements: Box<[(Slot, u8)]>,
+}
+
+impl Blocks {
+    #[inline]
+    pub(super) fn at(&self, index: usize) -> Maybe<Block<'_>> {
+        let id = self.at.get(index)?.checked_sub(1)?;
+        let h = &self.headers[usize::from(id)];
+        let a = usize::from(h.action);
+        let o = usize::from(h.output);
+        Some(Block {
+            len: usize::from(h.len),
+            actions: &self.actions[a..a + usize::from(h.actions)],
+            outputs: &self.outputs[o..o + usize::from(h.outputs)],
+            work: h.work,
+            direct: usize::from(h.direct),
+            dirty: &h.dirty,
+            retirements: &self.retirements[usize::from(h.first_drop)..]
+                [..usize::from(h.drop_count)],
+        })
+    }
+
+    #[cold]
+    pub(super) fn lower(
+        steps: &[Op],
+        literals: &[Literal],
+        views: &[VerifiedArrayViewParam],
+    ) -> Self {
+        const { assert!(LIMIT <= u8::MAX as usize) };
+        if steps.len() > u16::MAX as usize {
+            return Self::default();
+        }
+        let mut leaders = List::from_elem(false, steps.len());
+        for op in steps {
+            if let Op::Jump { target } | Op::Branch { target, .. } | Op::JmpCmp { target, .. } = *op
+            {
+                let Some(leader) = leaders.get_mut(usize::from(target)) else {
+                    return Self::default();
+                };
+                *leader = true;
+            }
+        }
+        let mut at = List::new();
+        let mut headers = List::new();
+        let mut actions = List::new();
+        let mut outputs = List::new();
+        let mut retirements = List::new();
+        let mut start = 0;
+        while start < steps.len() {
+            let mut end = start;
+            while end < steps.len() && end - start < LIMIT && (end == start || !leaders[end]) {
+                if steps[end].ends_piece() {
+                    break;
+                }
+                end += 1;
+            }
+            if end - start >= MIN_STEPS {
+                let piece = Piece {
+                    code: &steps[start..end],
+                    literals,
+                    views,
+                };
+                let a = actions.len();
+                let o = outputs.len();
+                if let Some(h) = piece.link(&mut actions, &mut outputs, &mut retirements) {
+                    if at.is_empty() {
+                        at.resize(steps.len(), 0u16);
+                    }
+                    headers.push(h);
+                    at[start] = headers.len() as u16;
+                } else {
+                    actions.truncate(a);
+                    outputs.truncate(o);
+                }
+            }
+            start = end.max(start + 1);
+        }
+        Self {
+            at: at.into_boxed_slice(),
+            headers: headers.into_boxed_slice(),
+            actions: actions.into_boxed_slice(),
+            outputs: outputs.into_boxed_slice(),
+            retirements: retirements.into_boxed_slice(),
+        }
+    }
+}
+
+struct Piece<'a> {
+    code: &'a [Op],
+    literals: &'a [Literal],
+    views: &'a [VerifiedArrayViewParam],
+}
+
+// Each destination appears once after forwarding. An Entry source must be
+// read before the output that replaces it. Ignore self reads, but count
+// every other reader, including duplicates of the same entry word.
+fn order_outputs(outputs: &mut [Output]) -> usize {
+    let mut readers = [0u8; u8::MAX as usize + 1];
+    let dependency = |out: &Output| match out.source.origin() {
+        Origin::Entry(src) if src != out.dst => Some(usize::from(src.0)),
+        _ => None,
+    };
+    for src in outputs.iter().filter_map(dependency) {
+        readers[src] += 1;
+    }
+    for i in 0..outputs.len() {
+        let Some(next) = outputs[i..]
+            .iter()
+            .position(|out| readers[usize::from(out.dst.0)] == 0)
+        else {
+            // Each remaining destination has a reader in this suffix.
+            // With at most one dependency per output, every remaining
+            // source must therefore name another destination in the suffix.
+            return i;
+        };
+        outputs.swap(i, i + next);
+        if let Some(src) = dependency(&outputs[i]) {
+            readers[src] -= 1;
+        }
+    }
+    outputs.len()
+}
+
+impl Piece<'_> {
+    // The native verifier treats trivial drops as no-ops. Its incoming
+    // kind alone cannot justify a copy after a portable slot retirement.
+    fn fits(&self, src: Source, ty: TypeId, prior: &[Action]) -> bool {
+        match src.origin() {
+            Origin::Entry(_) => prior.iter().any(|a| {
+                a.a == src
+                    && matches!(self.code[usize::from(a.ip)],
+                    Op::CloneTyped { ty: checked, .. } if checked.id() == ty)
+            }),
+            Origin::Literal(i) => fits(self.literals[usize::from(i)].value, ty),
+            Origin::Result(ip) => match self.code[usize::from(ip)] {
+                Op::BinaryI { .. } | Op::UnaryI { .. } => ty == TypeId::INT,
+                Op::BinaryF { .. } => ty == TypeId::FLOAT,
+                Op::CmpI { .. } => ty == TypeId::BOOL,
+                Op::GetE { view, .. } => match self.views[usize::from(view)].kind {
+                    ViewKind::DynamicArray {
+                        elem: ArrayElemKind::Int,
+                    } => ty == TypeId::INT,
+                    ViewKind::DynamicArray {
+                        elem: ArrayElemKind::Float,
+                    } => ty == TypeId::FLOAT,
+                    _ => false,
+                },
+                _ => false,
+            },
+            Origin::Unit => ty == TypeId::UNIT,
+        }
+    }
+
+    fn link(
+        &self,
+        actions: &mut List<Action>,
+        outputs: &mut List<Output>,
+        retirements: &mut List<(Slot, u8)>,
+    ) -> Maybe<Header> {
+        let action = actions.len();
+        let output = outputs.len();
+        let mut work = false;
+        for (i, &op) in self.code.iter().enumerate() {
+            let ip = i as u8;
+            let prior = &actions.as_slice()[action..];
+            let read = |r| {
+                outputs.as_slice()[output..]
+                    .iter()
+                    .find(|o| o.dst == r)
+                    .map_or(Source::entry(r), |o| o.source)
+            };
+            let unary = |a| Action {
+                ip,
+                a,
+                b: Source::UNIT,
+            };
+            let result = Source::result(ip);
+            // Resolve all operands before changing their destination. A
+            // source may denote an older version of the same physical slot.
+            let (dst, source, emit) = match op {
+                Op::Nop => continue,
+                Op::Mov { dst, src } => (dst, read(src), None),
+                Op::Load { dst, literal } => {
+                    // The ordinary step retains its full u16 pool index.
+                    // A wide reference disqualifies only the containing piece.
+                    let compact = u8::try_from(literal).ok()?;
+                    let value = self.literals.get(usize::from(literal))?;
+                    // Keep each distinct cache guard, even for a dead load.
+                    let same = self.code[..i].iter().find_map(|step| {
+                        let Op::Load {
+                            literal: earlier, ..
+                        } = *step
+                        else {
+                            return None;
+                        };
+                        let old = self.literals[usize::from(earlier)];
+                        (old.const_id == value.const_id
+                            && old.value.to_bits() == value.value.to_bits())
+                        .then_some(u8::try_from(earlier).ok()?)
+                    });
+                    let source = Source::literal(same.unwrap_or(compact));
+                    let check = value.const_id.is_some() && same.is_none();
+                    (dst, source, check.then(|| unary(source)))
+                }
+                Op::CloneTyped { dst, src, ty } => {
+                    work = true;
+                    let a = read(src);
+                    (dst, a, (!self.fits(a, ty.id(), prior)).then(|| unary(a)))
+                }
+                Op::DropTyped { src, ty } => {
+                    work = true;
+                    let a = read(src);
+                    // A clean drop-only register may never have been seeded.
+                    let check = a == Source::entry(src)
+                        || (a != Source::UNIT && !self.fits(a, ty.id(), prior));
+                    (src, Source::UNIT, check.then(|| unary(a)))
+                }
+                Op::BinaryI { dst, a, b, .. }
+                | Op::BinaryF { dst, a, b, .. }
+                | Op::CmpI { dst, a, b, .. } => {
+                    let (a, b) = (read(a), read(b));
+                    let previous = if let Op::BinaryI { op: opcode, .. } = op {
+                        prior.iter().find(|p| p.a == a && p.b == b
+                            && matches!(self.code[usize::from(p.ip)], Op::BinaryI { op, .. } if op == opcode))
+                    } else {
+                        None
+                    };
+                    match previous {
+                        Some(p) => (dst, Source::result(p.ip), None),
+                        None => (dst, result, Some(Action { ip, a, b })),
+                    }
+                }
+                Op::UnaryI { dst, src, .. } => (dst, result, Some(unary(read(src)))),
+                Op::GetE { dst, idx, view, .. } => {
+                    self.views.get(usize::from(view))?;
+                    (dst, result, Some(unary(read(idx))))
+                }
+                Op::Jump { .. }
+                | Op::Branch { .. }
+                | Op::JmpCmp { .. }
+                | Op::SetE { .. }
+                | Op::Exit => return None,
+            };
+            if let Some(step) = emit {
+                actions.push(step);
+            }
+            let drops = u8::from(matches!(op, Op::DropTyped { .. }));
+            if let Some(out) = outputs.as_mut_slice()[output..]
+                .iter_mut()
+                .find(|o| o.dst == dst)
+            {
+                out.source = source;
+                out.drops += drops;
+            } else {
+                outputs.push(Output { dst, source, drops });
+            }
+        }
+        let count = actions.len() - action;
+        if count == self.code.len() || outputs.len() == output {
+            return None;
+        }
+        let writes = &mut outputs.as_mut_slice()[output..];
+        let direct = order_outputs(writes);
+        // Only cycles of entry words may reuse result scratch during commit.
+        if writes[direct..]
+            .iter()
+            .any(|o| !matches!(o.source.origin(), Origin::Entry(_)))
+        {
+            return None;
+        }
+        let mut dirty = [0; 4];
+        let first_drop = retirements.len();
+        for out in writes.iter() {
+            let dst = usize::from(out.dst.0);
+            dirty[dst / 64] |= 1 << (dst % 64);
+            if out.drops != 0 {
+                retirements.push((out.dst, out.drops));
+            }
+        }
+        Some(Header {
+            action: action as u16,
+            output: output as u16,
+            actions: count as u8,
+            outputs: writes.len() as u8,
+            direct: direct as u8,
+            dirty,
+            first_drop: first_drop as u16,
+            drop_count: (retirements.len() - first_drop) as u8,
+            len: self.code.len() as u8,
+            work,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/portable_blocks.rs"]
+mod tests;

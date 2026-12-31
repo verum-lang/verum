@@ -1,5 +1,6 @@
 //! Bind one verified loop to portable operations. No bytecode decoding, guest
 //! pointers or verifier dataflow tables are retained in the executable plan.
+use super::blocks::Blocks;
 use crate::{
     copy_plan::{self, CopyNode},
     drop_plan,
@@ -21,6 +22,7 @@ pub(super) struct Plan {
     pub(super) function: FunctionId,
     pub(super) registers: u16,
     pub(super) entry_pc: u32,
+    pub(super) blocks: Blocks,
     pub(super) steps: Box<[Op]>,
     // Indexed only when resuming the ordinary dispatcher. A store or a
     // branch never has to load a bytecode PC to advance the live cursor.
@@ -45,6 +47,17 @@ impl Scalar {
     #[inline]
     pub(super) fn id(self) -> TypeId {
         TypeId(u32::from(self.0))
+    }
+}
+
+#[inline]
+pub(super) fn fits(word: Value, ty: TypeId) -> bool {
+    match ty {
+        TypeId::INT => word.is_inline_int(),
+        TypeId::FLOAT => word.is_float(),
+        TypeId::BOOL => word.is_bool(),
+        TypeId::UNIT => word.is_unit(),
+        _ => false,
     }
 }
 
@@ -208,6 +221,11 @@ impl Plan {
             function,
             registers,
             entry_pc: input.entry_pc,
+            blocks: Blocks::lower(
+                steps.as_slice(),
+                literals.as_slice(),
+                region.view_params.as_slice(),
+            ),
             steps: steps.into_boxed_slice(),
             resume: resume.into_boxed_slice(),
             literals: literals.into_boxed_slice(),

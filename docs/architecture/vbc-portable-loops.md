@@ -55,6 +55,30 @@ scalar moves, literal loads, selected arithmetic and integer comparisons,
 branches, checked list access, identity copies and trivial typed drops.
 Calls, arbitrary cleanup and storage growth remain outside the plan.
 
+## Straight-line blocks
+
+The linker splits a verified loop at branch targets and control transfers.
+Every store terminates the preceding read segment. A block covers up to
+64 straight-line steps. The linker keeps the indexed operations for short
+budgets, partial failures, wide literal indices and blocks that would save
+no operations.
+
+Each read names the most recent definition at that point. A compact address
+selects an entry slot, a temporary result, a visit-local literal or unit.
+The linker forwards moves, shares identical integer computations with the
+same ordered inputs and keeps distinct constant-cache checks. Even a dead
+computation that can fail has to execute. A typed retirement still counts
+when another write replaces its value.
+
+Before committing, check the work budget, all reads, arithmetic and the
+total generation change per affected slot. Failure discards scratch and
+replays from the block's first step in the indexed interpreter. No store,
+PC movement or fuel charge can escape an unsuccessful block. Success
+applies the precomputed dirty mask and the sparse retirement list. Write
+each final slot once, with readers ordered before destructive writes.
+Only cycles need simultaneous copies, and they can reuse result scratch
+after all computed outputs have been consumed.
+
 ## Execution and publication
 
 The dispatcher already charged the header. Bound a visit by available fuel,
@@ -121,11 +145,15 @@ following counters describe the same successfully executed prefix.
 | `portable_arithmetic`, `portable_compare`, `portable_branch` | Arithmetic, standalone comparisons and branches, including combined compare-and-branch |
 | `portable_get`, `portable_set` | Successful array reads and writes |
 | `portable_clone`, `portable_drop` | Scalar copies and individual retirements |
+| `portable_blocks`, `portable_block_steps` | Committed blocks and original steps covered by those blocks |
+| `portable_actions`, `portable_outputs` | Residual block computations or guards, and final window writes |
 
 When `iteration_losses` is zero, the sum of the ten operation counts must
 equal `portable_steps`. Missing operation rows contribute zero. A pending
 store that failed a guard contributes no store. A synthetic continuation
-is free. Neither visits nor published slots contribute to the sum.
+is free. Block coverage overlaps those ten counts. Count residual actions
+and window writes separately from physical dispatches and frame publication.
+The cost of a write, a guard and an arithmetic action can differ substantially.
 
 ## Local verification
 
