@@ -1,0 +1,39 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, shadow_tables, sequence
+// @description: Unit tests for shadow_tables/sequence (SequenceTable AUTOINCREMENT monotonicity, current_seq, drop_for)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.shadow_tables.sequence.{
+    sequence_row, sequence_table_new,
+};
+
+@test
+fn test_sequence_table_autoincrement_and_drop() {
+    let _sr = sequence_row("events".clone(), 5_i64);
+    let mut seq = sequence_table_new();
+    let t_events = "events".clone();
+    let t_other = "other".clone();
+
+    assert_eq(seq.len(), 0);
+    assert(seq.current_seq(&t_events) is Maybe.None);
+
+    // First insert with observed_max=0 -> 1
+    assert_eq(seq.next_for(&t_events, 0_i64), 1_i64);
+    assert_eq(seq.len(), 1);
+    // Jump ahead via explicit rowid 10 -> next is 11
+    assert_eq(seq.next_for(&t_events, 10_i64), 11_i64);
+    // Even if rows are deleted (observed_max=2), AUTOINCREMENT stays strictly above 11 -> 12
+    assert_eq(seq.next_for(&t_events, 2_i64), 12_i64);
+
+    match seq.current_seq(&t_events) {
+        Maybe.Some(v) => assert_eq(v, 12_i64),
+        Maybe.None    => assert(false),
+    }
+
+    assert(seq.drop_for(&t_events));
+    assert(!seq.drop_for(&t_other));
+    assert_eq(seq.len(), 0);
+    assert(seq.current_seq(&t_events) is Maybe.None);
+}

@@ -1,0 +1,61 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, concurrency, deadlock
+// @description: Unit tests for concurrency/deadlock (WaitForGraph edge dedup, cycle detection, release_waiter/release_holder)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.concurrency.deadlock.{graph_new};
+
+@test
+fn test_wait_for_graph_acyclic_cycle_and_releases() {
+    let mut g = graph_new();
+    assert_eq(g.edge_count(), 0);
+    assert(g.detect_cycle_from(1_i64) is Maybe.None);
+
+    // Chain 1 -> 2 -> 3 (acyclic) + duplicate ignored
+    g.record_wait(1_i64, 2_i64);
+    g.record_wait(1_i64, 2_i64);
+    g.record_wait(2_i64, 3_i64);
+    assert_eq(g.edge_count(), 2);
+    assert(g.detect_cycle_from(1_i64) is Maybe.None);
+
+    // Close cycle 3 -> 1 => [1, 2, 3, 1]
+    g.record_wait(3_i64, 1_i64);
+    assert_eq(g.edge_count(), 3);
+    match g.detect_cycle_from(1_i64) {
+        Maybe.Some(cyc) => {
+            assert_eq(cyc.len(), 4);
+            assert_eq(cyc[0], 1_i64);
+            assert_eq(cyc[3], 1_i64);
+        }
+        Maybe.None => assert(false),
+    }
+
+    // Releasing waiter 3 breaks the cycle
+    g.release_waiter(3_i64);
+    assert_eq(g.edge_count(), 2);
+    assert(g.detect_cycle_from(1_i64) is Maybe.None);
+
+    // Releasing holder 2 drops 1 -> 2, leaving only 2 -> 3
+    g.release_holder(2_i64);
+    assert_eq(g.edge_count(), 1);
+}
+
+@test
+fn test_wait_for_graph_suffix_cycle_not_containing_start() {
+    let mut g = graph_new();
+    // 10 -> 20 -> 30 -> 20 (cycle suffix [20, 30, 20])
+    g.record_wait(10_i64, 20_i64);
+    g.record_wait(20_i64, 30_i64);
+    g.record_wait(30_i64, 20_i64);
+    match g.detect_cycle_from(10_i64) {
+        Maybe.Some(cyc) => {
+            assert_eq(cyc.len(), 3);
+            assert_eq(cyc[0], 20_i64);
+            assert_eq(cyc[1], 30_i64);
+            assert_eq(cyc[2], 20_i64);
+        }
+        Maybe.None => assert(false),
+    }
+}

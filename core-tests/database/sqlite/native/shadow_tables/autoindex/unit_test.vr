@@ -1,0 +1,33 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, shadow_tables, autoindex
+// @description: Unit tests for shadow_tables/autoindex (AutoIndexCounter monotonic names, current_count, is_autoindex_name)
+
+mount core.database.sqlite.native.shadow_tables.autoindex.{
+    counter_new, is_autoindex_name,
+};
+
+@test
+fn test_autoindex_counter_and_predicate() {
+    let mut c = counter_new();
+    let t_users = "users".clone();
+    let t_orders = "orders".clone();
+
+    assert_eq(c.current_count(&t_users), 0);
+    let n1 = c.next_for(&t_users);
+    let n2 = c.next_for(&t_users);
+    let o1 = c.next_for(&t_orders);
+
+    assert_eq(n1, "sqlite_autoindex_users_1".clone());
+    assert_eq(n2, "sqlite_autoindex_users_2".clone());
+    assert_eq(o1, "sqlite_autoindex_orders_1".clone());
+    assert_eq(c.current_count(&t_users), 2);
+    assert_eq(c.current_count(&t_orders), 1);
+
+    assert(is_autoindex_name(&n1));
+    let prefix_only = "sqlite_autoindex_".clone();
+    let regular = "idx_users_email".clone();
+    assert(!is_autoindex_name(&prefix_only));
+    assert(!is_autoindex_name(&regular));
+}

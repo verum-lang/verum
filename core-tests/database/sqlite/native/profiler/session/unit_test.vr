@@ -1,0 +1,51 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, profiler, session
+// @description: Unit tests for profiler/session (ProfileSession lifecycle, node stack, op/row observation)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.profiler.session.{session_new};
+
+@test
+fn test_profile_session_lifecycle_and_node_stack() {
+    let mut sess = session_new("SELECT 1".clone());
+    assert_eq(sess.elapsed_ns(), 0_i64);
+    assert_eq(sess.op_count(), 0);
+    assert_eq(sess.node_count(), 0);
+    assert_eq(sess.dispatches(), 0_i64);
+    assert_eq(sess.op_time_ns(), 0_i64);
+    assert(sess.current_node() is Maybe.None);
+
+    sess.start(500_i64);
+    sess.register_node(1, "Scan".clone(), 100_i64);
+    sess.register_node(2, "Filter".clone(), 50_i64);
+    assert_eq(sess.node_count(), 2);
+
+    sess.enter_node(1);
+    match sess.current_node() {
+        Maybe.Some(id) => assert_eq(id, 1),
+        Maybe.None     => assert(false),
+    }
+
+    sess.enter_node(2);
+    match sess.current_node() {
+        Maybe.Some(id) => assert_eq(id, 2),
+        Maybe.None     => assert(false),
+    }
+
+    let op1 = "Column".clone();
+    let op2 = "ResultRow".clone();
+    sess.observe_op(&op1, 40_i64);
+    sess.observe_row(600_i64);
+    sess.exit_node();
+    sess.observe_op(&op2, 60_i64);
+    sess.exit_node();
+    assert(sess.current_node() is Maybe.None);
+
+    sess.finish(950_i64);
+    assert_eq(sess.elapsed_ns(), 450_i64);
+    assert_eq(sess.op_count(), 2);
+    assert_eq(sess.dispatches(), 2_i64);
+    assert_eq(sess.op_time_ns(), 100_i64);
+}

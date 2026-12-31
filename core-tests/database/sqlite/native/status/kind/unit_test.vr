@@ -1,0 +1,50 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, status, kind
+// @description: Unit tests for status/kind (ProcessKind, DbKind, SqliteStatStmtKind codes and names)
+
+mount core.database.sqlite.native.status.kind.{
+    PsMemoryUsed, PsPagecacheUsed, PsMallocCount,
+    process_code, process_name,
+    DsLookasideUsed, DsCacheHit, DsCacheSpill,
+    db_code, db_name,
+    SsFullscanStep, SsSort, SsVmStep, SsFilterHit,
+    stmt_code, stmt_name,
+};
+
+@test
+fn test_status_kind_codes_and_names() {
+    let p0 = PsMemoryUsed;
+    let p1 = PsPagecacheUsed;
+    let p9 = PsMallocCount;
+    assert_eq(process_code(&p0), 0);
+    assert_eq(process_code(&p1), 1);
+    assert_eq(process_code(&p9), 9);
+    assert_eq(process_name(&p0), "memory_used".clone());
+    assert_eq(process_name(&p1), "pagecache_used".clone());
+    assert_eq(process_name(&p9), "malloc_count".clone());
+
+    let d0 = DsLookasideUsed;
+    let d7 = DsCacheHit;
+    let d12 = DsCacheSpill;
+    assert_eq(db_code(&d0), 0);
+    assert_eq(db_code(&d7), 7);
+    assert_eq(db_code(&d12), 12);
+    assert_eq(db_name(&d0), "lookaside_used".clone());
+    assert_eq(db_name(&d7), "cache_hit".clone());
+    assert_eq(db_name(&d12), "cache_spill".clone());
+
+    let s1 = SsFullscanStep;
+    let s2 = SsSort;
+    let s4 = SsVmStep;
+    let s8 = SsFilterHit;
+    assert_eq(stmt_code(&s1), 1);
+    assert_eq(stmt_code(&s2), 2);
+    assert_eq(stmt_code(&s4), 4);
+    assert_eq(stmt_code(&s8), 8);
+    assert_eq(stmt_name(&s1), "fullscan_step".clone());
+    assert_eq(stmt_name(&s2), "sort".clone());
+    assert_eq(stmt_name(&s4), "vm_step".clone());
+    assert_eq(stmt_name(&s8), "filter_hit".clone());
+}

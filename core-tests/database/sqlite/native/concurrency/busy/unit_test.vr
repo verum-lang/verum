@@ -1,0 +1,45 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, concurrency, busy
+// @description: Unit tests for concurrency/busy (BusyPolicy impls: NoRetry, ConstantRetry, ExponentialRetry)
+
+mount core.database.sqlite.native.concurrency.busy.{
+    RetryDecision, RdRetryAfter, RdGiveUp, BusyPolicy,
+    no_retry, constant_retry, exponential_retry,
+};
+
+fn eval_policy<P: BusyPolicy>(p: &P, attempt: Int) -> (Text, RetryDecision) {
+    (p.name(), p.decide(attempt))
+}
+
+@test
+fn test_busy_policies_no_retry_constant_and_exponential() {
+    let nr = no_retry();
+    let (nr_name, nr_d0) = eval_policy(&nr, 0);
+    assert_eq(nr_name, "no_retry".clone());
+    assert(nr_d0 is RdGiveUp);
+
+    let cr = constant_retry(2, 500_i64);
+    let (cr_name, cr_d0) = eval_policy(&cr, 0);
+    let (_, cr_d1) = eval_policy(&cr, 1);
+    let (_, cr_d2) = eval_policy(&cr, 2);
+    assert_eq(cr_name, "constant".clone());
+    match cr_d0 { RdRetryAfter(ns) => assert_eq(ns, 500_i64), RdGiveUp => assert(false) }
+    match cr_d1 { RdRetryAfter(ns) => assert_eq(ns, 500_i64), RdGiveUp => assert(false) }
+    assert(cr_d2 is RdGiveUp);
+
+    // Exponential backoff: 100 -> 200 -> 400 -> capped at 500 -> give up at attempt 4
+    let er = exponential_retry(4, 100_i64, 500_i64);
+    let (er_name, er_d0) = eval_policy(&er, 0);
+    let (_, er_d1) = eval_policy(&er, 1);
+    let (_, er_d2) = eval_policy(&er, 2);
+    let (_, er_d3) = eval_policy(&er, 3);
+    let (_, er_d4) = eval_policy(&er, 4);
+    assert_eq(er_name, "exponential".clone());
+    match er_d0 { RdRetryAfter(ns) => assert_eq(ns, 100_i64), RdGiveUp => assert(false) }
+    match er_d1 { RdRetryAfter(ns) => assert_eq(ns, 200_i64), RdGiveUp => assert(false) }
+    match er_d2 { RdRetryAfter(ns) => assert_eq(ns, 400_i64), RdGiveUp => assert(false) }
+    match er_d3 { RdRetryAfter(ns) => assert_eq(ns, 500_i64), RdGiveUp => assert(false) }
+    assert(er_d4 is RdGiveUp);
+}

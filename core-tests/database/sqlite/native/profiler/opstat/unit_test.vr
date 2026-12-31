@@ -1,0 +1,42 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, profiler, opstat
+// @description: Unit tests for profiler/opstat (OpStat average_ns and OpStatTable record/lookup/totals)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.profiler.opstat.{
+    opstat_new, opstat_table_new,
+};
+
+@test
+fn test_opstat_and_table_aggregation() {
+    let mut os = opstat_new("Next".clone());
+    assert_eq(os.average_ns(), 0_i64);
+    os.record(100_i64);
+    os.record(300_i64);
+    assert_eq(os.average_ns(), 200_i64);
+
+    let mut tbl = opstat_table_new();
+    assert_eq(tbl.len(), 0);
+    assert_eq(tbl.total_dispatches(), 0_i64);
+    assert_eq(tbl.total_time_ns(), 0_i64);
+
+    let op_col = "Column".clone();
+    let op_next = "Next".clone();
+    let op_miss = "Halt".clone();
+
+    tbl.record(&op_col, 40_i64);
+    tbl.record(&op_col, 60_i64);
+    tbl.record(&op_next, 100_i64);
+
+    assert_eq(tbl.len(), 2);
+    assert_eq(tbl.total_dispatches(), 3_i64);
+    assert_eq(tbl.total_time_ns(), 200_i64);
+
+    match tbl.lookup(&op_col) {
+        Maybe.Some(st) => assert_eq(st.average_ns(), 50_i64),
+        Maybe.None     => assert(false),
+    }
+    assert(tbl.lookup(&op_miss) is Maybe.None);
+}

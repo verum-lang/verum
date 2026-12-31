@@ -1,0 +1,51 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, shadow_tables, temp
+// @description: Unit tests for shadow_tables/temp (TempMasterTable CRUD/clear, SchemaScope, resolve_scope)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.shadow_tables.master.{
+    MrkTable, MrkView, master_row,
+};
+mount core.database.sqlite.native.shadow_tables.temp.{
+    SsMain, SsTemp, schema_scope_name, resolve_scope, temp_master_new,
+};
+
+@test
+fn test_temp_master_table_and_scope_resolution() {
+    let sc_m = SsMain;
+    let sc_t = SsTemp;
+    assert_eq(schema_scope_name(&sc_m), "main".clone());
+    assert_eq(schema_scope_name(&sc_t), "temp".clone());
+
+    let q_temp = "temp".clone();
+    let q_TEMP = "TEMP".clone();
+    let q_main = "main".clone();
+    let q_empty = "".clone();
+    let r1 = resolve_scope(&q_temp);
+    let r2 = resolve_scope(&q_TEMP);
+    let r3 = resolve_scope(&q_main);
+    let r4 = resolve_scope(&q_empty);
+    assert_eq(schema_scope_name(&r1), "temp".clone());
+    assert_eq(schema_scope_name(&r2), "temp".clone());
+    assert_eq(schema_scope_name(&r3), "main".clone());
+    assert_eq(schema_scope_name(&r4), "main".clone());
+
+    let mut tmp = temp_master_new();
+    assert_eq(tmp.len(), 0);
+    tmp.add(master_row(MrkTable, "scratch".clone(), "scratch".clone(), 2_i64, "CREATE TEMP TABLE scratch(x INT)".clone()));
+    tmp.add(master_row(MrkView, "v_tmp".clone(), "v_tmp".clone(), 0_i64, "CREATE TEMP VIEW v_tmp AS SELECT 1".clone()));
+    assert_eq(tmp.len(), 2);
+
+    let k_tbl = MrkTable;
+    assert_eq(tmp.by_kind(&k_tbl).len(), 1);
+
+    let n_scr = "scratch".clone();
+    assert(tmp.lookup(&n_scr) is Maybe.Some(_));
+    assert(tmp.drop_by_name(&n_scr));
+    assert_eq(tmp.len(), 1);
+
+    tmp.clear();
+    assert_eq(tmp.len(), 0);
+}

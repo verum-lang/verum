@@ -1,0 +1,27 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, profiler, report
+// @description: Unit tests for profiler/report (EXPLAIN ANALYZE text rendering of ProfileSession)
+
+mount core.database.sqlite.native.profiler.session.{session_new};
+mount core.database.sqlite.native.profiler.report.{render};
+
+@test
+fn test_profiler_report_render_output() {
+    let mut sess = session_new("SELECT id FROM users".clone());
+    sess.start(1000_i64);
+    sess.register_node(1, "PnTableScan(users)".clone(), 10_i64);
+    sess.enter_node(1);
+    let op_next = "Next".clone();
+    sess.observe_op(&op_next, 120_i64);
+    sess.observe_row(1120_i64);
+    sess.observe_op(&op_next, 180_i64);
+    sess.observe_row(1300_i64);
+    sess.exit_node();
+    sess.finish(1500_i64);
+
+    let text = render(&sess);
+    let expected = "ANALYZE SELECT id FROM users\ntotal_time_ns=500\n\nPLAN:\n  [1] PnTableScan(users)  est=10  actual=2  ns=300\n\nOPS:\n  Next  count=2  total_ns=300  worst_ns=180\n".clone();
+    assert_eq(text, expected);
+}

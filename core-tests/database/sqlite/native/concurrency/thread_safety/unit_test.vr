@@ -1,0 +1,35 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, concurrency, thread_safety
+// @description: Unit tests for concurrency/thread_safety (ThreadSafetyMode markers: SingleThread, MultiThread, Serialized)
+
+mount core.database.sqlite.native.concurrency.thread_safety.{
+    ThreadSafetyMode, single_thread, multi_thread, serialized,
+};
+
+fn inspect_mode<M: ThreadSafetyMode>(m: &M) -> (Bool, Bool, Text) {
+    (m.allows_cross_thread(), m.allows_multiple_per_database(), m.name())
+}
+
+@test
+fn test_thread_safety_modes() {
+    let st = single_thread();
+    let mt = multi_thread();
+    let ser = serialized();
+
+    let (st_x, st_m, st_n) = inspect_mode(&st);
+    assert(!st_x);
+    assert(!st_m);
+    assert_eq(st_n, "single_thread".clone());
+
+    let (mt_x, mt_m, mt_n) = inspect_mode(&mt);
+    assert(!mt_x);
+    assert(mt_m);
+    assert_eq(mt_n, "multi_thread".clone());
+
+    let (s_x, s_m, s_n) = inspect_mode(&ser);
+    assert(s_x);
+    assert(s_m);
+    assert_eq(s_n, "serialized".clone());
+}

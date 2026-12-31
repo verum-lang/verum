@@ -1,0 +1,63 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, concurrency, pool
+// @description: Unit tests for concurrency/pool (DbConnectionPool LIFO acquire/release, ABA sequence bump, timeout, close)
+
+mount core.base.{Result};
+mount core.database.sqlite.native.concurrency.pool.{
+    PoolError, db_pool_new,
+};
+
+@test
+fn test_db_connection_pool_lifo_timeout_and_close() {
+    let mut pool = db_pool_new(2);
+    assert_eq(pool.capacity(), 2);
+    assert_eq(pool.available(), 2);
+    assert_eq(pool.in_use(), 0);
+    assert(!pool.is_closed());
+
+    let l1 = match pool.try_acquire() {
+        Result.Ok(l)  => l,
+        Result.Err(_) => { assert(false); return; }
+    };
+    assert_eq(l1.slot_id(), 0);
+    assert_eq(l1.sequence(), 0_i64);
+    assert_eq(pool.available(), 1);
+    assert_eq(pool.in_use(), 1);
+
+    let l2 = match pool.try_acquire() {
+        Result.Ok(l)  => l,
+        Result.Err(_) => { assert(false); return; }
+    };
+    assert_eq(l2.slot_id(), 1);
+    assert_eq(pool.available(), 0);
+
+    // Exhausted pool returns Timeout
+    match pool.try_acquire() {
+        Result.Err(e) => assert(e == PoolError.Timeout),
+        Result.Ok(_)  => assert(false),
+    }
+
+    // Release slot 0 -> LIFO re-acquire returns slot 0 with bumped sequence 1
+    assert(pool.release(l1) is Result.Ok(_));
+    assert_eq(pool.available(), 1);
+    let l1_next = match pool.try_acquire() {
+        Result.Ok(l)  => l,
+        Result.Err(_) => { assert(false); return; }
+    };
+    assert_eq(l1_next.slot_id(), 0);
+    assert_eq(l1_next.sequence(), 1_i64);
+
+    // Close refuses further acquires while allowing outstanding leases to release
+    pool.close();
+    assert(pool.is_closed());
+    match pool.try_acquire() {
+        Result.Err(e) => assert(e == PoolError.PoolClosed),
+        Result.Ok(_)  => assert(false),
+    }
+    assert(pool.release(l1_next) is Result.Ok(_));
+    assert(pool.release(l2) is Result.Ok(_));
+    assert_eq(pool.in_use(), 0);
+    assert(PoolError.Timeout != PoolError.InvalidLease);
+}

@@ -1,0 +1,42 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, profiler, nodestat
+// @description: Unit tests for profiler/nodestat (NodeStat estimate_ratio and NodeStatTable register/record/lookup)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.profiler.nodestat.{
+    nodestat_new, nodestat_table_new,
+};
+
+@test
+fn test_nodestat_and_table_accounting() {
+    let mut ns = nodestat_new(1, "PnTableScan(users)".clone(), 100_i64);
+    assert_eq(ns.estimate_ratio(), 0.0 as Float64);
+    ns.record_row(10_i64);
+    ns.record_row(20_i64);
+    ns.add_time(500_i64);
+    // 100 estimated / 2 actual = 50.0
+    assert_eq(ns.estimate_ratio(), 50.0 as Float64);
+
+    let mut tbl = nodestat_table_new();
+    assert_eq(tbl.len(), 0);
+    assert(tbl.lookup(1) is Maybe.None);
+
+    tbl.register(1, "PnTableScan(users)".clone(), 100_i64);
+    tbl.register(1, "duplicate_ignored".clone(), 999_i64);
+    tbl.register(2, "PnFilter(active)".clone(), 50_i64);
+    assert_eq(tbl.len(), 2);
+
+    tbl.record_row(1, 100_i64);
+    tbl.record_row(1, 120_i64);
+    tbl.record_row(1, 140_i64);
+    tbl.record_row(1, 160_i64);
+    tbl.add_time(1, 1000_i64);
+
+    match tbl.lookup(1) {
+        Maybe.Some(s) => assert_eq(s.estimate_ratio(), 25.0 as Float64),
+        Maybe.None    => assert(false),
+    }
+    assert(tbl.lookup(99) is Maybe.None);
+}

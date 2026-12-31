@@ -1,0 +1,79 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, status, database
+// @description: Unit tests for status/database (DbStatus lookaside/cache/schema/stmt/fk observations and read_and_reset)
+
+mount core.database.sqlite.native.status.kind.{
+    DsLookasideUsed, DsLookasideHit, DsLookasideMissSize, DsLookasideMissFull,
+    DsCacheHit, DsCacheMiss, DsCacheWrite, DsCacheSpill,
+    DsCacheUsed, DsCacheUsedShared, DsSchemaUsed, DsStmtUsed, DsDeferredFks,
+};
+mount core.database.sqlite.native.status.database.{db_status_new};
+
+@test
+fn test_db_status_observations_and_read_and_reset() {
+    let mut st = db_status_new();
+
+    st.observe_lookaside_slots(12_i64);
+    st.observe_lookaside_slots(4_i64);
+    st.note_lookaside_hit();
+    st.note_lookaside_miss_size();
+    st.note_lookaside_miss_full();
+    st.note_cache_hit();
+    st.note_cache_hit();
+    st.note_cache_hit();
+    st.note_cache_miss();
+    st.note_cache_write();
+    st.note_cache_spill();
+    st.observe_cache_bytes(8192_i64, 4096_i64);
+    st.observe_schema_bytes(1024_i64);
+    st.observe_statement_bytes(512_i64);
+    st.observe_unresolved_fks(true);
+
+    assert_eq(st.cache_hit_ratio(), 0.75 as Float64);
+
+    let k_lu = DsLookasideUsed;
+    let (lu_cur, lu_hw) = st.read_and_reset(&k_lu);
+    assert_eq(lu_cur, 4_i64);
+    assert_eq(lu_hw, 12_i64);
+    let (_, lu_hw_after) = st.read(&k_lu);
+    assert_eq(lu_hw_after, 4_i64);
+
+    // Lookaside hit/miss counters sit in component 2 and reset on read_and_reset
+    let k_lh = DsLookasideHit;
+    let (lh_c, lh_h) = st.read_and_reset(&k_lh);
+    assert_eq(lh_c, 0_i64);
+    assert_eq(lh_h, 1_i64);
+    let (_, lh_after) = st.read(&k_lh);
+    assert_eq(lh_after, 0_i64);
+
+    // Cache hit sits in component 1 and resets independently of cache miss
+    let k_ch = DsCacheHit;
+    let k_cm = DsCacheMiss;
+    let (ch1, _) = st.read_and_reset(&k_ch);
+    assert_eq(ch1, 3_i64);
+    let (ch2, _) = st.read(&k_ch);
+    assert_eq(ch2, 0_i64);
+    let (cm1, _) = st.read(&k_cm);
+    assert_eq(cm1, 1_i64);
+
+    // Live memory & FK selectors are preserved across read_and_reset
+    let k_cu = DsCacheUsed;
+    let k_cus = DsCacheUsedShared;
+    let k_sc = DsSchemaUsed;
+    let k_st = DsStmtUsed;
+    let k_fk = DsDeferredFks;
+    let (cu1, _) = st.read_and_reset(&k_cu);
+    let (cu2, _) = st.read(&k_cu);
+    assert_eq(cu1, 8192_i64);
+    assert_eq(cu2, 8192_i64);
+    let (cus, _) = st.read(&k_cus);
+    assert_eq(cus, 4096_i64);
+    let (sc, _) = st.read(&k_sc);
+    assert_eq(sc, 1024_i64);
+    let (sm, _) = st.read(&k_st);
+    assert_eq(sm, 512_i64);
+    let (fk, _) = st.read(&k_fk);
+    assert_eq(fk, 1_i64);
+}

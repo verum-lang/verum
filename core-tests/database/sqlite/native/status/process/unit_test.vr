@@ -1,0 +1,59 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, status, process
+// @description: Unit tests for status/process (ProcessStatus allocation/free, pagecache, parser depth, highwater reset)
+
+mount core.database.sqlite.native.status.kind.{
+    PsMemoryUsed, PsPagecacheUsed, PsPagecacheOverflow, PsPagecacheSize,
+    PsMallocSize, PsMallocCount, PsParserStack, PsScratchUsed,
+};
+mount core.database.sqlite.native.status.process.{process_status_new};
+
+@test
+fn test_process_status_allocations_pagecache_and_reset() {
+    let mut ps = process_status_new();
+
+    ps.note_allocation(100_i64, 128_i64);
+    ps.note_allocation(500_i64, 512_i64);
+    ps.note_free(128_i64);
+    ps.observe_pagecache_usage(16_i64, 4096_i64);
+    ps.note_pagecache_request(4096_i64);
+    ps.note_parser_depth(14_i64);
+
+    let k_mem = PsMemoryUsed;
+    let k_cnt = PsMallocCount;
+    let k_msz = PsMallocSize;
+    let k_pc = PsPagecacheUsed;
+    let k_pco = PsPagecacheOverflow;
+    let k_pcs = PsPagecacheSize;
+    let k_par = PsParserStack;
+    let k_scr = PsScratchUsed;
+
+    let (m_cur, m_hw) = ps.read_and_reset(&k_mem);
+    assert_eq(m_cur, 512_i64);
+    assert_eq(m_hw, 640_i64);
+    let (_, m_hw2) = ps.read(&k_mem);
+    assert_eq(m_hw2, 512_i64);
+
+    let (c_cur, c_hw) = ps.read(&k_cnt);
+    assert_eq(c_cur, 1_i64);
+    assert_eq(c_hw, 2_i64);
+
+    let (ms_cur, ms_hw) = ps.read(&k_msz);
+    assert_eq(ms_cur, 0_i64);
+    assert_eq(ms_hw, 500_i64);
+
+    let (pc_cur, _) = ps.read(&k_pc);
+    let (pco_cur, _) = ps.read(&k_pco);
+    let (_, pcs_hw) = ps.read(&k_pcs);
+    let (_, par_hw) = ps.read(&k_par);
+    let (scr_c, scr_h) = ps.read(&k_scr);
+
+    assert_eq(pc_cur, 16_i64);
+    assert_eq(pco_cur, 4096_i64);
+    assert_eq(pcs_hw, 4096_i64);
+    assert_eq(par_hw, 14_i64);
+    assert_eq(scr_c, 0_i64);
+    assert_eq(scr_h, 0_i64);
+}

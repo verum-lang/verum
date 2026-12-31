@@ -1,0 +1,43 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, status, counter
+// @description: Unit tests for status/counter (StatusCounter observe/add/sub/reset_high_water and CounterPair ratio)
+
+mount core.database.sqlite.native.status.counter.{
+    counter_zero, counter_pair_zero,
+};
+
+@test
+fn test_status_counter_and_counter_pair() {
+    let mut c = counter_zero();
+    let (cur0, hw0) = c.snapshot();
+    assert_eq(cur0, 0_i64);
+    assert_eq(hw0, 0_i64);
+
+    c.add(100_i64);
+    c.add(50_i64);
+    c.sub(70_i64);
+    let (cur1, hw1) = c.snapshot();
+    assert_eq(cur1, 80_i64);
+    assert_eq(hw1, 150_i64);
+
+    c.reset_high_water();
+    let (cur2, hw2) = c.snapshot();
+    assert_eq(cur2, 80_i64);
+    assert_eq(hw2, 80_i64);
+
+    c.observe(25_i64);
+    let (cur3, hw3) = c.snapshot();
+    assert_eq(cur3, 25_i64);
+    assert_eq(hw3, 80_i64);
+
+    let mut pair = counter_pair_zero();
+    assert_eq(pair.ratio(), 0.0 as Float64);
+    pair.note_hit();
+    pair.note_hit();
+    pair.note_hit();
+    pair.note_miss();
+    // 3 / 4 = 0.75
+    assert_eq(pair.ratio(), 0.75 as Float64);
+}

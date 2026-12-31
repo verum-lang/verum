@@ -1,0 +1,49 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, shadow_tables, master
+// @description: Unit tests for shadow_tables/master (MasterRowKind, MasterTable add/lookup/by_kind/indexes_for/drop)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.shadow_tables.master.{
+    MrkTable, MrkIndex, MrkView, MrkTrigger,
+    kind_text, master_row, master_table_new,
+};
+
+@test
+fn test_master_table_catalog_operations() {
+    let k_t = MrkTable;
+    let k_i = MrkIndex;
+    let k_v = MrkView;
+    let k_tr = MrkTrigger;
+    assert_eq(kind_text(&k_t), "table".clone());
+    assert_eq(kind_text(&k_i), "index".clone());
+    assert_eq(kind_text(&k_v), "view".clone());
+    assert_eq(kind_text(&k_tr), "trigger".clone());
+
+    let mut tbl = master_table_new();
+    assert_eq(tbl.len(), 0);
+
+    tbl.add(master_row(MrkTable, "users".clone(), "users".clone(), 2_i64, "CREATE TABLE users(id INT)".clone()));
+    tbl.add(master_row(MrkIndex, "idx_u_email".clone(), "users".clone(), 3_i64, "CREATE INDEX idx_u_email ON users(email)".clone()));
+    tbl.add(master_row(MrkIndex, "idx_o_uid".clone(), "orders".clone(), 4_i64, "CREATE INDEX idx_o_uid ON orders(uid)".clone()));
+    tbl.add(master_row(MrkView, "v_users".clone(), "v_users".clone(), 0_i64, "CREATE VIEW v_users AS SELECT * FROM users".clone()));
+    assert_eq(tbl.len(), 4);
+
+    assert_eq(tbl.by_kind(&k_t).len(), 1);
+    assert_eq(tbl.by_kind(&k_i).len(), 2);
+    assert_eq(tbl.by_kind(&k_v).len(), 1);
+    assert_eq(tbl.by_kind(&k_tr).len(), 0);
+
+    let t_users = "users".clone();
+    let t_missing = "ghost".clone();
+    assert_eq(tbl.indexes_for(&t_users).len(), 1);
+    assert_eq(tbl.indexes_for(&t_missing).len(), 0);
+
+    let k_idx = "idx_u_email".clone();
+    assert(tbl.lookup(&k_idx) is Maybe.Some(_));
+    assert(tbl.drop_by_name(&k_idx));
+    assert(!tbl.drop_by_name(&k_idx));
+    assert(tbl.lookup(&k_idx) is Maybe.None);
+    assert_eq(tbl.len(), 3);
+}

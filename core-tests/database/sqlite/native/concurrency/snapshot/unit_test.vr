@@ -1,0 +1,48 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, concurrency, snapshot
+// @description: Unit tests for concurrency/snapshot (Snapshot equality/ordering, schema cookie compatibility, SnapshotTable)
+
+mount core.base.{Maybe};
+mount core.database.sqlite.native.concurrency.snapshot.{
+    snapshot_new, is_compatible_with, snapshot_table_new,
+};
+
+@test
+fn test_snapshot_predicates_and_table_lifecycle() {
+    let s1 = snapshot_new(1_i64, 10, 3, 42);
+    let s1_copy = s1.clone();
+    let s2 = snapshot_new(2_i64, 25, 4, 42);
+
+    assert(s1.equals(&s1_copy));
+    assert(!s1.equals(&s2));
+    assert(s1.precedes(&s2));
+    assert(!s2.precedes(&s1));
+    assert(is_compatible_with(&s1, 42));
+    assert(!is_compatible_with(&s1, 43));
+
+    let mut tbl = snapshot_table_new();
+    assert_eq(tbl.count(), 0);
+    assert(tbl.oldest() is Maybe.None);
+
+    let a = tbl.issue(20, 2, 7);
+    let b = tbl.issue(5, 1, 7);
+    let _c = tbl.issue(30, 3, 7);
+    assert_eq(tbl.count(), 3);
+
+    // Oldest snapshot has smallest frame_count (b: frame 5)
+    match tbl.oldest() {
+        Maybe.Some(old) => assert(old.equals(&b)),
+        Maybe.None      => assert(false),
+    }
+
+    // Release id 2 (b) -> oldest becomes a (frame 20)
+    assert(tbl.release(2_i64));
+    assert(!tbl.release(2_i64));
+    assert_eq(tbl.count(), 2);
+    match tbl.oldest() {
+        Maybe.Some(old) => assert(old.equals(&a)),
+        Maybe.None      => assert(false),
+    }
+}

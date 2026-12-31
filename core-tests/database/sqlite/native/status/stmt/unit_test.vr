@@ -1,0 +1,53 @@
+// @test: unit
+// @tier: 0
+// @level: L1
+// @tags: database, sqlite, native, status, stmt
+// @description: Unit tests for status/stmt (StmtStatus 8 event counters, read_and_reset isolation, is_scan_heavy)
+
+mount core.database.sqlite.native.status.kind.{
+    SsFullscanStep, SsSort, SsAutoindex, SsVmStep,
+    SsReprepare, SsRun, SsFilterMiss, SsFilterHit,
+};
+mount core.database.sqlite.native.status.stmt.{stmt_status_new};
+
+@test
+fn test_stmt_status_counters_reset_and_scan_heavy() {
+    let mut ss = stmt_status_new();
+
+    ss.note_full_scan_step();
+    ss.note_full_scan_step();
+    ss.note_sort();
+    ss.note_autoindex();
+    let mut i: Int = 0;
+    while i < 15 { ss.note_vm_step(); i = i + 1; }
+    ss.note_reprepare();
+    ss.note_run();
+    ss.note_filter_miss();
+    ss.note_filter_hit();
+
+    let k_fs = SsFullscanStep;
+    let k_sort = SsSort;
+    let k_ai = SsAutoindex;
+    let k_vm = SsVmStep;
+    let k_rep = SsReprepare;
+    let k_run = SsRun;
+    let k_fm = SsFilterMiss;
+    let k_fh = SsFilterHit;
+
+    // 2 fullscan steps > 15/10 (= 1) -> scan heavy
+    assert(ss.is_scan_heavy());
+
+    // Resetting sort leaves run and other counters intact
+    assert_eq(ss.read_and_reset(&k_sort), 1_i64);
+    assert_eq(ss.read(&k_sort), 0_i64);
+    assert_eq(ss.read(&k_run), 1_i64);
+    assert_eq(ss.read(&k_ai), 1_i64);
+    assert_eq(ss.read(&k_vm), 15_i64);
+    assert_eq(ss.read(&k_rep), 1_i64);
+    assert_eq(ss.read(&k_fm), 1_i64);
+    assert_eq(ss.read(&k_fh), 1_i64);
+
+    // Resetting fullscan steps clears is_scan_heavy
+    assert_eq(ss.read_and_reset(&k_fs), 2_i64);
+    assert(!ss.is_scan_heavy());
+}
