@@ -614,13 +614,13 @@ fn classify_view_param(
     })
 }
 
-enum RecordFieldKind {
+pub(crate) enum RecordFieldKind {
     Scalar(ScalarSlotKind),
     FixedArray(ArrayElemKind, u64),
     List(ArrayElemKind),
 }
 
-fn classify_record_field(
+pub(crate) fn classify_record_field(
     module: &VbcModule,
     type_id: TypeId,
     field_idx: u16,

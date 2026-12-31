@@ -1,14 +1,20 @@
-//! Admit disjoint List owners once per run. Only their identities and
-//! bounds cross SetE. Each physical read loan ends before the next write.
+//! Admit disjoint owners once per run. A record projection is read-only
+//! until publication. Only direct lists can participate in a store.
 use super::super::{
     arith_helpers::inline_int_i64,
+    cbgr_helpers,
     list_storage::{self, DirectList},
+    memory_collections::{DirectRecord, direct_record},
 };
 use crate::{
     instruction::Reg,
     interpreter::{OBJECT_HEADER_SIZE, RegisterFile, state::InterpreterState},
-    jit::verify::{ArrayElemKind, MAX_JIT_VIEWS, VerifiedArrayViewParam, ViewKind},
-    value::Value,
+    jit::verify::{
+        ArrayElemKind, MAX_JIT_VIEWS, RecordFieldKind, VerifiedArrayViewParam, ViewKind,
+        classify_record_field,
+    },
+    types::{TypeId, TypeKind},
+    value::{Capabilities, Value},
 };
 use verum_common::Maybe;
 
@@ -19,6 +25,77 @@ struct View {
     register: Reg,
     element: ArrayElemKind,
     writable: bool,
+    from_record: bool,
+}
+
+// Only used during admission. Never keep the physical borrow in the plan,
+// across a store or past publication of the private register image.
+fn record_input(
+    state: &InterpreterState,
+    receiver: Value,
+    type_id: TypeId,
+    field_count: u16,
+) -> Maybe<DirectRecord<'_>> {
+    let owner = if receiver.is_cbgr_regref() {
+        let slot = receiver.cbgr_regref_abs();
+        if !state.config.cbgr_enabled
+            || receiver.cbgr_regref_is_mut()
+            || !state.registers.is_live_slot(slot)
+            || state
+                .registers
+                .belongs_to_current_frame(slot, state.reg_base())
+        {
+            return None;
+        }
+        // A packed register reference has neither high generation bits nor
+        // an epoch. Leave ambiguous reuse to the ordinary one-step handler.
+        let (generation, epoch) = state.registers.get_generation_epoch(slot);
+        // Slot epochs wrap at 16 bits. A zero epoch proves freshness only
+        // while the whole register file has seen fewer than 2^16 rollovers.
+        if epoch != 0
+            || state.registers.global_epoch() > u64::from(u16::MAX)
+            || generation == 0
+            || generation >> crate::value::CBGR_REGREF_GEN_BITS != 0
+            || !cbgr_helpers::checked_operand_generation(
+                receiver.cbgr_regref_generation(),
+                generation,
+            )
+        {
+            return None;
+        }
+        state.registers.get_absolute(slot)
+    } else {
+        receiver
+    };
+    // Passing another register reference to direct_record would follow
+    // a second hop which the ordinary GetF fast path does not perform.
+    if !owner.is_regular_ptr() {
+        return None;
+    }
+    let record = direct_record(state, owner)?;
+    let descriptor = state.module.get_type(type_id)?;
+    let ptr = owner.as_ptr::<u8>();
+    let bytes = usize::from(field_count).checked_mul(size_of::<Value>())?;
+    let allocation = state.heap.backing_view_for(ptr, bytes);
+    let object = state
+        .heap
+        .get_object(ptr.wrapping_add(OBJECT_HEADER_SIZE))?;
+    if descriptor.kind != TypeKind::Record
+        || !descriptor.type_params.is_empty()
+        || !descriptor.variants.is_empty()
+        || field_count == 0
+        || descriptor.fields.len() != usize::from(field_count)
+        || allocation.owner != Some(ptr)
+        || allocation.payload_size != Some(bytes)
+        || object.type_id() != type_id
+        || !object.header().layout_matches_descriptor(descriptor)
+        || !object.header().is_plain_storage()
+        || !object.has_capability(Capabilities::READ)
+        || state.heap.has_projections(record.address())
+    {
+        return None;
+    }
+    Some(record)
 }
 
 impl View {
@@ -42,7 +119,10 @@ impl View {
         }
         // A loan can name the interior slot even if neither allocation
         // header was borrowed. Check it before reading the previous value.
-        if !state.cbgr_mutable_ptrs.is_empty() || !state.cbgr_ref_creation_epoch.is_empty() {
+        if !state.cbgr_mutable_ptrs.is_empty()
+            || !state.cbgr_ref_creation_epoch.is_empty()
+            || (self.from_record && !state.source_heap_slots.is_empty())
+        {
             let offset = slot.checked_mul(size_of::<Value>())?;
             let address = self
                 .backing
@@ -50,6 +130,7 @@ impl View {
                 .checked_add(offset)?;
             if state.cbgr_mutable_ptrs.contains(&address)
                 || state.cbgr_ref_creation_epoch.contains_key(&address)
+                || (self.from_record && state.source_heap_slots.contains_key(&address))
             {
                 return None;
             }
@@ -58,9 +139,38 @@ impl View {
     }
 }
 
+// A field can hold a pointer to a descriptor whose extent or backing
+// metadata is stale. Check the managed descriptor before borrowing its
+// three words. DirectList separately checks the buffer and its capacity.
+fn check_field_list(state: &InterpreterState, owner: Value) -> Maybe<()> {
+    if !owner.is_regular_ptr() {
+        return None;
+    }
+    let ptr = owner.as_ptr::<u8>();
+    let bytes = 3 * size_of::<Value>();
+    let allocation = state.heap.backing_view_for(ptr, bytes);
+    if allocation.owner != Some(ptr) || allocation.payload_size != Some(bytes) {
+        return None;
+    }
+    for word in 0..3 {
+        let address = allocation
+            .data
+            .addr()
+            .checked_add(word * size_of::<Value>())?;
+        if state.cbgr_mutable_ptrs.contains(&address)
+            || state.cbgr_ref_creation_epoch.contains_key(&address)
+            || state.source_heap_slots.contains_key(&address)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(super) struct Arrays<'a> {
     state: &'a mut InterpreterState,
     views: [Maybe<View>; MAX_JIT_VIEWS],
+    projected: bool,
 }
 
 pub(super) struct Segment<'a> {
@@ -76,7 +186,11 @@ impl<'a> Arrays<'a> {
     ) -> Maybe<Self> {
         let mut views = [const { None }; MAX_JIT_VIEWS];
         if params.is_empty() {
-            return Some(Self { state, views });
+            return Some(Self {
+                state,
+                views,
+                projected: false,
+            });
         }
         let frame = state.call_stack.current()?;
         if params.len() > MAX_JIT_VIEWS
@@ -93,36 +207,93 @@ impl<'a> Arrays<'a> {
         // allocation pairs together, including two distinct headers which
         // name the same buffer. No addresses enter the cached plan.
         let mut occupied = [0usize; 2 * MAX_JIT_VIEWS];
+        let projected = params
+            .iter()
+            .any(|p| matches!(p.kind, ViewKind::Record { .. }));
+        if projected && params.iter().any(|p| p.writable) {
+            return None;
+        }
+        let mut used = 0;
+        let mut reserve = |address: usize| {
+            let data = address.checked_add(OBJECT_HEADER_SIZE)?;
+            if occupied[..used].contains(&address)
+                || state.source_heap_slots.contains_key(&address)
+                || state.cbgr_ref_creation_epoch.contains_key(&address)
+                || state.cbgr_ref_creation_epoch.contains_key(&data)
+                || (projected
+                    && (state.cbgr_mutable_ptrs.contains(&address)
+                        || state.cbgr_mutable_ptrs.contains(&data)
+                        || state.source_heap_slots.contains_key(&data)))
+            {
+                return None;
+            }
+            occupied[used] = address;
+            used += 1;
+            Some(())
+        };
+        let mut records = [const { None }; MAX_JIT_VIEWS];
         for (index, param) in params.iter().enumerate() {
             if usize::from(param.view_idx) != index || param.param_idx >= frame.reg_count {
                 return None;
             }
-            let ViewKind::DynamicArray { elem } = param.kind else {
-                return None;
-            };
             let register = Reg(param.param_idx);
-            let owner = state.get_reg(register);
+            let (owner, elem, from_record, fixed) = match param.kind {
+                ViewKind::DynamicArray { elem } => (state.get_reg(register), elem, false, None),
+                ViewKind::Record {
+                    type_id,
+                    field_count,
+                } => {
+                    let record =
+                        record_input(state, state.get_reg(register), type_id, field_count)?;
+                    reserve(record.address())?;
+                    records[index] = Some((register, type_id, record));
+                    continue;
+                }
+                ViewKind::RecordFieldArray {
+                    owner_view_idx,
+                    field_idx,
+                    elem,
+                    fixed_len,
+                } => {
+                    let (root, type_id, record) =
+                        records.get(usize::from(owner_view_idx))?.as_ref()?;
+                    let declared = match classify_record_field(&state.module, *type_id, field_idx)?
+                    {
+                        RecordFieldKind::FixedArray(kind, length) => (kind, Some(length)),
+                        RecordFieldKind::List(kind) => (kind, None),
+                        RecordFieldKind::Scalar(_) => return None,
+                    };
+                    let slot = usize::from(field_idx);
+                    let address = record
+                        .address()
+                        .checked_add(OBJECT_HEADER_SIZE)?
+                        .checked_add(slot.checked_mul(size_of::<Value>())?)?;
+                    if *root != register
+                        || declared != (elem, fixed_len)
+                        || state.cbgr_mutable_ptrs.contains(&address)
+                        || state.cbgr_ref_creation_epoch.contains_key(&address)
+                        || state.source_heap_slots.contains_key(&address)
+                    {
+                        return None;
+                    }
+                    let word = record.field(slot)?;
+                    check_field_list(state, word)?;
+                    (word, elem, true, fixed_len)
+                }
+                _ => return None,
+            };
             let (list, backing) = if param.writable {
                 DirectList::borrow_frame_output(state, owner)?
             } else {
                 DirectList::borrow_frame_input(state, owner, None)?
             };
-            for (k, address) in [owner.as_ptr::<u8>().addr(), backing]
-                .into_iter()
-                .enumerate()
+            if let Some(length) = fixed
+                && usize::try_from(length).ok()? != list.len()
             {
-                let n = index * 2 + k;
-                if occupied[..n].contains(&address)
-                    || state.source_heap_slots.contains_key(&address)
-                    || state.cbgr_ref_creation_epoch.contains_key(&address)
-                    || state
-                        .cbgr_ref_creation_epoch
-                        .contains_key(&address.checked_add(OBJECT_HEADER_SIZE)?)
-                {
-                    return None;
-                }
-                occupied[n] = address;
+                return None;
             }
+            reserve(owner.as_ptr::<u8>().addr())?;
+            reserve(backing)?;
             views[index] = Some(View {
                 owner_bits: owner.to_bits(),
                 backing,
@@ -130,9 +301,14 @@ impl<'a> Arrays<'a> {
                 register,
                 element: elem,
                 writable: param.writable,
+                from_record,
             });
         }
-        Some(Self { state, views })
+        Some(Self {
+            state,
+            views,
+            projected,
+        })
     }
 
     #[inline]
@@ -153,6 +329,12 @@ impl<'a> Arrays<'a> {
     // element store can occur during this exclusive borrow.
     #[inline]
     pub(super) fn registers_mut(&mut self) -> &mut RegisterFile {
+        // No mutation is possible in a projected window. Revoke all its
+        // views before granting the first mutable register access, even if
+        // the publication itself happens to leave the receiver unchanged.
+        if self.projected {
+            self.views.fill_with(|| None);
+        }
         &mut self.state.registers
     }
 
@@ -165,7 +347,7 @@ impl<'a> Arrays<'a> {
         let Some(Some(target)) = self.views.get(usize::from(view)) else {
             return false;
         };
-        if !target.writable || !target.accepts(value) {
+        if self.projected || !target.writable || !target.accepts(value) {
             return false;
         }
         let Some(index) = target.index(self.state, arr, idx) else {
@@ -185,16 +367,42 @@ impl<'a> Arrays<'a> {
 }
 
 impl Segment<'_> {
+    /// Return the exact GetF result, including the descriptor tag. The root
+    /// was pinned at admission. No SetE, guest call or register mutation is
+    /// possible while this receipt exists.
     #[inline]
-    pub(super) fn get(&mut self, view: u8, arr: Reg, idx: Value) -> Maybe<Value> {
+    pub(super) fn field(&self, view: u8, obj: Reg) -> Maybe<Value> {
+        let input = self.views.get(usize::from(view))?.as_ref()?;
+        (input.register == obj && input.from_record).then(|| Value::from_bits(input.owner_bits))
+    }
+
+    #[inline]
+    pub(super) fn get_field(&mut self, view: u8, owner: Value, idx: Value) -> Maybe<Value> {
         let slot = usize::from(view);
         let input = self.views.get(slot)?.as_ref()?;
+        if !input.from_record || input.owner_bits != owner.to_bits() {
+            return None;
+        }
+        self.read(slot, input.register, idx, Some(owner))
+    }
+
+    #[inline]
+    pub(super) fn get(&mut self, view: u8, arr: Reg, idx: Value) -> Maybe<Value> {
+        self.read(usize::from(view), arr, idx, None)
+    }
+
+    #[inline]
+    fn read(&mut self, slot: usize, arr: Reg, idx: Value, projected: Maybe<Value>) -> Maybe<Value> {
+        let input = self.views.get(slot)?.as_ref()?;
+        if input.from_record != projected.is_some() {
+            return None;
+        }
         let index = input.index(self.state, arr, idx)?;
         // Bind only the lists this segment actually touches. Neither the
         // owner word nor a backing key serves as a pointer to dereference.
         let loan = &mut self.lists[slot];
         if loan.is_none() {
-            let owner = self.state.get_reg(arr);
+            let owner = projected.unwrap_or_else(|| self.state.get_reg(arr));
             if owner.to_bits() != input.owner_bits {
                 return None;
             }

@@ -44,7 +44,7 @@ impl Mix {
             Op::UnaryI { .. } | Op::BinaryI { .. } | Op::BinaryF { .. } => &mut self.arithmetic,
             Op::CmpI { .. } => &mut self.comparisons,
             Op::Branch { .. } | Op::Jump { .. } | Op::JmpCmp { .. } => &mut self.branches,
-            Op::GetE { .. } => &mut self.reads,
+            Op::GetE { .. } | Op::Project { .. } | Op::ReadProjected { .. } => &mut self.reads,
             Op::SetE { .. } => &mut self.stores,
             Op::CloneTyped { .. } => &mut self.clones,
             Op::DropTyped { .. } => &mut self.drops,

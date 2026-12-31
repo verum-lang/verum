@@ -136,6 +136,8 @@ struct Plan {
     cursor: Maybe<Reg>,
     stores: u8,
     steps: u8,
+    #[cfg(feature = "portable_loops")]
+    observed_backedge: bool,
     resume: u32,
     continuation: Maybe<Heap<Continuation>>,
     backedge: Maybe<Heap<Backedge>>,
@@ -1063,7 +1065,19 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         .transient
         .indexed_reads
         .find(id, code, pc, frame.reg_count)?;
-    execute_once(state, base, slot, prefix)
+    execute_once(state, base, slot, prefix)?;
+    // A mixed read can publish its own closing jump. In that case the
+    // ordinary scalar jump never gets a chance to discover the loop.
+    // Observe only a committed return to this site or an earlier PC.
+    #[cfg(feature = "portable_loops")]
+    if state.pc() as usize <= pc
+        && let Some((_, _, Some(plan))) = &mut state.transient.indexed_reads.sites[slot]
+        && !plan.observed_backedge
+    {
+        plan.observed_backedge = true;
+        super::super::portable::discover(state, id);
+    }
+    Some(())
 }
 
 fn execute_once(state: &mut InterpreterState, base: u32, slot: usize, prefix: u64) -> Maybe<()> {

@@ -205,6 +205,8 @@ impl Window {
                 ActionKind::UnaryI(op) => unary_int(op, a())?,
                 ActionKind::CmpI(op) => Value::from_bool(compare(op, a(), b())?),
                 ActionKind::GetE { view, owner } => views.get(view, Reg(u16::from(owner)), a())?,
+                ActionKind::Project { view, owner } => views.field(view, Reg(u16::from(owner)))?,
+                ActionKind::ReadProjected(view) => views.get_field(view, a(), b())?,
                 ActionKind::CheckLiteral(id) => {
                     checked_literal(state, plan, u16::from(id))?;
                     continue;
@@ -386,6 +388,17 @@ impl Window {
                             dst,
                             Value::from_bool(compare(op, self.read(a), self.read(b))?),
                         );
+                    }
+                    Op::Project { dst, obj, view } => {
+                        self.write(dst, views.field(view, obj)?);
+                    }
+                    Op::ReadProjected {
+                        dst,
+                        arr,
+                        idx,
+                        view,
+                    } => {
+                        self.write(dst, views.get_field(view, self.read(arr), self.read(idx))?);
                     }
                     Op::GetE {
                         dst,

@@ -7,9 +7,12 @@ The ordinary handler for each wire instruction defines the observable behavior.
 
 ## Discovery and admission
 
-A taken backedge can trigger discovery when the existing scalar loop planner
-first declines that site. The dispatcher can enter a cached plan later at a
-comparison header. A configured baseline JIT excludes portable execution.
+A taken backedge can trigger discovery when the scalar loop planner first
+declines that site. An indexed read sequence can also execute the jump
+itself. On the first committed backward jump at that site it asks the same
+verifier to discover loops. A failed read leaves the opportunity open for
+the next visit. The dispatcher can enter a cached plan later at a comparison
+header. A configured baseline JIT excludes portable execution.
 
 `verify_osr_loop_regions` checks the function against its typed facts and
 bytecode digest. It resolves branches on decoded instruction boundaries.
@@ -36,8 +39,10 @@ return boundary. Recheck these conditions at entry even on a cache hit.
 Lowering rejects the whole candidate on an unsupported operation. It also
 checks every scalar source and destination against the physical frame and
 the set of pinned owners before converting it to a one-byte slot number.
-Array owners retain their physical register identity. Only checked scalar
-inputs and results enter the window, so a move can forward a word directly.
+Root owners retain their physical register identity. A projected list handle
+can occupy a temporary slot between a field read and an element read. It
+retains the exact guest word for publication on partial exits. Scalar moves
+forward checked values directly.
 
 Two parallel arrays hold executable operations and resume PCs. There is
 one entry per verified instruction in each array, including synthetic exits.
@@ -70,9 +75,12 @@ same ordered inputs and keeps distinct constant-cache checks. Even a dead
 computation that can fail has to execute. A typed retirement still counts
 when another write replaces its value.
 
-Each action carries its operation and bound operands. A checked array read
-retains both the view index and the physical owner slot. Only arithmetic,
-comparison and array results occupy scratch words. Type and literal guards
+Each action carries its operation and bound operands. A direct array read
+retains both the view index and the physical owner slot. A projected read
+uses the resolved field handle and index. A repeated field projection or
+element read can reuse its result only within the same block and with the
+same view and ordered operand versions. Retain the first checked access.
+Arithmetic, comparisons, projections and reads use scratch words. Type and literal guards
 validate forwarded values without overwriting scratch. The scalar instruction
 sequence remains available for partial execution and precise error reporting.
 
@@ -115,6 +123,14 @@ Read the pending value if dirty and the physical slot otherwise. Preserve
 the typed work check and count each retirement separately from the final
 value. Stop before a generation rollover. Publication applies the exact
 retirement count even if a later definition overwrites the retired slot.
+
+Record inputs may be direct owners or a single checked immutable reference
+into an older live frame. Reject ambiguous packed generations and epoch
+rollover. Validate the record type, layout, field position, element kind
+and declared extent against the module and the actual managed list.
+Decline a plan combining record views and stores. Require a matching local
+`GetF` definition for each projected `GetE`, including in short blocks.
+A jump target, block boundary or overwritten handle ends this guarantee.
 
 List views require disjoint managed descriptors and backing allocations.
 Pin owner registers against every scalar destination. Check access rights,

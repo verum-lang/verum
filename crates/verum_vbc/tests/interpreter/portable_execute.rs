@@ -600,7 +600,7 @@ fn a_successful_drop_of_unit_never_licenses_a_float_clone() {
         Op::CloneTyped { dst, src, ty },
         Op::Exit,
     ]);
-    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &[]);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &[]).unwrap();
     let block = plan.blocks.at(0).unwrap();
     let module = Arc::new(module);
     for (entry, expected) in [
@@ -755,7 +755,7 @@ fn parallel_outputs_and_reused_arithmetic_see_the_entry_versions() {
         mov(4, 5),
         Op::Exit,
     ]);
-    let blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    let blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views).unwrap();
     let block = blocks.at(0).unwrap();
     assert_eq!(block.actions.len(), 1);
     let mut state = enter(&Arc::new(module), &plan, 7);
@@ -797,7 +797,7 @@ fn refusal_at_second_retirement_keeps_the_entire_private_window_unmodified() {
         src: Slot(5),
     };
     plan.steps = Box::new([copy, drop, copy, drop, copy, Op::Exit]);
-    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views).unwrap();
     let block = plan.blocks.at(0).unwrap();
     let module = Arc::new(module);
     for (generation, permitted) in [(GEN_MAX - 2, true), (GEN_MAX - 1, false)] {
@@ -851,7 +851,7 @@ fn guard_actions_preserve_scratch_and_replay_the_first_refused_step() {
         },
         Op::Exit,
     ]);
-    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views);
+    plan.blocks = blocks::Blocks::lower(&plan.steps, &plan.literals, &plan.views).unwrap();
     let block = plan.blocks.at(0).unwrap();
     assert_eq!(block.actions.len(), 4);
     let good = Value::from_f64(-0.0);

@@ -16,7 +16,11 @@ impl Op {
     // Reads of an instruction precede its destination, including self-assignments.
     fn scalar_reads(self, mut read: impl FnMut(Slot)) {
         match self {
-            Self::Exit | Self::Nop | Self::Load { .. } | Self::Jump { .. } => {}
+            Self::Exit
+            | Self::Nop
+            | Self::Load { .. }
+            | Self::Jump { .. }
+            | Self::Project { .. } => {}
             Self::Mov { src, .. }
             | Self::CloneTyped { src, .. }
             | Self::DropTyped { src, .. }
@@ -30,6 +34,10 @@ impl Op {
                 read(b);
             }
             Self::GetE { idx, .. } => read(idx),
+            Self::ReadProjected { arr, idx, .. } => {
+                read(arr);
+                read(idx);
+            }
             Self::SetE { idx, value, .. } => {
                 read(idx);
                 read(value);
@@ -104,7 +112,7 @@ impl Source {
 // Resolve the operation together with its versioned operands. A complete
 // block can execute this stream without chasing the scalar replay tape.
 // Guards validate forwarded words. They never define a Result source.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum ActionKind {
     BinaryI(Opcode),
@@ -112,6 +120,8 @@ pub(super) enum ActionKind {
     UnaryI(Opcode),
     CmpI(Opcode),
     GetE { view: u8, owner: u8 },
+    Project { view: u8, owner: u8 },
+    ReadProjected(u8),
     CheckLiteral(u8),
     CheckClone(Scalar),
     CheckDropEntry { src: Slot, ty: Scalar },
@@ -198,19 +208,16 @@ impl Blocks {
         steps: &[Op],
         literals: &[Literal],
         views: &[VerifiedArrayViewParam],
-    ) -> Self {
+    ) -> Maybe<Self> {
         const { assert!(LIMIT <= u8::MAX as usize) };
         if steps.len() > u16::MAX as usize {
-            return Self::default();
+            return None;
         }
         let mut leaders = List::from_elem(false, steps.len());
         for op in steps {
             if let Op::Jump { target } | Op::Branch { target, .. } | Op::JmpCmp { target, .. } = *op
             {
-                let Some(leader) = leaders.get_mut(usize::from(target)) else {
-                    return Self::default();
-                };
-                *leader = true;
+                *leaders.get_mut(usize::from(target))? = true;
             }
         }
         let mut at = List::new();
@@ -218,12 +225,30 @@ impl Blocks {
         let mut actions = List::new();
         let mut outputs = List::new();
         let mut retirements = List::new();
+        // Keep a defining instruction per projected slot. The piece start
+        // invalidates all previous definitions without clearing the table.
+        let mut projected = [None; crate::jit::verify::MAX_JIT_REGISTERS as usize];
         let mut start = 0;
         while start < steps.len() {
             let mut end = start;
             while end < steps.len() && end - start < LIMIT && (end == start || !leaders[end]) {
                 if steps[end].ends_piece() {
                     break;
+                }
+                // Even a short or unlinked piece executes the scalar plan.
+                // A read must see a local definition on every possible entry.
+                let op = steps[end];
+                if let Op::ReadProjected { arr, view, .. } = op {
+                    let (at, id) = projected[usize::from(arr.0)]?;
+                    if at < start || id != view {
+                        return None;
+                    }
+                }
+                if let Some(dst) = op.destination() {
+                    projected[usize::from(dst.0)] = match op {
+                        Op::Project { view, .. } => Some((end, view)),
+                        _ => None,
+                    };
                 }
                 end += 1;
             }
@@ -257,7 +282,7 @@ impl Blocks {
             recovery: Box::default(),
         };
         blocks.plan_recovery(steps);
-        blocks
+        Some(blocks)
     }
 
     // A full piece never needs an incoming word if every read is dominated
@@ -375,15 +400,16 @@ impl Piece<'_> {
                 Op::BinaryI { .. } | Op::UnaryI { .. } => ty == TypeId::INT,
                 Op::BinaryF { .. } => ty == TypeId::FLOAT,
                 Op::CmpI { .. } => ty == TypeId::BOOL,
-                Op::GetE { view, .. } => match self.views[usize::from(view)].kind {
-                    ViewKind::DynamicArray {
-                        elem: ArrayElemKind::Int,
-                    } => ty == TypeId::INT,
-                    ViewKind::DynamicArray {
-                        elem: ArrayElemKind::Float,
-                    } => ty == TypeId::FLOAT,
-                    _ => false,
-                },
+                Op::GetE { view, .. } | Op::ReadProjected { view, .. } => {
+                    match self.views[usize::from(view)].kind {
+                        ViewKind::DynamicArray { elem }
+                        | ViewKind::RecordFieldArray { elem, .. } => match elem {
+                            ArrayElemKind::Int => ty == TypeId::INT,
+                            ArrayElemKind::Float => ty == TypeId::FLOAT,
+                        },
+                        _ => false,
+                    }
+                }
                 _ => false,
             },
             Origin::Unit => ty == TypeId::UNIT,
@@ -416,6 +442,18 @@ impl Piece<'_> {
             };
             let binary = |kind, a, b| Action { kind, ip, a, b };
             let result = Source::result(ip);
+            // A piece has one entry, no calls, stores or publications and
+            // immutable view owners. Keep the first guard in wire order.
+            // Its result survives even if its destination gets overwritten.
+            // Compare resolved sources, including the actual field handle
+            // and the index version, never just the register numbers.
+            let reuse = |dst, kind, a, b| match prior
+                .iter()
+                .find(|p| p.kind == kind && p.a == a && p.b == b)
+            {
+                Some(p) => (dst, Source::result(p.ip), None),
+                None => (dst, result, Some(binary(kind, a, b))),
+            };
             // Resolve all operands before changing their destination. A
             // source may denote an older version of the same physical slot.
             let (dst, source, emit) = match op {
@@ -471,16 +509,7 @@ impl Piece<'_> {
                     (src, Source::UNIT, guard.map(|kind| unary(kind, a)))
                 }
                 Op::BinaryI { op, dst, a, b } => {
-                    let (a, b) = (read(a), read(b));
-                    let previous = prior.iter().find(|p| {
-                        p.a == a
-                            && p.b == b
-                            && matches!(p.kind, ActionKind::BinaryI(other) if other == op)
-                    });
-                    match previous {
-                        Some(p) => (dst, Source::result(p.ip), None),
-                        None => (dst, result, Some(binary(ActionKind::BinaryI(op), a, b))),
-                    }
+                    reuse(dst, ActionKind::BinaryI(op), read(a), read(b))
                 }
                 Op::BinaryF { op, dst, a, b } => (
                     dst,
@@ -495,6 +524,21 @@ impl Piece<'_> {
                 Op::UnaryI { op, dst, src } => {
                     (dst, result, Some(unary(ActionKind::UnaryI(op), read(src))))
                 }
+                Op::Project { dst, obj, view } => {
+                    let owner = u8::try_from(obj.0).ok()?;
+                    reuse(
+                        dst,
+                        ActionKind::Project { view, owner },
+                        Source::UNIT,
+                        Source::UNIT,
+                    )
+                }
+                Op::ReadProjected {
+                    dst,
+                    arr,
+                    idx,
+                    view,
+                } => reuse(dst, ActionKind::ReadProjected(view), read(arr), read(idx)),
                 Op::GetE {
                     dst,
                     idx,

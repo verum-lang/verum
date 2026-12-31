@@ -39,7 +39,7 @@ pub(super) struct Literal {
     pub(super) const_id: Maybe<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct Scalar(u8);
 
@@ -123,6 +123,19 @@ pub(super) enum Op {
         b: Slot,
         target: u16,
     },
+    // A projection carries the actual field word to every resumable exit.
+    // Its backing loan lives only for this execution of the region.
+    Project {
+        view: u8,
+        dst: Slot,
+        obj: Reg,
+    },
+    ReadProjected {
+        view: u8,
+        dst: Slot,
+        arr: Slot,
+        idx: Slot,
+    },
     GetE {
         view: u8,
         dst: Slot,
@@ -172,14 +185,38 @@ impl Plan {
             return None;
         }
         let mut pinned = [false; MAX_JIT_REGISTERS as usize];
-        for (i, view) in region.view_params.iter().enumerate() {
-            if usize::from(view.view_idx) != i
-                || view.param_idx >= registers
-                || !matches!(view.kind, ViewKind::DynamicArray { .. })
-                || std::mem::replace(&mut pinned[usize::from(view.param_idx)], true)
-            {
+        let views = region.view_params.as_slice();
+        let mut records = false;
+        for (i, view) in views.iter().enumerate() {
+            if usize::from(view.view_idx) != i || view.param_idx >= registers {
                 return None;
             }
+            // Child projections share their parent's parameter. Only roots
+            // occupy a fixed frame register. A projected result is versioned.
+            match view.kind {
+                ViewKind::DynamicArray { .. } => {}
+                ViewKind::Record { .. } => records = true,
+                ViewKind::RecordFieldArray {
+                    owner_view_idx,
+                    field_idx,
+                    ..
+                } => {
+                    let parent = views.get(..i)?.get(usize::from(owner_view_idx))?;
+                    if parent.param_idx != view.param_idx
+                        || !matches!(parent.kind, ViewKind::Record { field_count, .. } if field_idx < field_count)
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => return None,
+            }
+            if std::mem::replace(&mut pinned[usize::from(view.param_idx)], true) {
+                return None;
+            }
+        }
+        if records && views.iter().any(|v| v.writable) {
+            return None;
         }
         if input
             .live_in_scalars
@@ -225,7 +262,7 @@ impl Plan {
                 steps.as_slice(),
                 literals.as_slice(),
                 region.view_params.as_slice(),
-            ),
+            )?,
             steps: steps.into_boxed_slice(),
             resume: resume.into_boxed_slice(),
             literals: literals.into_boxed_slice(),
@@ -246,6 +283,8 @@ impl Op {
             | Self::BinaryF { dst, .. }
             | Self::UnaryI { dst, .. }
             | Self::CmpI { dst, .. }
+            | Self::Project { dst, .. }
+            | Self::ReadProjected { dst, .. }
             | Self::GetE { dst, .. }
             | Self::CloneTyped { dst, .. }
             | Self::DropTyped { src: dst, .. } => Some(dst.reg()),
@@ -255,6 +294,31 @@ impl Op {
             | Self::Jump { .. }
             | Self::JmpCmp { .. }
             | Self::SetE { .. } => None,
+        }
+    }
+
+    // Validate the verifier's per-instruction fact against the exact view
+    // table entry, not just the scalar element type of the result.
+    fn projection(views: &[VerifiedArrayViewParam], kind: K) -> Maybe<(u8, u8, u16)> {
+        let K::ArrayView {
+            view_idx,
+            param_idx,
+            source_field: Some((root, field)),
+            elem,
+            writable: false,
+        } = kind
+        else {
+            return None;
+        };
+        let child = views.get(usize::from(view_idx))?;
+        if child.param_idx == param_idx
+            && matches!(child.kind,
+            ViewKind::RecordFieldArray { owner_view_idx, field_idx, elem: item, .. }
+            if owner_view_idx == root && field_idx == field && item == elem)
+        {
+            Some((view_idx, root, field))
+        } else {
+            None
         }
     }
 
@@ -383,6 +447,58 @@ impl Op {
                 b: slot(b)?,
                 target: target(offset)?,
             },
+            I::GetF {
+                dst,
+                obj,
+                field_idx,
+            } => {
+                let views = input.region.view_params.as_slice();
+                let (view, root, field) = Self::projection(views, item.resolved_field_kind?)?;
+                let parent = views.get(usize::from(root))?;
+                let ViewKind::Record {
+                    type_id,
+                    field_count,
+                } = parent.kind
+                else {
+                    return None;
+                };
+                let expected = K::RecordView {
+                    view_idx: root,
+                    param_idx: obj.0,
+                    type_id,
+                    field_count,
+                    writable: false,
+                };
+                if parent.param_idx != obj.0
+                    || field_idx != u32::from(field)
+                    || kind(obj)? != expected
+                {
+                    return None;
+                }
+                Self::Project {
+                    dst: slot(dst)?,
+                    obj,
+                    view,
+                }
+            }
+            I::GetE { dst, arr, idx }
+                if matches!(
+                    kind(arr)?,
+                    K::ArrayView {
+                        source_field: Some(_),
+                        ..
+                    }
+                ) =>
+            {
+                let (view, _, _) =
+                    Self::projection(input.region.view_params.as_slice(), kind(arr)?)?;
+                Self::ReadProjected {
+                    dst: slot(dst)?,
+                    arr: slot(arr)?,
+                    idx: slot(idx)?,
+                    view,
+                }
+            }
             I::GetE { dst, arr, idx } => Self::GetE {
                 dst: slot(dst)?,
                 arr,
@@ -447,3 +563,7 @@ fn immediate(n: i64) -> Maybe<Value> {
 #[cfg(test)]
 #[path = "../../../../tests/interpreter/portable_plan.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/portable_record_loop.rs"]
+pub(super) mod record_tests;
