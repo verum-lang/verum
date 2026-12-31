@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import qualify_vbc_performance as qual
@@ -114,6 +115,68 @@ def make_valid_bundle() -> dict:
 
 
 class QualifyVbcPerformanceTests(unittest.TestCase):
+    def test_baseline_policy_does_not_leak_across_processes(self) -> None:
+        with patch.dict("os.environ", {"VERUM_BASELINE_JIT": "1"}):
+            for host, policy, expected in [
+                ("verum", "disabled", "0"),
+                ("verum", "allow-native", "1"),
+                ("verum", None, None),
+                ("bun", None, None),
+            ]:
+                env = qual.process_environment(Path("/fake/home"), host=host, policy=policy)
+                self.assertEqual(env.get("VERUM_BASELINE_JIT"), expected)
+            with self.assertRaises(ValueError):
+                qual.process_environment(Path("/fake/home"), host="bun", policy="allow-native")
+
+    def test_baseline_policy_pair_binds_inputs_process_and_uhm_output(self) -> None:
+        bundle = make_valid_bundle()
+        records = bundle["records"]
+        labels = dict(zip(("verum", "bun"), qual.JIT_PAIR, strict=True))
+        for row in records:
+            kind = row["kind"]
+            if kind == "manifest":
+                row.update(mode="verum-jit", runtimes=list(qual.JIT_PAIR))
+            elif kind == "footer":
+                row["post_runtime_sha256"] = dict.fromkeys(qual.JIT_PAIR, "aaa111")
+            else:
+                key = "label" if kind == "runtime" else "runtime"
+                row[key] = labels[row[key]]
+                row["engine_kind"] = "verum"
+                if kind == "inputs":
+                    row.update(command=["/fake/verum"], sources_sha256=row["case"])
+                    continue
+                row["requested_jit"] = qual.JIT_PAIR[row[key]]
+                if kind == "runtime":
+                    row.update(executable="/fake/verum", sha256="aaa111", version="verum")
+                else:
+                    row.update(runtime_sha256="aaa111",
+                               route=qual.expected_route_for(row["case"], row["phase"]))
+                    row["order_position"] = (row["step_index"] + list(qual.JIT_PAIR).index(row[key])) % 2
+                    if row["case"] == "uhm-m1":
+                        row["stdout_sha256"] = qual.UHM_EXPECTED_STDOUT_SHA256
+        for case in qual.CALIBRATION_CASES:
+            for label in qual.JIT_PAIR:
+                records.insert(-1, dict(kind="edit", case=case, runtime=label,
+                                        changed_files={"sensor.vr": "edited"}))
+        self.assertEqual(qual.verify_bundle(bundle), [])
+        for kind, key, value in [
+            ("runtime", "executable", "/fake/other"),
+            ("runtime", "requested_jit", "allow-native"),
+            ("inputs", "sources_sha256", "another-source"),
+            ("inputs", "command", ["/fake/other"]),
+            ("sample", "requested_jit", "allow-native"),
+            ("sample", "stdout_sha256", "bad-uhm"),
+            ("sample", "order_position", 1),
+            ("sample", "step_index", 1),
+            ("edit", "changed_files", {"sensor.vr": "different"}),
+            ("manifest", "mode", "verum-aa"),
+        ]:
+            with self.subTest(kind=kind, field=key):
+                changed = copy.deepcopy(bundle)
+                first = next(r for r in changed["records"] if r["kind"] == kind)
+                first[key] = value
+                self.assertTrue(qual.verify_bundle(changed))
+
     def test_valid_full_panel_verifies_and_summarizes(self) -> None:
         bundle = make_valid_bundle()
         self.assertEqual(qual.verify_bundle(bundle), [])

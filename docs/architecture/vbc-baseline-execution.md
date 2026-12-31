@@ -1,9 +1,83 @@
 # A small native tier for verified VBC
 
-**Decision for the first experiment (T6607).** Keep the portable interpreter
-as the default. Prototype a Verum-owned, optional compiler for hot regions.
-Use the same checked operation graph for interpretation and code emission.
-No executable memory or native entry point is enabled by this decision.
+## Execution in the current VM
+
+For [project runs](../../crates/verum_cli/src/commands/run.rs) at Tier 0,
+the [compiler](../../crates/verum_compiler/src/pipeline/interpreter.rs)
+lowers checked source to VBC, [derives typed facts](../../crates/verum_compiler/src/pipeline/vbc_codegen.rs)
+and calls `InterpreterImage::from_linked`.
+A cache hit uses `InterpreterImage::decode_cache`. Both paths prepare
+dispatch and [instantiate the VM](../../crates/verum_compiler/src/pipeline/execution.rs)
+before constructors and the entry call. The [image](../../crates/verum_vbc/src/interpreter/image.rs)
+records the verified function range before dispatch adds wrappers.
+
+* Ordinary Tier 0 includes scalar and loop plans. The optional
+  [`portable_loops` executor](../../crates/verum_vbc/src/interpreter/dispatch_table/portable/mod.rs)
+  interprets verified multi-block loops without allocating executable
+  memory. A new backedge site can request discovery when the ordinary
+  loop plan is missing or skips an arm. An installed baseline JIT cache
+  excludes this path even if native compilation fails.
+* The [baseline JIT](../../crates/verum_vbc/src/jit/mod.rs) is off by
+  default. Set `VERUM_BASELINE_JIT=1` before launch or select
+  `JitPolicy::AllowNative` in `InterpreterConfig`. Instantiation also
+  requires a nonempty verified range and typed facts to install the
+  cache. The [allocator](../../crates/verum_vbc/src/jit/exec_mem.rs)
+  supports AArch64 hosts on macOS and Linux subject to host permissions.
+* [Dispatch](../../crates/verum_vbc/src/interpreter/dispatch_table/mod.rs)
+  can try native code at PC zero after validating the frame. An unmetered
+  [direct call](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/calls.rs)
+  can bypass the callee frame for eligible scalars and read-only views.
+  Only a rejected whole-function slot permits on-stack replacement (OSR)
+  at a verified loop header. OSR restores the written registers and
+  resumes Tier 0 at the exit PC. If a site fails verification or code
+  publication, the VM can still execute the original VBC.
+
+The [VBC crate defaults](../../crates/verum_vbc/Cargo.toml) include
+`mlir-jit` and omit `portable_loops`. The [default CLI](../../crates/verum_cli/Cargo.toml)
+enables `mlir-jit` through `embedded-aot` and the compiler's `aot` feature.
+The feature serves [tensor kernels](../../crates/verum_vbc/src/interpreter/kernel/mod.rs)
+independently of the baseline policy. The compiler’s [LLVM JIT](../../crates/verum_compiler/src/pipeline/tier_constructors.rs)
+and [MLIR JIT](../../crates/verum_compiler/src/pipeline/mlir.rs) run program
+entry points separately. Project Tier 1 builds and runs an AOT binary.
+The [REPL](../../crates/verum_compiler/src/repl.rs) calls `Interpreter::new`
+directly, bypassing image-based JIT cache installation.
+
+### Measuring native execution
+
+Run the same CLI and standard library with both baseline policies using
+the [qualification driver](../../scripts/ci/qualify_vbc_performance.py).
+Each policy receives its own empty home directory. The driver alternates
+the launch order and checks fresh and cached routes, including an edit
+and a repeat of the edited program for the multi-module cases.
+
+```sh
+python3 -B scripts/ci/qualify_vbc_performance.py run --mode verum-jit \
+  --verum "$VERUM_BIN" --uhm-dir "$UHM_DIR" --work-dir "$WORK" \
+  --out "$WORK/paired.json" --repeats 6
+python3 -B scripts/ci/qualify_vbc_performance.py verify "$WORK/paired.json"
+```
+
+The paired ratio divides the Tier 0 duration by the duration with
+native compilation permitted. A ratio above one indicates a shorter
+run with permission enabled. The process comparison records the
+requested policy. It cannot establish which functions ran natively.
+
+Cache presence and code bytes show preparation only. In a live VM,
+use `state.baseline_jit()` to read `JitCache::live_frame_exits()` before
+and after the invocation.
+`returned` includes successful direct calls, function returns and clean
+OSR exits. `deoptimized` includes native entry guards that retired no
+steps. With `dispatch_samples`, [OSR counters](../../crates/verum_vbc/src/jit/osr_samples.rs)
+separate clean exits, deoptimizations and entry guards by function and
+PC, with an unattributed remainder. For [logical step checks](../../crates/verum_vbc/tests/jit_retired_steps.rs)
+set a nonzero `max_instructions` to meter frame and loop execution.
+Unmetered fuel counts backedges. Enabling `count_instructions` disables
+these native paths.
+
+## Original experiment and measurements (T6607)
+
+The following design criteria and measurements describe the initial
+experiment. Its loop counts predate the native execution paths above.
 
 A native tier earns its place when an application saves more time than it
 takes to prepare, emit and publish the code. A large application can

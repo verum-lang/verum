@@ -13,6 +13,9 @@ Freezes the nine baseline workloads plus the separate hello control:
   9. oscillator          (100,000 Euler-Cromer binary64 steps)
  10. hello               (separate 1-line startup control)
 
+The verum-jit mode pairs one executable with native baseline compilation
+disabled and permitted. Permission alone does not establish native execution.
+
 Rules enforced by both the runner and `--verify`:
 - Never mix VM-entry timings with full-process timings.
 - Verify binary SHA-256 before and after runs, tool versions, input SHA-256,
@@ -428,6 +431,19 @@ def validate_sample(
         row["stdout"] = actual[:300].decode(errors="replace")
 
 
+JIT_PAIR = {"tier0": "disabled", "native-permitted": "allow-native"}
+
+
+def process_environment(home: Path, *, host: str, policy: str | None) -> dict:
+    env = projects.environment(home, host=host)
+    env.pop("VERUM_BASELINE_JIT", None)
+    if policy is not None:
+        if host != "verum" or policy not in JIT_PAIR.values():
+            raise ValueError("invalid baseline JIT policy")
+        env["VERUM_BASELINE_JIT"] = "1" if policy == "allow-native" else "0"
+    return env
+
+
 def run_process_qualification(
     *,
     mode: str,
@@ -448,6 +464,13 @@ def run_process_qualification(
         raise ValueError("repeats and timeout must be positive")
     if len(runtimes) < 1:
         raise ValueError("at least one runtime is required")
+    policies = JIT_PAIR if mode == "verum-jit" else {}
+    if policies and (
+        [label for label, _, _ in runtimes] != list(policies)
+        or any(kind != "verum" for _, kind, _ in runtimes)
+        or len({exe.resolve(strict=True) for _, _, exe in runtimes}) != 1
+    ):
+        raise ValueError("verum-jit requires the same Verum executable on both sides")
 
     records: list[dict] = []
     runtime_meta: dict[str, dict] = {}
@@ -466,6 +489,8 @@ def run_process_qualification(
                 version=ver,
                 unit="process",
             )
+            if policies:
+                runtime_meta[label]["requested_jit"] = policies[label]
             records.append(dict(kind="runtime", **runtime_meta[label]))
 
         manifest = dict(
@@ -552,15 +577,19 @@ def run_process_qualification(
                                 st["app"],
                                 st["home"],
                                 timeout,
-                                environment=partial(projects.environment, host=env_host),
+                                environment=partial(
+                                    process_environment, host=env_host, policy=policies.get(label)
+                                ),
                             )
                         except concurrent.futures.TimeoutError:
                             row = dict(ok=False, rc=None, timeout_s=timeout)
                             interrupted[label] = step_idx
                         else:
-                            validate_sample(st, phase, row, out, err)
+                            validate_sample(st, phase, row, out, err, strict_uhm_sha=bool(policies))
                             if not row["ok"] and phase in ("clean", "edit"):
                                 interrupted[label] = step_idx
+                    if policies:
+                        row["requested_jit"] = policies[label]
                     all_ok &= bool(row.get("ok", False))
                     records.append(
                         dict(
@@ -748,6 +777,18 @@ def verify_bundle(
             f"runtime set mismatch: manifest={declared_runtimes} vs records={sorted(runtimes)}"
         )
 
+    jit_pair = manifest.get("mode") == "verum-jit"
+    if jit_pair:
+        if declared_runtimes != list(JIT_PAIR) or any(
+            r.get("engine_kind") != "verum" or r.get("requested_jit") != JIT_PAIR.get(label)
+            for label, r in runtimes.items()
+        ):
+            errors.append("invalid JIT runtime pair")
+        if len({(r.get("sha256"), r.get("executable")) for r in runtimes.values()}) != 1:
+            errors.append("JIT pair must use one binary")
+    elif any("requested_jit" in r for r in runtimes.values()):
+        errors.append("unexpected JIT policy outside verum-jit mode")
+
     # Verify post-run binary immutability and optional expected hashes.
     post_shas = footer.get("post_runtime_sha256", {})
     for label, r in runtimes.items():
@@ -765,6 +806,8 @@ def verify_bundle(
     for r in records:
         if r.get("kind") == "inputs":
             key = (r.get("case"), r.get("runtime"))
+            if key in input_map:
+                errors.append(f"duplicate inputs record for {key}")
             input_map[key] = r
             if expected_input_sha256 and key in expected_input_sha256:
                 if r.get("sources_sha256") != expected_input_sha256[key]:
@@ -772,12 +815,31 @@ def verify_bundle(
                         f"tampered inputs for {key}: {r.get('sources_sha256')} != {expected_input_sha256[key]}"
                     )
     for case in cases:
+        if jit_pair:
+            a, b = (input_map.get((case, label), {}) for label in JIT_PAIR)
+            if not a.get("sources_sha256") or any(
+                a.get(field) != b.get(field) for field in ("sources_sha256", "oracle", "command")
+            ):
+                errors.append(f"JIT pair has different inputs for {case}")
         for label in declared_runtimes:
             if (case, label) not in input_map:
                 errors.append(f"missing inputs record for ({case}, {label})")
 
     repeats = int(manifest.get("repeats", 0))
     include_edit = bool(manifest.get("include_edit", False))
+    if jit_pair:
+        for case in cases:
+            edits = [r for r in records if r.get("kind") == "edit" and r.get("case") == case]
+            if include_edit and case in CALIBRATION_CASES:
+                if (
+                    len(edits) != 2
+                    or {r.get("runtime") for r in edits} != set(JIT_PAIR)
+                    or len(edits[0].get("changed_files", {})) != 1
+                    or edits[0]["changed_files"] != edits[1].get("changed_files")
+                ):
+                    errors.append(f"JIT pair has missing or different source edit for {case}")
+            elif edits:
+                errors.append(f"unexpected source edit for {case}")
     samples = [r for r in records if r.get("kind") == "sample"]
     by_case_rt: dict[tuple[str, str], list[dict]] = {}
     for s in samples:
@@ -787,6 +849,13 @@ def verify_bundle(
                 f"{s.get('unit')!r} != {manifest_unit!r}"
             )
         label = s.get("runtime")
+        if jit_pair:
+            if s.get("requested_jit") != JIT_PAIR.get(label) or s.get("engine_kind") != "verum":
+                errors.append(f"JIT policy mismatch for {label!r}")
+            if s.get("case") == "uhm-m1" and s.get("stdout_sha256") != UHM_EXPECTED_STDOUT_SHA256:
+                errors.append("wrong UHM output for JIT pair")
+        elif "requested_jit" in s:
+            errors.append("unexpected sample JIT policy")
         if label not in runtimes:
             errors.append(f"unknown runtime in sample: {label!r}")
             continue
@@ -825,7 +894,14 @@ def verify_bundle(
         if include_edit and case in CALIBRATION_CASES:
             expected_phases.extend(["edit", "repeat-edit"])
         for label in declared_runtimes:
-            got = [s.get("phase") for s in by_case_rt.get((case, label), [])]
+            sequence = by_case_rt.get((case, label), [])
+            got = [s.get("phase") for s in sequence]
+            if jit_pair and any(
+                s.get("step_index") != i
+                or s.get("order_position") != (i + declared_runtimes.index(label)) % 2
+                for i, s in enumerate(sequence)
+            ):
+                errors.append(f"wrong JIT pair order for ({case}, {label})")
             if got != expected_phases:
                 errors.append(
                     f"missing/extra phases for ({case}, {label}): got {got}, expected {expected_phases}"
@@ -842,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="Run 9-workload + hello qualification")
-    p_run.add_argument("--mode", choices=("verum-vs-bun", "verum-aa", "verum-paired"), required=True)
+    p_run.add_argument("--mode", choices=("verum-vs-bun", "verum-aa", "verum-paired", "verum-jit"), required=True)
     p_run.add_argument("--verum", required=True, type=Path, help="Primary Verum CLI binary")
     p_run.add_argument("--candidate", type=Path, help="Candidate Verum CLI (for verum-paired)")
     p_run.add_argument("--bun", type=Path, help="Bun binary (for verum-vs-bun)")
@@ -887,6 +963,10 @@ def main(argv: list[str] | None = None) -> int:
         runtimes = [("verum", "verum", args.verum), ("bun", "bun", args.bun)]
     elif args.mode == "verum-aa":
         runtimes = [("verum-a", "verum", args.verum), ("verum-b", "verum", args.verum)]
+    elif args.mode == "verum-jit":
+        if args.candidate or args.bun:
+            parser.error("verum-jit uses only --verum")
+        runtimes = [(label, "verum", args.verum) for label in JIT_PAIR]
     else:
         if not args.candidate:
             parser.error("--candidate is required for mode verum-paired")
