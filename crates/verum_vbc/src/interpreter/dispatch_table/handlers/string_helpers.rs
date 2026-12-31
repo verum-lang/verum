@@ -670,6 +670,9 @@ fn deep_value_eq_depth(va: &Value, vb: &Value, state: &InterpreterState, depth: 
     let b_is_string_like = vb.is_small_string() || is_heap_string(vb) || is_string_id(vb, state);
 
     if a_is_string_like && b_is_string_like {
+        if let Some(equal) = super::text_storage::structural_text_eq(state, *va, *vb)? {
+            return Ok(equal);
+        }
         let str_a = resolve_string_value(va, state);
         let str_b = resolve_string_value(vb, state);
         return Ok(str_a == str_b);

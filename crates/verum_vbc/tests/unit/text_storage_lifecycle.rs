@@ -718,6 +718,135 @@ fn trim_drop_after_gete_cannot_consume_the_list_element() {
     assert_eq!(vm.state.list_elements(list).unwrap()[0].to_bits(), first.to_bits());
 }
 
+fn structural_eq_vm() -> (Interpreter, crate::FunctionId) {
+    use crate::{Instruction, Reg};
+    string_vm(Instruction::CmpG {
+        eq: true,
+        dst: Reg(0),
+        a: Reg(0),
+        b: Reg(1),
+        protocol_id: 0,
+    })
+}
+
+#[test]
+fn structural_equality_borrows_split_and_trim_results_across_calls() {
+    let (mut vm, id) = structural_eq_vm();
+    let input = vm
+        .alloc_string("one/two/   longer name /longer name/a\0b")
+        .unwrap();
+    let sep = Value::from_small_string("/").unwrap();
+    let list = split_checked(&mut vm.state, input, sep).unwrap();
+    let fields = vm.state.list_elements(list).unwrap();
+    let [one, two, padded, long, nul] = fields.as_slice() else {
+        panic!()
+    };
+    let (one, two, padded, long, nul) = (*one, *two, *padded, *long, *nul);
+    let trimmed = trim_checked(&mut vm.state, padded, Value::from_i64(0)).unwrap();
+    let short = owned(&mut vm, b"one", 12);
+    let other = owned(&mut vm, b"a\0b", 3);
+    assert_ne!(trimmed.to_bits(), long.to_bits());
+    let before = vm.state.heap.stats().total_allocs;
+    for (a, b, want) in [
+        (one, two, false),
+        (short, one, true),
+        (trimmed, long, true),
+        (padded, long, false),
+        (nul, other, true),
+        (nul, Value::from_small_string("a").unwrap(), false),
+    ] {
+        for [left, right] in [[a, b], [b, a]] {
+            // The direct result distinguishes a borrowed comparison from
+            // getting the same answer through two host allocations.
+            assert_eq!(
+                structural_text_eq(&vm.state, left, right).unwrap(),
+                Some(want)
+            );
+            let result = vm.execute_function_with_args(id, &[left, right]).unwrap();
+            assert!(result.is_bool());
+            assert_eq!(result.as_bool(), want);
+        }
+    }
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    TextStorage::checked(&vm.state, trimmed)
+        .unwrap()
+        .destroy(&mut vm.state)
+        .unwrap();
+    let field = vm.state.list_elements(list).unwrap()[3];
+    assert_eq!(field.to_bits(), long.to_bits());
+    assert_eq!(
+        CheckedTextBytes::resolve(&vm.state, field)
+            .unwrap()
+            .as_slice(),
+        b"longer name"
+    );
+}
+
+#[test]
+fn structural_equality_preserves_non_text_and_malformed_rendering() {
+    let (mut vm, id) = structural_eq_vm();
+    let malformed = owned(&mut vm, b"\xff", 1);
+    let another = owned(&mut vm, b"\xff", 1);
+    let replacement = Value::from_small_string("\u{fffd}").unwrap();
+    let view = Value::from_ptr(vm.state.heap.alloc_byte_literal(b"\xff").unwrap().as_ptr());
+    let name = Value::from_small_string("entry").unwrap();
+    let table_id = Value::from_i64(i64::from(vm.state.module.get_function(id).unwrap().name.0));
+    for (left, right, want) in [
+        (malformed, another, false),
+        (malformed, replacement, false),
+        (view, replacement, true),
+        (name, table_id, true),
+    ] {
+        assert_eq!(structural_text_eq(&vm.state, left, right).unwrap(), None);
+        let result = vm.execute_function_with_args(id, &[left, right]).unwrap();
+        assert!(result.is_bool());
+        assert_eq!(result.as_bool(), want);
+    }
+}
+
+#[test]
+fn structural_equality_rechecks_both_read_grants_after_success() {
+    use crate::Reg;
+    for reverse in [false, true] {
+        for buffer in [false, true] {
+            let (mut vm, id) = structural_eq_vm();
+            let subject = owned(&mut vm, b"value", 10);
+            let peer = Value::from_small_string("value").unwrap();
+            let args = if reverse {
+                [peer, subject]
+            } else {
+                [subject, peer]
+            };
+            assert!(vm.execute_function_with_args(id, &args).unwrap().as_bool());
+            let storage = TextStorage::checked(&vm.state, subject).unwrap();
+            let caps = storage.object.header().capabilities;
+            if buffer {
+                assert!(
+                    super::super::ffi_extended::cbgr_user_invalidate(
+                        &mut vm.state,
+                        storage.data as i64
+                    )
+                    .is_some()
+                );
+            } else {
+                // SAFETY: this fixture owns the live descriptor until cleanup.
+                unsafe { (*storage.object.as_ptr()).capabilities = Capabilities::WRITE };
+            }
+            let error = vm.execute_function_with_args(id, &args).unwrap_err();
+            if buffer {
+                assert!(matches!(error, InterpreterError::CbgrViolation { .. }));
+            } else {
+                assert!(matches!(error, InterpreterError::CapabilityDenied { .. }));
+                // SAFETY: restore the same live descriptor's original rights.
+                unsafe { (*storage.object.as_ptr()).capabilities = caps };
+            }
+            assert_eq!(vm.state.get_reg(Reg(0)).to_bits(), args[0].to_bits());
+            assert_eq!(vm.state.get_reg(Reg(1)).to_bits(), args[1].to_bits());
+            storage.destroy(&mut vm.state).unwrap();
+        }
+    }
+}
+
 #[test]
 fn split_preserves_checked_bytes_and_allocates_only_the_exact_result() {
     let mut vm = vm();

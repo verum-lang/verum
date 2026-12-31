@@ -275,6 +275,34 @@ pub(super) fn display_value(state: &mut InterpreterState, value: Value) -> Inter
     super::string_helpers::alloc_string_value(state, &rendered)
 }
 
+/// Check each direct Text even when its peer needs a different renderer.
+/// A revoked read cannot fall through to an unchecked conversion.
+fn direct_pair(
+    state: &InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<(CheckedTextBytes, CheckedTextBytes)>> {
+    let a = CheckedTextBytes::direct(state, left)?;
+    let b = CheckedTextBytes::direct(state, right)?;
+    Ok(a.zip(b))
+}
+
+/// Structural equality normally renders both operands into owned host
+/// strings. Borrow canonical Text only for this comparison. Invalid UTF-8
+/// has an identity-based fallback here, unlike byte-exact Text.eq.
+pub(super) fn structural_text_eq(
+    state: &InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<bool>> {
+    let Some((a, b)) = direct_pair(state, left, right)? else {
+        return Ok(None);
+    };
+    let a = std::str::from_utf8(a.as_slice()).ok();
+    let b = std::str::from_utf8(b.as_slice()).ok();
+    Ok(a.zip(b).map(|(a, b)| a == b))
+}
+
 /// Concat normally formats arbitrary operands. Only direct Text values
 /// render as their UTF-8 bytes without any reference or display semantics.
 /// Keep the ordinary formatter for other carriers and invalid UTF-8.
@@ -283,12 +311,7 @@ pub(super) fn concat_direct(
     left: Value,
     right: Value,
 ) -> InterpreterResult<Maybe<Value>> {
-    // Check each direct Text even if its peer requires the ordinary formatter.
-    // That formatter alone cannot establish the backing's permission to read.
-    let (Some(a), Some(b)) = (
-        CheckedTextBytes::direct(state, left)?,
-        CheckedTextBytes::direct(state, right)?,
-    ) else {
+    let Some((a, b)) = direct_pair(state, left, right)? else {
         return Ok(None);
     };
     // Validate separately. Two malformed inputs can form valid UTF-8 together.
