@@ -301,7 +301,8 @@ fn text(
     }
     let storage = super::text_storage::TextStorage::checked(state, source)
         .map_err(preparation_error)?;
-    let (data, len) = (storage.data, storage.len);
+    let len = storage.readable_prefix(state).map_err(preparation_error)?;
+    let data = storage.data;
     // Capacity is a reservation, not Text's value. Like its declared Clone,
     // copy only the initialized bytes, without duplicating unused reservation.
     let capacity = len;

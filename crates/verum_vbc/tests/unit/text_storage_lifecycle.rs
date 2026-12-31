@@ -877,6 +877,68 @@ fn large_split_fields_survive_source_drop_and_remain_independently_owned() {
 }
 
 #[test]
+fn copying_a_split_field_for_return_checks_both_read_grants_before_publication() {
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeRef,
+        bytecode::encode_instruction, copy_plan::CopyFailure,
+    };
+
+    let mut module = VbcModule::new("copy_split_field".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("field"));
+    entry.id = FunctionId(0);
+    entry.register_count = 3;
+    entry.return_type = TypeRef::Concrete(TypeId::TEXT);
+    for op in [
+        I::GetE { dst: Reg(2), arr: Reg(0), idx: Reg(1) },
+        I::CloneTyped { dst: Reg(1), src: Reg(2), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::Ret { value: Reg(1) },
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+    let mut vm = Interpreter::new(module.into());
+    let source = owned(&mut vm, &b"abc\0defgh/".repeat(2048), 20480);
+    let list = split_checked(&mut vm.state, source, Value::from_small_string("/").unwrap()).unwrap();
+    TextStorage::checked(&vm.state, source).unwrap().destroy(&mut vm.state).unwrap();
+    let args = [list, Value::from_i64(256)];
+    let field = vm.state.list_elements(list).unwrap()[256];
+    let storage = TextStorage::checked(&vm.state, field).unwrap();
+    let copy = vm.execute_function_with_args(id, &args).unwrap();
+    assert_ne!(copy.to_bits(), field.to_bits());
+    assert_eq!(CheckedTextBytes::resolve(&vm.state, copy).unwrap().as_slice(), b"abc\0defgh");
+
+    // A caller-owned copy uses separate CBGR bytes. Revoking their read
+    // grant must not prevent Drop from retiring the independent owner.
+    let returned = TextStorage::checked(&vm.state, copy).unwrap();
+    let addr = returned.data as i64;
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(&mut vm.state, addr).is_some());
+    let before = vm.state.heap.stats().total_allocs;
+    let err = super::super::copy_typed::copy_declared(
+        &mut vm.state, copy, &TypeRef::Concrete(TypeId::TEXT),
+    ).unwrap_err();
+    assert!(err.to_string().contains(CopyFailure::InvalidStorage.message()));
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    returned.destroy(&mut vm.state).unwrap();
+
+    // The same wire site now sees a non-readable field. No destination
+    // write, new owner or backing may be issued before permission succeeds.
+    let rights = storage.object.header().capabilities;
+    // SAFETY: only the fixture changes this live field's rights.
+    unsafe { (*storage.object.as_ptr()).capabilities = Capabilities::WRITE };
+    let err = vm.execute_function_with_args(id, &args).unwrap_err();
+    assert!(err.to_string().contains(CopyFailure::InvalidStorage.message()));
+    assert_eq!(vm.state.get_reg(Reg(1)).to_bits(), args[1].to_bits());
+    assert_eq!(vm.state.get_reg(Reg(2)).to_bits(), field.to_bits());
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    assert!(vm.state.cbgr_bridge_extents.is_empty());
+    // SAFETY: the failed copy retained the original field in its list.
+    unsafe { (*storage.object.as_ptr()).capabilities = rights };
+    assert_eq!(CheckedTextBytes::resolve(&vm.state, field).unwrap().as_slice(), b"abc\0defgh");
+}
+
+#[test]
 fn large_split_partial_prefix_is_retired_on_error_and_unwind() {
     let mut vm = vm();
     let bytes = b"a\0b mixed";

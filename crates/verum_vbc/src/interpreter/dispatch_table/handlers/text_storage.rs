@@ -810,9 +810,16 @@ impl TextStorage {
     /// Allows concurrent read projections on the same buffer while enforcing
     /// producer receipts, generation/epoch checks, and `Capabilities::READ`.
     fn read_extent(&self, state: &InterpreterState) -> InterpreterResult<usize> {
+        self.validate_release(state)?;
+        self.readable_prefix(state)
+    }
+
+    /// Typed copying can read an initialized raw record without acquiring
+    /// permission to destroy it. Its descriptor and byte source must both
+    /// grant READ, just as for a checked Text operation.
+    pub(super) fn readable_prefix(&self, state: &InterpreterState) -> InterpreterResult<usize> {
         use super::byte_span::{check_bridge_access, require};
 
-        self.validate_release(state)?;
         let header = self.object.header();
         require(header.capabilities, Capabilities::READ)?;
         // An owned allocation still contains its terminator when len and
