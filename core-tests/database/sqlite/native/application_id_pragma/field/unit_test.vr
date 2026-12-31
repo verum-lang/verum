@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/application_id_pragma/field/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, application_id_pragma, field
+
+mount core.database.sqlite.native.application_id_pragma.field.{
+    header_offset, field_width, default_value,
+    from_pragma_value, to_pragma_value, to_bytes_be, from_bytes_be,
+    is_unset, ascii_magic_text, looks_printable_ascii,
+};
+
+@test
+fn test_application_id_pragma_header_bytes_and_ascii_magic() {
+    assert_eq(header_offset(), 68);
+    assert_eq(field_width(), 4);
+    assert_eq(default_value(), 0);
+    assert(is_unset(0));
+    assert(!is_unset(1));
+
+    // "SQLi" = 0x53514C69
+    let magic = 0x53514C69;
+    assert_eq(to_pragma_value(from_pragma_value(magic)), magic);
+    let bs = to_bytes_be(magic);
+    assert_eq(from_bytes_be(&bs), magic);
+    assert(looks_printable_ascii(magic));
+    assert_eq(ascii_magic_text(magic), "SQLi");
+    assert(!looks_printable_ascii(0));
+}

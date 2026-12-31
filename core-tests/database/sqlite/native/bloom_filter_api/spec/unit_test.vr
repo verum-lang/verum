@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/bloom_filter_api/spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bloom_filter_api, spec
+
+mount core.database.sqlite.native.bloom_filter_api.spec.{
+    default_bits_per_entry, new, with_hash_count, record_insert,
+    approximate_fpr, is_worthwhile, bits_per_entry,
+};
+
+@test
+fn test_bloom_filter_spec_sizing_and_fpr_approximation() {
+    assert_eq(default_bits_per_entry(), 8);
+    assert(!is_worthwhile(24_i64));
+    assert(is_worthwhile(25_i64));
+
+    let mut s = new(10_i64); // 80 bits, k=1
+    assert_eq(bits_per_entry(&s), 8.0);
+    assert_eq(approximate_fpr(&s), 0.0);
+
+    // Insert 40 items -> 40/80 = 0.5 for k=1; 0.25 for k=2
+    let mut i: Int = 0;
+    while i < 40 {
+        s = record_insert(s);
+        i = i + 1;
+    }
+    assert_eq(approximate_fpr(&s), 0.5);
+
+    let s2 = with_hash_count(s, 2);
+    assert_eq(approximate_fpr(&s2), 0.25);
+
+    // Zero-size filter returns 1.0 FPR and 0.0 bits_per_entry
+    let z = new(0_i64);
+    assert_eq(bits_per_entry(&z), 0.0);
+    assert_eq(approximate_fpr(&z), 1.0);
+}

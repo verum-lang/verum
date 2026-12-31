@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/aggregate_context_api/slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, aggregate_context_api, slot
+
+mount core.database.sqlite.native.aggregate_context_api.slot.{
+    AggregateContextOutcome, OkPtr, OkNullN0, OkNomem,
+    empty_slot, outcome_name, returned_non_null,
+    call, is_first_call, ever_oomed, release,
+};
+
+@test
+fn test_aggregate_context_slot_and_outcomes() {
+    assert_eq(outcome_name(&OkPtr), "ok_ptr");
+    assert_eq(outcome_name(&OkNullN0), "ok_null_n0");
+    assert_eq(outcome_name(&OkNomem), "ok_nomem");
+    assert(returned_non_null(&OkPtr));
+    assert(!returned_non_null(&OkNullN0));
+    assert(!returned_non_null(&OkNomem));
+
+    let s = empty_slot();
+    assert(is_first_call(&s));
+    assert(!ever_oomed(&s));
+
+    let _ = call(empty_slot(), 0, false);
+    let _ = call(empty_slot(), 32, false);
+    let _ = call(empty_slot(), 32, true);
+
+    let reset = release(s);
+    assert(is_first_call(&reset));
+    assert(!ever_oomed(&reset));
+}

@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/aggregate_window_fn_api/hook/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, aggregate_window_fn_api, hook
+
+mount core.database.sqlite.native.aggregate_window_fn_api.hook.{
+    WindowFnMethod, MStep, MFinal, MValue, MInverse,
+    method_name, required_for_aggregate, required_for_window,
+    empty_capabilities, aggregate_capable, window_capable,
+    WindowFnVerdict, VOk, VMissingValue, VMissingInverse, VMissingBoth, VNotAggregate,
+    classify, verdict_name, is_ok,
+    FrameAction, FaAddRow, FaRemoveRow, FaPeek, FaFinalize,
+    method_for_action, action_name,
+};
+
+@test
+fn test_aggregate_window_fn_hook_methods_verdicts_and_actions() {
+    assert_eq(method_name(&MStep), "xStep");
+    assert_eq(method_name(&MFinal), "xFinal");
+    assert_eq(method_name(&MValue), "xValue");
+    assert_eq(method_name(&MInverse), "xInverse");
+
+    assert(required_for_aggregate(&MStep));
+    assert(required_for_aggregate(&MFinal));
+    assert(!required_for_aggregate(&MValue));
+    assert(required_for_window(&MInverse));
+
+    let empty = empty_capabilities();
+    assert(!aggregate_capable(&empty));
+    assert(!window_capable(&empty));
+    assert_eq(verdict_name(&classify(&empty)), "not_aggregate");
+
+    assert(is_ok(&VOk));
+    assert(!is_ok(&VMissingValue));
+    assert_eq(verdict_name(&VMissingInverse), "missing_inverse");
+    assert_eq(verdict_name(&VMissingBoth), "missing_both");
+
+    assert_eq(action_name(&FaAddRow), "add_row");
+    assert_eq(action_name(&FaRemoveRow), "remove_row");
+    assert_eq(action_name(&FaPeek), "peek");
+    assert_eq(action_name(&FaFinalize), "finalize");
+    assert_eq(method_name(&method_for_action(&FaAddRow)), "xStep");
+    assert_eq(method_name(&method_for_action(&FaRemoveRow)), "xInverse");
+    assert_eq(method_name(&method_for_action(&FaPeek)), "xValue");
+    assert_eq(method_name(&method_for_action(&FaFinalize)), "xFinal");
+}

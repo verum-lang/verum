@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/sync_flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, sync_flags
+
+mount core.database.sqlite.native.sync_flags.{
+    SQLITE_SYNC_NORMAL, SQLITE_SYNC_FULL, SQLITE_SYNC_DATAONLY,
+    FsyncMode, SmNormal, SmFull,
+    mode_numeric, mode_name, is_full, new_flags, flags_numeric, from_numeric,
+};
+
+@test
+fn test_sqlite_sync_flags_bitmask_roundtrip() {
+    assert_eq(SQLITE_SYNC_NORMAL, 2);
+    assert_eq(SQLITE_SYNC_FULL, 3);
+    assert_eq(SQLITE_SYNC_DATAONLY, 16);
+
+    assert_eq(mode_numeric(&SmNormal), 2);
+    assert_eq(mode_numeric(&SmFull), 3);
+    assert_eq(mode_name(&SmNormal), "NORMAL");
+    assert_eq(mode_name(&SmFull), "FULL");
+    assert(!is_full(&SmNormal));
+    assert(is_full(&SmFull));
+
+    let f_norm = new_flags(SmNormal, false);
+    let f_full_do = new_flags(SmFull, true);
+    assert_eq(flags_numeric(&f_norm), 2);
+    assert_eq(flags_numeric(&f_full_do), 19);
+
+    let rt = from_numeric(19);
+    assert_eq(flags_numeric(&rt), 19);
+    let rt2 = from_numeric(2);
+    assert_eq(flags_numeric(&rt2), 2);
+}

@@ -1,0 +1,40 @@
+// =============================================================================
+// database/sqlite/native/auto_vacuum_pragma/mode/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, auto_vacuum_pragma, mode
+
+mount core.database.sqlite.native.auto_vacuum_pragma.mode.{
+    AutoVacuumPragma, AvNone, AvFull, AvIncremental,
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    maintains_pointer_map, reclaims_at_commit, supports_incremental_pragma,
+    try_apply, outcome_name, was_applied,
+};
+
+@test
+fn test_auto_vacuum_pragma_modes_and_empty_db_rule() {
+    assert_eq(to_pragma_value(&default_mode()), 0);
+    assert_eq(mode_name(&AvNone), "none");
+    assert_eq(mode_name(&AvFull), "full");
+    assert_eq(mode_name(&AvIncremental), "incremental");
+
+    assert_eq(to_pragma_value(&from_pragma_value(-1)), 0);
+    assert_eq(to_pragma_value(&from_pragma_value(1)), 1);
+    assert_eq(to_pragma_value(&from_pragma_value(2)), 2);
+
+    assert(!maintains_pointer_map(&AvNone));
+    assert(maintains_pointer_map(&AvFull));
+    assert(maintains_pointer_map(&AvIncremental));
+    assert(reclaims_at_commit(&AvFull));
+    assert(!reclaims_at_commit(&AvIncremental));
+    assert(supports_incremental_pragma(&AvIncremental));
+
+    let ok = try_apply(false);
+    let ign = try_apply(true);
+    assert(was_applied(&ok));
+    assert_eq(outcome_name(&ok), "applied");
+    assert(!was_applied(&ign));
+    assert_eq(outcome_name(&ign), "ignored_not_empty");
+}

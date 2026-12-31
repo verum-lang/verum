@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/bind_parameter_name_api/reverse/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_parameter_name_api, reverse
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.bind_parameter_name_api.reverse.{
+    BindNameSlot, BindNameOutcome, OkName, OkNullAnonymous, OkNullOutOfRange,
+    outcome_name_label, returned_text, name_text, name_for,
+    classify_sigil, sigil_label, well_known_sigil_count,
+};
+
+@test
+fn test_bind_parameter_name_reverse_outcomes_and_sigils() {
+    assert_eq(well_known_sigil_count(), 5);
+
+    let named = OkName(":user".clone());
+    assert_eq(outcome_name_label(&named), "name");
+    assert(returned_text(&named));
+    assert_eq(name_text(&named), ":user");
+
+    assert_eq(outcome_name_label(&OkNullAnonymous), "anonymous");
+    assert(!returned_text(&OkNullAnonymous));
+    assert_eq(name_text(&OkNullAnonymous), "");
+    assert_eq(outcome_name_label(&OkNullOutOfRange), "out_of_range");
+
+    let empty: List<BindNameSlot> = List.new();
+    assert_eq(outcome_name_label(&name_for(0, &empty)), "out_of_range");
+    assert_eq(outcome_name_label(&name_for(1, &empty)), "out_of_range");
+
+    assert_eq(sigil_label(&classify_sigil("".clone())), "none");
+    assert_eq(sigil_label(&classify_sigil(":a".clone())), "colon");
+    assert_eq(sigil_label(&classify_sigil("@b".clone())), "at");
+    assert_eq(sigil_label(&classify_sigil("$c".clone())), "dollar");
+    assert_eq(sigil_label(&classify_sigil("?1".clone())), "unknown");
+}

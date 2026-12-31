@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/backup_attach_api/init_spec/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, backup_attach_api, init_spec
+
+mount core.database.sqlite.native.backup_attach_api.init_spec.{
+    new, with_source_schema, with_dest_schema, same_handle,
+    defaults_to_main, verdict_name, is_ok, classify,
+};
+
+@test
+fn test_backup_init_spec_validation_verdicts() {
+    let main_name = "main".clone();
+    let aux_name = "aux".clone();
+    assert(defaults_to_main(&main_name));
+    assert(!defaults_to_main(&aux_name));
+
+    let same = new(10_i64, 10_i64);
+    assert(same_handle(&same));
+    assert_eq(verdict_name(&classify(&same, true, true, false)), "same_handle");
+
+    let mut diff = new(10_i64, 20_i64);
+    diff = with_source_schema(diff, "main".clone());
+    diff = with_dest_schema(diff, "backup".clone());
+    assert(!same_handle(&diff));
+
+    assert_eq(verdict_name(&classify(&diff, false, true, false)), "source_not_open");
+    assert_eq(verdict_name(&classify(&diff, true, false, false)), "dest_readonly");
+    assert_eq(verdict_name(&classify(&diff, true, true, true)), "autovacuum_in_progress");
+
+    let ok = classify(&diff, true, true, false);
+    assert(is_ok(&ok));
+    assert_eq(verdict_name(&ok), "ok");
+}

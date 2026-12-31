@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/autoincrement_register_api/register_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, autoincrement_register_api, register_
+
+mount core.database.sqlite.native.autoincrement_register_api.register_.{
+    rowid_max, new, size, find, observe,
+    AllocOutcome, AoRowid, AoFull, outcome_name, allocate, is_at_max,
+};
+
+@test
+fn test_autoincrement_register_monotonic_allocation_and_max_guard() {
+    assert_eq(outcome_name(&AoFull), "full");
+
+    let mut reg = new();
+    assert_eq(size(&reg), 0);
+    let k_users = "users".clone();
+    assert(find(&reg, &k_users) is None);
+
+    let (reg1, o1) = allocate(reg, "users".clone());
+    assert_eq(outcome_name(&o1), "rowid");
+    assert_eq(find(&reg1, &k_users), Some(1_i64));
+    assert_eq(size(&reg1), 1);
+
+    // Observe higher manual rowid, then verify lower rowid never decreases seq
+    let mut reg2 = observe(reg1, "users".clone(), 10_i64);
+    reg2 = observe(reg2, "users".clone(), 5_i64);
+    assert_eq(find(&reg2, &k_users), Some(10_i64));
+
+    let (reg3, o2) = allocate(reg2, "users".clone());
+    match o2 {
+        AoRowid(id) => assert_eq(id, 11_i64),
+        AoFull => panic("expected rowid 11"),
+    }
+    assert(!is_at_max(&reg3, &k_users));
+
+    let reg4 = observe(reg3, "capped".clone(), rowid_max());
+    let k_cap = "capped".clone();
+    assert(is_at_max(&reg4, &k_cap));
+}

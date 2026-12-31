@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/between_op_api/rewrite/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, between_op_api, rewrite
+
+mount core.database.sqlite.native.between_op_api.rewrite.{
+    BetweenForm, FBetween, FNotBetween, form_name, rewrite_for, rewrite_name,
+    BetweenValue, VNull, VInt, evaluate, bool_name, is_true, is_degenerate_range,
+};
+
+@test
+fn test_between_op_rewrite_and_tri_valued_evaluation() {
+    assert_eq(form_name(&FBetween), "between");
+    assert_eq(form_name(&FNotBetween), "not_between");
+    assert_eq(rewrite_name(&rewrite_for(&FBetween)), "and_pair");
+    assert_eq(rewrite_name(&rewrite_for(&FNotBetween)), "or_pair");
+
+    let v5 = VInt(5_i64);
+    let v1 = VInt(1_i64);
+    let v10 = VInt(10_i64);
+    let v20 = VInt(20_i64);
+
+    assert(is_true(&evaluate(&FBetween, &v5, &v1, &v10)));
+    assert_eq(bool_name(&evaluate(&FBetween, &v20, &v1, &v10)), "false");
+    assert(is_true(&evaluate(&FNotBetween, &v20, &v1, &v10)));
+    assert_eq(bool_name(&evaluate(&FNotBetween, &v5, &v1, &v10)), "false");
+
+    assert_eq(bool_name(&evaluate(&FBetween, &VNull, &v1, &v10)), "null");
+    assert_eq(bool_name(&evaluate(&FBetween, &v5, &VNull, &v10)), "null");
+    assert_eq(bool_name(&evaluate(&FNotBetween, &v5, &v1, &VNull)), "null");
+
+    assert(is_degenerate_range(&v10, &v1));
+    assert(!is_degenerate_range(&v1, &v10));
+    assert(!is_degenerate_range(&VNull, &v1));
+}

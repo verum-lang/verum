@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/lock_modes/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, lock_modes
+
+mount core.database.sqlite.native.lock_modes.{
+    SQLITE_LOCK_NONE, SQLITE_LOCK_SHARED, SQLITE_LOCK_RESERVED,
+    SQLITE_LOCK_PENDING, SQLITE_LOCK_EXCLUSIVE,
+    LockMode, LmNone, LmShared, LmReserved, LmPending, LmExclusive,
+    mode_numeric, mode_name, from_numeric, is_valid_transition, is_write_lock,
+};
+
+@test
+fn test_sqlite_lock_modes_transitions_and_write_classification() {
+    assert_eq(SQLITE_LOCK_NONE, 0);
+    assert_eq(SQLITE_LOCK_SHARED, 1);
+    assert_eq(SQLITE_LOCK_RESERVED, 2);
+    assert_eq(SQLITE_LOCK_PENDING, 3);
+    assert_eq(SQLITE_LOCK_EXCLUSIVE, 4);
+
+    assert_eq(mode_name(&LmNone), "NONE");
+    assert_eq(mode_name(&LmShared), "SHARED");
+    assert_eq(mode_name(&LmReserved), "RESERVED");
+    assert_eq(mode_name(&LmPending), "PENDING");
+    assert_eq(mode_name(&LmExclusive), "EXCLUSIVE");
+
+    assert_eq(mode_numeric(&from_numeric(3)), 3);
+    assert_eq(mode_numeric(&from_numeric(99)), 0);
+
+    assert(is_valid_transition(&LmNone, &LmShared));
+    assert(is_valid_transition(&LmShared, &LmReserved));
+    assert(is_valid_transition(&LmExclusive, &LmNone));
+    assert(!is_valid_transition(&LmNone, &LmExclusive));
+    assert(!is_valid_transition(&LmExclusive, &LmShared));
+
+    assert(!is_write_lock(&LmNone));
+    assert(!is_write_lock(&LmShared));
+    assert(is_write_lock(&LmReserved));
+    assert(is_write_lock(&LmPending));
+    assert(is_write_lock(&LmExclusive));
+}

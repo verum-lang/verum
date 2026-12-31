@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/bind_parameter_index_api/lookup/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_parameter_index_api, lookup
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.bind_parameter_index_api.lookup.{
+    BindIndexSlot, empty_slot,
+    BindIndexOutcome, OkFound, OkNotFound, OkAnonymous,
+    outcome_int, outcome_name, was_found, find_by_name,
+    check_name_token, name_check_label,
+};
+
+@test
+fn test_bind_parameter_index_lookup_and_token_validation() {
+    let found = OkFound(3);
+    assert_eq(outcome_int(&found), 3);
+    assert_eq(outcome_name(&found), "found");
+    assert(was_found(&found));
+
+    assert_eq(outcome_int(&OkNotFound), 0);
+    assert_eq(outcome_name(&OkNotFound), "not_found");
+    assert(!was_found(&OkNotFound));
+    assert_eq(outcome_int(&OkAnonymous), 0);
+    assert_eq(outcome_name(&OkAnonymous), "anonymous");
+
+    let mut slots: List<BindIndexSlot> = List.new();
+    slots.push(empty_slot());
+    assert_eq(outcome_name(&find_by_name("".clone(), &slots)), "anonymous");
+    assert_eq(outcome_name(&find_by_name(":missing".clone(), &slots)), "not_found");
+
+    assert_eq(name_check_label(&check_name_token(":id".clone())), "ok");
+    assert_eq(name_check_label(&check_name_token("@ts".clone())), "ok");
+    assert_eq(name_check_label(&check_name_token("$v".clone())), "ok");
+    assert_eq(name_check_label(&check_name_token(":".clone())), "empty_body");
+    assert_eq(name_check_label(&check_name_token("id".clone())), "missing_sigil");
+    assert_eq(name_check_label(&check_name_token("".clone())), "missing_sigil");
+}

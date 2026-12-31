@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/bind_parameter_count_api/count/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_parameter_count_api, count
+
+mount core.database.sqlite.native.bind_parameter_count_api.count.{
+    BindParamCountKind, PkAnonymous, PkNumbered, PkNamedColon, PkNamedAt, PkNamedDollar,
+    kind_name, well_known_kind_count, classify_first_byte, highest_index,
+    check_index, check_name, is_ok, range_code,
+};
+
+@test
+fn test_bind_parameter_count_sigils_and_range_checks() {
+    assert_eq(well_known_kind_count(), 5);
+    assert_eq(range_code(), 25);
+
+    assert_eq(kind_name(&PkAnonymous), "anonymous");
+    assert_eq(kind_name(&PkNumbered), "numbered");
+    assert_eq(kind_name(&PkNamedColon), "colon");
+    assert_eq(kind_name(&PkNamedAt), "at");
+    assert_eq(kind_name(&PkNamedDollar), "dollar");
+
+    assert_eq(kind_name(&classify_first_byte(0x3F)), "anonymous");
+    assert_eq(kind_name(&classify_first_byte(0x3A)), "colon");
+    assert_eq(kind_name(&classify_first_byte(0x40)), "at");
+    assert_eq(kind_name(&classify_first_byte(0x24)), "dollar");
+
+    assert_eq(highest_index(3, 5), 5);
+    assert_eq(highest_index(7, 2), 7);
+
+    assert(is_ok(&check_index(1, 3)));
+    assert(is_ok(&check_index(3, 3)));
+    assert(!is_ok(&check_index(0, 3)));
+    assert_eq(check_name(&check_index(4, 3)), "out_of_range");
+}

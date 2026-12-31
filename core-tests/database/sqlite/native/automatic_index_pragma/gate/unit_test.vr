@@ -1,0 +1,35 @@
+// =============================================================================
+// database/sqlite/native/automatic_index_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, automatic_index_pragma, gate
+
+mount core.database.sqlite.native.automatic_index_pragma.gate.{
+    AutomaticIndexMode, AiOn, AiOff,
+    default_mode, from_pragma_value, to_pragma_value, mode_name,
+    allows_auto_index, decide, decision_name, would_warn,
+};
+
+@test
+fn test_automatic_index_pragma_gate_decisions() {
+    assert_eq(to_pragma_value(&default_mode()), 1);
+    assert_eq(mode_name(&AiOn), "on");
+    assert_eq(mode_name(&AiOff), "off");
+    assert(allows_auto_index(&from_pragma_value(1)));
+    assert(!allows_auto_index(&from_pragma_value(0)));
+
+    let d_ex = decide(&AiOn, true, true);
+    let d_auto = decide(&AiOn, false, true);
+    let d_unsel = decide(&AiOn, false, false);
+    let d_off = decide(&AiOff, false, true);
+
+    assert_eq(decision_name(&d_ex), "use_existing");
+    assert(!would_warn(&d_ex));
+    assert_eq(decision_name(&d_auto), "build_auto");
+    assert(would_warn(&d_auto));
+    assert_eq(decision_name(&d_unsel), "linear_scan");
+    assert(!would_warn(&d_unsel));
+    assert_eq(decision_name(&d_off), "linear_scan");
+}

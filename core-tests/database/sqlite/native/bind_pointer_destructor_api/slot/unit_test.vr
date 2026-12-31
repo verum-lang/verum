@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/bind_pointer_destructor_api/slot/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_pointer_destructor_api, slot
+
+mount core.database.sqlite.native.bind_pointer_destructor_api.slot.{
+    Destructor, DStatic, DTransient, DCallback, destructor_name,
+    empty_slot, bind, reset_effect, reset_effect_name, fires_callback,
+    after_reset, match_tag, match_name,
+};
+
+@test
+fn test_bind_pointer_destructor_slot_reset_and_tag_matching() {
+    assert_eq(destructor_name(&DStatic), "static");
+    assert_eq(destructor_name(&DTransient), "transient");
+    assert_eq(destructor_name(&DCallback), "callback");
+
+    let empty = empty_slot();
+    assert_eq(reset_effect_name(&reset_effect(&empty)), "noop");
+    assert_eq(match_name(&match_tag(&empty, "carray".clone())), "empty");
+
+    let s_stat = bind(empty_slot(), "carray".clone(), DStatic);
+    assert_eq(reset_effect_name(&reset_effect(&s_stat)), "noop");
+    assert(!fires_callback(&reset_effect(&s_stat)));
+    assert_eq(match_name(&match_tag(&s_stat, "carray".clone())), "exact");
+    assert_eq(match_name(&match_tag(&s_stat, "other".clone())), "different");
+
+    let s_tr = bind(empty_slot(), "buf".clone(), DTransient);
+    assert_eq(reset_effect_name(&reset_effect(&s_tr)), "engine_frees_copy");
+
+    let s_cb = bind(empty_slot(), "ctx".clone(), DCallback);
+    let eff = reset_effect(&s_cb);
+    assert_eq(reset_effect_name(&eff), "fire_callback");
+    assert(fires_callback(&eff));
+
+    let cleared = after_reset(&s_cb);
+    assert_eq(match_name(&match_tag(&cleared, "ctx".clone())), "empty");
+}

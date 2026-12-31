@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/iocap_flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, iocap_flags
+
+mount core.database.sqlite.native.iocap_flags.{
+    SQLITE_IOCAP_ATOMIC, SQLITE_IOCAP_ATOMIC4K, SQLITE_IOCAP_SAFE_APPEND,
+    SQLITE_IOCAP_POWERSAFE_OVERWRITE, SQLITE_IOCAP_IMMUTABLE, SQLITE_IOCAP_BATCH_ATOMIC,
+    new_flags, empty_flags, has, supports_atomic_writes,
+    atomic_at_size, permits_safe_append, file_is_immutable,
+};
+
+@test
+fn test_sqlite_iocap_flags_atomic_sizes_and_predicates() {
+    let empty = empty_flags();
+    assert(!supports_atomic_writes(&empty));
+    assert(!permits_safe_append(&empty));
+    assert(!file_is_immutable(&empty));
+    assert(!atomic_at_size(&empty, 4096));
+
+    let f = new_flags(SQLITE_IOCAP_ATOMIC4K | SQLITE_IOCAP_SAFE_APPEND | SQLITE_IOCAP_POWERSAFE_OVERWRITE);
+    assert(supports_atomic_writes(&f));
+    assert(atomic_at_size(&f, 4096));
+    assert(!atomic_at_size(&f, 8192));
+    assert(!atomic_at_size(&f, 1234));
+    assert(permits_safe_append(&f));
+    assert(has(&f, SQLITE_IOCAP_POWERSAFE_OVERWRITE));
+    assert(!file_is_immutable(&f));
+
+    let imm = new_flags(SQLITE_IOCAP_ATOMIC | SQLITE_IOCAP_IMMUTABLE | SQLITE_IOCAP_BATCH_ATOMIC);
+    assert(supports_atomic_writes(&imm));
+    assert(file_is_immutable(&imm));
+    assert(has(&imm, SQLITE_IOCAP_BATCH_ATOMIC));
+}

@@ -1,0 +1,27 @@
+// =============================================================================
+// database/sqlite/native/bind_clear_api/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, bind_clear_api, engine
+
+mount core.database.sqlite.native.bind_clear_api.engine.{
+    fresh_slot, new_engine,
+};
+
+@test
+fn test_bind_clear_engine_mark_and_clear_bindings() {
+    let _ = fresh_slot(0);
+    let mut eng = new_engine(3);
+    assert_eq(eng.bound_count(), 0);
+
+    assert(!eng.mark_bound(0, 16_i64));
+    assert(!eng.mark_bound(4, 16_i64));
+    assert(eng.mark_bound(1, 32_i64));
+    assert(eng.mark_bound(3, 64_i64));
+    assert_eq(eng.bound_count(), 2);
+
+    assert_eq(eng.sqlite3_clear_bindings(), 0);
+    assert_eq(eng.bound_count(), 0);
+}
