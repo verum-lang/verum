@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/journal_size_limit_api/limit/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, journal_size_limit_api, limit
+
+mount core.database.sqlite.native.journal_size_limit_api.limit.{
+    mode_name, from_pragma_value, to_pragma_value, truncates_after_commit,
+    has_cap, allows, post_commit_action, action_name, default_value,
+};
+
+@test
+fn test_journal_size_limit_modes_and_post_commit_actions() {
+    assert_eq(default_value(), -1_i64);
+
+    let unl = from_pragma_value(-5_i64);
+    assert_eq(mode_name(&unl), "unlimited");
+    assert_eq(to_pragma_value(&unl), -1_i64);
+    assert(!truncates_after_commit(&unl));
+    assert(!has_cap(&unl));
+    assert(allows(&unl, 999_999_i64));
+    assert_eq(action_name(&post_commit_action(&unl, 999_999_i64)), "keep");
+
+    let tr = from_pragma_value(0_i64);
+    assert_eq(mode_name(&tr), "truncate");
+    assert_eq(to_pragma_value(&tr), 0_i64);
+    assert(truncates_after_commit(&tr));
+    assert(allows(&tr, 0_i64));
+    assert(!allows(&tr, 1_i64));
+    assert_eq(action_name(&post_commit_action(&tr, 512_i64)), "truncate");
+
+    let cap = from_pragma_value(65536_i64);
+    assert_eq(mode_name(&cap), "cap");
+    assert_eq(to_pragma_value(&cap), 65536_i64);
+    assert(has_cap(&cap));
+    assert(allows(&cap, 65536_i64));
+    assert(!allows(&cap, 65537_i64));
+    assert_eq(action_name(&post_commit_action(&cap, 65536_i64)), "keep");
+    assert_eq(action_name(&post_commit_action(&cap, 70000_i64)), "shrink");
+}

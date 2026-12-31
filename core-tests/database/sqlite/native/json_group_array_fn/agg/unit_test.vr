@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/json_group_array_fn/agg/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_group_array_fn, agg
+
+mount core.database.sqlite.native.json_group_array_fn.agg.{
+    Element, EJsonBlobError, from_int, from_text, from_null,
+    empty_state, step, finalize, result_name, is_error, element_count,
+    result_subtype_byte, empty_finalize_yields_empty_array,
+    supports_window_aggregate,
+};
+
+@test
+fn test_json_group_array_accumulator_and_blob_rejection() {
+    assert_eq(result_subtype_byte(), 0x4A);
+    assert(empty_finalize_yields_empty_array());
+    assert(supports_window_aggregate());
+
+    let s0 = empty_state();
+    let r_empty = finalize(&s0);
+    assert_eq(result_name(&r_empty), "json_array");
+    assert(!is_error(&r_empty));
+    assert_eq(element_count(&r_empty), 0);
+
+    let e_int = from_int(42_i64);
+    let e_txt = from_text("hi".clone());
+    let e_nul = from_null();
+    let s1 = step(s0, &e_int);
+    let s2 = step(s1, &e_txt);
+    let s3 = step(s2, &e_nul);
+    let r3 = finalize(&s3);
+    assert(!is_error(&r3));
+    assert_eq(element_count(&r3), 3);
+
+    // Sticky BLOB error overrides prior valid elements.
+    let s_err = step(s3, &EJsonBlobError);
+    let r_err = finalize(&s_err);
+    assert_eq(result_name(&r_err), "json_error");
+    assert(is_error(&r_err));
+    assert_eq(element_count(&r_err), 0);
+}

@@ -1,0 +1,48 @@
+// =============================================================================
+// database/sqlite/native/glob_pattern_api/pattern/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, glob_pattern_api, pattern
+
+mount core.database.sqlite.native.glob_pattern_api.pattern.{
+    GlobToken, TLiteral, TAny, TOne, TClassOpen, TClassClose, TClassNot,
+    token_kind_name, GlobOperator, OpLike, OpGlob, is_case_sensitive,
+    wildcard_one, wildcard_any, supports_char_class, classify_reduction,
+    verdict_name, allows_index_range,
+};
+
+@test
+fn test_glob_and_like_tokens_wildcards_and_reduction() {
+    assert_eq(token_kind_name(&TLiteral(0x61)), "literal");
+    assert_eq(token_kind_name(&TAny), "any");
+    assert_eq(token_kind_name(&TOne), "one");
+    assert_eq(token_kind_name(&TClassOpen), "class_open");
+    assert_eq(token_kind_name(&TClassClose), "class_close");
+    assert_eq(token_kind_name(&TClassNot), "class_not");
+
+    assert(!is_case_sensitive(&OpLike));
+    assert(is_case_sensitive(&OpGlob));
+    assert_eq(wildcard_one(&OpLike), 0x5F);
+    assert_eq(wildcard_any(&OpLike), 0x25);
+    assert_eq(wildcard_one(&OpGlob), 0x3F);
+    assert_eq(wildcard_any(&OpGlob), 0x2A);
+    assert(!supports_char_class(&OpLike));
+    assert(supports_char_class(&OpGlob));
+
+    let v_exact = classify_reduction("hello".clone(), &OpGlob);
+    assert_eq(verdict_name(&v_exact), "exact_literal");
+    assert(allows_index_range(&v_exact));
+
+    let v_pref = classify_reduction("hello*".clone(), &OpGlob);
+    assert_eq(verdict_name(&v_pref), "prefix_match");
+    assert(allows_index_range(&v_pref));
+
+    let v_full = classify_reduction("*hello".clone(), &OpGlob);
+    assert_eq(verdict_name(&v_full), "full_scan");
+    assert(!allows_index_range(&v_full));
+
+    let v_like_pref = classify_reduction("abc%".clone(), &OpLike);
+    assert_eq(verdict_name(&v_like_pref), "prefix_match");
+}

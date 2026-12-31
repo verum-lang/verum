@@ -1,0 +1,55 @@
+// =============================================================================
+// database/sqlite/native/json_group_object_fn/agg/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, json_group_object_fn, agg
+
+mount core.database.sqlite.native.json_group_object_fn.agg.{
+    Key, KText, KNullErr, JsonObjAggValue, VNull, VInt, VText, VBlobErr,
+    check_step, check_name, is_ok, empty_state, step, finalize,
+    result_subtype_byte, empty_finalize_yields_empty_object,
+    pair_count, is_error, result_name,
+};
+
+@test
+fn test_json_group_object_accumulator_and_error_guards() {
+    assert_eq(result_subtype_byte(), 0x4A);
+    assert(empty_finalize_yields_empty_object());
+
+    let k1 = KText("a".clone());
+    let k2 = KText("b".clone());
+    let v1 = VInt(1_i64);
+    let v2 = VText("two".clone());
+
+    let ok_ck = check_step(&k1, &v1);
+    assert_eq(check_name(&ok_ck), "ok");
+    assert(is_ok(&ok_ck));
+    let null_k_ck = check_step(&KNullErr, &v1);
+    assert_eq(check_name(&null_k_ck), "err_null_key");
+    assert(!is_ok(&null_k_ck));
+    let blob_v_ck = check_step(&k1, &VBlobErr);
+    assert_eq(check_name(&blob_v_ck), "err_blob_value");
+    assert(!is_ok(&blob_v_ck));
+
+    let s0 = empty_state();
+    assert_eq(pair_count(&finalize(&s0)), 0);
+
+    let s1 = step(s0, &k1, &v1);
+    let s2 = step(s1, &k2, &v2);
+    let s3 = step(s2, &k1, &VNull);
+    let r_ok = finalize(&s3);
+    assert_eq(result_name(&r_ok), "json_object");
+    assert(!is_error(&r_ok));
+    assert_eq(pair_count(&r_ok), 3);
+
+    let s_nk = step(empty_state(), &KNullErr, &v1);
+    let r_nk = finalize(&s_nk);
+    assert_eq(result_name(&r_nk), "json_error");
+    assert(is_error(&r_nk));
+    assert_eq(pair_count(&r_nk), 0);
+
+    let s_bv = step(s3, &k2, &VBlobErr);
+    assert(is_error(&finalize(&s_bv)));
+}

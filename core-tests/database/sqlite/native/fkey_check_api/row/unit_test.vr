@@ -1,0 +1,29 @@
+// =============================================================================
+// database/sqlite/native/fkey_check_api/row/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fkey_check_api, row
+
+mount core.database.sqlite.native.fkey_check_api.row.{
+    new, without_rowid, is_null_rowid, is_self_referential, column_count, eq,
+};
+
+@test
+fn test_fkey_check_rows_and_equality() {
+    assert_eq(column_count(), 4);
+
+    let r1 = new("orders".clone(), 42_i64, "users".clone(), 0);
+    let r1_dup = new("orders".clone(), 42_i64, "users".clone(), 0);
+    let r2 = new("orders".clone(), 43_i64, "users".clone(), 0);
+    assert(!is_null_rowid(&r1));
+    assert(!is_self_referential(&r1));
+    assert(eq(&r1, &r1_dup));
+    assert(!eq(&r1, &r2));
+
+    let self_ref = without_rowid("nodes".clone(), "nodes".clone(), 1);
+    assert(is_null_rowid(&self_ref));
+    assert(is_self_referential(&self_ref));
+    assert(!eq(&r1, &self_ref));
+}

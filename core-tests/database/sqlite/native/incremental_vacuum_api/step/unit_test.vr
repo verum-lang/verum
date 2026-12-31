@@ -1,0 +1,44 @@
+// =============================================================================
+// database/sqlite/native/incremental_vacuum_api/step/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, incremental_vacuum_api, step
+
+mount core.database.sqlite.native.incremental_vacuum_api.step.{
+    from_arg, target_page_count,
+    IncrementalVacuumOutcome, OkReclaimed, ErrModeNotIncremental,
+    ErrInTransaction, ErrCorrupt, outcome_name, is_ok, pages_reclaimed,
+    pre_check,
+};
+
+@test
+fn test_incremental_vacuum_targets_precheck_and_outcomes() {
+    let req_all = from_arg(0_i64);
+    let req_neg = from_arg(-3_i64);
+    let req_cap = from_arg(4_i64);
+    let req_big = from_arg(20_i64);
+
+    assert_eq(target_page_count(&req_all, 10_i64), 10_i64);
+    assert_eq(target_page_count(&req_neg, 10_i64), 10_i64);
+    assert_eq(target_page_count(&req_cap, 10_i64), 4_i64);
+    assert_eq(target_page_count(&req_big, 10_i64), 10_i64);
+
+    let ok = OkReclaimed(6_i64);
+    assert_eq(outcome_name(&ok), "ok_reclaimed");
+    assert(is_ok(&ok));
+    assert_eq(pages_reclaimed(&ok), 6_i64);
+
+    assert_eq(outcome_name(&ErrCorrupt), "err_corrupt");
+    assert(!is_ok(&ErrCorrupt));
+    assert_eq(pages_reclaimed(&ErrCorrupt), 0_i64);
+
+    let p_not_inc = pre_check(false, false);
+    assert_eq(outcome_name(&p_not_inc), "err_mode_not_incremental");
+    let p_txn = pre_check(true, true);
+    assert_eq(outcome_name(&p_txn), "err_in_transaction");
+    let p_ok = pre_check(true, false);
+    assert(is_ok(&p_ok));
+    assert_eq(pages_reclaimed(&p_ok), 0_i64);
+}

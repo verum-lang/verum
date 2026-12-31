@@ -1,0 +1,41 @@
+// =============================================================================
+// database/sqlite/native/insert_on_conflict_api/verb/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, insert_on_conflict_api, verb
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.insert_on_conflict_api.verb.{
+    OrVerb, OvAbort, OvFail, OvIgnore, OvReplace, OvRollback,
+    verb_code, verb_name, default_verb, from_keyword, skips_offending_row,
+    deletes_conflicting_row, aborts_txn, keeps_partial_changes,
+    strictness_rank,
+};
+
+@test
+fn test_insert_on_conflict_verbs_keywords_and_semantics() {
+    assert_eq(verb_name(&default_verb()), "ABORT");
+    assert_eq(verb_code(&OvRollback), 1);
+    assert_eq(verb_code(&OvAbort), 2);
+    assert_eq(verb_code(&OvFail), 3);
+    assert_eq(verb_code(&OvIgnore), 4);
+    assert_eq(verb_code(&OvReplace), 5);
+    assert_eq(strictness_rank(&OvReplace), 5);
+
+    assert(aborts_txn(&OvRollback));
+    assert(!aborts_txn(&OvAbort));
+    assert(keeps_partial_changes(&OvFail));
+    assert(!keeps_partial_changes(&OvAbort));
+    assert(skips_offending_row(&OvIgnore));
+    assert(deletes_conflicting_row(&OvReplace));
+
+    let k_ign = "IGNORE".clone();
+    match from_keyword(&k_ign) {
+        Maybe.Some(v) => assert_eq(verb_name(&v), "IGNORE"),
+        Maybe.None => assert(false),
+    }
+    let k_bad = "UPSERT".clone();
+    assert(from_keyword(&k_bad) is Maybe.None);
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/hash_api/table/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, hash_api, table
+
+mount core.base.maybe.{Maybe};
+mount core.database.sqlite.native.hash_api.table.{new_table};
+
+@test
+fn test_sqlite_hash_table_case_insensitive_crud_and_counters() {
+    let mut t = new_table();
+    assert_eq(t.count(), 0);
+    assert_eq(t.insertions(), 0_i64);
+    assert_eq(t.removals(), 0_i64);
+
+    assert_eq(t.insert("Users".clone(), 10_i64), 0_i64);
+    assert_eq(t.count(), 1);
+    assert_eq(t.insertions(), 1_i64);
+
+    // Case-insensitive lookup and overwrite.
+    let k_lower = "users".clone();
+    assert_eq(t.find_value(&k_lower), Maybe.Some(10_i64));
+    assert_eq(t.insert("USERS".clone(), 20_i64), 10_i64);
+    assert_eq(t.count(), 1);
+    assert_eq(t.insertions(), 1_i64);
+    assert_eq(t.find_value(&k_lower), Maybe.Some(20_i64));
+
+    // Remove existing vs absent key.
+    assert_eq(t.remove(&k_lower), Maybe.Some(20_i64));
+    assert_eq(t.count(), 0);
+    assert_eq(t.removals(), 1_i64);
+    assert_eq(t.remove(&k_lower), Maybe.None);
+    assert_eq(t.removals(), 1_i64);
+}

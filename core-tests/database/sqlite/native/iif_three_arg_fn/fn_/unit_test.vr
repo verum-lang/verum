@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/iif_three_arg_fn/fn_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, iif_three_arg_fn, fn_
+
+mount core.database.sqlite.native.iif_three_arg_fn.fn_.{
+    IifThreeArgValue, VNull, VInt, VText,
+    null_value, int_value, text_value, is_null, is_truthy, evaluate,
+    check_arity, arity_name, well_known_arity,
+};
+
+@test
+fn test_iif_three_valued_truthiness_eval_and_arity() {
+    assert_eq(well_known_arity(), 3);
+    assert_eq(arity_name(&check_arity(3)), "ok");
+    assert_eq(arity_name(&check_arity(2)), "wrong_arity");
+
+    let vn = null_value();
+    let v0 = int_value(0_i64);
+    let v1 = int_value(7_i64);
+    let vt = text_value("yes".clone());
+    let vf = text_value("no".clone());
+
+    assert(is_null(&vn));
+    assert(!is_null(&v0));
+    assert(!is_truthy(&vn));
+    assert(!is_truthy(&v0));
+    assert(is_truthy(&v1));
+    assert(!is_truthy(&vt));
+
+    match evaluate(&v1, &vt, &vf) {
+        VText(s) => assert_eq(s, "yes"),
+        _ => assert(false),
+    }
+    match evaluate(&v0, &vt, &vf) {
+        VText(s) => assert_eq(s, "no"),
+        _ => assert(false),
+    }
+    match evaluate(&vn, &vt, &v1) {
+        VInt(n) => assert_eq(n, 7_i64),
+        _ => assert(false),
+    }
+}

@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/float_literal_guard/guard/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, float_literal_guard, guard
+
+mount core.database.sqlite.native.float_literal_guard.guard.{
+    class_name, fits_int64, fractional_is_zero, classify, is_finite,
+    min_double, max_double, within_double_range,
+};
+
+@test
+fn test_float_literal_storage_class_and_bounds() {
+    assert(fractional_is_zero(42.0));
+    assert(!fractional_is_zero(42.5));
+    assert(fits_int64(42.0));
+    assert(!fits_int64(1.0e25));
+
+    assert_eq(class_name(&classify(0.0)), "INTEGER");
+    assert_eq(class_name(&classify(-17.0)), "INTEGER");
+    assert_eq(class_name(&classify(3.14)), "REAL");
+    assert_eq(class_name(&classify(1.0e25)), "REAL");
+
+    assert(is_finite(0.0));
+    assert(is_finite(max_double()));
+    assert(is_finite(min_double()));
+    assert(within_double_range(1.5));
+    assert(within_double_range(min_double()));
+    assert(within_double_range(max_double()));
+}

@@ -1,0 +1,65 @@
+// =============================================================================
+// database/sqlite/native/format_fn/spec_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, format_fn, spec_
+
+mount core.database.sqlite.native.format_fn.spec_.{
+    ArgKind, AkInt, AkFloat, AkText, AkPointer, AkNone,
+    from_letter, spec_name, consumes_argument, expected_arg_kind,
+    quotes_for_sql, handles_null_explicitly, count_arg_specifiers,
+};
+
+fn arg_kind_label(a: &ArgKind) -> Text {
+    match a {
+        AkInt     => "int".clone(),
+        AkFloat   => "float".clone(),
+        AkText    => "text".clone(),
+        AkPointer => "ptr".clone(),
+        AkNone    => "none".clone(),
+    }
+}
+
+@test
+fn test_format_fn_specifiers_and_arg_counting() {
+    let sd = from_letter(0x64);
+    let si = from_letter(0x69);
+    let sf = from_letter(0x66);
+    let sq = from_letter(0x71);
+    let sqq = from_letter(0x51);
+    let sz = from_letter(0x7A);
+    let sp = from_letter(0x25);
+    let bad = from_letter(0x21);
+
+    assert_eq(spec_name(&sd), "d");
+    assert_eq(spec_name(&si), "d");
+    assert_eq(spec_name(&sf), "f");
+    assert_eq(spec_name(&sq), "q");
+    assert_eq(spec_name(&sqq), "Q");
+    assert_eq(spec_name(&sz), "z");
+    assert_eq(spec_name(&sp), "%");
+    assert_eq(spec_name(&bad), "unknown");
+
+    assert(consumes_argument(&sd));
+    assert(!consumes_argument(&sp));
+    assert(!consumes_argument(&bad));
+
+    assert_eq(arg_kind_label(&expected_arg_kind(&sd)), "int");
+    assert_eq(arg_kind_label(&expected_arg_kind(&sf)), "float");
+    assert_eq(arg_kind_label(&expected_arg_kind(&sq)), "text");
+    assert_eq(arg_kind_label(&expected_arg_kind(&sz)), "ptr");
+    assert_eq(arg_kind_label(&expected_arg_kind(&sp)), "none");
+
+    assert(quotes_for_sql(&sq));
+    assert(quotes_for_sql(&sqq));
+    assert(!quotes_for_sql(&sd));
+    assert(!handles_null_explicitly(&sq));
+    assert(handles_null_explicitly(&sqq));
+
+    let fmt = "100%% id=%-5d name=%10s val=%Q".clone();
+    assert_eq(count_arg_specifiers(&fmt), 3);
+    let plain = "no args %% here".clone();
+    assert_eq(count_arg_specifiers(&plain), 0);
+}

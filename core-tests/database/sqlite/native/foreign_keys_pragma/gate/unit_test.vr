@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/foreign_keys_pragma/gate/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, foreign_keys_pragma, gate
+
+mount core.database.sqlite.native.foreign_keys_pragma.gate.{
+    default_mode, from_pragma_value, to_pragma_value, mode_name, enforces,
+    try_apply, outcome_name, was_applied, invalidates_prepared_stmts,
+};
+
+@test
+fn test_foreign_keys_pragma_modes_and_txn_guard() {
+    let def = default_mode();
+    assert_eq(mode_name(&def), "off");
+    assert_eq(to_pragma_value(&def), 0);
+    assert(!enforces(&def));
+
+    let on = from_pragma_value(1);
+    assert_eq(mode_name(&on), "on");
+    assert_eq(to_pragma_value(&on), 1);
+    assert(enforces(&on));
+
+    let off = from_pragma_value(0);
+    assert(!enforces(&off));
+    assert(enforces(&from_pragma_value(-5)));
+
+    let applied = try_apply(false);
+    assert_eq(outcome_name(&applied), "applied");
+    assert(was_applied(&applied));
+    assert(invalidates_prepared_stmts(&applied));
+
+    let ignored = try_apply(true);
+    assert_eq(outcome_name(&ignored), "ignored_inside_txn");
+    assert(!was_applied(&ignored));
+    assert(!invalidates_prepared_stmts(&ignored));
+}

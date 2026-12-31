@@ -1,0 +1,39 @@
+// =============================================================================
+// database/sqlite/native/index_hint_api/hint/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_hint_api, hint
+
+mount core.database.sqlite.native.index_hint_api.hint.{
+    IndexHint, IhNone, IhIndexedBy, IhNotIndexed,
+    hint_name, is_explicit, forces_scan, forces_index, required_index,
+    describes_cross_join_hint,
+};
+
+@test
+fn test_index_hint_classification_and_required_index() {
+    let idx = IhIndexedBy("idx_users_email".clone());
+
+    assert_eq(hint_name(&IhNone), "none");
+    assert_eq(hint_name(&idx), "INDEXED BY");
+    assert_eq(hint_name(&IhNotIndexed), "NOT INDEXED");
+
+    assert(!is_explicit(&IhNone));
+    assert(is_explicit(&idx));
+    assert(is_explicit(&IhNotIndexed));
+
+    assert(!forces_scan(&IhNone));
+    assert(!forces_scan(&idx));
+    assert(forces_scan(&IhNotIndexed));
+
+    assert(!forces_index(&IhNone));
+    assert(forces_index(&idx));
+    assert(!forces_index(&IhNotIndexed));
+
+    assert_eq(required_index(&idx), "idx_users_email");
+    assert_eq(required_index(&IhNone), "");
+    assert_eq(required_index(&IhNotIndexed), "");
+    assert(describes_cross_join_hint().len() > 0);
+}

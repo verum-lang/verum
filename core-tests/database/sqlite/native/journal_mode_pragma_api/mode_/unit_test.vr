@@ -1,0 +1,49 @@
+// =============================================================================
+// database/sqlite/native/journal_mode_pragma_api/mode_/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, journal_mode_pragma_api, mode_
+
+mount core.database.sqlite.native.journal_mode_pragma_api.mode_.{
+    JournalPragmaMode, JmDelete, JmTruncate, JmPersist, JmMemory, JmWal, JmOff,
+    default_mode, from_text, mode_name, is_rollback_journal,
+    keeps_journal_file, is_wal, is_safe_for_durability,
+    persists_across_sessions, reply_text,
+};
+
+@test
+fn test_journal_mode_pragma_parsing_and_properties() {
+    assert_eq(mode_name(&default_mode()), "delete");
+    assert_eq(reply_text(&from_text("wal".clone())), "wal");
+    assert_eq(reply_text(&from_text("truncate".clone())), "truncate");
+    assert_eq(reply_text(&from_text("persist".clone())), "persist");
+    assert_eq(reply_text(&from_text("memory".clone())), "memory");
+    assert_eq(reply_text(&from_text("off".clone())), "off");
+    assert_eq(reply_text(&from_text("unknown_mode".clone())), "delete");
+
+    assert(is_rollback_journal(&JmDelete));
+    assert(is_rollback_journal(&JmTruncate));
+    assert(is_rollback_journal(&JmPersist));
+    assert(!is_rollback_journal(&JmWal));
+    assert(!is_rollback_journal(&JmMemory));
+
+    assert(keeps_journal_file(&JmDelete));
+    assert(!keeps_journal_file(&JmMemory));
+    assert(!keeps_journal_file(&JmWal));
+    assert(!keeps_journal_file(&JmOff));
+
+    assert(is_wal(&JmWal));
+    assert(!is_wal(&JmDelete));
+
+    assert(is_safe_for_durability(&JmWal));
+    assert(is_safe_for_durability(&JmDelete));
+    assert(!is_safe_for_durability(&JmMemory));
+    assert(!is_safe_for_durability(&JmOff));
+
+    assert(persists_across_sessions(&JmWal));
+    assert(persists_across_sessions(&JmPersist));
+    assert(!persists_across_sessions(&JmMemory));
+    assert(!persists_across_sessions(&JmOff));
+}

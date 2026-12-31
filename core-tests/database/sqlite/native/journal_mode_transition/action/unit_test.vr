@@ -1,0 +1,50 @@
+// =============================================================================
+// database/sqlite/native/journal_mode_transition/action/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, journal_mode_transition, action
+
+mount core.database.sqlite.native.journal_mode_transition.action.{
+    JournalTransitionMode, JmDelete, JmTruncate, JmPersist, JmMemory,
+    JmWal, JmOff, mode_name, is_wal, is_off, is_rollback_family,
+    TransitionAction, TaRequiresExclusive, action_name, needs_exclusive_lock,
+    plan,
+};
+
+@test
+fn test_journal_mode_transition_plan_and_locks() {
+    assert_eq(mode_name(&JmDelete), "DELETE");
+    assert_eq(mode_name(&JmWal), "WAL");
+    assert_eq(mode_name(&JmOff), "OFF");
+    assert(is_wal(&JmWal));
+    assert(is_off(&JmOff));
+    assert(is_rollback_family(&JmDelete));
+    assert(is_rollback_family(&JmTruncate));
+    assert(is_rollback_family(&JmPersist));
+    assert(!is_rollback_family(&JmWal));
+
+    let a_noop = plan(&JmWal, &JmWal);
+    assert_eq(action_name(&a_noop), "noop");
+    assert(!needs_exclusive_lock(&a_noop));
+
+    let a_enter = plan(&JmDelete, &JmWal);
+    assert_eq(action_name(&a_enter), "create_wal_shm");
+    assert(needs_exclusive_lock(&a_enter));
+
+    let a_exit = plan(&JmWal, &JmTruncate);
+    assert_eq(action_name(&a_exit), "checkpoint_and_drop");
+    assert(needs_exclusive_lock(&a_exit));
+
+    let a_fam = plan(&JmDelete, &JmPersist);
+    assert_eq(action_name(&a_fam), "in_place");
+    assert(!needs_exclusive_lock(&a_fam));
+
+    let a_del = plan(&JmDelete, &JmMemory);
+    assert_eq(action_name(&a_del), "delete_journal");
+    assert(!needs_exclusive_lock(&a_del));
+
+    assert_eq(action_name(&TaRequiresExclusive), "requires_exclusive");
+    assert(needs_exclusive_lock(&TaRequiresExclusive));
+}

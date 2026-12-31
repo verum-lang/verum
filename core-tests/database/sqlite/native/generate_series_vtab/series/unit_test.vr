@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/generate_series_vtab/series/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, generate_series_vtab, series
+
+mount core.database.sqlite.native.generate_series_vtab.series.{
+    default_start, default_stop, default_step, defaults,
+    FilterCheck, FcOk, FcZeroStep, check, check_name, is_ok,
+    SeriesDirection, DirAscending, DirDescending, direction_for,
+    direction_name, row_count, value_at, at_end, well_known_column_count,
+    column_name,
+};
+
+@test
+fn test_generate_series_defaults_directions_and_columns() {
+    assert_eq(default_start(), 0_i64);
+    assert_eq(default_step(), 1_i64);
+    assert(default_stop() > 0_i64);
+
+    let d = defaults();
+    let ck = check(&d);
+    assert_eq(check_name(&ck), "ok");
+    assert(is_ok(&ck));
+    assert_eq(check_name(&FcZeroStep), "zero_step");
+    assert(!is_ok(&FcZeroStep));
+
+    assert_eq(direction_name(&direction_for(&d)), "ascending");
+    assert_eq(direction_name(&DirDescending), "descending");
+
+    assert_eq(row_count(&d), default_stop() + 1_i64);
+    assert_eq(value_at(&d, 0_i64), 0_i64);
+    assert_eq(value_at(&d, 5_i64), 5_i64);
+    assert(!at_end(&d, 5_i64));
+    assert(at_end(&d, default_stop() + 1_i64));
+
+    assert_eq(well_known_column_count(), 4);
+    assert_eq(column_name(0), "value");
+    assert_eq(column_name(1), "start");
+    assert_eq(column_name(2), "stop");
+    assert_eq(column_name(3), "step");
+    assert_eq(column_name(4), "");
+}

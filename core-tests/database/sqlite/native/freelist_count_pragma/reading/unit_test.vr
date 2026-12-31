@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/freelist_count_pragma/reading/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, freelist_count_pragma, reading
+
+mount core.database.sqlite.native.freelist_count_pragma.reading.{
+    new, empty_reading, is_empty, fragmentation_percent, advise,
+    advice_name, snapshot_text,
+};
+
+@test
+fn test_freelist_count_fragmentation_advice_and_snapshot() {
+    let e = empty_reading();
+    assert(is_empty(&e));
+    assert_eq(fragmentation_percent(&e), 0);
+    assert_eq(advice_name(&advise(&e, 20)), "skip");
+
+    // Clamping: negative -> 0, free > total -> total.
+    let clamped = new(200_i64, 100_i64);
+    assert_eq(fragmentation_percent(&clamped), 100);
+    assert_eq(advice_name(&advise(&clamped, 20)), "recommend");
+
+    let low = new(5_i64, 100_i64);
+    assert(!is_empty(&low));
+    assert_eq(fragmentation_percent(&low), 5);
+    assert_eq(advice_name(&advise(&low, 20)), "skip");
+
+    let mid = new(15_i64, 100_i64);
+    assert_eq(advice_name(&advise(&mid, 20)), "consider");
+
+    let hi = new(25_i64, 100_i64);
+    assert_eq(advice_name(&advise(&hi, 20)), "recommend");
+    assert_eq(snapshot_text(&hi), "freelist=25 total=100 (25%)");
+}

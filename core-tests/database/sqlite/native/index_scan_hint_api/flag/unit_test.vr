@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/index_scan_hint_api/flag/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, index_scan_hint_api, flag
+
+mount core.database.sqlite.native.index_scan_hint_api.flag.{
+    f_unique, f_hex, is_unique, is_hex, set, clear,
+    promises_single_row, is_known_only, well_known_bit_count,
+};
+
+@test
+fn test_index_scan_hint_bitmask_operations() {
+    assert_eq(well_known_bit_count(), 2);
+    assert_eq(f_unique(), 1_i64);
+    assert_eq(f_hex(), 2_i64);
+
+    let f0 = 0_i64;
+    assert(!is_unique(f0));
+    assert(!is_hex(f0));
+    assert(!promises_single_row(f0));
+    assert(is_known_only(f0));
+
+    let f1 = set(f0, f_unique());
+    assert(is_unique(f1));
+    assert(!is_hex(f1));
+    assert(promises_single_row(f1));
+
+    let f2 = set(f1, f_hex());
+    assert(is_unique(f2));
+    assert(is_hex(f2));
+    assert(is_known_only(f2));
+
+    let f3 = clear(f2, f_unique());
+    assert(!is_unique(f3));
+    assert(is_hex(f3));
+    assert(!promises_single_row(f3));
+
+    assert(!is_known_only(set(f2, 0x04_i64)));
+}

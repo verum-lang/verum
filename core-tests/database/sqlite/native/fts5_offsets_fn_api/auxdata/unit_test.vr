@@ -1,0 +1,43 @@
+// =============================================================================
+// database/sqlite/native/fts5_offsets_fn_api/auxdata/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, fts5_offsets_fn_api, auxdata
+
+mount core.database.sqlite.native.fts5_offsets_fn_api.auxdata.{
+    new_hit, is_well_formed, empty_result, append_hit, hit_count, is_empty,
+    render_hit, token_count, well_formed_result,
+};
+
+@test
+fn test_fts5_offsets_hits_rendering_and_validation() {
+    let h1 = new_hit(0, 1, 12_i64, 5_i64);
+    let h2 = new_hit(2, 0, 0_i64, 4_i64);
+    let bad_zero = new_hit(0, 0, 0_i64, 0_i64);
+    let bad_col = new_hit(-1, 0, 0_i64, 3_i64);
+
+    assert(is_well_formed(&h1));
+    assert(is_well_formed(&h2));
+    assert(!is_well_formed(&bad_zero));
+    assert(!is_well_formed(&bad_col));
+    assert_eq(render_hit(&h1), "0 1 12 5");
+    assert_eq(render_hit(&h2), "2 0 0 4");
+
+    let r0 = empty_result();
+    assert(is_empty(&r0));
+    assert_eq(hit_count(&r0), 0);
+    assert_eq(token_count(&r0), 0);
+    assert(well_formed_result(&r0));
+
+    let r1 = append_hit(r0, h1);
+    let r2 = append_hit(r1, h2);
+    assert(!is_empty(&r2));
+    assert_eq(hit_count(&r2), 2);
+    assert_eq(token_count(&r2), 8);
+    assert(well_formed_result(&r2));
+
+    let r_bad = append_hit(r2, bad_zero);
+    assert(!well_formed_result(&r_bad));
+}
