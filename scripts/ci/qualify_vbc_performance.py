@@ -14,7 +14,9 @@ Freezes the nine baseline workloads plus the separate hello control:
  10. hello               (separate 1-line startup control)
 
 The verum-jit mode pairs one executable with native baseline compilation
-disabled and permitted. Permission alone does not establish native execution.
+disabled and permitted. The verum-jit-vs-bun mode requires a VM snapshot on
+every Verum run, including cold starts without native execution. See
+jit_by_phase in the summary for the actual outcomes of the native tier.
 
 Rules enforced by both the runner and `--verify`:
 - Never mix VM-entry timings with full-process timings.
@@ -275,6 +277,10 @@ def copy_project_tree(src: Path, dst: Path) -> dict[str, str]:
     return hashes
 
 
+def source_digest(sources: dict[str, str]) -> str:
+    return sha256_bytes(json.dumps(sources, sort_keys=True, separators=(",", ":")).encode())
+
+
 def stage_case(
     case: str,
     host_label: str,
@@ -363,9 +369,7 @@ def stage_case(
         home=home,
         cmd=cmd,
         sources=sources,
-        sources_sha256=sha256_bytes(
-            json.dumps(sources, sort_keys=True, separators=(",", ":")).encode()
-        ),
+        sources_sha256=source_digest(sources),
         oracle=oracle,
         expected_bytes=expected_bytes,
         expected_edit_bytes=expected_edit_bytes,
@@ -444,6 +448,9 @@ def validate_sample(
 
 
 JIT_PAIR = {"tier0": "disabled", "native-permitted": "allow-native"}
+JIT_BUN = "verum-jit-vs-bun"
+JIT_POLICIES = {"verum-jit": JIT_PAIR, JIT_BUN: {"verum": "allow-native"}}
+BUN_PAIR = ("verum", "bun")
 
 
 def valid_jit_report(report: object, policy: str) -> bool:
@@ -519,8 +526,13 @@ def run_process_qualification(
         raise ValueError("repeats and timeout must be positive")
     if len(runtimes) < 1:
         raise ValueError("at least one runtime is required")
-    policies = JIT_PAIR if mode == "verum-jit" else {}
-    if policies and (
+    policies = JIT_POLICIES.get(mode, {})
+    if mode == JIT_BUN and (
+        [(label, kind) for label, kind, _ in runtimes] != [(rt, rt) for rt in BUN_PAIR]
+        or len({exe.resolve(strict=True) for _, _, exe in runtimes}) != 2
+    ):
+        raise ValueError(f"{mode} requires distinct Verum and Bun executables")
+    if mode == "verum-jit" and (
         [label for label, _, _ in runtimes] != list(policies)
         or any(kind != "verum" for _, kind, _ in runtimes)
         or len({exe.resolve(strict=True) for _, _, exe in runtimes}) != 1
@@ -544,10 +556,12 @@ def run_process_qualification(
                 version=ver,
                 unit="process",
             )
-            if policies:
+            if label in policies:
                 runtime_meta[label]["requested_jit"] = policies[label]
             records.append(dict(kind="runtime", **runtime_meta[label]))
 
+        if mode == JIT_BUN and len({r["sha256"] for r in runtime_meta.values()}) != 2:
+            raise ValueError(f"{mode} requires different Verum and Bun binaries")
         manifest = dict(
             kind="manifest",
             schema=SCHEMA,
@@ -590,6 +604,7 @@ def run_process_qualification(
                         engine_kind=kind,
                         command=st["cmd"],
                         sources_sha256=st["sources_sha256"],
+                        **({"sources": st["sources"]} if mode == JIT_BUN else {}),
                         oracle=st["oracle"],
                     )
                 )
@@ -641,11 +656,15 @@ def run_process_qualification(
                             interrupted[label] = step_idx
                         else:
                             validate_sample(st, phase, row, out, err, strict_uhm_sha=bool(policies))
-                            if policies:
+                            if label in policies:
                                 record_jit_report(row, err, policies[label])
+                                if mode == JIT_BUN and "observed_jit" not in row:
+                                    row["ok"] = False
+                            if mode == JIT_BUN and case == "uhm-m1" and row["ok"]:
+                                row["uhm_stdout"] = out.decode("ascii", errors="replace")
                             if not row["ok"] and phase in ("clean", "edit"):
                                 interrupted[label] = step_idx
-                    if policies:
+                    if label in policies:
                         row["requested_jit"] = policies[label]
                     all_ok &= bool(row.get("ok", False))
                     records.append(
@@ -681,6 +700,33 @@ def run_process_qualification(
         )
 
     return dict(schema=SCHEMA, ok=all_ok, records=records)
+
+
+def summarize_jit_by_phase(rows: list[dict], policy: str) -> dict:
+    """Count VM reports per recorded phase, independently of timing eligibility."""
+    phases = {}
+    for row in rows:
+        counts = phases.setdefault(
+            row["phase"], dict(valid=0, missing=0, invalid=0, statuses={})
+        )
+        report = row.get("observed_jit")
+        if "jit_error" in row:
+            # record_jit_report discards malformed or duplicate snapshots.
+            counts["invalid"] += 1
+        elif "observed_jit" not in row:
+            counts["missing"] += 1
+        elif (
+            row.get("engine_kind") != "verum"
+            or row.get("requested_jit") != policy
+            or not valid_jit_report(report, policy)
+        ):
+            counts["invalid"] += 1
+        else:
+            counts["valid"] += 1
+            statuses = counts["statuses"]
+            status = report["status"]
+            statuses[status] = statuses.get(status, 0) + 1
+    return phases
 
 
 def summarize_bundle(bundle: dict) -> dict:
@@ -728,6 +774,9 @@ def summarize_bundle(bundle: dict) -> dict:
                     rep_edit[0].get("process_ms") if rep_edit and rep_edit[0].get("ok") else None
                 ),
             )
+            policy = JIT_POLICIES.get(manifest["mode"], {}).get(rt)
+            if policy:
+                per_rt[rt]["jit_by_phase"] = summarize_jit_by_phase(rt_rows, policy)
         paired = None
         if len(runtimes) == 2:
             a_rt, b_rt = runtimes
@@ -770,6 +819,57 @@ def summarize_bundle(bundle: dict) -> dict:
         repeats=manifest["repeats"],
         cases=cases_summary,
     )
+
+
+def is_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def changed_source(edit: dict, inputs: dict) -> bool:
+    name, digest = next(iter(edit["changed_files"].items()))
+    sources = inputs.get((edit["case"], edit["runtime"]), {}).get("sources", {})
+    return isinstance(sources, dict) and name in sources and is_digest(digest) and sources[name] != digest
+
+
+def check_comparison_inputs(case: str, inputs: dict, runtimes: dict) -> list[str]:
+    """Different languages may share data and oracles, but not source hashes."""
+    errors = []
+    vr, js = (inputs.get((case, label), {}) for label in BUN_PAIR)
+    for label, row in zip(BUN_PAIR, (vr, js)):
+        exe = runtimes.get(label, {}).get("executable")
+        if label == "verum":
+            entry = "." if case in PROJECT_CASES else "main.vr"
+            command = [exe, "run", "--interp", "--timings", entry]
+        else:
+            entry = "main.js" if case == "hello" else "main.mjs"
+            command = [exe, entry]
+        sources = row.get("sources", {})
+        if (
+            row.get("engine_kind") != label or not exe or row.get("command") != command
+            or not isinstance(sources, dict) or ("verum.toml" if entry == "." else entry) not in sources
+            or not all(is_digest(v) for v in sources.values())
+            or row.get("sources_sha256") != source_digest(sources)
+        ):
+            errors.append(f"inconsistent inputs for {case} on {label}")
+    if case.startswith(("routes-", "outline-")):
+        if errors:
+            return errors
+        data = vr["sources"].get("input.txt")
+        if not is_digest(data) or data != js.get("sources", {}).get("input.txt"):
+            errors.append(f"different input data for {case}")
+    oracle = vr.get("oracle", {})
+    if not isinstance(oracle, dict):
+        return errors + [f"invalid oracle for {case}"]
+    if case == "uhm-m1":
+        valid = oracle == dict(kind="uhm-m1-31-values", verum_stdout_sha256=UHM_EXPECTED_STDOUT_SHA256)
+    else:
+        kind = "binary64" if case == "oscillator" else "exact"
+        valid = oracle.get("kind") == kind and is_digest(oracle.get("expected_sha256"))
+        if case in CALIBRATION_CASES:
+            valid = valid and is_digest(oracle.get("expected_edit_sha256"))
+    if not valid or oracle != js.get("oracle"):
+        errors.append(f"wrong or divergent oracle for {case}")
+    return errors
 
 
 def verify_bundle(
@@ -834,7 +934,10 @@ def verify_bundle(
             f"runtime set mismatch: manifest={declared_runtimes} vs records={sorted(runtimes)}"
         )
 
-    jit_pair = manifest.get("mode") == "verum-jit"
+    mode = manifest.get("mode")
+    policies = JIT_POLICIES.get(mode, {})
+    jit_pair = mode == "verum-jit"
+    jit_bun = mode == JIT_BUN
     if jit_pair:
         if declared_runtimes != list(JIT_PAIR) or any(
             r.get("engine_kind") != "verum" or r.get("requested_jit") != JIT_PAIR.get(label)
@@ -843,6 +946,21 @@ def verify_bundle(
             errors.append("invalid JIT runtime pair")
         if len({(r.get("sha256"), r.get("executable")) for r in runtimes.values()}) != 1:
             errors.append("JIT pair must use one binary")
+    elif jit_bun:
+        if (
+            declared_runtimes != list(BUN_PAIR) or manifest_unit != "process"
+            or any(r.get("engine_kind") != label for label, r in runtimes.items())
+            or runtimes.get("verum", {}).get("requested_jit") != policies["verum"]
+            or "requested_jit" in runtimes.get("bun", {})
+            or any(not isinstance(r.get("version"), str) or not r["version"].strip()
+                   for r in runtimes.values())
+            or len({r.get("executable") for r in runtimes.values()}) != 2
+            or any(not is_digest(r.get("sha256")) for r in runtimes.values())
+            or len({r.get("sha256") for r in runtimes.values()}) != 2
+        ):
+            errors.append("invalid Verum JIT and Bun runtime pair")
+        if not cases or len(cases) != len(set(cases)) or not set(cases) <= set(ALL_CASES):
+            errors.append("invalid comparison panel")
     elif any("requested_jit" in r for r in runtimes.values()):
         errors.append("unexpected JIT policy outside verum-jit mode")
 
@@ -878,29 +996,49 @@ def verify_bundle(
                 a.get(field) != b.get(field) for field in ("sources_sha256", "oracle", "command")
             ):
                 errors.append(f"JIT pair has different inputs for {case}")
+        if jit_bun:
+            errors.extend(check_comparison_inputs(case, input_map, runtimes))
         for label in declared_runtimes:
             if (case, label) not in input_map:
                 errors.append(f"missing inputs record for ({case}, {label})")
 
+    if jit_bun and (
+        type(manifest.get("repeats")) is not int or not 1 <= manifest["repeats"] <= len(records)
+        or type(manifest.get("include_edit")) is not bool
+    ):
+        return errors + ["invalid comparison schedule"]
     repeats = int(manifest.get("repeats", 0))
     include_edit = bool(manifest.get("include_edit", False))
-    if jit_pair:
+    if policies:
         for case in cases:
             edits = [r for r in records if r.get("kind") == "edit" and r.get("case") == case]
             if include_edit and case in CALIBRATION_CASES:
                 if (
                     len(edits) != 2
-                    or {r.get("runtime") for r in edits} != set(JIT_PAIR)
-                    or len(edits[0].get("changed_files", {})) != 1
-                    or edits[0]["changed_files"] != edits[1].get("changed_files")
+                    or {r.get("runtime") for r in edits} != set(declared_runtimes)
+                    or any(not isinstance(r.get("changed_files"), dict) or len(r["changed_files"]) != 1
+                           for r in edits)
+                    or (jit_pair and edits[0]["changed_files"] != edits[1]["changed_files"])
+                    or (jit_bun and any(not changed_source(r, input_map) for r in edits))
                 ):
                     errors.append(f"JIT pair has missing or different source edit for {case}")
             elif edits:
                 errors.append(f"unexpected source edit for {case}")
     samples = [r for r in records if r.get("kind") == "sample"]
+    if jit_bun:
+        # Per-host sequences alone cannot establish which measurements were paired.
+        for i in range(0, len(samples), 2):
+            pair = samples[i:i + 2]
+            if (
+                [s.get("order_position") for s in pair] != [0, 1]
+                or pair[0].get("case") != pair[1].get("case")
+                or pair[0].get("step_index") != pair[1].get("step_index")
+            ):
+                errors.append("missing or out-of-order Verum JIT and Bun pair")
+                break
     by_case_rt: dict[tuple[str, str], list[dict]] = {}
     observed = any("observed_jit" in s for s in samples)
-    if observed and not jit_pair:
+    if observed and not policies:
         errors.append("unexpected JIT observations outside verum-jit mode")
     for s in samples:
         if s.get("unit") != manifest_unit:
@@ -909,10 +1047,34 @@ def verify_bundle(
                 f"{s.get('unit')!r} != {manifest_unit!r}"
             )
         label = s.get("runtime")
-        if jit_pair:
-            if observed and not valid_jit_report(s.get("observed_jit"), JIT_PAIR.get(label, "")):
+        if jit_bun:
+            if (
+                s.get("engine_kind") != label or s.get("case") not in cases or s.get("rc") != 0
+                or s.get("ok") is not True
+            ):
+                errors.append("unexpected comparison sample")
+                continue
+            for metric in ("process_ms", "cpu_ms"):
+                value = s.get(metric)
+                if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                    errors.append(f"invalid {metric} for {label!r}")
+            if label == "bun" and ("observed_jit" in s or "jit_error" in s):
+                errors.append("unexpected JIT observation for Bun")
+            if s.get("case") == "uhm-m1":
+                output = s.get("uhm_stdout")
+                if (
+                    not isinstance(output, str) or not output.isascii()
+                    or s.get("stdout_sha256") != sha256_bytes(output.encode())
+                    or not verify_uhm_output(output.encode())[0]
+                ):
+                    errors.append(f"invalid UHM output for {label!r}")
+        if label in policies:
+            require_snapshot = jit_bun or observed
+            if "jit_error" in s or (
+                require_snapshot and not valid_jit_report(s.get("observed_jit"), policies[label])
+            ):
                 errors.append(f"missing or inconsistent JIT observation for {label!r}")
-            if s.get("requested_jit") != JIT_PAIR.get(label) or s.get("engine_kind") != "verum":
+            if s.get("requested_jit") != policies[label] or s.get("engine_kind") != "verum":
                 errors.append(f"JIT policy mismatch for {label!r}")
             if s.get("case") == "uhm-m1" and s.get("stdout_sha256") != UHM_EXPECTED_STDOUT_SHA256:
                 errors.append("wrong UHM output for JIT pair")
@@ -930,6 +1092,9 @@ def verify_bundle(
             errors.append(
                 f"failed sample ({s.get('case')}, {label}, {s.get('phase')}, step={s.get('step_index')})"
             )
+        if s.get("phase") not in ("clean", "repeat", "edit", "repeat-edit"):
+            errors.append(f"invalid sample phase for {label!r}")
+            continue
         if s.get("engine_kind") == "verum":
             exp_route = expected_route_for(s["case"], s["phase"])
             if s.get("route") != exp_route:
@@ -938,12 +1103,12 @@ def verify_bundle(
                     f"got {s.get('route')!r}, expected {exp_route!r}"
                 )
         inp = input_map.get((s.get("case"), label))
-        if inp and inp.get("oracle", {}).get("kind") == "exact":
-            exp_sha = (
-                inp["oracle"].get("expected_edit_sha256")
-                if s.get("phase") in ("edit", "repeat-edit")
-                else inp["oracle"].get("expected_sha256")
-            )
+        oracle = inp.get("oracle") if inp else None
+        if isinstance(oracle, dict) and (
+            oracle.get("kind") == "exact" or (jit_bun and s.get("case") == "oscillator")
+        ):
+            edited = s.get("phase") in ("edit", "repeat-edit")
+            exp_sha = oracle.get("expected_edit_sha256" if edited else "expected_sha256")
             if s.get("stdout_sha256") != exp_sha:
                 errors.append(
                     f"wrong output hash for ({s.get('case')}, {label}, {s.get('phase')}): "
@@ -958,7 +1123,7 @@ def verify_bundle(
         for label in declared_runtimes:
             sequence = by_case_rt.get((case, label), [])
             got = [s.get("phase") for s in sequence]
-            if jit_pair and any(
+            if policies and any(
                 s.get("step_index") != i
                 or s.get("order_position") != (i + declared_runtimes.index(label)) % 2
                 for i, s in enumerate(sequence)
@@ -980,10 +1145,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="Run 9-workload + hello qualification")
-    p_run.add_argument("--mode", choices=("verum-vs-bun", "verum-aa", "verum-paired", "verum-jit"), required=True)
+    p_run.add_argument("--mode", choices=("verum-vs-bun", "verum-aa", "verum-paired", *JIT_POLICIES), required=True)
     p_run.add_argument("--verum", required=True, type=Path, help="Primary Verum CLI binary")
     p_run.add_argument("--candidate", type=Path, help="Candidate Verum CLI (for verum-paired)")
-    p_run.add_argument("--bun", type=Path, help="Bun binary (for verum-vs-bun)")
+    p_run.add_argument("--bun", type=Path, help="Bun binary for cross-runtime comparisons")
     p_run.add_argument("--uhm-dir", type=Path, default=Path("/Users/taaliman/projects/oldman/synarcai/omega/uhm_core"))
     p_run.add_argument("--inputs", type=Path, help="Pre-prepared mixed_workloads inputs dir")
     p_run.add_argument("--fixture-rev", default=DEFAULT_FIXTURE_REV)
@@ -1019,10 +1184,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    if args.mode == "verum-vs-bun":
-        if not args.bun:
-            parser.error("--bun is required for mode verum-vs-bun")
-        runtimes = [("verum", "verum", args.verum), ("bun", "bun", args.bun)]
+    if args.mode in ("verum-vs-bun", JIT_BUN):
+        if not args.bun or (args.mode == JIT_BUN and args.candidate):
+            parser.error(f"{args.mode} requires --verum and --bun only")
+        runtimes = [(rt, rt, getattr(args, rt)) for rt in BUN_PAIR]
     elif args.mode == "verum-aa":
         runtimes = [("verum-a", "verum", args.verum), ("verum-b", "verum", args.verum)]
     elif args.mode == "verum-jit":

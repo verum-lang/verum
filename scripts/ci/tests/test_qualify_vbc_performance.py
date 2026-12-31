@@ -209,6 +209,174 @@ class QualifyVbcPerformanceTests(unittest.TestCase):
                 first[key] = value
                 self.assertTrue(qual.verify_bundle(changed))
 
+    def test_jit_vs_bun_requires_verum_snapshot_even_for_hello(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        snapshot = dict(
+            policy="AllowNative", status="no_cache", run_ok=True, cache=False,
+            returned=0, deoptimized=0, code_bytes=0, typed_facts=0, cache_verified_functions=0,
+        )
+        report = b"  Baseline JIT " + json.dumps(snapshot).encode() + b"\n"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtimes = [(name, name, root / name) for name in ("verum", "bun")]
+            for name, _, exe in runtimes:
+                exe.write_bytes(name.encode())
+                exe.chmod(0o700)
+
+            def run(*, omit_repeat: bool) -> dict:
+                calls = []
+
+                def observe(cmd, cwd, home, timeout, *, environment):
+                    host = Path(cmd[0]).name
+                    repeat = host in calls
+                    calls.append(host)
+                    env = environment(home)
+                    err = b""
+                    if host == "verum":
+                        self.assertEqual(env.get("VERUM_BASELINE_JIT"), "1")
+                        route = b"CachedVbc" if repeat else b"Interpreter"
+                        err = b"Run route " + route + b" (script preparation through VM execution) 1 ms\n"
+                        if not (repeat and omit_repeat):
+                            err += report
+                    else:
+                        self.assertNotIn("VERUM_BASELINE_JIT", env)
+                    row = dict(rc=0, process_ms=1.0, cpu_ms=1.0, peak_rss_bytes=1024)
+                    return row, b"hello\n", err
+
+                with (
+                    patch.dict("os.environ", {"VERUM_BASELINE_JIT": "0"}),
+                    patch.object(qual.hosts, "version", return_value="1.0.0"),
+                    patch.object(qual.bench, "observe", side_effect=observe),
+                    patch.object(qual, "git_rev", return_value="a" * 40),
+                    patch.object(qual, "host_loadavg", return_value=[]),
+                ):
+                    bundle = qual.run_process_qualification(
+                        mode="verum-jit-vs-bun", runtimes=runtimes, cases=("hello",),
+                        repeats=1, include_edit=False, inputs_dir=root, uhm_dir=None,
+                        work_dir=root, timeout=1, calibration_samples=16384,
+                        fixture_rev=qual.DEFAULT_FIXTURE_REV, repo_root=root,
+                    )
+                self.assertEqual(calls, ["verum", "bun", "bun", "verum"])
+                return bundle
+
+            good = run(omit_repeat=False)
+            self.assertTrue(good["ok"])
+            self.assertEqual(qual.verify_bundle(good, require_full_panel=False), [])
+            for row in good["records"]:
+                if row["kind"] == "manifest":
+                    self.assertEqual(row["runtimes"], ["verum", "bun"])
+                elif row["kind"] in ("runtime", "sample"):
+                    if row["engine_kind"] == "verum":
+                        self.assertEqual(row["requested_jit"], "allow-native")
+                        if row["kind"] == "sample":
+                            self.assertEqual(row["observed_jit"], snapshot)
+                    else:
+                        self.assertNotIn("requested_jit", row)
+                        self.assertNotIn("observed_jit", row)
+
+            for mutation in ("missing version", "truncated command", "regrouped samples"):
+                with self.subTest(mutation=mutation):
+                    changed = copy.deepcopy(good)
+                    rows = changed["records"]
+                    if mutation == "missing version":
+                        next(r for r in rows if r["kind"] == "runtime").pop("version")
+                    elif mutation == "truncated command":
+                        inputs = next(r for r in rows if r["kind"] == "inputs")
+                        inputs["command"] = inputs["command"][:1]
+                    else:
+                        # Keep both local sequences intact but separate the clean pair.
+                        _, j, k, m = [i for i, r in enumerate(rows) if r["kind"] == "sample"]
+                        rows[j], rows[k], rows[m] = rows[m], rows[j], rows[k]
+                    self.assertTrue(qual.verify_bundle(changed, require_full_panel=False))
+
+            # A saved run with all snapshots stripped must also fail verification.
+            for row in good["records"]:
+                row.pop("observed_jit", None)
+            self.assertTrue(qual.verify_bundle(good, require_full_panel=False))
+            missing = run(omit_repeat=True)
+            self.assertFalse(missing["ok"])
+            last = [row for row in missing["records"] if row["kind"] == "sample"][-1]
+            self.assertEqual(
+                (last["runtime"], last["phase"], last["route"]), ("verum", "repeat", "CachedVbc")
+            )
+            self.assertFalse(last["ok"])
+            self.assertTrue(qual.verify_bundle(missing, require_full_panel=False))
+
+    def test_jit_vs_bun_binds_the_full_panel_to_inputs_order_and_uhm_values(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        # Real source staging and one-file edits, synthetic process responses.
+        staged = {}
+        stage = qual.stage_case
+        m1 = b"ORACLE 0 A=1\nCHECKSUM A=2\nM1 SELFTEST PASS: 10000 states, all invariants and exact laws hold\n"
+        snapshot = dict(policy="AllowNative", status="returned", run_ok=True, cache=True,
+                        returned=2, deoptimized=1, code_bytes=256, typed_facts=3,
+                        cache_verified_functions=1)
+
+        def prepare(*args):
+            result = stage(*args)
+            staged[result["app"]] = (result, iter(("clean", "repeat", "edit", "repeat-edit")))
+            return result
+
+        def observe(cmd, cwd, home, timeout, *, environment):
+            app, phases = staged[cwd]
+            phase = next(phases)
+            out = app["expected_edit_bytes"] if "edit" in phase else app["expected_bytes"]
+            if app["case"] == "uhm-m1":
+                out = m1
+            err = b""
+            if app["engine_kind"] == "verum":
+                route = qual.expected_route_for(app["case"], phase)
+                kind = "project" if app["is_project"] else "script"
+                err = f"Run route {route} ({kind} preparation through VM execution) 1 ms\n".encode()
+                err += b"Baseline JIT " + json.dumps(snapshot).encode() + b"\n"
+            return dict(rc=0, process_ms=2, cpu_ms=1, peak_rss_bytes=1234), out, err
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(qual, "_UHM_ORACLE_CACHE", ([{"A": 1.0}], {"A": 2.0})),
+            patch.object(qual, "UHM_EXPECTED_STDOUT_SHA256", qual.sha256_bytes(m1)),
+            patch.object(qual, "stage_case", side_effect=prepare),
+            patch.object(qual.mixed, "read_case", return_value=(b"4\n", b"data\n")),
+            patch.object(qual.hosts, "version", return_value="test"),
+            patch.object(qual.bench, "observe", side_effect=observe),
+            patch.object(qual, "git_rev", return_value="a" * 40),
+        ):
+            root = Path(tmp).resolve()
+            uhm = root / "uhm"
+            uhm.mkdir()
+            (uhm / "verum.toml").write_bytes(b"")
+            runtimes = [(name, name, root / name) for name in qual.BUN_PAIR]
+            for name, _, exe in runtimes:
+                exe.write_bytes(name.encode())
+            bundle = qual.run_process_qualification(
+                mode=qual.JIT_BUN, runtimes=runtimes, cases=qual.ALL_CASES, repeats=1,
+                include_edit=True, inputs_dir=root, uhm_dir=uhm, work_dir=root, timeout=1,
+                calibration_samples=128, fixture_rev=qual.DEFAULT_FIXTURE_REV, repo_root=root,
+            )
+            self.assertEqual(qual.verify_bundle(bundle), [])
+            bad = m1.replace(b"A=1", b"A=NaN")
+            data = {"main.mjs": "a" * 64, "input.txt": "b" * 64}
+            for kind, case, rt, change in (
+                ("inputs", "outline-large", "bun",
+                 dict(sources=data, sources_sha256=qual.source_digest(data))),
+                ("inputs", "divisors", "bun", dict(oracle=dict(kind="exact", expected_sha256="c" * 64))),
+                ("edit", "calibration-inline", "verum", dict(changed_files={"x.vr": "a" * 64})),
+                ("sample", "uhm-m1", "bun", dict(uhm_stdout=bad.decode(), stdout_sha256=qual.sha256_bytes(bad))),
+                ("sample", "uhm-m1", "verum", dict(uhm_stdout=None)),
+                ("sample", "hello", "bun", dict(observed_jit=snapshot)),
+                ("sample", "oscillator", "verum", dict(stdout_sha256="d" * 64)),
+                ("sample", "calibration-calls", "bun", dict(order_position=0)),
+                ("sample", "routes-large", "bun", dict(cpu_ms=float("nan"))),
+            ):
+                with self.subTest(case=case, runtime=rt):
+                    changed = copy.deepcopy(bundle)
+                    row = next(r for r in changed["records"] if r["kind"] == kind
+                               and r["case"] == case and r["runtime"] == rt)
+                    row.update(change)
+                    self.assertTrue(qual.verify_bundle(changed))
+
     def test_valid_full_panel_verifies_and_summarizes(self) -> None:
         bundle = make_valid_bundle()
         self.assertEqual(qual.verify_bundle(bundle), [])
@@ -332,6 +500,80 @@ class QualifyVbcPerformanceTests(unittest.TestCase):
         self.assertTrue(ci_uncertain["crosses_unity"])
         ci_clear = qual.bootstrap_ratio_ci([2.0, 2.1, 2.2, 2.05, 2.15, 2.1])
         self.assertFalse(ci_clear["crosses_unity"])
+
+
+class JitPhaseSummaryTests(unittest.TestCase):
+    def test_jit_phases_keep_reports_separate_from_timings(self) -> None:
+        snapshot = dict(policy="AllowNative", status="returned", run_ok=True, cache=True,
+                        returned=9, deoptimized=1, code_bytes=128, typed_facts=2,
+                        cache_verified_functions=2)
+        disabled = dict(policy="Disabled", status="disabled", run_ok=True, cache=False,
+                        returned=0, deoptimized=0, code_bytes=0, typed_facts=2,
+                        cache_verified_functions=0)
+        for mode, active, other in [
+            ("verum-jit", "native-permitted", "tier0"),
+            ("verum-jit-vs-bun", "verum", "bun"),
+        ]:
+            with self.subTest(mode=mode):
+                manifest = dict(kind="manifest", mode=mode, unit="process", repeats=4,
+                                cases=["calibration-calls"], runtimes=[active, other])
+                base = dict(kind="sample", case="calibration-calls", runtime=active,
+                            engine_kind="verum", requested_jit="allow-native", ok=True,
+                            process_ms=10, cpu_ms=9)
+                records = [
+                    manifest,
+                    dict(base, phase="clean", observed_jit=dict(
+                        snapshot, status="code_no_exit", returned=0, deoptimized=0)),
+                    dict(base, phase="repeat", step_index=1, observed_jit=snapshot),
+                    dict(base, phase="repeat", step_index=2, observed_jit=snapshot),
+                    dict(base, phase="repeat", step_index=3, ok=False, timeout_s=5),
+                    dict(base, phase="repeat", step_index=4, ok=False, jit_error="duplicate"),
+                    dict(base, phase="edit", observed_jit=dict(
+                        snapshot, status="deoptimized_only", returned=0)),
+                    dict(base, phase="repeat-edit", ok=False, observed_jit=None),
+                ]
+                if other == "tier0":
+                    records.append(dict(base, runtime=other, requested_jit="disabled",
+                                        phase="clean", observed_jit=disabled))
+                else:
+                    records.append(dict(kind="sample", case="calibration-calls",
+                                        runtime=other, engine_kind="bun", phase="clean", ok=True))
+                summary = qual.summarize_bundle(dict(records=records))
+                sides = summary["cases"]["calibration-calls"]["runtimes"]
+                self.assertEqual(sides[active]["repeat_count"], 2)
+                self.assertEqual(sides[active]["jit_by_phase"], {
+                    "clean": dict(valid=1, missing=0, invalid=0, statuses={"code_no_exit": 1}),
+                    "repeat": dict(valid=2, missing=1, invalid=1, statuses={"returned": 2}),
+                    "edit": dict(valid=1, missing=0, invalid=0, statuses={"deoptimized_only": 1}),
+                    "repeat-edit": dict(valid=0, missing=0, invalid=1, statuses={}),
+                })
+                if other == "tier0":
+                    self.assertEqual(sides[other]["jit_by_phase"], {
+                        "clean": dict(valid=1, missing=0, invalid=0, statuses={"disabled": 1})
+                    })
+                else:
+                    self.assertNotIn("jit_by_phase", sides[other])
+
+    def test_jit_snapshot_validation_is_bound_to_policy(self) -> None:
+        row = dict(phase="clean", engine_kind="verum", requested_jit="allow-native")
+        report = dict(policy="AllowNative", status="no_cache", run_ok=True, cache=False,
+                      returned=0, deoptimized=0, code_bytes=0, typed_facts=2,
+                      cache_verified_functions=0)
+        rows = [
+            row,
+            dict(row, observed_jit=report),
+            dict(row, observed_jit=dict(report, status="returned")),
+            dict(row, observed_jit=report, requested_jit="disabled"),
+            dict(row, observed_jit=report, engine_kind="bun"),
+            dict(row, observed_jit=report, jit_error="duplicate"),
+        ]
+        self.assertEqual(qual.summarize_jit_by_phase(rows, "allow-native"), {
+            "clean": dict(valid=1, missing=1, invalid=4, statuses={"no_cache": 1})
+        })
+        plain = qual.summarize_bundle(make_valid_bundle())
+        for case in plain["cases"].values():
+            for rt in case["runtimes"].values():
+                self.assertNotIn("jit_by_phase", rt)
 
 
 if __name__ == "__main__":

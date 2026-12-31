@@ -138,6 +138,27 @@ it as `observed_jit`. If any sample includes this observation, the paired
 panel requires consistent observations for every sample. A panel from an
 older binary without observations measures the policy only.
 
+To compare the native-permitted policy directly with Bun, use two
+distinct executables. This mode requires the timings observer on every
+Verum launch, including the startup control.
+
+```sh
+python3 -B scripts/ci/qualify_vbc_performance.py run --mode verum-jit-vs-bun \
+  --verum "$VERUM_BIN" --bun "$BUN_BIN" --uhm-dir "$UHM_DIR" --work-dir "$WORK" \
+  --out "$WORK/jit-bun.json" --repeats 6
+python3 -B scripts/ci/qualify_vbc_performance.py verify "$WORK/jit-bun.json"
+```
+
+Here the numerator is Verum. A paired repeat ratio below one means
+a shorter Verum duration. Check wall time and CPU intervals separately.
+The `jit_by_phase` counts distinguish returns, deoptimizations and runs
+without native exits. In particular, a faster `no_cache` sample measures
+startup or interpretation. Both programs receive the same input bytes
+for routes and outlines. The bundle retains both M1 outputs so that
+`verify` can recheck all 31 finite values and the exact Verum digest.
+The verifier checks consistency of the recorded inputs and executable
+digests. Pin binaries and fixtures independently for a release decision.
+
 Embedders can opt into the same snapshot via
 [`Session::set_jit_reporting`](../../crates/verum_compiler/src/session.rs)
 and consume it once using `take_jit_report`. An execution error after
