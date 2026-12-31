@@ -12,11 +12,15 @@
 //!   and lossless Tier-0 interpreter fallback/deopt on rejection or cold ops.
 
 pub mod aarch64;
+pub mod backend;
 pub mod exec_mem;
 #[cfg(feature = "dispatch_samples")]
 mod osr_samples;
 pub mod verify;
 
+pub use backend::{
+    host_native_arch, host_supports_native_jit, EmittedCode, NativeArch, PcMapEntry, X86CallingConv,
+};
 #[cfg(feature = "dispatch_samples")]
 pub use osr_samples::{OsrExits, OsrSample, OsrSamples};
 
@@ -25,9 +29,8 @@ use crate::interpreter::{Interpreter, InterpreterError, InterpreterResult, Inter
 use crate::module::{FunctionId, VbcModule};
 use crate::typed_facts::{TypedExecutionFacts, ValueRep};
 use crate::value::Value;
-use aarch64::{
-    EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
-    STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, emit_aarch64,
+use backend::{
+    STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
 };
 use exec_mem::{ExecCodeArena, ExecCodeBuffer, ExecMemError};
 use std::sync::{Arc, Weak};
@@ -140,8 +143,25 @@ type JitEntryFn = unsafe extern "C" fn(
     retired: *mut u64,
 ) -> u32;
 
+fn emit_host_region(
+    region: &VerifiedScalarRegion,
+    metered: bool,
+) -> Result<EmittedCode, ExecMemError> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok(aarch64::emit_region(region, metered))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (region, metered);
+        Err(ExecMemError::UnsupportedTarget(
+            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
+        ))
+    }
+}
+
 impl CompiledScalarRegion {
-    /// Verify `func_id` against `facts`, emit AArch64 machine code, and map it
+    /// Verify `func_id` against `facts`, emit host native machine code, and map it
     /// into a W^X executable buffer (only when `policy == JitPolicy::AllowNative`).
     pub fn compile(
         policy: JitPolicy,
@@ -175,7 +195,8 @@ impl CompiledScalarRegion {
             resolve_callee,
         )
         .map_err(JitCompileError::Rejected)?;
-        let EmittedAArch64 { code, pc_map, .. } = emit_aarch64(&region);
+        let EmittedCode { code, pc_map, .. } =
+            emit_host_region(&region, false).map_err(JitCompileError::ExecMem)?;
         let buffer =
             ExecCodeBuffer::from_bytes(code.as_slice()).map_err(JitCompileError::ExecMem)?;
         let compile_ns = t0.elapsed().as_nanos() as u64;
@@ -710,7 +731,9 @@ impl JitCache {
         }
         let mut compiled: List<CompiledOsrLoop> = List::with_capacity(verified_loops.len());
         for osr in verified_loops {
-            let emitted = aarch64::emit_region(&osr.region, metered);
+            let Ok(emitted) = emit_host_region(&osr.region, metered) else {
+                continue;
+            };
             let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
                 continue;
             };
@@ -899,7 +922,10 @@ impl JitCache {
             }
         };
 
-        let emitted = aarch64::emit_region(&region, metered);
+        let Ok(emitted) = emit_host_region(&region, metered) else {
+            self.slots[idx] = JitSlot::Rejected;
+            return CompileSlotOutcome::Rejected;
+        };
         let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
             self.slots[idx] = JitSlot::Rejected;
             return CompileSlotOutcome::Rejected;
@@ -1361,8 +1387,10 @@ fn run_native_window(
     fuel: u64,
     retired: &mut u64,
 ) -> (u32, u32, u64) {
+    #[allow(unused_mut)]
     let mut rem_fuel = fuel;
     let mut out_val: i64 = 0;
+    #[allow(unused_mut)]
     let mut deopt_pc: u32 = 0;
     let views_ptr = if views.is_empty() {
         std::ptr::null()

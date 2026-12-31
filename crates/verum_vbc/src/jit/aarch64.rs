@@ -21,6 +21,15 @@
 //! - `2` = `DivisionByZero`
 //! - `3` = `DeoptToTier0`
 
+use super::backend::{
+    can_strength_reduce_div_const, compute_branch_pred_counts, compute_region_liveness,
+    has_math_helper_calls, instr_uses_defs, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic,
+    RegionLiveness,
+};
+pub use super::backend::{
+    EmittedCode as EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
+    STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
+};
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
 };
@@ -30,33 +39,6 @@ use crate::instruction::{
 };
 use crate::typed_facts::ValueRep;
 use verum_common::List;
-
-pub const STATUS_NORMAL_RETURN: u32 = 0;
-pub const STATUS_FUEL_EXHAUSTED: u32 = 1;
-pub const STATUS_DIVISION_BY_ZERO: u32 = 2;
-pub const STATUS_DEOPT_TO_TIER0: u32 = 3;
-
-/// One entry mapping a VBC bytecode PC to its emitted native code byte offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PcMapEntry {
-    pub vbc_pc: u32,
-    pub native_offset: u32,
-}
-
-/// Output of the AArch64 baseline emitter before W^X mapping.
-#[derive(Debug, Clone)]
-pub struct EmittedAArch64 {
-    pub code: List<u8>,
-    pub pc_map: List<PcMapEntry>,
-    /// Exact VBC byte PCs for which a deopt stub was emitted (backedge fuel,
-    /// division-by-zero, cold deopt op, or callee deopt check). Only these PCs
-    /// require retained flow-sensitive `ScalarSlotKind` snapshots in `JitCache`.
-    pub deopt_pcs: List<u32>,
-    /// Optional byte offset within `code` of a zero-frame register-only fast
-    /// leaf entry (`(x0..x3) -> x0`) when the region is pure, deopt-free,
-    /// loop-free, call-free, and fits in caller-saved registers.
-    pub fast_entry_offset: Option<usize>,
-}
 
 // Callee-saved ABI frame registers + scratch registers:
 const X0: u32 = 0;
@@ -525,54 +507,6 @@ impl AArch64Assembler {
     }
 }
 
-/// True when signed `a / d` and `a % d` can be strength-reduced without
-/// division-by-zero (`d == 0`), `i64::MIN / -1` overflow (`d == -1`), or
-/// `|d|` overflow (`d == i64::MIN`).
-#[inline]
-fn can_strength_reduce_div_const(d: i64) -> bool {
-    d != 0 && d != -1 && d != i64::MIN
-}
-
-/// Hacker's Delight (2nd ed., §10-4) 64-bit signed division magic multiplier
-/// `(magic, shift)` computed in `u128` for overflow-free exactness across all
-/// `d` with `|d| >= 2` and `d != i64::MIN`.
-fn signed_div_magic(d: i64) -> (i64, u32) {
-    debug_assert!(d.unsigned_abs() >= 2 && d != i64::MIN);
-    let ad = u128::from(d.unsigned_abs());
-    let two63: u128 = 1u128 << 63;
-    let t: u128 = two63 + u128::from(d < 0);
-    let anc: u128 = t - 1 - (t % ad);
-    let mut p: u32 = 63;
-    let mut q1: u128 = two63 / anc;
-    let mut r1: u128 = two63 - q1 * anc;
-    let mut q2: u128 = two63 / ad;
-    let mut r2: u128 = two63 - q2 * ad;
-    loop {
-        p += 1;
-        q1 <<= 1;
-        r1 <<= 1;
-        if r1 >= anc {
-            q1 += 1;
-            r1 -= anc;
-        }
-        q2 <<= 1;
-        r2 <<= 1;
-        if r2 >= ad {
-            q2 += 1;
-            r2 -= ad;
-        }
-        let delta = ad - r2;
-        if !(q1 < delta || (q1 == delta && r1 == 0)) {
-            break;
-        }
-    }
-    let mut mag = (q2 + 1) as u64 as i64;
-    if d < 0 {
-        mag = mag.wrapping_neg();
-    }
-    (mag, p - 64)
-}
-
 /// Emit exact signed 64-bit constant division (`is_mod == false`) or remainder
 /// (`is_mod == true`) for `d` satisfying `can_strength_reduce_div_const(d)`.
 /// Uses only `X11` and `X12` as scratch; safe when `rd == ra` (`ra` is never
@@ -857,22 +791,6 @@ impl RegCache {
     }
 }
 
-/// Count how many instructions in `region` branch to each instruction index.
-/// `pred_counts[i] > 0` iff `i` is a branch target; `pred_counts[join] == 1`
-/// lets a converted diamond preserve register cache across its eliminated join.
-fn compute_branch_pred_counts(region: &VerifiedScalarRegion) -> List<u32> {
-    let mut counts = List::with_capacity(region.instructions.len());
-    counts.resize(region.instructions.len(), 0u32);
-    for item in region.instructions.iter() {
-        if let Some((target_idx, _, _)) = item.branch_target
-            && target_idx < counts.len()
-        {
-            counts[target_idx] = counts[target_idx].saturating_add(1);
-        }
-    }
-    counts
-}
-
 /// Look past zero-emission instructions (`Nop`, `DropTyped`) after `CmpI`/`CmpF`
 /// at `idx` to see if a forward `JmpIf`/`JmpNot` consumes `dst` directly with no
 /// intervening branch target, returning `(branch_instr_idx, aarch64_cond)` to
@@ -910,201 +828,7 @@ fn find_fused_branch(
     None
 }
 
-// ---- Exact region-wide backward register liveness & branchless diamond if-conversion ----
-
-struct RegionLiveness {
-    words_per_instr: usize,
-    live_in: List<u64>,
-}
-
-impl RegionLiveness {
-    #[inline]
-    fn is_live_in(&self, instr_idx: usize, reg: u16) -> bool {
-        let w = usize::from(reg) / 64;
-        if w >= self.words_per_instr {
-            return true;
-        }
-        let bit = 1u64 << (usize::from(reg) & 63);
-        (self.live_in[instr_idx * self.words_per_instr + w] & bit) != 0
-    }
-}
-
-fn instr_uses_defs(
-    item: &super::verify::VerifiedInstruction,
-    reg_count: u16,
-    mut on_use: impl FnMut(u16),
-    mut on_def: impl FnMut(u16),
-) {
-    if item.deopt_to_tier0 {
-        for r in 0..reg_count {
-            on_use(r);
-        }
-        return;
-    }
-    match &item.instr {
-        Instruction::Nop | Instruction::DropTyped { .. } | Instruction::Jmp { .. } | Instruction::RetV => {}
-        Instruction::Mov { dst, src }
-        | Instruction::CloneTyped { dst, src, .. }
-        | Instruction::Not { dst, src }
-        | Instruction::CvtIF { dst, src }
-        | Instruction::CvtBI { dst, src }
-        | Instruction::CvtFI { dst, src, .. }
-        | Instruction::CvtToF { dst, src }
-        | Instruction::CvtToI { dst, src }
-        | Instruction::UnaryI { dst, src, .. }
-        | Instruction::UnaryF { dst, src, .. } => {
-            on_use(src.0);
-            on_def(dst.0);
-        }
-        Instruction::MathExtended { sub_op, operands } => {
-            if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
-                on_use(src.0);
-                on_def(dst.0);
-            } else {
-                for r in 0..reg_count {
-                    on_use(r);
-                }
-            }
-        }
-        Instruction::LoadI { dst, .. }
-        | Instruction::LoadSmallI { dst, .. }
-        | Instruction::LoadF { dst, .. }
-        | Instruction::LoadK { dst, .. }
-        | Instruction::LoadUnit { dst }
-        | Instruction::LoadTrue { dst }
-        | Instruction::LoadFalse { dst } => {
-            on_def(dst.0);
-        }
-        Instruction::BinaryI { dst, a, b, .. }
-        | Instruction::BinaryF { dst, a, b, .. }
-        | Instruction::CmpI { dst, a, b, .. }
-        | Instruction::CmpF { dst, a, b, .. } => {
-            on_use(a.0);
-            on_use(b.0);
-            on_def(dst.0);
-        }
-        Instruction::Bitwise { op, dst, a, b } => {
-            on_use(a.0);
-            if *op != BitwiseOp::Not {
-                on_use(b.0);
-            }
-            on_def(dst.0);
-        }
-        Instruction::Len { dst, arr, .. } => {
-            on_use(arr.0);
-            on_def(dst.0);
-        }
-        Instruction::GetE { dst, arr, idx } => {
-            on_use(arr.0);
-            on_use(idx.0);
-            on_def(dst.0);
-        }
-        Instruction::SetE { arr, idx, value } => {
-            on_use(arr.0);
-            on_use(idx.0);
-            on_use(value.0);
-        }
-        Instruction::GetF { dst, obj, .. } => {
-            on_use(obj.0);
-            on_def(dst.0);
-        }
-        Instruction::SetF { obj, value, .. } => {
-            on_use(obj.0);
-            on_use(value.0);
-        }
-        Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
-            on_use(cond.0);
-        }
-        Instruction::JmpCmp { a, b, .. } => {
-            on_use(a.0);
-            on_use(b.0);
-        }
-        Instruction::Call { dst, args, .. } => {
-            for k in 0..u16::from(args.count) {
-                on_use(args.start.0 + k);
-            }
-            on_def(dst.0);
-        }
-        Instruction::Ret { value } => {
-            on_use(value.0);
-        }
-        _ => {
-            for r in 0..reg_count {
-                on_use(r);
-            }
-        }
-    }
-}
-
-fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLiveness {
-    let n = region.instructions.len();
-    let reg_count = region.register_count.max(1);
-    let words = usize::from(reg_count).div_ceil(64).max(1);
-    let mut uses = List::with_capacity(n * words);
-    uses.resize(n * words, 0u64);
-    let mut defs = List::with_capacity(n * words);
-    defs.resize(n * words, 0u64);
-    for (i, item) in region.instructions.iter().enumerate() {
-        let base = i * words;
-        instr_uses_defs(
-            item,
-            reg_count,
-            |r| {
-                let w = usize::from(r) / 64;
-                if w < words {
-                    uses[base + w] |= 1u64 << (usize::from(r) & 63);
-                }
-            },
-            |r| {
-                let w = usize::from(r) / 64;
-                if w < words {
-                    defs[base + w] |= 1u64 << (usize::from(r) & 63);
-                }
-            },
-        );
-    }
-    let mut live_in = List::with_capacity(n * words);
-    live_in.resize(n * words, 0u64);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in (0..n).rev() {
-            let item = &region.instructions[i];
-            let base = i * words;
-            let (s0, s1) = match &item.instr {
-                Instruction::Ret { .. } | Instruction::RetV => (None, None),
-                Instruction::Jmp { .. } => {
-                    (item.branch_target.map(|(t, _, _)| t).filter(|&t| t < n), None)
-                }
-                Instruction::JmpIf { .. }
-                | Instruction::JmpNot { .. }
-                | Instruction::JmpCmp { .. } => (
-                    item.branch_target.map(|(t, _, _)| t).filter(|&t| t < n),
-                    (i + 1 < n).then_some(i + 1),
-                ),
-                _ => ((i + 1 < n).then_some(i + 1), None),
-            };
-            for w in 0..words {
-                let mut out_w = 0u64;
-                if let Some(t) = s0 {
-                    out_w |= live_in[t * words + w];
-                }
-                if let Some(t) = s1 {
-                    out_w |= live_in[t * words + w];
-                }
-                let in_w = uses[base + w] | (out_w & !defs[base + w]);
-                if in_w != live_in[base + w] {
-                    live_in[base + w] = in_w;
-                    changed = true;
-                }
-            }
-        }
-    }
-    RegionLiveness {
-        words_per_instr: words,
-        live_in,
-    }
-}
+// ---- Branchless diamond if-conversion (uses shared `RegionLiveness` from `backend.rs`) ----
 
 #[derive(Clone, Copy)]
 enum ArmIntLeaf {
@@ -2485,32 +2209,6 @@ fn retire(asm: &mut AArch64Assembler, mut steps: usize) {
         asm.emit_add_imm(X6, X6, part as u32);
         steps -= part;
     }
-}
-
-/// Pure-Rust IEEE-754 `f64::exp` trampoline invoked by native baseline JIT
-/// regions for `MathSubOpcode::ExpF64` (exact parity with Tier-0, zero C/C++).
-extern "C" fn jit_math_exp_f64(x: f64) -> f64 {
-    x.exp()
-}
-
-/// Pure-Rust IEEE-754 `f64::ln` trampoline invoked by native baseline JIT
-/// regions for `MathSubOpcode::LogF64` (exact parity with Tier-0, zero C/C++).
-extern "C" fn jit_math_ln_f64(x: f64) -> f64 {
-    x.ln()
-}
-
-fn has_math_helper_calls(region: &VerifiedScalarRegion) -> bool {
-    region.instructions.iter().any(|item| {
-        !item.deopt_to_tier0
-            && matches!(
-                &item.instr,
-                Instruction::MathExtended { sub_op, operands }
-                    if matches!(
-                        decode_pure_unary_math_f64(*sub_op, operands),
-                        Some((MathSubOpcode::ExpF64 | MathSubOpcode::LogF64, _, _))
-                    )
-            )
-    })
 }
 
 pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedAArch64 {
