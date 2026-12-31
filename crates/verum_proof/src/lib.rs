@@ -24,6 +24,7 @@ pub mod one_loss;
 pub mod one_loss_execution;
 pub mod one_loss_source;
 pub mod one_loss_utf16;
+pub mod paid_admission;
 pub mod paid_attempts;
 pub mod paid_chain;
 pub mod paid_domain;
