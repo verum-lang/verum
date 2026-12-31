@@ -292,3 +292,42 @@ fn fixed_suffix_addresses_survive_neither_space_folding_nor_first_match() {
         );
     }
 }
+
+#[test]
+fn gst_bdcedfaf_binds_only_the_final_d_after_crlf_nbsp_and_emoji() {
+    // GST's raw suffix occupies [19, 32) in UTF-16. Only D is projected here.
+    let raw = "D E key.\r\nWho key? \u{a0}Pause.😀.\nD.".as_bytes();
+    let pin = approved(raw, &[Reply { start: 30, end: 31 }]);
+    let bytes = [Byte::Reply { start: 33, end: 34 }];
+    let log = [Entry {
+        observed: Some(r#"["d"]"#),
+        ..ANSWER
+    }];
+    let claim = Evidence {
+        source: raw,
+        rule: RULE,
+        locations: &bytes,
+    };
+    assert_eq!(check(pin, claim, &log).unwrap().as_ref(), &bytes);
+    for source in [
+        "D E key.\r\nWho key? \u{a0}Pause.😀.\nd.",
+        "D E key.\r\nWho key?\u{a0}Pause.😀.\nD.",
+    ] {
+        let changed = Evidence {
+            source: source.as_bytes(),
+            ..claim
+        };
+        assert_eq!(
+            check(pin, changed, &log),
+            Err(Projection(ByteError::SourceMismatch))
+        );
+    }
+    let first_d = Evidence {
+        locations: &[Byte::Reply { start: 0, end: 1 }],
+        ..claim
+    };
+    assert_eq!(
+        check(pin, first_d, &log),
+        Err(Projection(ByteError::LocationMismatch(0)))
+    );
+}
