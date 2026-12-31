@@ -61,9 +61,11 @@ impl Site {
         self.pc
     }
 
-    /// Both the read and write must avoid the private owner and result.
-    pub(super) fn scalar_destination(self, allowed: impl Fn(Reg) -> bool) -> Maybe<Reg> {
-        (allowed(self.receiver) && allowed(self.dst)).then_some(self.dst)
+    /// Use the same positional ABI as Call, with the receiver at argument 0.
+    pub(super) fn bind_operands<T>(self, mut bind: impl FnMut(Reg) -> Maybe<T>) -> Maybe<T> {
+        let dst = bind(self.dst)?;
+        bind(self.receiver)?;
+        Some(dst)
     }
 
     /// The producer is virtual. The current, verified frame owns the CallM,

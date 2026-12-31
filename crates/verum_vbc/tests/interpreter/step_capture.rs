@@ -240,3 +240,131 @@ fn view_proof_decodes_all_and_only_canonical_span_operands() {
     };
     assert!(Step::decode(0, 8, &unrelated, 5, Vocabulary::Views).is_none());
 }
+
+impl super::super::Cycle {
+    // The sites are candidate (constructor, binding) PCs in the same function.
+    // Neither a successful probe nor the child Cycle authorizes the parent.
+    pub(in crate::interpreter) fn nesting_probe(
+        module: &VbcModule,
+        caller: crate::FunctionId,
+        producer: crate::FunctionId,
+        sites: [(usize, usize); 2],
+        cleanup: impl Fn(u32, Reg, Reg, u32) -> verum_common::Maybe<u32>,
+    ) -> verum_common::Maybe<[usize; 4]> {
+        use super::{Body, CycleBounds, Opcode, Step, Vocabulary};
+        use verum_common::Maybe;
+
+        struct Region {
+            entry: usize,
+            bounds: CycleBounds,
+            result: Reg,
+            body: usize,
+            resume: usize,
+            flat: bool,
+            landing: u32,
+            excluded: [Maybe<u16>; 2],
+        }
+
+        let f = module.get_function(caller)?;
+        let producer = module.get_function(producer)?;
+        let decoded = Body::read_with(module, f, Vocabulary::LastUse, None)?;
+        let steps = decoded.steps.as_slice();
+        let straight = |s: &Step| {
+            s.fallthrough && s.target.is_none() && decoded.wire[s.pc] != Opcode::TryEnd as u8
+        };
+        let region = |(new, bind): (usize, usize)| -> Maybe<Region> {
+            let entry = decoded.index(new)?;
+            let header = decoded.index(bind)?;
+            let guard = header.checked_sub(1)?;
+            if decoded.wire[new] != Opcode::New as u8
+                || entry >= guard
+                || !steps[entry..guard].iter().all(straight)
+                || !steps[guard].handler
+            {
+                return None;
+            }
+            let landing = u32::try_from(steps[steps[guard].target?].pc).ok()?;
+            let pc = steps.get(header + 1)?.pc;
+            let result = steps[header].writes?;
+            let full = last_use(module, f, producer, pc, result, 1, 1)?;
+            let empty = last_use(module, f, producer, pc, result, 0, 0)?;
+            let body = decoded.index(full.end as usize)?;
+            let bounds = decoded.cycle_bounds(pc, body, result, producer.id)?;
+            if !full.foldable
+                || !empty.foldable
+                || full.condition != empty.condition
+                || result == bounds.receiver
+                || steps[decoded.index(empty.end as usize)?].target != Some(bounds.close + 1)
+            {
+                return None;
+            }
+            let resume =
+                decoded.index(
+                    cleanup(empty.end, empty.condition, bounds.receiver, landing)? as usize
+                )?;
+            // Every entry, including exception roots, must cross the constructor.
+            // Account for the skip over the rethrow block and the sole latch.
+            if resume <= bounds.close
+                || steps.iter().enumerate().any(|(i, s)| {
+                    s.target.is_some_and(|to| {
+                        (!(entry..resume).contains(&i) && (entry..resume).contains(&to))
+                            || (to == header && i != bounds.close)
+                    })
+                })
+            {
+                return None;
+            }
+            Some(Region {
+                entry,
+                bounds,
+                result,
+                body,
+                resume,
+                flat: full.cycle.is_some(),
+                landing,
+                excluded: [full.absent_handler, empty.absent_handler],
+            })
+        };
+        let parent = region(sites[0])?;
+        let child = region(sites[1])?;
+        if parent.flat
+            || !child.flat
+            || child
+                .excluded
+                .iter()
+                .chain(&parent.excluded)
+                .flatten()
+                .any(|&pc| [parent.landing, child.landing].contains(&u32::from(pc)))
+            || steps
+                .get(child.body..child.bounds.close)?
+                .iter()
+                .any(|s| s.handler || decoded.wire[s.pc] == Opcode::TryEnd as u8)
+            || !steps.get(parent.body..child.entry)?.iter().all(straight)
+            || !steps.get(child.resume..parent.bounds.close)?.iter().all(straight)
+        {
+            return None;
+        }
+        // The parent cursor stays live until its own cleanup. The child's
+        // discharged result and cursor must not leak into the next turn.
+        let untouched = |range: &[Step], regs: [Reg; 2]| {
+            range
+                .iter()
+                .all(|s| regs.iter().all(|&r| !s.reads_explicitly(r) && s.writes != Some(r)))
+        };
+        let child_slots = [child.bounds.receiver, child.result];
+        if !untouched(
+            &steps[parent.body..parent.bounds.close],
+            [parent.bounds.receiver, parent.result],
+        ) || !untouched(&steps[parent.body..child.entry], child_slots)
+            || !untouched(&steps[child.resume..parent.bounds.close], child_slots)
+        {
+            return None;
+        }
+        Some([
+            steps[parent.body].pc,
+            steps[child.entry].pc,
+            steps[child.resume].pc,
+            steps[parent.bounds.close].pc,
+        ])
+    }
+}

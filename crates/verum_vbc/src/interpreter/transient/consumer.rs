@@ -62,6 +62,14 @@ struct Body<'a> {
     steps: List<Step>,
 }
 
+// Indices in a single decoded body. A matching call and backedge establish
+// the interval only. They do not make the intervening operations executable.
+struct CycleBounds {
+    header: usize,
+    receiver: Reg,
+    close: usize,
+}
+
 impl<'a> Body<'a> {
     fn read(module: &'a VbcModule, f: &Function) -> Maybe<Self> {
         Self::read_with(module, f, Vocabulary::Ordinary, None)
@@ -163,14 +171,13 @@ impl<'a> Body<'a> {
     /// Restrict the scalar continuation to the actual binding which
     /// returned here. Targets in this body are already instruction indices,
     /// including exceptional edges. Keep one entry and a single backedge.
-    fn cycle(
+    fn cycle_bounds(
         &self,
         resume: usize,
         start: usize,
         result: Reg,
         producer: FunctionId,
-        method_pair: bool,
-    ) -> Maybe<super::Cycle> {
+    ) -> Maybe<CycleBounds> {
         let header = self.index(resume)?.checked_sub(1)?;
         let call = self.steps.get(header)?;
         let receiver = call.receiver?;
@@ -186,6 +193,20 @@ impl<'a> Body<'a> {
         if self.steps[close].fallthrough || self.steps[close].handler {
             return None;
         }
+        Some(CycleBounds { header, receiver, close })
+    }
+
+    fn cycle(
+        &self,
+        resume: usize,
+        start: usize,
+        result: Reg,
+        producer: FunctionId,
+        method_pair: bool,
+    ) -> Maybe<super::Cycle> {
+        let CycleBounds { header, receiver, close } =
+            self.cycle_bounds(resume, start, result, producer)?;
+        let call = &self.steps[header];
         let mut leaders = List::new();
         let mut exits = List::new();
         let mut continuation = start;

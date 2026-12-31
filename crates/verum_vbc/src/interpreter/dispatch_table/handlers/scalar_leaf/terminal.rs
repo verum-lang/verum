@@ -889,24 +889,30 @@ impl<'a> PrivateCall<'a> {
         Some(Self { state, plan, target, inputs, dst })
     }
 
+    pub(in crate::interpreter::dispatch_table::handlers) fn input_count(&self) -> usize {
+        usize::from(self.plan.inputs)
+    }
+
+    // A callee can skip an input, revisit it, or read arguments out of order.
+    // Supply its formal index and the corresponding caller register together.
     pub(in crate::interpreter::dispatch_table::handlers) fn evaluate<'s>(
         &'s self,
         retirement: &'s mut Retirement,
-        read: impl Fn(Reg) -> Value,
+        read: impl Fn(u16, Reg) -> Value,
     ) -> Maybe<(Reg, Value, u64, &'s [u16])> {
         // Only the selected edge is stable across iterations. The shadow
         // register can change its carrier, even on a receiver/dst alias.
         let (start, receiver) = match self.inputs {
             PrivateInputs::Direct(args) => (args.start, None),
             PrivateInputs::Float(reg) => {
-                let value = read(reg);
+                let value = read(0, reg);
                 if !value.is_float() {
                     return None;
                 }
                 (reg, Some(value))
             }
         };
-        let input = |i| receiver.unwrap_or_else(|| read(Reg(start.0 + i)));
+        let input = |i| receiver.unwrap_or_else(|| read(i, Reg(start.0 + i)));
         let (value, end) = self.plan.complete(self.state, self.target, Entry::Graph, retirement, input)?;
         // The loop path already includes the Call or CallM instruction.
         let extra = end.checked_sub(self.state.global_instruction_count)?.checked_sub(1)?;

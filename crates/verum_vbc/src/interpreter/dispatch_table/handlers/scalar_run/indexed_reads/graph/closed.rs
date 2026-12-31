@@ -1,8 +1,13 @@
 //! Run a linked Flow on the caller's private scalar versions.
 //! The link contains no addresses, values or claims about a future branch.
 //! Execution can discard the whole image until the producer commits.
-use super::super::{FunctionId, Heap, Owner, scope::Shadow};
-use super::{Calls, DirectStores, Exit, Flow, InterpreterState, Maybe, Reg, VALUES, Value, ValueDef};
+use super::super::{
+    FunctionId, Heap, Owner,
+    scope::{Inputs, Row, Shadow},
+};
+use super::{
+    Calls, DirectStores, Exit, Flow, InterpreterState, List, Maybe, Reg, VALUES, Value, ValueDef,
+};
 
 use crate::interpreter::registers::FrameSlots;
 
@@ -14,13 +19,34 @@ pub(super) struct Projection {
     incoming: [Reg; 4],
     slots: u16,
     layout: FrameSlots,
-    inputs: [u64; BLOCKS],
+    incoming_lanes: [u8; 3],
+    // One byte per static access in a wide frame, in execution order
+    // (SSA inputs by id, drops, outputs, call dst, positional call inputs).
+    // Each branch starts at its own offset. Narrow frames use register
+    // numbers directly and allocate nothing.
+    positions: Heap<[u8]>,
     descriptors: u64,
     accessed: u64,
     stores: u8,
 }
 
 impl Projection {
+    #[cfg(test)]
+    pub(super) fn position_bytes(&self) -> usize {
+        self.positions.len()
+    }
+
+    // A missing or displaced position rejects the entire preview. Never fall
+    // back to an unlinked caller slot, even if it shares the same low bits.
+    #[inline]
+    fn call_lane(&self, positions: &[u8], operand: usize, reg: Reg) -> Maybe<usize> {
+        if u32::from(self.slots) <= u64::BITS {
+            return (reg.0 < self.slots).then_some(usize::from(reg.0));
+        }
+        let i = usize::from(*positions.get(operand)?);
+        (self.layout.physical(i) == reg).then_some(i)
+    }
+
     fn link(flow: &Flow, caller: FunctionId, incoming: [Reg; 4], slots: u16) -> Maybe<Self> {
         if flow.observer.is_some()
             || flow.blocks.len() > BLOCKS
@@ -70,12 +96,17 @@ impl Projection {
             }
             visit(r)
         };
-        let allowed = |r| scalar(r).is_some();
-        let mut writes = scalar(condition)? | scalar(projection)? | scalar(index)?;
+        let incoming_bits = [scalar(condition)?, scalar(projection)?, scalar(index)?];
+        let mut writes = incoming_bits.into_iter().fold(0, |mask, bit| mask | bit);
         let mut roots = 0u64;
         let mut descriptors = 0u64;
         let mut retired = 0u64;
-        let mut inputs = [0; BLOCKS];
+        // Reserve exactly one byte per wide operand. Link has already
+        // computed row boundaries without fixing the physical layout.
+        let wide = u32::from(slots) > u64::BITS;
+        let count = flow.blocks.last()?.row(wide).end;
+        let mut positions = List::from_elem(0u8, count).into_boxed_slice();
+        let mut next = 0;
         for (n, block) in flow.blocks.iter().enumerate() {
             let plan = &block.plan;
             let expected = if n + 1 == flow.blocks.len() { stores } else { 0 };
@@ -90,18 +121,36 @@ impl Projection {
                 let r = owner.root();
                 roots |= scalar(r)?;
             }
-            for (id, def) in plan.values.iter().enumerate() {
-                match *def {
-                    ValueDef::IntegerInput(r) | ValueDef::Input(r) => {
-                        scalar(r)?;
-                        inputs[n] |= 1u64 << id;
-                    }
-                    ValueDef::Store(..) if !flow.writes => return None,
-                    _ => {}
+            // Insertions never move earlier lanes, including when the low
+            // bits of two physical registers collide. Only this projection
+            // owns these positions. Relinking builds a fresh table.
+            let span = block.row(wide);
+            if span.start != next {
+                return None;
+            }
+            next = span.end;
+            let mut row = positions.get_mut(span)?.iter_mut();
+            let mut bind = |r| {
+                let bit = scalar(r)?;
+                if wide {
+                    *row.next()? = bit.trailing_zeros() as u8;
                 }
+                Some(bit)
+            };
+            plan.link_inputs(flow.writes, |_, r| bind(r).map(|_| ()))?;
+            for drop in &block.drops {
+                // A later definition can replace Unit. It must still publish
+                // this physical slot after the generation is advanced.
+                plan.current(drop.reg)?;
+                if let Some(id) = drop.source
+                    && matches!(plan.values.get(usize::from(id))?, ValueDef::Field(_))
+                {
+                    return None;
+                }
+                retired |= bind(drop.reg)?;
             }
             for &(r, id) in &plan.outputs {
-                let bit = scalar(r)?;
+                let bit = bind(r)?;
                 // A surviving GetF is the original List descriptor, never
                 // its backing or the projected iterator. read_roots checks
                 // both the immutable record and the live descriptor again
@@ -114,35 +163,32 @@ impl Projection {
                 }
                 writes |= bit;
             }
-            for drop in &block.drops {
-                // A later definition can replace Unit. It must still publish
-                // this physical slot after the generation is advanced.
-                plan.current(drop.reg)?;
-                if let Some(id) = drop.source
-                    && matches!(plan.values.get(usize::from(id))?, ValueDef::Field(_))
-                {
-                    return None;
-                }
-                retired |= scalar(drop.reg)?;
-            }
-            let dst = match block.exit {
-                Exit::Call { site, .. } => site.scalar_destination(allowed)?,
+            // Keep the call suffix separate from the sequential block reads.
+            // Its first position is the destination, the rest are addressed
+            // by formal index. Visiting it does not authorize a target.
+            match block.exit {
+                Exit::Call { site, .. } => writes |= site.bind_operands(&mut bind)?,
                 Exit::Method {
                     site,
                     next: Some(_),
-                } if flow.calls == Calls::PrivateMethods => site.scalar_destination(allowed)?,
-                Exit::LeaveUnless { .. } if flow.calls == Calls::PrivateMethods => continue,
+                } if flow.calls == Calls::PrivateMethods => {
+                    writes |= site.bind_operands(&mut bind)?
+                }
+                Exit::LeaveUnless { .. } if flow.calls == Calls::PrivateMethods => {}
                 Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
-                _ => continue,
-            };
-            writes |= scalar(dst)?;
+                _ => {}
+            }
+            if row.len() != 0 {
+                return None;
+            }
         }
         (roots & writes == 0 && retired & descriptors == 0).then_some(Self {
             descriptors,
             caller,
             incoming,
             slots,
-            inputs,
+            incoming_lanes: incoming_bits.map(|bit| bit.trailing_zeros() as u8),
+            positions,
             layout: layout.into_inner(),
             accessed: accessed.get(),
             stores,
@@ -163,10 +209,16 @@ impl Flow {
         methods: Maybe<([u16; 2], Maybe<(u16, u16)>)>,
     ) -> Maybe<()> {
         self.closed = Projection::link(self, caller, incoming, slots).map(Heap::new);
-        match methods {
+        let validated = match methods {
             Some((resumes, skip)) => self.checked_methods(resumes, skip),
             None => (self.calls != Calls::PrivateMethods).then_some(()),
+        };
+        // An ordinary flow may run without a closed projection. A rejected
+        // method proof must not leave even a well-formed candidate usable.
+        if validated.is_none() {
+            self.closed = None;
         }
+        validated
     }
 
     pub(in super::super) fn preview_closed(
@@ -202,7 +254,7 @@ impl Flow {
         }
         image.layout = proof.layout;
         image.accessed = proof.accessed;
-        let [_, cond, projection, index] = incoming;
+        let [cond, projection, index] = proof.incoming_lanes.map(usize::from);
         let mut roots: [Maybe<super::super::ReadRoots<'_>>; BLOCKS] = [const { None }; BLOCKS];
         let mut calls = [const { None }; BLOCKS];
         let mut retirement = Default::default();
@@ -212,9 +264,9 @@ impl Flow {
             if !item.is_inline_int() {
                 return None;
             }
-            image.write_graph(cond, Value::from_bool(false))?;
-            image.write_graph(projection, item)?;
-            image.write_graph(index, item)?;
+            image.put(cond, Value::from_bool(false));
+            image.put(projection, item);
+            image.put(index, item);
             let mut fresh = 0u64;
             let mut at = 0;
             let mut choice = 0;
@@ -241,21 +293,27 @@ impl Flow {
                     }
                     roots[at] = Some(local);
                 }
-                let ready = proof.inputs[at];
-                image.bind_inputs::<true>(state, plan, ready, &mut lanes)?;
+                let mut row = if u32::from(proof.slots) <= u64::BITS {
+                    Row::Narrow
+                } else {
+                    Row::Wide(proof.positions.get(block.row(true))?)
+                };
+                // A linked block consumes all entry versions in SSA order.
+                // Only the linear continuation may carry invariant lanes.
                 plan.evaluate_bound(
                     state,
-                    parent.reg_base,
+                    Inputs::Closed(image, &mut row),
                     &mut lanes,
-                    ready,
+                    0,
                     journal.as_deref_mut(),
                     roots[at].as_ref()?,
                 )?;
                 for drop in &block.drops {
-                    let bit = 1u64 << image.layout.lane(drop.reg)?;
+                    let i = row.take(&image.layout, drop.reg)?;
+                    let bit = 1u64 << i;
                     let value = match drop.source {
                         Some(id) => lanes[usize::from(id)],
-                        None if fresh & bit != 0 => image.input(state, drop.reg)?,
+                        None if fresh & bit != 0 => image.input_at(state, drop.reg, i),
                         None => return None,
                     };
                     let valid = if drop.float {
@@ -266,12 +324,17 @@ impl Flow {
                     if !valid {
                         return None;
                     }
-                    image.retire_numeric(drop.reg)?;
+                    image.retire_numeric(i)?;
                     fresh &= !bit;
                 }
                 for &(reg, id) in &plan.outputs {
-                    fresh |= image.write_graph(reg, lanes[usize::from(id)])?;
+                    let i = row.take(&image.layout, reg)?;
+                    fresh |= image.put(i, lanes[usize::from(id)]);
                 }
+                let operands = row.call_operands();
+                debug_assert!(
+                    operands.is_empty() || matches!(block.exit, Exit::Call { .. } | Exit::Method { .. })
+                );
                 // Flow::link accounts for the initial Mov and each taken opcode.
                 // Add only the dynamic cost of the actual callee path.
                 let next = match block.exit {
@@ -282,31 +345,42 @@ impl Flow {
                     } => {
                         let call = match &mut calls[at] {
                             Some(call) => call,
-                            slot => slot.insert(match block.exit {
-                                Exit::Call { site, .. } => site.bind(state)?,
-                                Exit::Method { site, .. } => site.bind(
-                                    state,
-                                    proof.caller,
-                                    self.blocks.get(usize::from(next))?.pc,
-                                )?,
-                                _ => return None,
-                            }),
+                            slot => {
+                                let bound = match block.exit {
+                                    Exit::Call { site, .. } => site.bind(state)?,
+                                    Exit::Method { site, .. } => site.bind(
+                                        state,
+                                        proof.caller,
+                                        self.blocks.get(usize::from(next))?.pc,
+                                    )?,
+                                    _ => return None,
+                                };
+                                if u32::from(proof.slots) > u64::BITS
+                                    && operands.len() != 1 + bound.input_count()
+                                {
+                                    return None;
+                                }
+                                slot.insert(bound)
+                            }
                         };
                         // A selected call may only read the operands admitted
                         // at link time. An absent lane invalidates the preview.
                         let missing = std::cell::Cell::new(false);
-                        let (dst, result, extra, delta) = call.evaluate(&mut retirement, |reg| {
-                            image.input(state, reg).unwrap_or_else(|| {
-                                missing.set(true);
-                                Value::unit()
-                            })
+                        let (dst, result, extra, delta) = call.evaluate(&mut retirement, |id, reg| {
+                            match proof.call_lane(operands, 1 + usize::from(id), reg) {
+                                Some(i) => image.input_at(state, reg, i),
+                                None => {
+                                    missing.set(true);
+                                    Value::unit()
+                                }
+                            }
                         })?;
                         if missing.get() {
                             return None;
                         }
                         image.add_frame(delta)?;
                         steps = steps.checked_add(extra)?;
-                        fresh |= image.write_graph(dst, result)?;
+                        fresh |= image.put(proof.call_lane(operands, 0, dst)?, result);
                         #[cfg(feature = "heap_census")]
                         {
                             // The binding in calls[at] is stable throughout

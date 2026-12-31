@@ -142,6 +142,15 @@ struct Plan {
 }
 
 impl Plan {
+    // The float region can end at its instruction limit or before another
+    // supported scalar operation. Only its actual exit proves a backedge.
+    fn linear_exit(&self) -> (u32, &[Reg]) {
+        match self.continuation.as_deref() {
+            Some(tail) => tail.closed_exit(),
+            None => (self.resume, &[]),
+        }
+    }
+
     /// Compute loop invariants over value numbers. This is a property of a
     /// particular incoming call edge, not just the byte PC of this read.
     /// The producer can write the cursor's memory. No load is invariant,
@@ -452,7 +461,14 @@ impl Plan {
         writes: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<()> {
         let roots = self.read_roots(state, base, ReadScope::Physical(reads))?;
-        self.evaluate_bound(state, base, values, ready, writes, &roots)
+        self.evaluate_bound(
+            state,
+            scope::Inputs::Frame(base),
+            values,
+            ready,
+            writes,
+            &roots,
+        )
     }
 
     fn read_roots<'a>(
@@ -530,7 +546,7 @@ impl Plan {
     fn evaluate_bound(
         &self,
         state: &InterpreterState,
-        base: u32,
+        mut inputs: scope::Inputs<'_, '_>,
         values: &mut [Value; VALUES],
         ready: u64,
         mut writes: Maybe<&mut DirectStores<'_>>,
@@ -567,15 +583,9 @@ impl Plan {
             let value = self.values[i];
             let integer = |operand: Integer| operand.get(values, private, words);
             values[i] = match value {
-                ValueDef::IntegerInput(reg) => {
-                    let value = state.registers.get(base, reg);
-                    if !value.is_inline_int() {
-                        return None;
-                    }
-                    value
-                }
+                ValueDef::IntegerInput(reg) => inputs.read(state, reg, true)?,
                 ValueDef::Field(owner) => fields[owner as usize],
-                ValueDef::Input(reg) => state.registers.get(base, reg),
+                ValueDef::Input(reg) => inputs.read(state, reg, false)?,
                 ValueDef::NumericConstant(id) => {
                     // A cached value or a non-immediate literal belongs to
                     // load_constant. Speculation must not populate that cache
@@ -877,18 +887,20 @@ impl Cache {
         };
         let incoming = [result, condition, output, dst];
         let graph = cycle.and_then(|scope| {
-            // Keep a previously joined, banked scalar continuation. Only
-            // prove a graph here when the linear plan ends short of the loop.
+            let linear = reads.and_then(|i| self.sites[i as usize].as_ref()?.2.as_ref());
             if incoming.contains(&scope.receiver)
-                || reads
-                    .and_then(|i| self.sites[i as usize].as_ref()?.2.as_ref())
-                    .is_some_and(|p| p.continuation.is_some() || p.resume as usize == scope.header)
+                || linear.is_some_and(|p| p.linear_exit().0 as usize == scope.header)
             {
                 return None;
             }
             let i = u8::try_from(self.graphs.len()).ok()?;
             let mut flow = graph::Flow::link(code, pc, slots, scope)?;
             flow.bind_projection(caller, incoming, slots, None)?;
+            // Keep an existing float suffix if its replacement could lose
+            // register coverage or needs a dynamic call before the backedge.
+            if linear.is_some_and(|p| p.continuation.is_some()) && !flow.covers_linear_tail() {
+                return None;
+            }
             self.graphs.push(flow);
             Some(ProjectionGraph::Ordinary(i))
         });

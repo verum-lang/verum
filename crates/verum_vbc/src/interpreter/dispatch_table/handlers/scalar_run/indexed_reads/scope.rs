@@ -9,7 +9,92 @@ use crate::interpreter::registers::{FrameSlots, GEN_MAX, SlotSet};
 const SLOTS: usize = u64::BITS as usize;
 const MAX_TURNS: usize = 64;
 
+// Sparse rows are in SSA order, followed by retirements, outputs and
+// the call suffix. A missing wide operand never falls back to a direct slot.
+pub(super) enum Row<'a> {
+    Linear,
+    Narrow,
+    Wide(&'a [u8]),
+}
+
+impl<'a> Row<'a> {
+    #[inline]
+    pub(super) fn take(&mut self, layout: &FrameSlots, reg: Reg) -> Maybe<usize> {
+        let i = match self {
+            Self::Linear | Self::Narrow => usize::from(reg.0),
+            Self::Wide(bytes) => {
+                let (&lane, rest) = bytes.split_first()?;
+                *bytes = rest;
+                usize::from(lane)
+            }
+        };
+        debug_assert_eq!(layout.physical(i), reg);
+        Some(i)
+    }
+
+    #[inline]
+    pub(super) fn call_operands(self) -> &'a [u8] {
+        match self {
+            Self::Linear | Self::Narrow => &[],
+            Self::Wide(bytes) => bytes,
+        }
+    }
+}
+
+pub(super) enum Inputs<'s, 'r> {
+    Frame(u32),
+    Closed(&'s Shadow, &'s mut Row<'r>),
+}
+
+impl Inputs<'_, '_> {
+    // Read only on the definition's turn in the topological evaluator.
+    // The block publishes its SSA outputs to the shadow after evaluation,
+    // so every input still denotes the version at entry.
+    #[inline]
+    pub(super) fn read(
+        &mut self,
+        state: &InterpreterState,
+        reg: Reg,
+        integer: bool,
+    ) -> Maybe<Value> {
+        let value = match self {
+            Self::Frame(base) => state.registers.get(*base, reg),
+            Self::Closed(image, row) => {
+                let i = row.take(&image.layout, reg)?;
+                let value = image.input_at(state, reg, i);
+                // Only a graph join can carry Bool and Unit. Never accept
+                // a descriptor or admit Float as an integer operand.
+                if !value.is_inline_int()
+                    && !value.is_float()
+                    && (matches!(row, Row::Linear) || !(value.is_bool() || value.is_unit()))
+                {
+                    return None;
+                }
+                value
+            }
+        };
+        (!integer || value.is_inline_int()).then_some(value)
+    }
+}
+
 impl Plan {
+    // Binding and evaluation visit inputs in the same ascending SSA order.
+    // The caller validates the entire read set before any turn can run.
+    pub(super) fn link_inputs(
+        &self,
+        stores: bool,
+        mut visit: impl FnMut(usize, Reg) -> Maybe<()>,
+    ) -> Maybe<()> {
+        for (id, node) in self.values.iter().enumerate() {
+            match *node {
+                ValueDef::IntegerInput(r) | ValueDef::Input(r) => visit(id, r)?,
+                ValueDef::Store(..) if !stores => return None,
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
     // The producer and its cursor have no physical lifetime in this scope.
     // Reads from older frames must be immutable. read_roots validates the
     // live generation and protects both halves of each borrowed List
@@ -80,43 +165,13 @@ impl Shadow {
         Some(())
     }
 
-    // Input value numbers always mean the version on block entry. No lane
-    // sees an intermediate write to its physical slot. The graph can also
-    // pass Bool and Unit over a join, unlike a numeric continuation.
     #[inline]
-    pub(super) fn bind_inputs<const JOIN: bool>(
-        &self,
-        state: &InterpreterState,
-        plan: &Plan,
-        mut pending: u64,
-        lanes: &mut [Value; VALUES],
-    ) -> Maybe<()> {
-        while pending != 0 {
-            let id = pending.trailing_zeros() as usize;
-            pending &= pending - 1;
-            let node = plan.values[id];
-            let (ValueDef::IntegerInput(r) | ValueDef::Input(r)) = node else {
-                return None;
-            };
-            let value = self.input(state, r)?;
-            if !value.is_inline_int()
-                && (matches!(node, ValueDef::IntegerInput(_))
-                    || !(value.is_float() || JOIN && (value.is_bool() || value.is_unit())))
-            {
-                return None;
-            }
-            lanes[id] = value;
-        }
-        Some(())
-    }
-
-    pub(super) fn input(&self, state: &InterpreterState, reg: Reg) -> Maybe<Value> {
-        let i = self.layout.lane(reg)?;
-        Some(if self.written & (1u64 << i) != 0 {
+    pub(super) fn input_at(&self, state: &InterpreterState, reg: Reg, i: usize) -> Value {
+        if self.written & (1u64 << i) != 0 {
             self.slots[i]
         } else {
             state.get_reg(reg)
-        })
+        }
     }
 
     // The linear plan has already checked every bit against its narrow frame.
@@ -124,19 +179,14 @@ impl Shadow {
         self.put(usize::from(reg.0), value);
     }
 
-    pub(super) fn write_graph(&mut self, reg: Reg, value: Value) -> Maybe<u64> {
-        Some(self.put(self.layout.lane(reg)?, value))
-    }
-
-    fn put(&mut self, i: usize, value: Value) -> u64 {
+    pub(super) fn put(&mut self, i: usize, value: Value) -> u64 {
         let bit = 1u64 << i;
         self.written |= bit;
         self.slots[i] = value;
         bit
     }
 
-    pub(super) fn retire_numeric(&mut self, reg: Reg) -> Maybe<()> {
-        let i = self.layout.lane(reg)?;
+    pub(super) fn retire_numeric(&mut self, i: usize) -> Maybe<()> {
         self.drops[i] = self.drops[i].checked_add(1)?;
         Some(())
     }
@@ -202,10 +252,7 @@ impl Shadow {
         // A mixed read/float block already contains its backedge. The
         // other representation has a separate continuation and drop map.
         let tail = plan.continuation.as_deref();
-        let (resume, retire): (u32, &[Reg]) = match tail {
-            Some(tail) => tail.closed_exit(),
-            None => (plan.resume, &[]),
-        };
+        let (resume, retire) = plan.linear_exit();
         if resume != header || !retire.iter().copied().all(independent) {
             return None;
         }
@@ -267,26 +314,19 @@ impl Shadow {
         // need checking at each dynamic index.
         let roots = plan.closed_roots(state, frame.reg_base)?;
         let mut lanes = [Value::unit(); VALUES];
-        let mut inputs = 0_u64;
-        let mut varying = 0_u64;
-        for (id, node) in plan.values.iter().enumerate() {
-            match *node {
-                ValueDef::IntegerInput(r) | ValueDef::Input(r) => {
-                    if !independent(r) {
-                        return None;
-                    }
-                    inputs |= 1u64 << id;
-                    if writable & (1u64 << r.0) != 0 {
-                        varying |= 1u64 << id;
-                    }
-                }
-                ValueDef::Store(..) => return None,
-                _ => {}
+        let mut stable = 0_u64;
+        plan.link_inputs(false, |id, r| {
+            if !independent(r) {
+                return None;
             }
-        }
-        let mut ready = inputs;
+            if writable & (1u64 << r.0) == 0 {
+                stable |= 1u64 << id;
+            }
+            Some(())
+        })?;
+        let mut ready = 0_u64;
         for (id, r) in tail.into_iter().flat_map(|t| t.external_inputs()) {
-            if !independent(r) || id >= VALUES {
+            if !independent(r) || id < plan.values.len() || id >= VALUES {
                 return None;
             }
             ready |= 1u64 << id;
@@ -308,12 +348,20 @@ impl Shadow {
             image.write(cond, Value::from_bool(false));
             image.write(payload, value);
             image.write(index, value);
-            image.bind_inputs::<false>(state, plan, inputs, &mut lanes)?;
-            inputs = varying;
-            plan.evaluate_bound(state, frame.reg_base, &mut lanes, ready, None, &roots)?;
+            plan.evaluate_bound(
+                state,
+                Inputs::Closed(&image, &mut Row::Linear),
+                &mut lanes,
+                ready,
+                None,
+                &roots,
+            )?;
+            ready |= stable;
             if let Some(tail) = tail {
                 for (id, r) in tail.external_inputs() {
-                    lanes[id] = image.input(state, r)?;
+                    // The suffix owns a separate operand contract. Its
+                    // external inputs were validated against this narrow frame.
+                    lanes[id] = image.input_at(state, r, usize::from(r.0));
                 }
                 tail.evaluate(&state.registers, frame.reg_base, &mut lanes, ready)?;
             }

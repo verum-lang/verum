@@ -116,6 +116,7 @@ impl Cache {
             let done = matches!(exit, Exit::Method { next: None, .. });
             blocks.push(Block {
                 pc: entry,
+                positions: 0..0,
                 plan,
                 drops,
                 exit,
@@ -241,6 +242,7 @@ fn link_return(
         let done = matches!(exit, Exit::Back);
         blocks.push(Block {
             pc: entry,
+            positions: 0..0,
             plan,
             drops,
             exit,

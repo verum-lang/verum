@@ -1293,7 +1293,10 @@ fn private_method_graph_keeps_the_parent_call_separate() {
         let args = RegRange::new(Reg(0), 1);
         let call = super::PrivateCall::bind(s, ROOT, args, Reg(0)).unwrap();
         let mut retirement = Default::default();
-        let (dst, result, steps, delta) = call.evaluate(&mut retirement, |r| s.get_reg(r))?;
+        let (dst, result, steps, delta) = call.evaluate(&mut retirement, |id, r| {
+            assert_eq!((id, r), (0, Reg(0)));
+            s.get_reg(r)
+        })?;
         assert_eq!(dst, Reg(0));
         assert_eq!(result.to_bits(), Value::from_f64(2.0_f64.ln()).to_bits());
         assert_eq!(delta, &[2, 2, 3, 2, 2, 2, 4, 4, 4, 4, 6, 4, 4]);
@@ -1922,15 +1925,15 @@ fn conditional_private_call_rechecks_the_path_and_the_paid_handler_matches_dispa
         // The private graph has not yet paid for Call. Only the shorter
         // branch fits. Reuse the same binding but read the active input.
         let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
-        assert!(binding.evaluate(&mut retirement, |_| input).is_none());
-        assert!(binding.evaluate(&mut retirement, |_| Value::from_bool(false)).is_none());
-        let (dst, value, extra, delta) = binding.evaluate(&mut retirement, |_| Value::from_f64(21.)).unwrap();
+        assert!(binding.evaluate(&mut retirement, |_, _| input).is_none());
+        assert!(binding.evaluate(&mut retirement, |_, _| Value::from_bool(false)).is_none());
+        let (dst, value, extra, delta) = binding.evaluate(&mut retirement, |_, _| Value::from_f64(21.)).unwrap();
         assert_eq!((dst, value.bits(), extra), (Reg(0), Value::from_f64(21.).bits(), 7));
         assert_eq!(delta, &[2, 2, 3, 2, 2, 2]);
     }
     a.config.max_instructions = 10;
     let binding = super::PrivateCall::bind(a, ROOT, args, Reg(0)).unwrap();
-    let (_, result, extra, delta) = binding.evaluate(&mut retirement, |_| input).unwrap();
+    let (_, result, extra, delta) = binding.evaluate(&mut retirement, |_, _| input).unwrap();
     assert_eq!((result.bits(), extra), (Value::from_f64(21.).bits(), 8));
     assert_eq!(delta, &[2, 2, 4, 2, 2, 2]);
     assert_eq!((a.pc(), a.global_instruction_count, a.get_reg(Reg(0)).bits()), (1, 1, input.bits()));
@@ -2028,4 +2031,51 @@ fn conditional_requires_forward_instruction_boundaries_and_bounded_work() {
     }
     too_long.bytecode.extend_from_slice(&m.bytecode);
     assert!(!valid(&too_long.bytecode));
+}
+
+#[test]
+fn conditional_direct_math_charges_the_selected_ops_and_rejects_a_predicate_input() {
+    use crate::instruction::{CompareOp, MathSubOpcode};
+    let body = |src: u8| {
+        let mut m = VbcModule::new("conditional_math".into());
+        let high = m.add_constant(Constant::Float(20.0));
+        let one = m.add_constant(Constant::Float(1.0));
+        function(
+            &mut m, "select", TypeId::FLOAT, TypeId::FLOAT, WIDTH,
+            &[
+                I::LoadK { dst: Reg(2), const_id: high.0 },
+                I::CmpF { op: CompareOp::Gt, dst: Reg(3), a: Reg(0), b: Reg(2) },
+                I::JmpNot { cond: Reg(3), offset: 3 },
+                I::Mov { dst: Reg(1), src: Reg(0) },
+                I::Jmp { offset: 5 },
+                I::MathExtended { sub_op: MathSubOpcode::ExpF64 as u8, operands: vec![1, src] },
+                I::LoadK { dst: Reg(2), const_id: one.0 },
+                I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(1), a: Reg(2), b: Reg(1) },
+                I::MathExtended { sub_op: MathSubOpcode::LogF64 as u8, operands: vec![1, 1] },
+                I::Ret { value: Reg(1) },
+            ],
+        );
+        m
+    };
+    let m = body(0);
+    for x in [21.0, 20.0, -0.0, f64::NEG_INFINITY] {
+        let input = Value::from_f64(x);
+        let mut wire = cold(m.clone());
+        let mut fast = cold(m.clone());
+        let (steps, expected) = sequential(enter(&mut wire, input));
+        assert_eq!(steps, if x > 20.0 { 6 } else { 8 });
+        let state = enter(&mut fast, input);
+        assert!(terminal_return(state, ROOT).is_none());
+        state.config.max_instructions = steps - 1;
+        assert!(terminal_return(state, ROOT).is_none());
+        assert_eq!((state.pc(), state.global_instruction_count), (0, 1));
+        assert!(state.get_reg(Reg(1)).is_unit());
+        state.config.max_instructions = steps;
+        let (_, answer) = terminal_return(state, ROOT).expect("closed conditional math path");
+        assert!(matches!(answer, Ok(DispatchResult::FinalReturn(v)) if v.bits() == expected.bits()));
+        assert_eq!(state.global_instruction_count, steps);
+    }
+    let vm = cold(m);
+    let mut plan = super::Plan { width: WIDTH, inputs: 1, ..Default::default() };
+    assert!(super::selection::Graph::build(&vm.state, &body(3).bytecode, &mut plan).is_none());
 }

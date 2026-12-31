@@ -271,6 +271,22 @@ fn writes_match_physical_dispatch_including_alias_budget_and_root_loan() {
 }
 
 #[test]
+fn a_late_invalid_integer_input_discards_the_first_aliasing_store() {
+    let program = Program {
+        turns: 4,
+        scatter: false,
+    };
+    let (mut vm, resume, _) = program.warm(false, true);
+    let s = &mut vm.state;
+    program.close(s, resume);
+    prepare(s);
+    // The first SetE stages r9, and the read through r12 forwards it.
+    // Only then does the second AddI demand the entry version of r11.
+    s.set_reg(Reg(11), Value::from_f64(1.5));
+    refuse(s);
+}
+
+#[test]
 fn the_sixty_fifth_write_does_not_publish_a_prefix() {
     let p = Program {
         turns: 33,
@@ -774,4 +790,186 @@ fn scalar_call_store_checks_the_combined_clock_before_commit() {
             }
         }
     }
+}
+
+fn nested_image(edit: fn(&mut List<I>)) -> (crate::VbcModule, u32) {
+    program(false, SLOTS, false, |m, code| {
+        let field = |field_idx| I::SetF { obj: Reg(11), field_idx, value: Reg(12) };
+        let add =
+            |dst, b| I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(dst), a: Reg(6), b: Reg(b) };
+        let release = || I::DropTyped { src: Reg(10), type_ref: OWNER };
+        code[3] = I::LoadI { dst: Reg(2), value: 2 };
+        code[9] = I::TryBegin { handler_offset: 49 - 9 };
+        code[13] = I::JmpIf { cond: Reg(2), offset: 46 - 13 };
+        // Each child sees prior stores to the same list. The parent reads
+        // the final child store before writing its own output.
+        drop(code.splice(
+            16..26,
+            [
+                I::GetE { dst: Reg(6), arr: Reg(5), idx: Reg(4) },
+                I::New { dst: Reg(11), type_id: CELL.0, field_count: 3 },
+                I::LoadI { dst: Reg(12), value: 0 },
+                field(0),
+                I::LoadI { dst: Reg(12), value: 3 },
+                field(1),
+                I::LoadFalse { dst: Reg(12) },
+                field(2),
+                I::Call { dst: Reg(11), func_id: PASS.0, args: RegRange::new(Reg(11), 1) },
+                I::Mov { dst: Reg(10), src: Reg(11) },
+                I::TryBegin { handler_offset: 40 - 26 },
+                I::BindMethodReceiver { type_ref: OWNER },
+                I::CallM {
+                    dst: Reg(11),
+                    receiver: Reg(10),
+                    method_id: m.intern_string("dyn:returning.Step.advance").0,
+                    args: RegRange::default(),
+                },
+                I::IsVar { dst: Reg(12), value: Reg(11), tag: 0 },
+                I::JmpIf { cond: Reg(12), offset: 37 - 30 },
+                I::GetVariantData { dst: Reg(13), variant: Reg(11), field: 0 },
+                I::Mov { dst: Reg(14), src: Reg(13) },
+                I::GetE { dst: Reg(9), arr: Reg(5), idx: Reg(14) },
+                add(6, 9),
+                I::SetE { arr: Reg(5), idx: Reg(4), value: Reg(6) },
+                I::Jmp { offset: 27 - 36 },
+                release(),
+                I::TryEnd,
+                I::Jmp { offset: 42 - 39 },
+                release(),
+                I::RethrowException,
+                I::GetE { dst: Reg(9), arr: Reg(5), idx: Reg(4) },
+                add(9, 9),
+                I::SetE { arr: Reg(17), idx: Reg(4), value: Reg(9) },
+                I::Jmp { offset: 10 - 45 },
+            ],
+        ));
+        edit(code);
+    })
+}
+
+fn nested_pcs(m: &crate::VbcModule) -> [usize; 52] {
+    let base = m.get_function(CALLER).unwrap().bytecode_offset as usize;
+    let mut cursor = base;
+    std::array::from_fn(|_| {
+        let pc = cursor - base;
+        decode_instruction(&m.bytecode, &mut cursor).unwrap();
+        pc
+    })
+}
+
+#[test]
+fn nested_cycles_keep_their_own_entry_latch_and_unwind_edges() {
+    use crate::interpreter::transient::Cycle;
+    let check = |edit: fn(&mut List<I>)| {
+        let (m, _) = nested_image(edit);
+        let pc = nested_pcs(&m);
+        let caller = m.get_function(CALLER)?;
+        let start = caller.bytecode_offset as usize;
+        let wire = m.bytecode.get(start..start + caller.bytecode_length as usize)?;
+        let mut ty = Default::default();
+        encode_type_ref(&m.get_function(PASS)?.return_type, &mut ty);
+        let split = Cycle::nesting_probe(
+            &m,
+            CALLER,
+            FunctionId(0),
+            [(pc[0], pc[10]), (pc[17], pc[27])],
+            |end, cond, owner, landing| cleanup(wire, end, cond, owner, landing, &ty),
+        )?;
+        assert_eq!(split, [pc[15], pc[17], pc[42], pc[45]]);
+        Some(())
+    };
+    assert!(check(|_| {}).is_some());
+    for edit in [
+        // External entry, interior branch, non-local exception, wrong exit.
+        (|c: &mut List<I>| c[6] = I::Jmp { offset: 27 - 6 }) as fn(&mut List<I>),
+        |c| c[16] = I::Jmp { offset: 33 - 16 },
+        |c| c[26] = I::TryBegin { handler_offset: 49 - 26 },
+        |c| c[30] = I::JmpIf { cond: Reg(12), offset: 46 - 30 },
+        |c| c[36] = I::Jmp { offset: 10 - 36 },
+        |c| c[37] = I::DropTyped { src: Reg(0), type_ref: OWNER },
+        |c| c[38] = I::Nop,
+        |c| c[33] = I::TryEnd,
+        |c| c[41] = I::RetV,
+        // Leaking an owner or a result prevents independent retirement.
+        |c| c[33] = I::Mov { dst: Reg(9), src: Reg(0) },
+        |c| c[16] = I::Mov { dst: Reg(6), src: Reg(11) },
+        |c| c[42] = I::Mov { dst: Reg(9), src: Reg(11) },
+        |c| c[43] = I::Mov { dst: Reg(0), src: Reg(9) },
+    ] {
+        assert!(check(edit).is_none());
+    }
+}
+
+#[test]
+fn nested_commits_preserve_prior_stores_on_a_late_child_budget_miss() {
+    const CHILD: u64 = 12 + 3 * (24 + 4) + 20;
+    const TURN: u64 = 24 + 1 + CHILD + 4;
+    const SECOND: u64 = 160 + 12 + TURN + 24 + 1;
+    const END: u64 = 160 + 12 + 2 * TURN + 20;
+    let (m, resume) = nested_image(|_| {});
+    let pcs = nested_pcs(&m);
+    let run = |counted: bool| {
+        let mut vm = frames(&m, SLOTS);
+        let s = &mut vm.state;
+        let inputs = |s: &mut InterpreterState| {
+            for (r, values) in [(5, &[1., 2., 3.][..]), (17, &[0., 0.][..])] {
+                let numbers = List::from_iter(values.iter().copied().map(Value::from_f64));
+                let data = words(s, TypeId::UNIT, numbers.as_slice());
+                let n = Value::from_i64(numbers.len() as i64);
+                let list = words(s, TypeId::LIST, &[n, n, data]);
+                s.set_reg(Reg(r), list);
+            }
+            prepare(s);
+        };
+        let until = |s: &mut InterpreterState, pc: u32, end: u64| {
+            for _ in 0..END {
+                if (s.call_stack.depth(), s.pc(), s.global_instruction_count) == (2, pc, end) {
+                    return;
+                }
+                step(s);
+            }
+            panic!("did not reach {pc} at {end}");
+        };
+        inputs(s);
+        for _ in 0..4 {
+            prepare(s);
+            until(s, resume, END);
+        }
+        inputs(s);
+        s.config.count_instructions = counted;
+        s.config.max_instructions = SECOND + CHILD - 1;
+        let versions =
+            |s: &InterpreterState| [0, 10].map(|r| s.registers.get_generation(s.reg_base() + r));
+        let before = versions(s);
+        until(s, pcs[17] as u32, SECOND);
+        let first = snapshot(s);
+        assert_eq!(
+            first.as_slice(),
+            [7., 2., 3., 14., 0.].map(|x| Value::from_f64(x).bits()).as_slice()
+        );
+        assert_eq!(versions(s), [before[0], before[1] + 1]);
+        assert!(s.exception_handlers.peek().is_some());
+        let owner = s.get_reg(Reg(0));
+        assert!(owner.is_regular_ptr() && s.heap.contains(owner.as_ptr()));
+        // The second child cannot publish even its first store. Only its
+        // physical New is paid. Parent and child now coexist on the heap.
+        step(s);
+        assert_eq!((s.pc(), s.global_instruction_count), (pcs[18] as u32, SECOND + 1));
+        let child = s.get_reg(Reg(11));
+        assert!(child.is_regular_ptr() && s.heap.contains(child.as_ptr()));
+        assert_ne!(child.bits(), owner.bits());
+        assert_eq!(snapshot(s), first);
+        assert_eq!(versions(s), [before[0], before[1] + 1]);
+        s.config.max_instructions = 0;
+        until(s, resume, END);
+        assert!(s.exception_handlers.peek().is_none());
+        assert_eq!(versions(s), [before[0] + 1, before[1] + 2]);
+        snapshot(s)
+    };
+    let counted = run(true);
+    assert_eq!(
+        counted.as_slice(),
+        [7., 21., 3., 14., 42.].map(|x| Value::from_f64(x).bits()).as_slice()
+    );
+    assert_eq!(run(false), counted);
 }

@@ -554,6 +554,52 @@ mod scope {
     }
 
     #[test]
+    fn a_float_tail_ending_before_conversion_keeps_the_complete_owner_graph() {
+        let (m, resume) = program(false, SLOTS, false, |_, ops| {
+            // Two reads and four AddF operations qualify for a linear
+            // continuation. Its first DropTyped is included, but the
+            // conversion and the actual backedge still remain on the wire.
+            ops[24] = I::CvtIF {
+                dst: Reg(9),
+                src: Reg(4),
+            };
+        });
+        let mut vm = frames(&m, SLOTS);
+        let s = &mut vm.state;
+        unary_list(s, Value::from_f64(-16.));
+        for _ in 0..4 {
+            prepare(s);
+            for _ in 0..STEPS {
+                step(s);
+                if s.call_stack.depth() == 2 && s.pc() == resume {
+                    break;
+                }
+            }
+            assert_eq!((s.call_stack.depth(), s.pc()), (2, resume));
+            assert_eq!(s.global_instruction_count, 160 + STEPS);
+            assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(-68.).bits());
+        }
+
+        prepare(s);
+        let base = s.reg_base();
+        let before = [8, 9].map(|i| s.registers.get_generation(base + i));
+        let elided = s.heap.stats().elided_allocs;
+        s.config.max_instructions = 160 + STEPS;
+        step(s);
+        assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + STEPS));
+        assert_eq!(s.heap.stats().elided_allocs - elided, 6);
+        assert_eq!(s.get_reg(Reg(6)).bits(), Value::from_f64(-68.).bits());
+        assert!(s.get_reg(Reg(8)).is_unit());
+        assert_eq!(s.get_reg(Reg(9)).bits(), Value::from_f64(3.).bits());
+        assert_eq!(s.registers.get_generation(base + 8), before[0] + 4);
+        assert_eq!(s.registers.get_generation(base + 9), before[1]);
+
+        prepare(s);
+        s.config.max_instructions = 160 + STEPS - 1;
+        check_physical_new(s);
+    }
+
+    #[test]
     fn one_owner_dispatch_consumes_unary_versions_in_all_turns() {
         let (mut vm, resume) = warm_unary();
         let s = &mut vm.state;
@@ -612,6 +658,123 @@ mod scope {
         assert_eq!(s.registers.get_generation(top) - first, 2 + 12 + 4 * 3);
         assert_eq!(s.registers.get_generation(top + 1) - second, 2 + 12 + 4 * 2);
         s.registers.pop_frame(top);
+    }
+
+    #[test]
+    fn closed_calls_keep_positional_inputs_when_the_result_aliases_the_first_argument() {
+        // r69 and r70 have the same home positions as the List and accumulator.
+        // Their real positions are neither their low bits nor necessarily adjacent.
+        const WIDTH: u16 = 72;
+        const COST: u64 = STEPS + 4 * 4;
+        let (mut m, resume) = program(false, WIDTH, true, |_, ops| {
+            ops[20] = I::Call {
+                dst: Reg(69),
+                func_id: DOUBLE.0,
+                args: RegRange::new(Reg(69), 2),
+            };
+            ops[21] = I::BinaryF {
+                op: BinaryFloatOp::Add,
+                dst: Reg(10),
+                a: Reg(69),
+                b: Reg(9),
+            };
+        });
+        // Reverse the inputs and reuse the first argument. The result is the
+        // next turn's input: x = 7 - x - x produces 3, 1, 5, -3.
+        let other = m.intern_string("other");
+        let f = &mut m.functions[DOUBLE.0 as usize];
+        let float = TypeRef::Concrete(TypeId::FLOAT);
+        f.params.push(ParamDescriptor {
+            name: other,
+            type_ref: float.clone(),
+            ..Default::default()
+        });
+        f.register_count = 3;
+        let sub = |a| I::BinaryF {
+            op: BinaryFloatOp::Sub,
+            dst: Reg(2),
+            a: Reg(a),
+            b: Reg(0),
+        };
+        m.bytecode.truncate(f.bytecode_offset as usize);
+        f.bytecode_length = encode_instructions_with_fixup(
+            &[
+                sub(1),
+                sub(2),
+                I::DropTyped {
+                    src: Reg(0),
+                    type_ref: float,
+                },
+                I::Ret { value: Reg(2) },
+            ],
+            &mut m.bytecode,
+        ) as u32;
+        let run = |short| {
+            let mut vm = frames(&m, WIDTH);
+            let s = &mut vm.state;
+            let data = words(s, TypeId::UNIT, &[1., 2., 3., 4.].map(Value::from_f64));
+            let n = Value::from_i64(4);
+            let list = words(s, TypeId::LIST, &[n, n, data]);
+            s.set_reg(Reg(5), list);
+            let reset = |s: &mut InterpreterState| {
+                prepare(s);
+                s.set_reg(Reg(69), Value::from_f64(2.));
+                s.set_reg(Reg(70), Value::from_f64(7.));
+            };
+            let finish = |s: &mut InterpreterState| {
+                for _ in 0..COST {
+                    if s.call_stack.depth() == 2 && s.pc() == resume {
+                        break;
+                    }
+                    step(s);
+                }
+                assert_eq!((s.pc(), s.global_instruction_count), (resume, 160 + COST));
+                assert_eq!(s.get_reg(Reg(69)).try_as_f64(), Some(-3.));
+                assert_eq!(s.get_reg(Reg(70)).try_as_f64(), Some(7.));
+                assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(2.));
+            };
+            for _ in 0..4 {
+                reset(s);
+                finish(s);
+            }
+            reset(s);
+            if short {
+                s.config.max_instructions = 160 + COST - 1;
+                check_physical_new(s);
+                assert_eq!(s.get_reg(Reg(69)).try_as_f64(), Some(2.));
+                s.config.max_instructions = 0;
+            } else {
+                let before = s.heap.stats().elided_allocs;
+                s.config.max_instructions = 160 + COST;
+                step(s);
+                assert_eq!(s.pc(), resume);
+                assert_eq!(s.heap.stats().elided_allocs - before, 6);
+            }
+            finish(s);
+            let slot = |s: &InterpreterState, r: u16| {
+                let id = s.reg_base() + u32::from(r);
+                (
+                    (r != 5).then(|| s.get_reg(Reg(r)).bits()),
+                    s.registers.get_generation_epoch(id),
+                )
+            };
+            let published = List::from_iter((0..WIDTH).map(|r| slot(s, r)));
+
+            // The graph remains linked. Reject a changed selection or an
+            // invalid second input before the first alias can be published.
+            reset(s);
+            s.config.max_instructions = 0;
+            if short {
+                s.intercept_verdicts[DOUBLE.0 as usize] = u8::MAX;
+            } else {
+                s.set_reg(Reg(70), Value::unit());
+            }
+            let before = [69, 70].map(|r| slot(s, r));
+            check_physical_new(s);
+            assert_eq!([69, 70].map(|r| slot(s, r)), before);
+            published
+        };
+        assert_eq!(run(false), run(true));
     }
 
     #[test]

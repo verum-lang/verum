@@ -112,6 +112,284 @@ fn linked_literals_and_retirements_respect_tagged_boundaries() {
 }
 
 #[test]
+fn rebinding_one_flow_moves_colliding_outputs_and_their_retirements() {
+    use super::super::ProjectionGraph;
+    use crate::interpreter::{
+        InterpreterConfig, InterpreterImage, dispatch_table::validate_frame_parameter_convention,
+        registers::LoopFrames,
+    };
+    use crate::serialize::serialize_module;
+
+    const WIDTH: u16 = 70;
+    const OWNER: Reg = Reg(9);
+    let mut m = VbcModule::new("rebind".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("body"));
+    f.id = FunctionId(0);
+    f.register_count = WIDTH;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    let ops = [
+        I::Nop,
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(69),
+            arr: Reg(0),
+            idx: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(69),
+        },
+        I::DropTyped {
+            src: Reg(69),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::Jmp { offset: -5 },
+        I::Ret { value: Reg(5) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+    let mut close = 0;
+    decode_instruction(&m.bytecode, &mut close).unwrap();
+    let start = close as u32;
+    for _ in 1..5 {
+        decode_instruction(&m.bytecode, &mut close).unwrap();
+    }
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack
+        .push_frame(FunctionId(0), WIDTH, 0, Reg(0))
+        .unwrap();
+    s.registers.push_frame(WIDTH);
+    validate_frame_parameter_convention(s).unwrap();
+    s.config.count_instructions = false;
+    let (source, _) = list(s, [17, 41]);
+    s.set_reg(Reg(0), source);
+    let edge = s
+        .transient
+        .indexed_reads
+        .link_projection(
+            &s.module,
+            FunctionId(0),
+            start,
+            Reg(3),
+            [Reg(10), Reg(2)],
+            Some(transient::Cycle {
+                receiver: OWNER,
+                header: 0,
+                close,
+                leaders: Default::default(),
+                exits: Default::default(),
+            }),
+        )
+        .unwrap();
+    let Some(ProjectionGraph::Ordinary(slot)) = edge.graph else {
+        panic!("the linear path cannot exercise rebinding");
+    };
+    let snapshot = |s: &InterpreterState| {
+        verum_common::List::from_iter((0..WIDTH).map(|r| {
+            (
+                s.get_reg(Reg(r)).bits(),
+                s.registers.get_generation_epoch(u32::from(r)),
+            )
+        }))
+    };
+    // r66 displaces r2, shifting both r69 and r5 despite their unchanged
+    // physical identities. An illegal result r69 must void the previous link.
+    let mut original = None;
+    for result in [10, 66, 69, 10] {
+        for r in 1..WIDTH {
+            s.set_reg(Reg(r), Value::from_i64(100 + i64::from(r)));
+        }
+        let roles = [Reg(result), Reg(2), Reg(3)];
+        let before = snapshot(s);
+        s.transient.indexed_reads.graphs[usize::from(slot)]
+            .bind_projection(
+                FunctionId(0),
+                [roles[0], roles[1], roles[2], Reg(4)],
+                WIDTH,
+                None,
+            )
+            .unwrap();
+        let state = &*s;
+        let preview = |inputs, items: [i64; 2]| {
+            edge.closed_body(state, 0, OWNER, inputs, &items.map(Value::from_i64), 0u64)
+        };
+        if result == 69 {
+            for r in [69, 66] {
+                assert!(preview([Reg(r), roles[1], roles[2]], [0, 1]).is_none());
+            }
+            assert_eq!(snapshot(s), before);
+            continue;
+        }
+        // The first turn has staged both an output and a drop when the
+        // second read fails. A new preview must not inherit either.
+        assert!(preview(roles, [0, 2]).is_none());
+        assert_eq!(snapshot(s), before);
+        let body = preview(roles, [0, 1]).expect("closed graph, no dispatch fallback");
+        assert_eq!(body.steps(), 10);
+        assert!(body.accepts_slots());
+        let mask = body.written();
+        assert_eq!(mask.count_ones(), 5);
+        assert_eq!(mask == *original.get_or_insert(mask), result == 10);
+        let frames = LoopFrames {
+            transfer: 0,
+            width: 0,
+            turns: 2,
+            step_drop: None,
+            exit_drop: None,
+        };
+        assert!(
+            s.registers
+                .can_retire_loop(u32::from(WIDTH), frames, body.frame_increments())
+        );
+        body.seal(frames)(&mut s.registers);
+        let mut expected = before;
+        expected[2].0 = Value::from_bool(false).bits();
+        expected[3].0 = Value::from_i64(1).bits();
+        expected[4].0 = Value::from_i64(1).bits();
+        expected[5].0 = Value::from_i64(41).bits();
+        expected[69].0 = Value::unit().bits();
+        expected[69].1.0 += 2;
+        assert_eq!(snapshot(s), expected);
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 0));
+    }
+}
+
+#[test]
+fn rejected_method_rebind_revokes_the_closed_projection() {
+    let ops = [
+        I::Nop,
+        I::GetE {
+            dst: Reg(2),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::CallM {
+            dst: Reg(3),
+            receiver: Reg(2),
+            method_id: 0,
+            args: Default::default(),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::Jmp { offset: -4 },
+    ];
+    let (module, mut flow, start) = assemble(&ops, &[]).unwrap();
+    // Read the expected continuation independently of the graph's split.
+    let mut pc = start as usize;
+    decode_instruction(&module.bytecode, &mut pc).unwrap();
+    decode_instruction(&module.bytecode, &mut pc).unwrap();
+    let resume = u16::try_from(pc).unwrap();
+    let roles = [Reg(10), Reg(6), Reg(7), Reg(1)];
+    for invalid in [Some(([resume + 1, 0], None)), None] {
+        flow.bind_projection(FunctionId(0), roles, SLOTS, Some(([resume, 0], None)))
+            .unwrap();
+        assert_eq!(flow.owner_stores(1), Some(0));
+        assert!(
+            flow.bind_projection(FunctionId(0), roles, SLOTS, invalid)
+                .is_none()
+        );
+        assert_eq!(flow.owner_stores(1), None);
+    }
+}
+
+#[test]
+fn binding_checks_even_the_last_argument_of_an_aliased_call() {
+    let ops = [
+        I::Nop,
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::Call {
+            dst: Reg(5),
+            func_id: 0,
+            args: crate::instruction::RegRange::new(Reg(5), 2),
+        },
+        I::Jmp { offset: -3 },
+    ];
+    let (_, mut flow, _) = assemble(&ops, &[]).unwrap();
+    // No callee is selected here. Every operand, including an input which
+    // the selected body might ignore, must exclude both private registers.
+    for (result, closed) in [(10, true), (6, false), (5, false), (10, true)] {
+        let roles = [Reg(result), Reg(2), Reg(3), Reg(1)];
+        flow.bind_projection(FunctionId(0), roles, SLOTS, None)
+            .unwrap();
+        assert_eq!(flow.owner_stores(1), closed.then_some(0));
+    }
+}
+
+#[test]
+fn exact_rows_include_distinct_input_kinds_drops_and_aliased_call_operands() {
+    let ops = [
+        I::Nop,
+        I::Mov {
+            dst: Reg(8),
+            src: Reg(1),
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::Call {
+            dst: Reg(5),
+            func_id: 0,
+            args: crate::instruction::RegRange::new(Reg(5), 2),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(5),
+        },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::Jmp { offset: -6 },
+    ];
+    let (_, mut flow, _) = assemble(&ops, &[]).unwrap();
+    // Input(1) and IntegerInput(1), two writes, then dst and both arguments.
+    // The continuation has one input, a retirement and one final output.
+    assert_eq!(flow.blocks[0].positions, 0..7);
+    assert_eq!(flow.blocks[1].positions, 7..10);
+    let bind = |flow: &mut Flow, width| {
+        let roles = [Reg(10), Reg(2), Reg(3), Reg(1)];
+        flow.bind_projection(FunctionId(0), roles, width, None)
+            .unwrap();
+        flow.closed.as_ref().map(|p| p.position_bytes())
+    };
+    for (width, bytes) in [(64, 0), (65, 10), (320, 10), (SLOTS, 0)] {
+        assert_eq!(bind(&mut flow, width), Some(bytes));
+    }
+    // An omitted operand or an unused byte must invalidate the whole
+    // binding. Neither may spill into the successor's row.
+    for end in [6, 8] {
+        flow.blocks[0].positions.end = end;
+        assert_eq!(bind(&mut flow, 65), None);
+    }
+    flow.blocks[0].positions.end = 7;
+    // Both rows still have the right lengths. They must neither overlap
+    // nor leave an unbound gap during a fresh physical binding.
+    for row in [6..9, 8..11] {
+        flow.blocks[1].positions = row;
+        assert_eq!(bind(&mut flow, 65), None);
+    }
+    flow.blocks[1].positions = 7..10;
+    assert_eq!(bind(&mut flow, 65), Some(10));
+}
+
+#[test]
 fn wide_product_is_block_local_or_the_original_handlers_run() {
     for (dst, divisor, budget, publish) in [
         (4, 97, COST, true),

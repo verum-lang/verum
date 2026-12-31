@@ -201,7 +201,8 @@ fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
         let (other, _) = enter(&mut wire, Value::from_f64(value));
         execute_wire(other);
         let (dst, answer, extra, delta) = call
-            .evaluate(&mut retirement, |reg| {
+            .evaluate(&mut retirement, |id, reg| {
+                assert_eq!(id, 0);
                 assert_eq!(reg, site.receiver);
                 Value::from_f64(value)
             })
@@ -218,13 +219,13 @@ fn private_method_binds_the_current_caller_and_rechecks_each_shadow_value() {
     let nan = Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a));
     assert!(nan.is_nan_float());
     for value in [nan, Value::from_i64(3), Value::unit()] {
-        assert!(call.evaluate(&mut retirement, |_| value).is_none());
+        assert!(call.evaluate(&mut retirement, |_, _| value).is_none());
     }
     s.config.max_instructions = 19;
     assert!(
         site.bind(s, CALLER, site.resume)
             .unwrap()
-            .evaluate(&mut retirement, |_| Value::from_f64(3.0))
+            .evaluate(&mut retirement, |_, _| Value::from_f64(3.0))
             .is_none()
     );
     assert_eq!(before, snapshot(s));
@@ -242,7 +243,16 @@ fn private_method_rejects_mismatched_selection_return_and_frame() {
     assert!(valid(s));
     assert!(site.bind(s, FunctionId(1), site.resume).is_none());
     assert!(site.bind(s, CALLER, site.resume + 1).is_none());
-    assert_eq!(site.scalar_destination(|r| r != OWNER), Some(site.dst));
+    // Even when the receiver aliases the destination both positions are
+    // required, and an incomplete suffix must never be admitted.
+    let mut count = 0;
+    let dst = site.bind_operands(|r| {
+        count += 1;
+        (r != OWNER).then_some(r)
+    });
+    assert_eq!((dst, count), (Some(site.dst), 2));
+    let mut one = Some(site.dst);
+    assert!(site.bind_operands(|_| one.take()).is_none());
     let other = s.module.functions[0].name;
     for candidate in [
         Site {
@@ -261,7 +271,7 @@ fn private_method_rejects_mismatched_selection_return_and_frame() {
     ] {
         assert!(
             candidate
-                .scalar_destination(|r| r.0 < 2 && r != OWNER)
+                .bind_operands(|r| (r.0 < 2 && r != OWNER).then_some(r))
                 .is_none()
         );
         assert!(candidate.bind(s, CALLER, site.resume).is_none());

@@ -49,18 +49,14 @@ impl Site {
         u32::from(self.operand) - 1
     }
 
-    /// A closed loop cannot pass its private result or cursor as an argument.
-    /// Account for the destination in the same write mask as block outputs.
-    pub(super) fn scalar_destination(self, allowed: impl Fn(Reg) -> bool) -> Maybe<Reg> {
-        if !allowed(self.dst) {
-            return None;
-        }
+    /// Bind the result first, followed by the positional argument window.
+    /// An aliased result still needs a separate entry for the incoming value.
+    pub(super) fn bind_operands<T>(self, mut bind: impl FnMut(Reg) -> Maybe<T>) -> Maybe<T> {
+        let dst = bind(self.dst)?;
         for i in 0..u16::from(self.args.count) {
-            if !allowed(Reg(self.args.start.0.checked_add(i)?)) {
-                return None;
-            }
+            bind(Reg(self.args.start.0.checked_add(i)?))?;
         }
-        Some(self.dst)
+        Some(dst)
     }
 
     fn target(self, state: &InterpreterState, caller: FunctionId) -> Maybe<FunctionId> {

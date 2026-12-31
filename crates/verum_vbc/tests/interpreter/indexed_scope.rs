@@ -194,6 +194,77 @@ fn repeated_scalar_retirement_preserves_epochs_and_rejects_exposed_cells() {
 }
 
 #[test]
+fn entry_versions_keep_their_types_and_consume_exactly_their_own_positions() {
+    let mut machine = framed(false, 70);
+    let s = &mut machine.state;
+    let reg = Reg(69);
+    s.set_reg(reg, Value::from_i64(91));
+    let mut plan = Plan::default();
+    plan.intern(ValueDef::Input(reg)).unwrap();
+    plan.integer(reg).unwrap();
+    let roots = plan.closed_roots(s, s.reg_base()).unwrap();
+    let mut image = Shadow::empty(0);
+    image.layout = FrameSlots::new(70).unwrap();
+    image.layout.insert(Reg(5)).unwrap();
+    let lane = image.layout.insert(reg).unwrap().trailing_zeros() as u8;
+    assert_ne!(lane, 5);
+    let mut lanes = [Value::unit(); VALUES];
+    let positions = [lane, lane, 5];
+    let mut row = Row::Wide(&positions);
+    image.put(usize::from(lane), Value::from_i64(7));
+    plan.evaluate_bound(
+        s,
+        Inputs::Closed(&image, &mut row),
+        &mut lanes,
+        0,
+        None,
+        &roots,
+    )
+    .unwrap();
+    assert_eq!(lanes[0].as_i64(), 7);
+    assert_eq!(lanes[1].as_i64(), 7);
+    assert_eq!(row.call_operands(), &[5]);
+    // Missing a second position must not read the caller or reuse the first.
+    for (value, length) in [(Value::from_i64(7), 1), (Value::from_f64(7.), 2)] {
+        image.put(usize::from(lane), value);
+        let mut row = Row::Wide(&positions[..length]);
+        assert!(
+            plan.evaluate_bound(
+                s,
+                Inputs::Closed(&image, &mut row),
+                &mut lanes,
+                0,
+                None,
+                &roots,
+            )
+            .is_none()
+        );
+        assert_eq!(lanes[0].bits(), value.bits());
+        assert_eq!(s.get_reg(reg).as_i64(), 91);
+    }
+}
+
+#[test]
+fn graph_joins_admit_bool_and_unit_only_as_untyped_inputs() {
+    let machine = vm(false);
+    let s = &machine.state;
+    let mut image = Shadow::empty(0);
+    let reg = Reg(24);
+    for value in [Value::from_bool(false), Value::unit()] {
+        image.put(24, value);
+        let mut row = Row::Narrow;
+        let mut graph = Inputs::Closed(&image, &mut row);
+        assert_eq!(graph.read(s, reg, false).unwrap().bits(), value.bits());
+        assert!(graph.read(s, reg, true).is_none());
+        assert!(
+            Inputs::Closed(&image, &mut Row::Linear)
+                .read(s, reg, false)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn complete_indexed_scope_agrees_at_each_real_backedge() {
     for same in [false, true] {
         let mut machine = vm(same);

@@ -52,6 +52,9 @@ pub(super) struct Retirement {
 
 struct Block {
     pc: u32,
+    // Static operand ordinals, independent of a later physical binding.
+    // Observers have no closed projection and use an empty range.
+    positions: std::ops::Range<u16>,
     plan: Plan,
     drops: List<Retirement>,
     exit: Exit,
@@ -134,11 +137,22 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
 }
 
 impl Block {
+    #[inline]
+    fn row(&self, wide: bool) -> std::ops::Range<usize> {
+        if wide {
+            usize::from(self.positions.start)..usize::from(self.positions.end)
+        } else {
+            0..0
+        }
+    }
+
     /// Only a linked block can keep an untagged intermediate.
     /// Mov and identity clones share their source number. A single observed
     /// alias therefore vetoes the entire version, including a retired copy.
-    fn classify_integers(&mut self) -> Maybe<()> {
-        let plan = &mut self.plan;
+    /// Also count entry definitions while walking the block. Distinct value
+    /// numbers for one physical register need separate operand positions.
+    fn classify_integers(plan: &mut Plan, drops: &[Retirement]) -> Maybe<usize> {
+        let mut inputs = 0;
         if plan.cursor.is_none() {
             return None;
         }
@@ -167,9 +181,8 @@ impl Block {
                 // They can be overwritten or absent at the exit and still feed
                 // a later GetE through an alias of the same backing.
                 ValueDef::Store(_, idx, source, _) => observed |= bit(idx.0) | bit(source),
-                ValueDef::IntegerInput(_)
-                | ValueDef::Input(_)
-                | ValueDef::Field(_)
+                ValueDef::IntegerInput(_) | ValueDef::Input(_) => inputs += 1,
+                ValueDef::Field(_)
                 | ValueDef::Literal(_)
                 | ValueDef::NumericConstant(_)
                 | ValueDef::Unit => {}
@@ -180,11 +193,11 @@ impl Block {
         for &(_, id) in &plan.outputs {
             observed |= bit(id);
         }
-        for source in self.drops.iter().filter_map(|drop| drop.source) {
+        for source in drops.iter().filter_map(|drop| drop.source) {
             observed |= bit(source);
         }
         plan.private_integers = arithmetic & consumed & !observed;
-        Some(())
+        Some(inputs)
     }
 }
 
@@ -306,6 +319,7 @@ impl Flow {
         let mut writes = false;
         let mut branches = 0;
         let mut guards = exits.iter().peekable();
+        let mut position = 0u16;
         for (i, &entry) in leaders.iter().enumerate() {
             let successor = |target| {
                 let index = leaders.iter().position(|&at| at == target)?;
@@ -319,6 +333,7 @@ impl Flow {
             let mut carrier = None;
             let mut pc = entry;
             let limit = leaders.get(i + 1).copied();
+            let mut call_operands = 0;
             let exit = loop {
                 if limit == Some(pc) {
                     break Exit::Next(successor(pc)?);
@@ -343,6 +358,7 @@ impl Flow {
                         if limit != Some(pc) {
                             return None;
                         }
+                        call_operands = 1 + usize::from(args.count);
                         let site = direct_call::Site::link(
                             here,
                             pc,
@@ -362,6 +378,7 @@ impl Flow {
                             return None;
                         }
                         let site = method_call::Site::link(here, pc, inst, slots, scope.receiver)?;
+                        call_operands = 2; // destination and by-value receiver
                         break Exit::Method {
                             site,
                             next: Some(successor(pc)?),
@@ -425,18 +442,20 @@ impl Flow {
             if carrier.is_some() || plan.current(scope.receiver).is_some() {
                 return None;
             }
+            let inputs = Block::classify_integers(&mut plan, &drops)?;
+            let count = inputs + drops.len() + plan.outputs.len() + call_operands;
+            let end = position.checked_add(u16::try_from(count).ok()?)?;
             blocks.push(Block {
                 pc: entry.try_into().ok()?,
+                positions: position..end,
                 plan,
                 drops,
                 exit,
             });
+            position = end;
         }
         if guards.next().is_some() || (!reads && !writes) || (methods != 0 && writes) {
             return None;
-        }
-        for block in &mut blocks {
-            block.classify_integers()?;
         }
         // Edges are strictly forward except Back. Count original instructions,
         // including the projection move but no implicit fallthrough charge.
@@ -489,6 +508,10 @@ impl Flow {
             observer_backedge: None,
             closed: None,
         })
+    }
+
+    pub(super) fn covers_linear_tail(&self) -> bool {
+        self.calls == Calls::None && self.closed.is_some()
     }
 
     pub(super) fn paths(&self, header: u32, receiver: Reg) -> Maybe<[u16; 2]> {

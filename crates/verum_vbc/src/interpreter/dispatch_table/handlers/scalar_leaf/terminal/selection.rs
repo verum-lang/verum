@@ -89,6 +89,20 @@ impl Graph {
                 Opcode::Mov | Opcode::Ret | Opcode::Extended => super::super::decode(code, &mut pc)?.1,
                 Opcode::LoadK | Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF
                 | Opcode::NegF | Opcode::AbsF | Opcode::CallM => decode_instruction(code, &mut pc).ok()?,
+                // This private bank has only single-byte registers. Bound the
+                // envelope before decoding, then reuse the same SSA input and
+                // result checks as an ordinary UnaryF.
+                Opcode::MathExtended if code.get(pc + 2) == Some(&2) => {
+                    let I::MathExtended { sub_op, operands } =
+                        decode_instruction(code, &mut pc).ok()?
+                    else {
+                        return None;
+                    };
+                    let (_, dst, src) =
+                        crate::jit::verify::decode_pure_unary_math_f64(sub_op, &operands)?;
+                    let op = super::closed::unary(sub_op)?;
+                    I::UnaryF { op, dst, src }
+                }
                 _ if control(opcode) => decode_instruction(code, &mut pc).ok()?,
                 _ => return None,
             };

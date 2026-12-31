@@ -144,16 +144,16 @@ Also run a variant with two references to the same backing.
 
 [LuaJIT's loop optimizer](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_opt_loop.c#L19-L85)
 separates invariant computations from loop-carried SSA values.
-For Verum, begin with a narrower invariant. Once a projection is linked,
-its physical registers already have stable positions in `FrameSlots`.
-Wide frames currently probe for those positions again during execution.
+In Verum the location of a register in a linked projection is invariant
+for a given frame layout. The linker records each occurrence once. The
+abstract graph can remain shared across layouts. Heap addresses, borrow
+authorization and branch outcomes stay local to each execution.
 
-Store each bound position with the projection. Share the abstract graph
-across layouts and bind each layout separately. Never cache heap addresses,
-borrow authorization or branch outcomes in this mapping. In particular,
-rebind the same graph on both narrow and wide frames with colliding low
-bits and a different order of incoming registers. Compare every written
-slot and generation. A refused preview must leave the frame untouched.
+The [wide frame tests](../../crates/verum_vbc/tests/interpreter/indexed_wide.rs)
+rebind a graph with colliding register numbers and different input
+orders. A refused preview must leave the frame untouched, including
+slot generations. The same condition applies when the caller's
+destination aliases an argument.
 
 Measure linking time, bytes per plan, probes per executed edge, committed
 steps, fallback counts, and the cost of the first and repeated entries.
@@ -163,3 +163,71 @@ Compare identical application inputs and outputs on UHM, routes and the
 129-document workload, including a short script that never enters a loop.
 Reject the optimization on any difference in observable state, even when
 the numeric return value agrees.
+
+## Composing nested iterator loops in VBC
+
+### What the linker establishes
+
+In `scalar_run/indexed_reads/graph/closed.rs`, `Projection::link` binds the caller, frame width, iterator result, condition, payload and index to a particular `FrameSlots` layout. It checks register conflicts and protects the roots of indexed reads. Each block consumes its own row in SSA input order, followed by retirements, outputs, the call destination and positional arguments. Narrow frames use register numbers directly. Wide frames retain positions for each occurrence, including repeated arguments. Rebinding replaces the mapping. Failed method validation revokes the old projection.
+
+A linked call fixes operand positions. On the selected path, `Flow::preview_closed` checks the live target and accounts for the callee's actual steps and frame changes. A linear floating-point continuation supplies its own resume PC and retired registers through `Plan::linear_exit`. A prefix ending before the latch can give way to a complete closed graph when `covers_linear_tail` establishes coverage without calls.
+
+### Where the parent stops
+
+In `transient/consumer.rs`, `Body::cycle_bounds` locates the binding and latch. The child's `New` starts a separate owner lifetime. The child's `TryBegin` and inner backedge violate the flat control flow required by `Body::cycle`. Independently, the decoder used by `Flow::link` excludes `New`. A child can therefore execute separately while the parent remains in ordinary dispatch.
+
+The child's normal exit drops its receiver, executes `TryEnd` and jumps over the drop-and-rethrow handler. The jump target is the parent's resume PC. In `owner_store_journal.rs`, the parent needs the updated accumulator, the outer index and the staged list contents there. It must retain its own handler and cursor. The child's receiver and result must be dead. Replacing the parent's layout or access mask when entering the child could redirect a live value to a colliding register.
+
+### Next admission step
+
+Promote the structural checks in `tests/interpreter/step_capture.rs` into a shared boundary check. Require a unique constructor entry, verified cleanup on each exit and no external jump into either lifetime. Bind the parent prefix, child and parent suffix to a common layout. Reject conflicting lifetimes and excess lanes before preview. Keep addresses and target checks local to each preview.
+
+Use a shared shadow and ordered store journal. Require exact instruction charges, cancellation checks, frame capacity, owner allocation order and CBGR generations before publishing. On refusal, preserve prior commits and resume ordinary dispatch at the paid instruction boundary.
+
+Compare against counted dispatch using `nested_cycles_keep_their_own_entry_latch_and_unwind_edges` and `nested_commits_preserve_prior_stores_on_a_late_child_budget_miss`. Add a positive assertion at the parent commit to distinguish composition from a child running alone. Exercise colliding wide registers, an expired generation and a late budget miss.
+
+## Dropping a flat Map in the VM (T6652)
+
+The interpreter selects this path when the declared standard `Map<K, V>`
+and a live flat VM header agree. Both header layouts share the length,
+capacity and backing fields. Before consuming the source register,
+`DropTyped` checks the bucket allocation, counts occupied pairs and rejects
+duplicate ownership of the header or buckets within the same traversal.
+The work budget covers the map visit, its final release, each occupied key
+and value, and their nested cleanup. Even ignored leaves count at preflight.
+
+The VM queues the final header release below the entry work. It revokes
+slot projections, marks the backing field with `Unit` and frees the buckets
+before calling guest destructors. This distinguishes an in-progress drop
+from an empty constructor. After entry cleanup, `PendingDrop` checks the
+live address, allocation generation and epoch, header layout and detached
+fields again. A changed owner must survive the stale release request.
+
+### Regression contracts
+
+The [typed destruction tests](../../crates/verum_vbc/tests/interpreter/typed_drop_records.rs)
+specify the following transitions.
+
+| Test | Initial state and expected outcome |
+| --- | --- |
+| `flat_map_queues_its_own_header_after_the_last_payload` | An empty or populated map survives insufficient work intact. With enough work the heap returns to baseline and a pending throw survives. |
+| `flat_map_repeated_typed_text_copies_release_only_their_own_storage` | Dropping successive copies preserves the original text and its slot projection until the source drops. |
+| `flat_map_rejects_a_second_owner_before_detaching_any_bucket` | Tuple fields sharing a header or buckets must fail before either loses storage. |
+| `nested_list_map_drop_charges_each_owner_and_payload_before_consuming` | A tuple containing a bridge-backed list of maps requires the full nested budget before any release. |
+| `owned_list_may_not_claim_a_map_bucket_array_in_either_field_order` | A list claiming hash buckets as its buffer must fail regardless of field order. |
+| `map_payload_destructor_cannot_recursively_consume_its_parent` | A payload destructor trying to drop its parent must raise a panic while outer cleanup still retires the original allocations. |
+| `flat_map_detached_for_payload_drop_rejects_reentry_and_a_changed_owner` | A detached map rejects another drop or insertion. Changing its allocation epoch or installing new buckets invalidates the queued release. |
+
+The [method test](../../crates/verum_vbc/tests/unit/map_slot_extent_tests.rs)
+`get_or_insert_retires_old_buckets_and_rejects_a_detached_map` requires
+projection revocation on hits and misses, length growth only on insertion,
+release of replaced buckets and refusal to allocate for a detached map.
+
+### Limits
+
+- Source-layout maps and native code retain their own destruction paths.
+- Each traversal has its own budget and ownership set. A guest destructor
+  can change a later field after preflight. Cleanup provides no rollback
+  across callbacks or general proof that arbitrary aliases cannot escape.
+- The list control covers bridge-owned storage. It gives no authority to
+  release an arbitrary VM buffer based on its size or absence from roots.
