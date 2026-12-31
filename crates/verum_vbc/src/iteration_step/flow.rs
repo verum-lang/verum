@@ -249,7 +249,9 @@ impl Step {
             } if vocabulary == Vocabulary::Append
                 && matches!(
                     TextSubOpcode::from_byte(sub_op)?,
-                    TextSubOpcode::HasPrefix
+                    TextSubOpcode::Eq
+                        | TextSubOpcode::Cmp
+                        | TextSubOpcode::HasPrefix
                         | TextSubOpcode::HasSuffix
                         | TextSubOpcode::Trim
                         | TextSubOpcode::Split

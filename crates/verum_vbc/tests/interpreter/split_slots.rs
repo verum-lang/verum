@@ -252,3 +252,30 @@ fn split_denies_reentry_missing_or_mistyped_cleanup() {
     );
     assert!(inspect(&[publish(), bind(), dispose(), I::Jmp { offset: -1 }]).is_none());
 }
+
+#[test]
+fn direct_text_comparisons_must_be_disjoint_from_both_slots() {
+    for op in [TextSubOpcode::Eq, TextSubOpcode::Cmp] {
+        let accepts = |operands| {
+            inspect(&[
+                publish(),
+                bind(),
+                I::TextExtended {
+                    sub_op: op as u8,
+                    operands,
+                },
+                dispose(),
+                I::RetV,
+            ])
+            .is_some()
+        };
+        assert!(accepts(vec![3, 1, 2]));
+        for reg in [ROOT, LOCAL] {
+            for i in 0..3 {
+                let mut operands = vec![3, 1, 2];
+                operands[i] = reg.0 as u8;
+                assert!(!accepts(operands));
+            }
+        }
+    }
+}
