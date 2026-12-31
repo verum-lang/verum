@@ -39,6 +39,7 @@ pub(crate) enum Vocabulary {
     Record,
     Views,
     Detached,
+    ReturnedList,
     Append,
     Iteration,
     LastUse,
@@ -81,7 +82,10 @@ impl Step {
         vocabulary: Vocabulary,
     ) -> Maybe<Self> {
         let views = vocabulary == Vocabulary::Views;
-        let detached = matches!(vocabulary, Vocabulary::Detached | Vocabulary::Append);
+        let detached = matches!(
+            vocabulary,
+            Vocabulary::Detached | Vocabulary::ReturnedList | Vocabulary::Append
+        );
         let step_consumer = matches!(vocabulary, Vocabulary::Iteration | Vocabulary::LastUse);
         let mut step = Self {
             prefix: match op {
@@ -131,7 +135,10 @@ impl Step {
                 ref operands,
             } if matches!(
                 vocabulary,
-                Vocabulary::Record | Vocabulary::RecordCaller | Vocabulary::ArrayOwner
+                Vocabulary::Record
+                    | Vocabulary::RecordCaller
+                    | Vocabulary::ArrayOwner
+                    | Vocabulary::ReturnedList
             ) => {
                 // Scalar math cannot lend or publish an address. Preserve
                 // both explicit registers so a use of a protected owner,

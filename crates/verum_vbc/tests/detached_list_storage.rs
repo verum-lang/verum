@@ -37,6 +37,8 @@ enum Wide {
     GenericAlias,
     GenericWrapper,
     Extents,
+    ScalarMath,
+    ColdMath(u8, u8),
     ColdText(TextSubOpcode, u8, u8),
     PriorLoan,
     ColdExport,
@@ -53,6 +55,8 @@ impl Wide {
         matches!(
             self,
             Self::DirectCall
+                | Self::ScalarMath
+                | Self::ColdMath(..)
                 | Self::ArgumentAlias
                 | Self::GenericCall
                 | Self::EmptyWitnesses
@@ -451,12 +455,32 @@ fn build(mode: Mode, verified: bool, byte_reader: Maybe<loans::Case>) -> Interpr
                 args: RegRange::new(Reg(0), 0),
             });
         }
-        ops.push(I::CallM {
-            dst: Reg(141),
-            receiver: Reg(140),
-            method_id: m.intern_string("abs").0,
-            args: RegRange::new(Reg(0), 0),
-        });
+        if matches!(case, Wide::ScalarMath | Wide::ColdMath(..)) {
+            let log = |dst, src| I::MathExtended {
+                sub_op: verum_vbc::instruction::MathSubOpcode::LogF64 as u8,
+                operands: vec![dst, src],
+            };
+            ops.push(I::LoadK {
+                dst: Reg(6),
+                const_id: m.add_constant(verum_vbc::module::Constant::Float(2.0)).0,
+            });
+            m.header.constant_pool_count = m.constants.len() as u32;
+            ops.push(log(7, 6));
+            ops.push(I::LoadI {
+                dst: Reg(141),
+                value: 2,
+            });
+            if let Wide::ColdMath(dst, src) = case {
+                ops.extend([I::Jmp { offset: 2 }, log(dst, src)]);
+            }
+        } else {
+            ops.push(I::CallM {
+                dst: Reg(141),
+                receiver: Reg(140),
+                method_id: m.intern_string("abs").0,
+                args: RegRange::new(Reg(0), 0),
+            });
+        }
         if matches!(case, Wide::Extents | Wide::ColdText(..)) {
             use TextSubOpcode::*;
             let text = |op: TextSubOpcode, dst, src| I::TextExtended {
@@ -488,7 +512,10 @@ fn build(mode: Mode, verified: bool, byte_reader: Maybe<loans::Case>) -> Interpr
                 },
                 2,
             );
-            ops.push(if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
+            ops.push(if matches!(
+                case,
+                Wide::DirectCall | Wide::ArgumentAlias | Wide::ScalarMath | Wide::ColdMath(..)
+            ) {
                 I::Call {
                     dst: Reg(142),
                     func_id: 4,
@@ -1277,6 +1304,9 @@ fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
         Wide::GenericAlias,
         Wide::GenericWrapper,
         Wide::Extents,
+        Wide::ScalarMath,
+        Wide::ColdMath(7, 2),
+        Wide::ColdMath(2, 6),
         Wide::ColdText(TextSubOpcode::ByteLen, 7, 2),
         Wide::ColdText(TextSubOpcode::ByteLen, 2, 6),
         Wide::ColdText(TextSubOpcode::AsBytes, 7, 6),
@@ -1307,6 +1337,7 @@ fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
                             | Wide::GenericCall
                             | Wide::EmptyWitnesses
                             | Wide::Extents
+                            | Wide::ScalarMath
                     ) || attempt > 0 && matches!(case, Wide::DirectCall));
                 assert_eq!(stats.total_allocs - before.total_allocs, 2, "{case:?}");
                 assert_eq!(

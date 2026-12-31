@@ -195,7 +195,7 @@ impl DetachedSlots {
         {
             return None;
         }
-        let normal = Body::read_with(module, f, Vocabulary::Detached, None);
+        let normal = Body::read_with(module, f, Vocabulary::ReturnedList, None);
         let views = normal.is_none();
         let body = normal.or_else(|| Body::read_with(module, f, Vocabulary::Views, None))?;
         let start = body.index(resume as usize)?;
@@ -277,7 +277,10 @@ impl DetachedSlots {
             // frame or an explicit numeric operation. CallG has no such guard:
             // prove a non-interceptible body with the exact argument
             // count. As for Call, check the whole range and destination.
-            if matches!(op, I::ChkRef { .. } | I::Deref { .. }) {
+            // A scalar math envelope was fully decoded, including both
+            // registers. Keep the extended consumer on a sealed entry so
+            // every intervening direct call must confirm its actual frame.
+            if matches!(op, I::ChkRef { .. } | I::Deref { .. } | I::MathExtended { .. }) {
                 // Explicit operands still pass the alias checks below.
                 // The address is checked independently in the live entry.
                 requires_entry = true;

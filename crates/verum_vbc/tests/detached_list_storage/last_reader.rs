@@ -6,6 +6,9 @@ use super::*;
 pub(super) enum Case {
     Private,
     Shared,
+    SharedCursor,
+    ColdCursor { src: u16, dst: u16 },
+    ColdStore,
     UncachedDirect,
     NumericMethod { generic: bool },
     NumericContext,
@@ -159,11 +162,27 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
             // An intercept can consult r0 even if the range is empty.
             args: RegRange::new(Reg(0), 0),
         }),
-        Case::Shared | Case::ColdMutable => {
+        Case::ColdCursor { src, dst } => body.extend([
+            I::Jmp { offset: 2 },
+            I::UnaryI {
+                op: verum_vbc::instruction::UnaryIntOp::Inc,
+                dst: Reg(dst),
+                src: Reg(src),
+            },
+        ]),
+        Case::ColdStore => body.extend([
+            I::Jmp { offset: 2 },
+            I::SetF {
+                obj: Reg(1),
+                field_idx: 0,
+                value: Reg(0),
+            },
+        ]),
+        Case::Shared | Case::SharedCursor | Case::ColdMutable => {
             if matches!(case, Case::ColdMutable) {
                 body.push(I::Jmp { offset: 3 });
             }
-            let access = if matches!(case, Case::Shared) { 1 } else { 2 };
+            let access = if matches!(case, Case::ColdMutable) { 2 } else { 1 };
             body.extend([
                 I::LoadI {
                     dst: Reg(2),
@@ -174,6 +193,13 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
                     operands: [3, 0, 2, access].into_iter().collect(),
                 },
             ]);
+            if matches!(case, Case::SharedCursor) {
+                body.push(I::UnaryI {
+                    op: verum_vbc::instruction::UnaryIntOp::Inc,
+                    dst: Reg(2),
+                    src: Reg(2),
+                });
+            }
         }
         Case::RawField => body.push(I::GetF {
             dst: Reg(3),
@@ -371,6 +397,7 @@ fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
     for case in [
         Case::Private,
         Case::Shared,
+        Case::SharedCursor,
         Case::Numeric,
         Case::UncachedDirect,
         Case::Constant,
@@ -403,6 +430,9 @@ fn ambiguous_last_readers_and_incomplete_ownership_transfers_keep_the_backing() 
         Case::CopyLoan,
         Case::HiddenArgument,
         Case::ColdMutable,
+        Case::ColdCursor { src: 0, dst: 2 },
+        Case::ColdCursor { src: 2, dst: 0 },
+        Case::ColdStore,
         Case::CopyBefore,
         Case::CopyAfter,
         Case::RawField,

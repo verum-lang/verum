@@ -64,6 +64,9 @@ impl DetachedSlots {
                     | I::LoadTrue { .. } | I::LoadFalse { .. }
                     | I::IsVar { .. } | I::GetVariantData { .. }
                     | I::CmpI { .. } | I::BinaryI { .. } | I::Mov { .. }
+                    // Both operands were checked above. A private cursor can
+                    // advance without exposing the list or replacing r0.
+                    | I::UnaryI { op: crate::instruction::UnaryIntOp::Inc, .. }
                     | I::Ref { .. } | I::RefLocal { .. } | I::CloneTyped { .. }
                     | I::DropTyped { .. } | I::DropRef { .. } | I::RetV | I::Ret { .. }
                     // The decoder verifies CallG's exact closed body. The
