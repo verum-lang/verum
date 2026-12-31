@@ -6,7 +6,7 @@ use super::super::DispatchResult;
 use super::arith_helpers::{fast_as_f64, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use super::string_helpers::{deep_value_eq, extract_string, is_byte_slice_value};
-use crate::instruction::Reg;
+use crate::instruction::{CompareOp, Reg};
 use crate::types::StringId;
 use crate::value::Value;
 
@@ -241,11 +241,29 @@ define_narrow_int_cmp_op!(handle_lei_narrow, handle_lei, crate::instruction::Opc
 define_narrow_int_cmp_op!(handle_gti_narrow, handle_gti, crate::instruction::Opcode::GtI);
 define_narrow_int_cmp_op!(handle_gei_narrow, handle_gei, crate::instruction::Opcode::GeI);
 
+/// Only the numeric predicate. Each caller obtains its operands under
+/// the corresponding wire rules for ordering or equality.
+#[inline(always)]
+pub(super) fn compare_float(op: CompareOp, a: f64, b: f64) -> bool {
+    match op {
+        CompareOp::Eq => a == b,
+        CompareOp::Ne => a != b,
+        CompareOp::Lt => a < b,
+        CompareOp::Le => a <= b,
+        CompareOp::Gt => a > b,
+        CompareOp::Ge => a >= b,
+    }
+}
+
 pub(in super::super) fn handle_eqf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let result = fast_as_f64(state.get_reg(a)) == fast_as_f64(state.get_reg(b));
+    let result = compare_float(
+        CompareOp::Eq,
+        fast_as_f64(state.get_reg(a)),
+        fast_as_f64(state.get_reg(b)),
+    );
     state.set_reg(dst, Value::from_bool(result));
     Ok(DispatchResult::Continue)
 }
@@ -254,7 +272,11 @@ pub(in super::super) fn handle_nef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let result = fast_as_f64(state.get_reg(a)) != fast_as_f64(state.get_reg(b));
+    let result = compare_float(
+        CompareOp::Ne,
+        fast_as_f64(state.get_reg(a)),
+        fast_as_f64(state.get_reg(b)),
+    );
     state.set_reg(dst, Value::from_bool(result));
     Ok(DispatchResult::Continue)
 }
@@ -281,7 +303,7 @@ pub(in super::super) fn handle_ltf(
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
     let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
-    state.set_reg(dst, Value::from_bool(av < bv));
+    state.set_reg(dst, Value::from_bool(compare_float(CompareOp::Lt, av, bv)));
     Ok(DispatchResult::Continue)
 }
 
@@ -290,7 +312,7 @@ pub(in super::super) fn handle_lef(
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
     let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
-    state.set_reg(dst, Value::from_bool(av <= bv));
+    state.set_reg(dst, Value::from_bool(compare_float(CompareOp::Le, av, bv)));
     Ok(DispatchResult::Continue)
 }
 
@@ -299,7 +321,7 @@ pub(in super::super) fn handle_gtf(
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
     let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
-    state.set_reg(dst, Value::from_bool(av > bv));
+    state.set_reg(dst, Value::from_bool(compare_float(CompareOp::Gt, av, bv)));
     Ok(DispatchResult::Continue)
 }
 
@@ -308,7 +330,7 @@ pub(in super::super) fn handle_gef(
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
     let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
-    state.set_reg(dst, Value::from_bool(av >= bv));
+    state.set_reg(dst, Value::from_bool(compare_float(CompareOp::Ge, av, bv)));
     Ok(DispatchResult::Continue)
 }
 
@@ -319,7 +341,7 @@ macro_rules! define_narrow_float_cmp_op {
                 let va = state.get_reg(a);
                 let vb = state.get_reg(b);
                 if va.is_float() && vb.is_float() {
-                    let result = ($cmp)(fast_as_f64(va), fast_as_f64(vb));
+                    let result = compare_float($cmp, fast_as_f64(va), fast_as_f64(vb));
                     state.set_reg(dst, Value::from_bool(result));
                     return DispatchStatus::Continue;
                 }
@@ -337,12 +359,12 @@ macro_rules! define_narrow_float_cmp_op {
     };
 }
 
-define_narrow_float_cmp_op!(handle_eqf_narrow, handle_eqf, |a: f64, b: f64| a == b);
-define_narrow_float_cmp_op!(handle_nef_narrow, handle_nef, |a: f64, b: f64| a != b);
-define_narrow_float_cmp_op!(handle_ltf_narrow, handle_ltf, |a: f64, b: f64| a < b);
-define_narrow_float_cmp_op!(handle_lef_narrow, handle_lef, |a: f64, b: f64| a <= b);
-define_narrow_float_cmp_op!(handle_gtf_narrow, handle_gtf, |a: f64, b: f64| a > b);
-define_narrow_float_cmp_op!(handle_gef_narrow, handle_gef, |a: f64, b: f64| a >= b);
+define_narrow_float_cmp_op!(handle_eqf_narrow, handle_eqf, CompareOp::Eq);
+define_narrow_float_cmp_op!(handle_nef_narrow, handle_nef, CompareOp::Ne);
+define_narrow_float_cmp_op!(handle_ltf_narrow, handle_ltf, CompareOp::Lt);
+define_narrow_float_cmp_op!(handle_lef_narrow, handle_lef, CompareOp::Le);
+define_narrow_float_cmp_op!(handle_gtf_narrow, handle_gtf, CompareOp::Gt);
+define_narrow_float_cmp_op!(handle_gef_narrow, handle_gef, CompareOp::Ge);
 
 /// EqG (0x3C) - Generic equality via Eq protocol.
 ///

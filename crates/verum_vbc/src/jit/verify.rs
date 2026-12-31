@@ -2417,6 +2417,7 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
 
 fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
     match instr {
+        Instruction::Ret { value } => on_use(*value),
         Instruction::Mov { src, .. }
         | Instruction::CloneTyped { src, .. }
         | Instruction::Not { src, .. }
@@ -2552,6 +2553,33 @@ pub fn verify_osr_loop_regions_with_callees(
     func_id: FunctionId,
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+) -> List<VerifiedOsrLoop> {
+    verify_loop_regions(module, func_id, facts, resolve_callee, false)
+}
+
+/// The portable executor can stop before an interior return. Do not pass
+/// such a graph to the native emitter, whose exit layout is different.
+#[cfg(feature = "portable_loops")]
+pub(crate) fn verify_portable_loop_regions(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+) -> List<VerifiedOsrLoop> {
+    verify_loop_regions(
+        module,
+        func_id,
+        facts,
+        &mut |_| CalleeResolution::Unavailable,
+        true,
+    )
+}
+
+fn verify_loop_regions(
+    module: &VbcModule,
+    func_id: FunctionId,
+    facts: &TypedExecutionFacts,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+    allow_returns: bool,
 ) -> List<VerifiedOsrLoop> {
     let mut safe_resolve = |callee: FunctionId| -> CalleeResolution {
         if callee == func_id {
@@ -2749,9 +2777,57 @@ pub fn verify_osr_loop_regions_with_callees(
         }
     };
 
+    // A return has no fallthrough. Only discard the following gap when
+    // the complete function has known control flow and no explicit edge
+    // can enter it. Retain the original PCs and keep the all-visited
+    // requirement for the remaining graph, including every side exit.
+    let scalar_return = |op: &Instruction| {
+        matches!(op, Instruction::Ret { value } if value.0 < reg_limit)
+    };
+    let returns = allow_returns
+        && is_scalar_rep(fact.return_rep)
+        && decoded
+            .iter()
+            .take(total_instrs - 1)
+            .any(|(_, _, op)| scalar_return(op))
+        && decoded.iter().all(|(_, _, op)| {
+            scalar_return(op) || (!matches!(op, Instruction::Call { .. }) && is_osr_op_allowed(op))
+        });
+    if returns {
+        let mut targeted = List::from_elem(false, total_instrs);
+        for (_, next, op) in &decoded {
+            if let Some(target) = branch_target(op, *next) {
+                let Some(&index) = u32::try_from(target)
+                    .ok()
+                    .and_then(|pc| pc_to_full_idx.get(&pc))
+                else {
+                    return results;
+                };
+                targeted[index] = true;
+            }
+        }
+        let mut gap = false;
+        let mut index = 0;
+        decoded.retain(|(_, _, op)| {
+            let keep = !gap || targeted[index];
+            index += 1;
+            if keep {
+                gap = scalar_return(op);
+            }
+            keep
+        });
+        pc_to_full_idx.clear();
+        for (i, (pc, _, _)) in decoded.iter().enumerate() {
+            pc_to_full_idx.insert(*pc, i);
+        }
+    }
+    let total_instrs = decoded.len();
     let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
     let mut backedges: Vec<(usize, usize)> = Vec::new();
-    let mut span_allowed = osr_span_filter(|k| is_osr_op_allowed(&decoded[k].2));
+    let mut span_allowed = osr_span_filter(|k| {
+        let op = &decoded[k].2;
+        is_osr_op_allowed(op) || (returns && scalar_return(op))
+    });
     for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
         if let Some(target) = branch_target(instr, next_pc) {
             let Ok(target_u32) = u32::try_from(target) else {
@@ -2840,6 +2916,7 @@ pub fn verify_osr_loop_regions_with_callees(
             let (_, next_pc, ref instr) = decoded[full_idx];
             let reg_ok = |r: Reg| r.0 < reg_limit;
             let valid = match instr {
+                Instruction::Ret { .. } => returns && scalar_return(instr),
                 Instruction::Nop => true,
                 Instruction::Mov { dst, src } => reg_ok(*dst) && reg_ok(*src),
                 Instruction::LoadI { dst, .. }
@@ -2993,7 +3070,9 @@ pub fn verify_osr_loop_regions_with_callees(
             let full_idx = start_idx + rel;
             let instr = &decoded[full_idx].2;
             let mut k = 0usize;
-            if !matches!(instr, Instruction::Jmp { .. }) && rel + 1 < body_len {
+            if !matches!(instr, Instruction::Jmp { .. } | Instruction::Ret { .. })
+                && rel + 1 < body_len
+            {
                 succs[rel][k] = Some(rel + 1);
                 k += 1;
             }
@@ -3698,7 +3777,7 @@ pub fn verify_osr_loop_regions_with_callees(
                 instr: instr.clone(),
                 branch_target: branch_target_mapped,
                 const_bits: loop_consts[rel],
-                deopt_to_tier0: false,
+                deopt_to_tier0: returns && scalar_return(instr),
                 native_callee: loop_native_callees[rel],
                 call_view_map: None,
                 resolved_field_kind: None,
@@ -3745,6 +3824,11 @@ pub fn verify_osr_loop_regions_with_callees(
             in_wl[idx] = false;
             let item = &region_instrs[idx];
             if item.deopt_to_tier0 {
+                if let Instruction::Ret { value } = item.instr
+                    && states[idx][usize::from(value.0)] != rep_to_slot_kind(fact.return_rep)
+                {
+                    continue 'interval;
+                }
                 continue;
             }
             let mut out = states[idx].clone();

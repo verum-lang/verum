@@ -10,7 +10,7 @@ mod plan;
 
 use crate::{
     interpreter::{InterpreterState, dispatch_table, env_flags, transient},
-    jit::verify::verify_osr_loop_regions,
+    jit::verify::verify_portable_loop_regions,
     module::FunctionId,
 };
 use plan::Plan;
@@ -67,7 +67,7 @@ pub(super) fn discover(state: &mut InterpreterState, id: FunctionId) {
         if *nodes == MAX_NODES {
             return None;
         }
-        for region in verify_osr_loop_regions(module, id, &module.typed_facts) {
+        for region in verify_portable_loop_regions(module, id, &module.typed_facts) {
             if region.region.instructions.len() > MAX_NODES - *nodes {
                 continue;
             }

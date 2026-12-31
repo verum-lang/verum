@@ -82,6 +82,10 @@ fn body(end: i64) -> [I; 15] {
 }
 
 fn verify(code: &[I]) -> (Arc<VbcModule>, List<VerifiedOsrLoop>) {
+    verify_as(code, TypeId::FLOAT)
+}
+
+fn verify_as(code: &[I], result: TypeId) -> (Arc<VbcModule>, List<VerifiedOsrLoop>) {
     let mut m = VbcModule::new("samples".into());
     let mut row = TypeDescriptor {
         id: ROW,
@@ -116,7 +120,7 @@ fn verify(code: &[I]) -> (Arc<VbcModule>, List<VerifiedOsrLoop>) {
         ..Default::default()
     });
     f.semantic_params = Some(List::from_iter([Some(arg)]));
-    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    f.return_type = TypeRef::Concrete(result);
     f.bytecode_length = encode_instructions_with_fixup(code, &mut m.bytecode) as u32;
     let id = m.add_function(f);
     m.header.function_table_count = 1;
@@ -141,9 +145,21 @@ fn frame(
     region: &VerifiedOsrLoop,
     end: i64,
 ) -> (InterpreterState, Plan, [Value; 2]) {
+    seeded_frame(m, region, end, &[])
+}
+
+fn seeded_frame(
+    m: Arc<VbcModule>,
+    region: &VerifiedOsrLoop,
+    end: i64,
+    seeds: &[(u16, u32)],
+) -> (InterpreterState, Plan, [Value; 2]) {
     let plan = Plan::lower(&m, region).expect("verified record loop");
     let mut state = InterpreterState::new(m);
     state.config.cbgr_enabled = true;
+    for &(slot, generation) in seeds {
+        state.registers.seed_observer_generation(slot, generation);
+    }
     let fields = [[1.25, 2.0], [8.0, -0.5]]
         .map(|values| alloc_list_from_values(&mut state, values.map(Value::from_f64)).unwrap());
     let row = state
@@ -719,4 +735,613 @@ fn committed_indexed_jump_discovers_the_portable_loop_even_after_a_failed_read()
         (regions[0].exit_pcs[0], 10)
     );
     state.transient.leave(false);
+}
+
+// The gap after the interior Ret is present in the image. Neither it nor
+// the ordinary dispatcher return is an executable portable operation.
+fn side_loop(op: CompareOp) -> [I; 19] {
+    let drop_float = |src| I::DropTyped {
+        src,
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    let [a, b, c, ..] = body(1);
+    [
+        a,
+        b,
+        c,
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: END,
+            offset: 14,
+        },
+        I::UnaryF {
+            op: crate::instruction::UnaryFloatOp::Abs,
+            dst: ITEM,
+            src: SUM,
+        },
+        I::LoadF {
+            dst: FIELD,
+            value: -0.0,
+        },
+        I::CmpF {
+            op,
+            dst: SUM,
+            a: ITEM,
+            b: FIELD,
+        },
+        drop_float(ITEM),
+        drop_float(FIELD),
+        I::JmpNot {
+            cond: SUM,
+            offset: 5,
+        },
+        I::LoadFalse { dst: SUM },
+        I::Ret { value: SUM },
+        I::LoadUnit { dst: FIELD },
+        I::Jmp { offset: 1 },
+        I::LoadF {
+            dst: SUM,
+            value: 0.0,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: INDEX,
+            src: INDEX,
+        },
+        I::Jmp { offset: -13 },
+        I::LoadTrue { dst: SUM },
+        I::Ret { value: SUM },
+    ]
+}
+
+fn side_graph(code: &[I]) -> (Arc<VbcModule>, List<VerifiedOsrLoop>) {
+    let (module, native) = verify_as(code, TypeId::BOOL);
+    assert!(native.is_empty());
+    let loops = crate::jit::verify::verify_portable_loop_regions(
+        &module,
+        FunctionId(0),
+        &module.typed_facts,
+    );
+    (module, loops)
+}
+
+#[test]
+fn interior_returns_and_both_retirements_match_each_wire_prefix() {
+    use CompareOp::*;
+    for op in [Eq, Ne, Lt, Le, Gt, Ge] {
+        let (module, regions) = side_graph(&side_loop(op));
+        assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        assert_eq!(region.region.instructions.len(), 13); // 14 minus the gap plus one exit
+        let early = region.region.instructions[8].pc;
+        let exit = region.exit_pcs[0];
+        for x in [-0.0, f64::NEG_INFINITY] {
+            let (mut wire, _, _) = frame(module.clone(), region, 1);
+            wire.set_reg(SUM, Value::from_f64(x));
+            let mut done = 0;
+            for budget in 0..=12 {
+                if wire.pc() != early && wire.pc() != exit && done < budget {
+                    wire_step(&mut wire);
+                    done += 1;
+                }
+                let (mut fast, plan, _) = frame(module.clone(), region, 1);
+                assert_eq!(plan.blocks.at(1).unwrap().len, 5);
+                fast.set_reg(SUM, Value::from_f64(x));
+                let actual = run(&mut fast, &plan, budget).map(|p| (p.steps, p.next_pc));
+                assert_eq!(
+                    actual,
+                    (done > 0).then_some((done, wire.pc())),
+                    "{op:?} {x} {budget}"
+                );
+                for reg in [INDEX, END, SUM, FIELD, ITEM] {
+                    let read = |s: &InterpreterState| {
+                        (
+                            s.get_reg(reg).to_bits(),
+                            s.registers
+                                .get_generation_epoch(s.reg_base() + u32::from(reg.0)),
+                        )
+                    };
+                    assert_eq!(read(&fast), read(&wire), "{op:?} {x} {budget} {reg:?}");
+                }
+                if budget == 2 {
+                    assert_eq!(fast.get_reg(ITEM).to_bits(), x.abs().to_bits());
+                }
+            }
+            assert!(matches!(done, 8 | 11));
+            assert_eq!(wire.pc(), if done == 8 { early } else { exit });
+        }
+    }
+}
+
+#[test]
+fn raw_nan_faults_at_abs_or_comparison_before_either_retirement() {
+    for failed in [1usize, 3] {
+        let mut code = side_loop(CompareOp::Gt);
+        if failed == 3 {
+            code[4] = I::Mov {
+                dst: ITEM,
+                src: SUM,
+            };
+        }
+        let (module, regions) = side_graph(&code);
+        let (mut fast, plan, _) = frame(module.clone(), &regions[0], 1);
+        let input = Value::from_f64(f64::from_bits(0xfff0_0000_0000_0042));
+        fast.set_reg(SUM, input);
+        let epoch = |s: &InterpreterState| {
+            [ITEM, FIELD].map(|r| {
+                s.registers
+                    .get_generation_epoch(s.reg_base() + u32::from(r.0))
+            })
+        };
+        let before = epoch(&fast);
+        let p = run(&mut fast, &plan, 100).unwrap();
+        assert_eq!((p.steps, p.next_pc), (failed, plan.resume[failed]));
+        assert_eq!(fast.get_reg(SUM).to_bits(), input.to_bits());
+        assert_eq!(epoch(&fast), before);
+        if failed == 3 {
+            assert_eq!(fast.get_reg(ITEM).to_bits(), input.to_bits());
+        }
+        for bad in [Value::from_i64(0), Value::from_f64(f64::NAN)] {
+            let (mut state, _, _) = frame(module.clone(), &regions[0], 1);
+            state.set_reg(SUM, bad);
+            let initial = SLOTS.map(|r| state.get_reg(r).to_bits());
+            assert!(run(&mut state, &plan, 100).is_none());
+            assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), initial);
+        }
+    }
+}
+
+#[test]
+fn interior_return_requires_an_exact_scalar_wire_exit_and_closed_flow() {
+    let code = side_loop(CompareOp::Gt);
+    for (i, op) in [
+        (
+            4,
+            I::UnaryF {
+                op: crate::instruction::UnaryFloatOp::Abs,
+                dst: ITEM,
+                src: INDEX,
+            },
+        ),
+        (
+            6,
+            I::CmpF {
+                op: CompareOp::Gt,
+                dst: SUM,
+                a: INDEX,
+                b: FIELD,
+            },
+        ),
+        (10, I::LoadI { dst: SUM, value: 0 }),
+        (11, I::Ret { value: FIELD }),
+        (11, I::RetV),
+        (
+            12,
+            I::RefLocal {
+                dst: FIELD,
+                src: SUM,
+            },
+        ),
+        // This explicit edge from outside the loop enters the apparent gap.
+        (2, I::Jmp { offset: 10 }),
+    ] {
+        let mut raw = code.clone();
+        raw[i] = op;
+        let (m, regions) = side_graph(&raw);
+        assert!(
+            regions.iter().all(|r| Plan::lower(&m, r).is_none()),
+            "{:?}",
+            raw[i]
+        );
+    }
+
+    let (m, regions) = side_graph(&code);
+    let r = &regions[0];
+    assert!(Plan::lower(&m, r).is_some());
+    for variant in 0..5 {
+        let mut forged = r.clone();
+        let exit = &mut forged.region.instructions[8];
+        match variant {
+            0 => exit.next_pc += 1,
+            1 => exit.deopt_to_tier0 = false,
+            2 => exit.instr = I::Nop,
+            3 => exit.branch_target = Some((0, r.entry_pc, true)),
+            _ => {
+                exit.instr = I::Ret { value: ITEM };
+                exit.in_slot_kinds[usize::from(ITEM.0)] = crate::jit::verify::ScalarSlotKind::Bool;
+            }
+        }
+        assert!(Plan::lower(&m, &forged).is_none());
+    }
+}
+
+#[test]
+fn dispatcher_charges_the_return_only_after_the_branch_and_final_load() {
+    use crate::interpreter::dispatch_table::{BudgetStop, charge_step};
+    let (m, regions) = side_graph(&side_loop(CompareOp::Gt));
+    for max in [7u64, 8, 9] {
+        let (mut s, p, _) = frame(m.clone(), &regions[0], 1);
+        s.set_reg(SUM, Value::from_f64(-1.0));
+        s.transient.admit(&m, 1);
+        assert!(!s.transient.enter(0, &m));
+        s.config.count_instructions = false;
+        s.config.max_instructions = max;
+        s.global_instruction_count = 1;
+        super::super::discover(&mut s, p.function);
+        assert!(super::super::run(
+            &mut s,
+            p.function,
+            &m.bytecode,
+            p.entry_pc
+        ));
+        let paid = max.min(8);
+        assert_eq!(
+            (s.pc(), s.global_instruction_count),
+            (p.resume[paid as usize], paid)
+        );
+        assert_eq!(
+            s.get_reg(SUM).to_bits(),
+            Value::from_bool(max == 7).to_bits()
+        );
+        assert_eq!(
+            matches!(charge_step(&mut s, max, None), Some(BudgetStop::Fuel)),
+            max <= 8
+        );
+        assert_eq!(s.pc(), p.resume[paid as usize]);
+        s.transient.leave(false);
+    }
+}
+
+#[test]
+fn independent_projected_arms_resume_at_their_own_return_or_loop_exit() {
+    for (limits, steps, stop) in [
+        ([1.0, 10.0], 10, 0),
+        ([2.0, 7.0], 18, 1),
+        ([2.0, 9.0], 20, 2),
+    ] {
+        let template = side_loop(CompareOp::Gt);
+        let mut code: List<I> = template[..3].iter().cloned().collect();
+        code.push(I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: END,
+            offset: 27,
+        });
+        for (field, threshold) in limits.into_iter().enumerate() {
+            code.push(I::GetF {
+                dst: FIELD,
+                obj: ROOT,
+                field_idx: field as u32,
+            });
+            code.push(I::GetE {
+                dst: SUM,
+                arr: FIELD,
+                idx: INDEX,
+            });
+            code.push(template[4].clone());
+            code.push(I::LoadF {
+                dst: FIELD,
+                value: threshold,
+            });
+            code.extend(template[6..14].iter().cloned());
+        }
+        code.push(template[15].clone());
+        code.push(I::Jmp { offset: -26 });
+        code.extend(template[17..].iter().cloned());
+        let (m, regions) = side_graph(&code);
+        let region = &regions[0];
+        let mut stops: List<u32> = region
+            .region
+            .instructions
+            .iter()
+            .filter(|i| matches!(i.instr, I::Ret { .. }))
+            .map(|i| i.pc)
+            .collect();
+        assert_eq!(stops.len(), 2);
+        stops.push(region.exit_pcs[0]);
+        let (mut fast, plan, _) = frame(m.clone(), region, 1);
+        let (mut wire, _, _) = frame(m.clone(), region, 1);
+        for _ in 0..steps {
+            wire_step(&mut wire);
+        }
+        assert_eq!(wire.pc(), stops[stop]);
+        let progress = run(&mut fast, &plan, 100).unwrap();
+        assert_eq!((progress.steps, progress.next_pc), (steps, wire.pc()));
+        for reg in [INDEX, SUM, ITEM, FIELD] {
+            let read = |s: &InterpreterState| {
+                (
+                    s.get_reg(reg).to_bits(),
+                    s.registers
+                        .get_generation_epoch(s.reg_base() + u32::from(reg.0)),
+                )
+            };
+            assert_eq!(read(&fast), read(&wire));
+        }
+    }
+}
+
+// A hidden edge may land between the return and the ordinary join. Also
+// refuse a dead return arm skipped by an unconditional jump.
+#[test]
+fn return_gaps_require_explicit_control_and_reachable_exits() {
+    for (i, replacement) in [
+        (2, I::TryBegin { handler_offset: 10 }),
+        (
+            2,
+            I::Switch {
+                value: INDEX,
+                default_offset: 1,
+                cases: vec![(0, 10)],
+            },
+        ),
+        (9, I::Jmp { offset: 5 }),
+        (12, I::Throw { error: SUM }),
+    ] {
+        let mut code = side_loop(CompareOp::Gt);
+        code[i] = replacement;
+        assert!(side_graph(&code).1.is_empty(), "{:?}", code[i]);
+    }
+    let mut code = side_loop(CompareOp::Gt);
+    // The ordinary branch now reaches LoadUnit and Jump in the former
+    // gap. Both instructions must survive with their actual PC and cost.
+    code[9] = I::JmpNot {
+        cond: SUM,
+        offset: 3,
+    };
+    let (m, loops) = side_graph(&code);
+    let r = &loops[0];
+    assert_eq!(r.region.instructions.len(), 15);
+    for limit in [7, 8, 9, 14] {
+        let (mut s, p, _) = frame(m.clone(), r, 1);
+        let (mut wire, _, _) = frame(m.clone(), r, 1);
+        let n = limit.min(13);
+        for _ in 0..n {
+            wire_step(&mut wire);
+        }
+        let done = run(&mut s, &p, limit).unwrap();
+        assert_eq!((done.steps, done.next_pc), (n, wire.pc()));
+        assert_eq!(s.get_reg(FIELD).to_bits(), wire.get_reg(FIELD).to_bits());
+    }
+}
+
+#[test]
+fn exits_cannot_smuggle_other_operations_or_inconsistent_metadata() {
+    let (m, regions) = side_graph(&side_loop(CompareOp::Gt));
+    let region = &regions[0];
+    let last = region.region.instructions.len() - 1;
+    for at in [8, last] {
+        let mut bad = region.clone();
+        bad.region.instructions[at].const_bits = Some(1);
+        assert!(Plan::lower(&m, &bad).is_none());
+        let mut bad = region.clone();
+        let pc = bad.region.instructions[at].pc;
+        bad.region.pc_to_index.remove(&pc);
+        assert!(Plan::lower(&m, &bad).is_none());
+    }
+    let mut bad = region.clone();
+    bad.region.instructions[last].instr = I::LoadTrue { dst: SUM };
+    assert!(Plan::lower(&m, &bad).is_none());
+}
+
+#[test]
+fn cached_side_exit_never_consumes_a_pending_exception_or_the_next_poll() {
+    use crate::interpreter::{
+        dispatch_table::{BudgetStop, POLL_MASK, charge_step},
+        state::PendingException,
+    };
+    use std::sync::atomic::AtomicBool;
+    let (m, regions) = side_graph(&side_loop(CompareOp::Gt));
+    for cancel in [false, true] {
+        for done in [4usize, 5, 7, 8] {
+            let (mut s, p, _) = frame(m.clone(), &regions[0], 1);
+            s.set_reg(SUM, Value::from_f64(-1.0));
+            s.transient.admit(&m, 1);
+            assert!(!s.transient.enter(0, &m));
+            s.config.count_instructions = false;
+            s.config.max_instructions = 0;
+            super::super::discover(&mut s, p.function);
+            let end = if cancel {
+                s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+                POLL_MASK
+            } else {
+                u64::MAX
+            };
+            let start = end - (done as u64 - 1);
+            s.global_instruction_count = start;
+            let enter = |s: &mut InterpreterState| {
+                super::super::run(s, p.function, &m.bytecode, p.entry_pc)
+            };
+            let before = SLOTS.map(|r| s.get_reg(r).to_bits());
+            s.current_exception = Some(PendingException::Thrown(Value::unit()));
+            assert!(!enter(&mut s));
+            assert!(
+                matches!(s.current_exception.take(),Some(PendingException::Thrown(v)) if v.is_unit())
+            );
+            assert_eq!((s.pc(), s.global_instruction_count), (p.entry_pc, start));
+            assert_eq!(before, SLOTS.map(|r| s.get_reg(r).to_bits()));
+            assert!(enter(&mut s));
+            assert_eq!((s.pc(), s.global_instruction_count), (p.resume[done], end));
+            assert!(matches!(
+                (cancel, charge_step(&mut s, 0, None)),
+                (true, Some(BudgetStop::Cancel)) | (false, Some(BudgetStop::Fuel))
+            ));
+            assert_eq!(s.pc(), p.resume[done]);
+            s.transient.leave(false);
+        }
+    }
+}
+
+#[test]
+fn root_on_the_other_arm_is_not_executed_or_charged() {
+    let mut code: List<I> = side_loop(CompareOp::Gt).into_iter().collect();
+    code[3] = I::JmpCmp {
+        op: CompareOp::Ge,
+        a: INDEX,
+        b: END,
+        offset: 15,
+    };
+    code[14] = I::LoadF {
+        dst: SUM,
+        value: 9.0,
+    };
+    code.insert(
+        15,
+        I::MathExtended {
+            sub_op: crate::instruction::MathSubOpcode::SqrtF64 as u8,
+            operands: vec![SUM.0 as u8, SUM.0 as u8],
+        },
+    );
+    code[17] = I::Jmp { offset: -14 };
+    let (m, regions) = side_graph(&code);
+    for (x, budget, paid, pc, want) in [
+        (-1.0, 100, 8, 8, Value::from_bool(false)),
+        (-0.0, 8, 8, 10, Value::from_f64(9.0)),
+        (-0.0, 9, 9, 11, Value::from_f64(3.0)),
+    ] {
+        let (mut s, p, _) = frame(m.clone(), &regions[0], 1);
+        s.set_reg(SUM, Value::from_f64(x));
+        let progress = run(&mut s, &p, budget).unwrap();
+        assert_eq!((progress.steps, progress.next_pc), (paid, p.resume[pc]));
+        assert_eq!(s.get_reg(SUM).to_bits(), want.to_bits());
+        #[cfg(feature = "heap_census")]
+        {
+            progress.record(&mut s.heap, p.function, p.entry_pc);
+            let total: u64 = s
+                .heap
+                .census()
+                .iteration_probes
+                .iter()
+                .filter(|(p, _)| p.reason == "portable_arithmetic")
+                .map(|(_, n)| *n)
+                .sum();
+            assert_eq!(total, if paid == 9 { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn quiet_unboxed_nan_in_the_second_operand_stops_before_comparison() {
+    let mut code = side_loop(CompareOp::Ne);
+    let bits = 0xfffb_0000_0000_0012;
+    let x = Value::try_from_f64_bits(bits).unwrap();
+    assert!(x.is_float() && x.as_f64().is_nan());
+    code[5] = I::LoadF {
+        dst: FIELD,
+        value: f64::from_bits(bits),
+    };
+    let (m, regions) = side_graph(&code);
+    let (mut s, p, _) = frame(m, &regions[0], 1);
+    s.set_reg(SUM, Value::from_f64(-0.0));
+    let progress = run(&mut s, &p, 100).unwrap();
+    assert_eq!((progress.steps, progress.next_pc), (3, p.resume[3]));
+    assert_eq!(s.get_reg(FIELD).to_bits(), bits);
+    assert_eq!(s.get_reg(SUM).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(s.get_reg(ITEM).to_bits(), 0.0_f64.to_bits());
+    s.set_pc(progress.next_pc);
+    wire_step(&mut s);
+    assert_eq!(s.get_reg(SUM).to_bits(), Value::from_bool(true).to_bits());
+}
+
+#[test]
+fn a_failed_retirement_restores_the_exact_prefix_including_generations() {
+    use crate::interpreter::registers::{GEN_MAX, GEN_NO_CHECK};
+    let (m, regions) = side_graph(&side_loop(CompareOp::Gt));
+    let first = SLOTS.len() as u16;
+    for (work, reg, generation, paid) in [
+        (0, ITEM, 8, 4usize),
+        (1, ITEM, GEN_MAX, 4),
+        (1, FIELD, GEN_MAX, 5),
+        (1, ITEM, GEN_NO_CHECK - 1, 8),
+        (
+            1,
+            ITEM,
+            (1 << crate::value::CBGR_REGREF_GEN_BITS) + GEN_NO_CHECK - 1,
+            8,
+        ),
+    ] {
+        let prepare = || {
+            let (mut s, p, _) = seeded_frame(
+                m.clone(),
+                &regions[0],
+                1,
+                &[(first + reg.0, generation - 1)],
+            );
+            assert_eq!(
+                s.registers.get_generation(u32::from(first + reg.0)),
+                generation
+            );
+            s.config.typed_copy_limits.max_work = work;
+            s.set_reg(SUM, Value::from_f64(-1.0));
+            (s, p)
+        };
+        let (mut fast, plan) = prepare();
+        let (mut wire, _) = prepare();
+        let p = run(&mut fast, &plan, 100).unwrap();
+        for _ in 0..paid {
+            wire_step(&mut wire);
+        }
+        assert_eq!((p.steps, p.next_pc), (paid, wire.pc()));
+        for r in [SUM, FIELD, ITEM] {
+            let read = |s: &InterpreterState| {
+                (
+                    s.get_reg(r).to_bits(),
+                    s.registers
+                        .get_generation_epoch(s.reg_base() + u32::from(r.0)),
+                )
+            };
+            assert_eq!(read(&fast), read(&wire));
+        }
+        assert_eq!(fast.registers.global_epoch(), wire.registers.global_epoch());
+        if paid == 8 {
+            assert_eq!(
+                fast.registers.get_generation(u32::from(first + reg.0)),
+                generation + 2
+            );
+        }
+    }
+}
+
+#[test]
+fn projected_side_exit_rechecks_full_cbgr_identity_before_starting() {
+    use crate::interpreter::registers::GEN_MAX;
+    let mut code: List<I> = side_loop(CompareOp::Gt).into_iter().collect();
+    code[3] = I::JmpCmp {
+        op: CompareOp::Ge,
+        a: INDEX,
+        b: END,
+        offset: 16,
+    };
+    code.insert(
+        4,
+        I::GetF {
+            dst: FIELD,
+            obj: ROOT,
+            field_idx: 0,
+        },
+    );
+    code.insert(
+        5,
+        I::GetE {
+            dst: SUM,
+            arr: FIELD,
+            idx: INDEX,
+        },
+    );
+    code[18] = I::Jmp { offset: -15 };
+    let (m, regions) = side_graph(&code);
+    let entry = &regions[0];
+    let (mut good, plan, _) = frame(m.clone(), entry, 1);
+    let p = run(&mut good, &plan, 100).unwrap();
+    assert_eq!((p.steps, p.next_pc), (10, plan.resume[10]));
+    for seed in [1, (1 << crate::value::CBGR_REGREF_GEN_BITS) + 1, GEN_MAX] {
+        let (mut state, _, _) = seeded_frame(m.clone(), entry, 1, &[(0, seed)]);
+        if seed == 1 {
+            state.registers.bump_generation(0);
+        }
+        let before = SLOTS.map(|r| state.get_reg(r).to_bits());
+        assert!(run(&mut state, &plan, 100).is_none());
+        assert_eq!(SLOTS.map(|r| state.get_reg(r).to_bits()), before);
+        assert_eq!(state.pc(), plan.entry_pc);
+    }
 }

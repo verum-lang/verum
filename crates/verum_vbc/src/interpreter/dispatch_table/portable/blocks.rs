@@ -2,7 +2,7 @@
 //! The original steps remain the authority for every partial execution.
 use super::plan::{Literal, Op, Scalar, Slot, fits};
 use crate::{
-    instruction::Opcode,
+    instruction::{CompareOp, Opcode},
     jit::verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind},
     types::TypeId,
 };
@@ -25,10 +25,12 @@ impl Op {
             | Self::CloneTyped { src, .. }
             | Self::DropTyped { src, .. }
             | Self::UnaryI { src, .. }
+            | Self::AbsF { src, .. }
             | Self::SqrtF64 { src, .. } => read(src),
             Self::Branch { cond, .. } => read(cond),
             Self::BinaryI { a, b, .. }
             | Self::BinaryF { a, b, .. }
+            | Self::CmpF { a, b, .. }
             | Self::CmpI { a, b, .. }
             | Self::JmpCmp { a, b, .. } => {
                 read(a);
@@ -120,6 +122,8 @@ impl Source {
 pub(super) enum ActionKind {
     BinaryI(Opcode),
     BinaryF(Opcode),
+    AbsF,
+    CmpF(CompareOp),
     UnaryI(Opcode),
     CmpI(Opcode),
     GetE { view: u8, owner: u8 },
@@ -401,8 +405,8 @@ impl Piece<'_> {
             Origin::Literal(i) => fits(self.literals[usize::from(i)].value, ty),
             Origin::Result(ip) => match self.code[usize::from(ip)] {
                 Op::BinaryI { .. } | Op::UnaryI { .. } => ty == TypeId::INT,
-                Op::BinaryF { .. } => ty == TypeId::FLOAT,
-                Op::CmpI { .. } => ty == TypeId::BOOL,
+                Op::BinaryF { .. } | Op::AbsF { .. } => ty == TypeId::FLOAT,
+                Op::CmpI { .. } | Op::CmpF { .. } => ty == TypeId::BOOL,
                 Op::GetE { view, .. } | Op::ReadProjected { view, .. } => {
                     match self.views[usize::from(view)].kind {
                         ViewKind::DynamicArray { elem }
@@ -518,6 +522,12 @@ impl Piece<'_> {
                     dst,
                     result,
                     Some(binary(ActionKind::BinaryF(op), read(a), read(b))),
+                ),
+                Op::AbsF { dst, src } => (dst, result, Some(unary(ActionKind::AbsF, read(src)))),
+                Op::CmpF { op, dst, a, b } => (
+                    dst,
+                    result,
+                    Some(binary(ActionKind::CmpF(op), read(a), read(b))),
                 ),
                 Op::CmpI { op, dst, a, b } => (
                     dst,

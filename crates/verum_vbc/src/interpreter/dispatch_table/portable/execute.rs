@@ -1,14 +1,14 @@
 //! A verified numeric frame between dispatcher polls. The plan contains
 //! physical register numbers, never references to a running activation.
 //! End read loans before stores. Publish the prefix only on exit. The caller owns PC and fuel.
-use super::super::{arith_helpers::inline_int_i64, cbgr, float_arith, scalar_run};
+use super::super::{arith_helpers::inline_int_i64, cbgr, comparison, float_arith, scalar_run};
 use super::{
     Progress, arrays,
     blocks::{self, ActionKind, Block},
     plan::{Op, Plan, Scalar, Slot, fits},
 };
 use crate::{
-    instruction::{Opcode, Reg, UnaryFloatOp},
+    instruction::{CompareOp, Opcode, Reg, UnaryFloatOp},
     interpreter::{InterpreterState, RegisterFile, registers::GEN_MAX},
     jit::verify::{MAX_JIT_REGISTERS, ScalarSlotKind as Kind},
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
@@ -66,6 +66,30 @@ fn binary_float(op: Opcode, left: Value, right: Value) -> Maybe<Value> {
     let b = float_arith::direct_operand(right)?;
     let (result, _) = float_arith::binary(op, a, b)?;
     (!result.is_nan()).then(|| Value::from_f64(result))
+}
+
+#[inline(always)]
+fn ordered_float(word: Value) -> Maybe<f64> {
+    // A signalling NaN can be an untagged word. Leave all NaN handling
+    // to the wire handler, including payload and quiet-bit changes.
+    float_arith::direct_operand(word).filter(|x| !x.is_nan())
+}
+
+#[inline(always)]
+fn abs_float(word: Value) -> Maybe<Value> {
+    Some(Value::from_f64(float_arith::unary(
+        UnaryFloatOp::Abs,
+        ordered_float(word)?,
+    )))
+}
+
+#[inline(always)]
+fn compare_float(op: CompareOp, a: Value, b: Value) -> Maybe<Value> {
+    Some(Value::from_bool(comparison::compare_float(
+        op,
+        ordered_float(a)?,
+        ordered_float(b)?,
+    )))
 }
 
 #[inline(always)]
@@ -202,6 +226,8 @@ impl Window {
             let word = match action.kind {
                 ActionKind::BinaryI(op) => binary_int(op, a(), b())?,
                 ActionKind::BinaryF(op) => binary_float(op, a(), b())?,
+                ActionKind::AbsF => abs_float(a())?,
+                ActionKind::CmpF(op) => compare_float(op, a(), b())?,
                 ActionKind::UnaryI(op) => unary_int(op, a())?,
                 ActionKind::CmpI(op) => Value::from_bool(compare(op, a(), b())?),
                 ActionKind::GetE { view, owner } => views.get(view, Reg(u16::from(owner)), a())?,
@@ -380,13 +406,17 @@ impl Window {
                     Op::UnaryI { op, dst, src } => {
                         self.write(dst, unary_int(op, self.read(src))?);
                     }
+                    Op::AbsF { dst, src } => self.write(dst, abs_float(self.read(src))?),
+                    Op::CmpF { op, dst, a, b } => {
+                        self.write(dst, compare_float(op, self.read(a), self.read(b))?);
+                    }
                     Op::SqrtF64 { dst, src } => {
                         // Leave NaN payloads and invalid roots to the wire handler.
                         // Both signs of zero pass. No fallible step follows the
                         // MathExtended coercion, even for an in-place destination.
                         let word = self.read(src);
-                        let x = float_arith::direct_operand(word)?;
-                        if x.is_nan() || x < 0.0 {
+                        let x = ordered_float(word)?;
+                        if x < 0.0 {
                             return None;
                         }
                         let input = crate::interpreter::lenient::f64_or_zero(word);

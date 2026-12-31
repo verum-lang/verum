@@ -6,11 +6,12 @@ use crate::{
     drop_plan,
     instruction::{
         BinaryFloatOp, BinaryIntOp, CompareOp, Instruction as I, MathSubOpcode, Opcode, Reg,
-        UnaryIntOp,
+        UnaryFloatOp, UnaryIntOp,
     },
     jit::verify::{
         MAX_JIT_REGISTERS, MAX_JIT_VIEWS, ScalarSlotKind as K, VerifiedArrayViewParam,
         VerifiedInstruction, VerifiedOsrLoop, ViewKind, decode_pure_unary_math_f64,
+        rep_to_slot_kind,
     },
     module::{ConstId, Constant, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
@@ -76,7 +77,7 @@ impl Slot {
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub(super) enum Op {
-    /// Synthetic continuation, carrying its original PC and costing no fuel.
+    /// A dispatcher continuation at an unpaid PC, including an interior return.
     Exit,
     Nop,
     Mov {
@@ -103,6 +104,16 @@ pub(super) enum Op {
         op: Opcode,
         dst: Slot,
         src: Slot,
+    },
+    AbsF {
+        dst: Slot,
+        src: Slot,
+    },
+    CmpF {
+        op: CompareOp,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
     },
     SqrtF64 {
         dst: Slot,
@@ -242,16 +253,58 @@ impl Plan {
         for (i, item) in code.iter().enumerate() {
             let pc = item.pc;
             let next_pc = item.next_pc;
-            let op = if i < body {
-                if item.deopt_to_tier0
-                    || next_pc <= pc
+            // No operation metadata can accompany a dispatcher continuation.
+            // Both interior and synthetic exits name one original PC.
+            if item.deopt_to_tier0
+                && (pc >= f.bytecode_length
+                    || region.pc_to_index.get(&pc).copied()? != i
+                    || item.branch_target.is_some()
+                    || item.const_bits.is_some()
+                    || item.native_callee.is_some()
+                    || item.call_view_map.is_some()
+                    || item.resolved_field_kind.is_some())
+            {
+                return None;
+            }
+            let op = if i < body && item.deopt_to_tier0 {
+                // Only the original Ret can terminate an interior path. Validate
+                // the wire operand and its exact interval before allowing the
+                // following instruction to be non-contiguous in this plan.
+                let I::Ret { value } = item.instr else {
+                    return None;
+                };
+                slot(value)?;
+                let kind = rep_to_slot_kind(module.typed_facts.get(function)?.return_rep);
+                let start = f.bytecode_offset as usize;
+                let bytes = module
+                    .bytecode
+                    .get(start.checked_add(pc as usize)?..start.checked_add(next_pc as usize)?)?;
+                let mut cursor = 1;
+                if !kind.is_live_value()
+                    || item.in_slot_kinds.get(usize::from(value.0))? != &kind
+                    || next_pc > f.bytecode_length
+                    || next_pc > code.get(i + 1)?.pc
+                    || bytes.first().copied()? != Opcode::Ret.to_byte()
+                    || crate::encoding::decode_reg(bytes, &mut cursor).ok()? != value
+                    || cursor != bytes.len()
+                    || cursor != 1 + crate::encoding::reg_size(value)
+                {
+                    return None;
+                }
+                Op::Exit
+            } else if i < body {
+                if next_pc <= pc
                     || (!matches!(item.instr, I::Jmp { .. }) && code.get(i + 1)?.pc != next_pc)
                 {
                     return None;
                 }
                 Op::lower(module, input, item, &mut literals, slot)?
             } else {
-                if !item.deopt_to_tier0 || pc != next_pc || input.exit_pcs[i - body] != pc {
+                if !item.deopt_to_tier0
+                    || !matches!(item.instr, I::Nop)
+                    || pc != next_pc
+                    || input.exit_pcs[i - body] != pc
+                {
                     return None;
                 }
                 Op::Exit
@@ -287,6 +340,8 @@ impl Op {
             | Self::BinaryI { dst, .. }
             | Self::BinaryF { dst, .. }
             | Self::UnaryI { dst, .. }
+            | Self::AbsF { dst, .. }
+            | Self::CmpF { dst, .. }
             | Self::SqrtF64 { dst, .. }
             | Self::CmpI { dst, .. }
             | Self::Project { dst, .. }
@@ -415,6 +470,22 @@ impl Op {
                     _ => return None,
                 };
                 Self::BinaryF {
+                    op,
+                    dst: slot(dst)?,
+                    a: slot(a)?,
+                    b: slot(b)?,
+                }
+            }
+            I::UnaryF {
+                op: UnaryFloatOp::Abs,
+                dst,
+                src,
+            } if kind(src)? == K::Float => Self::AbsF {
+                dst: slot(dst)?,
+                src: slot(src)?,
+            },
+            I::CmpF { op, dst, a, b } if kind(a)? == K::Float && kind(b)? == K::Float => {
+                Self::CmpF {
                     op,
                     dst: slot(dst)?,
                     a: slot(a)?,
