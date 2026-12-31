@@ -3,6 +3,8 @@
 //! coverage-replay --targets WHOLE_SHA256 NAME=CLIENT ... < source > approved.json
 //! coverage-replay --replay approved.json APPROVED_SHA256 [--worker VERUM_PROOF WORKER_SHA256] STREAM ... < source
 //!
+//! coverage-replay --replay-exact approved.json APPROVED_SHA256 --worker VERUM_PROOF WORKER_SHA256 STREAM ... < source
+//!
 //! coverage-replay --counterexample TARGETS T WHOLE_SHA256 STREAM ORDINAL ARM GOAL G WITNESS < source
 //!
 //! T is the separately approved digest of the --targets inventory. G pins
@@ -10,6 +12,13 @@
 //! zero-based stream and local ordinal plus Then or Else. Exit 1 confirms
 //! that counterexample alone. All other components remain Unchecked. A
 //! missing witness (- or empty) gives missing_witness with exit 2.
+//!
+//! Prefix a replay or counterexample command with --check-receipt RECORD
+//! to check saved stdout against a fresh run on independently supplied inputs.
+//! Comparison covers every byte including the final LF, all worker limits
+//! and Unchecked entries. Equality returns the fresh stdout and exit code,
+//! including 1 for a confirmed violation and 2 for a gap. Any difference
+//! returns receipt_mismatch (exit 2). A target inventory is never a receipt.
 //!
 //! WHOLE_SHA256 pins int_plan --whole-file. CLIENT is symbolic-int, affine-int,
 //! affine-split (whole domain), or guard-replay. Review and pin approved.json
@@ -20,8 +29,11 @@
 //! Exit zero for target generation, or for a full positive review *within the
 //! stated projections*. Exit one for fully replayed Int counterexamples or
 //! empty domains. Exit two for gaps, rejected evidence or invalid approvals.
-//! No admission of source-level semantics, general VC coverage or exact OS
-//! limits. Apply external process limits to untrusted source or evidence.
+//! Ordinary replay accepts the supervisor's checked effective ceilings.
+//! --replay-exact additionally requires exact OS limits for each accepted
+//! guard. This does not govern in-process Int checks, the supervisor, or
+//! wall time (a supervisor deadline). Neither mode certifies the source.
+//! Apply external process limits to untrusted source or evidence.
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -31,7 +43,10 @@ use std::{
     process::ExitCode,
 };
 use verum_common::{List, Text};
-use verum_proof::admission::{MAX_BYTES, MAX_NODES, ReplayOutcome};
+use verum_proof::{
+    admission::{MAX_BYTES, MAX_NODES, ReplayOutcome},
+    limits::{ReplayLimits, WorkerReceipt},
+};
 use verum_source_proof::guard_intent::plan::{
     coverage::violation,
     difference::{
@@ -156,14 +171,54 @@ struct ResultPacket<'a> {
     schema: &'static str,
     targets_sha256: &'a str,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_worker_policy: Option<&'static str>,
     audit: &'a Audit<'a>,
 }
-fn report(pin: &str, audit: &Audit<'_>) -> Result<(u8, List<u8>)> {
-    let gap = audit.records.iter().any(|r| match &r.status {
-        Status::NoViolationInDomain | Status::Counterexample { .. } | Status::EmptyDomain => false,
-        Status::Native { report, .. } => report.outcome != ReplayOutcome::Accepted,
-        Status::Missing | Status::NoWorker | Status::Refused(_) => true,
-    });
+
+const EXACT_UNAVAILABLE: &str = "exact_os_limits_unavailable";
+
+fn exact_preflight(worker: Option<Worker<'_>>) -> Result<()> {
+    // No receipt is inferred here. The normal path still pins the worker
+    // before and after each replay and validates the process response.
+    let worker = worker.ok_or("worker_required")?;
+    if !worker.path.is_file() {
+        return Err("worker_unavailable");
+    }
+    let requested = ReplayLimits::default();
+    let actual =
+        verum_proof::process::effective_limits(requested.process).map_err(|_| EXACT_UNAVAILABLE)?;
+    let predicted = WorkerReceipt {
+        requested,
+        installed: Some(actual),
+    };
+    if !predicted.has_exact_os_limits(requested) {
+        return Err(EXACT_UNAVAILABLE);
+    }
+    Ok(())
+}
+
+fn report(pin: &str, audit: &Audit<'_>, exact: bool) -> Result<(u8, List<u8>)> {
+    // Never infer a receipt from preflight. Failed workers retain the
+    // original diagnostic. Check every accepted guard, including the last.
+    let mut gap = false;
+    for record in &audit.records {
+        match &record.status {
+            Status::NoViolationInDomain | Status::Counterexample { .. } | Status::EmptyDomain => {}
+            Status::Native { report, .. } => {
+                if report.outcome != ReplayOutcome::Accepted {
+                    gap = true;
+                } else if exact
+                    && !report
+                        .worker
+                        .is_some_and(|w| w.has_exact_os_limits(ReplayLimits::default()))
+                {
+                    return Err(EXACT_UNAVAILABLE);
+                }
+            }
+            Status::Missing | Status::NoWorker | Status::Refused(_) => gap = true,
+        }
+    }
     let (rc, outcome) = if gap {
         (2, "unknown")
     } else if audit.int_refuted_streams != 0 || audit.int_excluded != 0 {
@@ -181,6 +236,7 @@ fn report(pin: &str, audit: &Audit<'_>) -> Result<(u8, List<u8>)> {
             schema: SCHEMA,
             targets_sha256: pin,
             outcome,
+            required_worker_policy: exact.then_some("exact_os_limits"),
             audit,
         })?,
     ))
@@ -286,13 +342,38 @@ fn run(
     args: &[&str],
     mut load: impl FnMut(&str) -> Result<List<u8>>,
 ) -> Result<(u8, List<u8>)> {
+    match args {
+        ["--check-receipt", _, "--targets", ..] => Err("arguments"),
+        ["--check-receipt", path, operation @ ..] => {
+            // Only the caller selects approvals, evidence, worker and policy.
+            // Read the saved record last. No field can select a shorter run.
+            let (rc, bytes) = execute(source, operation, &mut load)?;
+            if load(path)? != bytes {
+                return Err("receipt_mismatch");
+            }
+            Ok((rc, bytes))
+        }
+        _ => execute(source, args, &mut load),
+    }
+}
+
+fn execute(
+    source: &str,
+    args: &[&str],
+    mut load: impl FnMut(&str) -> Result<List<u8>>,
+) -> Result<(u8, List<u8>)> {
     let (file, pin, tail) = match args {
         ["--targets", whole, functions @ ..] => {
             let owner = Approved::whole(source, whole).map_err(refusal)?;
             let review = prepare(&owner, functions)?;
             return Ok((0, targets(source, whole, functions, &review)?));
         }
-        ["--replay" | "--counterexample", file, pin, tail @ ..] => (*file, *pin, tail),
+        [
+            "--replay" | "--replay-exact" | "--counterexample",
+            file,
+            pin,
+            tail @ ..,
+        ] => (*file, *pin, tail),
         _ => return Err("arguments"),
     };
     let approved = load(file)?;
@@ -324,6 +405,15 @@ fn run(
     if paths.len() != review.targets().len() {
         return Err("stream_count");
     }
+    let exact = args[0] == "--replay-exact";
+    if exact
+        && review
+            .targets()
+            .zip(paths)
+            .any(|(target, &path)| target.client == Client::Guard && path != "-")
+    {
+        exact_preflight(worker)?;
+    }
     let mut inputs = List::new();
     let mut left = 16 * MAX_BYTES;
     for &path in paths {
@@ -349,7 +439,7 @@ fn run(
     let checked = review
         .replay(submitted.as_slice(), worker)
         .map_err(refusal)?;
-    report(pin, &checked)
+    report(pin, &checked, exact)
 }
 
 fn command() -> Result<u8> {
@@ -357,7 +447,7 @@ fn command() -> Result<u8> {
     let mut left = MAX_BYTES;
     for arg in env::args_os().skip(1) {
         let s = arg.to_str().ok_or("arguments")?;
-        if args.len() >= MAX_NODES + 6 {
+        if args.len() >= MAX_NODES + 8 {
             return Err("count");
         }
         left = left.checked_sub(s.len()).ok_or("byte_limit")?;
