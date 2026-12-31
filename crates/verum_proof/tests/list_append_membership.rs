@@ -3,6 +3,8 @@
 #[path = "support/inductives.rs"]
 #[allow(dead_code)]
 mod fixtures;
+#[path = "list_append_membership/laws.rs"]
+mod laws;
 use fixtures::{certificate, ctor, induct, list, nat, succ, zero};
 use verum_proof::{
     admission::{self, Judgment, PROFILE, ReplayOutcome},

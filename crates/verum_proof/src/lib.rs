@@ -19,6 +19,7 @@ pub mod ground;
 pub mod horn_finite;
 pub mod lean_export;
 pub mod limits;
+pub mod list_append_membership;
 pub mod offset_proof;
 pub mod one_loss;
 pub mod one_loss_execution;
