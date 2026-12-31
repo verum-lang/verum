@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/column_origin/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_origin, engine
+
+mount core.database.sqlite.native.column_origin.info.{
+    new_info, derived_expression,
+};
+mount core.database.sqlite.native.column_origin.engine.{new_table};
+
+@test
+fn test_column_origin_table_enabled_and_disabled_metadata() {
+    let mut enabled = new_table(true);
+    enabled.push(new_info("main".clone(), "orders".clone(), "total".clone(), "REAL".clone()));
+    enabled.push(derived_expression());
+    assert_eq(enabled.len(), 2);
+
+    assert_eq(enabled.sqlite3_column_database_name(0), "main");
+    assert_eq(enabled.sqlite3_column_table_name(0), "orders");
+    assert_eq(enabled.sqlite3_column_origin_name(0), "total");
+    assert_eq(enabled.sqlite3_column_decltype(0), "REAL");
+
+    assert_eq(enabled.sqlite3_column_table_name(1), "");
+    assert_eq(enabled.sqlite3_column_origin_name(-1), "");
+    assert_eq(enabled.sqlite3_column_origin_name(2), "");
+
+    let mut disabled = new_table(false);
+    disabled.push(new_info("main".clone(), "orders".clone(), "total".clone(), "REAL".clone()));
+    assert_eq(disabled.sqlite3_column_database_name(0), "");
+    assert_eq(disabled.sqlite3_column_table_name(0), "");
+    assert_eq(disabled.sqlite3_column_origin_name(0), "");
+    assert_eq(disabled.sqlite3_column_decltype(0), "");
+}

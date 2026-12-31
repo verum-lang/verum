@@ -1,0 +1,37 @@
+// =============================================================================
+// database/sqlite/native/collation_policy_api/compare/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, collation_policy_api, compare
+
+mount core.database.sqlite.native.collation_policy_api.policy.{
+    CpBinary, CpNoCase, CpRtrim,
+};
+mount core.database.sqlite.native.collation_policy_api.compare.{compare};
+
+@test
+fn test_collation_compare_binary_nocase_and_rtrim() {
+    let hi = "Hello".clone();
+    let lo = "hello".clone();
+    let pad = "hello   ".clone();
+    let lead = "  hello".clone();
+
+    // BINARY: 'H' (0x48) < 'h' (0x68), trailing spaces matter
+    assert_eq(compare(&hi, &lo, &CpBinary), -1);
+    assert_eq(compare(&lo, &lo, &CpBinary), 0);
+    assert_eq(compare(&pad, &lo, &CpBinary), 1);
+
+    // NOCASE: ASCII case-folded
+    assert_eq(compare(&hi, &lo, &CpNoCase), 0);
+    let alpha = "alpha".clone();
+    let beta = "BETA".clone();
+    assert_eq(compare(&alpha, &beta, &CpNoCase), -1);
+    assert_eq(compare(&beta, &alpha, &CpNoCase), 1);
+
+    // RTRIM: ignores trailing ASCII spaces only
+    assert_eq(compare(&pad, &lo, &CpRtrim), 0);
+    assert_eq(compare(&lead, &lo, &CpRtrim), -1);
+    assert_eq(compare(&hi, &lo, &CpRtrim), -1);
+}

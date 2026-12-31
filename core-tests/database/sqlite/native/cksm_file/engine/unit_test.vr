@@ -1,0 +1,46 @@
+// =============================================================================
+// database/sqlite/native/cksm_file/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cksm_file, engine
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.cksm_file.status.{
+    status_name, is_ok, corrupt_count,
+};
+mount core.database.sqlite.native.cksm_file.engine.{
+    SQLITE_FCNTL_CKSM_FILE, SQLITE_FCNTL_RESERVE_BYTES, new_engine,
+};
+
+@test
+fn test_cksm_engine_reserve_bytes_and_verify_passes() {
+    assert_eq(SQLITE_FCNTL_CKSM_FILE, 43);
+    assert_eq(SQLITE_FCNTL_RESERVE_BYTES, 39);
+
+    let mut eng = new_engine();
+    assert(!eng.checksumming_enabled());
+    assert_eq(status_name(eng.verification_status()), "not-checked");
+
+    assert(!eng.set_reserve_bytes(-1));
+    assert(!eng.set_reserve_bytes(256));
+    assert(eng.set_reserve_bytes(4));
+    assert(!eng.checksumming_enabled());
+    assert(eng.set_reserve_bytes(8));
+    assert(eng.checksumming_enabled());
+
+    let no_corrupt: List<Int64> = List.new();
+    assert_eq(eng.sqlite3_file_control_cksm_file(64_i64, no_corrupt), 0);
+    assert(is_ok(eng.verification_status()));
+    assert_eq(status_name(eng.verification_status()), "verified");
+    assert_eq(corrupt_count(eng.verification_status()), 0);
+
+    let mut bad: List<Int64> = List.new();
+    bad.push(7_i64);
+    bad.push(19_i64);
+    assert_eq(eng.sqlite3_file_control_cksm_file(64_i64, bad), 11);
+    assert(!is_ok(eng.verification_status()));
+    assert_eq(status_name(eng.verification_status()), "corrupted");
+    assert_eq(corrupt_count(eng.verification_status()), 2);
+}

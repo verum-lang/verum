@@ -1,0 +1,59 @@
+// =============================================================================
+// database/sqlite/native/changeset_op_codes/conflict/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_op_codes, conflict
+
+mount core.database.sqlite.native.changeset_op_codes.conflict.{
+    ConflictReason, CrData, CrNotFound, CrConflict, CrConstraint, CrForeignKey,
+    reason_code, reason_from_code, reason_name, allows_replace,
+    Disposition, DpOmit, DpReplace, DpAbort,
+    disposition_code, disposition_from_code, disposition_name,
+    default_disposition, is_terminal_disposition,
+};
+
+@test
+fn test_changeset_conflict_reason_and_disposition_codes() {
+    assert_eq(reason_code(&CrData), 1);
+    assert_eq(reason_code(&CrNotFound), 2);
+    assert_eq(reason_code(&CrConflict), 3);
+    assert_eq(reason_code(&CrConstraint), 4);
+    assert_eq(reason_code(&CrForeignKey), 5);
+
+    assert_eq(reason_name(&CrData), "DATA");
+    assert_eq(reason_name(&CrNotFound), "NOTFOUND");
+    assert_eq(reason_name(&CrConflict), "CONFLICT");
+    assert_eq(reason_name(&CrConstraint), "CONSTRAINT");
+    assert_eq(reason_name(&CrForeignKey), "FOREIGN_KEY");
+
+    assert(reason_from_code(0) is None);
+    assert(reason_from_code(6) is None);
+    match reason_from_code(3) {
+        Some(r) => assert_eq(reason_name(&r), "CONFLICT"),
+        None => panic("expected CrConflict"),
+    }
+
+    assert(allows_replace(&CrData));
+    assert(allows_replace(&CrConflict));
+    assert(allows_replace(&CrConstraint));
+    assert(!allows_replace(&CrNotFound));
+    assert(!allows_replace(&CrForeignKey));
+
+    assert_eq(disposition_code(&DpOmit), 0);
+    assert_eq(disposition_code(&DpReplace), 1);
+    assert_eq(disposition_code(&DpAbort), 2);
+    assert_eq(disposition_code(&default_disposition()), 2);
+    assert_eq(disposition_name(&DpOmit), "OMIT");
+    assert_eq(disposition_name(&DpReplace), "REPLACE");
+    assert_eq(disposition_name(&DpAbort), "ABORT");
+
+    assert(!is_terminal_disposition(&DpOmit));
+    assert(is_terminal_disposition(&DpAbort));
+    assert(disposition_from_code(9) is None);
+    match disposition_from_code(1) {
+        Some(d) => assert_eq(disposition_name(&d), "REPLACE"),
+        None => panic("expected DpReplace"),
+    }
+}

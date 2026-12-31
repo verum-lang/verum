@@ -1,0 +1,55 @@
+// =============================================================================
+// database/sqlite/native/compile_option_detail/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, compile_option_detail, flags
+
+mount core.database.sqlite.native.compile_option_detail.category.{
+    OcEnable, category_name,
+};
+mount core.database.sqlite.native.compile_option_detail.flags.{
+    entry, well_known_flags, find,
+};
+
+@test
+fn test_compile_option_well_known_flags_and_case_insensitive_find() {
+    let _ = entry("CUSTOM_FLAG".clone(), OcEnable);
+    let all = well_known_flags();
+    assert(all.len() >= 50);
+
+    let q_fts5 = "SQLITE_ENABLE_FTS5".clone();
+    let q_omit = "omit_trace".clone();
+    let q_dis = "sqlite_disable_lfs".clone();
+    let q_tun = "MAX_ATTACHED".clone();
+    let q_ts = "THREADSAFE=1".clone();
+    let q_def = "SQLITE_DEFAULT_PAGE_SIZE".clone();
+    let q_unk = "SQLITE_NOT_A_REAL_OPTION".clone();
+
+    match find(&q_fts5) {
+        Some(c) => assert_eq(category_name(&c), "enable"),
+        None => panic("expected ENABLE_FTS5"),
+    }
+    match find(&q_omit) {
+        Some(c) => assert_eq(category_name(&c), "omit"),
+        None => panic("expected OMIT_TRACE"),
+    }
+    match find(&q_dis) {
+        Some(c) => assert_eq(category_name(&c), "disable"),
+        None => panic("expected DISABLE_LFS"),
+    }
+    match find(&q_tun) {
+        Some(c) => assert_eq(category_name(&c), "tuning"),
+        None => panic("expected MAX_ATTACHED"),
+    }
+    match find(&q_ts) {
+        Some(c) => assert_eq(category_name(&c), "threadsafe"),
+        None => panic("expected THREADSAFE=1"),
+    }
+    match find(&q_def) {
+        Some(c) => assert_eq(category_name(&c), "default"),
+        None => panic("expected DEFAULT_PAGE_SIZE"),
+    }
+    assert(find(&q_unk) is None);
+}

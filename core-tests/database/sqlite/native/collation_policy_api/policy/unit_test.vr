@@ -1,0 +1,31 @@
+// =============================================================================
+// database/sqlite/native/collation_policy_api/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, collation_policy_api, policy
+
+mount core.database.sqlite.native.collation_policy_api.policy.{
+    CollationPolicy, CpBinary, CpNoCase, CpRtrim,
+    policy_name, default_policy, is_byte_wise,
+    is_case_insensitive, ignores_trailing_whitespace,
+};
+
+@test
+fn test_collation_policy_taxonomy_and_defaults() {
+    assert_eq(policy_name(&CpBinary), "BINARY");
+    assert_eq(policy_name(&CpNoCase), "NOCASE");
+    assert_eq(policy_name(&CpRtrim), "RTRIM");
+    assert_eq(policy_name(&default_policy()), "BINARY");
+
+    assert(is_byte_wise(&CpBinary));
+    assert(!is_byte_wise(&CpNoCase));
+    assert(!is_byte_wise(&CpRtrim));
+
+    assert(is_case_insensitive(&CpNoCase));
+    assert(!is_case_insensitive(&CpBinary));
+
+    assert(ignores_trailing_whitespace(&CpRtrim));
+    assert(!ignores_trailing_whitespace(&CpBinary));
+}

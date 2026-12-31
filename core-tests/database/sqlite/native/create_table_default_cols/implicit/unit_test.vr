@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/create_table_default_cols/implicit/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_table_default_cols, implicit
+
+mount core.database.sqlite.native.create_table_default_cols.implicit.{
+    ImplicitCol, IcRowid, IcIntegerPk, IcUnique,
+    col_name, rowid_alias_names, is_rowid_alias,
+    rowid_alias_count, has_implicit_rowid,
+};
+
+@test
+fn test_create_table_implicit_rowid_aliases_and_rules() {
+    assert_eq(col_name(&IcRowid), "rowid");
+    assert_eq(col_name(&IcIntegerPk), "integer_pk_alias");
+    assert_eq(col_name(&IcUnique), "auto_unique");
+
+    let aliases = rowid_alias_names();
+    assert_eq(aliases.len(), rowid_alias_count());
+    assert_eq(rowid_alias_count(), 3);
+
+    let r1 = "rowid".clone();
+    let r2 = "_rowid_".clone();
+    let r3 = "oid".clone();
+    let other = "id".clone();
+    assert(is_rowid_alias(&r1));
+    assert(is_rowid_alias(&r2));
+    assert(is_rowid_alias(&r3));
+    assert(!is_rowid_alias(&other));
+
+    assert(has_implicit_rowid(false));
+    assert(!has_implicit_rowid(true));
+}

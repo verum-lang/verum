@@ -1,0 +1,42 @@
+// =============================================================================
+// database/sqlite/native/commit_phasetwo/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, commit_phasetwo, engine
+
+mount core.database.sqlite.native.commit_phasetwo.engine.{
+    SQLITE_FCNTL_COMMIT_PHASETWO, new_engine,
+};
+
+@test
+fn test_commit_phasetwo_engine_state_transitions() {
+    assert_eq(SQLITE_FCNTL_COMMIT_PHASETWO, 22);
+    let mut eng = new_engine();
+    assert(!eng.is_in_flight());
+
+    // Cannot enter phase two or finish from Idle
+    assert_eq(eng.enter_phase_two(), -1);
+    assert(!eng.finish());
+
+    assert(eng.start_phase_one());
+    assert(eng.is_in_flight());
+    assert(!eng.start_phase_one());
+    assert(!eng.finish());
+
+    assert_eq(eng.enter_phase_two(), 22);
+    assert(eng.is_in_flight());
+    assert_eq(eng.enter_phase_two(), -1);
+
+    assert(eng.finish());
+    assert(!eng.is_in_flight());
+
+    // Reset from Done returns to Idle
+    eng.reset();
+    assert(eng.start_phase_one());
+    eng.rollback("disk_full".clone());
+    assert(!eng.is_in_flight());
+    eng.reset();
+    assert(eng.start_phase_one());
+}

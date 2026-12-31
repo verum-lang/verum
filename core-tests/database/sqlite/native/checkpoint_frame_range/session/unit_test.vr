@@ -1,0 +1,54 @@
+// =============================================================================
+// database/sqlite/native/checkpoint_frame_range/session/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, checkpoint_frame_range, session
+
+mount core.database.sqlite.native.checkpoint_frame_range.range.{new, empty_range};
+mount core.database.sqlite.native.checkpoint_frame_range.session.{
+    CkptState, CsIdle, CsCopying, CsSyncing, CsTruncating, CsDone, CsAborted,
+    state_name, is_terminal, start, record_drain,
+    transition_to_sync, transition_to_truncate, complete, abort,
+    backlog, is_done, progress,
+};
+
+@test
+fn test_checkpoint_session_lifecycle_backlog_and_progress() {
+    assert_eq(state_name(&CsIdle), "idle");
+    assert_eq(state_name(&CsCopying), "copying");
+    assert_eq(state_name(&CsSyncing), "syncing");
+    assert_eq(state_name(&CsTruncating), "truncating");
+    assert_eq(state_name(&CsDone), "done");
+    assert_eq(state_name(&CsAborted), "aborted");
+    assert(!is_terminal(&CsCopying));
+    assert(is_terminal(&CsDone));
+    assert(is_terminal(&CsAborted));
+
+    let empty_sess = start(empty_range());
+    assert_eq(progress(&empty_sess), 1.0);
+
+    let mut s = start(new(1_i64, 10_i64));
+    assert_eq(backlog(&s), 10_i64);
+    assert(!is_done(&s));
+    assert_eq(progress(&s), 0.0);
+
+    s = record_drain(s, 5_i64);
+    assert_eq(backlog(&s), 5_i64);
+    assert_eq(progress(&s), 0.5);
+
+    s = record_drain(s, 5_i64);
+    assert_eq(backlog(&s), 0_i64);
+    assert_eq(progress(&s), 1.0);
+
+    s = transition_to_sync(s);
+    assert(!is_done(&s));
+    s = transition_to_truncate(s);
+    assert(!is_done(&s));
+    s = complete(s);
+    assert(is_done(&s));
+
+    let ab = abort(start(new(1_i64, 4_i64)));
+    assert(is_done(&ab));
+}

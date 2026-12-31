@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/checkpoint_frame_range/range/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, checkpoint_frame_range, range
+
+mount core.database.sqlite.native.checkpoint_frame_range.range.{
+    new, empty_range, is_empty, length, contains, consume,
+};
+
+@test
+fn test_checkpoint_frame_range_bounds_and_consume() {
+    let e = empty_range();
+    assert(is_empty(&e));
+    assert_eq(length(&e), 0_i64);
+    assert(!contains(&e, 1_i64));
+
+    let r = new(5_i64, 10_i64);
+    assert(!is_empty(&r));
+    assert_eq(length(&r), 6_i64);
+    assert(!contains(&r, 4_i64));
+    assert(contains(&r, 5_i64));
+    assert(contains(&r, 10_i64));
+    assert(!contains(&r, 11_i64));
+
+    let r2 = consume(r, 4_i64);
+    assert_eq(length(&r2), 2_i64);
+    assert(!contains(&r2, 8_i64));
+    assert(contains(&r2, 9_i64));
+
+    let r3 = consume(r2, 2_i64);
+    assert(is_empty(&r3));
+    assert_eq(length(&r3), 0_i64);
+}

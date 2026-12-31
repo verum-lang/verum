@@ -1,0 +1,51 @@
+// =============================================================================
+// database/sqlite/native/changeset_apply_policy/policy/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_apply_policy, policy
+
+mount core.database.sqlite.native.changeset_apply_policy.flags.{
+    f_nosavepoint, f_invert,
+};
+mount core.database.sqlite.native.changeset_apply_policy.policy.{
+    ChangesetDisposition, DpOmit, DpReplace, DpAbort,
+    code, default_disposition, disposition_name, is_terminal, keeps_going,
+    ApplyPolicyOutcome, AoOk, AoOkWithSkips, AoAborted,
+    outcome_name, summarise, omit_count, wraps_in_savepoint, reverses_direction,
+};
+
+@test
+fn test_changeset_apply_policy_dispositions_and_outcomes() {
+    assert_eq(code(&DpOmit), 0);
+    assert_eq(code(&DpReplace), 1);
+    assert_eq(code(&DpAbort), 2);
+    assert_eq(code(&default_disposition()), 2);
+
+    assert_eq(disposition_name(&DpOmit), "OMIT");
+    assert_eq(disposition_name(&DpReplace), "REPLACE");
+    assert_eq(disposition_name(&DpAbort), "ABORT");
+
+    assert(!is_terminal(&DpOmit));
+    assert(!is_terminal(&DpReplace));
+    assert(is_terminal(&DpAbort));
+    assert(keeps_going(&DpOmit));
+    assert(!keeps_going(&DpAbort));
+
+    let ok = summarise(false, 0_i64);
+    let skipped = summarise(false, 3_i64);
+    let aborted = summarise(true, 5_i64);
+
+    assert_eq(outcome_name(&ok), "ok");
+    assert_eq(omit_count(&ok), 0_i64);
+    assert_eq(outcome_name(&skipped), "ok_with_skips");
+    assert_eq(omit_count(&skipped), 3_i64);
+    assert_eq(outcome_name(&aborted), "aborted");
+    assert_eq(omit_count(&aborted), 0_i64);
+
+    assert(wraps_in_savepoint(0_i64));
+    assert(!wraps_in_savepoint(f_nosavepoint()));
+    assert(!reverses_direction(0_i64));
+    assert(reverses_direction(f_invert()));
+}

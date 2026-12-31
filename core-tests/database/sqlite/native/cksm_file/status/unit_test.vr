@@ -1,0 +1,25 @@
+// =============================================================================
+// database/sqlite/native/cksm_file/status/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, cksm_file, status
+
+mount core.database.sqlite.native.cksm_file.status.{
+    CksmStatus, CsNotChecked, CsVerified,
+    status_name, is_ok, corrupt_count,
+};
+
+@test
+fn test_cksm_status_names_and_predicates() {
+    let nc = CsNotChecked;
+    assert_eq(status_name(&nc), "not-checked");
+    assert(!is_ok(&nc));
+    assert_eq(corrupt_count(&nc), 0);
+
+    let ok = CsVerified(128_i64);
+    assert_eq(status_name(&ok), "verified");
+    assert(is_ok(&ok));
+    assert_eq(corrupt_count(&ok), 0);
+}

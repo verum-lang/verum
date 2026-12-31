@@ -1,0 +1,23 @@
+// =============================================================================
+// database/sqlite/native/column_origin/info/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_origin, info
+
+mount core.database.sqlite.native.column_origin.info.{
+    new_info, derived_expression, is_derived,
+};
+
+@test
+fn test_column_origin_info_base_and_derived_predicates() {
+    let real_col = new_info("main".clone(), "users".clone(), "email".clone(), "TEXT".clone());
+    assert(!is_derived(&real_col));
+
+    let expr = derived_expression();
+    assert(is_derived(&expr));
+
+    let schema_only = new_info("main".clone(), "".clone(), "".clone(), "INTEGER".clone());
+    assert(is_derived(&schema_only));
+}

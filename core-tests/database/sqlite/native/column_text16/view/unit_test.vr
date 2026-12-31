@@ -1,0 +1,38 @@
+// =============================================================================
+// database/sqlite/native/column_text16/view/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_text16, view
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.column_text16.view.{
+    new_view_le, new_view_be, view_byte_len, view_code_units, view_is_empty,
+};
+
+@test
+fn test_column_text16_view_lengths_and_code_units() {
+    let empty_bytes: List<u8> = List.new();
+    let v_empty = new_view_le(empty_bytes);
+    assert(view_is_empty(&v_empty));
+    assert_eq(view_byte_len(&v_empty), 0);
+    assert_eq(view_code_units(&v_empty), 0);
+
+    let mut le_bytes: List<u8> = List.new();
+    le_bytes.push(0x41 as u8);
+    le_bytes.push(0x00 as u8);
+    le_bytes.push(0x42 as u8);
+    le_bytes.push(0x00 as u8);
+    let v_le = new_view_le(le_bytes);
+    assert(!view_is_empty(&v_le));
+    assert_eq(view_byte_len(&v_le), 4);
+    assert_eq(view_code_units(&v_le), 2);
+
+    let mut be_bytes: List<u8> = List.new();
+    be_bytes.push(0x00 as u8);
+    be_bytes.push(0x43 as u8);
+    let v_be = new_view_be(be_bytes);
+    assert_eq(view_byte_len(&v_be), 2);
+    assert_eq(view_code_units(&v_be), 1);
+}

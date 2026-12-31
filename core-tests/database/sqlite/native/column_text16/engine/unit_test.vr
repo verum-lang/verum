@@ -1,0 +1,45 @@
+// =============================================================================
+// database/sqlite/native/column_text16/engine/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, column_text16, engine
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.column_text16.view.{new_view_le, new_view_be};
+mount core.database.sqlite.native.column_text16.engine.{
+    new_row, push_column, sqlite3_column_text16, sqlite3_column_bytes16,
+};
+
+@test
+fn test_column_text16_row_accessors_and_bounds() {
+    let mut row = new_row();
+    assert_eq(sqlite3_column_bytes16(&row, 0), -1);
+    assert(sqlite3_column_text16(&row, 0) is None);
+
+    let mut b0: List<u8> = List.new();
+    b0.push(0x48 as u8);
+    b0.push(0x00 as u8);
+    b0.push(0x69 as u8);
+    b0.push(0x00 as u8);
+    push_column(&mut row, new_view_le(b0));
+
+    let b1: List<u8> = List.new();
+    push_column(&mut row, new_view_be(b1));
+
+    assert_eq(sqlite3_column_bytes16(&row, -1), -1);
+    assert_eq(sqlite3_column_bytes16(&row, 0), 4);
+    assert_eq(sqlite3_column_bytes16(&row, 1), 0);
+    assert_eq(sqlite3_column_bytes16(&row, 2), -1);
+
+    match sqlite3_column_text16(&row, 0) {
+        Some(bytes) => {
+            assert_eq(bytes.len(), 4);
+            assert_eq(bytes[0], 0x48 as u8);
+            assert_eq(bytes[2], 0x69 as u8);
+        }
+        None => panic("expected UTF-16 column 0 bytes"),
+    }
+    assert(sqlite3_column_text16(&row, 2) is None);
+}

@@ -1,0 +1,47 @@
+// =============================================================================
+// database/sqlite/native/changeset_apply_policy/flags/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_apply_policy, flags
+
+mount core.database.sqlite.native.changeset_apply_policy.flags.{
+    f_nosavepoint, f_invert, f_ignorenoop, f_fknoaction,
+    is_set, set, clear, skips_savepoint, inverts_changeset,
+    ignores_noop, suppresses_fk_action, is_known_only, well_known_bit_count,
+};
+
+@test
+fn test_changeset_apply_flags_bit_operations_and_predicates() {
+    assert_eq(well_known_bit_count(), 4);
+    assert_eq(f_nosavepoint(), 0x01_i64);
+    assert_eq(f_invert(), 0x02_i64);
+    assert_eq(f_ignorenoop(), 0x04_i64);
+    assert_eq(f_fknoaction(), 0x08_i64);
+
+    let mut flags: Int64 = 0_i64;
+    assert(is_known_only(flags));
+    assert(!skips_savepoint(flags));
+
+    flags = set(flags, f_nosavepoint());
+    flags = set(flags, f_invert());
+    assert(is_set(flags, f_nosavepoint()));
+    assert(skips_savepoint(flags));
+    assert(inverts_changeset(flags));
+    assert(!ignores_noop(flags));
+    assert(!suppresses_fk_action(flags));
+    assert(is_known_only(flags));
+
+    flags = set(flags, f_ignorenoop());
+    flags = set(flags, f_fknoaction());
+    assert(ignores_noop(flags));
+    assert(suppresses_fk_action(flags));
+
+    flags = clear(flags, f_invert());
+    assert(!inverts_changeset(flags));
+    assert(is_known_only(flags));
+
+    let extra_bits = set(flags, 0x10_i64);
+    assert(!is_known_only(extra_bits));
+}

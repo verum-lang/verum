@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/create_table_default_cols/infer/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, create_table_default_cols, infer
+
+mount core.collections.list.{List};
+mount core.database.sqlite.native.create_table_default_cols.infer.{
+    InferredSource, IsColumnAlias, IsBareColumn, IsExpression,
+    source_name, disambiguate, has_duplicates,
+};
+
+@test
+fn test_create_table_as_select_column_inference_and_disambiguation() {
+    assert_eq(source_name(&IsColumnAlias("total".clone())), "total");
+    assert_eq(source_name(&IsBareColumn("price".clone())), "price");
+    assert_eq(source_name(&IsExpression(1)), "column1");
+    assert_eq(source_name(&IsExpression(-3)), "column3");
+
+    let mut raw: List<Text> = List.new();
+    raw.push("a".clone());
+    raw.push("a".clone());
+    raw.push("a_1".clone());
+    raw.push("a".clone());
+    assert(has_duplicates(&raw));
+
+    let clean = disambiguate(&raw);
+    assert(!has_duplicates(&clean));
+    assert_eq(clean.len(), 4);
+    assert_eq(clean[0], "a");
+    assert_eq(clean[1], "a_1");
+    assert_eq(clean[2], "a_1_1");
+    assert_eq(clean[3], "a_2");
+}

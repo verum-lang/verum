@@ -1,0 +1,32 @@
+// =============================================================================
+// database/sqlite/native/compile_option_detail/category/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, compile_option_detail, category
+
+mount core.database.sqlite.native.compile_option_detail.category.{
+    OptionCategory, OcEnable, OcDisable, OcOmit, OcTuning, OcThreadsafe, OcDefaults,
+    category_name, is_additive, is_subtractive,
+};
+
+@test
+fn test_compile_option_category_names_and_polarity() {
+    assert_eq(category_name(&OcEnable), "enable");
+    assert_eq(category_name(&OcDisable), "disable");
+    assert_eq(category_name(&OcOmit), "omit");
+    assert_eq(category_name(&OcTuning), "tuning");
+    assert_eq(category_name(&OcThreadsafe), "threadsafe");
+    assert_eq(category_name(&OcDefaults), "default");
+
+    assert(is_additive(&OcEnable));
+    assert(!is_additive(&OcDisable));
+    assert(!is_additive(&OcTuning));
+
+    assert(is_subtractive(&OcDisable));
+    assert(is_subtractive(&OcOmit));
+    assert(!is_subtractive(&OcEnable));
+    assert(!is_subtractive(&OcThreadsafe));
+    assert(!is_subtractive(&OcDefaults));
+}

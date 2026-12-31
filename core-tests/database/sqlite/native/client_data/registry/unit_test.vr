@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/client_data/registry/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, client_data, registry
+
+mount core.database.sqlite.native.client_data.registry.{new_registry};
+
+fn verify_nonzero_handle(h: Int64) {
+    assert(h > 0_i64);
+}
+
+@test
+fn test_client_data_registry_defaults_and_isolated_mutations() {
+    let k_alpha = "alpha".clone();
+
+    let empty = new_registry();
+    assert_eq(empty.len(), 0);
+    assert_eq(empty.sqlite3_get_clientdata(&k_alpha), 0_i64);
+
+    // Chained &mut calls on fn-bearing ClientDataRegistry hit E312 (T6841);
+    // isolate each mutating call on its own registry binding.
+    let mut r_zero = new_registry();
+    assert(r_zero.sqlite3_set_clientdata("alpha".clone(), 0_i64, None) is Ok(_));
+
+    let mut r_set = new_registry();
+    assert(r_set.sqlite3_set_clientdata("alpha".clone(), 101_i64, Some(verify_nonzero_handle)) is Ok(_));
+
+    let mut r_clear = new_registry();
+    assert(!r_clear.clear(&k_alpha));
+
+    let mut r_close = new_registry();
+    r_close.close();
+}

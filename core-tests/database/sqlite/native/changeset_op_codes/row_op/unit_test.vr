@@ -1,0 +1,36 @@
+// =============================================================================
+// database/sqlite/native/changeset_op_codes/row_op/unit_test.vr
+// =============================================================================
+// @test: typecheck-pass
+// @level: L1
+// @tier: 0
+// @tags: stdlib, database, sqlite, changeset_op_codes, row_op
+
+mount core.database.sqlite.native.changeset_op_codes.row_op.{
+    RowOp, RoInsert, RoUpdate, RoDelete,
+    op_code, from_code, op_name, carries_new_row, carries_old_row,
+};
+
+@test
+fn test_changeset_row_op_codes_and_payload_flags() {
+    assert_eq(op_code(&RoInsert), 18);
+    assert_eq(op_code(&RoUpdate), 23);
+    assert_eq(op_code(&RoDelete), 9);
+
+    assert_eq(op_name(&RoInsert), "INSERT");
+    assert_eq(op_name(&RoUpdate), "UPDATE");
+    assert_eq(op_name(&RoDelete), "DELETE");
+
+    assert(carries_new_row(&RoInsert));
+    assert(!carries_old_row(&RoInsert));
+    assert(carries_new_row(&RoUpdate));
+    assert(carries_old_row(&RoUpdate));
+    assert(!carries_new_row(&RoDelete));
+    assert(carries_old_row(&RoDelete));
+
+    assert(from_code(1) is None);
+    match from_code(23) {
+        Some(op) => assert_eq(op_name(&op), "UPDATE"),
+        None => panic("expected RoUpdate"),
+    }
+}
