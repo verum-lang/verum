@@ -1,0 +1,206 @@
+//! Reproducible transport fixture for the two 20-cell tables used by
+//! tests/transition_table/intent.rs. The manifest is the external fixture
+//! identifier recorded there (0495368a). No source files are interpreted.
+use super::*;
+use std::{fs::OpenOptions, path::Path};
+
+const DEBTS: [i64; 5] = [0, 1, 2, 4, -16];
+const FIRST: [u64; 4] = [1, 1, 1, 20];
+const SECOND: [u64; 4] = [2, 2, 3, 0];
+
+fn machine(owner: &str, cost: [u64; 4]) -> Value {
+    let mut cells = vec![Value::Null; 20];
+    for i in 0..4 {
+        cells[4 * i + i] = json!([usize::from(i == 1), cost[i], i + 1]);
+    }
+    json!({"owner":owner,"session":"session","initial":0,"unit":"work","cells":cells})
+}
+
+fn model(kind: &str, n: usize, credit: i64) -> Value {
+    json!({
+        "source_manifest_sha256":"36fe2ab414642af1c42bdb195f05290ba07f26ce52e5eb93ad75d13f0e0169ca",
+        "revision":"prefix-fixture-1","coverage":"closed",
+        "states":[["start","s0","t0"],["one","s1","t1"],["two","s2","t2"],["three","s3","t3"],["done","s4","t4"]],
+        "inputs":[["op1","prefix0","read","advance"],["op2","prefix1","read","advance"],["op3","prefix2","read","advance"],["op4","prefix3","read","advance"]],
+        "replies":[["valid","valid"],["silent",null]],
+        "tables":[machine("reference",FIRST),machine("candidate",SECOND)],
+        "plan":{"flags":[["a",true],["b",true]],"credit":credit,
+                "operations":[[0,[{"Flag":0}]],[1,[{"Flag":1}]],[2,null],[3,null]]},
+        "goal":{"kind":kind,"through":n,"end":[n,n],"debt":DEBTS[n]}
+    })
+}
+
+fn bytes(value: &Value) -> Vec<u8> {
+    let mut raw = serde_json::to_vec_pretty(value).unwrap();
+    raw.push(b'\n');
+    raw
+}
+fn digest(value: &Value) -> String {
+    blake3::hash(&bytes(value)).to_hex().to_string()
+}
+
+// Producer-side digest only. The process must independently admit this
+// submission against the reviewer-controlled request.
+fn producer_digest(candidate: &Value) -> String {
+    let Object(submitted): Object<Model> = serde_json::from_slice(&bytes(candidate)).unwrap();
+    submitted
+        .with_request(|_, req| {
+            let matched = intent::admit(req, req).unwrap();
+            Ok(matched.input_digest().unwrap().to_hex().to_string())
+        })
+        .unwrap()
+}
+
+fn pair(kind: &str, n: usize, credit: i64) -> (Value, Value) {
+    let a = json!({"profile":"verum-prefix-credit/1","checker":credit::checker_identity().to_hex().as_str(),
+        "ground_checker":ground::checker_identity().to_hex().as_str(),"model":model(kind,n,credit)});
+    let sent = model(kind, n, credit);
+    let rows: Vec<_> = (0..n)
+        .map(|i| {
+            json!([
+                [i, i],
+                [i + 1, i + 1],
+                DEBTS[i],
+                i,
+                usize::from(i == 1),
+                [FIRST[i], SECOND[i]],
+                DEBTS[i + 1]
+            ])
+        })
+        .collect();
+    let e = json!({"approval_blake3":digest(&a),"input_blake3":producer_digest(&sent),
+        "model":sent,"proof":{"initial":[0,0],"steps":rows}});
+    (a, e)
+}
+
+fn check(a: &Value, e: &Value, reason: Option<&str>) -> Value {
+    let (code, reply) = process(Ok(bytes(a).as_slice()), &digest(a), bytes(e).as_slice());
+    assert_eq!(reply["approval_blake3"], digest(a));
+    assert_eq!(reply["evidence_blake3"], digest(e));
+    assert_eq!(code, u8::from(reason.is_some()), "{reply}");
+    assert_eq!(reply["reason"], json!(reason));
+    for k in ["profile", "checker", "ground_checker"] {
+        assert_eq!(reply[k], a[k]);
+    }
+    if reason.is_some() {
+        assert_eq!(reply["outcome"], "unknown");
+        assert!(reply["input_blake3"].is_null() && reply["goal"].is_null());
+    } else {
+        assert_eq!(reply["outcome"], a["model"]["goal"]["kind"]);
+        assert_eq!(reply["goal"], a["model"]["goal"]);
+        assert_eq!(reply["input_blake3"], e["input_blake3"]);
+    }
+    reply
+}
+
+fn export(dir: &Path, prefix: &str, a: &Value, e: &Value, reply: &Value) {
+    for (suffix, data) in [
+        ("approval.json", bytes(a)),
+        ("evidence.json", bytes(e)),
+        ("reply.json", bytes(reply)),
+        ("approval.blake3", format!("{}\n", digest(a)).into_bytes()),
+    ] {
+        let file = dir.join(format!("{prefix}.{suffix}"));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+    }
+}
+
+#[test]
+fn export_reviewed_prefix() {
+    let dir = env::var_os("VERUM_HORN_CREDIT_SAMPLE_DIR");
+    if let Some(ref path) = dir {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    for (name, kind, n, b, reason) in [
+        ("cross", "first_over", 2, 1, None),
+        ("reach", "reach", 3, 1, None),
+        ("whole", "within_plan", 4, 4, None),
+        ("late", "first_over", 3, 1, Some("invalid_proof")),
+        ("refund", "within_plan", 4, 1, Some("invalid_proof")),
+    ] {
+        let (a, e) = pair(kind, n, b);
+        let reply = check(&a, &e, reason);
+        if let Some(ref path) = dir {
+            export(Path::new(path), name, &a, &e, &reply);
+        }
+    }
+}
+
+#[test]
+fn every_cell_order_claim_price_and_condition_are_bound() {
+    let (a, e) = pair("first_over", 2, 1);
+    for (ptr, value, why) in [
+        ("/model/tables/1/cells/15/1", json!(1), "input_mismatch"),
+        ("/model/tables/0/cells/15", Value::Null, "input_mismatch"),
+        ("/model/tables/1/cells/5", Value::Null, "input_mismatch"),
+        ("/model/plan/operations/3/0", json!(2), "input_mismatch"),
+        ("/model/plan/flags/1/1", json!(false), "input_mismatch"),
+        ("/model/revision", json!("changed"), "input_mismatch"),
+        ("/model/goal/kind", json!("reach"), "input_mismatch"),
+        ("/model/coverage", json!("open"), "incomplete"),
+        ("/proof/steps/1/5/1", json!(9), "invalid_proof"),
+        ("/proof/steps/1/6", json!(1), "invalid_proof"),
+        ("/proof/steps/1/2", json!(0), "invalid_proof"),
+        ("/input_blake3", json!("0".repeat(64)), "input_mismatch"),
+    ] {
+        let mut bad = e.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        check(&a, &bad, Some(why));
+    }
+    for side in [0, 1] {
+        let mut short = e.clone();
+        short["model"]["tables"][side]["cells"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        check(&a, &short, Some("incomplete"));
+    }
+    let mut short = e.clone();
+    short["proof"]["steps"].as_array_mut().unwrap().pop();
+    check(&a, &short, Some("invalid_proof"));
+    let mut extra = e.clone();
+    extra["proof"]["accepted"] = json!(true);
+    check(&a, &extra, Some("malformed"));
+}
+
+struct Unread;
+impl Read for Unread {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("evidence read too early")
+    }
+}
+
+#[test]
+fn check_pins_before_stdin_and_never_treat_resource_limits_as_refutation() {
+    let (a, e) = pair("reach", 3, 1);
+    for (ptr, value, why) in [
+        ("/checker", json!("unknown"), "checker_mismatch"),
+        ("/ground_checker", json!("unknown"), "checker_mismatch"),
+        ("/profile", json!("verum-native/1"), "profile_mismatch"),
+        ("/model/coverage", json!("open"), "incomplete"),
+        ("/model/goal/kind", json!("all_runs"), "unsupported"),
+    ] {
+        let mut bad = a.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        let (code, reply) = process(Ok(bytes(&bad).as_slice()), &digest(&bad), Unread);
+        assert_eq!(code, 1);
+        assert_eq!(reply["reason"], why);
+        assert_eq!(reply["evidence_blake3"], Value::Null);
+        let (_, stale) = process(Ok(bytes(&bad).as_slice()), &digest(&a), Unread);
+        assert_eq!(stale["reason"], "approval_mismatch");
+    }
+    let raw = bytes(&e);
+    let huge = raw
+        .as_slice()
+        .chain(io::repeat(b' ').take(MAX_BYTES as u64 + 1));
+    let (code, reply) = process(Ok(bytes(&a).as_slice()), &digest(&a), huge);
+    assert_eq!(code, 1);
+    assert_eq!(reply["outcome"], "unknown");
+    assert_eq!(reply["reason"], "resource_exhausted");
+}
