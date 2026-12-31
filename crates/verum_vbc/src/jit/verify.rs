@@ -3755,7 +3755,19 @@ pub fn verify_osr_loop_regions_with_callees(
             };
             let not_view = |r: Reg| !pinned_views.contains(&r.0);
             let step_ok = match &item.instr {
-                Instruction::Nop | Instruction::DropTyped { .. } => true,
+                Instruction::Nop => true,
+                Instruction::DropTyped { src, .. } => {
+                    // Native scalar retirement emits no write. Nothing may
+                    // observe the old word before a fresh definition, even
+                    // across a backedge or an exit to the enclosing function.
+                    // Unknown allows a dead, unseeded scalar slot. A checked
+                    // view, its Mov alias or an ambiguous join cannot retire
+                    // under a scalar descriptor.
+                    let r = usize::from(src.0);
+                    not_view(*src)
+                        && (out[r] == ScalarSlotKind::Unknown || out[r].is_live_value())
+                        && fn_live.get(start_idx + idx + 1).is_some_and(|live| !live[r])
+                }
                 Instruction::Mov { dst, src } => {
                     let sk = out[usize::from(src.0)];
                     if not_view(*dst) && sk.is_movable() {
@@ -4206,7 +4218,10 @@ pub fn verify_osr_loop_regions_with_callees(
                 prop(t);
             }
         }
-        if !verify_ok {
+        // The emitter lowers the entire body in bytecode order. A skipped
+        // instruction has no verified inputs, even if its operands are in
+        // range. Only synthetic exits may lack a reachable predecessor.
+        if !verify_ok || visited[..body_len].contains(&false) {
             continue 'interval;
         }
 
