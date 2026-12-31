@@ -766,6 +766,171 @@ fn checked_set_operand_ptr(other_val: Value, op: &'static str) -> InterpreterRes
     Ok(ptr)
 }
 
+#[inline]
+fn is_plain_cacheable_type_id(tid: TypeId) -> bool {
+    !matches!(
+        tid,
+        TypeId::UNIT
+            | TypeId::BOOL
+            | TypeId::INT
+            | TypeId::FLOAT
+            | TypeId::TEXT
+            | TypeId::PTR
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::F32
+            | TypeId::CHAR
+            | TypeId::I128
+            | TypeId::U128
+            | TypeId::LIST
+            | TypeId::MAP
+            | TypeId::SET
+            | TypeId::RANGE
+            | TypeId::ARRAY
+            | TypeId::HEAP
+            | TypeId::SHARED
+            | TypeId::TUPLE
+            | TypeId::DEQUE
+            | TypeId::CHANNEL
+            | TypeId::BYTE_LIST
+            | TypeId::BYTE_SLICE
+            | TypeId::TENSOR
+    )
+}
+
+#[inline]
+fn callm_trace_active() -> bool {
+    use crate::interpreter::env_flags::{self, Flag};
+    env_flags::is_set(Flag::TraceCallmEq)
+        || env_flags::is_set(Flag::TraceCallmFlow)
+        || env_flags::is_set(Flag::TraceDispatch)
+}
+
+/// Fast path for plain `CallM` whose `(caller, call_pc)` previously resolved to
+/// a concrete instance method on a live tracked non-builtin heap object
+/// (direct pointer or live CBGR register ref) (T6610). Leaves `pc` and all
+/// pending state untouched on any miss so full dispatch runs in exact order.
+#[inline]
+fn try_plain_heap_call_hit(
+    state: &mut InterpreterState,
+    site: Option<Site>,
+) -> InterpreterResult<Option<DispatchResult>> {
+    if state.pending_deref_receiver.is_some()
+        || state.method_profile.is_some()
+        || callm_trace_active()
+    {
+        return Ok(None);
+    }
+    let Some(frame) = state.call_stack.current() else {
+        return Ok(None);
+    };
+    if frame.operand_end != u32::MAX {
+        return Ok(None);
+    }
+    let Some(entry) = state
+        .bound_cache
+        .plain_heap_call(&state.module, frame.function, frame.pc)
+    else {
+        return Ok(None);
+    };
+    let count = frame.reg_count;
+    if entry.receiver_reg.0 >= count
+        || entry.dst.0 >= count
+        || (entry.args.count != 0
+            && u32::from(entry.args.start.0) + u32::from(entry.args.count) > u32::from(count))
+    {
+        return Ok(None);
+    }
+    let receiver = state.get_reg(entry.receiver_reg);
+    let inner = if entry.was_direct_ptr {
+        if !receiver.is_regular_ptr() || receiver.is_nil() {
+            return Ok(None);
+        }
+        receiver
+    } else {
+        if !is_cbgr_ref(&receiver) {
+            return Ok(None);
+        }
+        let Ok(resolved) = resolve_arg_value(state, receiver) else {
+            return Ok(None);
+        };
+        if !resolved.is_regular_ptr() || resolved.is_nil() {
+            return Ok(None);
+        }
+        resolved
+    };
+    let addr = inner.as_ptr::<u8>() as usize;
+    if state.cbgr_mutable_ptrs.contains(&addr) {
+        return Ok(None);
+    }
+    let Some(hdr_ptr) = state.heap.get_live_header(addr) else {
+        return Ok(None);
+    };
+    // SAFETY: `get_live_header` verified exact membership of a live ObjectHeader.
+    let header = unsafe { hdr_ptr.as_ref() };
+    if !header.is_valid()
+        || header.type_id != entry.receiver_type_id
+        || header.flags.bits() != entry.receiver_flags
+    {
+        return Ok(None);
+    }
+    if let Some(witnesses) = state.pending_call_witness.as_deref()
+        && crate::types::unresolved_method_witness(None, None, witnesses).is_some()
+    {
+        return Ok(None);
+    }
+    let witnesses = state.pending_call_witness.take();
+    let depth = state.call_stack.depth();
+    let plain = site.is_some() && witnesses.is_none();
+    if !plain && witnesses.is_none() {
+        state
+            .transient
+            .local_lists
+            .deferred
+            .unresolved_call(depth);
+    }
+    state.transient.local_lists.begin_method(depth, plain);
+    state.set_pc(entry.resume);
+    state
+        .transient
+        .local_lists
+        .issuing_detach(depth, entry.receiver_reg, entry.args);
+    let _ = state.transient.take_watch();
+    state.transient.local_lists.end_numeric_method();
+    if let Some(types) = witnesses.as_deref()
+        && matches!(
+            entry.shape,
+            Receiver::Shared | Receiver::Mutable | Receiver::Value
+        )
+    {
+        crate::interpreter::transient::Deferred::selected_witness(
+            state,
+            entry.target,
+            entry.receiver_reg,
+            entry.args,
+            entry.dst,
+            types,
+        );
+    }
+    let result = enter_method_frame(
+        state,
+        entry.target,
+        (entry.registers, entry.shape),
+        receiver,
+        entry.receiver_reg,
+        entry.args,
+        entry.dst,
+        witnesses.map(WitnessTable::Owned),
+    );
+    state.transient.local_lists.end_method();
+    result.map(Some)
+}
+
 pub(in super::super) fn handle_call_method(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
@@ -793,6 +958,9 @@ pub(in super::super) fn handle_call_method(
         return enter_declared_numeric_method(
             state, target, receiver, Some(slot), &plan.args, plan.dst, None, Some(plan.receiver),
         );
+    }
+    if let Some(result) = try_plain_heap_call_hit(state, site)? {
+        return Ok(result);
     }
     // A prepared numeric frame above consumes just the declared operands.
     // On a miss, require the actual selection to discharge the array guard.
@@ -1089,6 +1257,7 @@ fn execute_method_call(
     // next `s.strong_count()` looked for a `Shared` method on `Git`.
     // One take, one read: a stale substitute cannot survive to an
     // unrelated call.
+    let was_pending_deref = state.pending_deref_receiver.is_some();
     let receiver = match state.pending_deref_receiver.take() {
         Some(inner) => inner,
         None => state.get_reg(receiver_reg),
@@ -3256,6 +3425,7 @@ fn execute_method_call(
     // T0146: gated on the carried-fact consult above having missed —
     // a stale cached name-scan resolution must not clobber the map's
     // precise (tid, method) binding.
+    let mut from_method_cache = false;
     if found_func_id.is_none()
         && let Some(key) = cache_key
         && let Some(&cached_fid) = state.method_cache.get(&key)
@@ -3263,6 +3433,7 @@ fn execute_method_call(
         // Verify the cached function still exists (should always be true within a module)
         if state.module.get_function(cached_fid).is_some() {
             found_func_id = Some(cached_fid);
+            from_method_cache = true;
         }
     }
 
@@ -4235,9 +4406,86 @@ fn execute_method_call(
             );
         }
         // Store in method dispatch cache keyed by (method_id, receiver_type_id)
-        // so distinct receiver types preserve distinct resolutions.
-        if let Some(key) = cache_key {
+        // on miss only so repeated hits avoid redundant SipHash map writes.
+        if !from_method_cache
+            && let Some(key) = cache_key
+        {
             state.method_cache.insert(key, target_func_id);
+        }
+
+        // Record into the direct-mapped plain heap-receiver site cache when
+        // every eligibility invariant is proven (plain CallM, no Deref/Shared
+        // hop, no builtin/wrapper type, no flat-map intercept, instance method).
+        if declared_receiver.is_none()
+            && declared_protocol.is_none()
+            && !was_pending_deref
+            && !was_dyn_dispatch
+            && state.method_profile.is_none()
+            && !callm_trace_active()
+            && !matches!(
+                bare_method_name.as_str(),
+                "is_occupied_at" | "occupied_pair_at_mut" | "key_at" | "stored_value_at"
+            )
+            && let Some((caller, resume)) = state
+                .call_stack
+                .current()
+                .filter(|f| f.operand_end == u32::MAX)
+                .map(|f| (f.function, f.pc))
+            && let Ok((registers, shape, _)) = method_layout(state, target_func_id)
+            && shape.named()
+        {
+            let call_pc = instruction_pc.saturating_add(1);
+            let direct_or_ref = if receiver.is_regular_ptr()
+                && !receiver.is_nil()
+                && dispatch_receiver.to_bits() == receiver.to_bits()
+            {
+                Some((true, receiver))
+            } else if is_cbgr_ref(&receiver)
+                && dispatch_receiver.is_regular_ptr()
+                && !dispatch_receiver.is_nil()
+                && resolve_arg_value(state, receiver)
+                    .is_ok_and(|resolved| resolved.to_bits() == dispatch_receiver.to_bits())
+            {
+                Some((false, dispatch_receiver))
+            } else {
+                None
+            };
+            if let Some((was_direct_ptr, inner)) = direct_or_ref {
+                let addr = inner.as_ptr::<u8>() as usize;
+                if !state.cbgr_mutable_ptrs.contains(&addr)
+                    && !super::wrapper_runtime::is_heap_cell(state, receiver)
+                    && !super::wrapper_runtime::is_heap_cell(state, inner)
+                    && !is_heap_string(&inner)
+                    && let Some(hdr_ptr) = state.heap.get_live_header(addr)
+                {
+                    // SAFETY: `get_live_header` verified exact membership of a live ObjectHeader.
+                    let header = unsafe { hdr_ptr.as_ref() };
+                    let variant_ok = !header.flags.contains(heap::ObjectFlags::VARIANT)
+                        || prefer_user_compiled;
+                    if header.is_valid()
+                        && variant_ok
+                        && is_plain_cacheable_type_id(header.type_id)
+                    {
+                        let entry = crate::interpreter::bound_cache::PlainHeapCall {
+                            caller,
+                            call_pc,
+                            resume,
+                            receiver_type_id: header.type_id,
+                            receiver_flags: header.flags.bits(),
+                            was_direct_ptr,
+                            target: target_func_id,
+                            registers,
+                            shape,
+                            dst,
+                            receiver_reg,
+                            args,
+                        };
+                        state
+                            .bound_cache
+                            .record_plain_heap_call(&state.module, entry);
+                    }
+                }
+            }
         }
 
         let witnesses = take_witness(&state.module, target_func_id)?;

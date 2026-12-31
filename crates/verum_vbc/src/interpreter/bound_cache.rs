@@ -4,6 +4,8 @@ mod instance;
 pub(super) mod layout;
 pub(super) mod prefix;
 
+use crate::instruction::{Reg, RegRange};
+use crate::interpreter::dispatch_table::conventions::Receiver;
 use crate::module::BoundMethodResult;
 use crate::types::{ProtocolId, StringId, TypeId, TypeRef};
 use crate::{FunctionId, VbcModule};
@@ -74,6 +76,36 @@ struct NameAnswer {
     target: Maybe<FunctionId>,
 }
 
+/// Monomorphic site-level cache entry for plain heap-receiver `CallM`
+/// dispatches (direct regular heap pointers or live CBGR register refs to
+/// nominal/user/stdlib heap objects whose `ObjectHeader` type & flags match) (T6610).
+///
+/// Stores ONLY immutable bytecode/declaration facts for one `(caller, call_pc)`
+/// in the bound `VbcModule` image; never stores addresses, slots, or witnesses.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::interpreter) struct PlainHeapCall {
+    pub caller: FunctionId,
+    pub call_pc: u32,
+    pub resume: u32,
+    pub receiver_type_id: TypeId,
+    pub receiver_flags: u16,
+    pub was_direct_ptr: bool,
+    pub target: FunctionId,
+    pub registers: u16,
+    pub shape: Receiver,
+    pub dst: Reg,
+    pub receiver_reg: Reg,
+    pub args: RegRange,
+}
+
+impl PlainHeapCall {
+    #[inline]
+    fn slot(caller: FunctionId, call_pc: u32) -> usize {
+        let key = caller.0.wrapping_mul(0x85eb_ca77) ^ call_pc.wrapping_mul(0x9e37_79b1);
+        (key ^ (key >> 16)) as usize & (SLOTS - 1)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct BoundCache {
     // Keep the allocation identity alive without retaining its contents.
@@ -88,6 +120,7 @@ pub(super) struct BoundCache {
     #[cfg(test)]
     witness_scans: usize,
     prefixes: List<Maybe<(prefix::Site, prefix::Plan)>>,
+    plain_heap: List<Maybe<PlainHeapCall>>,
     layouts: List<Maybe<layout::Answer>>,
     #[cfg(test)]
     pub(super) layout_hits: usize,
@@ -118,9 +151,37 @@ impl BoundCache {
             self.instances.clear();
             self.witnessed.clear();
             self.prefixes.clear();
+            self.plain_heap.clear();
             self.layouts.clear();
             self.owner = Arc::downgrade(module);
         }
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn plain_heap_call(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        call_pc: u32,
+    ) -> Maybe<PlainHeapCall> {
+        if self.owner.as_ptr() != Arc::as_ptr(module) {
+            return None;
+        }
+        let hit = (*self.plain_heap.get(PlainHeapCall::slot(caller, call_pc))?)?;
+        (hit.caller == caller && hit.call_pc == call_pc).then_some(hit)
+    }
+
+    pub(in crate::interpreter) fn record_plain_heap_call(
+        &mut self,
+        module: &Arc<VbcModule>,
+        entry: PlainHeapCall,
+    ) {
+        self.prepare(module);
+        if self.plain_heap.is_empty() {
+            self.plain_heap.resize(SLOTS, None);
+        }
+        let idx = PlainHeapCall::slot(entry.caller, entry.call_pc);
+        self.plain_heap[idx] = Some(entry);
     }
 
     /// Memoize only the module's text lookup (including misses). Protocol
