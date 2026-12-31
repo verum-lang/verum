@@ -295,6 +295,8 @@ pub(super) struct Sites {
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
     pub(super) numeric_loops: super::dispatch_table::handlers::scalar_run::LoopCache,
+    #[cfg(feature = "portable_loops")]
+    pub(super) portable: super::dispatch_table::handlers::portable::Cache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
     pub(super) integer_regions: super::dispatch_table::handlers::scalar_run::IntegerCache,
     pub(super) typed: super::dispatch_table::handlers::typed_sites::Table,
@@ -314,6 +316,10 @@ impl Sites {
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
         self.numeric_loops = Default::default();
+        #[cfg(feature = "portable_loops")]
+        {
+            self.portable = Default::default();
+        }
         self.float_regions = Default::default();
         self.integer_regions = Default::default();
         self.typed = Default::default();

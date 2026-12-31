@@ -2497,6 +2497,26 @@ fn osr_merge_entry_kind(slot: &mut Option<OsrEntryKind>, req: OsrEntryKind) -> b
     }
 }
 
+/// Query inclusive backedge spans in nondecreasing end order. After scanning
+/// through `end`, `first` is one past the last forbidden opcode, or zero.
+/// Hence every opcode in `start..=end` is allowed exactly when `start >= first`.
+pub(crate) fn osr_span_filter(
+    mut allowed: impl FnMut(usize) -> bool,
+) -> impl FnMut(usize, usize) -> bool {
+    let mut next = 0;
+    let mut first = 0;
+    move |start, end| {
+        debug_assert!(start <= end && next <= end + 1);
+        while next <= end {
+            if !allowed(next) {
+                first = next + 1;
+            }
+            next += 1;
+        }
+        start >= first
+    }
+}
+
 /// Discover and strictly verify outermost pure-numeric / array-view loop
 /// subgraphs inside `func_id` for mid-function OSR execution (T6607).
 ///
@@ -2666,6 +2686,7 @@ pub fn verify_osr_loop_regions(
 
     let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
     let mut backedges: Vec<(usize, usize)> = Vec::new();
+    let mut span_allowed = osr_span_filter(|k| is_osr_op_allowed(&decoded[k].2));
     for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
         if let Some(target) = branch_target(instr, next_pc) {
             let Ok(target_u32) = u32::try_from(target) else {
@@ -2680,7 +2701,7 @@ pub fn verify_osr_loop_regions(
                     decoded[target_idx].2,
                     Instruction::CmpI { .. } | Instruction::CmpF { .. } | Instruction::JmpCmp { .. }
                 )
-                && (target_idx..=idx).all(|k| is_osr_op_allowed(&decoded[k].2))
+                && span_allowed(target_idx, idx)
             {
                 backedges.push((target_idx, idx));
             }

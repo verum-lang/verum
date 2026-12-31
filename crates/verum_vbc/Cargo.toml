@@ -130,6 +130,9 @@ default = ["compression", "table_dispatch", "mlir-jit"]
 heap_census = []
 # Host-side diagnostics for the ordinary table dispatcher. No default hooks.
 dispatch_samples = []
+# Experimental interpreter for verified multi-block numeric loops. Keep the
+# default path free of plan lookups until end-to-end CPU measurements qualify it.
+portable_loops = []
 compression = ["dep:zstd", "dep:lz4_flex"]
 computed_goto = [] # Enable computed goto dispatch (platform-specific)
 table_dispatch = [] # Function table dispatch (~40% faster) - ALWAYS USED

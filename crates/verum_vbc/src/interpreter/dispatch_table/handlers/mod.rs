@@ -206,6 +206,9 @@ pub(super) mod ffi_extended;
 pub(super) mod mem_extended;
 pub(crate) mod jit_views;
 pub(crate) mod list_storage;
+#[cfg(feature = "portable_loops")]
+#[path = "../portable/mod.rs"]
+pub(in crate::interpreter) mod portable;
 mod deque_storage;
 mod map_probe;
 pub(super) mod time_extended;

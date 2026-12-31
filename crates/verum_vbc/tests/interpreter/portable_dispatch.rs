@@ -1,0 +1,123 @@
+//! Check plan discovery and charging at the real Tier 0 dispatch boundary.
+use super::{plan::tests::nested, run};
+use crate::{
+    interpreter::{Interpreter, InterpreterConfig, InterpreterError, InterpreterImage},
+    jit::JitPolicy,
+    module::FunctionId,
+};
+
+const ID: FunctionId = FunctionId(0);
+// Six setup instructions, two outer turns of 24, one final guard and Ret.
+const SETUP: u64 = 6;
+const BODY: u64 = 2 * 24 + 2;
+const TOTAL: u64 = SETUP + BODY + 1;
+
+fn machine() -> (Interpreter, u32) {
+    let (module, region) = nested(0);
+    let vm = InterpreterImage::from_linked(module.into())
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::Disabled,
+            max_instructions: TOTAL,
+            ..InterpreterConfig::default()
+        })
+        .unwrap();
+    assert!(vm.state.baseline_jit.is_none());
+    (vm, region.entry_pc)
+}
+
+#[cfg(feature = "heap_census")]
+fn steps(vm: &Interpreter, header: u32) -> u64 {
+    let report = vm.state.heap.census();
+    assert_eq!(report.iteration_losses, 0);
+    report
+        .iteration_probes
+        .iter()
+        .filter(|(p, _)| {
+            p.caller == ID && p.header == header && p.target == ID && p.reason == "portable_steps"
+        })
+        .map(|(_, count)| *count)
+        .sum()
+}
+
+fn warm() -> (Interpreter, u32) {
+    let (mut vm, header) = machine();
+    assert!(vm.state.transient.portable.plans.is_empty());
+    assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+    assert_eq!(vm.state.global_instruction_count, TOTAL);
+    let cache = &vm.state.transient.portable;
+    assert!(cache.may_enter(ID, header));
+    assert!(cache.plans.contains_key(&(ID, header)));
+    // The first completed outer turn discovered the graph. Only the
+    // remaining turn and exit guard can be attributed to it on this entry.
+    #[cfg(feature = "heap_census")]
+    assert_eq!(steps(&vm, header), 24 + 2);
+    vm.reset();
+    assert!(
+        vm.state
+            .transient
+            .portable
+            .plans
+            .contains_key(&(ID, header))
+    );
+    (vm, header)
+}
+
+#[test]
+fn ordinary_dispatch_observes_counting_even_with_a_warm_plan() {
+    let (mut vm, header) = warm();
+    for observed in [true, false] {
+        vm.state.config.count_instructions = observed;
+        assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+        assert_eq!(vm.state.global_instruction_count, TOTAL);
+        assert_eq!(
+            vm.state.stats.instructions,
+            if observed { TOTAL } else { 0 }
+        );
+        #[cfg(feature = "heap_census")]
+        assert_eq!(steps(&vm, header), if observed { 0 } else { BODY });
+        vm.reset();
+    }
+    // Replacing the image keeps the function ID and the header PC but
+    // changes the seed so the inner loop now executes zero times.
+    let (other, region) = nested(2);
+    assert_eq!(region.entry_pc, header);
+    vm.state.module = other.into();
+    assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+    assert_eq!(vm.state.global_instruction_count, SETUP + 2 * 6 + 2 + 1);
+    assert!(vm.state.transient.portable.plans.is_empty());
+    assert!(!vm.state.transient.portable.may_enter(ID, header));
+}
+
+#[test]
+fn charged_header_consumes_fuel_once_and_rejects_a_foreign_body() {
+    let (mut vm, header) = warm();
+    // charge_step increments the count before testing the limit. Keep
+    // the exact frame and that first charge when extending the budget.
+    vm.state.config.max_instructions = SETUP;
+    assert!(matches!(
+        vm.execute_function(ID),
+        Err(InterpreterError::InstructionLimitExceeded { count, limit })
+            if count == SETUP + 1 && limit == SETUP
+    ));
+    let s = &mut vm.state;
+    assert_eq!(s.pc(), header);
+    assert!(!s.transient.enter(0, &s.module));
+    let module = s.module.clone();
+    let code = module.bytecode.as_slice();
+    let duplicate = code.to_owned();
+    // Stop immediately before the first SetE, including the charged guard.
+    s.config.max_instructions = SETUP + 8;
+    assert!(!run(s, ID, &duplicate, header));
+    s.config.count_instructions = true;
+    assert!(!run(s, ID, code, header));
+    assert_eq!((s.pc(), s.global_instruction_count), (header, SETUP + 1));
+    s.config.count_instructions = false;
+    assert!(run(s, ID, code, header));
+    let plan = s.transient.portable.plans.get(&(ID, header)).unwrap();
+    assert_eq!(
+        (s.pc(), s.global_instruction_count),
+        (plan.steps[8].pc, SETUP + 8)
+    );
+    s.transient.leave(false);
+}

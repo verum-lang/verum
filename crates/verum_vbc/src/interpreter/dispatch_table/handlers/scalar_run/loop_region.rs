@@ -550,10 +550,19 @@ pub(super) fn repeat(
     let index = (0..4)
         .map(|n| (index + n) % SITES)
         .find(|&i| sites[i].as_ref().is_none_or(|site| site.key == key))?;
+    #[cfg(feature = "portable_loops")]
+    let fresh = sites[index].is_none();
     let site = sites[index].get_or_insert_with(|| Site {
         key,
         plan: prepare(&state.module, code, head, end, frame.reg_count).map(Heap::new),
     });
+    #[cfg(feature = "portable_loops")]
+    if fresh && site.plan.is_none() {
+        // A taken backedge in a verified local body warrants looking for
+        // enclosing multi-block loops. Cold comparisons do not.
+        super::super::portable::discover(state, id);
+        return None;
+    }
     let plan = site.plan.as_ref()?;
     let count = state.global_instruction_count;
     let mut budget = POLL_MASK - (count & POLL_MASK);

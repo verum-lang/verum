@@ -1,0 +1,401 @@
+//! Bind one verified loop to portable operations. No bytecode decoding, guest
+//! pointers or verifier dataflow tables are retained in the executable plan.
+use crate::{
+    copy_plan::{self, CopyNode},
+    drop_plan,
+    instruction::{
+        BinaryFloatOp, BinaryIntOp, CompareOp, Instruction as I, Opcode, Reg, UnaryIntOp,
+    },
+    jit::verify::{
+        MAX_JIT_REGISTERS, MAX_JIT_VIEWS, ScalarSlotKind as K, VerifiedArrayViewParam,
+        VerifiedInstruction, VerifiedOsrLoop, ViewKind,
+    },
+    module::{ConstId, Constant, FunctionId, VbcModule},
+    types::{TypeId, TypeRef},
+    value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
+};
+use verum_common::{List, Maybe};
+
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub(super) function: FunctionId,
+    pub(super) registers: u16,
+    pub(super) entry_pc: u32,
+    pub(super) steps: List<Step>,
+    pub(super) literals: Box<[Literal]>,
+    pub(super) views: List<VerifiedArrayViewParam>,
+    pub(super) live: List<(u16, K)>,
+}
+
+/// Keep the full value and optional module index off the arithmetic path.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Literal {
+    pub(super) value: Value,
+    pub(super) const_id: Maybe<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Scalar(u8);
+
+impl Scalar {
+    #[inline]
+    pub(super) fn id(self) -> TypeId {
+        TypeId(u32::from(self.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Step {
+    pub(super) pc: u32,
+    pub(super) next_pc: u32,
+    pub(super) op: Op,
+}
+
+// A one-byte selector or view shares the first word with the tag. The
+// remaining three words fit a full binary operation or a compare and jump.
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Op {
+    /// Synthetic continuation, carrying its original PC and costing no fuel.
+    Exit,
+    Nop,
+    Mov {
+        dst: Reg,
+        src: Reg,
+    },
+    Load {
+        dst: Reg,
+        literal: u16,
+    },
+    BinaryI {
+        op: Opcode,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    BinaryF {
+        op: Opcode,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    UnaryI {
+        op: Opcode,
+        dst: Reg,
+        src: Reg,
+    },
+    CmpI {
+        op: Opcode,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    Jump {
+        target: u16,
+    },
+    Branch {
+        when: bool,
+        cond: Reg,
+        target: u16,
+    },
+    JmpCmp {
+        op: Opcode,
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    GetE {
+        view: u8,
+        dst: Reg,
+        arr: Reg,
+        idx: Reg,
+    },
+    SetE {
+        view: u8,
+        arr: Reg,
+        idx: Reg,
+        value: Reg,
+    },
+    CloneTyped {
+        ty: Scalar,
+        dst: Reg,
+        src: Reg,
+    },
+    DropTyped {
+        ty: Scalar,
+        src: Reg,
+    },
+}
+
+impl Plan {
+    /// Consume only the verifier's result for this image. The cache owner
+    /// invalidates it with the image, even when bytecode digests coincide.
+    pub(super) fn lower(module: &VbcModule, input: &VerifiedOsrLoop) -> Maybe<Self> {
+        let region = &input.region;
+        let function = region.func_id;
+        let f = module.get_function(function)?;
+        let registers = region.register_count;
+        let code = &region.instructions;
+        let body = code.len().checked_sub(input.exit_pcs.len())?;
+        if f.id != function
+            || f.register_count != registers
+            || !(1..=MAX_JIT_REGISTERS).contains(&registers)
+            || f.bytecode_length as usize != region.bytecode_len
+            || module.typed_facts.get(function)?.bytecode_digest != region.bytecode_digest
+            || !region.has_backedge
+            || region.has_calls
+            || body == 0
+            || u16::try_from(code.len()).is_err()
+            || input.exit_pcs.is_empty()
+            || code.first()?.pc != input.entry_pc
+            || region.view_params.len() > MAX_JIT_VIEWS
+        {
+            return None;
+        }
+        let mut pinned = [false; MAX_JIT_REGISTERS as usize];
+        for (i, view) in region.view_params.iter().enumerate() {
+            if usize::from(view.view_idx) != i
+                || view.param_idx >= registers
+                || !matches!(view.kind, ViewKind::DynamicArray { .. })
+                || std::mem::replace(&mut pinned[usize::from(view.param_idx)], true)
+            {
+                return None;
+            }
+        }
+        if input
+            .live_in_scalars
+            .iter()
+            .any(|&(r, kind)| r >= registers || pinned[usize::from(r)] || !kind.is_live_value())
+        {
+            return None;
+        }
+        let mut steps = List::with_capacity(code.len());
+        let mut literals = List::new();
+        for (i, item) in code.iter().enumerate() {
+            let pc = item.pc;
+            let next_pc = item.next_pc;
+            let op = if i < body {
+                if item.deopt_to_tier0
+                    || next_pc <= pc
+                    || (!matches!(item.instr, I::Jmp { .. }) && code.get(i + 1)?.pc != next_pc)
+                {
+                    return None;
+                }
+                Op::lower(module, input, item, &mut literals)?
+            } else {
+                if !item.deopt_to_tier0 || pc != next_pc || input.exit_pcs[i - body] != pc {
+                    return None;
+                }
+                Op::Exit
+            };
+            if let Some(Reg(r)) = op.destination()
+                && (r >= registers || pinned[usize::from(r)])
+            {
+                return None;
+            }
+            steps.push(Step { pc, next_pc, op });
+        }
+        Some(Self {
+            function,
+            registers,
+            entry_pc: input.entry_pc,
+            steps,
+            literals: literals.into_boxed_slice(),
+            live: input.live_in_scalars.clone(),
+            views: region.view_params.clone(),
+        })
+    }
+}
+
+impl Op {
+    // Native OSR treats a trivial Drop as a no-op. Tier 0 retires the slot,
+    // so the same destination checks must cover that write as well.
+    fn destination(self) -> Maybe<Reg> {
+        match self {
+            Self::Mov { dst, .. }
+            | Self::Load { dst, .. }
+            | Self::BinaryI { dst, .. }
+            | Self::BinaryF { dst, .. }
+            | Self::UnaryI { dst, .. }
+            | Self::CmpI { dst, .. }
+            | Self::GetE { dst, .. }
+            | Self::CloneTyped { dst, .. }
+            | Self::DropTyped { src: dst, .. } => Some(dst),
+            Self::Nop
+            | Self::Exit
+            | Self::Branch { .. }
+            | Self::Jump { .. }
+            | Self::JmpCmp { .. }
+            | Self::SetE { .. } => None,
+        }
+    }
+
+    fn lower(
+        module: &VbcModule,
+        input: &VerifiedOsrLoop,
+        item: &VerifiedInstruction,
+        literals: &mut List<Literal>,
+    ) -> Maybe<Self> {
+        let kind = |r: Reg| item.in_slot_kinds.get(usize::from(r.0)).copied();
+        let target = |offset: i32| {
+            let (index, pc, _) = item.branch_target?;
+            let target = u16::try_from(index).ok()?;
+            (input.region.instructions.get(index)?.pc == pc
+                && i64::from(pc) == i64::from(item.next_pc) + i64::from(offset))
+            .then_some(target)
+        };
+        let mut load = |dst, value, const_id| {
+            let literal = u16::try_from(literals.len()).ok()?;
+            literals.push(Literal { value, const_id });
+            Some(Self::Load { dst, literal })
+        };
+        let view = |r: Reg, store: bool| {
+            let K::ArrayView {
+                view_idx,
+                param_idx,
+                source_field: None,
+                elem,
+                writable,
+            } = kind(r)?
+            else {
+                return None;
+            };
+            let p = input.region.view_params.get(usize::from(view_idx))?;
+            (param_idx == r.0
+                && p.param_idx == r.0
+                && p.writable == writable
+                && (!store || writable)
+                && p.kind == ViewKind::DynamicArray { elem })
+            .then_some(view_idx)
+        };
+        Some(match item.instr {
+            I::Nop => Self::Nop,
+            I::Mov { dst, src } if kind(src)?.is_live_value() => Self::Mov { dst, src },
+            I::LoadI { dst, value } => load(dst, immediate(value)?, None)?,
+            I::LoadSmallI { dst, value } => load(dst, Value::from_i64(value.into()), None)?,
+            I::LoadF { dst, value } => load(dst, Value::try_from_f64_bits(value.to_bits())?, None)?,
+            I::LoadUnit { dst } => load(dst, Value::unit(), None)?,
+            I::LoadTrue { dst } => load(dst, Value::from_bool(true), None)?,
+            I::LoadFalse { dst } => load(dst, Value::from_bool(false), None)?,
+            I::LoadK { dst, const_id } => {
+                let bits = item.const_bits?;
+                let value = match module.get_constant(ConstId(const_id))? {
+                    Constant::Int(n) if *n == bits => immediate(bits)?,
+                    Constant::Float(x) if x.to_bits() == bits as u64 => {
+                        Value::try_from_f64_bits(bits as u64)?
+                    }
+                    _ => return None,
+                };
+                load(dst, value, Some(const_id))?
+            }
+            I::BinaryI { op, dst, a, b } => {
+                let op = match op {
+                    BinaryIntOp::Add => Opcode::AddI,
+                    BinaryIntOp::Sub => Opcode::SubI,
+                    BinaryIntOp::Mul => Opcode::MulI,
+                    _ => return None,
+                };
+                Self::BinaryI { op, dst, a, b }
+            }
+            I::BinaryF { op, dst, a, b } => {
+                let op = match op {
+                    BinaryFloatOp::Add => Opcode::AddF,
+                    BinaryFloatOp::Sub => Opcode::SubF,
+                    BinaryFloatOp::Mul => Opcode::MulF,
+                    _ => return None,
+                };
+                Self::BinaryF { op, dst, a, b }
+            }
+            I::UnaryI { op, dst, src } => {
+                let op = match op {
+                    UnaryIntOp::Inc => Opcode::Inc,
+                    UnaryIntOp::Dec => Opcode::Dec,
+                    _ => return None,
+                };
+                Self::UnaryI { op, dst, src }
+            }
+            I::CmpI { op, dst, a, b } => Self::CmpI {
+                op: comparison(op),
+                dst,
+                a,
+                b,
+            },
+            I::Jmp { offset } => Self::Jump {
+                target: target(offset)?,
+            },
+            I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => Self::Branch {
+                cond,
+                when: matches!(item.instr, I::JmpIf { .. }),
+                target: target(offset)?,
+            },
+            I::JmpCmp { op, a, b, offset } => Self::JmpCmp {
+                op: comparison(op),
+                a,
+                b,
+                target: target(offset)?,
+            },
+            I::GetE { dst, arr, idx } => Self::GetE {
+                dst,
+                arr,
+                idx,
+                view: view(arr, false)?,
+            },
+            I::SetE { arr, idx, value } => Self::SetE {
+                arr,
+                idx,
+                value,
+                view: view(arr, true)?,
+            },
+            I::CloneTyped {
+                dst,
+                src,
+                ref type_ref,
+            } if matches!(copy_plan::direct_node(type_ref), Some(CopyNode::Identity)) => {
+                Self::CloneTyped {
+                    dst,
+                    src,
+                    ty: scalar_type(type_ref)?,
+                }
+            }
+            I::DropTyped { src, ref type_ref } if drop_plan::has_trivial_cleanup(type_ref) => {
+                Self::DropTyped {
+                    src,
+                    ty: scalar_type(type_ref)?,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn comparison(op: CompareOp) -> Opcode {
+    match op {
+        CompareOp::Eq => Opcode::EqI,
+        CompareOp::Ne => Opcode::NeI,
+        CompareOp::Lt => Opcode::LtI,
+        CompareOp::Le => Opcode::LeI,
+        CompareOp::Gt => Opcode::GtI,
+        CompareOp::Ge => Opcode::GeI,
+    }
+}
+
+fn scalar_type(ty: &TypeRef) -> Maybe<Scalar> {
+    match *ty {
+        TypeRef::Concrete(id @ (TypeId::UNIT | TypeId::BOOL | TypeId::INT | TypeId::FLOAT)) => {
+            Some(Scalar(u8::try_from(id.0).ok()?))
+        }
+        _ => None,
+    }
+}
+
+// A cached plan may outlive the boxed-integer table of a particular VM.
+fn immediate(n: i64) -> Maybe<Value> {
+    (MIN_SMALL_INT..=MAX_SMALL_INT)
+        .contains(&n)
+        .then(|| Value::from_i64(n))
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/portable_plan.rs"]
+pub(super) mod tests;

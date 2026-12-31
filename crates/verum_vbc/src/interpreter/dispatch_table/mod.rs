@@ -1878,11 +1878,24 @@ fn dispatch_until_return_inner(
                 // Do not batch past an observable return to an outer dispatcher
                 // or a pending yield. A fallible node reports its own wire site.
                 let opcode_byte = cached_bc[pc];
+                let comparison = (opcode_byte >= crate::instruction::Opcode::EqI as u8
+                    && opcode_byte <= crate::instruction::Opcode::GeF as u8)
+                    || (opcode_byte >= crate::instruction::Opcode::JmpEq as u8
+                        && opcode_byte <= crate::instruction::Opcode::JmpGe as u8);
+                #[cfg(feature = "portable_loops")]
+                if comparison
+                    && scalar_runs
+                    && !baseline_jit
+                    && state.transient.portable.may_enter(func_id, pc as u32)
+                    && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                    && handlers::portable::run(state, func_id, cached_bc, pc as u32)
+                {
+                    #[cfg(feature = "dispatch_samples")]
+                    sample.complete(state, "portable_loop", "continue");
+                    continue 'step;
+                }
                 if baseline_jit
-                    && ((opcode_byte >= crate::instruction::Opcode::EqI as u8
-                        && opcode_byte <= crate::instruction::Opcode::GeF as u8)
-                        || (opcode_byte >= crate::instruction::Opcode::JmpEq as u8
-                            && opcode_byte <= crate::instruction::Opcode::JmpGe as u8))
+                    && comparison
                     && !state.task_may_suspend
                     && state.call_stack.current_generic_witnesses().is_none()
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)

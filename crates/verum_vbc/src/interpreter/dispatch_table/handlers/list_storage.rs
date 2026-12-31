@@ -541,6 +541,24 @@ pub(super) struct DirectList<'a> {
 }
 
 impl<'a> DirectList<'a> {
+    /// Check the output owner and buffer together before borrowing a whole
+    /// frame. The returned loan is read-only. Its lifetime ends before the
+    /// ordinary checked SetE can publish a store.
+    #[cfg(feature = "portable_loops")]
+    pub(super) fn borrow_frame_output(
+        state: &'a InterpreterState,
+        owner: Value,
+    ) -> Option<(Self, usize)> {
+        let storage = Storage::writable(state, owner)?;
+        let backing = storage.backing.as_ptr::<u8>().addr();
+        let loan = Self {
+            data: std::ptr::NonNull::new(storage.data.cast())?,
+            len: storage.len,
+            _state: std::marker::PhantomData,
+        };
+        Some((loan, backing))
+    }
+
     #[inline]
     pub(super) fn borrow_for_read(
         state: &'a InterpreterState,
