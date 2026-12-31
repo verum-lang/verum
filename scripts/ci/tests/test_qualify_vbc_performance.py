@@ -288,6 +288,32 @@ class QualifyVbcPerformanceTests(unittest.TestCase):
         errs = qual.verify_bundle(bundle)
         self.assertTrue(any("mixed measurement unit" in e for e in errs), errs)
 
+    def test_uhm_rejects_ambiguous_or_incomplete_numeric_records(self) -> None:
+        passed = b"M1 SELFTEST PASS: 10000 states, all invariants and exact laws hold"
+        data = b"ORACLE 0 P=1.0 R=2\nCHECKSUM P=3\n" + passed + b"\n"
+        with patch.object(qual, "_UHM_ORACLE_CACHE", ([{"P": 1.0, "R": 2.0}], {"P": 3.0})):
+            self.assertTrue(qual.verify_uhm_output(data)[0])
+            for invalid in [
+                data + passed, data + b"M1 SELFTEST FAIL: 1 failures",
+                data + b"ORACLE 0 P=1 R=2", data + b"ORACLE 1 P=1 R=2",
+                data + b"CHECKSUM P=3", data.replace(b" R=2", b""),
+                data.replace(b"P=1.0", b"P=9 P=1.0"), data.replace(b"P=3", b"P=3 P=9"),
+                data.replace(b"P=3", b"P=3 extra=9"), data.replace(b"CHECKSUM P=3", b""),
+                data.replace(b"P=3", b"P"), data.replace(b"R=2", b"R==2"),
+            ]:
+                with self.subTest(invalid=invalid):
+                    self.assertFalse(qual.verify_uhm_output(invalid)[0])
+            for old in (b"1.0", b"3"):
+                for raw in (b"NaN", b"-nan", b"+Inf", b"1e10000", b"?", b""):
+                    self.assertFalse(qual.verify_uhm_output(data.replace(b"P=" + old, b"P=" + raw))[0])
+            for before, within, outside in [
+                (b"P=1.0", b"P=1.000000000001", b"P=1.00000000001"),
+                (b"P=3", b"P=3.000000001", b"P=3.00000001"),
+            ]:
+                self.assertTrue(qual.verify_uhm_output(data.replace(before, within))[0])
+                self.assertFalse(qual.verify_uhm_output(data.replace(before, outside))[0])
+
+
     def test_uhm_m1_js_matches_independent_oracle_under_bun(self) -> None:
         bun = shutil.which("bun")
         if not bun:

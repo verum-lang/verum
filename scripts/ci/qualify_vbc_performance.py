@@ -168,32 +168,44 @@ def verify_uhm_output(stdout_bytes: bytes) -> tuple[bool, str]:
     if _UHM_ORACLE_CACHE is None:
         _UHM_ORACLE_CACHE = compute_uhm_oracle()
     digests, sums = _UHM_ORACLE_CACHE
-    text = stdout_bytes.decode("utf-8", errors="replace")
-    if "M1 SELFTEST PASS: 10000 states, all invariants and exact laws hold" not in text:
+    rows = {f"ORACLE {t}": (values, 1e-12) for t, values in enumerate(digests)}
+    rows["CHECKSUM"] = sums, 1e-9
+    passed = False
+    for line in stdout_bytes.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[:2] == [b"M1", b"SELFTEST"]:
+            if passed or line.strip() != b"M1 SELFTEST PASS: 10000 states, all invariants and exact laws hold":
+                return False, "conflicting M1 SELFTEST result"
+            passed = True
+            continue
+        if fields[0] not in (b"ORACLE", b"CHECKSUM"):
+            continue
+        prefix = 2 if fields[0] == b"ORACLE" else 1
+        label = b" ".join(fields[:prefix]).decode("ascii", errors="replace")
+        if label not in rows:
+            return False, f"unexpected or duplicate {label}"
+        expected, scale = rows.pop(label)
+        remaining = set(expected)
+        for field in fields[prefix:]:
+            name, _, raw = field.partition(b"=")
+            key = name.decode("ascii", errors="replace")
+            if key not in remaining:
+                return False, f"unexpected or duplicate {label} key {key}"
+            remaining.remove(key)
+            if not mixed.DECIMAL.fullmatch(raw):
+                return False, f"invalid {label} value for {key}"
+            theirs = float(raw)
+            ours = expected[key]
+            if not math.isfinite(theirs) or abs(theirs - ours) > scale * (1.0 + abs(ours)):
+                return False, f"{label} {key} mismatch: {theirs!r} vs {ours!r}"
+        if remaining:
+            return False, f"missing {label} key {min(remaining)}"
+    if not passed:
         return False, "missing M1 SELFTEST PASS line"
-    for t, dg in enumerate(digests):
-        m = re.search(rf"ORACLE {t} (.+)", text)
-        if not m:
-            return False, f"missing ORACLE {t}"
-        kv = dict(pair.split("=") for pair in m.group(1).split())
-        for key, ours in dg.items():
-            if key not in kv:
-                return False, f"missing ORACLE {t} key {key}"
-            theirs = float(kv[key])
-            tol = 1e-12 * (1.0 + abs(ours))
-            if abs(theirs - ours) > tol:
-                return False, f"ORACLE {t} {key} mismatch: {theirs!r} vs {ours!r}"
-    m = re.search(r"CHECKSUM (.+)", text)
-    if not m:
-        return False, "missing CHECKSUM line"
-    kv = dict(pair.split("=") for pair in m.group(1).split())
-    for key, ours in sums.items():
-        if key not in kv:
-            return False, f"missing CHECKSUM key {key}"
-        theirs = float(kv[key])
-        tol = 1e-9 * (1.0 + abs(ours))
-        if abs(theirs - ours) > tol:
-            return False, f"CHECKSUM {key} mismatch: {theirs!r} vs {ours!r}"
+    if rows:
+        return False, f"missing {next(iter(rows))}"
     return True, "ok"
 
 
