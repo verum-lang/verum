@@ -10,7 +10,7 @@ use verum_common::Maybe;
 // The parser's parameter type check is part of the input contract. Each
 // integer bit has exactly two legal valuations. On that domain the literal
 // 0 < x and its complement x <= 0 denote precisely true and false.
-pub(super) fn premises(plan: &Plan, result: u16) -> Result<Rows> {
+pub(in super::super) fn premises(plan: &Plan, result: u16) -> Result<Rows> {
     let mut rows = Rows::default();
     for (i, (_, ty)) in plan.context.parameters.iter().enumerate() {
         if *ty == Primitive::Bool {
@@ -118,7 +118,7 @@ fn flat(rest: &mut &[Op], result: u16) -> Result<Flat> {
 // A request is a conjunction of nonempty disjunctive rows. Each atom
 // occurs once per polarity and in original operand order.
 #[derive(Default)]
-pub(super) struct Rows {
+pub(in super::super) struct Rows {
     atoms: List<Atom>,
     labels: List<(Text, Range<usize>)>,
 }
@@ -143,7 +143,7 @@ impl Rows {
             }
         }
     }
-    pub(super) fn iter(&self) -> impl Iterator<Item = Row<'_>> {
+    pub(in super::super) fn iter(&self) -> impl Iterator<Item = Row<'_>> {
         self.labels.iter().map(move |(label, range)| Row {
             label: label.as_str(),
             role: Role::Fixed,
@@ -182,6 +182,17 @@ pub(super) fn body(formula: &[Op], result: u16) -> Result<Body> {
     };
     let no = operand(&mut rest, result)?;
     let yes = operand(&mut rest, result)?;
+    let [positive, negative] = polarity_pair(rest, result)?;
+    Ok(Body {
+        yes,
+        split: Some(Box::new((no, positive, negative))),
+    })
+}
+
+pub(in super::super) fn polarity_pair(mut rest: &[Op], result: u16) -> Result<[Rows; 2]> {
+    if rest.contains(&Op::Result) {
+        return Err(Error::Unsupported);
+    }
     let guard = flat(&mut rest, result)?;
     finish(rest)?;
     let mut positive = Rows::default();
@@ -195,8 +206,22 @@ pub(super) fn body(formula: &[Op], result: u16) -> Result<Body> {
     };
     positive.append(&guard, false, label);
     negative.append(&guard, true, label);
-    Ok(Body {
-        yes,
-        split: Some(Box::new((no, positive, negative))),
-    })
+    Ok([positive, negative])
+}
+
+// A negation of a whole group reverses its connective. The antecedent
+// must mention inputs only because this scope eliminates the result.
+pub(in super::super) fn antecedent(formula: &[Op], result: u16, id: &str) -> Result<Rows> {
+    if formula.contains(&Op::Result) {
+        return Err(Error::Unsupported);
+    }
+    let (negative, mut rest) = match formula.split_last() {
+        Some((&Op::Not, prior)) => (true, prior),
+        _ => (false, formula),
+    };
+    let group = flat(&mut rest, result)?;
+    finish(rest)?;
+    let mut rows = Rows::default();
+    rows.append(&group, negative, |j| format!("antecedent:{id}:{j}").into());
+    Ok(rows)
 }

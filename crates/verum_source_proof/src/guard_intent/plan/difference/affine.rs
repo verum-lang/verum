@@ -23,6 +23,8 @@ use verum_proof::{
     difference::Conclusion,
 };
 
+pub mod conditional;
+
 const TAG: &str = "verum-int-affine-elimination/1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,47 @@ impl Linear {
         Ok(())
     }
 
+    fn comparison(rest: &mut &[Op], n: usize, post: bool) -> Result<(IntOp, Self)> {
+        let Some((&Op::Integer(op), tail)) = (*rest).split_last() else {
+            return Err(Failure::Unsupported);
+        };
+        // Validate the operator before testing representability of any arm.
+        comparison(op, Term::Int(0), Term::Int(0)).map_err(Failure::Source)?;
+        *rest = tail;
+        let rhs = Self::read(rest, n, post)?;
+        let mut difference = Self::read(rest, n, post)?;
+        difference.add_scaled(-1, &rhs)?;
+        Ok((op, difference))
+    }
+
+    fn substitute(&self, body: &Self) -> Result<Self> {
+        let mut reduced = self.clone();
+        let last = reduced
+            .coefficients
+            .as_mut_slice()
+            .last_mut()
+            .ok_or(Failure::Missing)?;
+        let scale = std::mem::take(last);
+        reduced.add_scaled(scale, body)?;
+        Ok(reduced)
+    }
+
+    fn evaluate(&self, inputs: &[i64]) -> Result<i128> {
+        if inputs.len().checked_add(1) != Some(self.coefficients.len())
+            || self.coefficients.as_slice().last() != Some(&0)
+        {
+            return Err(Failure::Missing);
+        }
+        let mut result = i128::from(self.constant);
+        for (&x, &k) in inputs.iter().zip(&self.coefficients) {
+            let term = i128::from(k)
+                .checked_mul(i128::from(x))
+                .ok_or(Failure::ArithmeticRange)?;
+            result = result.checked_add(term).ok_or(Failure::ArithmeticRange)?;
+        }
+        Ok(result)
+    }
+
     fn atom(&self, op: IntOp) -> Result<Atom> {
         let mut positive = None;
         let mut negative = None;
@@ -144,19 +187,11 @@ fn relation<'a>(
     body: Maybe<&Linear>,
 ) -> Result<Reduction<'a>> {
     let end = rest.len();
-    let Some((&Op::Integer(op), tail)) = (*rest).split_last() else {
-        return Err(Failure::Unsupported);
+    let (op, difference) = Linear::comparison(rest, n, body.is_some())?;
+    let reduced = match body {
+        Some(definition) => difference.substitute(definition)?,
+        None => difference.clone(),
     };
-    *rest = tail;
-    let rhs = Linear::read(rest, n, body.is_some())?;
-    let mut difference = Linear::read(rest, n, body.is_some())?;
-    difference.add_scaled(-1, &rhs)?;
-    let mut reduced = difference.clone();
-    if let Some(definition) = body {
-        let scale = reduced.coefficients[n];
-        reduced.coefficients[n] = 0;
-        reduced.add_scaled(scale, definition)?;
-    }
     let atom = reduced.atom(op)?;
     Ok(Reduction {
         span,
@@ -396,17 +431,7 @@ impl<'a> Elimination<'a> {
     /// Evaluate the eliminated coordinate only. Admission of a witness
     /// still requires full packet replay under this same receiver binding.
     pub fn result_at(&self, inputs: &[i64]) -> Result<i128> {
-        if inputs.len() != self.common.variables.len() {
-            return Err(Failure::Missing);
-        }
-        let mut result = i128::from(self.common.definition.constant);
-        for (&x, &k) in inputs.iter().zip(&self.common.definition.coefficients) {
-            let term = i128::from(k)
-                .checked_mul(i128::from(x))
-                .ok_or(Failure::ArithmeticRange)?;
-            result = result.checked_add(term).ok_or(Failure::ArithmeticRange)?;
-        }
-        Ok(result)
+        self.common.definition.evaluate(inputs)
     }
 
     pub fn with_request<T>(

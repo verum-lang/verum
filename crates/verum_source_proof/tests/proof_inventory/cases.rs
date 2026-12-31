@@ -206,3 +206,22 @@ fn a_late_non_difference_rejects_the_entire_affine_projection() {
         "inventory_mismatch"
     );
 }
+
+#[test]
+fn an_affine_selection_has_only_an_all_input_inventory() {
+    let signed = SOURCE.replace(
+        "{ now + ttl }",
+        "{ if now < ttl { now + ttl } else { now } }",
+    );
+    let bytes = inventory(&signed, NAMES).unwrap();
+    let mut report: Value = serde_json::from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(report["stage"], "planning_only");
+    let projected = &mut report["functions"][2];
+    assert_eq!(projected["client"], "affine-split");
+    assert_eq!(projected["components"][0]["support"], "split");
+    projected["scope"] = json!([4, 3]);
+    assert_eq!(
+        review(&signed, NAMES, Some(line(&report).unwrap().as_slice())).unwrap_err(),
+        "inventory_mismatch"
+    );
+}

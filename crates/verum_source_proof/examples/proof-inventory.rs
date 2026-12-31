@@ -8,8 +8,9 @@
 //! exact bytes including LF. Exit 0 means inventory equality or generation,
 //! even if some projections are unsupported. Exit 2 gives no inventory.
 //!
-//! "int" and "affine" require whole-function admission by the respective
-//! symbolic or direct affine projection. "guard" means
+//! "int", "affine" and "split" require whole-function planning for all
+//! inputs. A "split" branch may require a separate proof of inactivity.
+//! A single point never contributes to this inventory. "guard" means
 //! Obligation::from_selection built this occurrence's symbolic type. None implies
 //! availability of evidence, reachability, arithmetic semantics or replay.
 //! No complete source inventory is issued for unsupported source syntax.
@@ -31,8 +32,12 @@ use verum_source_proof::{
     guard_intent::{
         Error, Primitive,
         plan::{
+            IntOp, Op,
             difference::{
-                affine::{Definition, Failure},
+                affine::{
+                    Definition, Failure,
+                    conditional::{Scope as SplitScope, Split},
+                },
                 symbolic::Complete,
             },
             file::{FilePlan, Scope, Selection},
@@ -70,19 +75,26 @@ fn support<T>(
     }
 }
 
-// The selected client is part of the reviewed inventory. Try a direct
-// substitution only for a shape the general difference language cannot
-// express. Exhaustion and arithmetic failures cannot select a new domain.
+// Choose a second projection only for syntax outside the general
+// difference language. Each decision is fixed by the source before replay.
+// In particular an activation model cannot select a pointwise client.
 fn integer_client(selection: Selection<'_>) -> Result<(&'static str, &'static str)> {
     match Complete::from_selection(selection) {
         Ok(_) => return Ok(("symbolic-int", "int")),
         Err(Error::Unsupported) => {}
         Err(error) => return Err(cause(error)),
     }
-    let checked = Definition::from_selection(selection)
-        .and_then(|def| def.complete().map_err(|error| error.cause));
+    let body = &selection.plan().context.result_equals.postfix;
+    let checked = match body.last() {
+        Some(Op::Integer(IntOp::Select)) => {
+            Split::from_selection(selection, SplitScope::All).map(|_| ("affine-split", "split"))
+        }
+        _ => Definition::from_selection(selection)
+            .and_then(|def| def.complete().map_err(|error| error.cause))
+            .map(|_| ("affine-int", "affine")),
+    };
     match checked {
-        Ok(_) => Ok(("affine-int", "affine")),
+        Ok(client) => Ok(client),
         Err(
             Failure::Unsupported | Failure::NotDifference | Failure::Source(Error::Unsupported),
         ) => Ok(("symbolic-int", "unsupported")),

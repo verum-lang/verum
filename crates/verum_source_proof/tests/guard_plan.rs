@@ -262,6 +262,8 @@ mod domain;
 mod file;
 #[path = "guard_plan/mixed.rs"]
 mod mixed;
+#[path = "guard_plan/renew_affine.rs"]
+mod renew_affine;
 #[path = "guard_plan/ordered.rs"]
 mod ordered;
 

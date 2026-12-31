@@ -41,7 +41,7 @@ pub enum Outcome {
     NoViolationInDomain,
 }
 
-mod clauses;
+pub(super) mod clauses;
 mod complete;
 pub use complete::{Complete, CompleteError, CompleteOutcome, Selector, Submission};
 
