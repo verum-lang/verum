@@ -48,6 +48,7 @@ enum Action {
     Branch(Opcode, Reg, u32),
     Begin,
     TextQuery,
+    Trim(text_extended::IndexedTrim),
 }
 
 struct Decode<'a> {
@@ -78,6 +79,11 @@ impl Decode<'_> {
         let pc = self.pc as u32;
         let action = match Opcode::from_byte(self.byte()?)? {
             Opcode::Mov => Action::Move(self.reg()?, self.reg()?),
+            Opcode::LoadSmallI => {
+                let dst = self.reg()?;
+                // Unlike LoadI, this operand is one signed byte on the wire.
+                Action::Literal(dst, Value::from_i64(i64::from(self.byte()? as i8)))
+            }
             Opcode::LoadI => {
                 let dst = self.reg()?;
                 let n = encoding::decode_signed_varint(self.bytes, &mut self.pc).ok()?;
@@ -118,24 +124,24 @@ impl Decode<'_> {
                 Action::Begin
             }
             Opcode::TextExtended => {
-                if !matches!(
-                    TextSubOpcode::from_byte(self.byte()?),
-                    Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)
-                ) {
-                    return None;
-                }
+                let sub = TextSubOpcode::from_byte(self.byte()?)?;
                 let range = encoding::decode_payload_range(self.bytes, &mut self.pc).ok()?;
-                let mut payload = Decode {
-                    bytes: &self.bytes[range],
-                    pc: 0,
-                    slots: self.slots,
-                };
-                payload.reg()?;
-                payload.reg()?;
-                if payload.pc != payload.bytes.len() {
-                    return None;
+                let bytes = &self.bytes[range];
+                match sub {
+                    TextSubOpcode::Trim => {
+                        Action::Trim(text_extended::IndexedTrim::decode(bytes, self.slots)?)
+                    }
+                    TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity => {
+                        let mut payload = Decode { bytes, pc: 0, slots: self.slots };
+                        payload.reg()?;
+                        payload.reg()?;
+                        if payload.pc != payload.bytes.len() {
+                            return None;
+                        }
+                        Action::TextQuery
+                    }
+                    _ => return None,
                 }
-                Action::TextQuery
             }
             _ => return None,
         };
@@ -196,7 +202,11 @@ fn prepare(bytes: &[u8], pc: usize, slots: u16) -> Maybe<Shared<Plan>> {
     let mut tail = List::new();
     for _ in 5..LIMIT {
         let Some(node) = d.node() else { break };
+        let terminal = matches!(node.action, Action::Trim(_));
         tail.push(node);
+        if terminal {
+            break;
+        }
     }
     Some(Shared::new(Plan {
         owner,
@@ -308,6 +318,20 @@ impl Plan {
                         }
                     }
                     continue;
+                }
+                Action::Trim(trim) => {
+                    if state.module.header.version_minor < crate::format::TEXT_SLICE_OPS_VERSION {
+                        break;
+                    }
+                    // The indexed prefix already published GetE and any mode
+                    // write. Never carry its list loan or a speculative byte
+                    // address into Trim. Its own plan can consume a branch,
+                    // so even a successful Trim must end this region.
+                    #[cfg(feature = "heap_census")]
+                    state.heap.census_dispatch(&state.call_stack);
+                    state.set_pc(node.pc + 1);
+                    state.global_instruction_count += 1;
+                    return Some((node.pc as usize, Opcode::TextExtended, trim.execute(state, end)));
                 }
                 Action::Begin | Action::TextQuery => {
                     state.set_pc(node.pc + 1);

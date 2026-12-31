@@ -1267,3 +1267,387 @@ fn overlapping_trim_sites_keep_only_their_reachable_consumer() {
     }
     assert_eq!(retained, 64);
 }
+
+#[test]
+fn trim_inline_commits_only_at_the_exact_clone_or_drop_budget() {
+    for (input, expected) in [
+        ("  ab /tail", "ab"),
+        ("   ab4567   /tail", "ab4567"),
+        ("    /tail", ""),
+        (" aβ界\u{2003}/tail", "aβ界"),
+    ] {
+        for (prefix, taken) in [("", true), ("z", false)] {
+            let mut vm = machine(true, false);
+            let (list, first) = parts(&mut vm, input.as_bytes());
+            let width = vm
+                .state
+                .module
+                .get_function(FunctionId(0))
+                .unwrap()
+                .register_count;
+            vm.state
+                .call_stack
+                .push_frame(FunctionId(0), width, 0, Reg(0))
+                .unwrap();
+            vm.state.registers.push_frame(width);
+            vm.state.set_reg(Reg(0), list);
+            vm.state.set_reg(Reg(1), Value::from_i64(0));
+            vm.state
+                .set_reg(Reg(2), Value::from_small_string(prefix).unwrap());
+            enter_trim(&mut vm);
+            let (cost, next) = if taken { (13, 13) } else { (14, 16) };
+            let resume = wire_pc(&vm, next);
+            let s = &mut vm.state;
+            let before = (
+                s.global_instruction_count,
+                s.pc(),
+                s.stats.instructions,
+                s.stats.allocations,
+            );
+            let traffic = (
+                s.heap.stats().total_allocs,
+                s.heap.stats().total_frees,
+                s.heap.stats().elided_allocs,
+            );
+            let generation = s.registers.get_generation(5);
+            s.config.max_instructions = cost - 1;
+            assert!(!super::Locals::execute_trim(s).unwrap());
+            assert_eq!(
+                (
+                    s.global_instruction_count,
+                    s.pc(),
+                    s.stats.instructions,
+                    s.stats.allocations
+                ),
+                before
+            );
+            assert_eq!(s.registers.get_generation(5), generation);
+            assert_eq!(s.exception_handlers.len(), 0);
+            s.config.max_instructions = cost;
+            let pending = super::prepare(s).expect("selected prefix fits");
+            assert!(
+                pending
+                    .commit(s, |_, _, _| panic!(
+                        "inline trim cannot materialize a heap owner"
+                    ))
+                    .unwrap()
+            );
+            assert_eq!((s.global_instruction_count, s.pc()), (cost, resume));
+            assert_eq!(s.stats.instructions, before.2 + cost - before.0);
+            assert_eq!(s.stats.allocations, before.3);
+            assert_eq!(s.exception_handlers.len(), 1);
+            assert_eq!(
+                (
+                    s.heap.stats().total_allocs,
+                    s.heap.stats().total_frees,
+                    s.heap.stats().elided_allocs
+                ),
+                traffic
+            );
+            let word = Value::from_small_string(expected).unwrap();
+            assert_eq!(s.get_reg(Reg(4)).to_bits(), word.to_bits());
+            assert_eq!(
+                s.get_reg(Reg(5)).to_bits(),
+                if taken { word } else { Value::unit() }.to_bits()
+            );
+            assert_eq!(
+                s.registers.get_generation(5),
+                generation + u32::from(!taken)
+            );
+            assert_eq!(s.list_elements(list).unwrap()[0].to_bits(), first.to_bits());
+        }
+    }
+}
+
+#[test]
+fn trim_inline_refuses_short_binary_and_an_outstanding_register_alias() {
+    for input in [b" a\0b /tail".as_slice(), b" \xff /tail", b" ab /tail"] {
+        let mut vm = machine(true, false);
+        let (list, _) = parts(&mut vm, input);
+        let width = vm
+            .state
+            .module
+            .get_function(FunctionId(0))
+            .unwrap()
+            .register_count;
+        vm.state
+            .call_stack
+            .push_frame(FunctionId(0), width, 0, Reg(0))
+            .unwrap();
+        vm.state.registers.push_frame(width);
+        vm.state.set_reg(Reg(0), list);
+        vm.state.set_reg(Reg(1), Value::from_i64(0));
+        vm.state
+            .set_reg(Reg(2), Value::from_small_string("ab").unwrap());
+        enter_trim(&mut vm);
+        let s = &mut vm.state;
+        if input == b" ab /tail" {
+            let loan = Value::cbgr_regref(5, s.registers.get_generation(5), false);
+            s.set_reg(Reg(10), loan);
+        }
+        let before = (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.object_count(),
+            s.get_reg(Reg(3)).to_bits(),
+        );
+        assert!(!super::Locals::execute_trim(s).unwrap());
+        assert_eq!(
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.heap.object_count(),
+                s.get_reg(Reg(3)).to_bits()
+            ),
+            before
+        );
+        assert_eq!(s.exception_handlers.len(), 0);
+    }
+}
+
+fn independent_gate(
+    verified: bool,
+    reverse: bool,
+    format: bool,
+    observe: bool,
+) -> (Interpreter, Value) {
+    let vm = fixture(verified, false, |_, code| {
+        // The gate reads two pending writes, overwriting one of its inputs.
+        // r3 still holds the original source in the physical frame.
+        code[5] = I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        };
+        code[6] = if observe {
+            I::TextExtended {
+                sub_op: TextSubOpcode::ByteLen as u8,
+                operands: vec![8, 5],
+            }
+        } else {
+            I::LoadI {
+                dst: Reg(8),
+                value: 8,
+            }
+        };
+        code[8] = I::TextExtended {
+            sub_op: TextSubOpcode::Eq as u8,
+            operands: if reverse {
+                vec![3, 9, 3]
+            } else {
+                vec![3, 3, 9]
+            },
+        };
+        code[9] = I::Not {
+            dst: Reg(6),
+            src: Reg(3),
+        };
+        code[11] = I::Mov {
+            dst: Reg(10),
+            src: Reg(6),
+        };
+        if format {
+            code[13] = I::TextExtended {
+                sub_op: TextSubOpcode::IntToText as u8,
+                operands: vec![9, 8],
+            };
+        }
+    });
+    resume_frame(vm)
+}
+
+#[test]
+fn trim_independent_gate_commits_through_drop_or_stops_before_the_real_consumer() {
+    use crate::interpreter::dispatch_table::dispatch_loop_table;
+    for reverse in [false, true] {
+        for format in [false, true] {
+            for case in 0..3 {
+                let publish = case != 0;
+                let effect = if publish { 13 } else { 16 };
+                let budget = if publish { 13 } else { 14 };
+                let run = |verified| {
+                    let (mut vm, first) = independent_gate(verified, reverse, format, true);
+                    // Warm the exact output size. A NUL byte needs a real
+                    // length-bearing descriptor and is unequal to empty.
+                    let field = vm.state.heap.alloc_text(b"\0payload").unwrap();
+                    let condition = match case {
+                        0 => Value::from_small_string("").unwrap(),
+                        1 => Value::from_small_string("λ").unwrap(),
+                        _ => Value::from_ptr(field.as_ptr()),
+                    };
+                    vm.state.set_reg(Reg(2), condition);
+                    let resume = wire_pc(&vm, effect);
+                    let handler = wire_pc(&vm, 19);
+                    let next = wire_pc(&vm, effect + 1);
+                    if verified {
+                        enter_trim(&mut vm);
+                    }
+                    let s = &mut vm.state;
+                    if verified {
+                        s.config.max_instructions = budget - 1;
+                        let before = (
+                            s.pc(),
+                            s.global_instruction_count,
+                            s.heap.stats().total_allocs,
+                        );
+                        assert!(!super::Locals::execute_trim(s).unwrap());
+                        assert_eq!(
+                            (
+                                s.pc(),
+                                s.global_instruction_count,
+                                s.heap.stats().total_allocs
+                            ),
+                            before
+                        );
+                        assert!(s.exception_handlers.is_empty());
+                        s.config.max_instructions = budget;
+                        assert!(super::Locals::execute_trim(s).unwrap());
+                        assert_eq!(s.global_instruction_count, budget);
+                        s.transient.leave(false);
+                    } else {
+                        s.config.max_instructions = budget;
+                        dispatch_loop_table(s).unwrap_err();
+                        // Restore the speculative over-limit charge only.
+                        assert_eq!(s.global_instruction_count, budget + 1);
+                        s.global_instruction_count -= 1;
+                    }
+                    assert_eq!(s.pc(), resume);
+                    assert_eq!(
+                        s.exception_handlers.peek().unwrap().handler_pc,
+                        handler as usize
+                    );
+                    assert_eq!(s.get_reg(Reg(3)).try_as_bool(), Some(!publish));
+                    assert_eq!(s.get_reg(Reg(6)).try_as_bool(), Some(publish));
+                    assert_eq!(s.get_reg(Reg(10)).try_as_bool(), Some(publish));
+                    assert!(s.last_generic_eq.is_none());
+                    assert_eq!(s.get_reg(Reg(8)).as_i64(), 8);
+                    assert!(s.get_reg(Reg(9)).is_unit());
+                    assert_eq!(s.get_reg(Reg(2)).to_bits(), condition.to_bits());
+                    assert_eq!(
+                        s.heap.stats().elided_allocs,
+                        u64::from(verified && !publish)
+                    );
+                    if publish {
+                        let owner = s.get_reg(Reg(5));
+                        assert_ne!(owner.to_bits(), first.to_bits());
+                        assert_eq!(s.get_reg(Reg(4)).to_bits(), owner.to_bits());
+                        assert_eq!(s.read_text(owner).as_deref(), Some("abcdefgh"));
+                    } else {
+                        assert!(s.get_reg(Reg(5)).is_unit());
+                    }
+                    // Run the first instruction outside the selected path once.
+                    s.config.max_instructions = budget + 1;
+                    dispatch_loop_table(s).unwrap_err();
+                    assert_eq!(s.pc(), next);
+                    if publish {
+                        let dst = s.get_reg(Reg(9));
+                        assert_ne!(dst.to_bits(), s.get_reg(Reg(5)).to_bits());
+                        assert_eq!(
+                            s.read_text(dst).as_deref(),
+                            Some(if format { "8" } else { "abcdefgh" })
+                        );
+                    }
+                    assert_eq!(s.read_text(first).as_deref(), Some("  abcdefgh  "));
+                    (
+                        s.pc(),
+                        s.global_instruction_count,
+                        s.stats.instructions,
+                        s.stats.allocations,
+                        s.registers.get_generation_epoch(5),
+                        s.registers.get_generation_epoch(9),
+                        s.exception_handlers.len(),
+                        s.heap.object_count(),
+                    )
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+}
+
+#[test]
+fn trim_independent_gate_cannot_publish_an_unread_result_or_follow_a_register_reference() {
+    for observe in [false, true] {
+        let (mut vm, _) = independent_gate(true, false, false, observe);
+        enter_trim(&mut vm);
+        let s = &mut vm.state;
+        s.config.max_instructions = 14;
+        // Allow the drop path to reserve the exact output size too.
+        let _warm = s.heap.alloc_text(b"abcdefgh").unwrap();
+        if observe {
+            // This reference names a live slot outside the pending writes.
+            let loan = Value::cbgr_regref(7, s.registers.get_generation(7), false);
+            s.set_reg(Reg(2), loan);
+        }
+        let before = (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.stats().total_allocs,
+            s.get_reg(Reg(3)).to_bits(),
+        );
+        assert!(!super::Locals::execute_trim(s).unwrap());
+        assert_eq!(
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.heap.stats().total_allocs,
+                s.get_reg(Reg(3)).to_bits()
+            ),
+            before
+        );
+        assert!(s.exception_handlers.is_empty());
+    }
+}
+
+#[test]
+fn trim_independent_gate_fault_stays_at_the_checked_text_instruction() {
+    use crate::interpreter::dispatch_table::{DISPATCH_TABLE, DispatchResult};
+    for reverse in [false, true] {
+        let run = |verified| {
+            let (mut vm, first) = independent_gate(verified, reverse, false, true);
+            let fault = wire_pc(&vm, 8);
+            let end = wire_pc(&vm, 9);
+            enter_trim(&mut vm);
+            let s = &mut vm.state;
+            // The next opcode is still Trim. An invalid later operand
+            // cannot surface its error before publishing the producer.
+            s.set_reg(Reg(2), Value::from_i64(42));
+            let before = s.heap.stats().total_allocs;
+            assert!(!super::Locals::execute_trim(s).unwrap());
+            assert_eq!(s.global_instruction_count, 3);
+            assert_eq!(s.get_reg(Reg(3)).to_bits(), first.to_bits());
+            assert!(s.exception_handlers.is_empty());
+            assert_eq!(s.heap.stats().total_allocs, before);
+            for index in 2..=8 {
+                if index != 2 {
+                    s.global_instruction_count += 1;
+                    s.record_instruction();
+                    s.set_pc(s.pc() + 1);
+                }
+                let pc = s.pc() - 1;
+                let op = s.module.bytecode[pc as usize];
+                let result = DISPATCH_TABLE[usize::from(op)](s);
+                if index == 8 {
+                    assert_eq!(pc, fault);
+                    let Err(error) = result else {
+                        panic!("invalid Text accepted")
+                    };
+                    assert_eq!(s.pc(), end);
+                    assert_eq!(s.call_stack.current().unwrap().operand_end, u32::MAX);
+                    assert_eq!(s.get_reg(Reg(3)).as_i64(), 42);
+                    assert_eq!(s.read_text(s.get_reg(Reg(5))).as_deref(), Some("abcdefgh"));
+                    assert_eq!(s.heap.stats().total_allocs, before + 1);
+                    assert_eq!(s.exception_handlers.len(), 1);
+                    return (
+                        format!("{error:?}"),
+                        s.pc(),
+                        s.global_instruction_count,
+                        s.stats.instructions,
+                    );
+                }
+                assert!(matches!(result, Ok(DispatchResult::Continue)));
+            }
+            unreachable!()
+        };
+        assert_eq!(run(true), run(false));
+    }
+}

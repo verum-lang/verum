@@ -42,6 +42,49 @@ pub(in super::super) fn handle_text_extended(
     dispatch_enveloped(state, text_extended_body)
 }
 
+/// An indexed region may cache just the operands of its last instruction.
+/// They refer to the immutable admitted image. Each visit still resolves
+/// the actual source and mode after all preceding writes and retirements.
+#[derive(Clone, Copy)]
+pub(super) struct IndexedTrim([crate::instruction::Reg; 3]);
+
+impl IndexedTrim {
+    pub(super) fn decode(bytes: &[u8], slots: u16) -> verum_common::Maybe<Self> {
+        let regs = crate::encoding::decode_text_ternary(bytes, "Text affix/trim").ok()?;
+        regs.iter().all(|r| r.0 < slots).then_some(Self(regs))
+    }
+
+    /// Called with Trim already charged and PC at the sub-op. The bounded
+    /// loan may resume beyond this envelope. Ordinary execution on a miss
+    /// retains the envelope's exact error PC and the original allocation.
+    pub(super) fn execute(
+        self,
+        state: &mut InterpreterState,
+        end: u32,
+    ) -> InterpreterResult<DispatchResult> {
+        if super::memory_collections::Locals::execute_trim(state)? {
+            return Ok(DispatchResult::Continue);
+        }
+        super::envelope::with_envelope(state, |state, sub| {
+            debug_assert_eq!(sub, crate::instruction::TextSubOpcode::Trim as u8);
+            // Match read_operand's cursor during allocation and errors.
+            state.set_pc(end);
+            self.apply(state)
+        })
+    }
+
+    fn apply(self, state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+        let [dst, text, mode] = self.0;
+        let value = super::text_storage::trim_checked(
+            state,
+            state.get_reg(text),
+            state.get_reg(mode),
+        )?;
+        state.set_reg(dst, value);
+        Ok(DispatchResult::Continue)
+    }
+}
+
 /// `TextExtended` sub-op arms. Invoked through
 /// [`dispatch_enveloped`](super::envelope::dispatch_enveloped), which owns the
 /// sub-op byte, the operand-length envelope and the pc reposition — an arm may
@@ -132,11 +175,7 @@ fn text_extended_body(
                 )?;
                 Value::from_bool(matched)
             }
-            Some(TextSubOpcode::Trim) => super::text_storage::trim_checked(
-                state,
-                state.get_reg(text),
-                state.get_reg(operand),
-            )?,
+            Some(TextSubOpcode::Trim) => return IndexedTrim([dst, text, operand]).apply(state),
             _ => unreachable!(),
         };
         state.set_reg(dst, result);

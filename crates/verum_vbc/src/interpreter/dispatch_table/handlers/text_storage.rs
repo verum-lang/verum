@@ -359,7 +359,7 @@ fn materialize_text_subslice(
 }
 
 #[inline]
-fn small_subslice(bytes: &[u8]) -> Maybe<Value> {
+pub(super) fn small_subslice(bytes: &[u8]) -> Maybe<Value> {
     if bytes.len() > 6 {
         return None;
     }

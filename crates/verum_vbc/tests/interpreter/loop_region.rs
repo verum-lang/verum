@@ -1643,3 +1643,149 @@ fn an_observable_or_incomplete_prefix_keeps_the_original_new_list() {
         assert!(elements(s).is_empty());
     }
 }
+
+fn indexed_trim_body(mode: i8) -> List<I> {
+    use crate::instruction::TextSubOpcode;
+    let mut seq = guarded_read();
+    seq.truncate(5);
+    seq[3] = I::JmpNot {
+        cond: Reg(2),
+        offset: 11,
+    };
+    seq.extend([
+        I::LoadSmallI {
+            dst: Reg(1),
+            value: mode,
+        },
+        I::TextExtended {
+            sub_op: TextSubOpcode::Trim as u8,
+            operands: vec![3, 2, 1],
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        I::TextExtended {
+            sub_op: TextSubOpcode::HasPrefix as u8,
+            operands: vec![4, 5, 6],
+        },
+        I::JmpNot {
+            cond: Reg(4),
+            offset: 3,
+        },
+        I::CloneTyped {
+            dst: Reg(6),
+            src: Reg(5),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::DropTyped {
+            src: Reg(6),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::DropTyped {
+            src: Reg(5),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::LoadUnit { dst: Reg(3) },
+        I::Ret { value: Reg(4) },
+    ]);
+    seq
+}
+
+#[test]
+fn indexed_trim_stops_at_the_owner_boundary_and_does_not_replay_the_tail() {
+    let mut vm = indexed_frame(&indexed_trim_body(0), "  original  ");
+    let state = &mut vm.state;
+    let m = state.module.clone();
+    state.set_reg(Reg(6), Value::from_small_string("ori").unwrap());
+    let first = elements(state)[0];
+    let mut pc = 0;
+    for _ in 0..6 {
+        decode_instruction(&m.bytecode, &mut pc).unwrap();
+    }
+    let site = pc;
+    for _ in 6..10 {
+        decode_instruction(&m.bytecode, &mut pc).unwrap();
+    }
+    let initial = state.heap.stats().total_allocs;
+    let (failed_at, op, result) = indexed::run(state, &m.bytecode, 0).unwrap();
+    assert_eq!((failed_at, op), (site, Opcode::TextExtended));
+    assert!(matches!(result, Ok(DispatchResult::Continue)));
+    assert_eq!(
+        (state.pc(), state.global_instruction_count),
+        (pc as u32, 10)
+    );
+    let owner = state.get_reg(Reg(3));
+    assert_ne!(owner.to_bits(), first);
+    assert_eq!(owner.to_bits(), state.get_reg(Reg(5)).to_bits());
+    assert_eq!(state.read_text(owner).as_deref(), Some("original"));
+    assert_eq!(state.heap.stats().total_allocs, initial + 1);
+    assert!(state.get_reg(Reg(4)).as_bool());
+    // Exactly one ordinary Clone may publish the escaping copy.
+    ordinary(state, 1);
+    let copy = state.get_reg(Reg(6));
+    assert_ne!(copy.to_bits(), owner.to_bits());
+    assert_eq!(state.read_text(copy).as_deref(), Some("original"));
+    assert_eq!(elements(state)[0], first);
+}
+
+#[test]
+fn indexed_trim_rejects_bad_mode_at_the_charged_envelope_once() {
+    let seq = indexed_trim_body(3);
+    let mut vm = indexed_frame(&seq, " x ");
+    let mut oracle = indexed_frame(&seq, " x ");
+    let s = &mut vm.state;
+    let m = s.module.clone();
+    let (site, op, result) = indexed::run(s, &m.bytecode, 0).unwrap();
+    assert_eq!(op, Opcode::TextExtended);
+    let reference = &mut oracle.state;
+    reference.global_instruction_count = 0;
+    ordinary(reference, 6);
+    assert_eq!(site, reference.pc() as usize);
+    reference.global_instruction_count += 1;
+    reference.set_pc(reference.pc() + 1);
+    let Err(expected) = DISPATCH_TABLE[op as usize](reference) else {
+        panic!("invalid mode")
+    };
+    let Err(actual) = result else {
+        panic!("indexed trim accepted an invalid mode")
+    };
+    assert_eq!(actual.to_string(), expected.to_string());
+    assert_eq!(s.call_stack.current().unwrap().operand_end, u32::MAX);
+    assert_eq!(s.global_instruction_count, 7);
+    compare_lists(s, reference);
+}
+
+#[test]
+fn indexed_trim_preserves_every_partial_budget_and_cancellation_boundary() {
+    use crate::interpreter::{InterpreterError, dispatch_loop_table};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let seq = indexed_trim_body(0);
+    for cancel in [false, true] {
+        for steps in 1..=14 {
+            let mut vm = indexed_frame(&seq, " a ");
+            let mut oracle = indexed_frame(&seq, " a ");
+            for (s, counted) in [(&mut vm.state, false), (&mut oracle.state, true)] {
+                s.transient.leave(false);
+                if counted {
+                    // Keep both the indexed plan and the independent Trim
+                    // loan unavailable on the wire reference machine.
+                    s.transient.admit(&s.module, 0);
+                }
+                s.set_reg(Reg(6), Value::from_small_string("a").unwrap());
+                s.global_instruction_count = POLL_MASK - steps;
+                s.config.count_instructions = counted;
+                s.config.max_instructions = POLL_MASK;
+                s.config.cancel_flag = Some(Arc::new(AtomicBool::new(cancel)));
+                let error = dispatch_loop_table(s).unwrap_err();
+                assert!(
+                    matches!(error, InterpreterError::InstructionLimitExceeded { count, limit }
+                    if count == POLL_MASK + 1 && limit == if cancel { 0 } else { POLL_MASK })
+                );
+                assert_eq!(s.call_stack.current().unwrap().operand_end, u32::MAX);
+                assert_eq!(s.transient.numeric_loops.indexed.sites.is_empty(), counted);
+            }
+            compare_lists(&vm.state, &oracle.state);
+        }
+    }
+}

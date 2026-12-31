@@ -11,7 +11,7 @@ use crate::{
                 byte_ops::{BorrowedBytes, TextReads},
                 cbgr, exceptions, scalar_run,
                 envelope::with_envelope,
-                text_storage::{materialize_trim, trim_bounds},
+                text_storage::{materialize_trim, small_subslice, trim_bounds},
             },
             live_jit_poll_window, may_publish,
         },
@@ -51,6 +51,9 @@ impl Groups {
 }
 
 enum Finish {
+    // Already the complete result of the ordinary Text codec. No heap
+    // receipt, allocation charge or synthetic address belongs to it.
+    Inline(Value),
     Retire(usize),
     Materialize { source: Reg, bounds: std::ops::Range<usize> },
 }
@@ -104,6 +107,7 @@ impl Commit {
         ) -> InterpreterResult<Value>,
     ) -> InterpreterResult<bool> {
         let word = match self.finish {
+            Finish::Inline(word) => word,
             Finish::Retire(len) => {
                 let Some(retired) = state.heap.transient_text(len, |addr| {
                     !state.cbgr_mutable_ptrs.contains(&addr)
@@ -221,7 +225,9 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
     }
     if state.config.count_instructions {
         state.stats.instructions.checked_add(output.extra)?;
-        state.stats.allocations.checked_add(1)?;
+        if !matches!(output.finish, Finish::Inline(_)) {
+            state.stats.allocations.checked_add(1)?;
+        }
     }
     // A real allocation can delay the first simulated operation. Never
     // carry a timed or cancellable poll past it, or advance the heap epoch.
@@ -236,16 +242,20 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
 
 fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
     let source = state.get_reg(p.text);
-    if !source.is_regular_ptr() {
+    if !source.is_regular_ptr() && !source.is_small_string() {
         return None;
     }
     let mut reads = TextReads::new(state);
     let loan = reads.read(source)?;
     let bounds = trim_bounds(loan.bytes(), state.get_reg(p.mode)).ok()?;
     let bytes = loan.bytes().get(bounds.clone())?;
-    if bytes.len() <= 6 {
-        return None;
-    }
+    let finish = if bytes.len() <= 6 {
+        // A short malformed or NUL-containing result still needs a real
+        // length-bearing allocation. Leave it on the original wire path.
+        Finish::Inline(small_subslice(bytes)?)
+    } else {
+        Finish::Retire(bytes.len())
+    };
     let mut out = Commit {
         words: [Value::unit(); WIDTH],
         dirty: bit(p.dst),
@@ -254,7 +264,7 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
         handler: None,
         last_eq: state.last_generic_eq,
         extra: 0,
-        finish: Finish::Retire(bytes.len()),
+        finish,
         resume: 0,
     };
     let mut at = 0;
@@ -282,7 +292,9 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                 // This consumer executes once, at the normal dispatch boundary.
                 out.extra -= 1;
                 out.resume = u32::from(pc);
-                out.finish = Finish::Materialize { source: p.text, bounds };
+                if !matches!(out.finish, Finish::Inline(_)) {
+                    out.finish = Finish::Materialize { source: p.text, bounds };
+                }
                 return Some(out);
             }
             Op::Move(dst, src) if alias(src) => {
@@ -348,6 +360,28 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
                 }
                 tested = true;
                 (dst, Value::from_i64(i64::try_from(bytes.len()).ok()?))
+            }
+            Op::TextTest(dst, left, right, TextSubOpcode::Eq)
+                if !alias(left) && !alias(right) =>
+            {
+                // Resolve both operands before writing dst, including earlier
+                // local assignments. A register reference would observe the
+                // pre-commit frame, so admit only direct immutable Text.
+                let (a, b) = (read(left)?, read(right)?);
+                let equal = if a.is_small_string() && b.is_small_string() {
+                    a.to_bits() == b.to_bits()
+                } else {
+                    let direct = |v: Value| v.is_small_string() || v.is_regular_ptr();
+                    if !direct(a) || !direct(b) {
+                        return None;
+                    }
+                    let lhs = reads.read(a)?;
+                    let rhs = reads.read(b)?;
+                    lhs.bytes() == rhs.bytes()
+                };
+                // This instruction neither consumes the Trim result nor
+                // produces a generic comparison diagnostic.
+                (dst, Value::from_bool(equal))
             }
             Op::TextTest(dst, left, right, test) => {
                 // Only checked byte equality is symmetric. Never substitute
