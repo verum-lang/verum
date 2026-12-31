@@ -316,3 +316,67 @@ fn indexed_step_erased_text_requires_two_declared_and_live_borrows() {
         }
     }
 }
+
+#[test]
+fn indexed_step_text_borrows_cross_the_reserved_generation_once() {
+    // Tier 1 and 2 use this encoded generation for unchecked references.
+    // Ordinary RefLocal and Ref must never issue it while stepping over it.
+    const RESERVED: u32 = 0x7ffe;
+    let variant_bytes = verum_common::layout::OBJECT_HEADER_SIZE as usize + 8 + size_of::<Value>();
+    for (slot, entry, alias, checked) in [
+        (0, RESERVED - 1, false, true),
+        (0, RESERVED, false, true),
+        (1, RESERVED, false, true),
+        (0, RESERVED, true, true),
+        (1, RESERVED, false, false),
+    ] {
+        let m = program(|id| {
+            let mut body = repeated_call(id, alias);
+            // Take only the second path. Exactly one real sum is projected,
+            // then the Text pair is checked and the outer frame returns.
+            body[0] = I::LoadFalse { dst: Reg(9) };
+            body
+        });
+        let image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
+        let mut config = InterpreterConfig::default();
+        config.cbgr_enabled = checked;
+        let mut vm = image.instantiate(config).unwrap();
+        let registers = &mut vm.state.registers;
+        assert_eq!(registers.push_frame(2), 0);
+        // pop_frame and the next host entry advance the slot once each.
+        // Start below the boundary so the test allows skipping the marker.
+        for _ in registers.get_generation(slot)..entry - 2 {
+            registers.bump_generation(slot);
+        }
+        assert_eq!(registers.get_generation(slot), entry - 2);
+        registers.pop_frame(0);
+
+        for item in [23, 42] {
+            let before = vm.state.heap.stats().clone();
+            let objects = vm.state.heap.object_count();
+            let bytes = vm.state.heap.allocated();
+            let result = vm
+                .execute_function_with_args(
+                    FunctionId(0),
+                    &[
+                        Value::from_small_string("x").unwrap(),
+                        Value::from_small_string("y").unwrap(),
+                        Value::from_i64(item),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(result.try_as_i64(), Some(item));
+            let after = vm.state.heap.stats();
+            assert_eq!(after.total_allocs - before.total_allocs, 1);
+            assert_eq!(after.elided_allocs, before.elided_allocs);
+            let retained = usize::from(alias || !checked);
+            assert_eq!(
+                vm.state.heap.allocated(),
+                bytes + retained * variant_bytes,
+                "slot={slot} entry={entry} alias={alias} checked={checked} item={item}"
+            );
+            assert_eq!(vm.state.heap.object_count(), objects + retained);
+            assert_eq!(after.total_frees - before.total_frees, 1 - retained as u64);
+        }
+    }
+}

@@ -18,11 +18,12 @@ fn high_generation_disjoint_operands_do_not_relax_owner_identity() {
         assert!(regs.can_repeat_frame(0, 5, 1 << 15));
         regs.retire_repeated_frame(0, 5, 1 << 15, None);
     }
-    // The last slot will encode the no-check sentinel after frame entry.
-    assert!(regs.try_retire_scalar_frames(0, &[0, 0, 0, 0, (GEN_NO_CHECK - 2) as u16]));
+    // One residue was skipped in the low window. Land one step
+    // before the second marker and cross it on actual frame entry.
+    assert!(regs.try_retire_scalar_frames(0, &[0, 0, 0, 0, (GEN_NO_CHECK - 3) as u16]));
     assert_eq!(regs.push_frame(5), 0);
-    assert_eq!(regs.get_generation(2), (1 << 22) + 2);
-    assert_eq!(regs.get_generation(4), (1 << 22) + GEN_NO_CHECK);
+    assert_eq!(regs.get_generation(2), (1 << 22) + 3);
+    assert_eq!(regs.get_generation(4), (1 << 22) + GEN_NO_CHECK + 1);
     state.call_stack.push_frame(caller, 5, 0, root).unwrap();
     state
         .call_stack
@@ -68,7 +69,7 @@ fn high_generation_disjoint_operands_do_not_relax_owner_identity() {
     let args = RegRange::new(Reg(0), 0);
     for mutable in [false, true] {
         let current = Value::cbgr_regref(2, generation, mutable);
-        assert_eq!(current.cbgr_regref_generation(), 2);
+        assert_eq!(current.cbgr_regref_generation(), 3);
         assert!(entry.disjoint(&state, current));
         for protected in [0, 1] {
             assert!(!entry.disjoint(&state, Value::cbgr_regref(protected, generation, mutable)));
@@ -89,17 +90,21 @@ fn high_generation_disjoint_operands_do_not_relax_owner_identity() {
 }
 
 #[test]
-fn operand_marker_can_match_its_exact_live_generation_but_is_never_a_wildcard() {
+fn checked_operand_skips_the_reserved_marker_and_rejects_stale_carriers() {
     use super::super::super::current_operand;
     let mut state = InterpreterState::new(VbcModule::new("operand".into()).into());
     let regs = &mut state.registers;
     regs.prepare_entry();
     assert!(regs.try_retire_scalar_frames(0, &[(GEN_NO_CHECK - 2) as u16, 0]));
     assert_eq!(regs.push_frame(2), 0);
-    assert_eq!(regs.get_generation(0), GEN_NO_CHECK);
+    assert_eq!(regs.get_generation(0), GEN_NO_CHECK + 1);
     for mutable in [false, true] {
         let operand = Value::cbgr_regref(0, GEN_NO_CHECK, mutable);
-        assert!(current_operand(&state, operand));
+        assert!(!current_operand(&state, operand));
+        assert!(current_operand(
+            &state,
+            Value::cbgr_regref(0, GEN_NO_CHECK + 1, mutable)
+        ));
         assert!(!current_operand(
             &state,
             Value::cbgr_regref(1, GEN_NO_CHECK, mutable)
@@ -112,7 +117,7 @@ fn operand_marker_can_match_its_exact_live_generation_but_is_never_a_wildcard() 
     state.registers.bump_generation(0);
     assert!(!current_operand(
         &state,
-        Value::cbgr_regref(0, GEN_NO_CHECK, false)
+        Value::cbgr_regref(0, GEN_NO_CHECK + 1, false)
     ));
 }
 

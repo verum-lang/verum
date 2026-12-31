@@ -5,6 +5,7 @@ use super::{
     Allocation, ArrayAccess, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value,
     eligible, live_array, live_array_storage, slot_generation,
 };
+use crate::interpreter::registers::after_typed_drop;
 use crate::{
     TypeId, TypeRef,
     instruction::RegRange,
@@ -432,7 +433,7 @@ impl Ticket {
             // generation advance proves that the observed drop retired it.
             || state.registers.get(self.base, self.binding).to_bits() == self.value.to_bits()
             || slot_generation(state, self.base, self.binding)?
-                != (self.generation.0.checked_add(1)?, self.generation.1)
+                != after_typed_drop(self.generation, true)?
         {
             return None;
         }

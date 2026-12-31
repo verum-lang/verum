@@ -23,11 +23,8 @@ mod transfer;
 mod trim;
 mod value_handoff;
 
-// An unrelated operand can carry the current generation exactly, including
-// when that number happens to equal the no-check marker. After truncation,
-// require a checked encoding. Never treat the marker as a wildcard. This
-// answers only which live slot a disjoint operand reads. Owners still need
-// their full physical generation, epoch and allocation identity.
+// A checked carrier can identify an unrelated live operand. Owners
+// still need their full physical generation, epoch and allocation identity.
 #[inline]
 fn current_operand(state: &InterpreterState, value: Value) -> bool {
     let slot = value.cbgr_regref_abs();
@@ -39,7 +36,7 @@ fn current_operand(state: &InterpreterState, value: Value) -> bool {
     }
     let current = state.registers.get_generation(slot);
     let encoded = value.cbgr_regref_generation();
-    encoded == current || checked_operand_generation(encoded, current)
+    checked_operand_generation(encoded, current)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

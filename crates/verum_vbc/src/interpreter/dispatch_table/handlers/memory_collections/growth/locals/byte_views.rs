@@ -8,6 +8,7 @@ use super::{
     Allocation, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
     Value, eligible, slot_generation,
 };
+use crate::interpreter::registers::after_typed_drop;
 use crate::{
     TypeId,
     interpreter::{heap, transient::ViewPlan},
@@ -581,7 +582,7 @@ impl Views {
             let value = state.get_reg(reg);
             if frame.receiver_may_be_borrowed(reg)
                 || slot_generation(state, base, reg)?
-                    != (generation.checked_add(u32::from(dropped))?, epoch)
+                    != after_typed_drop((generation, epoch), dropped)?
                 || if dropped {
                     !value.is_unit()
                 } else {

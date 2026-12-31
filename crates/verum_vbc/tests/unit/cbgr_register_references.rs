@@ -101,3 +101,104 @@ fn checked_operands_follow_the_register_window_and_refuse_unchecked_sentinels() 
         assert!(!checked_operand_generation(encoded, current));
     }
 }
+
+#[test]
+fn ref_and_ref_mut_never_issue_unchecked_carriers_on_real_reuse() {
+    use crate::{
+        bytecode::encode_instruction,
+        instruction::{Instruction, Reg},
+        interpreter::{
+            dispatch_table::{DISPATCH_TABLE, DispatchResult},
+            registers::{GEN_MAX, TaskRegisters},
+        },
+        module::{FunctionDescriptor, FunctionId, VbcModule},
+    };
+
+    let mut module = VbcModule::new("registers".into());
+    let mut body = FunctionDescriptor::new(module.intern_string("refs"));
+    let id = FunctionId(0);
+    body.id = id;
+    body.register_count = 3;
+    body.has_source_body = true;
+    body.bytecode_offset = 0;
+    for inst in [
+        Instruction::Ref {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        Instruction::RefMut {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+        Instruction::RetV,
+    ] {
+        encode_instruction(&inst, &mut module.bytecode);
+    }
+    body.bytecode_length = module.bytecode.len() as u32;
+    module.add_function(body);
+    module.header.function_table_count = 1;
+    let mut state = InterpreterState::new(module.into());
+    assert!(state.config.cbgr_enabled);
+    let mut parked = TaskRegisters::default();
+    let window = 1 << CBGR_REGREF_GEN_BITS;
+    let marker = CBGR_NO_CHECK_GENERATION;
+    for paged in [false, true] {
+        if paged {
+            state.registers.push_frame(3);
+            state.registers.switch_task(&mut parked);
+        }
+        for (boundary, expected) in [
+            (marker, marker + 1),
+            (window, window),
+            (window + marker, window + marker + 1),
+            (
+                (GEN_MAX & !(window - 1)) | marker,
+                (GEN_MAX & !(window - 1)) | (marker + 1),
+            ),
+        ] {
+            // The slot is live in a first frame, retired and then reused
+            // on the generation that used to issue the unchecked marker.
+            let file = &mut state.registers;
+            file.push_frame(3);
+            let slot = file.physical_slot(0);
+            assert_eq!(slot != 0, paged);
+            file.pop_frame(0);
+            file.seed_observer_generation(slot.try_into().unwrap(), boundary - 3);
+            file.push_frame(3);
+            file.pop_frame(0);
+            file.push_frame(3);
+            assert_eq!(file.physical_slot(0), slot);
+            state.call_stack.push_frame(id, 3, 0, Reg(0)).unwrap();
+            state.set_reg(Reg(0), Value::from_i64(41));
+            for dst in [1, 2] {
+                let pc = state.pc();
+                let op = state.module.bytecode[pc as usize];
+                state.set_pc(pc + 1);
+                assert!(matches!(
+                    DISPATCH_TABLE[op as usize](&mut state).unwrap(),
+                    DispatchResult::Continue
+                ));
+                let value = state.get_reg(Reg(dst));
+                assert_eq!(value.cbgr_regref_is_mut(), dst == 2);
+                assert_eq!(decode_cbgr_ref(value), (slot, expected & (window - 1)));
+                let tag = value.cbgr_regref_generation();
+                assert!(checked_operand_generation(tag, expected));
+                assert!(validate_cbgr_generation(&state, slot, tag).is_ok());
+            }
+            assert_eq!(state.registers.get_generation_epoch(slot), (expected, 0));
+            // A direct explicit no-check request still obeys the tier contract.
+            assert!(!checked_operand_generation(marker, expected));
+            assert!(validate_cbgr_generation(&state, slot, marker).is_ok());
+            state.registers.bump_generation(slot);
+            for dst in [1, 2] {
+                let tag = state.get_reg(Reg(dst)).cbgr_regref_generation();
+                assert!(matches!(
+                    validate_cbgr_generation(&state, slot, tag),
+                    Err(InterpreterError::CbgrPanic { .. })
+                ));
+            }
+            state.call_stack.pop_frame().unwrap();
+            state.registers.pop_frame(0);
+        }
+    }
+}

@@ -323,7 +323,7 @@ const CBGR_REGREF_MUT_BIT: u64 = 1u64 << 46;
 /// Width of the absolute-register-index field (bits 0-23).
 const CBGR_REGREF_ABS_BITS: u32 = 24;
 /// Width of the captured-generation field (bits 24-45).
-const CBGR_REGREF_GEN_BITS: u32 = 22;
+pub(crate) const CBGR_REGREF_GEN_BITS: u32 = 22;
 /// Mask isolating the absolute register index (bits 0-23).
 const CBGR_REGREF_ABS_MASK: u64 = (1u64 << CBGR_REGREF_ABS_BITS) - 1;
 /// Pre-shift mask for the 22-bit generation field.

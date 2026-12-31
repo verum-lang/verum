@@ -51,6 +51,68 @@ pub const GEN_INITIAL: u32 = 1;
 /// Uses 0x7FFE to stay within NaN-boxing range while being distinct from valid generations.
 pub const GEN_NO_CHECK: u32 = 0x7FFE;
 
+// The packed carrier reserves one residue in each 22-bit window. Keep
+// the full slot generation monotonic within its epoch, including the high
+// bits. A batch must skip the marker even if it ends *past* the marker.
+const REGREF_MASK: u32 = (1 << crate::value::CBGR_REGREF_GEN_BITS) - 1;
+// LoopFrames has the largest schedule: callee, transfer, productive
+// pushes/pops and drops, then the exit push/pop and drop.
+const MAX_BATCH: u32 = 4 * u16::MAX as u32 + 5;
+// Such a batch crosses at most one marker. A marker cannot occur close
+// enough to GEN_MAX to affect *any* same-epoch headroom check.
+const _: () = assert!(MAX_BATCH < (GEN_MAX & REGREF_MASK) - GEN_NO_CHECK);
+
+#[inline(always)]
+fn advance_generation(current: u32, steps: u32) -> u32 {
+    debug_assert!(steps <= MAX_BATCH);
+    // A one-step frame update may temporarily reach GEN_MAX + 1.
+    let end = current + steps;
+    let distance = end.wrapping_sub(GEN_NO_CHECK) & REGREF_MASK;
+    end + u32::from(distance < steps)
+}
+
+/// Same-epoch prediction for a release receipt. Rollover needs a new
+/// proof, even if the slot still contains the expected bits.
+#[inline]
+pub(super) fn after_typed_drop(
+    (generation, epoch): (u32, u16),
+    dropped: bool,
+) -> Maybe<(u32, u16)> {
+    let steps = u32::from(dropped);
+    (generation <= GEN_MAX - steps).then(|| (advance_generation(generation, steps), epoch))
+}
+
+// A frame may retire several slots at GEN_MAX. Keep the common loop
+// independent of epoch storage. Finish the rare rollover before publishing.
+#[inline(always)]
+fn step_generation(generation: &mut u32) -> bool {
+    *generation = advance_generation(*generation, 1);
+    *generation > GEN_MAX
+}
+
+#[inline]
+fn step_slots(generations: &mut [u32], epochs: &mut [u16], global: &mut u64) {
+    let mut rolled = false;
+    for generation in &mut *generations {
+        rolled |= step_generation(generation);
+    }
+    if rolled {
+        finish_rollover(generations, epochs, global);
+    }
+}
+
+#[cold]
+fn finish_rollover(generations: &mut [u32], epochs: &mut [u16], global: &mut u64) {
+    debug_assert_eq!(generations.len(), epochs.len());
+    for (generation, epoch) in generations.iter_mut().zip(epochs) {
+        if *generation > GEN_MAX {
+            *generation = GEN_INITIAL;
+            *epoch = epoch.wrapping_add(1);
+            *global = global.wrapping_add(1);
+        }
+    }
+}
+
 /// Register file - storage for all registers across frames.
 ///
 /// Each task addresses a frame by its logical `base + reg.0`. A single
@@ -208,9 +270,11 @@ impl RegisterFile {
         if let Some(pages) = &self.pages {
             for range in pages.ranges(self.top, new_top) {
                 self.registers[range.clone()].fill(Value::unit());
-                for generation in &mut self.slot_generations[range] {
-                    *generation = generation.wrapping_add(1);
-                }
+                step_slots(
+                    &mut self.slot_generations[range.clone()],
+                    &mut self.slot_epochs[range],
+                    &mut self.global_epoch,
+                );
             }
         } else {
             self.initialize_flat_frame(new_top, 0);
@@ -223,9 +287,11 @@ impl RegisterFile {
     #[inline]
     fn initialize_flat_frame(&mut self, new_top: usize, supplied: usize) {
         self.registers[self.top + supplied..new_top].fill(Value::unit());
-        for generation in &mut self.slot_generations[self.top..new_top] {
-            *generation = generation.wrapping_add(1);
-        }
+        step_slots(
+            &mut self.slot_generations[self.top..new_top],
+            &mut self.slot_epochs[self.top..new_top],
+            &mut self.global_epoch,
+        );
     }
 
     #[inline]
@@ -260,7 +326,7 @@ impl RegisterFile {
         if *generation > GEN_MAX - u32::from(drops) {
             return false;
         }
-        *generation += u32::from(drops);
+        *generation = advance_generation(*generation, u32::from(drops));
         self.registers[idx] = Value::unit();
         true
     }
@@ -286,7 +352,7 @@ impl RegisterFile {
             return false;
         }
         for (generation, &delta) in generations.iter_mut().zip(increments) {
-            *generation += u32::from(delta);
+            *generation = advance_generation(*generation, u32::from(delta));
         }
         true
     }
@@ -328,7 +394,7 @@ impl RegisterFile {
         debug_assert!(self.can_retire_loop(self.top as u32, frames, calls));
         let slots = &mut self.slot_generations[self.top..];
         for (generation, delta) in slots.iter_mut().zip(frames.increments(calls)) {
-            *generation += delta;
+            *generation = advance_generation(*generation, delta);
         }
         // Only the producer publishes a final frame. A wider virtual callee
         // invalidates old references but never writes physical values.
@@ -345,10 +411,11 @@ impl RegisterFile {
         let end = self.top + usize::from(width);
         let slots = &mut self.slot_generations[self.top..end];
         for g in slots.iter_mut() {
-            *g += 2 * u32::from(turns);
+            *g = advance_generation(*g, 2 * u32::from(turns));
         }
         if let Some(r) = drop {
-            slots[usize::from(r.0)] += u32::from(turns);
+            let slot = &mut slots[usize::from(r.0)];
+            *slot = advance_generation(*slot, u32::from(turns));
         }
         self.registers[self.top..end].fill(Value::unit());
     }
@@ -396,13 +463,18 @@ impl RegisterFile {
         if usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
             let frame = &mut fresh[prefix..usize::from(count)];
             let generations = &mut self.slot_generations[self.top..new_top];
-            if receiver.is_some() {
-                generations[0] = generations[0].wrapping_add(1);
-            }
+            let mut rolled = receiver.is_some() && step_generation(&mut generations[0]);
             let mut values = live[start..start + arguments].iter().copied();
             for (slot, generation) in frame.iter_mut().zip(&mut generations[prefix..]) {
                 *slot = values.next().unwrap_or_else(Value::unit);
-                *generation = generation.wrapping_add(1);
+                rolled |= step_generation(generation);
+            }
+            if rolled {
+                finish_rollover(
+                    generations,
+                    &mut self.slot_epochs[self.top..new_top],
+                    &mut self.global_epoch,
+                );
             }
         } else {
             if arguments != 0 {
@@ -495,9 +567,11 @@ impl RegisterFile {
     #[inline]
     fn retire_frame_slots(&mut self, base: u32, end: usize, retained_top: usize) {
         if self.flat_slots() {
-            for generation in &mut self.slot_generations[base as usize..end] {
-                *generation = generation.wrapping_add(1);
-            }
+            step_slots(
+                &mut self.slot_generations[base as usize..end],
+                &mut self.slot_epochs[base as usize..end],
+                &mut self.global_epoch,
+            );
         } else {
             self.retire_mapped_slots(base, end, retained_top);
         }
@@ -517,9 +591,11 @@ impl RegisterFile {
                         !drop_it
                     });
                 }
-                for generation in &mut self.slot_generations[range] {
-                    *generation = generation.wrapping_add(1);
-                }
+                step_slots(
+                    &mut self.slot_generations[range.clone()],
+                    &mut self.slot_epochs[range],
+                    &mut self.global_epoch,
+                );
             }
             // Tail replacement can retain a prefix of the retired frame,
             // or already have reserved pages beyond it for additional locals.
@@ -540,9 +616,11 @@ impl RegisterFile {
                     !drop_it
                 });
             }
-            for generation in &mut self.slot_generations[base as usize..end] {
-                *generation = generation.wrapping_add(1);
-            }
+            step_slots(
+                &mut self.slot_generations[base as usize..end],
+                &mut self.slot_epochs[base as usize..end],
+                &mut self.global_epoch,
+            );
             for addr in retired {
                 self.retire_scalar_address(addr);
             }
@@ -878,15 +956,11 @@ impl RegisterFile {
             abs_index
         );
 
-        let current_gen = self.slot_generations[idx];
-        if current_gen >= GEN_MAX {
-            // Generation overflow: increment epoch instead of wrapping generation
-            self.slot_epochs[idx] = self.slot_epochs[idx].wrapping_add(1);
-            self.slot_generations[idx] = GEN_INITIAL;
-            self.global_epoch = self.global_epoch.wrapping_add(1);
-        } else {
-            self.slot_generations[idx] = current_gen + 1;
-        }
+        step_slots(
+            &mut self.slot_generations[idx..=idx],
+            &mut self.slot_epochs[idx..=idx],
+            &mut self.global_epoch,
+        );
     }
 
     /// Gets the CBGR epoch for a register slot by absolute index.

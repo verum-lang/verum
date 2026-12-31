@@ -1154,10 +1154,20 @@ fn observer_entry_accounts_for_shared_hidden_slots_and_live_parent_drop() {
             let state = &vm.state;
             assert_eq!(state.global_instruction_count, 24 + u64::from(retire));
             assert_eq!(state.heap.stats().elided_allocs - before, u64::from(!miss));
+            // The caller slot advances on push, DropTyped and pop. With
+            // two generations left it rolls on pop, with one on DropTyped.
+            // The producer slot is reused by both calls (three push/pop pairs).
+            let expected = if retire {
+                (crate::interpreter::registers::GEN_INITIAL + u32::from(miss), 1)
+            } else {
+                (GEN_MAX - 1 + u32::from(miss), 0)
+            };
             assert_eq!(
-                state.registers.global_epoch(),
-                epoch + u64::from(miss && retire)
+                state.registers.inactive_generation_epochs::<1>(usize::from(slot)),
+                [expected],
+                "slot={slot}, miss={miss}"
             );
+            assert_eq!(state.registers.global_epoch(), epoch + u64::from(retire));
         }
     }
 }

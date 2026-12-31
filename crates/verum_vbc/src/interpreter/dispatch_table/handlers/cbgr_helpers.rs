@@ -29,7 +29,7 @@ use crate::value::{Capabilities, Value};
 
 /// Sentinel generation value that disables generation checks on deref.
 /// Fits in the tagged encoding's 22-bit generation field.
-pub(super) const CBGR_NO_CHECK_GENERATION: u32 = 0x7FFE;
+pub(super) const CBGR_NO_CHECK_GENERATION: u32 = crate::interpreter::registers::GEN_NO_CHECK;
 
 /// Default epoch window size for FatRef validation.
 /// Half of 16-bit range allows ~32K epoch advances before invalidation.
@@ -39,7 +39,7 @@ pub(super) const EPOCH_WINDOW_SIZE: u16 = 0x7FFF;
 /// The slot generation is a full 32-bit counter (`registers::GEN_MAX`); the ref
 /// carries its low 22 bits and [`validate_cbgr_generation`] compares modulo
 /// 2^22 (the ThinRef 16-bit epoch-window precedent).
-const CBGR_REGREF_GEN_BITS: u32 = 22;
+const CBGR_REGREF_GEN_BITS: u32 = crate::value::CBGR_REGREF_GEN_BITS;
 /// Mask for the low `CBGR_REGREF_GEN_BITS` of a generation counter.
 const CBGR_REGREF_GEN_MASK: u32 = (1u32 << CBGR_REGREF_GEN_BITS) - 1;
 
@@ -1048,13 +1048,9 @@ pub(in crate::interpreter) fn checked_operand_generation(encoded: u32, current: 
     encoded != CBGR_NO_CHECK_GENERATION && regref_generation_matches(encoded, current)
 }
 
-/// Validates CBGR generation and epoch for a register-based reference.
-///
-/// Returns `Ok(())` if the reference is valid, or `Err(Panic)` if
-/// use-after-free is detected (generation or epoch mismatch).
-///
-/// The epoch check prevents the ABA problem where generation wraps around
-/// to a previously-used value after 2^32 allocations.
+/// Validate a packed register reference in its 22-bit generation window.
+/// The wire format has no epoch. A full ownership receipt separately
+/// checks both the slot generation and its epoch.
 #[inline(always)]
 pub(in crate::interpreter::dispatch_table) fn validate_cbgr_generation(
     state: &super::super::super::state::InterpreterState,
@@ -1080,10 +1076,8 @@ pub(in crate::interpreter::dispatch_table) fn validate_cbgr_generation(
         let current_gen = state.registers.get_generation(abs_index);
         // Modulo-2^22 comparison via the SOLE authority (see
         // `regref_generation_matches`): the tagged register-ref carries only 22
-        // generation bits. Short-lived refs — the overwhelming majority —
-        // capture and deref within one unchanged generation, so this is exact in
-        // practice; divergence would need a slot bumped an exact multiple of
-        // 2^22 times between borrow and use.
+        // generation bits. The counter skips the unchecked residue, so
+        // adjacent windows contain 2^22 - 1 distinct checked tags each.
         if !regref_generation_matches(ref_generation, current_gen) {
             return Err(InterpreterError::CbgrPanic {
                 failure: crate::interpreter::CbgrFailure {

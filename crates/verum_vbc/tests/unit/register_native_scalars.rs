@@ -701,3 +701,191 @@ fn tail_call_moves_tape_origins_before_unmapping_the_source_page() {
     assert!(!state.grad_reg_nodes.contains_key(&(dst + 1)));
     assert!(!state.grad_reg_nodes.contains_key(&src));
 }
+
+fn check_frame_epoch_accounting(file: &mut RegisterFile, mapped: bool) {
+    use super::{GEN_INITIAL, GEN_MAX};
+
+    // Discover physical slots through an ordinary allocation. Only the
+    // existing test fixture seeds counters, before entering the parent.
+    assert_eq!(file.push_frame(4), 0);
+    let slots = [1, 2, 3].map(|r| file.physical_slot(r));
+    assert_eq!(slots[0] != 1, mapped);
+    file.pop_frame(0);
+    for (slot, spare) in slots.into_iter().zip([0, 1, 3]) {
+        file.seed_observer_generation(u16::try_from(slot).unwrap(), GEN_MAX - spare);
+    }
+
+    assert_eq!(file.push_frame(1), 0);
+    let parent = file.physical_slot(0);
+    let previous = file.get_generation_epoch(parent);
+    let epoch = file.global_epoch();
+    let child = file.push_frame(3);
+    assert_eq!(child, 1);
+    assert_eq!([1, 2, 3].map(|r| file.physical_slot(r)), slots);
+    // First slot rolls on entry. Reaching GEN_MAX in the second slot
+    // is still legal and must not consume its epoch until retirement.
+    assert_eq!(
+        slots.map(|i| file.get_generation_epoch(i)),
+        [(GEN_INITIAL, 1), (GEN_MAX, 0), (GEN_MAX - 2, 0)]
+    );
+    assert_eq!(file.global_epoch(), epoch + 1);
+    file.pop_frame(child);
+    assert_eq!(file.global_epoch(), epoch + 2);
+    assert_eq!(file.get_generation_epoch(parent), previous);
+
+    // Read live counters only. Re-entering the same window charges one
+    // more increment, bringing the third slot exactly to GEN_MAX.
+    assert_eq!(file.push_frame(3), child);
+    assert_eq!([1, 2, 3].map(|r| file.physical_slot(r)), slots);
+    assert_eq!(
+        slots.map(|i| file.get_generation_epoch(i)),
+        [(GEN_INITIAL + 2, 1), (GEN_INITIAL + 1, 1), (GEN_MAX, 0)]
+    );
+    assert_eq!(file.global_epoch(), epoch + 2);
+    file.pop_frame(child);
+    assert_eq!(file.global_epoch(), epoch + 3);
+    assert_eq!(file.get_generation_epoch(parent), previous);
+    file.pop_frame(0);
+}
+
+#[test]
+fn flat_frame_entry_and_retirement_account_for_generation_rollover() {
+    check_frame_epoch_accounting(&mut RegisterFile::new(), false);
+}
+
+#[test]
+fn mapped_frame_entry_and_retirement_account_for_generation_rollover() {
+    let mut file = RegisterFile::new();
+    let mut parked = TaskRegisters::default();
+    file.push_frame(4);
+    let previous = [0, 1, 2, 3].map(|i| file.get_generation_epoch(i));
+    file.switch_task(&mut parked);
+    check_frame_epoch_accounting(&mut file, true);
+    file.switch_task(&mut parked);
+    assert_eq!(file.top(), 4);
+    assert_eq!([0, 1, 2, 3].map(|i| file.get_generation_epoch(i)), previous);
+}
+
+#[test]
+fn fused_calls_and_tail_replacements_account_for_markers_and_rollovers() {
+    use super::{GEN_MAX, GEN_NO_CHECK};
+    if !untraced() {
+        return;
+    }
+    let marker = (1 << 22) | GEN_NO_CHECK;
+    for width in [5, 12] {
+        let mut file = RegisterFile::with_capacity(16);
+        for (slot, gen_id) in [marker - 1, GEN_MAX, GEN_MAX, marker - 2, GEN_MAX - 1]
+            .into_iter()
+            .enumerate()
+        {
+            file.seed_observer_generation(1 + slot as u16, gen_id);
+        }
+        file.push_frame(1);
+        file.set(0, Reg(0), Value::from_i64(42));
+        let args = RegRange::new(Reg(0), 1);
+        assert!(file.try_push_call(0, 1, width, args, Some(Value::from_bool(true))));
+        assert_eq!(file.get(1, Reg(1)).as_i64(), 42);
+        let state = |f: &RegisterFile| [1, 2, 3, 4, 5].map(|r| f.get_generation_epoch(r));
+        assert_eq!(
+            state(&file),
+            [
+                (marker + 1, 0),
+                (1, 1),
+                (1, 1),
+                (marker - 1, 0),
+                (GEN_MAX, 0)
+            ]
+        );
+        assert_eq!(file.global_epoch(), 2);
+        file.replace_tail_frame(1, width, 5, RegRange::new(Reg(1), 1));
+        assert_eq!(file.get(1, Reg(0)).as_i64(), 42);
+        assert_eq!(
+            state(&file),
+            [(marker + 2, 0), (2, 1), (2, 1), (marker + 1, 0), (1, 1)]
+        );
+        assert_eq!(file.global_epoch(), 3);
+    }
+}
+
+#[test]
+fn batch_and_scalar_slots_skip_the_same_markers_and_refuse_epoch_crossings() {
+    use super::{GEN_MAX, GEN_NO_CHECK, LoopFrames, after_typed_drop};
+    if !untraced() {
+        return;
+    }
+    for marker in [GEN_NO_CHECK, (1 << 22) | GEN_NO_CHECK] {
+        let mut file = RegisterFile::new();
+        file.prepare_entry();
+        for (slot, gen_id) in [marker - 4, marker - 7, marker - 6, GEN_MAX - 2]
+            .into_iter()
+            .enumerate()
+        {
+            file.seed_observer_generation(slot as u16, gen_id);
+        }
+        let initial = file.inactive_generation_epochs::<4>(0);
+        assert!(!file.try_retire_scalar_frames(0, &[4, 8, 5, 3]));
+        assert_eq!(file.inactive_generation_epochs::<4>(0), initial);
+        assert!(file.try_retire_scalar_frames(0, &[4, 8, 5, 0]));
+        assert_eq!(
+            file.inactive_generation_epochs::<4>(0),
+            [
+                (marker + 1, 0),
+                (marker + 2, 0),
+                (marker - 1, 0),
+                (GEN_MAX - 2, 0)
+            ]
+        );
+        assert!(file.can_repeat_frame(0, 3, 1));
+        file.retire_repeated_frame(0, 3, 1, Some(Reg(2)));
+        assert_eq!(
+            file.inactive_generation_epochs::<3>(0),
+            [(marker + 3, 0), (marker + 4, 0), (marker + 3, 0)]
+        );
+        file.push_frame(4);
+        assert!(!file.try_retire_repeated_scalar(3, 2));
+        assert_eq!(file.get_generation_epoch(3), (GEN_MAX - 1, 0));
+        file.bump_generation(3);
+        assert_eq!(after_typed_drop((GEN_MAX, 0), true), None);
+        file.bump_generation(3);
+        assert_eq!(file.get_generation_epoch(3), (1, 1));
+        assert_eq!(file.global_epoch(), 1);
+        file.pop_frame(0);
+        file.seed_observer_generation(0, marker - 2);
+        file.seed_observer_generation(1, marker - 4);
+        file.push_frame(2);
+        assert_eq!(
+            after_typed_drop((marker - 1, 9), false),
+            Some((marker - 1, 9))
+        );
+        assert_eq!(
+            after_typed_drop((marker - 1, 9), true),
+            Some((marker + 1, 9))
+        );
+        file.bump_generation(0);
+        assert_eq!(file.get_generation_epoch(0), (marker + 1, 0));
+        assert!(file.try_retire_repeated_scalar(1, 5));
+        assert_eq!(file.get_generation_epoch(1), (marker + 3, 0));
+        file.pop_frame(0);
+        let frames = LoopFrames {
+            transfer: 1,
+            width: 2,
+            turns: 2,
+            step_drop: Some(Reg(0)),
+            exit_drop: Some(Reg(0)),
+        };
+        // Slot zero owes 2 transfer, 6 push/pop, 3 drops and 2 callee steps.
+        // Slot one owes 6 plus 1 callee step. Only the wider callee uses slot two.
+        for (slot, distance) in [13, 6, 3].into_iter().enumerate() {
+            file.seed_observer_generation(slot as u16, marker - distance);
+        }
+        let calls = [2, 1, 2];
+        assert!(file.can_retire_loop(0, frames, &calls));
+        file.retire_loop(frames, &calls);
+        assert_eq!(
+            file.inactive_generation_epochs::<3>(0),
+            [(marker + 1, 0), (marker + 2, 0), (marker - 1, 0)]
+        );
+        assert_eq!(file.global_epoch(), 1);
+    }
+}

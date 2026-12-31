@@ -3,6 +3,7 @@
 use super::{
     InterpreterState, Locals, Maybe, OBJECT_HEADER_SIZE, Reg, Value, eligible, slot_generation,
 };
+use crate::interpreter::registers::after_typed_drop;
 use crate::{
     TypeId,
     instruction::RegRange,
@@ -191,7 +192,7 @@ impl Transfer {
             || !scalar(result)
             || !state.get_reg(Reg(0)).is_unit()
             || slot_generation(state, frame.reg_base, Reg(0))?
-                != (self.receiver.0.checked_add(1)?, self.receiver.1)
+                != after_typed_drop(self.receiver, true)?
             || state.heap.contains(self.owner.as_ptr())
         {
             return None;
