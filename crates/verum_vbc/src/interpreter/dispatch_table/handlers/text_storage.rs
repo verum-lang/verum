@@ -197,7 +197,11 @@ enum CheckedTextBytes {
 }
 
 impl CheckedTextBytes {
+    #[inline]
     fn resolve(state: &InterpreterState, receiver: Value) -> InterpreterResult<Self> {
+        if receiver.is_small_string() {
+            return Ok(Self::Small(receiver.as_small_string()));
+        }
         let input = super::cbgr_helpers::resolve_receiver_place(state, receiver)?.into_record(state)?;
         if input.value.is_small_string() {
             return Ok(Self::Small(input.value.as_small_string()));
@@ -335,6 +339,12 @@ pub(super) fn has_prefix(
     receiver: Value,
     prefix: Value,
 ) -> InterpreterResult<bool> {
+    if receiver.is_small_string() && prefix.is_small_string() {
+        return Ok(receiver
+            .as_small_string()
+            .as_bytes()
+            .starts_with(prefix.as_small_string().as_bytes()));
+    }
     let hay = CheckedTextBytes::resolve(state, receiver)?;
     let pfx = CheckedTextBytes::resolve(state, prefix)?;
     Ok(hay.as_slice().starts_with(pfx.as_slice()))
@@ -346,6 +356,12 @@ pub(super) fn has_suffix(
     receiver: Value,
     suffix: Value,
 ) -> InterpreterResult<bool> {
+    if receiver.is_small_string() && suffix.is_small_string() {
+        return Ok(receiver
+            .as_small_string()
+            .as_bytes()
+            .ends_with(suffix.as_small_string().as_bytes()));
+    }
     let hay = CheckedTextBytes::resolve(state, receiver)?;
     let sfx = CheckedTextBytes::resolve(state, suffix)?;
     Ok(hay.as_slice().ends_with(sfx.as_slice()))

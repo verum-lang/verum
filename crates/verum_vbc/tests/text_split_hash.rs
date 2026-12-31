@@ -592,3 +592,86 @@ fn user_eq_not_intercepted() -> Int {
     );
     assert_eq!(vm.execute_function(ufid).unwrap().as_i64(), 30);
 }
+
+#[test]
+fn split_index_and_trim_propagate_text_type_for_direct_eq_and_affix() {
+    let source = r###"
+fn route_like(filename: Text) -> Int {
+    let parts = filename.split("/");
+    if parts.len() < 3 {
+        return 0;
+    }
+    if parts[0] == "crates" && filename.ends_with(".rs") {
+        if parts[2] == "tests" {
+            return 1;
+        }
+        return 2;
+    }
+    if parts[0] == "core" && parts[1] != "private" {
+        return 3;
+    }
+    4
+}
+
+fn outline_like(line: Text) -> Int {
+    let row = line.trim();
+    if row.starts_with("# ") || row.starts_with("## ") {
+        return 10;
+    }
+    if row == "```" {
+        return 20;
+    }
+    30
+}
+"###;
+    let module = Arc::new(compile_and_roundtrip(source));
+    for name in ["route_like", "outline_like"] {
+        let fid = find_fn(&module, name);
+        let f = module.get_function(fid).unwrap();
+        let bc = &module.bytecode[f.bytecode_offset as usize
+            ..f.bytecode_offset as usize + f.bytecode_length as usize];
+        let ops = decode_instructions(bc).unwrap();
+        assert!(
+            !ops.iter().any(|op| matches!(op, Instruction::CmpG { .. })),
+            "{name} must lower split/trim Text comparisons directly without CmpG: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Instruction::TextExtended { sub_op, .. } if *sub_op == TextSubOpcode::Eq as u8
+            )),
+            "{name} must emit TextExtended::Eq: {ops:?}"
+        );
+    }
+
+    let mut vm = Interpreter::try_new_validated(module.clone()).expect("validated vm");
+    let r_id = find_fn(&module, "route_like");
+    let o_id = find_fn(&module, "outline_like");
+    for (input, expected) in [
+        ("short", 0),
+        ("crates/verum_vbc/tests/foo.rs", 1),
+        ("crates/verum_vbc/src/lib.rs", 2),
+        ("core/text/text.vr", 3),
+        ("core/private/x.vr", 4),
+    ] {
+        let s = vm.alloc_string(input).unwrap();
+        assert_eq!(
+            vm.execute_function_with_args(r_id, &[s]).unwrap().as_i64(),
+            expected,
+            "route_like({input:?})"
+        );
+    }
+    for (input, expected) in [
+        ("  # Heading  ", 10),
+        ("\t## Sub\n", 10),
+        ("  ```  ", 20),
+        ("plain", 30),
+    ] {
+        let s = vm.alloc_string(input).unwrap();
+        assert_eq!(
+            vm.execute_function_with_args(o_id, &[s]).unwrap().as_i64(),
+            expected,
+            "outline_like({input:?})"
+        );
+    }
+}

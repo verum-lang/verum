@@ -16740,6 +16740,12 @@ impl VbcCodegen {
                     receiver_reg,
                     receiver_result_declaration.as_ref(),
                 );
+                if let Some(span) = self.ctx.selected_call_result_span {
+                    self.ctx.declared_result_types.insert(
+                        span,
+                        Some(crate::types::TypeRef::Concrete(crate::types::TypeId::TEXT)),
+                    );
+                }
                 return Ok(Some(result));
             }
             let text_binary_sub_op = if args.len() == 1 {
@@ -16799,6 +16805,20 @@ impl VbcCodegen {
                     receiver_reg,
                     receiver_result_declaration.as_ref(),
                 );
+                if let Some(span) = self.ctx.selected_call_result_span {
+                    let result_ty = match sub_op {
+                        crate::instruction::TextSubOpcode::Split => {
+                            crate::types::TypeRef::Instantiated {
+                                base: crate::types::TypeId::LIST,
+                                args: vec![crate::types::TypeRef::Concrete(
+                                    crate::types::TypeId::TEXT,
+                                )],
+                            }
+                        }
+                        _ => crate::types::TypeRef::Concrete(crate::types::TypeId::BOOL),
+                    };
+                    self.ctx.declared_result_types.insert(span, Some(result_ty));
+                }
                 return Ok(Some(result));
             }
         }
