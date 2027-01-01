@@ -999,38 +999,49 @@ impl ModuleRegistry {
     /// This is used for glob re-exports (`public import path.*`).
     /// The source exports are copied to the target module's export table.
     ///
-    /// Returns the number of *new* exports actually added to the target —
-    /// items already present in the target's exports do NOT count. The
-    /// closure driver in `resolve_glob_reexports` consumes this count to
-    /// detect a fixed point (zero new exports added = stable).
+    /// Returns the number of new names. The glob resolver tracks changes
+    /// to existing bindings separately when computing its fixed point.
     pub fn add_exports_to_module(
         &mut self,
         target_id: ModuleId,
         source_exports: &exports::ExportTable,
     ) -> usize {
-        let mut newly_added = 0usize;
-        if let Some(existing) = self.lookup_module_by_id_raw(target_id) {
-            // Clone the existing ModuleInfo
-            let mut updated = (*existing).clone();
-            let pre_len = updated.exports.len();
+        let mut changes = exports::ExportChanges::default();
+        self.merge_exports_to_module(target_id, source_exports, &mut changes);
+        changes.added
+    }
 
-            // Re-export the complete declaration payload. Reconstructing a
-            // descriptor from its name/kind loses aliases and proof obligations.
-            for (_, item) in source_exports.all_exports() {
-                let _ = updated.exports.add_export(item.clone());
-            }
-
-            newly_added = updated.exports.len().saturating_sub(pre_len);
-
-            // Replace the module in the registry
-            let path_str = updated.path.to_string();
-            let data = self.data_mut();
-            data.modules.insert(target_id, Shared::new(updated));
-            data.path_to_id.insert(Text::from(path_str.as_str()), target_id);
+    fn merge_exports_to_module(
+        &mut self,
+        target_id: ModuleId,
+        source_exports: &exports::ExportTable,
+        changes: &mut exports::ExportChanges,
+    ) {
+        // Never take a second handle to a local target. It may already
+        // be uniquely owned and writable without copying its AST.
+        let inherited = if self.data.modules.contains_key(&target_id) {
+            None
         } else {
-            self.observe_mutation();
+            let Some(module) = self.lookup_module_by_id_raw(target_id) else {
+                self.observe_mutation();
+                return;
+            };
+            Some(module)
+        };
+
+        // Even a duplicate is an attempted write. Invalidate the receipt
+        // and promote inherited targets, sharing the unchanged payload.
+        let data = self.data_mut();
+        if let Some(module) = inherited {
+            data.path_to_id
+                .insert(Text::from(module.path.to_string()), target_id);
+            data.modules.insert(target_id, module);
         }
-        newly_added
+        let slot = data
+            .modules
+            .get_mut(&target_id)
+            .expect("local or promoted module");
+        source_exports.merge_into(slot, changes);
     }
 
     /// Check if a module exists

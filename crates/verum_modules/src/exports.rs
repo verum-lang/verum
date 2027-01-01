@@ -317,6 +317,32 @@ impl std::fmt::Display for ExportKind {
     }
 }
 
+/// A binding can gain a name or replace a module at an existing name.
+/// Only the first transition contributes to the public insertion count.
+#[derive(Default)]
+pub(super) struct ExportChanges {
+    pub(super) added: usize,
+    replaced_module: bool,
+}
+
+enum ExportAction<'a> {
+    Insert,
+    ReplaceModule,
+    Keep,
+    Conflict(&'a ExportedItem),
+}
+
+/// Detach only after a binding change has been established. Both named
+/// imports and glob merges can have consumers holding an older snapshot.
+fn writable_exports(slot: &mut Shared<crate::ModuleInfo>) -> &mut ExportTable {
+    if Shared::get_mut(slot).is_none() {
+        *slot = Shared::new((**slot).clone());
+    }
+    &mut Shared::get_mut(slot)
+        .expect("detached module is uniquely owned")
+        .exports
+}
+
 /// Table of all exports from a module.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportTable {
@@ -376,83 +402,96 @@ impl ExportTable {
     /// takes precedence to maintain Rust-like namespace semantics where
     /// re-exported items shadow module names.
     pub fn add_export(&mut self, item: ExportedItem) -> ModuleResult<()> {
-        let name = item.name.clone();
-
-        // Check for conflicts
-        if let Some(existing) = self.exports.get(&name) {
-            // Same kind and source module = dedupe, just skip
-            if existing.kind == item.kind && existing.source_module == item.source_module {
+        let existing = match self.export_action(&item) {
+            ExportAction::Insert | ExportAction::ReplaceModule => {
+                self.insert_export(item);
                 return Ok(());
             }
-
-            // Allow non-module export to shadow module export
-            // This enables `public module panic;` + `public import .panic.panic;`
-            // where the function `panic` takes precedence over module `panic`
-            if existing.kind == ExportKind::Module && item.kind != ExportKind::Module {
-                // Replace module with the specific item
-                self.insert_export(name, item);
-                return Ok(());
-            }
-
-            // Allow module to be shadowed by non-module (already handled above)
-            // But don't allow module to shadow non-module
-            if item.kind == ExportKind::Module && existing.kind != ExportKind::Module {
-                // Keep the existing non-module export
-                return Ok(());
-            }
-
-            // Diagnose the common domain-specific case first: a
-            // variant constructor (registered as Function) clashes
-            // with a Type declared in the same module. Variants
-            // flatten into the parent module's namespace, so this
-            // is a name-space collision, not a ModuleId bug.
-            let same_module = existing.source_module == item.source_module;
-            if same_module && existing.kind == ExportKind::Type && item.kind == ExportKind::Function
-            {
-                return Err(ModuleError::Other {
-                    message: Text::from(format!(
-                        "variant constructor `{name}` clashes with the `type {name}` \
-                         declared in the same module — variants flatten into the \
-                         parent module's namespace; rename the variant or the type"
-                    )),
-                    span: Some(item.span),
-                });
-            }
-            if same_module && existing.kind == ExportKind::Function && item.kind == ExportKind::Type
-            {
-                return Err(ModuleError::Other {
-                    message: Text::from(format!(
-                        "type `{name}` clashes with the variant constructor `{name}` \
-                         declared in the same module — variants flatten into the \
-                         parent module's namespace; rename the variant or the type"
-                    )),
-                    span: Some(item.span),
-                });
-            }
-
-            // Real conflict: same kind, different source.
-            // At this point ModuleId dedupe (see ModuleRegistry::
-            // register) guarantees `existing.source_module` is a
-            // stable identifier for the original definition site.
+            ExportAction::Keep => return Ok(()),
+            ExportAction::Conflict(existing) => existing,
+        };
+        let name = &item.name;
+        // Diagnose the common domain-specific case first: a
+        // variant constructor (registered as Function) clashes
+        // with a Type declared in the same module. Variants
+        // flatten into the parent module's namespace, so this
+        // is a name-space collision, not a ModuleId bug.
+        let same_module = existing.source_module == item.source_module;
+        if same_module && existing.kind == ExportKind::Type && item.kind == ExportKind::Function {
             return Err(ModuleError::Other {
                 message: Text::from(format!(
-                    "conflicting export: `{name}` already exported as {kind} from {source:?}; \
-                     both sides resolve to the same name in the importing scope — \
-                     rename one or scope one behind a non-public re-export",
-                    name = name,
-                    kind = existing.kind,
-                    source = existing.source_module,
+                    "variant constructor `{name}` clashes with the `type {name}` \
+                     declared in the same module — variants flatten into the \
+                     parent module's namespace; rename the variant or the type"
+                )),
+                span: Some(item.span),
+            });
+        }
+        if same_module && existing.kind == ExportKind::Function && item.kind == ExportKind::Type {
+            return Err(ModuleError::Other {
+                message: Text::from(format!(
+                    "type `{name}` clashes with the variant constructor `{name}` \
+                     declared in the same module — variants flatten into the \
+                     parent module's namespace; rename the variant or the type"
                 )),
                 span: Some(item.span),
             });
         }
 
-        self.insert_export(name, item);
-        Ok(())
+        // Real conflict: same kind, different source.
+        // At this point ModuleId dedupe (see ModuleRegistry::
+        // register) guarantees `existing.source_module` is a
+        // stable identifier for the original definition site.
+        Err(ModuleError::Other {
+            message: Text::from(format!(
+                "conflicting export: `{name}` already exported as {kind} from {source:?}; \
+                 both sides resolve to the same name in the importing scope — \
+                 rename one or scope one behind a non-public re-export",
+                name = name,
+                kind = existing.kind,
+                source = existing.source_module,
+            )),
+            span: Some(item.span),
+        })
     }
 
-    fn insert_export(&mut self, name: Text, item: ExportedItem) {
-        self.exports.insert(name, item);
+    fn export_action(&self, item: &ExportedItem) -> ExportAction<'_> {
+        let Some(existing) = self.exports.get(&item.name) else {
+            return ExportAction::Insert;
+        };
+        if existing.kind == item.kind && existing.source_module == item.source_module {
+            return ExportAction::Keep;
+        }
+        // A non-module shadows a bare module name, never the reverse.
+        if existing.kind == ExportKind::Module && item.kind != ExportKind::Module {
+            return ExportAction::ReplaceModule;
+        }
+        if item.kind == ExportKind::Module && existing.kind != ExportKind::Module {
+            return ExportAction::Keep;
+        }
+        ExportAction::Conflict(existing)
+    }
+
+    pub(super) fn merge_into(
+        &self,
+        target: &mut Shared<crate::ModuleInfo>,
+        changes: &mut ExportChanges,
+    ) {
+        for (_, item) in self.all_exports() {
+            // Glob conflicts retain the existing declaration. Explicit
+            // declarations use the same decision and diagnose the conflict.
+            match target.exports.export_action(item) {
+                ExportAction::Insert => changes.added += 1,
+                ExportAction::ReplaceModule => changes.replaced_module = true,
+                ExportAction::Keep | ExportAction::Conflict(_) => continue,
+            }
+            // Preserve aliases, visibility, predicates and contracts.
+            writable_exports(target).insert_export(item.clone());
+        }
+    }
+
+    fn insert_export(&mut self, item: ExportedItem) {
+        self.exports.insert(item.name.clone(), item);
         self.public_names.take();
     }
 
@@ -1166,231 +1205,170 @@ fn propagate_submodule_reexports(
 /// This must be called after all modules are initially loaded since it needs
 /// access to the source modules' export tables.
 ///
-/// Returns the number of glob re-exports resolved.
-///
-/// **MOD-MED-3 (transitive closure).** When chain A → B → C (each
-/// `public mount`-re-exports the next), a single pass would leave A's
-/// exports table with B's items (filled before B's pass added C's),
-/// missing C's items. The fix: drive the resolver to a fixed point —
-/// keep iterating until no new exports are added in a full pass. Cap
-/// at `MAX_REEXPORT_DEPTH = 16` so a misbehaving cycle (which
-/// `resolve_export_kind_with_reexports_inner` is supposed to catch
-/// upstream) can't block the build forever.
-///
-/// Extracts exports from module AST items based on visibility modifiers.
-/// Re-exports (public import) flatten module hierarchy for public API.
+/// Returns the number of new names. A non-module replacing a module also
+/// requires another pass because downstream imports saw the old binding.
+/// All names come from the initial export tables. Each (module, name) can
+/// be inserted once and lose its module kind once. Duplicate or conflicting
+/// imports in a cycle cause neither transition, so no depth cap is needed.
 pub fn resolve_glob_reexports(module_registry: &mut crate::ModuleRegistry) -> ModuleResult<usize> {
-    /// Maximum re-export chain depth. Hard cap protects against
-    /// pathological cycles slipping past the upstream cycle guard.
-    /// Sixteen is two orders of magnitude above any realistic
-    /// stdlib chain (the deepest path in `core/` today is 3).
-    const MAX_REEXPORT_DEPTH: usize = 16;
-    let mut grand_total = 0usize;
-    for _depth in 0..MAX_REEXPORT_DEPTH {
-        let added = resolve_glob_reexports_one_pass(module_registry)?;
-        grand_total += added;
-        if added == 0 {
-            return Ok(grand_total);
+    let (mut globs, mut inline) = reexport_queues(module_registry);
+    let mut added = 0;
+    while !globs.pending.is_empty() || !inline.pending.is_empty() {
+        let local_count = module_registry.data.modules.len();
+
+        // All globs read the same snapshot. Inline surfaces see the result
+        // of that entire wave, then publish their own changes together.
+        let mut glob_changes = List::new();
+        for (target, source) in globs.take_wave(module_registry) {
+            added += merge_and_track(module_registry, target, &source.exports, &mut glob_changes);
         }
+        inline.wake(&glob_changes);
+        let mut inline_changes = List::new();
+        for (target, child) in inline.take_wave(module_registry) {
+            let exports = inline_surface(&child);
+            if exports.is_empty() {
+                continue;
+            }
+            added += merge_and_track(module_registry, target, &exports, &mut inline_changes);
+        }
+
+        // Lifting a child onto an inherited parent can promote that parent
+        // even on a duplicate. Its own globs become eligible next wave.
+        // Check this before declaring stability. Each ID can move only once.
+        if module_registry.data.modules.len() != local_count {
+            (globs, inline) = reexport_queues(module_registry);
+            continue;
+        }
+
+        // A rejected candidate cannot later win without its source changing:
+        // existing names never disappear and a non-module cannot be displaced.
+        globs.wake(&glob_changes);
+        globs.wake(&inline_changes);
+        inline.wake(&inline_changes);
     }
-    // We hit the cap: surface a soft warning (but don't fail) so the
-    // build still finishes. The upstream `resolve_export_kind_with_
-    // reexports_inner` cycle guard catches truly cyclic chains; this
-    // path triggers when the chain is long-but-finite (≥ 16) which
-    // is itself worth flagging to the user.
-    eprintln!(
-        "warning<E_MODULE_INVALID_REEXPORT>: re-export chain reached depth {} \
-         without converging — capping the closure to keep the build moving. \
-         Either flatten the re-export tree or split it into independent stages.",
-        MAX_REEXPORT_DEPTH,
-    );
-    Ok(grand_total)
+    Ok(added)
 }
 
-/// Single pass over the registry: collect every glob re-export and
-/// apply each one's source exports onto the target. Returns the
-/// number of exports added in this pass — used by the closure
-/// driver above to detect a fixed point (zero added = stable).
-fn resolve_glob_reexports_one_pass(
-    module_registry: &mut crate::ModuleRegistry,
-) -> ModuleResult<usize> {
+fn merge_and_track(
+    registry: &mut crate::ModuleRegistry,
+    target: ModuleId,
+    exports: &ExportTable,
+    changed: &mut List<ModuleId>,
+) -> usize {
+    let mut changes = ExportChanges::default();
+    registry.merge_exports_to_module(target, exports, &mut changes);
+    // Edges with the same target are contiguous in declaration order.
+    if (changes.added != 0 || changes.replaced_module) && changed.last() != Some(&target) {
+        changed.push(target);
+    }
+    changes.added
+}
+
+/// Edges keep their declaration order within each importing module. That
+/// order decides conflicts when two sources acquire the same name at once.
+#[derive(Default)]
+struct ReexportQueue {
+    edges: List<(ModuleId, ModuleId)>,
+    dependents: Map<ModuleId, List<usize>>,
+    pending: List<usize>,
+}
+
+impl ReexportQueue {
+    fn link(&mut self, source: ModuleId, target: ModuleId) {
+        let index = self.edges.len();
+        self.edges.push((source, target));
+        self.dependents.entry(source).or_default().push(index);
+        self.pending.push(index);
+    }
+
+    fn wake(&mut self, sources: &[ModuleId]) {
+        for source in sources {
+            if let Some(indices) = self.dependents.get(source) {
+                for &index in indices {
+                    self.pending.push(index);
+                }
+            }
+        }
+    }
+
+    fn take_wave(
+        &mut self,
+        registry: &crate::ModuleRegistry,
+    ) -> List<(ModuleId, Shared<crate::ModuleInfo>)> {
+        // A source can change during both phases. Visit each edge once
+        // in original order, regardless of the order of notifications.
+        self.pending.sort_unstable();
+        self.pending.dedup();
+        let mut updates = List::new();
+        for &index in &self.pending {
+            let (source, target) = self.edges[index];
+            // Queue construction already observed the catalog and the
+            // original path or alias. An extra ID read here would report
+            // an alias target as a direct owner in observed_module_paths.
+            if let Some(module) = registry.lookup_module_by_id_raw(source)
+                && !module.exports.is_empty()
+            {
+                updates.push((target, module));
+            }
+        }
+        self.pending.clear();
+        updates
+    }
+}
+
+fn reexport_queues(registry: &crate::ModuleRegistry) -> (ReexportQueue, ReexportQueue) {
     use verum_ast::ItemKind;
     use verum_ast::decl::Visibility as AstVisibility;
-    use verum_common::Maybe;
 
-    let total_resolved = 0;
-
-    // First, collect all glob re-exports we need to resolve
-    // (module_id, source_path_str)
-    let mut glob_reexports: verum_common::List<(crate::path::ModuleId, Text)> =
-        verum_common::List::new();
-
-    // Immutable parent entries (e.g. projected stdlib in LSP/Studio) carry
-    // complete exports and empty ASTs, so scanning only local overlay modules
-    // skips 587+ no-op iterations on every keystroke (T5584).
-    let modules_to_scan: Vec<Shared<crate::ModuleInfo>> = if module_registry.has_immutable_parent()
-    {
-        module_registry
-            .all_local_modules()
-            .map(|(_, m)| m.clone())
-            .collect()
-    } else {
-        module_registry
-            .all_modules()
-            .map(|(_, m)| m.clone())
-            .collect()
-    };
-    for module_info_shared in &modules_to_scan {
-        // Deref Shared to get ModuleInfo
-        let module_info: &crate::ModuleInfo = module_info_shared;
-        for item in &module_info.ast.items {
-            if let ItemKind::Mount(mount_decl) = &item.kind {
-                if mount_decl.visibility == AstVisibility::Public {
-                    // Find glob links in this tree
-                    let mut globs: verum_common::List<(crate::path::ModuleId, Text, Span)> =
-                        verum_common::List::new();
-                    collect_glob_links(
-                        &mount_decl.tree,
-                        module_info.id,
-                        &module_info.path,
-                        &mut globs,
-                    );
-                    for (id, path, _span) in globs {
-                        glob_reexports.push((id, path));
+    // Look up even empty sources so their first insertion wakes consumers.
+    let mut globs = ReexportQueue::default();
+    for (_, module) in registry.all_local_modules() {
+        for item in &module.ast.items {
+            if let ItemKind::Mount(mount) = &item.kind
+                && mount.visibility == AstVisibility::Public
+            {
+                let mut links = List::new();
+                collect_glob_links(&mount.tree, module.id, &module.path, &mut links);
+                for (target, path, _) in links {
+                    if let Some(source) = registry.get_by_path_aliased(path.as_str()) {
+                        globs.link(source.id, target);
                     }
                 }
             }
         }
     }
 
-    // Now resolve each glob import - collect source exports first
-    let mut updates: verum_common::List<(crate::path::ModuleId, ExportTable)> =
-        verum_common::List::new();
-
-    for (module_id, source_path_str) in &glob_reexports {
-        // Get the source module's exports
-        if let Maybe::Some(source_info_shared) =
-            module_registry.get_by_path_aliased(source_path_str.as_str())
-        {
-            let source_info: &crate::ModuleInfo = &source_info_shared;
-            let source_exports = &source_info.exports;
-            let export_count = source_exports.len();
-
-            if export_count > 0 {
-                updates.push((*module_id, source_exports.clone()));
+    // Only public inline children lift names. File-backed declarations
+    // have no such surface, even if another module shares their prefix.
+    let mut inline = ReexportQueue::default();
+    for (parent_id, parent) in registry.all_modules() {
+        for item in &parent.ast.items {
+            if let ItemKind::Module(decl) = &item.kind
+                && decl.visibility == AstVisibility::Public
+                && decl.items.is_some()
+            {
+                let path = parent.path.join(decl.name.name.as_str());
+                if let Some(child) = registry.get_by_path(&path.to_string()) {
+                    inline.link(child.id, *parent_id);
+                }
             }
         }
     }
-    let _ = total_resolved; // shadow the legacy "raw count" — see below.
-
-    // Apply each update. We count ONLY newly-added exports — pre-existing
-    // entries don't count because the closure driver above uses zero-added
-    // as the fixed-point signal.
-    let mut newly_added_total = 0usize;
-    for (target_id, source_exports) in updates {
-        newly_added_total += module_registry.add_exports_to_module(target_id, &source_exports);
-    }
-
-    // T0281 — surface each public INLINE submodule's now-resolved
-    // glob-derived re-exports onto its parent module (the "prelude
-    // pattern").  Runs inside the fixpoint, AFTER the glob updates
-    // above, so the transitive chain (base → prelude → core) converges:
-    // once `super.base.*` has filled `core.prelude`'s table this pass
-    // lifts those names onto `core`.  Counted into the same
-    // fixed-point signal.
-    newly_added_total += propagate_inline_submodule_reexports(module_registry);
-
-    Ok(newly_added_total)
+    (globs, inline)
 }
 
-/// Surface an inline **public** submodule's re-exports onto its parent
-/// module's [`ExportTable`] — the table-based twin of
-/// [`propagate_submodule_reexports`].
-///
-/// **Why both exist.**  `propagate_submodule_reexports` runs once at
-/// export-extraction time over the AST and surfaces a submodule's
-/// EXPLICIT (`Path` / `Nested`) re-exports onto the parent, but it
-/// deliberately skips the `super.X.*` GLOB (unexpanded at that stage —
-/// "resolved later via `resolve_glob_reexports`").  That promise was
-/// never kept for the PARENT: `resolve_glob_reexports` resolved the glob
-/// onto the glob's OWNING module (`core.prelude`) and stopped.  This
-/// completes the design by lifting the now-resolved glob-derived
-/// re-exports onto the parent (`core`) as well.  Running inside the
-/// `resolve_glob_reexports` fixpoint gives the transitive closure
-/// (`base → prelude → core`) for free.
-///
-/// **Flattening guard** (`core.base.data.Data` must NOT become
-/// `core.Data`).  Only genuine RE-EXPORTS propagate:
-///   * an entry whose `source_module` equals the submodule's own id is
-///     the submodule's OWN declaration — it stays put; and
-///   * an entry of kind [`ExportKind::Module`] is a bare submodule name
-///     — it never flattens into the parent.
-/// A glob-copied re-export keeps its ORIGINAL source module
-/// (`add_exports_to_module`), so `Maybe` (source `core.base`) qualifies
-/// while `core.prelude`'s own declarations — it has none — would not.
-/// `core.base` only DECLARES `data` (`public module data;`) and never
-/// re-exports the `Data` TYPE, so `Data` is absent from `core.prelude`'s
-/// table and never reaches the root.
-///
-/// Returns the count of genuinely-new exports added (zero at the fixed
-/// point) so the closure driver's termination signal stays correct.
-fn propagate_inline_submodule_reexports(
-    module_registry: &mut crate::ModuleRegistry,
-) -> usize {
-    use verum_ast::ItemKind;
-    use verum_ast::decl::Visibility as AstVisibility;
-
-    // Collect (parent_id, items-to-surface) first, without holding a
-    // registry borrow across the mutation — mirrors the collect-then-
-    // apply discipline in `resolve_glob_reexports_one_pass`.
-    let mut plans: List<(crate::path::ModuleId, ExportTable)> = List::new();
-
-    for (parent_id, parent_info_shared) in module_registry.all_modules() {
-        let parent_info: &crate::ModuleInfo = parent_info_shared;
-        for item in &parent_info.ast.items {
-            let ItemKind::Module(mod_decl) = &item.kind else {
-                continue;
-            };
-            if mod_decl.visibility != AstVisibility::Public {
-                continue;
-            }
-            // Only INLINE submodules (a body of items) participate — a
-            // file-backed `public module X;` declaration re-exports
-            // nothing of its own into the parent.
-            if !matches!(mod_decl.items, Maybe::Some(_)) {
-                continue;
-            }
-            let child_path = parent_info.path.join(mod_decl.name.name.as_str());
-            let child_info = match module_registry.get_by_path(&child_path.to_string()) {
-                Maybe::Some(info) => info,
-                Maybe::None => continue,
-            };
-            let child_id = child_info.id;
-            let mut to_add = ExportTable::new();
-            for (_, exported) in child_info.exports.all_exports() {
-                // Genuine-re-export test (the flattening guard).
-                if exported.kind == ExportKind::Module {
-                    continue;
-                }
-                if exported.source_module == child_id {
-                    continue;
-                }
-                // The inline surface changes neither declaration identity nor
-                // visibility. Retain original names, predicates and contracts;
-                // a public module must not promote a restricted export.
-                let _ = to_add.add_export(exported.clone());
-            }
-            if !to_add.is_empty() {
-                plans.push((*parent_id, to_add));
-            }
+/// The AST pass in [`propagate_submodule_reexports`] handles explicit
+/// imports. Glob imports only become available in the child's table here.
+/// Lift genuine re-exports only. The child's own declarations and bare
+/// module names stay in the child. Preserve visibility and contracts.
+fn inline_surface(child: &crate::ModuleInfo) -> ExportTable {
+    let mut surface = ExportTable::new();
+    for (_, item) in child.exports.all_exports() {
+        if item.kind != ExportKind::Module && item.source_module != child.id {
+            let _ = surface.add_export(item.clone());
         }
     }
-
-    let mut newly_added = 0usize;
-    for (parent_id, to_add) in plans {
-        newly_added += module_registry.add_exports_to_module(parent_id, &to_add);
-    }
-    newly_added
+    surface
 }
 
 /// Resolve the ExportKind for specific item re-exports after all modules are loaded.
@@ -1425,20 +1403,7 @@ pub fn resolve_specific_reexport_kinds(
 
     // First pass: collect all specific item re-exports and their correct kinds.
     // Skip immutable parent base-layer modules whose exports are already final.
-    let modules_to_scan: Vec<Shared<crate::ModuleInfo>> = if module_registry.has_immutable_parent()
-    {
-        module_registry
-            .all_local_modules()
-            .map(|(_, m)| m.clone())
-            .collect()
-    } else {
-        module_registry
-            .all_modules()
-            .map(|(_, m)| m.clone())
-            .collect()
-    };
-    for module_info_shared in &modules_to_scan {
-        let module_info: &crate::ModuleInfo = module_info_shared;
+    for (_, module_info) in module_registry.all_local_modules() {
         let current_module_path = &module_info.path;
 
         for item in &module_info.ast.items {
@@ -1461,33 +1426,29 @@ pub fn resolve_specific_reexport_kinds(
 
     // Second pass: apply the updates
     for (target_id, item_name, correct_kind, source_module) in updates {
-        if let Some(existing) = module_registry.data.modules.get(&target_id) {
-            let mut updated = (**existing).clone();
-
-            // Update the export kind if we have the item
-            if let Some(existing_export) = updated.exports.exports.get(&item_name) {
-                // Type is also the initial kind of an unresolved mount. The
-                // source edge is needed even when its current kind is Type.
-                if existing_export.kind == ExportKind::Type
-                    && (correct_kind != existing_export.kind || source_module != existing_export.source_module)
-                {
-                    let mut updated_export = existing_export.clone();
-                    updated_export.kind = correct_kind;
-                    updated_export.source_module = source_module;
-                    updated
-                        .exports
-                        .exports
-                        .insert(item_name.clone(), updated_export);
-                    total_updated += 1;
-                }
-            }
-
-            // Update the module in registry
-            let path_str = updated.path.to_string();
-            let data = module_registry.data_mut();
-            data.modules.insert(target_id, verum_common::Shared::new(updated));
-            data.path_to_id.insert(Text::from(path_str.as_str()), target_id);
+        // Invalidate observations and advance the generation for every
+        // attempted update, including a repeated pass over resolved names.
+        let Some(slot) = module_registry.data_mut().modules.get_mut(&target_id) else {
+            continue;
+        };
+        let Some(item) = slot.exports.exports.get(&item_name) else {
+            continue;
+        };
+        // Type is also the placeholder kind. A resolved type may still
+        // need its source edge even when the kind itself is unchanged.
+        if item.kind != ExportKind::Type
+            || (item.kind == correct_kind && item.source_module == source_module)
+        {
+            continue;
         }
+
+        let item = writable_exports(slot)
+            .exports
+            .get_mut(&item_name)
+            .expect("checked export remains present");
+        item.kind = correct_kind;
+        item.source_module = source_module;
+        total_updated += 1;
     }
 
     Ok(total_updated)

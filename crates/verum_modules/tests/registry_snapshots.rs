@@ -5,7 +5,7 @@ use verum_common::Text;
 use verum_fast_parser::VerumParser;
 use verum_modules::{
     ExportKind, ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module,
-    resolve_specific_reexport_kinds,
+    resolve_glob_reexports, resolve_specific_reexport_kinds,
 };
 
 fn module(id: u32, owner: &str, source: &str) -> ModuleInfo {
@@ -104,6 +104,230 @@ fn reexport_resolution_invalidates_speculative_receipts_without_changing_the_bas
     assert!(
         !receipt.unchanged(&base),
         "a speculative export write cannot certify an unmodified analysis"
+    );
+}
+
+#[test]
+fn repeated_named_resolution_keeps_the_resolved_module_and_invalidates_observations() {
+    let mut registry = ModuleRegistry::new();
+    let provider = registry.register(module(
+        1,
+        "provider",
+        "public fn answer() -> Int { 42 } public type Token is ();",
+    ));
+    let facade = registry.register(module(
+        2,
+        "facade",
+        "public mount provider.{answer, Token};",
+    ));
+    let old = registry.clone();
+    let before = old.get(facade).unwrap();
+    assert_eq!(resolve_specific_reexport_kinds(&mut registry).unwrap(), 2);
+    let resolved = registry.get(facade).unwrap();
+    for (name, kind) in [
+        ("answer", ExportKind::Function),
+        ("Token", ExportKind::Type),
+    ] {
+        let key = Text::from(name);
+        let unresolved = before.exports.get(&key).unwrap();
+        assert_eq!(unresolved.kind, ExportKind::Type);
+        assert_eq!(unresolved.source_module, facade);
+        let item = resolved.exports.get(&key).unwrap();
+        assert_eq!((item.kind, item.source_module), (kind, provider));
+    }
+
+    let (mut repeated, receipt) = registry.observe_snapshot();
+    let generation = repeated.generation().1;
+    assert_eq!(resolve_specific_reexport_kinds(&mut repeated).unwrap(), 0);
+    let retained = repeated.get(facade).unwrap();
+    assert!(std::ptr::eq(&*retained, &*resolved));
+    assert_eq!(repeated.generation().1, generation + 2);
+    assert!(!receipt.unchanged(&registry));
+}
+
+#[test]
+fn reexports_read_the_local_shadow_without_replaying_parent_mounts() {
+    let mut base = ModuleRegistry::new();
+    let provider = base.register(module(1, "provider", "public fn answer() -> Int { 42 }"));
+    let pending = base.register(module(2, "facade", ""));
+    // This unresolved parent glob would leak into the overlay if the pass
+    // started treating parent modules as local targets.
+    let untouched = base.register(module(3, "sibling", "public mount provider.*;"));
+    base.freeze();
+    let generation = base.generation();
+
+    let mut local = ModuleRegistry::with_immutable_parent(&base);
+    let facade = local.register(module(2, "facade", "public mount provider.{answer};"));
+    assert_eq!(facade, pending);
+    let consumer = local.register(module(4, "consumer", "public mount facade.*;"));
+    assert_eq!(resolve_specific_reexport_kinds(&mut local).unwrap(), 1);
+    assert_eq!(resolve_glob_reexports(&mut local).unwrap(), 1);
+    let imported = local.get(consumer).unwrap();
+    let answer = imported.exports.get(&Text::from("answer")).unwrap();
+    assert_eq!(answer.kind, ExportKind::Function);
+    assert_eq!(answer.source_module, provider);
+    assert!(local.get(untouched).unwrap().exports.is_empty());
+    assert_eq!(local.all_local_modules().count(), 2);
+    assert!(base.get(pending).unwrap().exports.is_empty());
+    assert_eq!(base.generation(), generation);
+}
+
+#[test]
+fn empty_alias_supplier_tracks_the_lookup_without_adding_a_direct_owner() {
+    let mut registry = ModuleRegistry::new();
+    registry.register(module(1, "provider", ""));
+    registry.register(module(2, "consumer", "public mount short.*;"));
+    registry.register_path_alias("short", "provider");
+
+    let (mut observed, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_glob_reexports(&mut observed).unwrap(), 0);
+    let dependencies = receipt.finish();
+    assert_eq!(observed.generation(), registry.generation());
+    assert!(dependencies.unchanged(&registry));
+    assert!(dependencies.observed_module_paths(&registry).is_empty());
+
+    let mut redirected = registry.clone();
+    redirected.register_path_alias("short", "consumer");
+    assert!(!dependencies.unchanged(&redirected));
+    let mut expanded = registry.clone();
+    expanded.register(module(3, "unrelated", ""));
+    assert!(!dependencies.unchanged(&expanded));
+
+    // The named pass only scans the local catalog here. Without a parent
+    // its read dependency must match that of a whole-catalog traversal.
+    let (mut named, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_specific_reexport_kinds(&mut named).unwrap(), 0);
+    assert!(receipt.unchanged(&registry));
+    assert!(!receipt.unchanged(&expanded));
+}
+
+#[test]
+fn glob_aliases_follow_the_local_supplier_and_repeated_writes_invalidate_receipts() {
+    let mut base = ModuleRegistry::new();
+    let provider = base.register(module(1, "provider", "public fn answer() -> Int { 1 }"));
+    base.register(module(2, "other", "public fn answer() -> Int { 2 }"));
+    let relay = base.register(module(3, "relay", ""));
+    base.register_path_alias("relay", "other");
+    base.register_path_alias("short", "other");
+    base.freeze();
+
+    let mut registry = ModuleRegistry::with_immutable_parent(&base);
+    assert_eq!(
+        registry.register(module(9, "relay", "public mount provider.*;")),
+        relay
+    );
+    registry.register_path_alias("short", "relay");
+    let direct = registry.register(module(10, "direct", "public mount relay.*;"));
+    let aliased = registry.register(module(11, "aliased", "public mount short.*;"));
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 3);
+    for id in [relay, direct, aliased] {
+        let scope = registry.get(id).unwrap();
+        let answer = scope.exports.get(&Text::from("answer")).unwrap();
+        assert_eq!(answer.source_module, provider);
+    }
+    assert!(base.get(relay).unwrap().exports.is_empty());
+
+    // Each nonempty edge attempts a write, even at the fixed point.
+    let (mut observed, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_glob_reexports(&mut observed).unwrap(), 0);
+    assert_eq!(observed.generation().1, registry.generation().1 + 3);
+    let dependencies = receipt.finish();
+    let (caller, outer) = registry.observe_snapshot();
+    assert!(dependencies.reuse_in(&caller).is_err());
+    assert!(!outer.unchanged(&registry));
+}
+
+#[test]
+fn conflicting_inline_lift_still_enables_globs_on_a_promoted_parent() {
+    let mut base = ModuleRegistry::new();
+    let provider = base.register(module(1, "provider", "public fn answer() -> Int { 1 }"));
+    let extras = base.register(module(2, "extras", "public fn other() -> Int { 2 }"));
+    let facade = base.register(module(3, "facade",
+        "public fn answer() -> Int { 3 } public module surface { public mount provider.*; } public mount extras.*;"));
+    base.freeze();
+    let mut registry = ModuleRegistry::with_immutable_parent(&base);
+    let child = registry.register(module(4, "facade.surface", "public mount provider.*;"));
+    let source = base.get(provider).unwrap();
+    assert_eq!(registry.add_exports_to_module(child, &source.exports), 1);
+
+    // No name changes during the first wave. The attempt to lift answer
+    // still promotes facade, making its previously dormant glob eligible.
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 1);
+    let scope = registry.get(facade).unwrap();
+    for (name, expected) in [("answer", facade), ("other", extras)] {
+        let item = scope.exports.get(&Text::from(name)).unwrap();
+        assert_eq!(item.source_module, expected);
+    }
+    assert!(!base.get(facade).unwrap().exports.contains("other"));
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 0);
+}
+
+#[test]
+fn stable_globs_share_the_full_module_until_a_binding_changes() {
+    let mut registry = ModuleRegistry::new();
+    let provider = registry.register(module(1, "provider", "public fn answer() -> Int { 1 }"));
+    let other = registry.register(module(2, "other", "public fn answer() -> Int { 2 }"));
+    let target = registry.register(module(
+        3,
+        "facade",
+        "public mount provider.*; public mount other.*; public fn local_item() -> Int { 3 }",
+    ));
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 1);
+    let old = registry.get(target).unwrap();
+    let names = old.exports.public_export_names();
+    let name = Text::from("answer");
+    assert_eq!(old.exports.get(&name).unwrap().source_module, provider);
+
+    // Explicit declarations must still diagnose the conflict ignored by a glob.
+    let mut explicit = old.exports.clone();
+    let competing = registry.get(other).unwrap();
+    let candidate = competing.exports.get(&name).unwrap();
+    let error = explicit.add_export(candidate.clone()).unwrap_err();
+    assert!(error.to_string().contains("conflicting export"));
+    assert_eq!(explicit, old.exports);
+
+    let (mut branch, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_glob_reexports(&mut branch).unwrap(), 0);
+    let stable = branch.get(target).unwrap();
+    assert!(std::ptr::eq(&*old, &*stable));
+    assert_eq!(branch.generation().1, registry.generation().1 + 2);
+    assert!(!receipt.unchanged(&registry));
+
+    let addition = module(4, "extra", "public fn more() -> Int { 4 }");
+    assert_eq!(branch.add_exports_to_module(target, &addition.exports), 1);
+    let changed = branch.get(target).unwrap();
+    assert!(!std::ptr::eq(&*old, &*changed));
+    assert!(!old.exports.contains("more"));
+    assert!(changed.exports.contains("more"));
+    assert_eq!(changed.exports.public_export_names().len(), names.len() + 1);
+}
+
+#[test]
+fn inherited_duplicate_promotes_the_same_handle_but_shadowing_detaches_it() {
+    let mut base = ModuleRegistry::new();
+    let target = base.register(module(1, "facade", "public module answer {}"));
+    base.freeze();
+    let original = base.get(target).unwrap();
+    let mut branch = ModuleRegistry::with_immutable_parent(&base);
+    assert_eq!(branch.add_exports_to_module(target, &original.exports), 0);
+    assert_eq!(branch.all_local_modules().count(), 1);
+    let promoted = branch.get_by_path("facade").unwrap();
+    assert!(std::ptr::eq(&*original, &*promoted));
+
+    // The insertion count stays zero for a replacement, but its owner changes.
+    let provider = module(2, "provider", "public fn answer() -> Int { 2 }");
+    assert_eq!(branch.add_exports_to_module(target, &provider.exports), 0);
+    let changed = branch.get(target).unwrap();
+    assert!(!std::ptr::eq(&*original, &*changed));
+    let name = Text::from("answer");
+    assert_eq!(
+        original.exports.get(&name).unwrap().kind,
+        ExportKind::Module
+    );
+    let answer = changed.exports.get(&name).unwrap();
+    assert_eq!(
+        (answer.kind, answer.source_module),
+        (ExportKind::Function, provider.id)
     );
 }
 
