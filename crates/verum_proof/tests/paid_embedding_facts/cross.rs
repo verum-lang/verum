@@ -313,3 +313,6 @@ fn two_pivots_with_one_edge_source_require_both_copies_before_ambiguity() {
 
 #[path = "registry_cases.rs"]
 mod registry_cases;
+
+#[path = "support.rs"]
+mod support;
