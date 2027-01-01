@@ -1,13 +1,9 @@
-//! Unsat Core Extraction Module
-//!
-//! This module provides functionality for extracting minimal unsatisfiable subsets
-//! from unsatisfiable constraint sets, crucial for debugging and error reporting.
-//!
-//! Based on experiments/z3.rs documentation
-//! When refinement type verification fails (e.g., cannot prove `Int{> 0}` for a value),
-//! unsat core extraction identifies the minimal set of conflicting constraints. This
-//! enables precise error messages showing which refinement predicates conflict and why
-//! a type constraint cannot be satisfied.
+//! Extract named Z3 conflicts and independently recheck the raw formulas.
+//! A sufficient conflict need not be irreducible. Neither property establishes
+//! a native Verum certificate or a minimum-cardinality conflict.
+
+mod audit;
+pub use audit::{CoreAudit, CoreCheck, DeletionCheck, Irreducibility};
 
 use std::fmt;
 use std::time::Instant;
@@ -15,8 +11,8 @@ use std::time::Instant;
 use z3::ast::Ast;
 use z3::{SatResult, Solver, ast::Bool};
 
-use verum_common::{List, Map, Maybe, Set, Text};
 use serde::{Deserialize, Serialize};
+use verum_common::{List, Map, Maybe, Set, Text};
 
 // ==================== Core Types ====================
 
@@ -71,7 +67,7 @@ impl fmt::Display for AssertionCategory {
 /// Unsat core result
 #[derive(Debug, Clone)]
 pub struct UnsatCore {
-    /// Core assertions (minimal unsatisfiable subset)
+    /// Independently rechecked unsatisfiable subset
     pub core: List<TrackedAssertion>,
     /// Original assertions count
     pub total_assertions: usize,
@@ -79,8 +75,10 @@ pub struct UnsatCore {
     pub reduction_percent: f64,
     /// Core computation time
     pub time_ms: u64,
-    /// Whether core is minimal
+    /// True only after an independent satisfiable result for every deletion.
     pub is_minimal: bool,
+    /// Machine-readable evidence underlying the summary flag.
+    pub audit: CoreAudit,
 }
 
 impl UnsatCore {
@@ -119,6 +117,10 @@ impl UnsatCore {
             self.reduction_percent
         ));
 
+        explanation.push_str(&format!(
+            "Sufficiency query: {:?}, irreducibility: {:?}\n",
+            self.audit.sufficiency, self.audit.irreducibility
+        ));
         explanation
     }
 }
@@ -131,11 +133,11 @@ pub struct UnsatCoreConfig {
     pub minimize: bool,
     /// Use quick extraction (less minimal but faster)
     pub quick_extraction: bool,
-    /// Maximum iterations for minimization
+    /// Maximum deletion passes. A single ordered pass suffices, zero skips it.
     pub max_iterations: usize,
-    /// Timeout for core extraction
+    /// Total timeout in milliseconds for extraction and all rechecks
     pub timeout_ms: Maybe<u64>,
-    /// Enable proof-based extraction
+    /// Require proof-based extraction. Unsupported by this Z3 adapter.
     pub proof_based: bool,
 }
 
@@ -153,193 +155,81 @@ impl Default for UnsatCoreConfig {
 
 // ==================== Core Extractor ====================
 
-/// Unsat core extractor
-///
-/// Note: In z3 0.19.4, Context is thread-local and doesn't need to be stored.
+/// Named assertions are source identities. They are never used as solver variables.
 pub struct UnsatCoreExtractor {
-    /// Configuration
     config: UnsatCoreConfig,
-    /// Tracked assertions
     assertions: List<TrackedAssertion>,
-    /// Assertion tracking map
-    tracking: Map<Text, Bool>,
 }
 
 impl UnsatCoreExtractor {
-    /// Create new core extractor
     pub fn new(config: UnsatCoreConfig) -> Self {
         Self {
             config,
             assertions: List::new(),
-            tracking: Map::new(),
         }
     }
 
-    /// Track an assertion
     pub fn track(&mut self, assertion: TrackedAssertion) {
-        // Create tracking literal using thread-local context
-        let track_lit = Bool::new_const(assertion.id.as_str());
-        self.tracking.insert(assertion.id.clone(), track_lit);
         self.assertions.push(assertion);
     }
 
-    /// Extract unsat core
+    /// Extract an externally checked conflict. For proof obligations use
+    /// audit_core with a separately identified negated goal to check premises.
     pub fn extract_core(&mut self) -> Result<UnsatCore, Text> {
         let start = Instant::now();
-
-        // Create solver with unsat core tracking
-        let (solver, status) = self.create_tracked_solver()?;
-
-        // Check satisfiability
-        if status != SatResult::Unsat {
-            return Err(Text::from("Formula is not unsatisfiable"));
+        self.named_assertions()?;
+        if self.config.proof_based {
+            return Err("unsupported: proof-based unsat core extraction".into());
         }
-
-        // Extract core
-        let core_ids = if self.config.proof_based {
-            self.extract_proof_based_core(&solver)?
-        } else {
-            self.extract_assumption_based_core(&solver)?
-        };
-
-        // Minimize if requested
-        let final_core = if self.config.minimize && !self.config.quick_extraction {
-            self.minimize_core(core_ids)?
-        } else {
-            core_ids
-        };
-
-        // Build result
-        let core_assertions = self.get_assertions_by_ids(&final_core);
-        let time_ms = start.elapsed().as_millis() as u64;
-
+        let solver = Solver::new();
+        let mut labels = Map::new();
+        let mut assumptions = List::new();
+        for a in &self.assertions {
+            let literal = Bool::fresh_const("verum_conflict");
+            solver.assert(literal.implies(&a.assertion));
+            labels.insert(literal.clone(), a.id.clone());
+            assumptions.push(literal);
+        }
+        match self.query(&solver, start, Some(assumptions.as_slice()))? {
+            CoreCheck::Unsat => {}
+            CoreCheck::Sat => return Err("Formula is satisfiable".into()),
+            other => return Err(format!("Core extraction inconclusive: {other:?}").into()),
+        }
+        let mut ids = Set::new();
+        for literal in solver.get_unsat_core() {
+            let id = labels
+                .get(&literal)
+                .ok_or_else(|| Text::from("unknown tracking literal"))?;
+            if !ids.insert(id.clone()) {
+                return Err("duplicate tracking literal".into());
+            }
+        }
+        if ids.is_empty() {
+            return Err("solver returned an empty tracked conflict".into());
+        }
+        let skipped = self.shrink(&mut ids, start)?;
+        let audit = self.recheck(&ids, None, start, skipped)?;
+        if audit.sufficiency != CoreCheck::Unsat {
+            return Err(format!(
+                "Conflict failed independent recheck: {:?}",
+                audit.sufficiency
+            )
+            .into());
+        }
+        let total = self.assertions.len();
         Ok(UnsatCore {
-            core: core_assertions,
-            total_assertions: self.assertions.len(),
-            reduction_percent: (1.0 - (final_core.len() as f64 / self.assertions.len() as f64))
-                * 100.0,
-            time_ms,
-            is_minimal: self.config.minimize,
+            core: self
+                .assertions
+                .iter()
+                .filter(|a| ids.contains(&a.id))
+                .cloned()
+                .collect(),
+            total_assertions: total,
+            reduction_percent: (1.0 - ids.len() as f64 / total as f64) * 100.0,
+            time_ms: start.elapsed().as_millis() as u64,
+            is_minimal: audit.irreducibility == Irreducibility::Confirmed,
+            audit,
         })
-    }
-
-    /// Create solver with tracked assertions and check with assumptions
-    fn create_tracked_solver(&self) -> std::result::Result<(Solver, SatResult), Text> {
-        let solver = Solver::new();
-
-        // Enable unsat core generation. Forward the configured
-        // per-extraction timeout to Z3 via the same `Params` value
-        // — `Solver::set_params` replaces the entire param set, so
-        // splitting `unsat_core` and `timeout` into separate calls
-        // would erase the first one. Closes the inert-defense
-        // pattern around `UnsatCoreConfig.timeout_ms`: prior to
-        // wiring, the documented timeout had no effect on Z3 and
-        // hostile / pathological assertion sets could spin
-        // unbounded during minimization.
-        let mut params = z3::Params::new();
-        params.set_bool("unsat_core", true);
-        if let Maybe::Some(timeout) = self.config.timeout_ms {
-            params.set_u32("timeout", u32::try_from(timeout).unwrap_or(u32::MAX));
-        }
-        solver
-            .set_params(&params)
-            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
-
-        // Add tracked assertions
-        for assertion in &self.assertions {
-            let track_lit = match self.tracking.get(&assertion.id) {
-                Maybe::Some(lit) => lit,
-                Maybe::None => return Err(Text::from("Missing tracking literal")),
-            };
-
-            // Assert: track_lit => assertion
-            solver.assert(track_lit.implies(&assertion.assertion));
-        }
-
-        // Check with all tracking literals as assumptions
-        let assumptions: List<Bool> = self.tracking.values().cloned().collect();
-        let status = solver.check_assumptions(&assumptions);
-
-        Ok((solver, status))
-    }
-
-    /// Extract core using assumption tracking
-    fn extract_assumption_based_core(
-        &self,
-        solver: &Solver,
-    ) -> std::result::Result<Set<Text>, Text> {
-        let unsat_core = solver.get_unsat_core();
-        let mut core_ids = Set::new();
-
-        for ast in unsat_core {
-            // Find which tracking literal this is by string comparison
-            // (since Z3 ASTs can't be directly compared for equality in safe code)
-            let ast_str = format!("{}", ast);
-            for (id, track_lit) in &self.tracking {
-                let track_str = format!("{}", track_lit);
-                if ast_str == track_str {
-                    core_ids.insert(id.clone());
-                    break;
-                }
-            }
-        }
-
-        Ok(core_ids)
-    }
-
-    /// Extract core using proof
-    fn extract_proof_based_core(&self, solver: &Solver) -> std::result::Result<Set<Text>, Text> {
-        // This would use Z3's proof API to extract a more precise core
-        // For now, fall back to assumption-based
-        self.extract_assumption_based_core(solver)
-    }
-
-    /// Minimize unsat core using deletion-based minimization
-    fn minimize_core(&self, initial_core: Set<Text>) -> std::result::Result<Set<Text>, Text> {
-        let mut core = initial_core.clone();
-        let mut changed = true;
-        let mut iteration = 0;
-
-        while changed && iteration < self.config.max_iterations {
-            changed = false;
-            iteration += 1;
-
-            // Try removing each assertion from the core
-            let current_core = core.clone();
-            for id in current_core.iter() {
-                let mut test_core = core.clone();
-                test_core.remove(id);
-
-                if self.is_unsat_subset(&test_core)? {
-                    core = test_core;
-                    changed = true;
-                }
-            }
-        }
-
-        Ok(core)
-    }
-
-    /// Check if a subset is unsatisfiable
-    fn is_unsat_subset(&self, subset: &Set<Text>) -> std::result::Result<bool, Text> {
-        let solver = Solver::new();
-
-        for assertion in &self.assertions {
-            if subset.contains(&assertion.id) {
-                solver.assert(&assertion.assertion);
-            }
-        }
-
-        Ok(solver.check() == SatResult::Unsat)
-    }
-
-    /// Get assertions by their IDs
-    fn get_assertions_by_ids(&self, ids: &Set<Text>) -> List<TrackedAssertion> {
-        self.assertions
-            .iter()
-            .filter(|a| ids.contains(&a.id))
-            .cloned()
-            .collect()
     }
 }
 
@@ -472,129 +362,6 @@ pub struct CoreAnalysis {
     pub problematic_categories: Map<AssertionCategory, usize>,
     /// Debugging suggestion
     pub suggestion: Text,
-}
-
-// ==================== Core Minimizer ====================
-
-/// Advanced core minimization strategies
-///
-/// Note: In z3 0.19.4, Context is thread-local and doesn't need to be stored.
-pub struct CoreMinimizer;
-
-impl Default for CoreMinimizer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CoreMinimizer {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Binary search minimization
-    pub fn binary_minimize(
-        &self,
-        assertions: &List<TrackedAssertion>,
-    ) -> Result<List<TrackedAssertion>, Text> {
-        if assertions.len() <= 1 {
-            return Ok(assertions.clone());
-        }
-
-        // Split assertions
-        let mid = assertions.len() / 2;
-        let mut left = List::new();
-        let mut right = List::new();
-
-        for (i, assertion) in assertions.iter().enumerate() {
-            if i < mid {
-                left.push(assertion.clone());
-            } else {
-                right.push(assertion.clone());
-            }
-        }
-
-        // Check if left half is unsat
-        if self.is_unsat(&left)? {
-            return self.binary_minimize(&left);
-        }
-
-        // Check if right half is unsat
-        if self.is_unsat(&right)? {
-            return self.binary_minimize(&right);
-        }
-
-        // Need assertions from both halves
-        let mut result = self.binary_minimize(&left)?;
-        result.extend(self.binary_minimize(&right)?);
-        Ok(result)
-    }
-
-    /// Check if assertion set is unsatisfiable
-    fn is_unsat(&self, assertions: &List<TrackedAssertion>) -> Result<bool, Text> {
-        let solver = Solver::new();
-        for assertion in assertions {
-            solver.assert(&assertion.assertion);
-        }
-        Ok(solver.check() == SatResult::Unsat)
-    }
-
-    /// QuickXplain algorithm for minimal core
-    pub fn quickxplain(
-        &self,
-        assertions: &List<TrackedAssertion>,
-    ) -> Result<List<TrackedAssertion>, Text> {
-        if assertions.is_empty() || !self.is_unsat(assertions)? {
-            return Ok(List::new());
-        }
-
-        self.quickxplain_recursive(&List::new(), assertions.clone(), assertions.clone())
-    }
-
-    fn quickxplain_recursive(
-        &self,
-        delta: &List<TrackedAssertion>,
-        c: List<TrackedAssertion>,
-        r: List<TrackedAssertion>,
-    ) -> Result<List<TrackedAssertion>, Text> {
-        if !delta.is_empty() && self.is_unsat(delta)? {
-            return Ok(List::new());
-        }
-
-        if c.len() == 1 {
-            return Ok(c);
-        }
-
-        // Split c into two parts
-        let k = c.len() / 2;
-        let mut c1 = List::new();
-        let mut c2 = List::new();
-
-        for (i, assertion) in c.iter().enumerate() {
-            if i < k {
-                c1.push(assertion.clone());
-            } else {
-                c2.push(assertion.clone());
-            }
-        }
-
-        // Recursive calls
-        let mut delta2 = delta.clone();
-        for item in c2.iter() {
-            delta2.push(item.clone());
-        }
-        let d1 = self.quickxplain_recursive(&delta2, c1, r.clone())?;
-
-        let mut delta1 = delta.clone();
-        for item in d1.iter() {
-            delta1.push(item.clone());
-        }
-        let d2 = self.quickxplain_recursive(&delta1, c2, r)?;
-
-        let mut result = d1;
-        result.extend(d2);
-        Ok(result)
-    }
 }
 
 // ==================== Unsat Core Simplification ====================

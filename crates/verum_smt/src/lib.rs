@@ -573,8 +573,8 @@ pub use tactics::{
     auto_select_tactic_for_goal, global_tactic_cache, select_tactic_from_characteristics,
 };
 pub use unsat_core::{
-    AssertionCategory, CoreAnalysis, CoreMinimizer, TrackedAssertion, UnsatCore, UnsatCoreAnalyzer,
-    UnsatCoreConfig, UnsatCoreExtractor,
+    AssertionCategory, CoreAnalysis, CoreAudit, CoreCheck, DeletionCheck, Irreducibility,
+    TrackedAssertion, UnsatCore, UnsatCoreAnalyzer, UnsatCoreConfig, UnsatCoreExtractor,
 };
 
 // Re-export static verification types for AOT tier
