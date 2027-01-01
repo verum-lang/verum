@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Value,
     bytecode::encode_instructions_with_fixup,
-    instruction::{CompareOp, UnaryFloatOp, UnaryIntOp},
+    instruction::{BinaryFloatOp, CompareOp, UnaryFloatOp, UnaryIntOp},
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::{FunctionDescriptor, ParamDescriptor, XMOD_CALL_ID_BAND_BASE},
     types::{CbgrTier, FieldDescriptor, Mutability, TypeDescriptor, TypeKind},
@@ -595,3 +595,6 @@ fn indirect_store_rechecks_the_issued_words_at_drop() {
         }
     }
 }
+
+#[path = "record_calls/entry.rs"]
+mod entry;

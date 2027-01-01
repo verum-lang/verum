@@ -23,6 +23,9 @@ use verum_common::well_known_types::WellKnownType;
 pub(in super::super) fn handle_new(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    // A frame-local record proof only starts at the first opcode. The
+    // complete instruction and resume boundary are verified by the plan.
+    let at_entry = state.pc() == 1;
     let dst = read_reg(state)?;
     let type_id_val = read_varint(state)? as u32;
     let type_id = TypeId(type_id_val);
@@ -49,8 +52,12 @@ pub(in super::super) fn handle_new(
     state.record_allocation();
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-    if type_id.0 >= TypeId::FIRST_USER && state.transient.local_lists.has_private_arrays() {
-        Locals::transfer_fields(state, dst, obj, field_count);
+    if type_id.0 >= TypeId::FIRST_USER {
+        if state.transient.local_lists.has_private_arrays() {
+            Locals::transfer_fields(state, dst, obj, field_count);
+        } else if at_entry && state.call_stack.depth() == 1 {
+            Locals::begin_record(state, dst, &obj, field_count);
+        }
     }
     Ok(DispatchResult::Continue)
 }
@@ -1397,6 +1404,9 @@ pub(super) fn set_field(
     // `ptr` is a live, aligned, mutable heap object.
     let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE + field_offset) as *mut Value };
     unsafe { *data_ptr = value };
+    if state.transient.local_lists.has_record() {
+        Locals::record_field(state, obj, field_idx, value);
+    }
     Ok(DispatchResult::Continue)
 }
 

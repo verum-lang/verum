@@ -203,7 +203,7 @@ impl RecordReaders {
         }
         let body = Body::read_with(module, f, super::Vocabulary::Record, None)?;
         self.charge(body.steps.len())?;
-        let mut labels = vec![false; body.steps.len()];
+        let mut facts = vec![StoreFacts::default(); body.steps.len()];
         for (index, step) in body.steps.iter().enumerate() {
             if step.borrow.is_some()
                 || step.writes == Some(parameter)
@@ -212,7 +212,7 @@ impl RecordReaders {
                 return None;
             }
             if let Some(target) = step.target {
-                labels[target] = true;
+                facts[target].entry = true;
             }
             if let Some(args) = step.args {
                 if step.receiver.is_none() {
@@ -285,10 +285,7 @@ impl RecordReaders {
                                 && idx != slot
                                 && value != slot =>
                         {
-                            numeric_store(&body, &labels, body.index(s.pc)?, value)?;
-                            // A numeric producer can still change the erased
-                            // word. Include cold edges and forwarded parameters.
-                            self.stores = FieldStores::Possible;
+                            facts[body.index(s.pc)?].projected_store = Some(value);
                         }
                         I::Call { func_id, args, .. }
                             if forwarding && args.count == 1 && args.start == slot =>
@@ -309,6 +306,16 @@ impl RecordReaders {
                 }
                 Some(s.writes != Some(slot))
             })?;
+        }
+        // Projections can be taken in a different order from the stores.
+        // Check their values once in wire order so that a backwards walk
+        // can only cross stores already checked in this frame.
+        for (store, fact) in facts.iter().enumerate() {
+            if let Some(value) = fact.projected_store {
+                numeric_store(&body, &facts, store, value)?;
+                // Even a numeric producer can change the erased word.
+                self.stores = FieldStores::Possible;
+            }
         }
         Some(())
     }
@@ -364,12 +371,18 @@ pub(super) fn overwritten_on_success(body: &Body<'_>, temp: Reg, loan_index: usi
     Some(())
 }
 
-// Numeric writes require a dominating numeric producer in this block.
-// A branch or handler must not enter between it and the store. Cross
-// only operations with a known, single destination and no hidden writes.
-fn numeric_store(body: &Body<'_>, labels: &[bool], store: usize, value: Reg) -> Maybe<()> {
+#[derive(Clone, Copy, Default)]
+struct StoreFacts {
+    entry: bool,
+    projected_store: Maybe<Reg>,
+}
+
+// Trace the stored word back through copies in one basic block. An earlier
+// checked field store writes a collection element, never a register. Do not
+// cross an arbitrary store, a call, or an incoming branch/handler edge.
+fn numeric_store(body: &Body<'_>, facts: &[StoreFacts], store: usize, mut value: Reg) -> Maybe<()> {
     for i in (0..store).rev().take(16) {
-        if labels[i + 1] {
+        if facts[i + 1].entry {
             return None;
         }
         let step = &body.steps[i];
@@ -380,8 +393,16 @@ fn numeric_store(body: &Body<'_>, labels: &[bool], store: usize, value: Reg) -> 
             {
                 return Some(());
             }
-            I::BinaryI { dst, .. } | I::LoadI { dst, .. } | I::GetF { dst, .. } if dst != value => {
-            }
+            I::Mov { dst, src } if dst == value => value = src,
+            I::BinaryI { dst, .. }
+            | I::BinaryF { dst, .. }
+            | I::LoadI { dst, .. }
+            | I::LoadF { dst, .. }
+            | I::LoadK { dst, .. }
+            | I::Mov { dst, .. }
+            | I::GetF { dst, .. }
+                if dst != value => {}
+            I::SetE { .. } if facts[i].projected_store.is_some() => {}
             _ => return None,
         }
     }

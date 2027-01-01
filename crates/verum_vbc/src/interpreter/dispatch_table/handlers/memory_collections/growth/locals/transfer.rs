@@ -17,7 +17,7 @@ use crate::{
     types::{TypeId, TypeKind, TypeRef},
 };
 
-pub(super) const MAX_FIELDS: usize = 4;
+pub(super) use crate::interpreter::transient::MAX_RECORD_FIELDS as MAX_FIELDS;
 const MAX_DROPS: usize = 16;
 const SITES: usize = 64;
 

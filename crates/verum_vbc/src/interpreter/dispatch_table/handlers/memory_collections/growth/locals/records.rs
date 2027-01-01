@@ -1,4 +1,4 @@
-//! Proof-carrying ownership for the arrays moved by a terminal constructor.
+//! Proof-carrying ownership for arrays of a returned or frame-local record.
 //! Store allocation identities, never pointers to a stack frame. A missed
 //! check retains storage and cannot change ordinary typed destruction.
 use super::super::super::DirectRecord;
@@ -13,9 +13,15 @@ const MAX_SITES: usize = 32;
 const MAX_LIVE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
+enum Producer {
+    Return(FunctionId),
+    Entry { fields: u8 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Site {
     caller: FunctionId,
-    producer: FunctionId,
+    producer: Producer,
     resume: u32,
     output: Reg,
     kind: TypeId,
@@ -111,7 +117,7 @@ impl Locals {
         let depth = state.call_stack.depth().checked_sub(1)?;
         let site = Site {
             caller: parent.function,
-            producer: frame.function,
+            producer: Producer::Return(frame.function),
             resume: frame.return_pc,
             output: frame.return_reg,
             kind: record.type_id(),
@@ -129,6 +135,58 @@ impl Locals {
         {
             return None;
         }
+        Self::issue_record(state, site, depth, parent.reg_base, record, fields)
+    }
+
+    // Local construction starts with the record, before its arrays exist.
+    // Authorize the complete producer and all consumers before opening the
+    // first field. An ordinary callee may have aliases in its caller.
+    pub(in crate::interpreter) fn begin_record(
+        state: &mut InterpreterState,
+        output: Reg,
+        record: &Object,
+        count: usize,
+    ) -> Maybe<()> {
+        let frame = state.call_stack.current()?;
+        if state.call_stack.depth() != 1
+            || !(1..=MAX_FIELDS).contains(&count)
+            || !frame.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || output.0 >= frame.reg_count
+            || !eligible(state, frame.function)
+            || frame.reg_count != state.module.get_function(frame.function)?.register_count
+            || !record.header().flags.is_empty()
+            || state.transient.local_lists.records.departing(1)
+        {
+            return None;
+        }
+        let site = Site {
+            caller: frame.function,
+            producer: Producer::Entry {
+                fields: count as u8,
+            },
+            resume: state.pc(),
+            output,
+            kind: record.type_id(),
+        };
+        Self::issue_record(
+            state,
+            site,
+            1,
+            frame.reg_base,
+            record,
+            [const { None }; MAX_FIELDS],
+        )
+    }
+
+    fn issue_record(
+        state: &mut InterpreterState,
+        site: Site,
+        depth: usize,
+        base: u32,
+        record: &Object,
+        fields: [Maybe<Field>; MAX_FIELDS],
+    ) -> Maybe<()> {
         let records = &mut state.transient.local_lists.records;
         if records.active.len() >= MAX_LIVE || records.awaiting.is_some() {
             return None;
@@ -137,17 +195,25 @@ impl Locals {
             Some(i) => i,
             None if records.plans.len() < MAX_SITES => {
                 let i = records.plans.len();
-                records.plans.push((
-                    site,
-                    RecordPlan::prove(
+                let plan = match site.producer {
+                    Producer::Return(id) => RecordPlan::prove(
                         &state.module,
-                        site.producer,
+                        id,
                         site.caller,
                         site.resume,
                         site.output,
                         site.kind,
                     ),
-                ));
+                    Producer::Entry { fields } => RecordPlan::prove_local(
+                        &state.module,
+                        site.caller,
+                        site.resume,
+                        site.output,
+                        site.kind,
+                        usize::from(fields),
+                    ),
+                };
+                records.plans.push((site, plan));
                 i
             }
             _ => return None,
@@ -164,7 +230,6 @@ impl Locals {
             return None;
         }
         let binding = plan.binding;
-        let base = parent.reg_base;
         let generation = slot_generation(state, base, binding)?;
         let active = &mut state.transient.local_lists.records.active;
         // Re-entry at the same store can abandon an older aggregate but
@@ -179,6 +244,82 @@ impl Locals {
             fields,
             record: Allocation::issued(record),
         });
+        Some(())
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn has_record(&self) -> bool {
+        !self.records.active.is_empty()
+    }
+
+    // Called only after an ordinary in-bounds store. A skipped store leaves
+    // a hole and disqualifies the entire ticket, including its other fields.
+    pub(in crate::interpreter) fn record_field(
+        state: &mut InterpreterState,
+        obj: Reg,
+        field: usize,
+        value: Value,
+    ) -> Maybe<()> {
+        let records = &state.transient.local_lists.records;
+        let t = records.active.first()?;
+        let site = records.plans[t.index].0;
+        let Producer::Entry { fields } = site.producer else {
+            return None;
+        };
+        let parent = state.get_reg(obj);
+        if state.call_stack.depth() != 1
+            || t.depth != 1
+            || site.output != obj
+            || !parent.is_regular_ptr()
+            || t.record.address != parent.as_ptr::<u8>().addr()
+            || field >= usize::from(fields)
+            || t.fields[field].is_some()
+            || !value.is_regular_ptr()
+        {
+            return None;
+        }
+        let decl = state.module.get_type(site.kind)?.fields.get(field)?;
+        let Some(crate::types::TypeRef::Array { length, .. }) = &decl.declaration_type else {
+            return None;
+        };
+        let len = usize::try_from(*length).ok()?;
+        let owner = state
+            .heap
+            .get_object(value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
+        if owner.type_id() != TypeId::LIST || owner.header().size as usize != 3 * size_of::<Value>()
+        {
+            return None;
+        }
+        let addr = Value::from_bits(u64::from_ne_bytes(
+            owner.data_slice()[16..24].try_into().ok()?,
+        ));
+        if !addr.is_regular_ptr() {
+            return None;
+        }
+        let backing = state
+            .heap
+            .get_object(addr.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
+        if backing.type_id() != TypeId::UNIT
+            || owner.epoch() != t.record.epoch
+            || backing.epoch() != t.record.epoch
+            || t.fields.iter().flatten().any(|f| {
+                f.owner.address == owner.as_ptr().addr()
+                    || f.backing.address == backing.as_ptr().addr()
+            })
+        {
+            return None;
+        }
+        let pair = Field::issued(&owner, &backing, len);
+        super::live_array(
+            state,
+            (&pair.owner, &pair.backing),
+            pair.capacity,
+            len,
+            value,
+            parent,
+            ArrayAccess::Direct,
+        )?;
+        state.transient.local_lists.records.active[0].fields[field] = Some(pair);
         Some(())
     }
 
@@ -215,6 +356,11 @@ impl Locals {
             return None;
         }
         let count = ticket.fields.iter().flatten().count();
+        if let Producer::Entry { fields } = site.producer
+            && count != usize::from(fields)
+        {
+            return None;
+        }
         let record = ticket.record.live(
             state,
             value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
@@ -245,7 +391,7 @@ impl Locals {
             // Each field came from a fully scanned, exclusive pair. Only a
             // closed graph of positional readers can preserve that fact.
             // All allocation, projection and CBGR checks above still apply.
-            if !plan.fields_unchanged() {
+            if matches!(site.producer, Producer::Entry { .. }) || !plan.fields_unchanged() {
                 super::scalar_prefix(&pair.1, field.length)?;
             }
             retired.0[i] = Some(pair);
@@ -259,7 +405,7 @@ pub(in crate::interpreter) struct Retired([Maybe<(Object, Object)>; MAX_FIELDS])
 impl Retired {
     pub(in crate::interpreter) fn release(self, state: &mut InterpreterState) {
         for (owner, backing) in self.0.into_iter().rev().flatten() {
-            // SAFETY: exclusive, disjoint identities issued by transfer_fields
+            // SAFETY: exclusive, disjoint identities issued at construction
             // and just revalidated. Only callback-free owner retirement ran
             // since the final validation. No reader exposes either address.
             unsafe {

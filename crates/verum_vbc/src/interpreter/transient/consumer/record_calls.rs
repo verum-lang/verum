@@ -1,5 +1,5 @@
-//! A returned aggregate may release its private array storage at the caller's
-//! typed drop. Prove the path of the returned handle and each loan separately.
+//! A returned or locally built aggregate may release its private array storage
+//! at typed drop. Prove the path of the handle and each loan separately.
 //! A parameter type or a successful return alone cannot prove confinement.
 
 use super::{
@@ -8,6 +8,10 @@ use super::{
     record_readers::{FieldStores, ReaderGuard, RecordReaders},
 };
 use crate::{TypeId, interpreter::InterpreterState};
+
+mod local;
+
+pub(in crate::interpreter) const MAX_RECORD_FIELDS: usize = 4;
 
 pub(in crate::interpreter) struct RecordPlan {
     pub binding: Reg,
@@ -80,7 +84,23 @@ impl RecordPlan {
         if dst != output || target != producer {
             return None;
         }
-        let mut pc = resume as usize;
+        Self::consumer(module, parent, body, start, output, owner, None)
+    }
+
+    // Both producers leave a private handle immediately before the binding
+    // move. Only a local construction proves every field's declaration.
+    fn consumer(
+        module: &VbcModule,
+        parent: &super::Function,
+        body: Body<'_>,
+        start: usize,
+        output: Reg,
+        owner: TypeId,
+        local_fields: Maybe<usize>,
+    ) -> Maybe<Self> {
+        let caller = parent.id;
+        let ty = TypeRef::Concrete(owner);
+        let mut pc = body.steps.get(start)?.pc;
         let I::Mov { src, dst: binding } = decode_instruction(body.wire, &mut pc).ok()? else {
             return None;
         };
@@ -89,6 +109,9 @@ impl RecordPlan {
             || usize::from(binding.0.min(output.0)) < parent.params.len()
         {
             return None;
+        }
+        if local_fields.is_some() {
+            local::lifetime(&body, start, binding)?;
         }
         // Cover the whole caller, including earlier slot lifetimes, cold
         // branches and handlers. Keep the original site bound and method
@@ -134,7 +157,7 @@ impl RecordPlan {
                 || step.receiver.is_some()
                 || matches!(step.prefix, super::Prefix::Observer)
             {
-                plan.stores = FieldStores::Unresolved;
+                plan.stores = plan.stores.max(FieldStores::Unresolved);
             }
             if step.receiver.is_some()
                 && let Some(target) = step.exact_call
@@ -146,9 +169,19 @@ impl RecordPlan {
             }
             let mut at = step.pc;
             match decode_instruction(body.wire, &mut at).ok()? {
-                I::LoadUnit { dst } if dst == binding => {}
+                I::LoadUnit { dst } if dst == binding && local_fields.is_none() => {}
                 I::DropTyped { src, type_ref } if src == binding && type_ref == ty => {
                     drop_seen = true
+                }
+                I::GetF {
+                    dst,
+                    obj,
+                    field_idx,
+                } if obj == binding
+                    && dst != output
+                    && local_fields.is_some_and(|n| (field_idx as usize) < n) =>
+                {
+                    local::field_loan(&body, i, binding, dst, &mut plan.stores)?
                 }
                 I::Ref { src, .. } if src == binding => {
                     plan.loan(module, &body, i, owner, false, &mut loans)?
