@@ -472,12 +472,12 @@ impl ExportTable {
         ExportAction::Conflict(existing)
     }
 
-    pub(super) fn merge_into(
-        &self,
+    pub(super) fn merge_into<'a>(
+        items: impl Iterator<Item = &'a ExportedItem>,
         target: &mut Shared<crate::ModuleInfo>,
         changes: &mut ExportChanges,
     ) {
-        for (_, item) in self.all_exports() {
+        for item in items {
             // Glob conflicts retain the existing declaration. Explicit
             // declarations use the same decision and diagnose the conflict.
             match target.exports.export_action(item) {
@@ -511,6 +511,10 @@ impl ExportTable {
     /// Get all exported items
     pub fn all_exports(&self) -> impl Iterator<Item = (&Text, &ExportedItem)> {
         self.exports.iter()
+    }
+
+    pub(super) fn items(&self) -> impl Iterator<Item = &ExportedItem> {
+        self.exports.values()
     }
 
     /// Get exports of a specific kind
@@ -1213,23 +1217,30 @@ fn propagate_submodule_reexports(
 pub fn resolve_glob_reexports(module_registry: &mut crate::ModuleRegistry) -> ModuleResult<usize> {
     let (mut globs, mut inline) = reexport_queues(module_registry);
     let mut added = 0;
-    while !globs.pending.is_empty() || !inline.pending.is_empty() {
+    while globs.has_work() || inline.has_work() {
         let local_count = module_registry.data.modules.len();
 
         // All globs read the same snapshot. Inline surfaces see the result
         // of that entire wave, then publish their own changes together.
         let mut glob_changes = List::new();
         for (target, source) in globs.take_wave(module_registry) {
-            added += merge_and_track(module_registry, target, &source.exports, &mut glob_changes);
+            added += merge_and_track(
+                module_registry,
+                target,
+                source.exports.items(),
+                &mut glob_changes,
+            );
         }
         inline.wake(&glob_changes);
         let mut inline_changes = List::new();
         for (target, child) in inline.take_wave(module_registry) {
-            let exports = inline_surface(&child);
-            if exports.is_empty() {
+            // An empty surface is not a write. Peek without consuming
+            // the first declaration or scanning the child twice.
+            let mut items = inline_surface(&child).peekable();
+            if items.peek().is_none() {
                 continue;
             }
-            added += merge_and_track(module_registry, target, &exports, &mut inline_changes);
+            added += merge_and_track(module_registry, target, items, &mut inline_changes);
         }
 
         // Lifting a child onto an inherited parent can promote that parent
@@ -1249,14 +1260,14 @@ pub fn resolve_glob_reexports(module_registry: &mut crate::ModuleRegistry) -> Mo
     Ok(added)
 }
 
-fn merge_and_track(
+fn merge_and_track<'a>(
     registry: &mut crate::ModuleRegistry,
     target: ModuleId,
-    exports: &ExportTable,
+    items: impl Iterator<Item = &'a ExportedItem>,
     changed: &mut List<ModuleId>,
 ) -> usize {
     let mut changes = ExportChanges::default();
-    registry.merge_exports_to_module(target, exports, &mut changes);
+    registry.merge_exports_to_module(target, items, &mut changes);
     // Edges with the same target are contiguous in declaration order.
     if (changes.added != 0 || changes.replaced_module) && changed.last() != Some(&target) {
         changed.push(target);
@@ -1271,22 +1282,43 @@ struct ReexportQueue {
     edges: List<(ModuleId, ModuleId)>,
     dependents: Map<ModuleId, List<usize>>,
     pending: List<usize>,
+    started: bool,
+    needs_sort: bool,
 }
 
 impl ReexportQueue {
     fn link(&mut self, source: ModuleId, target: ModuleId) {
-        let index = self.edges.len();
         self.edges.push((source, target));
-        self.dependents.entry(source).or_default().push(index);
-        self.pending.push(index);
+    }
+
+    fn has_work(&self) -> bool {
+        (!self.started && !self.edges.is_empty()) || !self.pending.is_empty()
     }
 
     fn wake(&mut self, sources: &[ModuleId]) {
+        // The first wave already includes every edge in declaration order.
+        // A stable registry never needs a reverse index or a pending list.
+        if !self.started || sources.is_empty() || self.edges.is_empty() {
+            return;
+        }
+        if self.dependents.is_empty() {
+            for (index, &(source, _)) in self.edges.iter().enumerate() {
+                self.dependents.entry(source).or_default().push(index);
+            }
+        }
         for source in sources {
             if let Some(indices) = self.dependents.get(source) {
-                for &index in indices {
-                    self.pending.push(index);
+                // Each source owns a strictly increasing run of indices.
+                // Only overlapping runs can require a sort.
+                let mut run: &[usize] = indices;
+                if let Some(&last) = self.pending.last() {
+                    if last > run[0] {
+                        self.needs_sort = true;
+                    } else if last == run[0] {
+                        run = &run[1..];
+                    }
                 }
+                self.pending.extend(run.iter().copied());
             }
         }
     }
@@ -1295,13 +1327,8 @@ impl ReexportQueue {
         &mut self,
         registry: &crate::ModuleRegistry,
     ) -> List<(ModuleId, Shared<crate::ModuleInfo>)> {
-        // A source can change during both phases. Visit each edge once
-        // in original order, regardless of the order of notifications.
-        self.pending.sort_unstable();
-        self.pending.dedup();
         let mut updates = List::new();
-        for &index in &self.pending {
-            let (source, target) = self.edges[index];
+        let mut snapshot = |(source, target)| {
             // Queue construction already observed the catalog and the
             // original path or alias. An extra ID read here would report
             // an alias target as a direct owner in observed_module_paths.
@@ -1310,8 +1337,23 @@ impl ReexportQueue {
             {
                 updates.push((target, module));
             }
+        };
+        if !self.started {
+            self.started = true;
+            for &edge in &self.edges {
+                snapshot(edge);
+            }
+        } else {
+            if self.needs_sort {
+                self.pending.sort_unstable();
+                self.pending.dedup();
+                self.needs_sort = false;
+            }
+            for &index in &self.pending {
+                snapshot(self.edges[index]);
+            }
+            self.pending.clear();
         }
-        self.pending.clear();
         updates
     }
 }
@@ -1361,14 +1403,11 @@ fn reexport_queues(registry: &crate::ModuleRegistry) -> (ReexportQueue, Reexport
 /// imports. Glob imports only become available in the child's table here.
 /// Lift genuine re-exports only. The child's own declarations and bare
 /// module names stay in the child. Preserve visibility and contracts.
-fn inline_surface(child: &crate::ModuleInfo) -> ExportTable {
-    let mut surface = ExportTable::new();
-    for (_, item) in child.exports.all_exports() {
-        if item.kind != ExportKind::Module && item.source_module != child.id {
-            let _ = surface.add_export(item.clone());
-        }
-    }
-    surface
+fn inline_surface(child: &crate::ModuleInfo) -> impl Iterator<Item = &ExportedItem> {
+    child
+        .exports
+        .items()
+        .filter(move |item| item.kind != ExportKind::Module && item.source_module != child.id)
 }
 
 /// Resolve the ExportKind for specific item re-exports after all modules are loaded.

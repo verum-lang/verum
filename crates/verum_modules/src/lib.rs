@@ -1007,14 +1007,14 @@ impl ModuleRegistry {
         source_exports: &exports::ExportTable,
     ) -> usize {
         let mut changes = exports::ExportChanges::default();
-        self.merge_exports_to_module(target_id, source_exports, &mut changes);
+        self.merge_exports_to_module(target_id, source_exports.items(), &mut changes);
         changes.added
     }
 
-    fn merge_exports_to_module(
+    fn merge_exports_to_module<'a>(
         &mut self,
         target_id: ModuleId,
-        source_exports: &exports::ExportTable,
+        items: impl Iterator<Item = &'a exports::ExportedItem>,
         changes: &mut exports::ExportChanges,
     ) {
         // Never take a second handle to a local target. It may already
@@ -1041,7 +1041,7 @@ impl ModuleRegistry {
             .modules
             .get_mut(&target_id)
             .expect("local or promoted module");
-        source_exports.merge_into(slot, changes);
+        exports::ExportTable::merge_into(items, slot, changes);
     }
 
     /// Check if a module exists

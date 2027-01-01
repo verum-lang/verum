@@ -332,6 +332,75 @@ fn inherited_duplicate_promotes_the_same_handle_but_shadowing_detaches_it() {
 }
 
 #[test]
+fn empty_inline_surface_is_read_only_and_a_real_duplicate_is_a_write() {
+    let mut base = ModuleRegistry::new();
+    let facade = base.register(module(
+        1,
+        "facade",
+        "public module surface { public fn own() -> Int { 1 } }",
+    ));
+    base.freeze();
+    let mut registry = ModuleRegistry::with_immutable_parent(&base);
+    let child = registry.register(module(2, "facade.surface", "public fn own() -> Int { 1 }"));
+    let (mut observed, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_glob_reexports(&mut observed).unwrap(), 0);
+    assert_eq!(observed.generation(), registry.generation());
+    assert_eq!(observed.all_local_modules().count(), 1);
+    assert!(receipt.unchanged(&registry));
+
+    let source = module(
+        3,
+        "provider",
+        "public(cog) type Local is (); public module nested {}",
+    );
+    assert_eq!(registry.add_exports_to_module(child, &source.exports), 2);
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 1);
+    let parent = registry.get(facade).unwrap();
+    let name = Text::from("Local");
+    assert_eq!(parent.exports.get(&name), source.exports.get(&name));
+    assert!(
+        !parent
+            .exports
+            .public_exports()
+            .any(|item| item.name == "Local")
+    );
+    assert!(!parent.exports.contains("nested"));
+    assert!(!parent.exports.contains("own"));
+
+    let (mut repeated, receipt) = registry.observe_snapshot();
+    assert_eq!(resolve_glob_reexports(&mut repeated).unwrap(), 0);
+    assert_eq!(repeated.generation().1, registry.generation().1 + 1);
+    assert!(!receipt.unchanged(&registry));
+    assert!(std::ptr::eq(&*parent, &*repeated.get(facade).unwrap()));
+}
+
+#[test]
+fn glob_and_inline_notifications_visit_each_consumer_once_per_wave() {
+    let mut registry = ModuleRegistry::new();
+    registry.register(module(1, "first", "public fn one() -> Int { 1 }"));
+    registry.register(module(2, "second", "public fn two() -> Int { 2 }"));
+    registry.register(module(
+        3,
+        "facade",
+        "public mount first.*; public module surface { public mount second.*; }",
+    ));
+    registry.register(module(4, "facade.surface", "public mount second.*;"));
+    let a = registry.register(module(5, "consumer_a", "public mount facade.*;"));
+    let b = registry.register(module(6, "consumer_b", "public mount facade.*;"));
+    let generation = registry.generation().1;
+    // Four initial globs, one lift, then both consumers once despite
+    // receiving two notifications about the same facade.
+    assert_eq!(resolve_glob_reexports(&mut registry).unwrap(), 9);
+    assert_eq!(registry.generation().1, generation + 7);
+    for target in [a, b] {
+        let scope = registry.get(target).unwrap();
+        for name in ["surface", "one", "two"] {
+            assert!(scope.exports.contains(name));
+        }
+    }
+}
+
+#[test]
 fn conflicting_speculative_exports_preserve_snapshots_and_invalidate_the_receipt() {
     let mut base = ModuleRegistry::new();
     let id = base.register(module(1, "provider", "public fn answer() -> Int { 42 }"));
