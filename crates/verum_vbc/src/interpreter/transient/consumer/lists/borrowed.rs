@@ -45,14 +45,23 @@ pub(super) fn prove(
     after_push: u32,
 ) -> Maybe<ListPlan> {
     let mut binding = None;
-    let mut constructor = false;
-    for step in &body.steps {
+    let mut constructor = None;
+    let mut reused = false;
+    for (index, step) in body.steps.iter().enumerate() {
+        // References name physical slots across writes, even when the
+        // preceding value is dead. Keep their exclusion function-wide.
+        if step.borrow == Some(root) || step.receiver == Some(root) {
+            return None;
+        }
         if step.writes != Some(root) && !step.operand(root) {
             continue;
         }
         let mut pc = step.pc;
         match decode_instruction(body.wire, &mut pc).ok()? {
-            I::NewList { dst, .. } if dst == root && !constructor => constructor = true,
+            I::NewList { dst, .. } if dst == root && constructor.is_none() => {
+                constructor = Some(index);
+            }
+            _ if constructor.is_none() => reused = true,
             I::ListPush { list, val }
                 if list == root && val != root && pc == after_push as usize => {}
             I::Mov { src, dst } if src == root && dst != root && binding.is_none() => {
@@ -60,6 +69,19 @@ pub(super) fn prove(
             }
             _ => return None,
         }
+    }
+    let start = constructor?;
+    if reused {
+        // Register allocation can reuse a dead temporary as the owner.
+        // Only ignore prefix uses unreachable from this definition. Walk
+        // every back edge and handler, including cold exception paths.
+        let boundary = body.steps[start].pc;
+        body.walk(start, None, |step| {
+            if step.pc < boundary && (step.writes == Some(root) || step.operand(root)) {
+                return None;
+            }
+            Some(true)
+        })?;
     }
     let binding = binding?;
     let mut borrow = None;
@@ -118,8 +140,7 @@ pub(super) fn prove(
     let I::Call { dst, args, func_id } = decode_instruction(body.wire, &mut pc).ok()? else {
         return None;
     };
-    if !constructor
-        || src != temp
+    if src != temp
         || dst != temp
         || args.count != 1
         || args.start != argument

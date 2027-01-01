@@ -2590,6 +2590,9 @@ fn a_terminal_cleanup_needs_a_fresh_unit_result_no_user_drop_and_remaining_fuel(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BorrowUse {
     Read,
+    CounterPrefix,
+    CounterBackedge,
+    CounterAddress,
     FinalDrop,
     ScopeExit,
     Rebind,
@@ -2621,16 +2624,29 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
         TypeId::INT
     });
     owner.register_count = 12;
-    let mut ops = List::from(vec![
-        I::LoadI {
-            dst: Reg(8),
-            value: 0,
-        },
-        I::LoadI {
-            dst: Reg(9),
-            value: 3,
-        },
-    ]);
+    let mut ops = List::from_single(I::LoadI { dst: Reg(8), value: 0 });
+    let prior_read = if matches!(
+        usage,
+        BorrowUse::CounterPrefix | BorrowUse::CounterBackedge | BorrowUse::CounterAddress
+    ) {
+        // r1's previous lifetime computes the actual trip count. The last
+        // read is a separate target, before any overwrite by NewList.
+        ops.push(I::LoadI { dst: ARRAY, value: 0 });
+        for _ in 0..3 {
+            ops.push(I::UnaryI { op: UnaryIntOp::Inc, dst: ARRAY, src: ARRAY });
+        }
+        ops.push(if usage == BorrowUse::CounterAddress {
+            I::Ref { dst: Reg(11), src: ARRAY }
+        } else {
+            I::LoadUnit { dst: Reg(11) }
+        });
+        let read = ops.len();
+        ops.push(I::Mov { dst: Reg(9), src: ARRAY });
+        Some(read)
+    } else {
+        ops.push(I::LoadI { dst: Reg(9), value: 3 });
+        None
+    };
     if let Some(receiver) = prior {
         assert_eq!(usage, BorrowUse::FinalDrop);
         owner.register_count = 26;
@@ -2769,6 +2785,16 @@ fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpr
         src: Reg(5),
         type_ref: fixed_ints(),
     });
+    if let Some(read) = prior_read {
+        // Only the target differs. Neither cold edge is taken, but the
+        // first one can expose the new owner to the old Mov.
+        let target = if usage == BorrowUse::CounterBackedge { read } else { start };
+        ops.push(I::LoadFalse { dst: Reg(10) });
+        ops.push(I::JmpIf {
+            cond: Reg(10),
+            offset: target as i32 - ops.len() as i32,
+        });
+    }
     if scoped {
         // The borrow is dead at TryEnd, but r1 still owns the temporary.
         // A later, independent cleanup can release it only with a proven
@@ -3054,6 +3080,55 @@ fn terminal_glue_distinguishes_a_receiver_collision_from_use_of_the_producer() {
             };
             assert_eq!(after.total_frees - before.total_frees, freed, "{receiver:?} {index}");
             assert_eq!(vm.state.heap.allocated() == live, freed == 13);
+        }
+    }
+}
+
+#[test]
+fn borrowed_array_reuse_excludes_only_a_disjoint_scalar_prefix() {
+    const PAIR: usize = 2 * OBJECT_HEADER_SIZE + (3 + 64) * size_of::<Value>();
+    const CHARGE: usize = 4 * OBJECT_HEADER_SIZE + (3 + 16 + 32 + 64) * size_of::<Value>();
+    // Counter setup, three fills with reader and both branches, final Ret.
+    const STEPS: u64 = 7 + 3 * (301 + 13 + 2 + 3) + 1;
+    for usage in [
+        BorrowUse::CounterPrefix,
+        BorrowUse::CounterBackedge,
+        BorrowUse::CounterAddress,
+    ] {
+        for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {
+            let objects = vm.state.heap.object_count();
+            let bytes = vm.state.heap.allocated();
+            let freed = vm.state.heap.stats().total_frees;
+            // Capture every invocation before asserting the live trajectory.
+            // A whole-function veto would retain 6, 12, 18, 24 objects.
+            let mut samples = [(0, 0, 0); 4];
+            for sample in &mut samples {
+                let start = vm.state.global_instruction_count;
+                let before = vm.state.heap.stats().clone();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+                assert_eq!(vm.state.global_instruction_count - start, STEPS);
+                let heap = &vm.state.heap;
+                assert_eq!(heap.stats().total_allocs - before.total_allocs, 12);
+                assert_eq!(heap.stats().total_bytes - before.total_bytes, 3 * CHARGE as u64);
+                *sample = (
+                    heap.object_count() - objects,
+                    heap.allocated() - bytes,
+                    heap.stats().total_frees - freed,
+                );
+            }
+            let expected: [_; 4] = std::array::from_fn(|i| {
+                let calls = i + 1;
+                if index == 0 {
+                    // Validation alone supplies no image-local release authority.
+                    (12 * calls, 3 * calls * CHARGE, 0)
+                } else {
+                    // The first handoff is cold. Each refused invocation
+                    // keeps three pairs but retires the superseded buffers.
+                    let pairs = if usage == BorrowUse::CounterPrefix { 1 } else { 3 * calls };
+                    (2 * pairs, pairs * PAIR, (12 * calls - 2 * pairs) as u64)
+                }
+            });
+            assert_eq!(samples, expected, "{usage:?} image={index}");
         }
     }
 }
