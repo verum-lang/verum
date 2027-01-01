@@ -1,20 +1,119 @@
 // =============================================================================
 // core-tests/net/quic/recovery/cc/new_reno/unit_test.vr
 // =============================================================================
-// Conformance tests for `core.net.quic.recovery.cc.new_reno`: RFC 9002
-// `NewReno` initial congestion window invariant and recovery-exit safety.
+// Conformance tests for `core.net.quic.recovery.cc.new_reno`: RFC 9002 §7
+// NewReno congestion controller (initial window, slow start, pacing rate,
+// loss recovery halving & idempotence, MIN_WINDOW_BYTES floor, recovery exit,
+// congestion avoidance growth, and PTO preservation).
 // =============================================================================
 
 mount core.prelude.*;
+mount core.time.duration.Duration;
 mount core.time.instant.Instant;
+mount core.net.quic.recovery.cc.CongestionCtrl;
 mount core.net.quic.recovery.cc.new_reno.NewReno;
 
+// RFC 9002 §7.2 constants matching `core.net.quic.recovery.cc`.
+const MDS: UInt32 = 1200_u32;
+const INIT_CWND: UInt32 = 12_000_u32;
+const MIN_CWND: UInt32 = 2_400_u32;
+
 @test
-fn test_new_reno_initial_window_and_recovery_exit() {
+fn test_new_reno_initial_state() {
+    let cc = NewReno.new();
+    assert_eq(cc.window(), INIT_CWND);
+    assert_eq(cc.bytes_in_flight(), 0_u32);
+    assert(!cc.should_pace());
+    assert_eq(cc.pacing_rate(), 0_u64);
+    assert(cc.window_min_ok());
+}
+
+@test
+fn test_new_reno_slow_start_growth_and_pacing() {
     let mut cc = NewReno.new();
+    let t0 = Instant.now();
+    let rtt = Duration.from_millis(50);
+
+    cc.on_packet_sent(2400_u32);
+    assert_eq(cc.bytes_in_flight(), 2400_u32);
+
+    // Slow start grows cwnd linearly by full acked_bytes.
+    cc.on_ack_received(1200_u32, rtt, t0);
+    assert_eq(cc.bytes_in_flight(), 1200_u32);
+    assert_eq(cc.window(), INIT_CWND + 1200_u32);
+    assert(cc.should_pace());
+    // RFC 9002 §7.7: 1.25 * cwnd * 1_000_000 / srtt_us during slow start.
+    let expected_base = (cc.window() as UInt64) * 1_000_000_u64 / 50_000_u64;
+    assert_eq(cc.pacing_rate(), (expected_base * 5_u64) / 4_u64);
+
+    // Over-ACK clamps bytes_in_flight cleanly at zero (no underflow).
+    cc.on_ack_received(5000_u32, Duration.zero(), t0);
+    assert_eq(cc.bytes_in_flight(), 0_u32);
+    // Zero RTT disables pacing cleanly.
+    assert(!cc.should_pace());
+    assert_eq(cc.pacing_rate(), 0_u64);
+}
+
+@test
+fn test_new_reno_loss_recovery_idempotence_and_min_floor() {
+    let mut cc = NewReno.new();
+    let t0 = Instant.now();
+    cc.on_packet_sent(3600_u32);
+
+    // First loss enters recovery and halves cwnd (floored at MIN_CWND).
+    let before = cc.window();
+    cc.on_packets_lost(1200_u32, t0);
+    assert_eq(cc.bytes_in_flight(), 2400_u32);
+    let expected_half = before >> 1;
+    let expected_cwnd = if expected_half < MIN_CWND { MIN_CWND } else { expected_half };
+    assert_eq(cc.window(), expected_cwnd);
     assert(cc.window_min_ok());
 
-    let now = Instant.now();
-    cc.exit_recovery_if_appropriate(now);
-    assert(cc.window_min_ok());
+    // Second loss while already in recovery must NOT cut cwnd again.
+    let during_recovery = cc.window();
+    cc.on_packets_lost(1200_u32, t0);
+    assert_eq(cc.bytes_in_flight(), 1200_u32);
+    assert_eq(cc.window(), during_recovery);
+
+    // Repeated recovery cycles must never drop below MIN_CWND.
+    let mut rounds = 0;
+    while rounds < 8 {
+        cc.exit_recovery_if_appropriate(t0);
+        cc.on_packets_lost(1200_u32, t0);
+        assert(cc.window_min_ok());
+        rounds = rounds + 1;
+    }
+    assert_eq(cc.window(), MIN_CWND);
+}
+
+@test
+fn test_new_reno_recovery_exit_congestion_avoidance_and_pto() {
+    let mut cc = NewReno.new();
+    let t0 = Instant.now();
+    let rtt = Duration.from_millis(100);
+
+    // Grow window first so halving leaves cwnd well above MIN_CWND.
+    cc.on_packet_sent(12_000_u32);
+    cc.on_ack_received(12_000_u32, rtt, t0);
+    cc.on_packets_lost(1200_u32, t0);
+    let cwnd_in_rec = cc.window();
+
+    // ACK during recovery does NOT grow cwnd.
+    cc.on_ack_received(1200_u32, rtt, t0);
+    assert_eq(cc.window(), cwnd_in_rec);
+
+    // Exit recovery once an ACK reaches recovery_start, entering congestion avoidance.
+    cc.exit_recovery_if_appropriate(t0);
+    cc.on_ack_received(1200_u32, rtt, t0);
+    let expected_delta = (MDS * 1200_u32) / cwnd_in_rec;
+    let inc = if expected_delta > 0_u32 { expected_delta } else { 1_u32 };
+    assert_eq(cc.window(), cwnd_in_rec + inc);
+    // Steady-state pacing rate is 1.0x cwnd / srtt (not 1.25x).
+    assert(cc.should_pace());
+    assert_eq(cc.pacing_rate(), (cc.window() as UInt64) * 1_000_000_u64 / 100_000_u64);
+
+    // PTO does not cut cwnd directly.
+    let before_pto = cc.window();
+    cc.on_pto(t0);
+    assert_eq(cc.window(), before_pto);
 }

@@ -2,19 +2,65 @@
 // core-tests/database/common/schema/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.database.common.schema`: `SchemaSnapshot.empty`,
-// `TableSnap.empty`, missing table/column lookup, and primary-key queries.
+// `add_table`, `table_count`, qualified & default-schema `table()` lookups,
+// `TableSnap.empty`, column/PK queries, and deterministic `render_to_text`.
 // =============================================================================
 
 mount core.prelude.*;
 mount core.database.common.error.AdapterId;
-mount core.database.common.schema.{SchemaSnapshot, TableSnap};
+mount core.database.common.schema.{SchemaSnapshot, TableSnap, render_to_text};
 
 @test
 fn test_schema_and_table_snapshot_empty_queries() {
     let snap = SchemaSnapshot.empty(AdapterId.AdPostgres);
+    assert_eq(snap.table_count(), 0);
     assert(snap.table(&"public".to_text(), &"users".to_text()).is_none());
+    assert(snap.table(&"".to_text(), &"users".to_text()).is_none());
 
     let tbl = TableSnap.empty("public".to_text(), "users".to_text());
     assert(tbl.column(&"id".to_text()).is_none());
     assert_eq(tbl.primary_key_columns().len(), 0);
+}
+
+@test
+fn test_schema_add_table_and_default_schema_lookup() {
+    // Postgres default schema is "public".
+    let mut pg = SchemaSnapshot.empty(AdapterId.AdPostgres);
+    pg.add_table(TableSnap.empty("public".to_text(), "users".to_text()));
+    pg.add_table(TableSnap.empty("audit".to_text(), "events".to_text()));
+    assert_eq(pg.table_count(), 2);
+
+    assert(pg.table(&"public".to_text(), &"users".to_text()).is_some());
+    assert(pg.table(&"".to_text(), &"users".to_text()).is_some());
+    assert(pg.table(&"audit".to_text(), &"events".to_text()).is_some());
+    // Empty schema only matches default schema ("public"), not "audit".
+    assert(pg.table(&"".to_text(), &"events".to_text()).is_none());
+    assert(pg.table(&"public".to_text(), &"missing".to_text()).is_none());
+
+    // SQLite default schema is "main".
+    let mut sq = SchemaSnapshot.empty(AdapterId.AdSqlite);
+    sq.add_table(TableSnap.empty("main".to_text(), "items".to_text()));
+    assert_eq(sq.table_count(), 1);
+    assert(sq.table(&"".to_text(), &"items".to_text()).is_some());
+    assert(sq.table(&"main".to_text(), &"items".to_text()).is_some());
+    assert(sq.table(&"temp".to_text(), &"items".to_text()).is_none());
+
+    // MySQL empty snapshot starts with empty default schema.
+    let mut my = SchemaSnapshot.empty(AdapterId.AdMysql);
+    my.add_table(TableSnap.empty("app_db".to_text(), "orders".to_text()));
+    assert_eq(my.table_count(), 1);
+    assert(my.table(&"app_db".to_text(), &"orders".to_text()).is_some());
+}
+
+@test
+fn test_schema_render_to_text_is_deterministic_and_contains_tables() {
+    let mut snap = SchemaSnapshot.empty(AdapterId.AdPostgres);
+    snap.add_table(TableSnap.empty("public".to_text(), "accounts".to_text()));
+
+    let r1 = render_to_text(&snap);
+    let r2 = render_to_text(&snap);
+    assert_eq(r1, r2);
+    assert(r1.len() > 0);
+    assert(r1.contains(&"accounts"));
+    assert(r1.contains(&"public"));
 }

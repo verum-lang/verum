@@ -1,18 +1,50 @@
 // =============================================================================
 // core-tests/term/style/hyperlink/unit_test.vr
 // =============================================================================
-// Conformance tests for `core.term.style.hyperlink`: OSC-8 URI injection guard
-// (`is_safe_uri_for_osc`) across valid URIs and C0/DEL control characters.
+// Conformance tests for `core.term.style.hyperlink`:
+//   - Exhaustive C0 (0x00..=0x1F) and DEL (0x7F) rejection in `is_safe_uri_for_osc`
+//   - Printable ASCII (0x20..=0x7E) and UTF-8 URI acceptance
+//   - OSC-8 terminator breakout vectors (BEL, ESC ST, CR, LF, NUL, DEL)
 // =============================================================================
 
 mount core.prelude.*;
+mount core.collections.list.List;
 mount core.term.style.hyperlink.is_safe_uri_for_osc;
 
 @test
-fn test_hyperlink_osc_safety_guard() {
+fn test_hyperlink_osc_safety_guard_valid_uris() {
     assert(is_safe_uri_for_osc(&"https://verum-lang.org/docs".to_text()));
     assert(is_safe_uri_for_osc(&"mailto:dev@verum-lang.org".to_text()));
+    assert(is_safe_uri_for_osc(&"file:///tmp/report.txt?a=1&b=2#top".to_text()));
+    assert(is_safe_uri_for_osc(&"https://example.org/путь/документ".to_text()));
     assert(is_safe_uri_for_osc(&"".to_text()));
+
+    // Every printable ASCII byte (0x20..=0x7E) is permitted.
+    let mut printable: List<Byte> = List.new();
+    let mut b = 0x20;
+    while b <= 0x7E {
+        printable.push(b as Byte);
+        b = b + 1;
+    }
+    let text = Text.from_utf8(printable.as_slice()).unwrap();
+    assert(is_safe_uri_for_osc(&text));
+}
+
+@test
+fn test_hyperlink_osc_safety_guard_rejects_all_c0_and_del() {
+    // Reject every single C0 control byte 0x00..=0x1F embedded in a URI.
+    let mut c = 0;
+    while c < 0x20 {
+        let mut bytes: List<Byte> = List.new();
+        bytes.push(0x61 as Byte); // 'a'
+        bytes.push(c as Byte);
+        bytes.push(0x62 as Byte); // 'b'
+        let uri = Text.from_utf8(bytes.as_slice()).unwrap();
+        assert(!is_safe_uri_for_osc(&uri));
+        c = c + 1;
+    }
+
+    // Reject DEL (0x7F) and classic OSC-escape breakout vectors.
     assert(!is_safe_uri_for_osc(&"https://example.com\x07title".to_text()));
     assert(!is_safe_uri_for_osc(&"https://example.com\x1b\\evil".to_text()));
     assert(!is_safe_uri_for_osc(&"https://example.com\ninjected".to_text()));

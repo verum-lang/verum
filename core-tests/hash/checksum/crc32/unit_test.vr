@@ -1,21 +1,71 @@
 // =============================================================================
-// core-tests/hash/checksum/crc32/unit_test.vr — IEEE 802.3 CRC-32 check value
+// core-tests/hash/checksum/crc32/unit_test.vr — IEEE 802.3 CRC-32 conformance
 // =============================================================================
 
-mount core.hash.checksum.crc32.{POLY, Crc32, crc32};
+mount core.hash.checksum.crc32.{POLY, Crc32, crc32, crc32_continue};
 
 @test
-fn test_crc32_ieee_check_value_and_streaming() {
+fn test_crc32_ieee_standard_vectors() {
     assert_eq(POLY, 0xEDB88320_u32);
-    // Standard IEEE 802.3 CRC-32 check value for ASCII "123456789".
-    assert_eq(crc32(b"123456789"), 0xCBF43926_u32);
+    // Standard IEEE 802.3 CRC-32 reference vectors.
     assert_eq(crc32(&[]), 0x00000000_u32);
+    assert_eq(crc32(b"123456789"), 0xCBF43926_u32);
+    assert_eq(crc32(b"a"), 0xE8B7BE43_u32);
+    assert_eq(crc32(b"abc"), 0x352441C2_u32);
+    assert_eq(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414FA339_u32);
+}
 
-    // Incremental update must match one-shot digest and peek() must not finalize.
+@test
+fn test_crc32_streaming_and_peek_non_destructive() {
     let mut h = Crc32.new();
+    assert_eq(h.peek(), 0x00000000_u32);
     h.update(b"1234");
-    let mid = h.peek();
+    let mid1 = h.peek();
+    let mid2 = h.peek();
+    assert_eq(mid1, mid2);
+    assert(mid1 != 0xCBF43926_u32);
     h.update(b"56789");
     assert_eq(h.finalize(), 0xCBF43926_u32);
-    assert(mid != 0xCBF43926_u32);
+    // finalize() takes &self and must remain idempotent.
+    assert_eq(h.finalize(), 0xCBF43926_u32);
+}
+
+@test
+fn test_crc32_byte_by_byte_matches_one_shot() {
+    let payload = b"The quick brown fox jumps over the lazy dog";
+    let expected = crc32(payload);
+    let mut h = Crc32.default();
+    let mut i = 0;
+    while i < payload.len() {
+        h.update(&payload[i..i + 1]);
+        i = i + 1;
+    }
+    assert_eq(h.finalize(), expected);
+}
+
+@test
+fn test_crc32_continue_matches_one_shot() {
+    let first = crc32(b"1234");
+    let full = crc32_continue(first, b"56789");
+    assert_eq(full, 0xCBF43926_u32);
+
+    // Chaining empty slices is a no-op.
+    assert_eq(crc32_continue(full, &[]), 0xCBF43926_u32);
+    assert_eq(crc32_continue(0_u32, b"123456789"), 0xCBF43926_u32);
+}
+
+@test
+fn test_crc32_clone_from_state_and_equality() {
+    let mut base = Crc32.new();
+    base.update(b"verum-");
+
+    let mut branch_a = base.clone();
+    let mut branch_b = Crc32.from_state(base.state);
+    assert(branch_a == branch_b);
+
+    branch_a.update(b"alpha");
+    branch_b.update(b"beta");
+    assert(branch_a != branch_b);
+    assert_eq(branch_a.finalize(), crc32(b"verum-alpha"));
+    assert_eq(branch_b.finalize(), crc32(b"verum-beta"));
 }

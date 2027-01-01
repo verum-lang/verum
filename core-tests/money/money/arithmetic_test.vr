@@ -1,0 +1,163 @@
+// =============================================================================
+// core-tests/money/money/arithmetic_test.vr
+// =============================================================================
+// Conformance tests for `core.money.money.Money`:
+//   - `Money.zero`, `Money.from_minor_units`, `Money.from_amount` + ScaleMismatch
+//   - Sign predicates (`is_zero`, `is_positive`, `is_negative`), `abs`, `neg`
+//   - Currency-checked `add` / `sub` + `CurrencyMismatch` rejection
+//   - Scalar `mul_scalar` / `div_scalar` with `RoundingMode.HalfEven` + `DivByZero`
+//   - Fair remainder-distributing `split(n)` (positive & negative conservation + `InvalidSplit`)
+//   - Currency-checked `compare`, `eq`, `lt`, `gt`, `le`, `ge`
+//   - Canonical `to_text` rendering across 0/2/3 minor-unit ISO currencies (JPY/USD/BHD)
+// =============================================================================
+
+mount core.base.ordering.Ordering;
+mount core.base.result.Result;
+mount core.text.numeric.{BigInt, BigDecimal, RoundingMode};
+mount core.money.currency.Currency;
+mount core.money.money.{Money, MoneyError};
+
+fn usd() -> Currency { Currency.new("USD".clone(), 2) }
+fn eur() -> Currency { Currency.new("EUR".clone(), 2) }
+fn jpy() -> Currency { Currency.new("JPY".clone(), 0) }
+fn bhd() -> Currency { Currency.new("BHD".clone(), 3) }
+
+@test
+fn test_money_constructors_predicates_and_to_text() {
+    let z = Money.zero(usd()).unwrap();
+    assert(z.is_zero());
+    assert(!z.is_positive());
+    assert(!z.is_negative());
+    assert_eq(*z.currency().code(), "USD");
+    assert_eq(z.to_text(), "0.00 USD");
+
+    let price = Money.from_minor_units(BigInt.from_int(1234), usd()).unwrap();
+    assert(price.is_positive());
+    assert(!price.is_zero());
+    assert(!price.is_negative());
+    assert_eq(price.to_text(), "12.34 USD");
+
+    let neg = price.neg();
+    assert(neg.is_negative());
+    assert_eq(neg.to_text(), "-12.34 USD");
+    assert_eq(neg.abs().to_text(), "12.34 USD");
+
+    // 0-decimal (JPY) and 3-decimal (BHD) currencies preserve exact minor-unit scale.
+    let yen = Money.from_minor_units(BigInt.from_int(500), jpy()).unwrap();
+    assert_eq(yen.to_text(), "500 JPY");
+
+    let dinar = Money.from_minor_units(BigInt.from_int(1235), bhd()).unwrap();
+    assert_eq(dinar.to_text(), "1.235 BHD");
+}
+
+@test
+fn test_money_from_amount_scale_mismatch_rejected() {
+    let bad_scale = BigDecimal.from_parts(BigInt.from_int(12345), 3).unwrap();
+    match Money.from_amount(bad_scale, usd()) {
+        Result.Err(MoneyError.ScaleMismatch { expected, actual }) => {
+            assert_eq(expected, 2);
+            assert_eq(actual, 3);
+        }
+        _ => panic("expected ScaleMismatch for 3-decimal amount with USD"),
+    }
+
+    let ok_scale = BigDecimal.from_parts(BigInt.from_int(1234), 2).unwrap();
+    let ok = Money.from_amount(ok_scale, usd()).unwrap();
+    assert_eq(ok.to_text(), "12.34 USD");
+}
+
+@test
+fn test_money_add_sub_and_currency_mismatch() {
+    let a = Money.from_minor_units(BigInt.from_int(1050), usd()).unwrap();
+    let b = Money.from_minor_units(BigInt.from_int(275), usd()).unwrap();
+    let e = Money.from_minor_units(BigInt.from_int(100), eur()).unwrap();
+
+    assert_eq(a.add(&b).unwrap().to_text(), "13.25 USD");
+    assert_eq(a.sub(&b).unwrap().to_text(), "7.75 USD");
+    assert_eq(b.sub(&a).unwrap().to_text(), "-7.75 USD");
+
+    match a.add(&e) {
+        Result.Err(MoneyError.CurrencyMismatch { left, right }) => {
+            assert_eq(left, "USD");
+            assert_eq(right, "EUR");
+        }
+        _ => panic("expected CurrencyMismatch on add"),
+    }
+    match a.sub(&e) {
+        Result.Err(MoneyError.CurrencyMismatch { left, right }) => {
+            assert_eq(left, "USD");
+            assert_eq(right, "EUR");
+        }
+        _ => panic("expected CurrencyMismatch on sub"),
+    }
+}
+
+@test
+fn test_money_mul_and_div_scalar_and_div_by_zero() {
+    let total = Money.from_minor_units(BigInt.from_int(1000), usd()).unwrap(); // 10.00 USD
+    let rate = BigDecimal.from_parts(BigInt.from_int(1075), 3).unwrap();       // 1.075
+    let taxed = total.mul_scalar(&rate, RoundingMode.HalfEven).unwrap();
+    assert_eq(taxed.to_text(), "10.75 USD");
+
+    let four = BigDecimal.from_int(4);
+    let quarter = total.div_scalar(&four, RoundingMode.HalfEven).unwrap();
+    assert_eq(quarter.to_text(), "2.50 USD");
+
+    let zero = BigDecimal.zero();
+    match total.div_scalar(&zero, RoundingMode.HalfEven) {
+        Result.Err(MoneyError.DivByZero) => {}
+        _ => panic("expected DivByZero"),
+    }
+}
+
+@test
+fn test_money_split_conserves_minor_units_and_rejects_non_positive() {
+    // 1.00 USD / 3 = [0.34, 0.33, 0.33] -> sum == 1.00 USD.
+    let dollar = Money.from_minor_units(BigInt.from_int(100), usd()).unwrap();
+    let parts = dollar.split(3).unwrap();
+    assert_eq(parts.len(), 3);
+    assert_eq(parts[0].to_text(), "0.34 USD");
+    assert_eq(parts[1].to_text(), "0.33 USD");
+    assert_eq(parts[2].to_text(), "0.33 USD");
+
+    let mut sum = Money.zero(usd()).unwrap();
+    let mut i = 0;
+    while i < parts.len() {
+        sum = sum.add(&parts[i]).unwrap();
+        i = i + 1;
+    }
+    assert(sum.eq(&dollar).unwrap());
+
+    // Negative split: -1.00 USD / 3 = [-0.34, -0.33, -0.33] -> sum == -1.00 USD.
+    let neg_dollar = dollar.neg();
+    let neg_parts = neg_dollar.split(3).unwrap();
+    assert_eq(neg_parts[0].to_text(), "-0.34 USD");
+    assert_eq(neg_parts[1].to_text(), "-0.33 USD");
+    assert_eq(neg_parts[2].to_text(), "-0.33 USD");
+
+    // Non-positive split counts fail cleanly.
+    assert(dollar.split(0) is Result.Err(MoneyError.InvalidSplit { .. }));
+    assert(dollar.split(-2) is Result.Err(MoneyError.InvalidSplit { .. }));
+}
+
+@test
+fn test_money_comparisons_and_mismatch() {
+    let a = Money.from_minor_units(BigInt.from_int(500), usd()).unwrap();
+    let b = Money.from_minor_units(BigInt.from_int(500), usd()).unwrap();
+    let c = Money.from_minor_units(BigInt.from_int(750), usd()).unwrap();
+    let e = Money.from_minor_units(BigInt.from_int(500), eur()).unwrap();
+
+    assert(a.compare(&b).unwrap() is Ordering.Equal);
+    assert(a.compare(&c).unwrap() is Ordering.Less);
+    assert(c.compare(&a).unwrap() is Ordering.Greater);
+    assert(a.eq(&b).unwrap());
+    assert(!a.eq(&c).unwrap());
+    assert(a.lt(&c).unwrap());
+    assert(a.le(&b).unwrap());
+    assert(a.le(&c).unwrap());
+    assert(c.gt(&a).unwrap());
+    assert(c.ge(&a).unwrap());
+    assert(a.ge(&b).unwrap());
+
+    assert(a.compare(&e) is Result.Err(MoneyError.CurrencyMismatch { .. }));
+}

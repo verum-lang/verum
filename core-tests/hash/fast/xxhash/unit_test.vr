@@ -1,18 +1,82 @@
 // =============================================================================
-// core-tests/hash/fast/xxhash/unit_test.vr — XXH64 reference vector & streaming
+// core-tests/hash/fast/xxhash/unit_test.vr — XXH64 reference & streaming suite
 // =============================================================================
 
+mount core.collections.list.List;
 mount core.hash.fast.xxhash.{xxh64, XxHash64};
 
 @test
-fn test_xxh64_reference_vector_and_streaming() {
+fn test_xxh64_empty_and_seed_sensitivity() {
     // Official XXH64("", seed=0) = 0xEF46DB3751D8E999.
     assert_eq(xxh64(&[], 0_u64), 0xEF46DB3751D8E999_u64);
+    assert_eq(XxHash64.default().finalize(), 0xEF46DB3751D8E999_u64);
 
-    let one_shot = xxh64(b"The quick brown fox jumps over the lazy dog", 42_u64);
-    let mut streaming = XxHash64.new(42_u64);
-    streaming.update(b"The quick brown fox ");
-    streaming.update(b"jumps over the lazy dog");
-    assert_eq(streaming.finalize(), one_shot);
-    assert(one_shot != xxh64(b"The quick brown fox jumps over the lazy dog", 0_u64));
+    let s1 = xxh64(&[], 1_u64);
+    let s42 = xxh64(&[], 42_u64);
+    assert(s1 != 0xEF46DB3751D8E999_u64);
+    assert(s1 != s42);
+    assert_eq(XxHash64.new(42_u64).finalize(), s42);
+}
+
+@test
+fn test_xxh64_short_and_32byte_boundary_streaming() {
+    let payload = b"0123456789abcdef0123456789abcdef!"; // 33 bytes (crosses 32B stripe boundary)
+    let expected = xxh64(payload, 0_u64);
+
+    // Byte-by-byte streaming across the 32-byte accumulator threshold.
+    let mut h1 = XxHash64.new(0_u64);
+    let mut i = 0;
+    while i < payload.len() {
+        h1.update(&payload[i..i + 1]);
+        i = i + 1;
+    }
+    assert_eq(h1.finalize(), expected);
+    // Repeated finalize() must be idempotent.
+    assert_eq(h1.finalize(), expected);
+
+    // Exact 32-byte prefix + 1-byte tail.
+    let mut h32 = XxHash64.new(0_u64);
+    h32.update(&payload[0..32]);
+    h32.update(&payload[32..33]);
+    assert_eq(h32.finalize(), expected);
+}
+
+@test
+fn test_xxh64_multi_stripe_chunk_invariance() {
+    // 140-byte synthetic ramp exercises multiple 32-byte v1..v4 stripes plus tail.
+    let mut data: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 140 {
+        data.push(((i * 31 + 7) & 0xFF) as Byte);
+        i = i + 1;
+    }
+    let slice = data.as_slice();
+    let one_shot = xxh64(slice, 0x9E3779B185EBCA87_u64);
+
+    // Feed in uneven chunks: 7, 13, 32, 33, 55 (= 140 bytes).
+    let mut h = XxHash64.new(0x9E3779B185EBCA87_u64);
+    h.update(&slice[0..7]);
+    h.update(&slice[7..20]);
+    h.update(&slice[20..52]);
+    h.update(&slice[52..85]);
+    h.update(&slice[85..140]);
+    assert_eq(h.finalize(), one_shot);
+
+    // Different seed must produce a distinct digest.
+    assert(one_shot != xxh64(slice, 0_u64));
+}
+
+@test
+fn test_xxh64_clone_fork_independence() {
+    let mut prefix = XxHash64.new(7_u64);
+    prefix.update(b"The quick brown fox jumps over the ");
+
+    let mut a = prefix.clone();
+    let mut b = prefix.clone();
+    a.update(b"lazy dog");
+    b.update(b"sleepy cat");
+
+    assert_eq(a.finalize(), xxh64(b"The quick brown fox jumps over the lazy dog", 7_u64));
+    assert_eq(b.finalize(), xxh64(b"The quick brown fox jumps over the sleepy cat", 7_u64));
+    assert(a.finalize() != b.finalize());
 }
