@@ -21,6 +21,8 @@ const ARRAY: Reg = Reg(1);
 
 #[path = "array_owner_observations/overwritten.rs"]
 mod overwritten;
+#[path = "array_owner_observations/returned_reads.rs"]
+mod returned_reads;
 #[path = "array_owner_observations/seed_plans.rs"]
 mod seed_plans;
 
