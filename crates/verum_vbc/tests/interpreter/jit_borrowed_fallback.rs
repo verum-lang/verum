@@ -152,6 +152,186 @@ fn warm_second_child_division_fault_does_not_publish_a_group_or_duplicate_loans(
 }
 
 #[test]
+fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
+    use crate::{
+        bytecode::encode_instructions_with_fixup,
+        instruction::CompareOp,
+        jit::{JitArrayView, JitSlot, NativeExit, verify::ScalarSlotKind},
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+        typed_facts::TypedExecutionFacts,
+        types::TypeRef,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    const SIGN: FunctionId = FunctionId(3);
+    const ZERO: FunctionId = FunctionId(4);
+    const DIVIDE: FunctionId = FunctionId(5);
+    let call = |id: FunctionId, dst| I::Call {
+        dst: Reg(dst),
+        func_id: id.0,
+        args: RegRange::new(Reg(1), 1),
+    };
+    // The first two leaves share their expanded scratch slice. At the
+    // third Call the destination still owns the first leaf's Float.
+    let wrapper = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        call(SIGN, 2),
+        call(ZERO, 3),
+        call(DIVIDE, 2),
+        I::Ret { value: Reg(2) },
+    ];
+    let call_pc = encode_instructions_with_fixup(&wrapper[..3], &mut Default::default()) as u32;
+    let mut m = module(&wire(), Mutability::Immutable, &wrapper, 4);
+    let sign = [
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Gt,
+            dst: Reg(1),
+            a: Reg(0),
+            b: Reg(2),
+        },
+        I::JmpNot {
+            cond: Reg(1),
+            offset: 3,
+        },
+        I::LoadF {
+            dst: Reg(1),
+            value: 17.25,
+        },
+        I::Ret { value: Reg(1) },
+        I::LoadF {
+            dst: Reg(1),
+            value: -37.5,
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let zero = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Eq,
+            dst: Reg(1),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let divide = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 12,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(2),
+            a: Reg(1),
+            b: Reg(0),
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    for (id, name, ty, width, body) in [
+        (SIGN, "sign", TypeId::FLOAT, 3, sign.as_slice()),
+        (ZERO, "zero", TypeId::BOOL, 2, zero.as_slice()),
+        (DIVIDE, "divide", TypeId::INT, 3, divide.as_slice()),
+    ] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = id;
+        f.params.push(ParamDescriptor {
+            name: m.intern_string("n"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        f.return_type = TypeRef::Concrete(ty);
+        f.register_count = width;
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(body, &mut m.bytecode) as u32;
+        assert_eq!(m.add_function(f), id);
+    }
+    m.finalize_header();
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+    let mut native = machine(&bytes, JitPolicy::AllowNative);
+    for n in [3, 4, -3] {
+        assert_eq!(run(&mut slow, ROW, n), 12 / n);
+        assert_eq!(run(&mut native, ROW, n), 12 / n);
+    }
+    let before = hits(&native);
+    assert!(before.0 > 0);
+    assert_eq!(before.1, 2 * before.0);
+
+    // Observe the native transfer before Tier 0 can overwrite either slot.
+    let cache = native.state.baseline_jit().unwrap();
+    let JitSlot::Compiled(entry) = &cache.slots[WRAPPER.0 as usize] else {
+        panic!("missing compiled wrapper");
+    };
+    assert_eq!(entry.register_count(), 4 + 3);
+    assert!(matches!(
+        cache.slots[DIVIDE.0 as usize],
+        JitSlot::Compiled(_)
+    ));
+    let mut word = Value::from_i64(0).to_bits();
+    let view = JitArrayView {
+        data: &mut word,
+        len: 1,
+    };
+    let NativeExit::DeoptToTier0 {
+        vbc_pc,
+        regs,
+        remaining_fuel,
+    } = entry.execute_with_views(&[0], &[view], 17).unwrap()
+    else {
+        panic!("nested division must resume at the wrapper Call");
+    };
+    assert_eq!((vbc_pc, remaining_fuel), (call_pc, 17));
+    let kinds = entry.slot_kinds_at_pc(vbc_pc);
+    assert_eq!(
+        &kinds[1..4],
+        &[
+            ScalarSlotKind::Int,
+            ScalarSlotKind::Float,
+            ScalarSlotKind::Bool
+        ]
+    );
+    assert!(kinds[4..].iter().all(|k| !k.is_live_value()));
+    assert_eq!(&regs.as_slice()[1..4], &[0, (-37.5f64).to_bits() as i64, 1]);
+    assert_eq!(word, Value::from_i64(0).to_bits());
+
+    for vm in [&mut slow, &mut native] {
+        let owner = row(vm, ROW, 0);
+        assert!(matches!(
+            vm.execute_function_with_args(ROOT, &[owner]),
+            Err(InterpreterError::DivisionByZero)
+        ));
+        let stack = &vm.state.call_stack;
+        assert_eq!(stack.current().unwrap().function, DIVIDE);
+        let caller = stack.iter().find(|f| f.function == WRAPPER).unwrap();
+        let value = |reg| vm.state.registers.get(caller.reg_base, Reg(reg));
+        assert_eq!(value(1).try_as_i64(), Some(0));
+        assert_eq!(value(2).bits(), Value::from_f64(-37.5).bits());
+        assert_eq!(value(3).try_as_bool(), Some(true));
+    }
+    assert_eq!(hits(&native), before);
+    assert_eq!(
+        native.state.call_stack.stack_trace(),
+        slow.state.call_stack.stack_trace()
+    );
+    native.state.reset();
+    assert_eq!(run(&mut native, ROW, 6), 2);
+    assert_eq!(hits(&native), (before.0 + 1, before.1 + 2));
+}
+
+#[test]
 fn a_warm_group_rechecks_policy_and_the_live_record_type_on_every_entry() {
     use JitPolicy::{AllowNative, Disabled};
     if !host_supports_native_jit() {
@@ -493,4 +673,167 @@ fn warm_group_tail_and_singleton_stop_before_the_gap_and_roll_back() {
     }
     let frame = vm.state.call_stack.pop_frame().unwrap();
     vm.state.registers.pop_frame(frame.reg_base);
+}
+
+#[test]
+fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
+    use super::tests::TEMP;
+    use crate::{
+        bytecode::encode_instructions_with_fixup,
+        jit::try_execute_direct_call,
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+        typed_facts::TypedExecutionFacts,
+        types::TypeRef,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    const INC: FunctionId = FunctionId(3);
+    const WIDTH: u16 = 4;
+    let root = [
+        I::RefMut {
+            dst: ARG,
+            src: Reg(0),
+        },
+        I::Call {
+            dst: TEMP,
+            func_id: WRAPPER.0,
+            args: RegRange::new(ARG, 1),
+        },
+        I::Ret { value: TEMP },
+    ];
+    let wrapper = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::Call {
+            dst: Reg(2),
+            func_id: INC.0,
+            args: RegRange::new(Reg(1), 1),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(2),
+        },
+        I::GetF {
+            dst: Reg(3),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(2),
+            a: Reg(3),
+            b: Reg(1),
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    let mut m = module(&root, Mutability::Mutable, &wrapper, WIDTH);
+    let mut inc = FunctionDescriptor::new(m.intern_string("increment"));
+    inc.id = INC;
+    inc.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    inc.return_type = TypeRef::Concrete(TypeId::INT);
+    inc.register_count = 2;
+    inc.bytecode_offset = m.bytecode.len() as u32;
+    inc.bytecode_length = encode_instructions_with_fixup(
+        &[
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::Ret { value: Reg(1) },
+        ],
+        &mut m.bytecode,
+    ) as u32;
+    assert_eq!(m.add_function(inc), INC);
+    m.finalize_header();
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+    let owner = row(&mut slow, ROW, 0);
+    assert!(matches!(
+        slow.execute_function_with_args(ROOT, &[owner]),
+        Err(InterpreterError::DivisionByZero)
+    ));
+    let expected = slow.state.call_stack.current().unwrap();
+    assert_eq!((expected.function, expected.reg_count), (WRAPPER, WIDTH));
+    assert_eq!(slow.state.get_reg(Reg(3)).try_as_i64(), Some(1));
+
+    // Stop at the actual direct-call handoff, before dispatch resumes the
+    // divide. The borrowed record has already changed from 0 to 1.
+    let mut native = machine(&bytes, JitPolicy::AllowNative);
+    let owner = row(&mut native, ROW, 0);
+    let state = &mut native.state;
+    let width = state.module.get_function(ROOT).unwrap().register_count;
+    let resume = encode_instructions_with_fixup(&root[..2], &mut Default::default()) as u32;
+    let div = encode_instructions_with_fixup(&wrapper[..4], &mut Default::default()) as u32;
+    let base = state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    assert_eq!(state.registers.push_frame(width), base);
+    state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    state.call_stack.set_pc(resume);
+    state.set_reg(Reg(0), owner);
+    let loan = Value::cbgr_regref(base, state.registers.get_generation(base), true);
+    state.set_reg(ARG, loan);
+    let room = state.registers.frame_room();
+    let field = |s: &crate::interpreter::InterpreterState| {
+        let data = owner
+            .as_ptr::<u8>()
+            .wrapping_add(crate::interpreter::OBJECT_HEADER_SIZE);
+        let object = s.heap.get_object(data).unwrap();
+        Value::from_bits(u64::from_ne_bytes(object.data_slice().try_into().unwrap())).try_as_i64()
+    };
+    assert_eq!(field(state), Some(0));
+    assert!(
+        try_execute_direct_call(
+            state,
+            base,
+            WRAPPER,
+            None,
+            RegRange::new(ARG, 1),
+            TEMP,
+            resume,
+            room,
+        )
+        .unwrap()
+    );
+    assert_eq!(field(state), Some(1));
+    let cache = state.baseline_jit().unwrap();
+    let crate::jit::JitSlot::Compiled(entry) = &cache.slots[WRAPPER.0 as usize] else {
+        panic!("expected installed writable wrapper");
+    };
+    assert_eq!(
+        entry.register_count(),
+        WIDTH + 2,
+        "two private inline registers"
+    );
+    assert_eq!(cache.live_frame_exits().deoptimized, 1);
+    let frame = state.call_stack.current().unwrap();
+    assert_eq!((frame.function, frame.pc), (WRAPPER, div));
+    assert_eq!(state.get_reg(Reg(0)).bits(), loan.bits());
+    for reg in [Reg(1), Reg(2), Reg(3)] {
+        assert_eq!(state.get_reg(reg).bits(), slow.state.get_reg(reg).bits());
+    }
+    assert_eq!(frame.reg_count, expected.reg_count);
+    assert_eq!(state.registers.top(), slow.state.registers.top());
+    assert!(matches!(
+        crate::interpreter::dispatch_loop_table(state),
+        Err(InterpreterError::DivisionByZero)
+    ));
+    assert_eq!(
+        state.call_stack.stack_trace(),
+        slow.state.call_stack.stack_trace()
+    );
+    assert_eq!(field(state), Some(1), "no replay of the earlier SetF");
 }

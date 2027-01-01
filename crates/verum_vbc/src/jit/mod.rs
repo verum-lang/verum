@@ -1741,8 +1741,11 @@ pub(crate) fn try_execute_direct_call(
 
         // Earlier guest stores are visible. Borrow the slot map and register
         // window until the exact suspended frame has been restored.
-        let new_base = state.call_stack.push_frame(func_id, reg_count, resume_pc, dst)?;
-        if let Err(new_top) = state.registers.try_push_frame(reg_count) {
+        // Only the descriptor's registers belong to the guest frame. Inlined
+        // leaves may have extended the native window with private temporaries.
+        let guest_width = entry.frame_reg_count;
+        let new_base = state.call_stack.push_frame(func_id, guest_width, resume_pc, dst)?;
+        if let Err(new_top) = state.registers.try_push_frame(guest_width) {
             let _ = state.call_stack.pop_frame();
             return Err(crate::interpreter::RegisterFile::frame_overflow(new_top));
         }
@@ -1758,7 +1761,7 @@ pub(crate) fn try_execute_direct_call(
         materialize_live_regs(
             state,
             new_base,
-            reg_count,
+            guest_width,
             regs,
             entry.slot_kinds_at_pc(exit.vbc_pc),
             active_views,
