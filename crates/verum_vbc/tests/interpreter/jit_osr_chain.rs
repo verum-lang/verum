@@ -1780,3 +1780,146 @@ fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
         }
     }
 }
+
+#[test]
+fn cold_literal_reenters_at_load_before_concat_but_keeps_a_supported_reader() {
+    use crate::instruction::{BinaryIntOp, TextSubOpcode};
+    use crate::module::Constant;
+
+    const TEXT: &str = "text on the rare edge";
+    let literal = Reg(5);
+    let joined = Reg(6);
+    let drop_text = |src| I::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) };
+    for cold in [true, false] {
+        let mut m = VbcModule::new("literal_exit".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("count"));
+        f.id = ENTRY;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.register_count = 7;
+        for name in ["limit", "seed"] {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(name),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        let empty = m.intern_string("");
+        let empty = m.add_constant(Constant::String(empty)).0;
+        let text = m.intern_string(TEXT);
+        let text = m.add_constant(Constant::String(text)).0;
+        let mut operands = Default::default();
+        crate::encoding::encode_reg(Reg(4), &mut operands);
+        crate::encoding::encode_reg(if cold { joined } else { literal }, &mut operands);
+        let code = [
+            // Start in Tier 0 without allocating a heap literal in the prologue.
+            I::LoadK { dst: literal, const_id: empty },
+            I::LoadSmallI { dst: INDEX, value: 0 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: INDEX, b: LIMIT }, // 2
+            I::JmpNot { cond: Reg(3), offset: 13 },                         // -> 16
+            I::UnaryI { op: UnaryIntOp::Inc, dst: ACC, src: ACC },
+            I::LoadSmallI { dst: Reg(4), value: 3 },
+            I::CmpI { op: CompareOp::Eq, dst: Reg(3), a: INDEX, b: Reg(4) },
+            I::JmpNot { cond: Reg(3), offset: 7 },     // -> 14
+            I::LoadK { dst: literal, const_id: text }, // 8
+            if cold { I::Concat { dst: joined, a: literal, b: literal } } else { I::Nop },
+            I::TextExtended { sub_op: TextSubOpcode::ByteLen as u8, operands },
+            I::BinaryI { op: BinaryIntOp::Add, dst: ACC, a: ACC, b: Reg(4) },
+            if cold { drop_text(joined) } else { I::Nop },
+            drop_text(literal),
+            I::UnaryI { op: UnaryIntOp::Inc, dst: INDEX, src: INDEX }, // 14
+            I::Jmp { offset: -13 },
+            I::Ret { value: ACC },
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+        m.add_function(f);
+        m.finalize_header();
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        let loops = verify::verify_osr_loop_regions(&m, ENTRY, &m.typed_facts);
+        assert_eq!(loops.len(), 1);
+        let osr = &loops[0];
+        let region = &osr.region;
+        let mut cursor = 0;
+        for _ in 0..8 {
+            crate::bytecode::decode_instruction(&m.bytecode, &mut cursor).unwrap();
+        }
+        let pc = cursor as u32;
+        let load = &region.instructions[region.pc_to_index[&pc]];
+        assert!(matches!(load.instr, I::LoadK { const_id, .. } if const_id == text));
+        assert_eq!(load.deopt_to_tier0, cold);
+        assert_eq!(region.has_runtime_ops, !cold);
+        if cold {
+            assert!(!osr.written_regs.contains(&literal.0));
+            for metered in [false, true] {
+                for emitted in [
+                    aarch64::emit_region(region, metered).unwrap(),
+                    x86_64::emit_region_for_abi(region, metered, X86CallingConv::SysV),
+                    x86_64::emit_region_for_abi(region, metered, X86CallingConv::Win64),
+                ] {
+                    let map = OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).unwrap();
+                    let writes = map.at(pc).expect("resume before heap literal");
+                    assert!(writes.contains(&OsrWrite::Int(ACC)));
+                    assert!(writes.contains(&OsrWrite::Int(INDEX)));
+                    assert!(!writes.contains(&OsrWrite::TaggedValue(literal)));
+                }
+            }
+        }
+
+        if !host_supports_native_jit() {
+            continue;
+        }
+        let image = Arc::new(m);
+        let run = |jit_policy| {
+            let mut vm = InterpreterImage::from_linked(image.clone())
+                .unwrap()
+                .instantiate(InterpreterConfig {
+                    jit_policy,
+                    timeout_ms: 0,
+                    max_instructions: 100_000,
+                    count_instructions: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut records = List::new();
+            for (n, seed) in [(3, -5), (8, 11), (8, -9), (3, 23)] {
+                let before = vm
+                    .state
+                    .baseline_jit()
+                    .map(|cache| (cache.live_frame_exits(), cache.runtime_bridge_stats()));
+                let frees = vm.state.heap.stats().total_frees;
+                let count = vm.state.global_instruction_count;
+                let result =
+                    vm.execute_function_with_args(ENTRY, &[n, seed].map(Value::from_i64)).unwrap();
+                let hit = n > 3;
+                let len = if hit { TEXT.len() as i64 * if cold { 2 } else { 1 } } else { 0 };
+                assert_eq!(result.try_as_i64(), Some(seed + n + len));
+                let released = vm.state.heap.stats().total_frees - frees;
+                assert_eq!(released, u64::from(hit && cold));
+                if jit_policy == JitPolicy::AllowNative {
+                    let cache = vm.state.baseline_jit().unwrap();
+                    let (prior, bridge) = before.unwrap();
+                    let exits = cache.live_frame_exits();
+                    assert!(exits.returned > prior.returned);
+                    if cold && hit {
+                        assert!(exits.deoptimized > prior.deoptimized);
+                    }
+                    let calls = cache.runtime_bridge_stats();
+                    assert_eq!(
+                        calls.native_continuations > bridge.native_continuations,
+                        hit && !cold
+                    );
+                    assert_eq!(calls.runtime_calls, calls.native_continuations);
+                    assert_eq!((calls.reentries, calls.errors), (0, 0));
+                }
+                records.push((
+                    vm.state.global_instruction_count - count,
+                    vm.state.heap.object_count(),
+                    vm.state.heap.allocated(),
+                    released,
+                ));
+            }
+            assert_eq!(records[1], records[2], "only cached literals may survive");
+            records
+        };
+        assert_eq!(run(JitPolicy::Disabled), run(JitPolicy::AllowNative));
+    }
+}

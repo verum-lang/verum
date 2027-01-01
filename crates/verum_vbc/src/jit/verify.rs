@@ -4723,6 +4723,41 @@ fn verify_loop_regions(
             }
         }
 
+        let needs_runtime = |instr: &Instruction, rel: usize| {
+            matches!(instr, Instruction::MemExtended { sub_op, operands }
+                if super::backend::decode_list_fill(*sub_op, operands).is_some())
+                || matches!(instr, Instruction::TextExtended { sub_op, operands }
+                    if super::backend::decode_runtime_text_op(*sub_op, operands).is_some())
+                || matches!(instr, Instruction::LoadK { .. } if loop_consts[rel].is_none())
+                || matches!(instr, Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
+                    if *id == TypeId::TEXT)
+                || matches!(instr, Instruction::TryBegin { .. } | Instruction::TryEnd)
+        };
+
+        // On a straight-line path ending in a mandatory side exit, let the
+        // interpreter take over before the first runtime operation. Otherwise
+        // an unused diagnostic arm can require a bridge (and reject a live
+        // borrow) on every iteration of an entirely numeric hot path.
+        // Keep each original exit for branches into the suffix. Build live
+        // sets, charges and resume rows from the revised edges below.
+        if has_cold_deopt {
+            let mut must_exit = false;
+            for rel in (1..body_len).rev() {
+                let (_, next_pc, ref instr) = decoded[start_idx + rel];
+                if loop_deopt[rel] {
+                    must_exit = true;
+                } else if must_exit {
+                    if branch_target(instr, next_pc).is_some()
+                        || matches!(instr, Instruction::Ret { .. } | Instruction::TryBegin { .. } | Instruction::TryEnd)
+                    {
+                        must_exit = false;
+                    } else if needs_runtime(instr, rel) {
+                        loop_deopt[rel] = true;
+                    }
+                }
+            }
+        }
+
         // Compute internal CFG successors over active (non-deopt) instructions;
         // cold deopt barriers exit straight to Tier-0 with no native successors.
         let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; body_len];
@@ -4791,17 +4826,7 @@ fn verify_loop_regions(
             }
             let full_idx = start_idx + rel;
             let (pc, next_pc, ref instr) = decoded[full_idx];
-            if matches!(instr, Instruction::MemExtended { sub_op, operands }
-                if super::backend::decode_list_fill(*sub_op, operands).is_some())
-                || matches!(instr, Instruction::TextExtended { sub_op, operands }
-                    if super::backend::decode_runtime_text_op(*sub_op, operands).is_some())
-                || matches!(instr, Instruction::LoadK { .. } if loop_consts[rel].is_none())
-                || matches!(instr, Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
-                    if *id == TypeId::TEXT)
-                || matches!(instr, Instruction::TryBegin { .. } | Instruction::TryEnd)
-            {
-                loop_has_runtime_ops = true;
-            }
+            loop_has_runtime_ops |= needs_runtime(instr, rel);
             if let Some(d) = osr_instr_def(instr) {
                 written_mask[usize::from(d.0)] = true;
             }

@@ -486,3 +486,110 @@ fn try_begin_unwind_inside_native_osr_loop_drops_owned_text_without_leak() {
         "exception unwind from native OSR TryBegin must drop owned heap Text cleanly"
     );
 }
+
+#[test]
+fn osr_keeps_heap_load_before_a_branch_that_bypasses_concat() {
+    use verum_vbc::bytecode::decode_instruction;
+    use verum_vbc::instruction::UnaryIntOp;
+    use verum_vbc::jit::{RuntimeBridgeStats, verify::ScalarSlotKind};
+
+    let mut m = VbcModule::new("branched_literal".into());
+    let literal = add_str_const(&mut m, "long text");
+    let doubled = add_str_const(&mut m, "long textlong text");
+    // The runtime load dominates both successors. Only the fallthrough
+    // needs Tier 0, which must receive the exact loaded Text at Concat.
+    let body = [
+        I::LoadSmallI { dst: Reg(1), value: 0 },
+        I::LoadSmallI { dst: Reg(2), value: 4 },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(1), b: Reg(2) }, // 2
+        I::JmpNot { cond: Reg(3), offset: 7 }, // 3 -> 10
+        I::LoadK { dst: Reg(4), const_id: literal },
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(1), b: Reg(0), offset: 3 }, // 5 -> 8
+        I::Concat { dst: Reg(5), a: Reg(4), b: Reg(4) }, // 6
+        I::Jmp { offset: 4 }, // 7 -> 11
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) },
+        I::Jmp { offset: -7 }, // 9 -> 2
+        I::Ret { value: Reg(3) }, // false at normal exit
+        I::LoadK { dst: Reg(4), const_id: doubled },
+        text_ternary(TextSubOpcode::Eq, Reg(3), Reg(5), Reg(4)),
+        I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::Ret { value: Reg(3) },
+    ];
+    let mut f = FunctionDescriptor::new(m.intern_string("branched"));
+    f.id = FunctionId(0);
+    f.params.push(ParamDescriptor {
+        name: m.intern_string("trigger"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    f.register_count = 6;
+    f.return_type = TypeRef::Concrete(TypeId::BOOL);
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+
+    let mut offset = 0;
+    let pcs = body.map(|_| {
+        let pc = offset as u32;
+        decode_instruction(&m.bytecode, &mut offset).unwrap();
+        pc
+    });
+    let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].entry_pc, pcs[2]);
+    assert_eq!(loops[0].exit_pcs.as_slice(), &[pcs[10]]);
+    let region = &loops[0].region;
+    assert!(region.has_runtime_ops);
+    let site = |i: usize| &region.instructions[region.pc_to_index[&pcs[i]]];
+    assert!(matches!(site(4).instr, I::LoadK { .. }));
+    assert!(site(4).const_bits.is_none() && !site(4).deopt_to_tier0);
+    assert!(!site(5).deopt_to_tier0);
+    assert_eq!(site(5).branch_target, Some((region.pc_to_index[&pcs[8]], pcs[8], false)));
+    assert!(matches!(site(6).instr, I::Concat { .. }));
+    assert!(site(6).deopt_to_tier0);
+    assert_eq!(site(6).in_slot_kinds[4], ScalarSlotKind::TaggedValue);
+
+    for emitted in [
+        emit_aarch64(region).unwrap(),
+        emit_region_for_abi(region, false, X86CallingConv::SysV),
+        emit_region_for_abi(region, false, X86CallingConv::Win64),
+    ] {
+        assert!(emitted.deopt_pcs.contains(&pcs[6]));
+    }
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = serialize_interpreter_cache(&mut m).unwrap();
+    for limit in [0, 10_000] {
+        for (trigger, loads, cold) in [(4, 4, false), (2, 3, true)] {
+            let args = [Value::from_i64(trigger)];
+            let mut tier0 = instantiate(&bytes, false, limit);
+            let mut jit = instantiate(&bytes, true, limit);
+            let expected = tier0.execute_function_with_args(id, &args).unwrap();
+            assert_eq!(expected, Value::from_bool(cold));
+            assert_eq!(jit.execute_function_with_args(id, &args).unwrap(), expected);
+            if limit != 0 {
+                assert_eq!(jit.state.global_instruction_count, tier0.state.global_instruction_count);
+            }
+            let cache = jit.state.baseline_jit().unwrap();
+            // LoadK is the only bridge operation on the native path.
+            assert_eq!(cache.runtime_bridge_stats(), RuntimeBridgeStats {
+                runtime_calls: loads,
+                native_continuations: loads,
+                ..Default::default()
+            });
+            let exits = cache.live_frame_exits();
+            assert_eq!((exits.returned, exits.deoptimized), if cold { (0, 1) } else { (1, 0) });
+            #[cfg(feature = "dispatch_samples")]
+            {
+                let mut rows = cache.osr_samples().rows();
+                let row = rows.next().unwrap();
+                assert_eq!((row.function_id, row.entry_pc), (id, pcs[2]));
+                assert_eq!(row.exit_pc, if cold { pcs[6] } else { pcs[10] });
+                assert_eq!(rows.next(), None);
+            }
+        }
+    }
+}
