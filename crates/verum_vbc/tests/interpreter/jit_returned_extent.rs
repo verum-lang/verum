@@ -545,3 +545,63 @@ fn one_caller_body_keeps_the_handoff_proof_local_to_each_resume() {
         assert_eq!(prove(MAKE, resumes[0], Reg(0)), Some(Reg(1)));
     }
 }
+
+fn make_resume(m: &VbcModule, caller: FunctionId) -> u32 {
+    let f = m.get_function(caller).unwrap();
+    let start = f.bytecode_offset as usize;
+    let wire = &m.bytecode[start..start + f.bytecode_length as usize];
+    let mut pc = 0;
+    while pc < wire.len() {
+        if let I::Call { func_id, .. } = crate::bytecode::decode_instruction(wire, &mut pc).unwrap()
+        {
+            assert_eq!(func_id, MAKE.0);
+            return pc as u32;
+        }
+    }
+    panic!("missing producer call")
+}
+
+#[test]
+fn a_second_ret_of_the_same_register_disqualifies_the_producer() {
+    use crate::interpreter::returned_array_bindings;
+    let mut m = image(Case::Valid);
+    let resume = make_resume(&m, CALLER);
+    assert_eq!(
+        returned_array_bindings(&m, CALLER)(MAKE, resume, Reg(0)),
+        Some(BINDING)
+    );
+
+    // Even a dead second Ret breaks uniqueness on the wire. The constructor,
+    // terminal move and reachable return stay exactly the same.
+    let extra = encode_instructions_with_fixup(&[I::Ret { value: Reg(3) }], &mut m.bytecode);
+    m.get_function_mut(MAKE).unwrap().bytecode_length += extra as u32;
+    m.finalize_header();
+    assert_eq!(
+        returned_array_bindings(&m, CALLER)(MAKE, resume, Reg(0)),
+        None
+    );
+}
+
+#[test]
+fn equal_resume_offsets_keep_distinct_caller_bodies() {
+    use crate::interpreter::returned_array_bindings;
+    let mut m = image(Case::Valid);
+    let other = image(Case::CallerAlias);
+    let mut f = other.get_function(CALLER).unwrap().clone();
+    f.id = FunctionId(2);
+    f.name = m.intern_string("aliased");
+    let start = f.bytecode_offset as usize;
+    f.bytecode_offset =
+        m.append_bytecode(&other.bytecode[start..start + f.bytecode_length as usize]);
+    let alias = m.add_function(f);
+    m.finalize_header();
+
+    let resume = make_resume(&m, CALLER);
+    assert_eq!(make_resume(&m, alias), resume);
+    let confined = returned_array_bindings(&m, CALLER);
+    let escaped = returned_array_bindings(&m, alias);
+    for _ in 0..2 {
+        assert_eq!(confined(MAKE, resume, Reg(0)), Some(BINDING));
+        assert_eq!(escaped(MAKE, resume, Reg(0)), None);
+    }
+}
