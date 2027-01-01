@@ -22,6 +22,7 @@ use verum_proof::{
     admission::{self, MAX_BYTES, MAX_NODES},
     difference_branch as branch, difference_branch_load as wire,
 };
+pub mod entailment;
 mod native;
 pub mod violation;
 pub use native::Worker;

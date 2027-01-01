@@ -1,6 +1,8 @@
 //! Whole-domain entailment is checked separately from plan construction.
 #[path = "affine_entailment/branches.rs"]
 mod branches;
+#[path = "affine_entailment/module.rs"]
+mod module;
 
 use serde_json::{Value, json};
 use verum_source_proof::{

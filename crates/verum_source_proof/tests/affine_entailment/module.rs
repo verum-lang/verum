@@ -1,0 +1,542 @@
+use super::{FilePlan, PROFILE, Refusal, SCORE, Scope, one, packet, sha256, statement};
+use serde::Serialize;
+use serde_json::{Value, json};
+use verum_common::{List, Text};
+use verum_proof::admission::MAX_BYTES;
+use verum_source_proof::guard_intent::plan::{
+    coverage::{
+        Approved, Failure, Submission,
+        entailment::{Outcome, Receipt, Rejection, Required},
+    },
+    difference::affine::entailment::branches,
+};
+
+const FLOOR: &str = r"@verify(formal)
+fn floor_at_zero(x: Int) -> Int
+    requires x >= 0
+    ensures result >= 0
+{ if x < 0 { 0 } else { x } }";
+
+fn pin(value: &impl Serialize) -> Text {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    sha256(&bytes).into()
+}
+
+struct Case {
+    approved: Approved,
+    pins: [Text; 2],
+    packets: [Value; 2],
+}
+
+impl Case {
+    fn new(refuted: bool) -> Self {
+        Self::with_floor(refuted, FLOOR)
+    }
+
+    fn with_floor(refuted: bool, floor: &str) -> Self {
+        let mut source = format!("{SCORE}\n{floor}");
+        if refuted {
+            source = source.replace("3 * p + p * 2", "0");
+        }
+        // The consumer derives the full file plan and both targets before
+        // constructing evidence. No packet field supplies a receiver pin.
+        let file = FilePlan::prepare(&source, Scope::WholeFile).unwrap();
+        let approved = Approved::whole(&source, pin(&file).as_str()).unwrap();
+        let first = statement(one(&file)).unwrap();
+        let second = branches::statement(file.selections().nth(1).unwrap()).unwrap();
+        let pins = [pin(&first), pin(&second)];
+        let direct = if refuted {
+            packet(&first, &[(1, Value::Null), (2, Value::Null)])
+        } else {
+            packet(&first, &[(1, json!([[5]])), (2, json!([[0], [0]]))])
+        };
+        let conditional = json!({
+            "statement_sha256": pins[1], "domain_inputs":[0],
+            "records":[
+                {"id":second["goals"][0]["id"],"arm":"then",
+                 "proof":{"kind":"unreachable","weights":[1,1]}},
+                {"id":second["goals"][1]["id"],"arm":"else",
+                 "proof":{"kind":"prove","inputs":[0],"weights":[[1,0]]}}
+            ]
+        });
+        Self {
+            approved,
+            pins,
+            packets: [direct, conditional],
+        }
+    }
+
+    fn targets(&self) -> [Required<'_>; 2] {
+        [
+            Required {
+                declaration: "score",
+                profile: PROFILE,
+                statement_sha256: self.pins[0].as_str(),
+            },
+            Required {
+                declaration: "floor_at_zero",
+                profile: branches::PROFILE,
+                statement_sha256: self.pins[1].as_str(),
+            },
+        ]
+    }
+
+    fn replay(&self) -> Result<Receipt<'_>, Rejection> {
+        let bytes = self
+            .packets
+            .each_ref()
+            .map(|p| serde_json::to_vec(p).unwrap());
+        self.approved.prepare_entailment(&self.targets())?.replay(&[
+            Submission {
+                target_sha256: self.pins[0].as_str(),
+                evidence: Some(&bytes[0]),
+            },
+            Submission {
+                target_sha256: self.pins[1].as_str(),
+                evidence: Some(&bytes[1]),
+            },
+        ])
+    }
+}
+
+#[test]
+fn all_components_and_arms_are_checked_even_after_refutation() {
+    for bad in [false, true] {
+        let case = Case::new(bad);
+        let result = case.replay().unwrap();
+        assert_eq!(
+            result.outcome,
+            if bad {
+                Outcome::Refuted
+            } else {
+                Outcome::Proved
+            }
+        );
+        assert_eq!(result.functions.len(), 2);
+        assert_eq!(result.functions[0].declaration, "score");
+        assert_eq!(result.functions[1].declaration, "floor_at_zero");
+        let first = &result.functions[0].receipt["records"];
+        assert_eq!(first[1]["component"], 1);
+        assert_eq!(first[1]["outcome"], if bad { "refuted" } else { "proved" });
+        let later = &result.functions[1].receipt["records"];
+        assert_eq!(later[0]["outcome"], "unreachable");
+        assert_eq!(later[1]["outcome"], "proved");
+    }
+}
+
+#[test]
+fn only_the_exact_file_and_external_target_order_are_eligible() {
+    let src = format!("{SCORE}\n{FLOOR}");
+    let selected = FilePlan::prepare(&src, Scope::Only(&["score", "floor_at_zero"])).unwrap();
+    assert!(matches!(
+        Approved::whole(&src, pin(&selected).as_str()),
+        Err(Failure::FilePin)
+    ));
+    let full = FilePlan::prepare(&src, Scope::WholeFile).unwrap();
+    assert!(matches!(
+        Approved::whole(&format!("{src}\n"), pin(&full).as_str()),
+        Err(Failure::FilePin)
+    ));
+    let case = Case::new(false);
+    let mut required = case.targets();
+    let reject = |items: &[Required<'_>]| case.approved.prepare_entailment(items).err().unwrap();
+    assert_eq!(reject(&required[..1]), Rejection::Coverage(Failure::Count));
+    required.swap(0, 1);
+    assert_eq!(
+        reject(&required),
+        Rejection::Coverage(Failure::DeclarationOrder)
+    );
+    required.swap(0, 1);
+    required[1].declaration = "score";
+    assert_eq!(
+        reject(&required),
+        Rejection::Coverage(Failure::DeclarationOrder)
+    );
+    let mut required = case.targets();
+    required[1].statement_sha256 = case.pins[0].as_str();
+    assert_eq!(reject(&required), Rejection::Coverage(Failure::Target(1)));
+    let mut required = case.targets();
+    required[0].profile = branches::PROFILE;
+    assert!(matches!(reject(&required), Rejection::Projection(0, _)));
+}
+
+#[test]
+fn complete_address_preflight_precedes_the_first_witness() {
+    let mut case = Case::new(false);
+    case.packets[0]["records"][0]["inputs"] = json!([0]);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Replay(0, Refusal("outside_premises"))
+    );
+    let rows = case.packets[1]["records"].as_array_mut().unwrap();
+    rows.swap(0, 1);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Selector {
+            function: 1,
+            ordinal: 0
+        }
+    );
+    case.packets[1]["records"][0]["arm"] = json!("then");
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Selector {
+            function: 1,
+            ordinal: 1
+        }
+    );
+    case.packets[1]["records"].as_array_mut().unwrap().pop();
+    assert_eq!(case.replay().unwrap_err(), Rejection::BranchCount(1));
+}
+
+#[test]
+fn partial_mixed_or_failed_packets_never_issue_a_file_result() {
+    let mut case = Case::new(true);
+    let other = Case::new(false);
+    // The unchanged second function belongs to a different complete source.
+    let saved = std::mem::replace(&mut case.packets[1], other.packets[1].clone());
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Coverage(Failure::Target(1))
+    );
+    case.packets[1] = saved;
+    case.packets[1]["records"][1]["proof"]["inputs"] = json!([-1]);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Replay(1, Refusal("outside_premises"))
+    );
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let first = serde_json::to_vec(&case.packets[0]).unwrap();
+    let mut input = [
+        Submission {
+            target_sha256: case.pins[0].as_str(),
+            evidence: Some(&first),
+        },
+        Submission {
+            target_sha256: case.pins[1].as_str(),
+            evidence: None,
+        },
+    ];
+    assert_eq!(
+        review.replay(&input[..1]).unwrap_err(),
+        Rejection::Coverage(Failure::Count)
+    );
+    assert_eq!(review.replay(&input).unwrap_err(), Rejection::Missing(1));
+    input[1].target_sha256 = case.pins[0].as_str();
+    assert_eq!(
+        review.replay(&input).unwrap_err(),
+        Rejection::Coverage(Failure::Target(1))
+    );
+}
+
+#[test]
+fn preflight_never_normalizes_duplicate_evidence_keys() {
+    let case = Case::new(false);
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let first = serde_json::to_vec(&case.packets[0]).unwrap();
+    let tail = case.packets[1].to_string().replacen(
+        "\"domain_inputs\":[0]",
+        "\"domain_inputs\":[1],\"domain_inputs\":[0]",
+        1,
+    );
+    let result = review.replay(&[
+        Submission {
+            target_sha256: case.pins[0].as_str(),
+            evidence: Some(&first),
+        },
+        Submission {
+            target_sha256: case.pins[1].as_str(),
+            evidence: Some(tail.as_bytes()),
+        },
+    ]);
+    assert_eq!(
+        result.unwrap_err(),
+        Rejection::Replay(1, Refusal("malformed"))
+    );
+}
+
+#[test]
+fn positional_headers_and_addresses_never_reach_arithmetic() {
+    let mut case = Case::new(false);
+    // An input satisfying p >= 1 but a zero weight cannot prove 5*p > 0.
+    case.packets[0]["records"][0]["proof"] = json!([[0]]);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Replay(0, Refusal("invalid_combination"))
+    );
+    let tail = case.packets[1].clone();
+    // Exact field order and valid selectors would pass a positional
+    // deserialization of the projected Header and Address structs.
+    case.packets[1] = json!([tail["statement_sha256"], tail["records"]]);
+    assert_eq!(case.replay().unwrap_err(), Rejection::Malformed(1));
+    for i in 0usize..2 {
+        let row = &tail["records"][i];
+        case.packets[1] = tail.clone();
+        case.packets[1]["records"][i] = json!([row["id"], row["arm"]]);
+        assert_eq!(case.replay().unwrap_err(), Rejection::Malformed(1));
+    }
+    case.packets[1] = tail;
+    let id = case.packets[0]["records"][1]["id"].clone();
+    case.packets[0]["records"][1] = json!([id]);
+    assert_eq!(case.replay().unwrap_err(), Rejection::Malformed(0));
+}
+
+#[test]
+fn duplicate_escaped_selectors_are_visible_before_the_first_witness() {
+    let mut case = Case::new(false);
+    case.packets[0]["records"][0]["proof"] = json!([[0]]);
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let first = serde_json::to_vec(&case.packets[0]).unwrap();
+    let tail = case.packets[1].to_string();
+    for changed in [
+        tail.replacen("\"records\":", r#""record\u0073":[],"records":"#, 1),
+        tail.replacen("\"id\":", r#""i\u0064":"old","id":"#, 1),
+    ] {
+        // Passing through a JSON value would silently erase this duplicate.
+        assert_eq!(
+            serde_json::from_str::<Value>(&changed).unwrap(),
+            case.packets[1]
+        );
+        let submitted = [
+            Submission {
+                target_sha256: case.pins[0].as_str(),
+                evidence: Some(&first),
+            },
+            Submission {
+                target_sha256: case.pins[1].as_str(),
+                evidence: Some(changed.as_bytes()),
+            },
+        ];
+        assert_eq!(
+            review.replay(&submitted).unwrap_err(),
+            Rejection::Malformed(1)
+        );
+    }
+}
+
+#[test]
+fn omitted_direct_arm_is_distinct_from_null_and_a_missing_conditional_arm() {
+    let mut case = Case::new(false);
+    case.replay().unwrap();
+    case.packets[0]["records"][0]["arm"] = Value::Null;
+    assert_eq!(case.replay().unwrap_err(), Rejection::Malformed(0));
+    case.packets[0]["records"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("arm");
+    // A bad witness in function 0 would be reached before either error if
+    // the structural pass skipped the second function.
+    case.packets[0]["records"][0]["inputs"] = json!([0]);
+    case.packets[1]["records"][1]["arm"] = Value::Null;
+    assert_eq!(case.replay().unwrap_err(), Rejection::Malformed(1));
+    case.packets[1]["records"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("arm");
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Selector {
+            function: 1,
+            ordinal: 1
+        }
+    );
+}
+
+#[test]
+fn no_empty_or_partial_inventory_returns_a_receipt() {
+    for refuted in [false, true] {
+        let case = Case::new(refuted);
+        assert!(matches!(
+            case.approved.prepare_entailment(&[]),
+            Err(Rejection::Coverage(Failure::Count))
+        ));
+        let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+        assert_eq!(
+            review.replay(&[]).unwrap_err(),
+            Rejection::Coverage(Failure::Count)
+        );
+        let bytes = case
+            .packets
+            .each_ref()
+            .map(|p| serde_json::to_vec(p).unwrap());
+        for mask in 0u8..4 {
+            let submitted = [0, 1].map(|i| Submission {
+                target_sha256: case.pins[i].as_str(),
+                evidence: (mask & (1 << i) != 0).then_some(bytes[i].as_slice()),
+            });
+            match mask {
+                0 | 2 => assert_eq!(
+                    review.replay(&submitted).unwrap_err(),
+                    Rejection::Missing(0)
+                ),
+                1 => assert_eq!(
+                    review.replay(&submitted).unwrap_err(),
+                    Rejection::Missing(1)
+                ),
+                _ => assert_eq!(review.replay(&submitted).unwrap().functions.len(), 2),
+            }
+        }
+    }
+    // Every strict subset of the four evidence rows, including no rows.
+    for refuted in [false, true] {
+        let mut case = Case::new(refuted);
+        let complete = case.packets.clone();
+        for mask in 0u8..15 {
+            for (i, original) in complete.iter().enumerate() {
+                let kept: List<_> = (0usize..2)
+                    .filter(|&j| mask & (1 << (2 * i + j)) != 0)
+                    .map(|j| &original["records"][j])
+                    .collect();
+                case.packets[i]["records"] = json!(kept);
+            }
+            let first_gap = if mask & 3 == 3 { 1 } else { 0 };
+            assert_eq!(
+                case.replay().unwrap_err(),
+                Rejection::BranchCount(first_gap)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_but_vacuous_tail_cannot_complete_an_earlier_refutation() {
+    let floor = FLOOR.replace("ensures result", "ensures (x < 0) -> result");
+    let mut case = Case::with_floor(true, &floor);
+    // Domain x >= 0. The guard x < 0 is impossible on then. On else
+    // the local hypothesis x < 0 contradicts the domain independently.
+    for (i, weights) in [[1, 1, 0], [1, 0, 1]].into_iter().enumerate() {
+        case.packets[1]["records"][i]["proof"] = json!({"kind":"unreachable","weights":weights});
+    }
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Replay(1, Refusal("empty_antecedent"))
+    );
+}
+
+#[test]
+fn exact_input_budget_counts_raw_bytes_and_checks_the_tail_first() {
+    let case = Case::new(false);
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let first = serde_json::to_vec(&case.packets[0]).unwrap();
+    let mut second = serde_json::to_vec(&case.packets[1]).unwrap();
+    second.resize(MAX_BYTES, b' ');
+    let submit = |second: &[u8]| {
+        review.replay(&[
+            Submission {
+                target_sha256: case.pins[0].as_str(),
+                evidence: Some(&first),
+            },
+            Submission {
+                target_sha256: case.pins[1].as_str(),
+                evidence: Some(second),
+            },
+        ])
+    };
+    let result = submit(&second).unwrap();
+    assert_eq!(
+        result.functions[1].receipt["evidence_sha256"],
+        sha256(&second)
+    );
+    second.push(b' ');
+    assert_eq!(
+        submit(&second).unwrap_err(),
+        Rejection::Coverage(Failure::Limit)
+    );
+}
+
+#[test]
+fn aggregate_bytes_are_charged_before_any_packet_is_decoded() {
+    let mut source = Text::new();
+    for i in 0..17 {
+        source.push_str(&SCORE.replace("fn score", &format!("fn score_{i}")));
+        source.push_str("\n");
+    }
+    let plan = FilePlan::prepare(&source, Scope::WholeFile).unwrap();
+    let approved = Approved::whole(&source, pin(&plan).as_str()).unwrap();
+    let pins: List<_> = plan
+        .selections()
+        .map(|s| pin(&statement(s).unwrap()))
+        .collect();
+    let required: List<_> = plan
+        .selections()
+        .zip(pins.iter())
+        .map(|(s, p)| Required {
+            declaration: &s.plan().context.owner.declaration,
+            profile: PROFILE,
+            statement_sha256: p.as_str(),
+        })
+        .collect();
+    let review = approved.prepare_entailment(required.as_slice()).unwrap();
+    // One shared block avoids allocating 17 MiB in the test itself.
+    let mut block = List::new();
+    block.resize(MAX_BYTES, b' ');
+    let mut submitted: List<_> = pins
+        .iter()
+        .map(|p| Submission {
+            target_sha256: p.as_str(),
+            evidence: Some(block.as_slice()),
+        })
+        .collect();
+    submitted[16].evidence = Some(&block.as_slice()[..1]);
+    assert_eq!(
+        review.replay(submitted.as_slice()).unwrap_err(),
+        Rejection::Coverage(Failure::Limit)
+    );
+    submitted[16].evidence = Some(&[]);
+    assert_eq!(
+        review.replay(submitted.as_slice()).unwrap_err(),
+        Rejection::Malformed(0)
+    );
+}
+
+#[test]
+fn complete_receipt_reproduces_both_profiles_and_all_ordered_rows() {
+    let src = format!("{SCORE}\n{FLOOR}");
+    let file = FilePlan::prepare(&src, Scope::WholeFile).unwrap();
+    let case = Case::new(false);
+    let result = case.replay().unwrap();
+    assert_eq!(
+        result.profile,
+        verum_source_proof::guard_intent::plan::coverage::entailment::PROFILE
+    );
+    assert_eq!(result.source_sha256, sha256(src.as_bytes()));
+    assert_eq!(result.file_plan_sha256, pin(&file).as_str());
+    assert_eq!(result.arithmetic, "mathematical_int");
+    assert_eq!(result.machine_arithmetic, "not_checked");
+    assert_eq!(result.functions.len(), file.plans().len());
+    for (i, (selection, func)) in file.selections().zip(result.functions.iter()).enumerate() {
+        let plan = selection.plan();
+        let original = serde_json::to_vec(&case.packets[i]).unwrap();
+        let single = if i == 0 {
+            super::replay(selection, &original)
+        } else {
+            branches::replay(selection, &original)
+        }
+        .unwrap();
+        assert_eq!(func.declaration, plan.context.owner.declaration.as_str());
+        assert_eq!(func.plan_sha256, pin(plan));
+        assert_eq!(func.domain_id, plan.input_domain.id.as_str());
+        assert_eq!(func.receipt, single);
+        assert_eq!(func.receipt["profile"], case.targets()[i].profile);
+        assert_eq!(func.receipt["statement_sha256"], case.pins[i].as_str());
+        assert_eq!(func.receipt["arithmetic"], result.arithmetic);
+        assert_eq!(
+            func.receipt["machine_arithmetic"],
+            result.machine_arithmetic
+        );
+        let rows = func.receipt["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (j, row) in rows.iter().enumerate() {
+            let component = if i == 0 { j } else { 0 };
+            assert_eq!(row["slot"], 0);
+            assert_eq!(row["component"], component);
+            assert_eq!(row["id"], plan.ensures[0].conjuncts[component].id.as_str());
+            if i == 0 {
+                assert!(row.get("arm").is_none());
+            } else {
+                assert_eq!(row["arm"], ["then", "else"][j]);
+            }
+        }
+    }
+}
