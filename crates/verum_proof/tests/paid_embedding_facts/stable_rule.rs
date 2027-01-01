@@ -128,6 +128,9 @@ fn check_both_absolute_slots_and_the_full_copy_ledger() {
     });
 }
 
+#[path = "../paid_embedding_support/stable_rule_wire.rs"]
+mod wire_tests;
+
 #[test]
 fn same_support_and_pivot_do_not_make_the_relative_rule_applicable() {
     with_stable_lesson(|entries, original, item, e| {
