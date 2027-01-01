@@ -19,7 +19,7 @@ pub(super) const MAX_READERS: usize = 16;
 const MAX_VIEWS: usize = MAX_JIT_VIEWS * MAX_READERS;
 const _: () = assert!((STACK_REG_WINDOW + MAX_READERS) * 8 < 4096 && MAX_VIEWS * 16 < 4096);
 
-/// RX addresses are consumed only during emission, in the owning cache.
+/// RX addresses belong to the owning cache, including a reused unary entry.
 pub(super) struct Reader {
     pub(super) entry_ptr: usize,
     pub(super) view_start: u16,
@@ -160,6 +160,9 @@ impl ViewPlan {
 
 pub(super) struct Group {
     entry: usize,
+    // Attribute an unwrapped child to the Ref that dispatched it.
+    #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+    callee: FunctionId,
     receiver: Reg,
     resume: u32,
     operations: u32,
@@ -195,6 +198,8 @@ impl JitCache {
         let reference = handlers::borrowed_receiver(state, sequence.receiver)?;
         let mut group = Group {
             entry: 0,
+            #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+            callee: caller,
             receiver: sequence.receiver,
             resume: sequence.resume_pc(sequence.len())?,
             operations: u32::try_from(sequence.len()).ok()?,
@@ -243,12 +248,16 @@ impl JitCache {
                         self.defer_borrowed_group(caller, pc, step.pc);
                         return None;
                     }
+                    #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+                    {
+                        group.callee = callee;
+                    }
                     group.frames = group.frames.max(1 + usize::from(entry.nested_frames));
                     // Inlined temporaries belong to the native window. The
                     // guest frame bound already includes the inlined child.
-                    group.room = group
-                        .room
-                        .max(usize::from(entry.frame_reg_count) + entry.nested_registers as usize);
+                    let room = usize::from(entry.frame_reg_count)
+                        .checked_add(usize::try_from(entry.nested_registers).ok()?)?;
+                    group.room = group.room.max(room);
                     group.segments = group.segments.checked_add(entry.max_segment_steps)?;
                     group.loops |= entry.has_backedge;
                     layouts[readers.len()] = entry.view_params();
@@ -262,7 +271,7 @@ impl JitCache {
             };
             bindings[usize::from(dst.0)] = Some(binding);
         }
-        if refs != readers.len() || readers.len() < 2 {
+        if refs != readers.len() || readers.is_empty() {
             return None;
         }
         group.views = ViewPlan::pack(&layouts[..readers.len()], readers.as_mut_slice())?;
@@ -270,6 +279,17 @@ impl JitCache {
             if let Some(id) = binding {
                 group.writes.push((Reg(i as u16), *id));
             }
+        }
+        // The sole parameter is an immutable view. Its register is the
+        // zero placeholder in the native window. No wrapper or RX allocation
+        // is needed, and no view address survives the invocation.
+        if let [reader] = readers.as_slice() {
+            if reader.view_start != 0 {
+                return None;
+            }
+            group.entry = reader.entry_ptr;
+            self.install_borrowed_group(caller, pc, group);
+            return Some(());
         }
         #[cfg(target_arch = "aarch64")]
         let bytes = super::aarch64::emit_borrowed_group(readers.as_slice()).ok()?;
@@ -311,11 +331,22 @@ impl JitCache {
             return Ok(false);
         }
         #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
-        state
-            .heap
-            .census_direct_exit(Some(caller), group.resume, caller, "jit_shared_readers");
-        self.borrowed_exits = self.borrowed_exits.saturating_add(1);
-        self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
+        if count == 1 {
+            state.heap.census_direct_exit(
+                Some(caller),
+                group.resume,
+                group.callee,
+                "jit_reader_return",
+            );
+        } else {
+            state
+                .heap
+                .census_direct_exit(Some(caller), group.resume, caller, "jit_shared_readers");
+        }
+        if count > 1 {
+            self.borrowed_exits = self.borrowed_exits.saturating_add(1);
+            self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
+        }
         self.exits.returned = self.exits.returned.saturating_add(1);
         Ok(true)
     }
@@ -374,8 +405,12 @@ impl Group {
         // conversion, even for an overwritten result. Replay it in wire order.
         let mut values = [Value::unit(); MAX_READERS + 1];
         values[0] = reference;
-        for (i, &rep) in self.results.iter().enumerate() {
-            let raw = window[STACK_REG_WINDOW + i];
+        let results = if self.results.len() == 1 {
+            std::slice::from_ref(&exit.value)
+        } else {
+            &window[STACK_REG_WINDOW..STACK_REG_WINDOW + self.results.len()]
+        };
+        for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
             values[i + 1] = match rep {
                 ValueRep::UnboxedI64 if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&raw) => {
                     Value::from_i64(raw)

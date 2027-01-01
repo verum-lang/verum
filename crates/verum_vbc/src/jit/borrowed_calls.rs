@@ -115,8 +115,8 @@ struct Wire {
 // All offsets below index one bounded function, never the module bytecode.
 const _: () = assert!(MAX_JIT_INSTRUCTIONS + MAX_READERS <= u16::MAX as usize);
 
-// Allocate the native handle only for a closed, multi-call entry. A cold
-// site or a partially warm suffix occupies no machine-code descriptor.
+// Allocate a native handle only for a closed entry. A cold site or a
+// partially warm suffix occupies no machine-code descriptor.
 enum Ready {
     Fresh,
     // The ordinary dispatcher may publish this exact operand later. The
@@ -160,10 +160,31 @@ struct Group {
     // group respectively. Each successful extension is permanent.
     linked: u16,
     limit: u16,
+    // Set only during the initial scan. A shortened link cannot grant
+    // permission to enter an otherwise ineligible singleton.
+    unary: bool,
     ready: Option<Box<Ready>>,
 }
 
 impl Group {
+    fn same_root(&self, other: &Self) -> bool {
+        self.receiver == other.receiver && self.required() == other.required()
+    }
+
+    fn accepts(&self, module: &VbcModule, child: &CompiledEntry) -> bool {
+        child.can_link_read_only()
+            && module
+                .get_function(self.callee)
+                .is_some_and(|f| f.register_count == child.frame_reg_count)
+            && (1..=child.register_count()).contains(&child.frame_reg_count)
+            && child.register_count() <= MAX_JIT_REGISTERS
+            && matches!(child.param_reps(), [rep] if !is_scalar_rep(*rep))
+            && usize::from(child.nested_frames) < MAX_CALLEE_COMPILE_DEPTH
+            && child.view_params().first().is_some_and(|root| {
+                root.param_idx == 0 && root.view_idx == 0 && root.kind == self.required()
+            })
+    }
+
     fn required(&self) -> ViewKind {
         ViewKind::Record {
             type_id: self.type_id,
@@ -295,6 +316,7 @@ impl Body {
                         end: 0,
                         linked: index,
                         limit: index + 1,
+                        unary: false,
                         ready: None,
                     });
                     chain.borrowing = false;
@@ -319,22 +341,31 @@ impl Body {
             return None;
         }
         plan.steps.truncate(complete);
+        // Only physically adjacent sites share one native invocation.
+        // Across a gap the two sites reuse their own compiled entries,
+        // each with a fresh loan, guard checks and point of resumption.
         for i in (1..plan.groups.len()).rev() {
-            let previous = &plan.groups[i - 1];
-            let next = &plan.groups[i];
-            if previous.receiver == next.receiver
-                && previous.required() == next.required()
-                && plan.steps[usize::from(previous.end) - 1].next_pc
-                    == plan.steps[usize::from(next.begin)].pc
+            let (left, right) = plan.groups.as_mut_slice().split_at_mut(i);
+            let previous = &mut left[i - 1];
+            let next = &mut right[0];
+            if !previous.same_root(next) {
+                continue;
+            }
+            plan.has_many = true;
+            if plan.steps[usize::from(previous.end) - 1].next_pc
+                == plan.steps[usize::from(next.begin)].pc
             {
-                plan.has_many = true;
-                plan.groups[i - 1].limit = next.limit;
+                previous.limit = next.limit;
+            } else {
+                previous.unary = true;
+                // A longer entry on the right always retains priority.
+                next.unary = usize::from(next.limit) == i + 1;
             }
         }
         Some(Box::new(plan))
     }
 
-    fn prepare(&mut self, slots: &[JitSlot], pc: u32) -> bool {
+    fn prepare(&mut self, module: &VbcModule, slots: &[JitSlot], pc: u32) -> bool {
         let Some(&start) = self.by_pc.get(&pc) else {
             return false;
         };
@@ -348,15 +379,7 @@ impl Body {
         while cursor < limit {
             let group = &self.groups[usize::from(cursor)];
             match slots.get(group.callee.0 as usize) {
-                Some(JitSlot::Compiled(child))
-                    if child.can_link_read_only()
-                        && usize::from(child.nested_frames) < MAX_CALLEE_COMPILE_DEPTH
-                        && child.view_params().first().is_some_and(|root| {
-                            root.param_idx == 0
-                                && root.view_idx == 0
-                                && root.kind == group.required()
-                        }) =>
-                {
+                Some(JitSlot::Compiled(child)) if group.accepts(module, child) => {
                     // Reuse a suffix already linked from its own entry.
                     cursor = group.linked.max(cursor + 1).min(limit);
                 }
@@ -372,7 +395,9 @@ impl Body {
         head.linked = cursor;
         // A later Unseen slot is not a permanent boundary. Preserve the
         // usable prefix, but delay machine code until the full run is known.
-        if cursor == limit.min(head.limit) && cursor - start >= 2 {
+        if cursor == limit.min(head.limit)
+            && (cursor - start >= 2 || (head.unary && cursor > start))
+        {
             head.ready = Some(Box::new(Ready::Fresh));
         }
         cursor > start
@@ -440,7 +465,7 @@ impl JitCache {
         if let Some(ready) = head.ready.as_deref() {
             return ready.route(present);
         }
-        if head.limit <= start + 1 || head.linked >= head.limit {
+        if head.linked >= head.limit || (head.limit == start + 1 && !head.unary) {
             return None;
         }
         // Only the first unresolved child can advance this prefix. A final
@@ -468,7 +493,7 @@ impl JitCache {
             .entry(caller)
             .or_insert_with(|| Body::read(module, caller))
             .as_deref_mut()
-            .is_some_and(|body| body.prepare(self.slots.as_slice(), pc))
+            .is_some_and(|body| body.prepare(module, self.slots.as_slice(), pc))
     }
 
     pub(crate) fn borrowed_sequence(

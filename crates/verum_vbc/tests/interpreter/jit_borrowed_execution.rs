@@ -20,10 +20,10 @@ const TEMP: Reg = Reg(128);
 const ARG: Reg = Reg(129);
 
 fn image(second_owner: Reg) -> List<u8> {
-    image_with(second_owner, |_| {})
+    image_with(second_owner, false, |_| {})
 }
 
-fn image_with(second_owner: Reg, extend: impl FnOnce(&mut VbcModule)) -> List<u8> {
+fn image_with(second_owner: Reg, rebind: bool, extend: impl FnOnce(&mut VbcModule)) -> List<u8> {
     let mut m = VbcModule::new("borrowed_execution".into());
     let mut row = TypeDescriptor {
         id: ROW,
@@ -40,6 +40,12 @@ fn image_with(second_owner: Reg, extend: impl FnOnce(&mut VbcModule)) -> List<u8
     m.types.push(row);
     let mut root = List::from_iter([I::Nop]);
     for (src, child, dst) in [(Reg(0), READ, Reg(4)), (second_owner, NEGATE, Reg(5))] {
+        if rebind && child == NEGATE {
+            root.push(I::Mov {
+                dst: Reg(0),
+                src: Reg(1),
+            });
+        }
         root.extend([
             I::Ref { dst: TEMP, src },
             I::Mov {
@@ -280,6 +286,107 @@ fn direct_and_shared_reader_sites_partition_the_native_exits() {
     }
 }
 
+#[test]
+fn separated_readers_rebind_without_emitting_or_counting_a_group() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = image_with(Reg(0), true, |_| {});
+    let (mut vm, mut rows) = machine(&bytes, JitPolicy::AllowNative);
+    let (mut slow, mut reference) = machine(&bytes, JitPolicy::Disabled);
+    let mut refs = List::new();
+    let mut calls = List::new();
+    let module = &vm.state.module;
+    let root = module.get_function(ROOT).unwrap();
+    let start = root.bytecode_offset as usize;
+    let code = &module.bytecode[start..start + root.bytecode_length as usize];
+    let mut cursor = 0;
+    while cursor < code.len() {
+        let pc = cursor as u32;
+        match crate::bytecode::decode_instruction(code, &mut cursor).unwrap() {
+            I::Ref { .. } => refs.push(pc),
+            I::Call { func_id, .. } => calls.push((pc, FunctionId(func_id))),
+            _ => {}
+        }
+    }
+    assert_eq!((refs.len(), calls.len()), (2, 2));
+    let mut compiled = None;
+    for round in 1..=3u64 {
+        let want = slow.execute_function_with_args(ROOT, &reference).unwrap();
+        let got = vm.execute_function_with_args(ROOT, &rows).unwrap();
+        assert_eq!(got.bits(), want.bits());
+        assert_eq!(got.as_f64(), if round == 2 { -1.0 } else { -8.75 });
+        assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, 2 * round);
+        assert_eq!(hits(&vm), (0, 0));
+        let cache = vm.state.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits().returned, 2 * round);
+        assert_eq!(
+            *compiled.get_or_insert(cache.arena_code_bytes()),
+            cache.arena_code_bytes()
+        );
+        for &pc in &refs {
+            assert_eq!(cache.borrowed_group(ROOT, pc).is_some(), round > 1);
+        }
+        #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+        {
+            let census = vm.state.heap.census();
+            assert_eq!(census.iteration_losses, 0);
+            for (&entry, &(call, callee)) in refs.iter().zip(&calls) {
+                for (pc, reason, expected) in [
+                    (call, "jit_direct_return", 1),
+                    (entry, "jit_reader_return", round - 1),
+                ] {
+                    let actual = census
+                        .iteration_probes
+                        .iter()
+                        .filter(|(site, _)| {
+                            site.caller == ROOT
+                                && site.header == pc
+                                && site.target == callee
+                                && site.reason == reason
+                        })
+                        .map(|(_, n)| *n)
+                        .sum::<u64>();
+                    assert_eq!(actual, expected, "round {round} at {pc} for {reason}");
+                }
+            }
+        }
+        rows.swap(0, 1);
+        reference.swap(0, 1);
+    }
+
+    // A prepared handle alone cannot distinguish a native commit from
+    // a fallback. Exercise the actual Ref probe with changed live inputs.
+    let state = &mut vm.state;
+    let width = state.module.get_function(ROOT).unwrap().register_count;
+    state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    state.registers.push_frame(width);
+    state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    for (i, &pc) in refs.iter().enumerate() {
+        let dst = Reg(4 + i as u16);
+        state.call_stack.set_pc(pc);
+        state.set_reg(Reg(0), Value::unit());
+        state.set_reg(dst, Value::unit());
+        let charged = state.global_instruction_count;
+        let loans = state.stats.cbgr_stats.tier0_refs;
+        assert!(!crate::jit::borrowed_run::execute(state, ROOT, pc).unwrap());
+        assert_eq!(state.global_instruction_count, charged);
+        assert_eq!(state.stats.cbgr_stats.tier0_refs, loans);
+        assert_eq!(state.call_stack.current().unwrap().pc, pc);
+        assert_eq!(state.get_reg(dst).bits(), Value::unit().bits());
+        state.set_reg(Reg(0), rows[i]);
+        assert!(crate::jit::borrowed_run::execute(state, ROOT, pc).unwrap());
+        assert_eq!(state.stats.cbgr_stats.tier0_refs, loans + 1);
+        assert_eq!(state.get_reg(dst).as_f64(), [-5.5, -2.25][i]);
+    }
+    let frame = state.call_stack.pop_frame().unwrap();
+    state.registers.pop_frame(frame.reg_base);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Stopped(FunctionId, u32, usize, u64),
@@ -373,7 +480,7 @@ fn hot_readers_rebase_the_loan_and_recheck_nested_frame_room() {
     }
     const SWAP: FunctionId = FunctionId(3);
     const OUTER: FunctionId = FunctionId(4);
-    let bytes = image_with(Reg(0), |m| {
+    let bytes = image_with(Reg(0), false, |m| {
         // SWAP keeps the old owner in the caller's r0. The reader will
         // receive the other record of the same type in its own r0.
         for (id, name, target, first) in [

@@ -511,7 +511,37 @@ fn borrowed_route_cannot_follow_a_dissociated_image_or_metering_reset() {
 }
 
 #[test]
-fn only_an_adjacent_same_receiver_pair_marks_the_body() {
+fn separate_routes_require_the_actual_frame_and_a_restartable_native_window() {
+    if !crate::jit::host_supports_native_jit() {
+        return;
+    }
+    let mut ops = List::from_iter(group(LEAF, Reg(4)));
+    ops.push(I::Nop);
+    ops.extend(group(LEAF, Reg(5)));
+    ops.push(I::Ret { value: Reg(5) });
+    let m = image(&ops, Mutability::Immutable);
+    let accepts = |edit: fn(&mut CompiledEntry)| {
+        let mut cache = JitCache::new(&m, 3);
+        cache.get_or_compile(&m, LEAF).unwrap();
+        let JitSlot::Compiled(child) = &mut cache.slots[LEAF.0 as usize] else {
+            unreachable!();
+        };
+        // Mutate the descriptor only. Never enter or link this child.
+        edit(child);
+        cache.prepare_borrowed_calls(&m, ROOT, 0)
+            && cache.borrowed_group_can_link(ROOT, 0, |_| unreachable!())
+    };
+    assert!(accepts(|_| {}));
+    assert!(!accepts(|c| c.frame_reg_count -= 1));
+    assert!(!accepts(|c| c.register_count = c.frame_reg_count - 1));
+    assert!(!accepts(|c| c.register_count = MAX_JIT_REGISTERS + 1));
+    assert!(!accepts(|c| c.has_runtime_ops = true));
+    assert!(!accepts(|c| c.has_deopt_ops = true));
+    assert!(!accepts(|c| c.view_params[0].writable = true));
+}
+
+#[test]
+fn same_receiver_runs_share_eligibility_but_never_cross_a_gap() {
     let has_many = |ops: &List<I>| {
         let mut body = ops.clone();
         body.push(I::Ret { value: Reg(4) });
@@ -522,7 +552,13 @@ fn only_an_adjacent_same_receiver_pair_marks_the_body() {
         assert!(!cache.prepare_borrowed_calls(&m, ROOT, 0));
         assert!(matches!(cache.slots[LEAF.0 as usize], JitSlot::Unseen));
         assert!(matches!(cache.slots[WRAPPER.0 as usize], JitSlot::Unseen));
-        let many = cache.borrowed_plans[&ROOT].as_deref().unwrap().has_many;
+        let plan = cache.borrowed_plans[&ROOT].as_deref().unwrap();
+        let many = plan.has_many;
+        for (i, site) in plan.groups.iter().enumerate() {
+            if site.unary {
+                assert_eq!(usize::from(site.limit), i + 1, "must stop at the gap");
+            }
+        }
         assert_eq!(cache.excludes_reader_groups(&m, ROOT), !many);
         assert!(!cache.excludes_reader_groups(&Arc::new((*m).clone()), ROOT));
         // A cached negative scan is different from a missing entry.
@@ -539,8 +575,18 @@ fn only_an_adjacent_same_receiver_pair_marks_the_body() {
         dst: Reg(8),
         src: OWNER,
     });
+    let second = ops.len();
     ops.extend(group(WRAPPER, Reg(5)));
+    assert!(has_many(&ops));
+    ops[second] = I::Ref {
+        dst: TEMP,
+        src: Reg(8),
+    };
     assert!(!has_many(&ops));
+    ops[second] = I::Ref {
+        dst: TEMP,
+        src: OWNER,
+    };
     let last = ops.len();
     ops.extend(group(LEAF, Reg(6)));
     assert!(has_many(&ops));
@@ -556,6 +602,17 @@ fn only_an_adjacent_same_receiver_pair_marks_the_body() {
     ops[last] = I::Ref {
         dst: TEMP,
         src: Reg(8),
+    };
+    // The two earlier separated sites still share OWNER.
+    assert!(has_many(&ops));
+    // Do not search past a different site to match two otherwise equal roots.
+    ops[second] = I::Ref {
+        dst: TEMP,
+        src: Reg(8),
+    };
+    ops[last] = I::Ref {
+        dst: TEMP,
+        src: OWNER,
     };
     assert!(!has_many(&ops));
 }

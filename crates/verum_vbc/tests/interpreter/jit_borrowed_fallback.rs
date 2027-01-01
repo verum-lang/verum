@@ -342,3 +342,155 @@ fn third_reader_fault_and_wide_return_leave_the_entire_probe_uncommitted() {
     );
     assert_eq!(hits(&native), before);
 }
+
+#[test]
+fn warm_group_tail_and_singleton_stop_before_the_gap_and_roll_back() {
+    use super::tests::{TEMP, group};
+    use crate::{
+        jit::{NATIVE_FUEL, borrowed_run::execute},
+        value::MAX_SMALL_INT,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Three consecutive reads, a real instruction outside the sequence, then
+    // one more read of the same root. The last reader on either side can
+    // finish natively but need a boxed result at materialization time.
+    let mut ops = verum_common::List::from_iter([I::Nop]);
+    ops.extend(group(LEAF, Reg(4)));
+    ops.extend(group(LEAF, Reg(5)));
+    ops.extend(group(WRAPPER, Reg(6)));
+    ops.push(I::Nop);
+    ops.extend(group(WRAPPER, Reg(7)));
+    ops.push(I::Ret { value: Reg(7) });
+    let inc = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(1),
+            src: Reg(1),
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let mut m = module(&ops, Mutability::Immutable, &inc, 2);
+    let mut vm = machine(
+        &crate::serialize::serialize_interpreter_cache(&mut m).unwrap(),
+        JitPolicy::AllowNative,
+    );
+    let good = row(&mut vm, ROW, 5);
+    for _ in 0..2 {
+        assert_eq!(
+            vm.execute_function_with_args(ROOT, &[good])
+                .unwrap()
+                .try_as_i64(),
+            Some(6)
+        );
+    }
+    assert_eq!(hits(&vm), (1, 3));
+    let wide = row(&mut vm, ROW, MAX_SMALL_INT);
+    let wrong = vm
+        .state
+        .heap
+        .alloc_with_init(ROW, 16, |data| data.fill(0))
+        .unwrap();
+    let wrong = Value::from_ptr(wrong.as_ptr());
+    let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+    vm.state
+        .call_stack
+        .push_frame(ROOT, width, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(width);
+    vm.state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    let at = |n: usize| {
+        ops.as_slice()[..n]
+            .iter()
+            .map(|op| crate::bytecode::encode_instruction(op, &mut Default::default()) as u32)
+            .sum::<u32>()
+    };
+    let exits = |vm: &Interpreter| vm.state.baseline_jit().unwrap().live_frame_exits();
+    let snapshot = |vm: &Interpreter| {
+        let s = &vm.state;
+        let regs = verum_common::List::from_iter((0..u32::from(width)).map(|i| {
+            (
+                s.registers.get_absolute(i).to_bits(),
+                s.registers.get_generation_epoch(i),
+            )
+        }));
+        (
+            regs,
+            s.pc(),
+            s.global_instruction_count,
+            s.stats.cbgr_stats.tier0_refs,
+            s.cbgr_deref_source,
+            exits(vm),
+            hits(vm),
+        )
+    };
+    // A suffix may be entered directly even when a cold or declined head
+    // is normally dispatched. Warm the tail before probing the head again.
+    let exact = u64::MAX - NATIVE_FUEL;
+    for (first, stop, count) in [(9, 13, 1u64), (1, 13, 3), (14, 18, 1)] {
+        let pc = at(first);
+        let rest = 4 * count - 1; // first Ref is already charged
+        for (input, charged, limit, accept) in [
+            (good, 10, 0, true),
+            (good, 10, 11, false),
+            (good, exact - rest, 0, false),
+            (wrong, 10, 0, false),
+            (wide, 10, 0, false),
+            (good, exact - rest - 1, 0, true),
+        ] {
+            vm.state.set_pc(pc);
+            vm.state.config.max_instructions = limit;
+            vm.state.global_instruction_count = charged;
+            vm.state.set_reg(Reg(0), input);
+            for reg in [Reg(4), Reg(5), Reg(6), Reg(7), TEMP, ARG] {
+                vm.state.set_reg(reg, Value::unit());
+            }
+            let before = snapshot(&vm);
+            assert_eq!(
+                execute(&mut vm.state, ROOT, pc).unwrap(),
+                accept,
+                "pc={pc}, charged={charged}, limit={limit}"
+            );
+            if !accept {
+                assert_eq!(snapshot(&vm), before);
+                continue;
+            }
+            let (_, _, _, refs, _, native, groups) = before;
+            assert_eq!(vm.state.pc(), at(stop));
+            assert_eq!(vm.state.global_instruction_count, charged + rest);
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, refs + count);
+            assert_eq!(exits(&vm).returned, native.returned + 1);
+            assert_eq!(
+                hits(&vm),
+                if count == 1 {
+                    groups
+                } else {
+                    (groups.0 + 1, groups.1 + count)
+                }
+            );
+            for r in [Reg(4), Reg(5)] {
+                assert_eq!(vm.state.get_reg(r).try_as_i64(), (first == 1).then_some(5));
+            }
+            assert_eq!(
+                vm.state.get_reg(Reg(6)).try_as_i64(),
+                (stop == 13).then_some(6)
+            );
+            assert_eq!(
+                vm.state.get_reg(Reg(7)).try_as_i64(),
+                (stop == 18).then_some(6)
+            );
+        }
+    }
+    let frame = vm.state.call_stack.pop_frame().unwrap();
+    vm.state.registers.pop_frame(frame.reg_base);
+}
