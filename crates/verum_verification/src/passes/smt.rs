@@ -13,6 +13,7 @@ use verum_common::{List, Maybe, Text};
 use verum_smt::context::Context as SmtContext;
 
 use crate::context::VerificationContext;
+use crate::hoare_logic::WPError;
 use crate::integration::HoareZ3Verifier;
 use crate::kernel_recheck::KernelRecheck;
 use crate::level::VerificationLevel;
@@ -45,6 +46,10 @@ pub struct SmtVerificationPass {
     allow_admits: bool,
     /// Verification results
     results: List<SmtVerificationResult>,
+    /// Runtime skips form a prefix before the independently checked protocol laws.
+    skipped_functions: usize,
+    /// Keep translation and solver diagnostics separate from counterexamples.
+    unresolved: List<(usize, usize, WPError)>,
     /// Protocol axiom obligation outcomes collected across `implement` blocks (`T0989`).
     protocol_axiom_outcomes: List<ProtocolAxiomOutcome>,
     /// Statistics
@@ -70,6 +75,17 @@ pub struct SmtVerificationResult {
     pub time_ms: u64,
 }
 
+impl SmtVerificationResult {
+    /// Share the admission rule for caller assumptions and verified-body counts.
+    fn discharges_body(&self, func: &FunctionDecl) -> bool {
+        func.body.is_some()
+            && self.vc_count > 0
+            && self.proven_count == self.vc_count
+            && self.failed_count == 0
+            && self.unknown_count == 0
+    }
+}
+
 /// Result of verifying a single VC.
 #[derive(Debug, Clone)]
 pub struct VCVerificationResult {
@@ -90,7 +106,7 @@ pub enum VCStatus {
     Valid,
     /// VC is invalid (counterexample found)
     Invalid,
-    /// Unknown result (timeout or complexity limit)
+    /// No verdict. See SmtVerificationPass::unresolved_vcs for the cause.
     Unknown,
     /// Skipped (runtime-only verification)
     Skipped,
@@ -107,30 +123,29 @@ pub struct SmtVerificationStats {
     pub failed: usize,
     /// VCs with unknown result
     pub unknown: usize,
-    /// VCs skipped
+    /// Generated VCs skipped. A runtime-only function generates no VCs.
     pub skipped: usize,
     /// Total verification time in milliseconds
     pub total_time_ms: u64,
 }
 
 impl SmtVerificationStats {
-    /// Get success rate (proven / (proven + failed)).
+    /// Proven fraction of decided VCs, or zero without a decision.
     pub fn success_rate(&self) -> f64 {
         let attempted = self.proven + self.failed;
         if attempted == 0 {
-            1.0
+            0.0
         } else {
             self.proven as f64 / attempted as f64
         }
     }
 
-    /// Get completion rate (non-unknown / total).
+    /// Decided fraction of generated VCs, or zero without any VCs.
     pub fn completion_rate(&self) -> f64 {
-        let non_unknown = self.proven + self.failed + self.skipped;
         if self.total_vcs == 0 {
-            1.0
+            0.0
         } else {
-            non_unknown as f64 / self.total_vcs as f64
+            (self.proven + self.failed) as f64 / self.total_vcs as f64
         }
     }
 }
@@ -144,6 +159,8 @@ impl SmtVerificationPass {
             mandatory_termination: false,
             allow_admits: false,
             results: List::new(),
+            skipped_functions: 0,
+            unresolved: List::new(),
             protocol_axiom_outcomes: List::new(),
             stats: SmtVerificationStats::default(),
         }
@@ -185,6 +202,17 @@ impl SmtVerificationPass {
         &self.results
     }
 
+    /// Functions skipped before VC generation by the runtime scope.
+    pub fn skipped_functions(&self) -> &[SmtVerificationResult] {
+        &self.results.as_slice()[..self.skipped_functions]
+    }
+
+    /// Unresolved obligations as zero-based (result index, VC index, cause)
+    /// for the most recent run. Indices refer to results() and its vc_results.
+    pub fn unresolved_vcs(&self) -> &[(usize, usize, WPError)] {
+        self.unresolved.as_slice()
+    }
+
     /// Get verification statistics.
     pub fn stats(&self) -> &SmtVerificationStats {
         &self.stats
@@ -192,18 +220,15 @@ impl SmtVerificationPass {
 
     /// Verify a single function.
     fn verify_function(
-        &self,
+        &mut self,
         func: &FunctionDecl,
-        ctx: &VerificationContext,
+        level: VerificationLevel,
         smt_context: &SmtContext,
         contract_table: &crate::vcgen::SymbolTable,
     ) -> SmtVerificationResult {
         let start = Instant::now();
         let func_name = Text::from(func.name.as_str());
 
-        // Check if this function should be verified
-        // Use current scope level since we don't track per-function levels
-        let level = ctx.current_level();
         if level == VerificationLevel::Runtime {
             // Skip SMT verification for runtime-only functions
             return SmtVerificationResult {
@@ -255,7 +280,7 @@ impl SmtVerificationPass {
             return SmtVerificationResult {
                 function_name: func_name,
                 vc_count: preamble_results.len(),
-                proven_count: 0,
+                proven_count: preamble_results.len() - preamble_failures,
                 failed_count: preamble_failures,
                 unknown_count: 0,
                 vc_results: preamble_results,
@@ -305,7 +330,9 @@ impl SmtVerificationPass {
                         .unwrap_or_else(|| Text::from("no counterexample available"));
                     (VCStatus::Invalid, Some(ce))
                 }
-                Err(_) => {
+                Err(cause) => {
+                    self.unresolved
+                        .push((self.results.len(), vc_results.len(), cause));
                     unknown_count += 1;
                     (VCStatus::Unknown, None)
                 }
@@ -357,7 +384,12 @@ impl VerificationPass for SmtVerificationPass {
         // Create Z3 context for verification
         let smt_context = SmtContext::new();
 
-        // Reset results
+        // One scope applies throughout the pass. The level records what ran,
+        // never a stronger level inferred from an empty failure count.
+        let level = ctx.current_level();
+        let mut functions_verified = 0;
+        self.skipped_functions = 0;
+        self.unresolved.clear();
         self.results = List::new();
         self.protocol_axiom_outcomes = List::new();
         self.stats = SmtVerificationStats::default();
@@ -370,13 +402,9 @@ impl VerificationPass for SmtVerificationPass {
         // Verify top-level functions in callee-before-caller order.
         for (item, _) in VCGenerator::ordered_top_level_functions(module, None) {
             if let verum_ast::decl::ItemKind::Function(func) = &item.kind {
-                let result = self.verify_function(func, ctx, &smt_context, &contract_table);
-                let discharged = func.body.is_some()
-                    && ctx.current_level() != VerificationLevel::Runtime
-                    && result.proven_count > 0
-                    && result.failed_count == 0
-                    && result.unknown_count == 0;
-                if discharged {
+                let result = self.verify_function(func, level, &smt_context, &contract_table);
+                if result.discharges_body(func) {
+                    functions_verified += 1;
                     contract_table.mark_postcondition_verified(func.name.as_str());
                 }
                 self.record_function_result(result);
@@ -388,11 +416,16 @@ impl VerificationPass for SmtVerificationPass {
                 for impl_item in impl_decl.items.iter() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
                         let result =
-                            self.verify_function(func, ctx, &smt_context, &contract_table);
+                            self.verify_function(func, level, &smt_context, &contract_table);
+                        functions_verified += usize::from(result.discharges_body(func));
                         self.record_function_result(result);
                     }
                 }
             }
+        }
+
+        if level == VerificationLevel::Runtime {
+            self.skipped_functions = self.results.len();
         }
 
         // Verify protocol axiom obligations at every `implement P for T` site (T0989).
@@ -448,21 +481,15 @@ impl VerificationPass for SmtVerificationPass {
 
         let duration = start.elapsed();
 
-        // Determine overall verification level and pass verdict (fail-closed on any failed VC/axiom)
-        let level = if self.stats.failed > 0 {
-            VerificationLevel::Runtime // Some proofs failed
-        } else if self.stats.unknown > 0 {
-            VerificationLevel::Static // Some proofs unknown
-        } else {
-            VerificationLevel::Proof // All proofs succeeded
-        };
-
-        let mut result = if self.stats.failed > 0 {
+        // An incomplete proof is not a counterexample or a successful fallback.
+        // This pass emits no runtime checks. Only the caller can apply a policy
+        // that actually installs a fallback for a static request.
+        let mut result = if self.stats.failed > 0 || self.stats.unknown > 0 {
             VerificationResult::failure(level, duration)
         } else {
             VerificationResult::success(level, duration, List::new())
         };
-        result.functions_verified = self.results.len();
+        result.functions_verified = functions_verified;
         result.obligations_generated = self.stats.total_vcs;
 
         Ok(result)

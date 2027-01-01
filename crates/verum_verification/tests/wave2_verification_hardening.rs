@@ -164,6 +164,8 @@ fn t0989_monoid_pair_conforming_passes_and_violating_fails() {
     let mut ctx_ok = VerificationContext::new();
     let res_ok = pass_ok.run(&conforming_mod, &mut ctx_ok).unwrap();
     assert!(res_ok.success, "conforming Monoid must succeed in SmtVerificationPass");
+    assert_eq!(res_ok.functions_verified, 0, "an axiom is not a method");
+    assert_eq!(pass_ok.skipped_functions().len(), 2);
     assert_eq!(pass_ok.stats().proven, 1);
     assert_eq!(pass_ok.stats().failed, 0);
 
@@ -196,6 +198,8 @@ fn t0989_monoid_pair_conforming_passes_and_violating_fails() {
     let mut ctx_bad = VerificationContext::new();
     let res_bad = pass_bad.run(&violating_mod, &mut ctx_bad).unwrap();
     assert!(!res_bad.success, "violating Monoid must fail in SmtVerificationPass");
+    assert_eq!(res_bad.functions_verified, 0);
+    assert_eq!(pass_bad.skipped_functions().len(), 2);
     assert_eq!(pass_bad.stats().failed, 1);
 }
 

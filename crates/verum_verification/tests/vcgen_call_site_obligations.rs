@@ -1138,3 +1138,123 @@ fn bad_tuple_index(h: Int, kernel: (Int, Int)) -> Int {
         "negative control: rows - 1 admits 0 even with verified extent >= 1"
     );
 }
+
+#[test]
+fn t6829_smt_scope_skips_are_not_proofs_and_levels_are_not_promoted() {
+    use verum_verification::passes::SmtVerificationPass;
+    use verum_verification::{
+        VerificationContext, VerificationLevel, VerificationMode, VerificationPass,
+    };
+
+    let module = FastParser::new()
+        .parse_module_str(
+            r#"
+fn wrong(x: Int) -> Int ensures result == 1 { 0 }
+fn right(x: Int) -> Int ensures result == 1 { 1 }
+"#,
+            FileId::new(0),
+        )
+        .expect("parse");
+    let mut pass = SmtVerificationPass::new().with_timeout(5_000);
+    let mut ctx = VerificationContext::new();
+    let runtime = pass.run(&module, &mut ctx).expect("runtime");
+    assert!(runtime.success);
+    assert_eq!(runtime.level, VerificationLevel::Runtime);
+    assert_eq!(runtime.functions_verified, 0);
+    assert_eq!(runtime.obligations_generated, 0);
+    assert_eq!(pass.skipped_functions().len(), 2);
+    assert_eq!(pass.stats().skipped, 0, "no generated VCs");
+    assert_eq!(pass.stats().success_rate(), 0.0);
+    assert_eq!(pass.stats().completion_rate(), 0.0);
+
+    ctx.push_scope(VerificationMode::proof(), "proof".into());
+    let proof = pass.run(&module, &mut ctx).expect("proof");
+    assert!(!proof.success);
+    assert_eq!(proof.level, VerificationLevel::Proof);
+    assert_eq!(proof.functions_verified, 1);
+    assert!(pass.skipped_functions().is_empty());
+    assert_eq!(pass.stats().failed, 1);
+    assert_eq!(pass.stats().proven, 1);
+    assert!(pass.unresolved_vcs().is_empty());
+
+    let valid = FastParser::new()
+        .parse_module_str("fn one() -> Int ensures result == 1 { 1 }", FileId::new(0))
+        .expect("parse");
+    for level in [VerificationLevel::Static, VerificationLevel::Proof] {
+        let mut ctx = VerificationContext::new();
+        ctx.push_scope(VerificationMode::new(level), "valid".into());
+        let result = pass.run(&valid, &mut ctx).expect("valid");
+        assert!(result.success);
+        assert_eq!(result.level, level);
+        assert_eq!(result.functions_verified, 1);
+        assert_eq!(pass.stats().completion_rate(), 1.0);
+    }
+}
+
+#[test]
+fn t6829_smt_translation_error_is_neither_proof_nor_refutation() {
+    use verum_verification::passes::{SmtVerificationPass, VCStatus};
+    use verum_verification::{
+        VerificationContext, VerificationLevel, VerificationMode, VerificationPass, WPError,
+    };
+
+    // Deliberately bypass type checking at this library boundary. A Bool
+    // ordering operand makes translation fail without relying on a timeout.
+    let module = FastParser::new()
+        .parse_module_str(
+            "fn broken(x: Int) -> Int ensures x < true { x }",
+            FileId::new(0),
+        )
+        .expect("parse");
+    let mut pass = SmtVerificationPass::new();
+    for level in [VerificationLevel::Proof, VerificationLevel::Static] {
+        let mut ctx = VerificationContext::new();
+        ctx.push_scope(VerificationMode::new(level), "broken".into());
+        let result = pass.run(&module, &mut ctx).expect("pass");
+        assert!(!result.success);
+        assert_eq!(result.level, level);
+        assert_eq!(result.functions_verified, 0);
+        assert_eq!(pass.stats().failed, 0);
+        assert_eq!(pass.stats().unknown, 1);
+        assert_eq!(pass.stats().completion_rate(), 0.0);
+        assert!(matches!(pass.unresolved_vcs(), [(0, 0, WPError::TypeError(_))]));
+        let vc = &pass.results()[0].vc_results[0];
+        assert_eq!(vc.status, VCStatus::Unknown);
+        assert!(vc.counterexample.is_none());
+    }
+    let mut runtime = VerificationContext::new();
+    pass.run(&module, &mut runtime).expect("runtime");
+    assert!(pass.unresolved_vcs().is_empty());
+    assert_eq!(pass.skipped_functions().len(), 1);
+}
+
+#[test]
+fn t6829_smt_kernel_rejection_counts_each_decided_refinement() {
+    use verum_verification::passes::{SmtVerificationPass, VCStatus};
+    use verum_verification::{VerificationContext, VerificationMode, VerificationPass};
+
+    // The second predicate exceeds the modal rank of Int. Neither
+    // preamble result establishes the body or its postcondition.
+    let module = FastParser::new()
+        .parse_module_str(
+            "fn mixed(a: Int{p}, b: Int{p.box().box()}) -> Int ensures result == 1 { 1 }",
+            FileId::new(0),
+        )
+        .expect("parse");
+    let mut pass = SmtVerificationPass::new();
+    let mut ctx = VerificationContext::new();
+    ctx.push_scope(VerificationMode::proof(), "mixed".into());
+    let result = pass.run(&module, &mut ctx).expect("pass");
+    assert!(!result.success);
+    assert_eq!(result.functions_verified, 0);
+    let row = &pass.results()[0];
+    assert_eq!(row.vc_count, 2);
+    assert_eq!(row.vc_results[0].status, VCStatus::Valid);
+    assert_eq!(row.vc_results[1].status, VCStatus::Invalid);
+    assert_eq!(
+        (row.proven_count, row.failed_count, row.unknown_count),
+        (1, 1, 0)
+    );
+    assert_eq!(pass.stats().completion_rate(), 1.0);
+    assert_eq!(pass.stats().success_rate(), 0.5);
+}
