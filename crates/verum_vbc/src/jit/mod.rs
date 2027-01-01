@@ -775,6 +775,7 @@ impl OsrNormalExits {
         Self::Other(pcs.into_boxed_slice())
     }
 
+    #[cfg(test)]
     fn pcs(&self) -> &[u32] {
         match self {
             Self::Single { pc, .. } => std::slice::from_ref(pc),
@@ -1433,30 +1434,21 @@ impl JitCache {
     ) -> List<CompiledOsrLoop> {
         let count = singles.len();
         let prepared: List<_> = singles.into_iter().filter_map(&mut prepare).collect();
-        let chunks: List<_> = prepared.iter().map(|p| p.emitted.code.as_slice()).collect();
-        let Ok(ptrs) = arena.allocate_batch(chunks.as_slice()) else {
-            return List::new();
-        };
-        let mut installed: List<_> = prepared
-            .into_iter()
-            .zip(ptrs)
-            .map(|(p, ptr)| Self::finalize_osr_loop(p, ptr))
-            .collect();
-
-        // A chain may replace its head only if all individual loops are
-        // available. Failure in the second batch keeps those entries intact.
-        if installed.len() != count || chains.is_empty() {
-            return installed;
-        }
+        // Validate optional chains against the original prepared entries.
+        // Never link a chain if even one individual loop failed preparation.
         let mut targets = List::new();
         for long in chains {
-            let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc) else {
+            if prepared.len() != count {
+                break;
+            }
+            let Ok(head) = prepared.binary_search_by_key(&long.entry_pc, |e| e.osr.entry_pc)
+            else {
                 continue;
             };
             let Some(&end) = long.exit_pcs.last() else {
                 continue;
             };
-            let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
+            let next = prepared.as_slice().partition_point(|e| e.osr.entry_pc < end);
             let Some(skipped) = next.checked_sub(head + 1) else {
                 continue;
             };
@@ -1472,7 +1464,7 @@ impl JitCache {
                 .take(long.region.instructions.len() - long.exit_pcs.len())
                 .any(|op| op.deopt_to_tier0)
             {
-                let [start] = installed[head].exits.pcs() else {
+                let [start] = prepared[head].osr.exit_pcs.as_slice() else {
                     continue;
                 };
                 if joined != 1 {
@@ -1481,7 +1473,7 @@ impl JitCache {
                 let Some(c) = verify::guarded_join::Contract::link(
                     &long,
                     *start,
-                    installed[head + 1].entry_pc,
+                    prepared[head + 1].osr.entry_pc,
                 ) else {
                     continue;
                 };
@@ -1491,14 +1483,14 @@ impl JitCache {
             };
             if let Some(p) = prepare(long) {
                 let contract = if let Some(c) = contract {
-                    let short = &installed[head];
+                    let short = &prepared[head];
                     if p.window_words < short.window_words
-                        || p.osr.region.frame_reg_count != short.frame_reg_count
-                        || p.osr.region.view_params != short.view_params
-                        || !p.osr.live_in_scalars.starts_with(&short.live_in_scalars)
+                        || p.osr.region.frame_reg_count != short.osr.region.frame_reg_count
+                        || p.osr.region.view_params != short.osr.region.view_params
+                        || !p.osr.live_in_scalars.starts_with(&short.osr.live_in_scalars)
                         || short.resumes.rows.keys().any(|&pc| {
                             pc < c.side
-                                && !short.exits.pcs().contains(&pc)
+                                && !short.osr.exit_pcs.contains(&pc)
                                 && p.resumes.at(pc).is_none()
                         })
                         || p.resumes
@@ -1518,19 +1510,39 @@ impl JitCache {
                 targets.push((head, joined, contract, p));
             }
         }
-        let chunks: List<_> = targets
+
+        // All entries share one publication, including the last page on
+        // page-sealing hosts. On refusal try only the independent entries
+        // once. No address from the failed batch may be installed.
+        let n = prepared.len();
+        let chunks: List<_> = prepared
             .iter()
-            .map(|(_, _, _, p)| p.emitted.code.as_slice())
+            .chain(targets.iter().map(|(_, _, _, p)| p))
+            .map(|p| p.emitted.code.as_slice())
             .collect();
-        if let Ok(ptrs) = arena.allocate_batch(chunks.as_slice()) {
-            for ((head, joined, contract, p), ptr) in targets.into_iter().zip(ptrs) {
-                let mut chain = Self::finalize_osr_loop(p, ptr);
-                if let Some(c) = contract {
-                    chain.exits = OsrNormalExits::Guarded(Box::new(c));
-                }
-                chain.joined_exits = joined;
-                installed[head].chain = Some(Box::new(chain));
+        let ptrs = match arena.allocate_batch(&chunks) {
+            Ok(ptrs) => ptrs,
+            Err(_) if !targets.is_empty() => {
+                let Ok(ptrs) = arena.allocate_batch(&chunks.as_slice()[..n]) else {
+                    return List::new();
+                };
+                ptrs
             }
+            Err(_) => return List::new(),
+        };
+        let mut ptrs = ptrs.into_iter();
+        let mut installed: List<_> = prepared
+            .into_iter()
+            .zip(&mut ptrs)
+            .map(|(p, ptr)| Self::finalize_osr_loop(p, ptr))
+            .collect();
+        for ((head, joined, contract, p), ptr) in targets.into_iter().zip(ptrs) {
+            let mut chain = Self::finalize_osr_loop(p, ptr);
+            if let Some(c) = contract {
+                chain.exits = OsrNormalExits::Guarded(Box::new(c));
+            }
+            chain.joined_exits = joined;
+            installed[head].chain = Some(Box::new(chain));
         }
         installed
     }

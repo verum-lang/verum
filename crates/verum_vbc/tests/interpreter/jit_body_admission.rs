@@ -896,3 +896,118 @@ fn tagged_text_input_checks_the_live_value_before_an_identity_return() {
         assert_eq!(regs[0], if accepted { value.to_bits() as i64 } else { sentinel });
     }
 }
+
+#[test]
+fn failed_publication_keeps_the_previous_native_entry_and_falls_back_once_per_slot() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // ENTRY requires an OSR batch. The three other slots are standalone bodies.
+    let mut m = (*image(true)).clone();
+    let mut add = |name: &str, value| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 1;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        let code = [I::LoadI { dst: Reg(0), value }, I::Ret { value: Reg(0) }];
+        f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+        m.add_function(f)
+    };
+    let first = add("first", 11);
+    let refused = add("refused", 22);
+    let last = add("last", 33);
+    m.finalize_header();
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut vm = InterpreterImage::from_linked(Arc::new(m))
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            timeout_ms: 0,
+            max_instructions: 0,
+            count_instructions: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let published = |cache: &JitCache| {
+        let JitSlot::Compiled(entry) = &cache.slots[first.0 as usize] else {
+            panic!("the original entry must stay installed");
+        };
+        (entry.entry_ptr(), cache.arena_code_bytes(), cache.arena_mapped_bytes())
+    };
+    assert_eq!(vm.execute_function(first).unwrap().try_as_i64(), Some(11));
+    let original = published(vm.state.baseline_jit().unwrap());
+    assert!(original.1 > 0);
+    for (id, expected) in [(refused, 22), (ENTRY, 4)] {
+        let cache = vm.state.baseline_jit.as_deref_mut().unwrap();
+        let before = cache.live_frame_exits();
+        cache.arena.reject_next_install = true;
+        for _ in 0..2 {
+            assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(expected));
+            let cache = vm.state.baseline_jit().unwrap();
+            assert!(!cache.arena.reject_next_install);
+            assert!(matches!(cache.slots[id.0 as usize], JitSlot::Interpreted));
+            assert!(cache.loop_groups.is_empty());
+            assert_eq!(cache.live_frame_exits(), before);
+            assert_eq!(published(cache), original);
+        }
+        #[cfg(feature = "dispatch_samples")]
+        {
+            let reason = if id == ENTRY { "osr_install_declined" } else { "arena_failed" };
+            let count = vm.state.baseline_jit().unwrap().osr_samples().admissions()
+                .filter(|row| row.function_id == id && row.outcome == reason)
+                .map(|row| row.attempts)
+                .sum::<u64>();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(vm.execute_function(first).unwrap().try_as_i64(), Some(11));
+        let cache = vm.state.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits().returned, before.returned + 1);
+        assert_eq!(published(cache), original);
+    }
+
+    // A later installation must still work without reopening the failed span.
+    assert_eq!(vm.execute_function(last).unwrap().try_as_i64(), Some(33));
+    assert_eq!(vm.execute_function(first).unwrap().try_as_i64(), Some(11));
+    let cache = vm.state.baseline_jit().unwrap();
+    assert!(matches!(cache.slots[last.0 as usize], JitSlot::Compiled(_)));
+    assert_eq!(published(cache).0, original.0);
+    assert!(cache.arena_code_bytes() > original.1);
+    assert_eq!(cache.live_frame_exits().returned, 5);
+}
+
+#[test]
+fn live_osr_loop_survives_a_later_publication_failure() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut vm = InterpreterImage::from_linked(image(true))
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            timeout_ms: 0,
+            max_instructions: 0,
+            count_instructions: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(4));
+    let cache = vm.state.baseline_jit.as_mut().unwrap();
+    let entry = cache.loop_groups[0][0].entry_ptr;
+    let bytes = cache.arena_code_bytes();
+    let returned = cache.live_frame_exits().returned;
+    assert!(returned > 0);
+    cache.arena.reject_next_install = true;
+    assert!(cache.arena.allocate(&[0; 16]).is_err());
+    assert!(!cache.arena.reject_next_install);
+    assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(4));
+    let cache = vm.state.baseline_jit().unwrap();
+    assert_eq!(cache.loop_groups[0][0].entry_ptr, entry);
+    assert_eq!(cache.arena_code_bytes(), bytes);
+    assert_eq!(cache.live_frame_exits().returned, returned + 1);
+}

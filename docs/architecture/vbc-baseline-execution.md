@@ -134,6 +134,22 @@ without a backedge rules out OSR. Each published loop requires its own
 verified header. If emission fails for a loop, the cache continues with
 the remaining verified loops.
 
+The [code arena](../../crates/verum_vbc/src/jit/exec_mem.rs) publishes a group
+of individual loops and any verified chains in one operation. It copies
+the entries directly into the new span at 16-byte boundaries. If the host
+refuses that group, the cache can try the individual loops together once.
+A failed span is retired, including any pages whose protection may have
+changed. Only successful publications contribute to the code byte count.
+
+Apple Silicon uses a thread-local write window. Hosts with page-level
+protection changes seal fresh whole pages for each publication and
+never reopen pages holding earlier entries. Independent small entries
+can therefore cost one page each. For example, 256 separate publications
+of sub-page functions can occupy 1 MiB with 4 KiB pages. Entries in a
+[batch](../../crates/verum_vbc/tests/interpreter/jit_publication.rs) share
+pages, including the last one. The mapped byte counter covers complete
+slabs, including retired spans in slabs that remain live.
+
 Instruction limits, deadline or cancellation polling and a counter near
 overflow require frame dispatch for metering. Folding a constant getter
 preserves the original call's [guest stack and step costs](../../crates/verum_vbc/tests/jit_stack_depth.rs)

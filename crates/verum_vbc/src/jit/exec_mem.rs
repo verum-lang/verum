@@ -17,9 +17,8 @@ use std::ptr::NonNull;
 use verum_common::{List, Text};
 
 /// Default W^X code slab size for [`ExecCodeArena`] (64 KiB = 4 Apple Silicon
-/// pages / 16 4 KiB pages / 1 Windows `VirtualAlloc` granularity unit, holding
-/// ~200–600 compact baseline-compiled functions per slab to keep hot call
-/// graphs inside L1I/ITLB).
+/// pages / 16 4 KiB pages / 1 Windows `VirtualAlloc` granularity unit).
+/// Pack related entries into one publication with `allocate_batch`.
 #[allow(dead_code)]
 const DEFAULT_ARENA_SLAB_BYTES: usize = 64 * 1024;
 
@@ -72,7 +71,10 @@ unsafe fn flush_unix_icache(start: *mut u8, len: usize) {
             sys_icache_invalidate(start.cast(), len);
         }
     }
-    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
     {
         // SAFETY: ARMv8 Architecture Reference Manual §B2.4.4 EL0 self-modifying
         // code sequence: clean D-cache lines to PoU (`dc cvau`), barrier, then
@@ -110,7 +112,10 @@ unsafe fn flush_unix_icache(start: *mut u8, len: usize) {
             core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
     }
-    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
     {
         // x86_64 hardware keeps I-cache coherent with D-cache stores and
         // `mprotect` serializes instruction fetch across cores.
@@ -131,8 +136,25 @@ mod win32 {
     pub const PAGE_READWRITE: u32 = 0x04;
     pub const PAGE_EXECUTE_READ: u32 = 0x20;
 
+    // SYSTEM_INFO on both supported 64-bit Windows targets.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct SystemInfo {
+        architecture_and_reserved: u32,
+        pub page_size: u32,
+        minimum_address: usize,
+        maximum_address: usize,
+        processor_mask: usize,
+        processor_count: u32,
+        processor_type: u32,
+        allocation_granularity: u32,
+        processor_level: u16,
+        processor_revision: u16,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        pub fn GetSystemInfo(info: *mut SystemInfo);
         pub fn VirtualAlloc(
             lp_address: *mut c_void,
             dw_size: usize,
@@ -155,158 +177,130 @@ mod win32 {
     }
 }
 
-#[cfg(all(
-    any(target_arch = "aarch64", target_arch = "x86_64"),
-    any(target_os = "macos", target_os = "linux", target_os = "freebsd")
-))]
-fn round_up_page(bytes: usize, fallback_page: usize) -> Result<usize, ExecMemError> {
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page = if page_size > 0 {
-        page_size as usize
-    } else {
-        fallback_page
-    };
-    let rounded = bytes
-        .checked_add(page - 1)
-        .ok_or_else(|| ExecMemError::HostPermissionDenied("code length overflow".into()))?
-        / page
-        * page;
-    Ok(rounded)
+fn overflow() -> ExecMemError {
+    ExecMemError::HostPermissionDenied("invalid JIT mapping size".into())
 }
 
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    target_os = "windows"
-))]
-fn round_up_win_page(bytes: usize) -> Result<usize, ExecMemError> {
-    const WIN_PAGE: usize = 4096;
-    let rounded = bytes
-        .checked_add(WIN_PAGE - 1)
-        .ok_or_else(|| ExecMemError::HostPermissionDenied("code length overflow".into()))?
-        / WIN_PAGE
-        * WIN_PAGE;
-    Ok(rounded)
+fn round_up(n: usize, unit: usize) -> Result<usize, ExecMemError> {
+    n.checked_next_multiple_of(unit)
+        .filter(|&size| size <= isize::MAX as usize)
+        .ok_or_else(overflow)
 }
 
-/// Owned W^X executable memory region unmapped deterministically on `Drop`.
-pub struct ExecCodeBuffer {
-    ptr: NonNull<u8>,
-    map_len: usize,
-    code_len: usize,
+// A wrong fallback here could let publication change protections on the
+// previous entry. Query the real page size once and fail closed on error.
+fn page_size() -> Result<usize, ExecMemError> {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let page = *PAGE.get_or_init(|| {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "freebsd")
+        ))]
+        {
+            // SAFETY: sysconf takes a constant selector, with no pointer arguments.
+            let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            return usize::try_from(n).unwrap_or_default();
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_os = "windows"
+        ))]
+        {
+            let mut info = win32::SystemInfo::default();
+            // SAFETY: initialized, correctly aligned SYSTEM_INFO for this process.
+            unsafe { win32::GetSystemInfo(&mut info) };
+            return info.page_size as usize;
+        }
+        #[allow(unreachable_code)]
+        0
+    });
+    if page == 0 || !page.is_multiple_of(ARENA_CODE_ALIGN) {
+        return Err(ExecMemError::UnsupportedTarget(
+            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
+        ));
+    }
+    Ok(page)
 }
 
-// SAFETY: The mapped code bytes are immutable once sealed as RX and contain no
-// interior mutability or thread-local addresses.
-unsafe impl Send for ExecCodeBuffer {}
-unsafe impl Sync for ExecCodeBuffer {}
+/// One publication. Validate every offset before opening the write window.
+/// The fresh anonymous mapping provides zero padding between entries.
+struct Batch<'a> {
+    parts: &'a [&'a [u8]],
+    len: usize,
+}
 
-impl ExecCodeBuffer {
-    /// Copy `code` bytes into a freshly mapped W^X executable memory page and
-    /// flush the instruction cache.
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub fn from_bytes(code: &[u8]) -> Result<Self, ExecMemError> {
-        if code.is_empty() {
+impl<'a> Batch<'a> {
+    fn new(parts: &'a [&'a [u8]]) -> Result<Self, ExecMemError> {
+        let mut len = 0usize;
+        for part in parts {
+            if part.is_empty() {
+                return Err(ExecMemError::EmptyCode);
+            }
+            len = round_up(len, ARENA_CODE_ALIGN)?
+                .checked_add(part.len())
+                .ok_or_else(overflow)?;
+        }
+        if len == 0 {
             return Err(ExecMemError::EmptyCode);
         }
-        unsafe extern "C" {
-            fn pthread_jit_write_protect_np(enabled: libc::c_int);
-        }
-        let map_len = round_up_page(code.len(), 16384)?;
+        Ok(Self { parts, len })
+    }
 
-        // SAFETY: Anonymous MAP_JIT page requested from macOS kernel.
-        // We immediately check MAP_FAILED and toggle W^X via pthread_jit_write_protect_np.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return Err(ExecMemError::HostPermissionDenied(
-                format!(
-                    "mmap(MAP_JIT, {map_len}) failed: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into(),
-            ));
-        }
-
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-            ExecMemError::HostPermissionDenied("mmap returned null pointer".into())
-        })?;
-
-        // SAFETY: Toggle thread-local APRR write-enable (0) -> copy bytes ->
-        // restore execute-only (1) -> invalidate icache over the written range.
-        unsafe {
-            pthread_jit_write_protect_np(0);
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            pthread_jit_write_protect_np(1);
-            flush_unix_icache(ptr.as_ptr(), code.len());
-        }
-
-        Ok(Self {
-            ptr,
-            map_len,
-            code_len: code.len(),
+    #[inline]
+    fn entries(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.parts.iter().scan(0usize, |offset, &part| {
+            let at = (*offset).next_multiple_of(ARENA_CODE_ALIGN);
+            *offset = at + part.len();
+            Some((at, part))
         })
     }
 
-    #[cfg(any(
-        all(target_arch = "x86_64", target_os = "macos"),
-        all(
-            any(target_arch = "aarch64", target_arch = "x86_64"),
-            any(target_os = "linux", target_os = "freebsd")
-        )
-    ))]
-    pub fn from_bytes(code: &[u8]) -> Result<Self, ExecMemError> {
-        if code.is_empty() {
-            return Err(ExecMemError::EmptyCode);
-        }
-        let map_len = round_up_page(code.len(), 4096)?;
-
-        // SAFETY: Allocate RW anonymous memory, write bytes, then flip strictly to RX (W^X).
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return Err(ExecMemError::HostPermissionDenied(
-                format!(
-                    "mmap(RW, {map_len}) failed: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into(),
-            ));
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-            ExecMemError::HostPermissionDenied("mmap returned null pointer".into())
-        })?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            if libc::mprotect(ptr.as_ptr().cast(), map_len, libc::PROT_READ | libc::PROT_EXEC) != 0
-            {
-                let err = std::io::Error::last_os_error();
-                libc::munmap(ptr.as_ptr().cast(), map_len);
-                return Err(ExecMemError::HostPermissionDenied(
-                    format!("mprotect(RX) failed: {err}").into(),
-                ));
+    // SAFETY: dst owns len fresh writable bytes, disjoint from every part.
+    unsafe fn copy_to(&self, dst: NonNull<u8>) {
+        for (offset, part) in self.entries() {
+            // SAFETY: new checked these same offsets before any mutation.
+            unsafe {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), dst.as_ptr().add(offset), part.len());
             }
-            flush_unix_icache(ptr.as_ptr(), code.len());
         }
+    }
+}
+
+struct ArenaSlab {
+    ptr: NonNull<u8>,
+    map_len: usize,
+    used: usize,
+}
+
+impl ArenaSlab {
+    fn new(bytes: usize) -> Result<Self, ExecMemError> {
+        let map_len = round_up(bytes, page_size()?)?;
+        let ptr = Self::map(map_len)?;
         Ok(Self {
             ptr,
             map_len,
-            code_len: code.len(),
+            used: 0,
+        })
+    }
+
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "macos", target_os = "linux", target_os = "freebsd")
+    ))]
+    fn map(map_len: usize) -> Result<NonNull<u8>, ExecMemError> {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let (flags, prot) = (flags | libc::MAP_JIT, prot | libc::PROT_EXEC);
+        // SAFETY: fresh anonymous mapping, owned until ArenaSlab::drop.
+        let raw = unsafe { libc::mmap(std::ptr::null_mut(), map_len, prot, flags, -1, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(host_error("mmap"));
+        }
+        NonNull::new(raw.cast()).ok_or_else(|| {
+            // SAFETY: mapping succeeded at address zero, which we cannot represent.
+            unsafe { libc::munmap(raw, map_len) };
+            ExecMemError::HostPermissionDenied("mmap returned null".into())
         })
     }
 
@@ -314,12 +308,8 @@ impl ExecCodeBuffer {
         any(target_arch = "x86_64", target_arch = "aarch64"),
         target_os = "windows"
     ))]
-    pub fn from_bytes(code: &[u8]) -> Result<Self, ExecMemError> {
-        if code.is_empty() {
-            return Err(ExecMemError::EmptyCode);
-        }
-        let map_len = round_up_win_page(code.len())?;
-        // SAFETY: Documented kernel32.dll ABI; allocate RW, copy, seal RX, flush icache.
+    fn map(map_len: usize) -> Result<NonNull<u8>, ExecMemError> {
+        // SAFETY: fresh, unshared committed pages owned by this slab.
         let raw = unsafe {
             win32::VirtualAlloc(
                 std::ptr::null_mut(),
@@ -328,42 +318,7 @@ impl ExecCodeBuffer {
                 win32::PAGE_READWRITE,
             )
         };
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-            ExecMemError::HostPermissionDenied(
-                format!(
-                    "VirtualAlloc(RW, {map_len}) failed: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into(),
-            )
-        })?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            let mut old_protect: u32 = 0;
-            if win32::VirtualProtect(
-                ptr.as_ptr().cast(),
-                map_len,
-                win32::PAGE_EXECUTE_READ,
-                &mut old_protect,
-            ) == 0
-            {
-                let err = std::io::Error::last_os_error();
-                win32::VirtualFree(ptr.as_ptr().cast(), 0, win32::MEM_RELEASE);
-                return Err(ExecMemError::HostPermissionDenied(
-                    format!("VirtualProtect(RX) failed: {err}").into(),
-                ));
-            }
-            win32::FlushInstructionCache(
-                win32::GetCurrentProcess(),
-                ptr.as_ptr().cast(),
-                code.len(),
-            );
-        }
-        Ok(Self {
-            ptr,
-            map_len,
-            code_len: code.len(),
-        })
+        NonNull::new(raw.cast()).ok_or_else(|| host_error("VirtualAlloc"))
     }
 
     #[cfg(not(all(
@@ -375,57 +330,140 @@ impl ExecCodeBuffer {
             target_os = "windows"
         )
     )))]
-    pub fn from_bytes(_code: &[u8]) -> Result<Self, ExecMemError> {
-        Err(ExecMemError::UnsupportedTarget(
-            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
-        ))
+    fn map(_: usize) -> Result<NonNull<u8>, ExecMemError> {
+        Err(ExecMemError::UnsupportedTarget(std::env::consts::OS.into()))
     }
 
-    /// Raw entry pointer to the beginning of the emitted native function.
-    #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+    fn remaining(&self) -> usize {
+        self.map_len - self.used
     }
 
-    /// Emitted machine-code size in bytes.
-    #[inline]
-    pub fn code_len(&self) -> usize {
-        self.code_len
-    }
-
-    /// OS page-aligned mapped size in bytes.
-    #[inline]
-    pub fn mapped_len(&self) -> usize {
-        self.map_len
+    fn append(
+        &mut self,
+        span: usize,
+        publish: impl FnOnce(NonNull<u8>, usize) -> Result<(), ExecMemError>,
+    ) -> Result<NonNull<u8>, ExecMemError> {
+        if span > self.remaining() {
+            return Err(overflow());
+        }
+        // SAFETY: span is nonempty and fits wholly within untouched storage.
+        let dst = unsafe { self.ptr.add(self.used) };
+        // A failed protection change can have partial effects. Never write
+        // to any part of this span again, even if publication fails.
+        self.used += span;
+        publish(dst, span)?;
+        Ok(dst)
     }
 }
 
-impl Drop for ExecCodeBuffer {
-    fn drop(&mut self) {
-        #[cfg(all(
-            any(target_arch = "aarch64", target_arch = "x86_64"),
-            any(target_os = "macos", target_os = "linux", target_os = "freebsd")
-        ))]
-        unsafe {
-            // SAFETY: `self.ptr` and `self.map_len` came directly from a successful `mmap`.
-            libc::munmap(self.ptr.as_ptr().cast(), self.map_len);
-        }
-        #[cfg(all(
-            any(target_arch = "x86_64", target_arch = "aarch64"),
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
             target_os = "windows"
-        ))]
-        unsafe {
-            // SAFETY: `self.ptr` came directly from a successful `VirtualAlloc`.
-            win32::VirtualFree(self.ptr.as_ptr().cast(), 0, win32::MEM_RELEASE);
-        }
-    }
+        )
+    ),
+    all(
+        target_arch = "x86_64",
+        any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "windows"
+        )
+    )
+))]
+fn host_error(op: &str) -> ExecMemError {
+    ExecMemError::HostPermissionDenied(
+        format!("{op} failed: {}", std::io::Error::last_os_error()).into(),
+    )
 }
 
-#[allow(dead_code)]
-struct ArenaSlab {
-    ptr: NonNull<u8>,
-    map_len: usize,
-    used: usize,
+// SAFETY: dst names an exclusive fresh span of the current slab that
+// contains at least batch.len bytes. Only a successful return exposes it.
+unsafe fn publish(batch: &Batch<'_>, dst: NonNull<u8>, span: usize) -> Result<(), ExecMemError> {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        unsafe extern "C" {
+            fn pthread_jit_write_protect_np(enabled: libc::c_int);
+        }
+        // SAFETY: per-thread Apple write window. All range checks and
+        // allocation precede it. Copy is infallible and invokes no user code.
+        unsafe {
+            pthread_jit_write_protect_np(0);
+            batch.copy_to(dst);
+            pthread_jit_write_protect_np(1);
+            flush_unix_icache(dst.as_ptr(), batch.len);
+        }
+        let _ = span;
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "linux", target_os = "freebsd")
+        )
+    ))]
+    {
+        // SAFETY: dst and span cover only previously unused whole pages.
+        unsafe {
+            batch.copy_to(dst);
+            if libc::mprotect(dst.as_ptr().cast(), span, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                return Err(host_error("mprotect(RX)"));
+            }
+            flush_unix_icache(dst.as_ptr(), batch.len);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_os = "windows"
+    ))]
+    {
+        // SAFETY: the page range is committed, unused and belongs to a single reservation.
+        unsafe {
+            batch.copy_to(dst);
+            let mut old = 0;
+            if win32::VirtualProtect(
+                dst.as_ptr().cast(),
+                span,
+                win32::PAGE_EXECUTE_READ,
+                &mut old,
+            ) == 0
+            {
+                return Err(host_error("VirtualProtect(RX)"));
+            }
+            if win32::FlushInstructionCache(
+                win32::GetCurrentProcess(),
+                dst.as_ptr().cast(),
+                batch.len,
+            ) == 0
+            {
+                return Err(host_error("FlushInstructionCache"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "windows"
+        )
+    )))]
+    {
+        let _ = (batch, dst, span);
+        Err(ExecMemError::UnsupportedTarget(std::env::consts::OS.into()))
+    }
 }
 
 impl Drop for ArenaSlab {
@@ -449,20 +487,64 @@ impl Drop for ArenaSlab {
     }
 }
 
-/// Shared W^X bump-allocated executable code arena owned by a single
-/// [`super::JitCache`]. Packs many compiled functions densely into 64 KiB
-/// slabs (keeping large call graphs inside L1I/ITLB instead of allocating one
-/// OS page per function) and unmaps every slab deterministically on `Drop`.
+/// Standalone entry, sealed by the same publication path as cached code.
+pub struct ExecCodeBuffer {
+    slab: ArenaSlab,
+    code_len: usize,
+}
+
+// SAFETY: The owned entry is immutable once published. There is no public mutator.
+unsafe impl Send for ExecCodeBuffer {}
+// SAFETY: Sharing only permits inspection of the immutable mapping.
+unsafe impl Sync for ExecCodeBuffer {}
+
+impl ExecCodeBuffer {
+    pub fn from_bytes(code: &[u8]) -> Result<Self, ExecMemError> {
+        let parts = [code];
+        let batch = Batch::new(&parts)?;
+        let mut slab = ArenaSlab::new(batch.len)?;
+        slab.append(slab.map_len, |dst, span| {
+            // SAFETY: the entire new slab belongs to this single entry.
+            unsafe { publish(&batch, dst, span) }
+        })?;
+        Ok(Self {
+            slab,
+            code_len: batch.len,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.slab.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        self.code_len
+    }
+
+    #[inline]
+    pub fn mapped_len(&self) -> usize {
+        self.slab.map_len
+    }
+}
+
+/// Pinned code owned by a single JitCache. Apple Silicon supports a
+/// thread-local write window. Other hosts seal each page exactly once.
+/// Publish related entries in one batch to share even the last page.
 #[derive(Default)]
 pub struct ExecCodeArena {
+    // One cache only, never global or shared between concurrent tests.
+    #[cfg(test)]
+    pub(super) reject_next_install: bool,
     slabs: List<ArenaSlab>,
     total_code_bytes: usize,
     total_mapped_bytes: usize,
 }
 
-// SAFETY: Slabs are immutable once sealed RX and mutated only through `&mut self`
-// during single-owner JIT compilation; pointers never move while `ExecCodeArena` lives.
+// SAFETY: mappings are owned by the arena and pinned until it is dropped.
 unsafe impl Send for ExecCodeArena {}
+// SAFETY: publication requires exclusive access and never writes old entries.
 unsafe impl Sync for ExecCodeArena {}
 
 impl ExecCodeArena {
@@ -470,339 +552,62 @@ impl ExecCodeArena {
         Self::default()
     }
 
-    /// Append `code` into a 16-byte-aligned RX slice inside the arena and
-    /// return its pinned entry pointer.
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn append(
+        &mut self,
+        len: usize,
+        publish: impl FnOnce(NonNull<u8>, usize) -> Result<(), ExecMemError>,
+    ) -> Result<NonNull<u8>, ExecMemError> {
+        let alignment = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            ARENA_CODE_ALIGN
+        } else {
+            page_size()?
+        };
+        let span = round_up(len, alignment)?;
+        let entry = if let Some(slab) = self.slabs.last_mut().filter(|s| s.remaining() >= span) {
+            slab.append(span, publish)?
+        } else {
+            let mut slab = ArenaSlab::new(span.max(DEFAULT_ARENA_SLAB_BYTES))?;
+            let entry = slab.append(span, publish)?;
+            self.total_mapped_bytes = self.total_mapped_bytes.saturating_add(slab.map_len);
+            self.slabs.push(slab);
+            entry
+        };
+        self.total_code_bytes = self.total_code_bytes.saturating_add(len);
+        Ok(entry)
+    }
+
+    fn install(&mut self, batch: &Batch<'_>) -> Result<NonNull<u8>, ExecMemError> {
+        #[cfg(test)]
+        let reject = std::mem::take(&mut self.reject_next_install);
+        self.append(batch.len, |dst, span| {
+            // SAFETY: append reserves fresh storage for the whole verified batch.
+            unsafe { publish(batch, dst, span) }?;
+            // Simulate a late host error with the destination already sealed.
+            #[cfg(test)]
+            if reject {
+                return Err(ExecMemError::HostPermissionDenied("test publication".into()));
+            }
+            Ok(())
+        })
+    }
+
     pub fn allocate(&mut self, code: &[u8]) -> Result<NonNull<u8>, ExecMemError> {
-        if code.is_empty() {
-            return Err(ExecMemError::EmptyCode);
-        }
-        unsafe extern "C" {
-            fn pthread_jit_write_protect_np(enabled: libc::c_int);
-        }
-
-        let need_new_slab = match self.slabs.last() {
-            Some(slab) => {
-                let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-                aligned
-                    .checked_add(code.len())
-                    .is_none_or(|end| end > slab.map_len)
-            }
-            None => true,
-        };
-
-        if need_new_slab {
-            let target = code.len().max(DEFAULT_ARENA_SLAB_BYTES);
-            let map_len = round_up_page(target, 16384)?;
-            // SAFETY: Anonymous MAP_JIT slab owned by `ArenaSlab` and unmapped on Drop.
-            let raw = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    map_len,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
-            if raw == libc::MAP_FAILED || raw.is_null() {
-                return Err(ExecMemError::HostPermissionDenied(
-                    format!(
-                        "mmap(MAP_JIT, {map_len}) failed: {}",
-                        std::io::Error::last_os_error()
-                    )
-                    .into(),
-                ));
-            }
-            let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-                ExecMemError::HostPermissionDenied("mmap returned null pointer".into())
-            })?;
-            self.slabs.push(ArenaSlab {
-                ptr,
-                map_len,
-                used: 0,
-            });
-            self.total_mapped_bytes = self.total_mapped_bytes.saturating_add(map_len);
-        }
-
-        let slab = self.slabs.last_mut().expect("slab allocated");
-        let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-        // SAFETY: `aligned + code.len() <= slab.map_len` verified above.
-        // Toggle thread-local APRR write-enable (0) -> copy -> seal execute-only (1) -> flush icache.
-        let dst = unsafe {
-            let dst = slab.ptr.as_ptr().add(aligned);
-            pthread_jit_write_protect_np(0);
-            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            pthread_jit_write_protect_np(1);
-            flush_unix_icache(dst, code.len());
-            NonNull::new_unchecked(dst)
-        };
-        slab.used = aligned + code.len();
-        self.total_code_bytes = self.total_code_bytes.saturating_add(code.len());
-        Ok(dst)
+        self.install(&Batch::new(&[code])?)
     }
 
-    #[cfg(any(
-        all(target_arch = "x86_64", target_os = "macos"),
-        all(
-            any(target_arch = "aarch64", target_arch = "x86_64"),
-            any(target_os = "linux", target_os = "freebsd")
-        )
-    ))]
-    pub fn allocate(&mut self, code: &[u8]) -> Result<NonNull<u8>, ExecMemError> {
-        if code.is_empty() {
-            return Err(ExecMemError::EmptyCode);
-        }
-        let can_reuse = match self.slabs.last() {
-            Some(slab) => {
-                let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-                aligned
-                    .checked_add(code.len())
-                    .is_some_and(|end| end <= slab.map_len)
-            }
-            None => false,
-        };
-
-        if can_reuse {
-            let slab = self.slabs.last_mut().expect("slab present");
-            let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-            // SAFETY: Single-owner `&mut self`; briefly toggle RW -> copy -> RX (strict W^X).
-            unsafe {
-                if libc::mprotect(
-                    slab.ptr.as_ptr().cast(),
-                    slab.map_len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                ) == 0
-                {
-                    let dst = slab.ptr.as_ptr().add(aligned);
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-                    let rx_ok = libc::mprotect(
-                        slab.ptr.as_ptr().cast(),
-                        slab.map_len,
-                        libc::PROT_READ | libc::PROT_EXEC,
-                    ) == 0;
-                    if !rx_ok {
-                        return Err(ExecMemError::HostPermissionDenied(
-                            format!("mprotect(RX) failed: {}", std::io::Error::last_os_error())
-                                .into(),
-                        ));
-                    }
-                    flush_unix_icache(dst, code.len());
-                    slab.used = aligned + code.len();
-                    self.total_code_bytes = self.total_code_bytes.saturating_add(code.len());
-                    return Ok(NonNull::new_unchecked(dst));
-                }
-            }
-        }
-
-        let target = code.len().max(DEFAULT_ARENA_SLAB_BYTES);
-        let map_len = round_up_page(target, 4096)?;
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return Err(ExecMemError::HostPermissionDenied(
-                format!(
-                    "mmap(RW, {map_len}) failed: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into(),
-            ));
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-            ExecMemError::HostPermissionDenied("mmap returned null pointer".into())
-        })?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            if libc::mprotect(ptr.as_ptr().cast(), map_len, libc::PROT_READ | libc::PROT_EXEC) != 0
-            {
-                let err = std::io::Error::last_os_error();
-                libc::munmap(ptr.as_ptr().cast(), map_len);
-                return Err(ExecMemError::HostPermissionDenied(
-                    format!("mprotect(RX) failed: {err}").into(),
-                ));
-            }
-            flush_unix_icache(ptr.as_ptr(), code.len());
-        }
-        self.slabs.push(ArenaSlab {
-            ptr,
-            map_len,
-            used: code.len(),
-        });
-        self.total_code_bytes = self.total_code_bytes.saturating_add(code.len());
-        self.total_mapped_bytes = self.total_mapped_bytes.saturating_add(map_len);
-        Ok(ptr)
-    }
-
-    #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        target_os = "windows"
-    ))]
-    pub fn allocate(&mut self, code: &[u8]) -> Result<NonNull<u8>, ExecMemError> {
-        if code.is_empty() {
-            return Err(ExecMemError::EmptyCode);
-        }
-        let can_reuse = match self.slabs.last() {
-            Some(slab) => {
-                let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-                aligned
-                    .checked_add(code.len())
-                    .is_some_and(|end| end <= slab.map_len)
-            }
-            None => false,
-        };
-
-        if can_reuse {
-            let slab = self.slabs.last_mut().expect("slab present");
-            let aligned = (slab.used + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-            // SAFETY: Single-owner `&mut self`; briefly toggle RW -> copy -> RX (strict W^X).
-            unsafe {
-                let mut old_protect: u32 = 0;
-                if win32::VirtualProtect(
-                    slab.ptr.as_ptr().cast(),
-                    slab.map_len,
-                    win32::PAGE_READWRITE,
-                    &mut old_protect,
-                ) != 0
-                {
-                    let dst = slab.ptr.as_ptr().add(aligned);
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-                    let rx_ok = win32::VirtualProtect(
-                        slab.ptr.as_ptr().cast(),
-                        slab.map_len,
-                        win32::PAGE_EXECUTE_READ,
-                        &mut old_protect,
-                    ) != 0;
-                    if !rx_ok {
-                        return Err(ExecMemError::HostPermissionDenied(
-                            format!(
-                                "VirtualProtect(RX) failed: {}",
-                                std::io::Error::last_os_error()
-                            )
-                            .into(),
-                        ));
-                    }
-                    win32::FlushInstructionCache(
-                        win32::GetCurrentProcess(),
-                        dst.cast(),
-                        code.len(),
-                    );
-                    slab.used = aligned + code.len();
-                    self.total_code_bytes = self.total_code_bytes.saturating_add(code.len());
-                    return Ok(NonNull::new_unchecked(dst));
-                }
-            }
-        }
-
-        let target = code.len().max(DEFAULT_ARENA_SLAB_BYTES);
-        let map_len = round_up_win_page(target)?;
-        let raw = unsafe {
-            win32::VirtualAlloc(
-                std::ptr::null_mut(),
-                map_len,
-                win32::MEM_COMMIT | win32::MEM_RESERVE,
-                win32::PAGE_READWRITE,
-            )
-        };
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
-            ExecMemError::HostPermissionDenied(
-                format!(
-                    "VirtualAlloc(RW, {map_len}) failed: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into(),
-            )
-        })?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            let mut old_protect: u32 = 0;
-            if win32::VirtualProtect(
-                ptr.as_ptr().cast(),
-                map_len,
-                win32::PAGE_EXECUTE_READ,
-                &mut old_protect,
-            ) == 0
-            {
-                let err = std::io::Error::last_os_error();
-                win32::VirtualFree(ptr.as_ptr().cast(), 0, win32::MEM_RELEASE);
-                return Err(ExecMemError::HostPermissionDenied(
-                    format!("VirtualProtect(RX) failed: {err}").into(),
-                ));
-            }
-            win32::FlushInstructionCache(
-                win32::GetCurrentProcess(),
-                ptr.as_ptr().cast(),
-                code.len(),
-            );
-        }
-        self.slabs.push(ArenaSlab {
-            ptr,
-            map_len,
-            used: code.len(),
-        });
-        self.total_code_bytes = self.total_code_bytes.saturating_add(code.len());
-        self.total_mapped_bytes = self.total_mapped_bytes.saturating_add(map_len);
-        Ok(ptr)
-    }
-
-    #[cfg(not(all(
-        any(target_arch = "aarch64", target_arch = "x86_64"),
-        any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "windows"
-        )
-    )))]
-    pub fn allocate(&mut self, _code: &[u8]) -> Result<NonNull<u8>, ExecMemError> {
-        Err(ExecMemError::UnsupportedTarget(
-            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
-        ))
-    }
-
-    /// Append multiple 16-byte-aligned code slices into a single contiguous
-    /// arena span under one W^X write-enable window and one icache flush,
-    /// returning each chunk's pinned entry pointer in order (T6975).
+    /// Publish every entry or none. No staging buffer or second copy.
     pub fn allocate_batch(&mut self, chunks: &[&[u8]]) -> Result<List<NonNull<u8>>, ExecMemError> {
         if chunks.is_empty() {
             return Ok(List::new());
         }
-        if chunks.len() == 1 {
-            let ptr = self.allocate(chunks[0])?;
-            let mut out = List::with_capacity(1);
-            out.push(ptr);
-            return Ok(out);
+        let batch = Batch::new(chunks)?;
+        let mut entries = List::with_capacity(chunks.len());
+        let base = self.install(&batch)?;
+        for (offset, _) in batch.entries() {
+            // SAFETY: each nonempty entry lies within the installed batch.
+            entries.push(unsafe { base.add(offset) });
         }
-        let mut offsets: List<usize> = List::with_capacity(chunks.len());
-        let mut total = 0usize;
-        for chunk in chunks {
-            if chunk.is_empty() {
-                return Err(ExecMemError::EmptyCode);
-            }
-            let aligned = (total + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
-            offsets.push(aligned);
-            total = aligned
-                .checked_add(chunk.len())
-                .ok_or(ExecMemError::EmptyCode)?;
-        }
-        let mut combined = vec![0u8; total];
-        for (chunk, &off) in chunks.iter().zip(offsets.iter()) {
-            combined[off..off + chunk.len()].copy_from_slice(chunk);
-        }
-        let base = self.allocate(&combined)?;
-        let mut ptrs = List::with_capacity(chunks.len());
-        for &off in &offsets {
-            // SAFETY: `off < combined.len()` and `base` owns `combined.len()` bytes.
-            ptrs.push(unsafe { NonNull::new_unchecked(base.as_ptr().add(off)) });
-        }
-        Ok(ptrs)
+        Ok(entries)
     }
 
     #[inline]
@@ -820,3 +625,16 @@ impl ExecCodeArena {
         self.slabs.len()
     }
 }
+
+#[cfg(all(
+    test,
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "windows"
+    )
+))]
+#[path = "../../tests/interpreter/jit_publication.rs"]
+mod publication;

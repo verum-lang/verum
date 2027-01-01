@@ -3183,3 +3183,26 @@ fn grouped_readers_continue_from_the_second_result_or_stop_at_the_unpaid_boundar
     vm.state.call_stack.pop_frame().unwrap();
     vm.state.registers.pop_frame(base);
 }
+
+#[test]
+fn installed_reader_group_survives_refused_arena_extension() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut vm = machine(&image(), JitPolicy::AllowNative);
+    succeeds(&mut vm, 3);
+    succeeds(&mut vm, 4);
+    let before = hits(&vm);
+    assert!(before.0 > 0);
+    let cache = vm.state.baseline_jit.as_mut().unwrap();
+    let original = (cache.arena_code_bytes(), cache.arena_mapped_bytes());
+    cache.arena.reject_next_install = true;
+    // The refused bytes never become an entry. Exercise the already
+    // published group on a different receiver and recheck both borrows.
+    assert!(cache.arena.allocate_batch(&[&[0; 16], &[0; 16]]).is_err());
+    assert!(!cache.arena.reject_next_install);
+    assert_eq!((cache.arena_code_bytes(), cache.arena_mapped_bytes()), original);
+    succeeds(&mut vm, 7);
+    assert_eq!(hits(&vm), (before.0 + 1, before.1 + 2));
+    assert_eq!(vm.state.baseline_jit().unwrap().arena_code_bytes(), original.0);
+}

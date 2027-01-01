@@ -828,6 +828,21 @@ fn emission_failures_cannot_replace_original_entries() {
     if !host_supports_native_jit() {
         return;
     }
+    // A rejected combined publication retires the whole span. Its
+    // independently reissued singles keep their original exit contracts.
+    let mut retry = ExecCodeArena::new();
+    retry.reject_next_install = true;
+    let restored = JitCache::install_osr_group(
+        &mut retry, singles.clone(), chains.clone(), false, &m, &[],
+    );
+    assert_eq!(restored.len(), singles.len());
+    assert!(!retry.reject_next_install);
+    for (entry, original) in restored.iter().zip(&singles) {
+        assert!(entry.chain.is_none());
+        assert_eq!(entry.entry_pc, original.entry_pc);
+        assert_eq!(entry.exits.pcs(), original.exit_pcs.as_slice());
+        assert_eq!(entry.live_in_scalars, original.live_in_scalars);
+    }
     for reject in 0..=3 {
         let mut arena = ExecCodeArena::new();
         let mut attempts = 0;
@@ -1921,5 +1936,184 @@ fn cold_literal_reenters_at_load_before_concat_but_keeps_a_supported_reader() {
             records
         };
         assert_eq!(run(JitPolicy::Disabled), run(JitPolicy::AllowNative));
+    }
+}
+
+// The same view register names two different owners. The VM can prove the
+// counted fill at NewList, but the second owner does not exist at OSR entry.
+#[test]
+fn counted_construction_splits_chains_and_rebinds_the_view_at_the_exact_pc() {
+    const CELLS: Reg = Reg(1);
+    const SEED: Reg = Reg(3);
+    const TEMP: Reg = Reg(4);
+    const FRESH: Reg = Reg(5);
+
+    let build = |handler: bool| {
+        let mut m = VbcModule::new("constructor_gap".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("replace"));
+        f.id = ENTRY;
+        f.register_count = 6;
+        f.return_type = TypeRef::Concrete(TypeId::LIST);
+        for (name, id) in [("limit", TypeId::INT), ("cells", TypeId::LIST)] {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(name),
+                type_ref: TypeRef::Concrete(id),
+                ..Default::default()
+            });
+        }
+        let inc = |r: Reg| I::UnaryI { op: UnaryIntOp::Inc, dst: r, src: r };
+        let mut code = List::from_iter([I::Nop]);
+        for phase in 0..4 {
+            if phase == 2 {
+                code.extend([
+                    I::NewList { dst: FRESH, capacity_hint: 0 },
+                    I::LoadI { dst: TEMP, value: 73 },
+                    I::Mov { dst: SEED, src: TEMP },
+                    I::LoadI { dst: INDEX, value: 0 },
+                    I::CmpI { op: CompareOp::Lt, dst: TEMP, a: INDEX, b: LIMIT },
+                    I::JmpNot { cond: TEMP, offset: 5 },
+                    I::CloneTyped { dst: TEMP, src: SEED, type_ref: TypeRef::Concrete(TypeId::INT) },
+                    I::ListPush { list: FRESH, val: TEMP },
+                    inc(INDEX),
+                    I::Jmp { offset: -5 },
+                    I::DropTyped { src: SEED, type_ref: TypeRef::Concrete(TypeId::INT) },
+                    I::Mov { dst: CELLS, src: FRESH },
+                ]);
+            }
+            code.push(I::LoadI { dst: INDEX, value: 0 });
+            if handler && phase == 3 {
+                code[0] = I::TryBegin { handler_offset: code.len() as i32 };
+            }
+            code.extend([
+                I::JmpCmp { op: CompareOp::Ge, a: INDEX, b: LIMIT, offset: 6 },
+                I::GetE { dst: TEMP, arr: CELLS, idx: INDEX },
+                inc(TEMP),
+                I::SetE { arr: CELLS, idx: INDEX, value: TEMP },
+                inc(INDEX),
+                I::Jmp { offset: -5 },
+            ]);
+        }
+        if handler {
+            code.push(I::TryEnd);
+        }
+        code.push(I::Ret { value: CELLS });
+        f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+        m.add_function(f);
+        m.header.function_table_count = 1;
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        Arc::new(m)
+    };
+
+    let module = build(false);
+    let mut cursor = 0;
+    let mut pc = List::new();
+    while cursor < module.bytecode.len() {
+        pc.push(cursor as u32);
+        crate::bytecode::decode_instruction(&module.bytecode, &mut cursor).unwrap();
+    }
+    // One setup op, two seven-op loops, a twelve-op fill, then an index reset.
+    let new = 1 + 2 * 7;
+    let tail = new + 12 + 1;
+    for handler in [false, true] {
+        let m = if handler { build(true) } else { module.clone() };
+        let mut pending = None;
+        assert!(verify::verify_resolved_region(
+            &m, ENTRY, &m.typed_facts, true, &mut pending, &mut |_| CalleeResolution::Unavailable,
+        ).is_err());
+        let mut chains = List::new();
+        let loops = pending.unwrap().verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
+        assert_eq!(loops.len(), 4);
+        assert_eq!(chains.len(), if handler { 1 } else { 2 });
+        for (chain, pair) in chains.iter().zip(loops.chunks_exact(2)) {
+            assert_eq!(chain.entry_pc, pair[0].entry_pc);
+            assert_eq!(chain.exit_pcs, pair[1].exit_pcs);
+        }
+        if !handler {
+            assert_eq!(chains[0].exit_pcs.as_slice(), &[pc[new]]);
+            assert_eq!(chains[1].entry_pc, pc[tail]);
+        }
+    }
+
+    let machine = |jit_policy, max_instructions| {
+        InterpreterImage::from_linked(module.clone()).unwrap().instantiate(InterpreterConfig {
+            jit_policy,
+            max_instructions,
+            count_instructions: false,
+            timeout_ms: 0,
+            ..Default::default()
+        }).unwrap()
+    };
+    let check = |state: &crate::interpreter::InterpreterState, cells: Value, len: usize, value: i64| {
+        let values = state.list_elements(cells).unwrap();
+        assert_eq!(values.len(), len);
+        assert!(values.iter().all(|v| v.try_as_i64() == Some(value)));
+    };
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = machine(policy, 0);
+        let mut prior = None;
+        for (n, skipped) in [(17, 1), (33, 2)] {
+            let old = vm.alloc_list(&[Value::from_i64(9); 33][..n]).unwrap();
+            let before = vm.state.baseline_jit().map(JitCache::joined_osr_exits);
+            let elided = vm.state.heap.stats().elided_allocs;
+            let fresh = vm.execute_function_with_args(ENTRY, &[Value::from_i64(n as i64), old]).unwrap();
+            if policy == JitPolicy::Disabled {
+                // The first push alone could skip at most one fewer backing.
+                assert_eq!(vm.state.heap.stats().elided_allocs - elided, skipped);
+            }
+            check(&vm.state, old, n, 11);
+            check(&vm.state, fresh, n, 75);
+            if let Some((saved, len)) = prior {
+                check(&vm.state, saved, len, 75);
+            }
+            prior = Some((fresh, n));
+            if policy == JitPolicy::AllowNative && host_supports_native_jit() {
+                assert_eq!(vm.state.baseline_jit().unwrap().joined_osr_exits(), before.unwrap() + 2);
+            }
+        }
+
+        // End the budget before and after the first and last push, retirement,
+        // rebinding and the first store through the new view. All PCs are unpaid.
+        const N: usize = 17;
+        let gap = 1 + 2 * (6 * N + 2);
+        let last = gap + 7 + 6 * (N - 1);
+        let resumed = gap + 9 + 6 * N;
+        for (paid, at, len, written) in [
+            (gap, new, None, 0),
+            (gap + 1, new + 1, Some(0), 0),
+            (gap + 7, new + 7, Some(0), 0),
+            (gap + 8, new + 8, Some(1), 0),
+            (last, new + 7, Some(N - 1), 0),
+            (last + 1, new + 8, Some(N), 0),
+            (resumed - 3, new + 10, Some(N), 0),
+            (resumed - 2, new + 11, Some(N), 0),
+            (resumed - 1, new + 12, Some(N), 0),
+            (resumed, tail, Some(N), 0),
+            (resumed + 3, tail + 3, Some(N), 0),
+            (resumed + 4, tail + 4, Some(N), 1),
+        ] {
+            let mut vm = machine(policy, paid as u64);
+            let old = vm.alloc_list(&[Value::from_i64(9); N]).unwrap();
+            let result = vm.execute_function_with_args(ENTRY, &[Value::from_i64(N as i64), old]);
+            assert!(matches!(result, Err(InterpreterError::InstructionLimitExceeded { count, limit })
+                if limit == paid as u64 && count == limit + 1));
+            assert_eq!(vm.state.call_stack.current().unwrap().pc, pc[at], "{policy:?} {paid}");
+            assert_eq!(vm.state.global_instruction_count, paid as u64 + 1);
+            check(&vm.state, old, N, 11);
+            let cells = vm.state.get_reg(CELLS);
+            if paid < resumed - 1 {
+                assert_eq!(cells.to_bits(), old.to_bits());
+            }
+            if let Some(len) = len {
+                let fresh = vm.state.get_reg(FRESH);
+                if paid >= resumed - 1 {
+                    assert_eq!(cells.to_bits(), fresh.to_bits());
+                }
+                let values = vm.state.list_elements(fresh).unwrap();
+                assert_eq!(values.len(), len);
+                for (i, value) in values.iter().enumerate() {
+                    assert_eq!(value.try_as_i64(), Some(if i < written { 74 } else { 73 }));
+                }
+            }
+        }
     }
 }

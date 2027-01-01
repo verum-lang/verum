@@ -1222,8 +1222,9 @@ fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
         "JitCache must reject lookups for any Arc<VbcModule> other than its bound image"
     );
 
-    // Shared W^X arena packing proof: 256 leaf functions pack into <= 2 slabs
-    // (<= 128 KiB mapped) rather than 256 * 16 KiB = 4 MiB of separate pages.
+    // These are 256 independent, immediately executable publications.
+    // Only Apple Silicon has a thread-local write window. Page-sealing
+    // hosts can share a page within a batch (see jit_publication).
     let mut big = VbcModule::new("packed_256".to_string());
     for i in 0..256u32 {
         let start = big.bytecode.len() as u32;
@@ -1260,13 +1261,16 @@ fn jit_cache_binds_to_module_identity_and_packs_functions_into_shared_arena() {
         };
         assert_eq!(value, 10 + i64::from(i));
     }
-    assert!(
-        big_cache.arena_slab_count() <= 2,
-        "256 small leaves should pack into <= 2 64KiB slabs, got {} slabs ({} mapped bytes)",
-        big_cache.arena_slab_count(),
-        big_cache.arena_mapped_bytes()
-    );
-    assert!(big_cache.arena_mapped_bytes() <= 128 * 1024);
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert!(big_cache.arena_slab_count() <= 2);
+        assert!(big_cache.arena_mapped_bytes() <= 128 * 1024);
+    } else {
+        let page = verum_vbc::jit::exec_mem::ExecCodeBuffer::from_bytes(&[0]).unwrap().mapped_len();
+        let slab = (64 * 1024usize).next_multiple_of(page);
+        let bound = 256usize.div_ceil(slab / page);
+        assert!(big_cache.arena_slab_count() <= bound);
+        assert!(big_cache.arena_mapped_bytes() <= bound * slab);
+    }
 }
 
 #[cfg(all(
