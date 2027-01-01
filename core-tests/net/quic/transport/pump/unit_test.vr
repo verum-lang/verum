@@ -1,21 +1,63 @@
 // =============================================================================
-// core-tests/net/quic/transport/pump/unit_test.vr — PumpError & Display
+// core-tests/net/quic/transport/pump/unit_test.vr
+// =============================================================================
+// Conformance tests for core.net.quic.transport.pump — PumpError variants,
+// PartialEq/Eq discrimination, and formatting.
 // =============================================================================
 
+mount core.net.quic.error.QuicError;
 mount core.net.quic.transport.abstraction.{TransportError};
 mount core.net.quic.transport.pump.{PumpError};
 
+fn classify_pump_error(e: &PumpError) -> Int {
+    match e {
+        PumpError.Transport(_) => 1,
+        PumpError.Crypto(_) => 2,
+        PumpError.Handshake(_) => 3,
+        PumpError.QuicFrame(_) => 4,
+        PumpError.Quic(_) => 5,
+        PumpError.Cancelled => 6,
+    }
+}
+
 @test
-fn test_quic_transport_pump_errors() {
-    let e_tr = PumpError.Transport(TransportError.Closed);
+fn test_quic_transport_pump_error_discrimination_and_eq() {
+    let e_tr_closed = PumpError.Transport(TransportError.Closed);
+    let e_tr_big = PumpError.Transport(TransportError.TooLarge(2000));
+    let e_crypto = PumpError.Crypto("missing handshake keys");
+    let e_hs = PumpError.Handshake("alpn mismatch");
+    let e_frame = PumpError.QuicFrame("truncated ack");
+    let e_quic = PumpError.Quic(QuicError.IdleTimeout);
+    let e_cancel = PumpError.Cancelled;
+
+    assert_eq(classify_pump_error(&e_tr_closed), 1);
+    assert_eq(classify_pump_error(&e_crypto), 2);
+    assert_eq(classify_pump_error(&e_hs), 3);
+    assert_eq(classify_pump_error(&e_frame), 4);
+    assert_eq(classify_pump_error(&e_quic), 5);
+    assert_eq(classify_pump_error(&e_cancel), 6);
+
+    assert(e_tr_closed == PumpError.Transport(TransportError.Closed));
+    assert(e_tr_closed != e_tr_big);
+    assert(e_crypto == PumpError.Crypto("missing handshake keys"));
+    assert(e_crypto != PumpError.Crypto("other"));
+    assert(e_hs == PumpError.Handshake("alpn mismatch"));
+    assert(e_frame == PumpError.QuicFrame("truncated ack"));
+    assert(e_cancel == PumpError.Cancelled);
+    assert(e_cancel != e_hs);
+}
+
+@test
+fn test_quic_transport_pump_error_formatting() {
+    let e_tr_big = PumpError.Transport(TransportError.TooLarge(2000));
     let e_crypto = PumpError.Crypto("missing handshake keys");
     let e_hs = PumpError.Handshake("alpn mismatch");
     let e_frame = PumpError.QuicFrame("truncated ack");
     let e_cancel = PumpError.Cancelled;
 
+    assert(f"{e_tr_big}".contains("2000"));
     assert(f"{e_crypto}".contains("missing handshake keys"));
     assert(f"{e_hs}".contains("alpn mismatch"));
     assert(f"{e_frame}".contains("truncated ack"));
-    assert(!f"{e_tr}".is_empty());
     assert(!f"{e_cancel}".is_empty());
 }

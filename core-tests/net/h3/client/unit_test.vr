@@ -1,19 +1,58 @@
 // =============================================================================
 // core-tests/net/h3/client/unit_test.vr
 // =============================================================================
-// Conformance tests for `core.net.h3.client`: `ClientOptions` default and
-// fluent builder configuration (`with_settings`, `with_verify_hostname`).
+// Conformance tests for `core.net.h3.client`: `ClientOptions` fluent builders,
+// `H3ClientError` equality/Display, and offline `H3Client.connect` scheme
+// validation and IPv6 literal resolution without DNS.
 // =============================================================================
 
 mount core.prelude.*;
+mount core.security.x509.TrustStore;
 mount core.net.h3.settings.H3Settings;
-mount core.net.h3.client.ClientOptions;
+mount core.net.h3.client.{ClientOptions, H3Client, H3ClientError};
 
 @test
-fn test_h3_client_options_builders() {
+fn test_h3_client_options_and_errors() {
     let opts = ClientOptions.default()
         .with_settings(H3Settings.defaults())
-        .with_verify_hostname(true);
+        .with_trust(TrustStore.empty())
+        .with_verify_hostname(false);
+    let _sys = ClientOptions.with_system_trust();
     let _ = opts;
-    assert(true);
+
+    let e_scheme = H3ClientError.UnsupportedScheme("http");
+    let e_res = H3ClientError.Resolve("nxdomain");
+    let e_tr = H3ClientError.Transport("reset");
+    let e_hs = H3ClientError.Handshake("alpn");
+    let e_to = H3ClientError.Timeout;
+    let e_ed = H3ClientError.EarlyDataTooLarge(8192);
+    let e_cl = H3ClientError.Closed;
+
+    assert(e_scheme == H3ClientError.UnsupportedScheme("http"));
+    assert(e_ed == H3ClientError.EarlyDataTooLarge(8192));
+    assert(e_to == H3ClientError.Timeout);
+    assert(e_to != e_cl);
+
+    assert(f"{e_scheme}".contains("http"));
+    assert(f"{e_res}".contains("nxdomain"));
+    assert(f"{e_tr}".contains("reset"));
+    assert(f"{e_hs}".contains("alpn"));
+    assert(f"{e_to}".contains("timeout"));
+    assert(f"{e_ed}".contains("8192"));
+    assert(f"{e_cl}".contains("closed"));
+}
+
+@test
+async fn test_h3_client_connect_offline_validation_and_ipv6_literal() {
+    // Non-HTTPS scheme rejected before any DNS lookup or socket dial.
+    let bad_scheme = H3Client.connect(&"http://example.com", ClientOptions.default()).await;
+    assert(bad_scheme is Result.Err(H3ClientError.UnsupportedScheme(_)));
+
+    // Malformed URL rejected with UrlParse.
+    let bad_url = H3Client.connect(&"not a url", ClientOptions.default()).await;
+    assert(bad_url is Result.Err(H3ClientError.UrlParse(_)));
+
+    // Bracketed IPv6 literal resolves offline without DNS and initializes H3Connection.
+    let ok_v6 = H3Client.connect(&"https://[::1]:8443", ClientOptions.default()).await;
+    assert(ok_v6.is_ok());
 }

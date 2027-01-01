@@ -2,19 +2,37 @@
 // core-tests/net/http1_client/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.http1_client`: `Http1Client` constructors
-// (`new`, `with_config`, `with_tls_config`) and client/TLS builder wiring.
+// (`new`, `with_config`, `with_tls_config`) and offline URL/scheme rejection
+// before any socket dial.
 // =============================================================================
 
 mount core.prelude.*;
-mount core.net.http.ClientConfig;
+mount core.net.http.{ClientConfig, HttpError};
 mount core.net.tls.TlsConfig;
 mount core.net.http1_client.Http1Client;
 
 @test
 fn test_http1_client_constructors_and_builders() {
     let default_client = Http1Client.new();
-    let configured = Http1Client.with_config(ClientConfig.new());
+    let configured = Http1Client.with_config(
+        ClientConfig.new()
+            .with_timeout_ms(5_000)
+            .with_follow_redirects(false),
+    );
     let custom_tls = default_client.with_tls_config(TlsConfig.client());
     let _ = (configured, custom_tls);
-    assert(true);
+}
+
+@test
+async fn test_http1_client_rejects_malformed_and_unsupported_urls_offline() {
+    let client = Http1Client.new();
+
+    let missing_scheme = client.get("not-a-valid-url").await;
+    assert(missing_scheme is Result.Err(HttpError.InvalidUrl(_)));
+
+    let ftp_scheme = client.get("ftp://example.com/archive.tar").await;
+    assert(ftp_scheme is Result.Err(HttpError.InvalidUrl(_)));
+
+    let empty_url = client.get("").await;
+    assert(empty_url is Result.Err(HttpError.InvalidUrl(_)));
 }

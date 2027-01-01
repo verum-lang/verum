@@ -1,16 +1,98 @@
 // =============================================================================
-// core-tests/async/io_protocols/unit_test.vr — Async I/O future constructors
+// core-tests/async/io_protocols/unit_test.vr
+// =============================================================================
+// Conformance tests for core.async.io_protocols — ReadFuture/WriteFuture/
+// FlushFuture over EmptyReader, ByteRepeat, Sink, plus custom AsyncWrite
+// adapters verifying partial-write looping, WriteZero, and InvalidData errors.
 // =============================================================================
 
-mount core.io.protocols.{EmptyReader, Sink};
-mount core.async.io_protocols.{ReadFuture, WriteFuture, FlushFuture};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.collections.list.List;
+mount core.io.protocols.{EmptyReader, repeat_byte, Sink, IoResult, IoErrorKind, StreamError};
+mount core.async.io_protocols.{
+    AsyncWrite, ReadFuture, WriteFuture, FlushFuture,
+    read_async, write_async, flush_async,
+};
+
+type ChunkedWriter is { max_chunk: Int, total: Int };
+
+implement AsyncWrite for ChunkedWriter {
+    fn poll_write(&mut self, _cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>> {
+        let take = if buf.len() > self.max_chunk { self.max_chunk } else { buf.len() };
+        self.total = self.total + take;
+        Poll.Ready(Result.Ok(take))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> {
+        Poll.Ready(Result.Ok(()))
+    }
+
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> {
+        Poll.Ready(Result.Ok(()))
+    }
+}
+
+type ZeroWriter is {};
+
+implement AsyncWrite for ZeroWriter {
+    fn poll_write(&mut self, _cx: &mut Context, _buf: List<Byte>) -> Poll<IoResult<Int>> {
+        Poll.Ready(Result.Ok(0))
+    }
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+}
+
+type BogusLenWriter is {};
+
+implement AsyncWrite for BogusLenWriter {
+    fn poll_write(&mut self, _cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>> {
+        Poll.Ready(Result.Ok(buf.len() + 10))
+    }
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+}
 
 @test
-fn test_async_io_protocols_future_constructors() {
+async fn test_async_io_protocols_standard_adapters() {
     let rbuf: List<Byte> = [0_u8, 0_u8, 0_u8, 0_u8];
-    let _rf: ReadFuture<EmptyReader> = ReadFuture.new(EmptyReader(), rbuf);
-    let wbuf: List<Byte> = [0x41_u8, 0x42_u8];
-    let _wf: WriteFuture<Sink> = WriteFuture.new(Sink(), wbuf);
-    let _ff: FlushFuture<Sink> = FlushFuture.new(Sink());
-    assert(true);
+    let n_empty = read_async(EmptyReader(), rbuf).await.unwrap();
+    assert_eq(n_empty, 0);
+
+    let rbuf2: List<Byte> = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let n_rep = ReadFuture.new(repeat_byte(0x5A_u8), rbuf2).await.unwrap();
+    assert_eq(n_rep, 5);
+
+    let wbuf: List<Byte> = [0x41_u8, 0x42_u8, 0x43_u8];
+    let n_sink = write_async(Sink(), wbuf).await.unwrap();
+    assert_eq(n_sink, 3);
+
+    assert(flush_async(Sink()).await.is_ok());
+    assert(FlushFuture.new(Sink()).await.is_ok());
+}
+
+@test
+async fn test_async_write_future_partial_chunks_and_error_guards() {
+    let payload: List<Byte> = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8];
+    let written = WriteFuture.new(ChunkedWriter { max_chunk: 2, total: 0 }, payload).await.unwrap();
+    assert_eq(written, 5);
+
+    // Empty buffer resolves immediately with Ok(0) without invoking poll_write.
+    let empty: List<Byte> = List.new();
+    let n0 = write_async(ZeroWriter {}, empty).await.unwrap();
+    assert_eq(n0, 0);
+
+    // poll_write returning Ok(0) on non-empty buffer maps to IoErrorKind.WriteZero.
+    let non_empty: List<Byte> = [0x10_u8];
+    match write_async(ZeroWriter {}, non_empty).await {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.WriteZero),
+        Result.Ok(_) => assert(false),
+    }
+
+    // poll_write returning n > remaining maps to IoErrorKind.InvalidData.
+    let non_empty2: List<Byte> = [0x10_u8, 0x20_u8];
+    match write_async(BogusLenWriter {}, non_empty2).await {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.InvalidData),
+        Result.Ok(_) => assert(false),
+    }
 }

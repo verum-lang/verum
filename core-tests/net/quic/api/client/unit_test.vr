@@ -2,17 +2,46 @@
 // core-tests/net/quic/api/client/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.quic.api.client`: `QuicClientOptions`
-// defaults, `with_alpn`, `with_verify_hostname`, and `transport_params`.
+// defaults, fluent builders (`with_alpn`, `with_trust`, `with_verify_hostname`,
+// `with_system_trust`), `transport_params`, and `QuicClientError` taxonomy,
+// `PartialEq`, and `Display`.
 // =============================================================================
 
 mount core.prelude.*;
-mount core.net.quic.api.client.QuicClientOptions;
+mount core.security.x509.TrustStore;
+mount core.net.quic.api.client.{QuicClientOptions, QuicClientError};
 
 @test
 fn test_quic_client_options_builders() {
     let opts = QuicClientOptions.default()
         .with_alpn([[0x68_u8, 0x33_u8]])
-        .with_verify_hostname(true);
-    let _ = opts.transport_params();
-    assert(true);
+        .with_trust(TrustStore.empty())
+        .with_verify_hostname(false);
+    let _params = opts.transport_params();
+
+    let sys_opts = QuicClientOptions.with_system_trust();
+    let _sys_params = sys_opts.transport_params();
+}
+
+@test
+fn test_quic_client_error_eq_and_display() {
+    let e_res = QuicClientError.Resolve("nxdomain");
+    let e_bind = QuicClientError.UdpBind("permission denied");
+    let e_hs = QuicClientError.Handshake("bad cert");
+    let e_to = QuicClientError.Timeout;
+    let e_cl = QuicClientError.Closed;
+
+    assert(e_res == QuicClientError.Resolve("nxdomain"));
+    assert(e_res != QuicClientError.Resolve("timeout"));
+    assert(e_bind == QuicClientError.UdpBind("permission denied"));
+    assert(e_hs == QuicClientError.Handshake("bad cert"));
+    assert(e_to == QuicClientError.Timeout);
+    assert(e_cl == QuicClientError.Closed);
+    assert(e_to != e_cl);
+
+    assert(f"{e_res}".contains("nxdomain"));
+    assert(f"{e_bind}".contains("permission denied"));
+    assert(f"{e_hs}".contains("bad cert"));
+    assert(f"{e_to}".contains("timeout"));
+    assert(f"{e_cl}".contains("closed"));
 }

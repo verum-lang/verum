@@ -2,19 +2,103 @@
 // core-tests/net/quic/transport/abstraction/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.quic.transport.abstraction`:
-// `InboundDatagram` construction/accessors and `EcnCodepoint` variants.
+// `InboundDatagram`, `EcnCodepoint` wire round-trip, `TransportError`
+// equality/Display, and deterministic in-memory `SimNetwork` / `SimUdpTransport`
+// send/recv, loss injection, and close cleanup.
 // =============================================================================
 
 mount core.prelude.*;
+mount core.base.memory.Shared;
+mount core.sync.mutex.Mutex;
 mount core.net.addr.{Ipv4Addr, SocketAddr, SocketAddrV4};
-mount core.net.quic.transport.abstraction.{InboundDatagram, EcnCodepoint};
+mount core.net.quic.transport.abstraction.{
+    InboundDatagram, EcnCodepoint, TransportError, UdpTransport,
+    SimNetwork, SimUdpTransport,
+};
+
+fn net_counts(net: &Shared<Mutex<SimNetwork>>) -> (UInt64, UInt64, Int) {
+    match net.lock() {
+        Result.Ok(guard) => {
+            let n = guard.deref();
+            (n.sent_count(), n.dropped_count(), n.inflight_count())
+        }
+        Result.Err(_) => (0_u64, 0_u64, -1),
+    }
+}
 
 @test
-fn test_inbound_datagram_and_ecn_codepoints() {
+fn test_inbound_datagram_ecn_and_transport_errors() {
     let peer = SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.new(127_u8, 0_u8, 0_u8, 1_u8), 4433_u16));
     let dgram = InboundDatagram.new([0xc0_u8, 0x00_u8, 0x00_u8, 0x01_u8], peer, EcnCodepoint.Ect0);
     assert_eq(dgram.bytes().len(), 4);
     assert_eq(dgram.bytes()[0], 0xc0_u8);
     assert(dgram.ecn() is EcnCodepoint.Ect0);
-    let _ = dgram.peer_address();
+    assert(dgram.peer_address().eq(&peer));
+
+    // ECN 2-bit wire codepoint round-trip and high-bit masking.
+    assert_eq(EcnCodepoint.NotEct.to_u8(), 0_u8);
+    assert_eq(EcnCodepoint.Ect1.to_u8(), 1_u8);
+    assert_eq(EcnCodepoint.Ect0.to_u8(), 2_u8);
+    assert_eq(EcnCodepoint.Ce.to_u8(), 3_u8);
+    assert(EcnCodepoint.from_u8(0_u8) is EcnCodepoint.NotEct);
+    assert(EcnCodepoint.from_u8(1_u8) is EcnCodepoint.Ect1);
+    assert(EcnCodepoint.from_u8(0xFE_u8) is EcnCodepoint.Ect0);
+    assert(EcnCodepoint.from_u8(0xFF_u8) is EcnCodepoint.Ce);
+
+    // TransportError PartialEq and Display.
+    assert(TransportError.Closed == TransportError.Closed);
+    assert(TransportError.TooLarge(1500) == TransportError.TooLarge(1500));
+    assert(TransportError.TooLarge(1500) != TransportError.TooLarge(1600));
+    assert(TransportError.WouldBlock == TransportError.WouldBlock);
+    assert(f"{TransportError.TooLarge(1500)}".contains("1500"));
+    assert(f"{TransportError.IoFailed("reset")}".contains("reset"));
+}
+
+@test
+async fn test_sim_udp_transport_send_recv_loss_and_close() {
+    let client_addr = SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.new(127_u8, 0_u8, 0_u8, 1_u8), 50001_u16));
+    let server_addr = SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.new(127_u8, 0_u8, 0_u8, 1_u8), 4433_u16));
+
+    let net = Shared.new(Mutex.new(SimNetwork.new().with_seed(12345_u64)));
+    let client = SimUdpTransport.bind(client_addr, net.clone());
+    let server = SimUdpTransport.bind(server_addr, net.clone());
+
+    assert(client.local_addr().eq(&client_addr));
+    assert_eq(client.max_datagram_size(), 1472);
+
+    let msg: [Byte; 4] = [0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8];
+    assert(client.send(&msg[..], &server_addr, EcnCodepoint.Ce).await.is_ok());
+    let (s1, d1, in1) = net_counts(&net);
+    assert_eq(s1, 1_u64);
+    assert_eq(d1, 0_u64);
+    assert_eq(in1, 1);
+
+    let got = server.recv().await.unwrap();
+    assert_eq(got.bytes().len(), 4);
+    assert_eq(got.bytes()[0], 0xDE_u8);
+    assert_eq(got.bytes()[3], 0xEF_u8);
+    assert(got.peer_address().eq(&client_addr));
+    assert(got.ecn() is EcnCodepoint.Ce);
+    let (_, _, in2) = net_counts(&net);
+    assert_eq(in2, 0);
+
+    // Enqueue a packet for client then close client: pending datagram is purged.
+    assert(server.send(&msg[..], &client_addr, EcnCodepoint.NotEct).await.is_ok());
+    let (_, _, in3) = net_counts(&net);
+    assert_eq(in3, 1);
+    assert(client.close().await.is_ok());
+    let (_, _, in4) = net_counts(&net);
+    assert_eq(in4, 0);
+    assert(server.close().await.is_ok());
+
+    // 100% loss simulator drops every datagram deterministically.
+    let lossy_net = Shared.new(Mutex.new(
+        SimNetwork.new().with_seed(0_u64).with_loss_rate_bp(10000_u64),
+    ));
+    let tx = SimUdpTransport.bind(client_addr, lossy_net.clone());
+    assert(tx.send(&msg[..], &server_addr, EcnCodepoint.NotEct).await.is_ok());
+    let (ls, ld, lin) = net_counts(&lossy_net);
+    assert_eq(ls, 1_u64);
+    assert_eq(ld, 1_u64);
+    assert_eq(lin, 0);
 }
