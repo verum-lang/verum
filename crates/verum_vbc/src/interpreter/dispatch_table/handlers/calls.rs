@@ -641,18 +641,9 @@ fn resolve_call(
 }
 
 #[inline]
-fn try_direct_native_call(
-    state: &mut InterpreterState,
-    body: Body,
-    receiver: Maybe<Value>,
-) -> InterpreterResult<bool> {
+fn can_enter_native(state: &InterpreterState) -> bool {
     use crate::interpreter::env_flags::{self, Flag};
-
-    let Some(cache) = state.active_baseline_jit() else {
-        return Ok(false);
-    };
     if state.task_may_suspend
-        || cache.skip_direct_entry(state, body.target)
         || state.config.count_instructions
         || state.grad_recording
         || state.scalar_recording.is_some()
@@ -665,11 +656,99 @@ fn try_direct_native_call(
         || env_flags::is_set(Flag::TrapSelfref)
         || env_flags::is_set(Flag::TraceCalls)
     {
-        return Ok(false);
+        return false;
     }
-    let depth = state.call_stack.depth();
-    // permits_direct_return includes the active direct-frame loans.
-    if !state.transient.local_lists.permits_direct_return(depth, None) {
+    true
+}
+
+/// The selected group has no writable parameter, side effect or hidden
+/// argument. A sealed local still requires an explicit proof that all
+/// physical sources and destinations are independent of the owner.
+#[inline]
+pub(crate) fn can_commit_readers(
+    state: &InterpreterState,
+    caller: FunctionId,
+    receiver: Reg,
+    writes: &[(Reg, u8)],
+    reference: Value,
+) -> bool {
+    state.transient.local_lists.permits_direct_return(state.call_stack.depth(), None)
+        || super::memory_collections::Locals::permits_reader_group(
+            state, caller, receiver, writes, reference,
+        )
+}
+
+pub(crate) fn can_group_readers(state: &InterpreterState, caller: FunctionId) -> bool {
+    can_enter_native(state)
+        && !state.transient.observes_branch()
+        && !state.transient.pending_projection()
+        && state.call_stack.current_generic_witnesses().is_none()
+        && state.call_stack.current().is_some_and(|f| {
+            f.function == caller && f.parameter_convention_checked
+                && f.operand_end == u32::MAX
+                && !state.registers.has_native_cell_in_window(f.reg_base, f.reg_count)
+                && state.module.get_function(caller).is_some_and(|d| d.register_count == f.reg_count)
+        })
+}
+
+pub(crate) fn borrowed_site_present(
+    state: &InterpreterState,
+    caller: FunctionId,
+    operand_pc: u16,
+) -> bool {
+    Sites::plain_body(state, caller, operand_pc).is_some()
+}
+
+/// Before sealing a group, require the ordinary dispatcher to have selected
+/// this exact immutable positional edge in the same module.
+pub(crate) fn borrowed_site(
+    state: &mut InterpreterState,
+    caller: FunctionId,
+    pc: u32,
+    callee: FunctionId,
+    dst: Reg,
+    arg: Reg,
+    resume: u32,
+    reference: Value,
+) -> bool {
+    let Some(operand) = pc.checked_add(1).and_then(|p| u16::try_from(p).ok()) else {
+        return false;
+    };
+    let Some(body) = Sites::plain_body(state, caller, operand) else {
+        return false;
+    };
+    body.target == callee && body.dst == dst && body.resume == resume
+        && body.args.start == arg && body.args.count == 1
+        && super::super::conventions::check_direct_call_convention(
+            state, caller, callee, state.reg_base(), Some(reference), RegRange { start: arg, count: 0 },
+        )
+}
+
+pub(crate) fn borrowed_receiver(state: &InterpreterState, src: Reg) -> Option<Value> {
+    if state.cbgr_deref_source.is_some_and(|(reg, _)| reg == src.0) {
+        return None;
+    }
+    // Do not follow register aliases that might be overwritten by this group.
+    let value = state.get_reg(src);
+    if value.is_nil() || !value.is_regular_ptr() {
+        return None;
+    }
+    Some(super::cbgr::register_loan(state, src))
+}
+
+#[inline]
+fn try_direct_native_call(
+    state: &mut InterpreterState,
+    body: Body,
+    receiver: Maybe<Value>,
+) -> InterpreterResult<bool> {
+    let Some(cache) = state.active_baseline_jit() else {
+        return Ok(false);
+    };
+    if cache.skip_direct_entry(state, body.target)
+        || !can_enter_native(state)
+        || !state.transient.local_lists.permits_direct_return(state.call_stack.depth(), None)
+    {
         return Ok(false);
     }
     let Some(caller) = state.call_stack.current() else {

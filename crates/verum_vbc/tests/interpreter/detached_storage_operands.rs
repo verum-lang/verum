@@ -1,6 +1,82 @@
 use super::storage_operands;
 
 #[test]
+fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
+    use super::{
+        Allocation, Detach, DetachedSlots, FunctionId, Grant, Pending, Phase, Reg, Value,
+    };
+
+    let caller = FunctionId(27);
+    let entry = |output: u16| {
+        let reg = Reg(output);
+        // Protect both the returned slot and an additional copy.
+        let mut slots = DetachedSlots::from_table(3u64 << output, reg).unwrap();
+        slots.requires_entry = true;
+        let allocation = |extra: usize| Allocation {
+            address: usize::from(output) * 128 + extra,
+            generation: 1,
+            epoch: 1,
+            kind: crate::TypeId::LIST,
+        };
+        Grant {
+            depth: 1,
+            base: 0,
+            caller,
+            output: reg,
+            generation: (1, 1),
+            slots,
+            owner: allocation(8),
+            buffer: allocation(16),
+            capacity: 1,
+            count: 1,
+            pointer: Value::nil(),
+            exports: None,
+            phase: Phase::Caller,
+            pending: Pending::None,
+            loan: None,
+            publication: None,
+            split_drop: None,
+        }
+    };
+    let mut ledger = Detach::default();
+    let writes = [(Reg(1), 0), (Reg(8), 1), (Reg(70), 2)];
+    let accepts = |ledger: &Detach| {
+        ledger.permits_group_slots(caller, Reg(0), &writes, 71, |_| true)
+    };
+    assert!(!accepts(&ledger));
+    ledger.reserve(entry(3)).unwrap();
+    ledger.reserve(entry(10)).unwrap();
+    assert!(accepts(&ledger));
+    assert!(!ledger.permits_group_slots(caller, Reg(0), &writes, 71, |g| g.output != Reg(10)));
+    assert!(!ledger.permits_group_slots(caller, Reg(0), &writes, 70, |_| true));
+    assert!(!ledger.permits_group_slots(caller, Reg(8), &writes, 71, |_| true));
+    for slot in [3, 4, 10, 11] {
+        assert!(!ledger.permits_group_slots(caller, Reg(slot), &writes, 71, |_| true));
+        let mut conflict = writes;
+        conflict[1].0 = Reg(slot);
+        assert!(!ledger.permits_group_slots(caller, Reg(0), &conflict, 71, |_| true));
+    }
+    for changed in [
+        Grant { caller: FunctionId(28), ..entry(10) },
+        Grant { base: 1, ..entry(10) },
+        Grant { phase: Phase::Suspended, ..entry(10) },
+        Grant { publication: Some(37), ..entry(10) },
+        Grant { exports: Some(4), ..entry(10) },
+    ] {
+        ledger.entries[1] = changed;
+        assert!(!accepts(&ledger));
+    }
+    ledger.entries[1] = entry(10);
+    ledger.grant = Some(entry(15));
+    assert!(!accepts(&ledger));
+    ledger.grant = None;
+    ledger.begin_direct(1, true);
+    assert!(!accepts(&ledger));
+    assert!(ledger.entries.iter().all(|g| g.pending == Pending::Direct));
+    assert!(ledger.departing(1));
+}
+
+#[test]
 fn last_reader_only_shared_views_and_no_physical_exports() {
     use crate::{
         TypeId, Value,

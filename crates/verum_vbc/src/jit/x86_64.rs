@@ -44,6 +44,10 @@ use crate::instruction::{
 use crate::typed_facts::ValueRep;
 use verum_common::List;
 
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_x86.rs"]
+mod borrowed_x86;
+
 pub type EmittedX86_64 = EmittedCode;
 
 // Hardware GPR encodings (0..15):
@@ -3757,6 +3761,90 @@ pub fn emit_x86_64(region: &VerifiedScalarRegion) -> EmittedX86_64 {
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> EmittedCode {
     emit_region_for_abi(region, metered, X86CallingConv::host())
+}
+
+/// Chain prelinked read-only entries using the ordinary unmetered JitEntryFn ABI.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(super) fn emit_borrowed_group(readers: &[super::borrowed_run::Reader]) -> List<u8> {
+    emit_borrowed_group_for_abi(readers, X86CallingConv::host())
+}
+
+fn emit_borrowed_group_for_abi(
+    readers: &[super::borrowed_run::Reader],
+    abi: X86CallingConv,
+) -> List<u8> {
+    if readers.is_empty() || readers.len() > super::borrowed_run::MAX_READERS {
+        return List::new();
+    }
+    let mut asm = X86Assembler::new();
+    let mut exits = List::with_capacity(readers.len() - 1);
+    let saved = [RBX, R12, R13, R14];
+    for reg in saved {
+        asm.emit_push(reg);
+    }
+
+    // Keep the four shared pointers in nonvolatile registers. After four
+    // pushes RSP still needs 8 mod 16 bytes to align each nested call.
+    let (regs, fuel, out, deopt, frame) = match abi {
+        X86CallingConv::SysV => {
+            asm.emit_mov_rr(R12, R8);
+            (RDI, RSI, RDX, RCX, 8) // stack argument 7
+        }
+        X86CallingConv::Win64 => {
+            // Incoming argument 5, above the saved registers, return address
+            // and caller's four home slots. The outbound frame follows.
+            asm.emit_load_i64(R12, RSP, 32 + 8 + 32);
+            (RCX, RDX, R8, R9, 56) // home slots plus arguments 5..=7
+        }
+    };
+    asm.emit_mov_rr(RBX, regs);
+    asm.emit_mov_rr(R13, fuel);
+    asm.emit_mov_rr(R14, deopt);
+    asm.emit_sub_imm(RSP, frame);
+
+    for (index, reader) in readers.iter().enumerate() {
+        let result = ((super::STACK_REG_WINDOW + index) * 8) as i32;
+        let views = i32::from(reader.view_start) * 16;
+        // A child may clobber its register file and incoming stack slots.
+        // Each result lives beyond the full scratch file until group commit.
+        asm.emit_xor_rr(RAX, RAX);
+        asm.emit_store_i64(RBX, 0, RAX);
+        asm.emit_mov_rr(regs, RBX);
+        asm.emit_mov_rr(fuel, R13);
+        asm.emit_lea_disp(out, RBX, result);
+        asm.emit_mov_rr(deopt, R14);
+        match abi {
+            X86CallingConv::SysV => {
+                asm.emit_lea_disp(R8, R12, views);
+                asm.emit_mov_rr(R9, RAX); // retired
+                asm.emit_store_i64(RSP, 0, RAX); // ctx
+            }
+            X86CallingConv::Win64 => {
+                asm.emit_lea_disp(R10, R12, views);
+                asm.emit_store_i64(RSP, 32, R10);
+                asm.emit_store_i64(RSP, 40, RAX); // retired
+                asm.emit_store_i64(RSP, 48, RAX); // ctx
+            }
+        }
+        asm.emit_mov_i64(R11, reader.entry_ptr as i64);
+        asm.emit_call_reg(R11);
+        if index + 1 != readers.len() {
+            asm.extend(&[0x85, 0xC0]); // test eax, eax (status is u32)
+            exits.push(asm.emit_jcc_rel32_placeholder(CC_NE));
+        }
+    }
+
+    // The first nonzero status or the last child's status is already in EAX.
+    let exit = asm.pos();
+    for patch in exits {
+        asm.patch_rel32(patch, exit);
+    }
+    asm.emit_add_imm(RSP, frame);
+    for reg in saved.into_iter().rev() {
+        asm.emit_pop(reg);
+    }
+    asm.emit_ret();
+    asm.bytes
 }
 
 /// Emit x86_64 native machine code for an explicit [`X86CallingConv`] (`SysV` or

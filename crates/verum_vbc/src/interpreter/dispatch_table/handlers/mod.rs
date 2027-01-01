@@ -52,8 +52,9 @@ pub(super) mod control_flow;
 
 // Call operations (0x5B-0x5F, 0x80-0x81, 0x8A)
 mod call_route;
-pub(crate) use call_route::permits_native_body;
+pub(crate) use call_route::{permits_native_body, positional_target};
 pub(super) mod calls;
+pub(crate) use calls::{borrowed_receiver, borrowed_site, borrowed_site_present, can_commit_readers, can_group_readers};
 pub(in crate::interpreter) mod direct_calls;
 pub(in crate::interpreter) mod typed_calls;
 pub(in crate::interpreter) mod flat_drop;

@@ -3,7 +3,7 @@
 //! A value-dependent decline is local to one invocation, never a body proof.
 
 use crate::interpreter::env_flags::{self, Flag};
-use crate::module::{FunctionDescriptor, VbcModule};
+use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -88,6 +88,25 @@ pub(crate) fn permits_native_body(module: &VbcModule, f: &FunctionDescriptor) ->
             .is_some_and(|d| std::ptr::eq(d, f))
         && ordinary_signature(f, count)
         && Route::select(module, f, count) == Route::Body
+}
+
+/// Resolve only a fixed positional body. Neither a remapped symbolic
+/// name nor an intrinsic's fallback source certifies a direct call.
+pub(crate) fn positional_target(module: &VbcModule, raw: u32, count: u8) -> Option<FunctionId> {
+    let target = module.resolved_function_id(raw);
+    if target.0 != raw
+        || crate::stub_ranges::is_stub_id(raw)
+        || crate::stub_ranges::is_xmod_name_reference(raw)
+        || crate::stub_ranges::is_remap_poison(raw)
+    {
+        return None;
+    }
+    let f = module.get_function(target)?;
+    (f.id == target
+        && f.params.len() == usize::from(count)
+        && !f.requires_intrinsic_implementation()
+        && permits_native_body(module, f))
+    .then_some(target)
 }
 
 #[cfg(test)]

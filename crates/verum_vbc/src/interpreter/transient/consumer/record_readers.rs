@@ -9,7 +9,7 @@ use super::{
 use crate::{
     interpreter::{
         InterpreterState,
-        dispatch_table::handlers::{direct_calls, permits_native_body},
+        dispatch_table::handlers::direct_calls,
         env_flags::{self, Flag},
         transient::verified_entry,
     },
@@ -28,26 +28,7 @@ struct Loan {
     mutable: bool,
 }
 
-/// A compiled reader may never enter the interpreter at a nested Call.
-/// Prove the operand window from its immutable wire and the shared route
-/// selector, independently of JIT compilation or branch coverage. Leave
-/// unresolved sites subject to the existing runtime selection requirement.
-pub(super) fn positional_target(module: &VbcModule, raw: u32, count: u8) -> Maybe<FunctionId> {
-    let target = module.resolved_function_id(raw);
-    if target.0 != raw
-        || crate::stub_ranges::is_stub_id(raw)
-        || crate::stub_ranges::is_xmod_name_reference(raw)
-        || crate::stub_ranges::is_remap_poison(raw)
-    {
-        return None;
-    }
-    let f = module.get_function(target)?;
-    (f.id == target
-        && f.params.len() == usize::from(count)
-        && !f.requires_intrinsic_implementation()
-        && permits_native_body(module, f))
-    .then_some(target)
-}
+pub(super) use crate::interpreter::dispatch_table::handlers::positional_target;
 
 /// The VM verifies a dense prefix of one image. The greatest required ID
 /// covers every statically selected function, including callees which never

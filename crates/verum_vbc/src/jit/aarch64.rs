@@ -655,6 +655,55 @@ impl AArch64Assembler {
     }
 }
 
+/// One native entry for a bounded sequence of pure readers. Keep the common
+/// register window, fuel, exit PC and view table in callee-saved registers.
+/// Child results live beyond the scratch registers and remain unpublished
+/// until all calls succeed. Any child exit discards the entire private window.
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(super) fn emit_borrowed_group(
+    readers: &[super::borrowed_run::Reader],
+) -> Result<List<u8>, JitCompileError> {
+    let mut asm = AArch64Assembler::new();
+    asm.emit_stp_pre(X29, X30, SP, -48);
+    asm.emit_add_x_sp_imm(X29, 0);
+    asm.emit_stp_off(X19, X20, SP, 16);
+    asm.emit_stp_off(X21, X22, SP, 32);
+    asm.emit_mov_reg(X19, X0);
+    asm.emit_mov_reg(X20, X1);
+    asm.emit_mov_reg(X21, X4);
+    asm.emit_mov_reg(X22, X3);
+    let mut stops = List::new();
+    for (index, reader) in readers.iter().enumerate() {
+        // The sole view parameter is represented by a zero register.
+        asm.emit_str_x(31, X19, 0);
+        asm.emit_mov_reg(X0, X19);
+        asm.emit_mov_reg(X1, X20);
+        asm.emit_add_imm(X2, X19, (super::STACK_REG_WINDOW as u32 + index as u32) * 8);
+        asm.emit_mov_reg(X3, X22);
+        asm.emit_add_imm(X4, X21, u32::from(reader.view_start) * 16);
+        asm.emit_movz_x(X5, 0, 0);
+        asm.emit_movz_x(X6, 0, 0);
+        asm.emit_mov_i64(X12, reader.entry_ptr as i64);
+        asm.emit_blr(X12);
+        if index + 1 != readers.len() {
+            stops.push(asm.pos());
+            asm.emit(0);
+        }
+    }
+    for stop in stops {
+        asm.patch_branch(stop, asm.pos(), &PatchKind::Cbnz(X0))?;
+    }
+    asm.emit_ldp_off(X21, X22, SP, 32);
+    asm.emit_ldp_off(X19, X20, SP, 16);
+    asm.emit_ldp_post(X29, X30, SP, 48);
+    asm.emit_ret();
+    let mut code = List::with_capacity(asm.byte_pos()? as usize);
+    for &word in &asm.words {
+        code.extend_from_slice(&word.to_le_bytes());
+    }
+    Ok(code)
+}
+
 /// Emit exact signed 64-bit constant division (`is_mod == false`) or remainder
 /// (`is_mod == true`) for `d` satisfying `can_strength_reduce_div_const(d)`.
 /// Uses only `X11` and `X12` as scratch; safe when `rd == ra` (`ra` is never

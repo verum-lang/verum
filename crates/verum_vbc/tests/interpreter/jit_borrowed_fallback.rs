@@ -1,0 +1,344 @@
+//! A late fault must replay the two real borrows exactly once, retaining
+//! the successful first return and the second child's actual fault PC.
+use super::tests::{ARG, LEAF, ROOT, ROW, WRAPPER, module, wire};
+use crate::{
+    Value,
+    instruction::{BinaryIntOp, Instruction as I, Reg, RegRange, UnaryIntOp},
+    interpreter::{Interpreter, InterpreterConfig, InterpreterError, InterpreterImage},
+    jit::{JitPolicy, host_supports_native_jit},
+    types::{Mutability, TypeId},
+};
+
+const OTHER: TypeId = TypeId(TypeId::FIRST_USER + 1);
+
+fn machine(bytes: &[u8], jit_policy: JitPolicy) -> Interpreter {
+    let mut image = InterpreterImage::decode_cache(bytes).unwrap();
+    image.prepare_dispatch();
+    image
+        .instantiate(InterpreterConfig {
+            jit_policy,
+            max_instructions: 0,
+            timeout_ms: 0,
+            count_instructions: false,
+            cancel_flag: None,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn row(vm: &mut Interpreter, kind: TypeId, value: i64) -> Value {
+    let bytes = Value::from_i64(value).to_bits().to_ne_bytes();
+    let object = vm
+        .state
+        .heap
+        .alloc_with_init(kind, bytes.len(), |data| {
+            data.copy_from_slice(&bytes);
+        })
+        .unwrap();
+    Value::from_ptr(object.as_ptr())
+}
+
+fn hits(vm: &Interpreter) -> (u64, u64) {
+    let cache = vm.state.baseline_jit().unwrap();
+    (
+        cache.borrowed_sequence_exits(),
+        cache.borrowed_sequence_calls(),
+    )
+}
+
+fn run(vm: &mut Interpreter, kind: TypeId, field: i64) -> i64 {
+    let input = row(vm, kind, field);
+    let before = vm.state.stats.cbgr_stats.tier0_refs;
+    let actual = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+    assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - before, 2);
+    assert!(vm.state.call_stack.is_empty());
+    actual.try_as_i64().unwrap()
+}
+
+fn succeeds(vm: &mut Interpreter, field: i64) {
+    assert_eq!(run(vm, ROW, field), 12 / (field - 1));
+}
+
+fn fails(vm: &mut Interpreter) {
+    let input = row(vm, ROW, 1);
+    let before = vm.state.stats.cbgr_stats.tier0_refs;
+    assert!(matches!(
+        vm.execute_function_with_args(ROOT, &[input]),
+        Err(InterpreterError::DivisionByZero)
+    ));
+    assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - before, 2);
+    let stack = &vm.state.call_stack;
+    assert_eq!(stack.depth(), 2);
+    assert_eq!(stack.current().unwrap().function, WRAPPER);
+    let caller = stack.iter().next().unwrap();
+    assert_eq!(caller.function, ROOT);
+    let regs = &vm.state.registers;
+    assert_eq!(regs.get(caller.reg_base, Reg(4)).try_as_i64(), Some(1));
+    let loan = regs.get(caller.reg_base, ARG);
+    assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+    assert_eq!(loan.cbgr_regref_abs(), caller.reg_base);
+    assert_eq!(
+        loan.cbgr_regref_generation(),
+        regs.get_generation(caller.reg_base)
+    );
+}
+
+fn image() -> verum_common::List<u8> {
+    // The first child's nonzero result must already be visible at the
+    // fault. The second reader divides by the field minus one.
+    let divide = [
+        I::Call {
+            dst: Reg(1),
+            func_id: LEAF.0,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Dec,
+            dst: Reg(1),
+            src: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 12,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(3),
+            a: Reg(2),
+            b: Reg(1),
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    let mut m = module(&wire(), Mutability::Immutable, &divide, 4);
+    let mut other = m.types[0].clone();
+    other.id = OTHER;
+    other.name = m.intern_string("OtherRow");
+    m.types.push(other);
+    m.finalize_header();
+    crate::serialize::serialize_interpreter_cache(&mut m).unwrap()
+}
+
+#[test]
+fn warm_second_child_division_fault_does_not_publish_a_group_or_duplicate_loans() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = image();
+    let mut tier0 = machine(&bytes, JitPolicy::Disabled);
+    let mut native = machine(&bytes, JitPolicy::AllowNative);
+    for value in [3, 4] {
+        succeeds(&mut tier0, value);
+        succeeds(&mut native, value);
+    }
+    let before = hits(&native);
+    assert!(before.0 > 0);
+    assert_eq!(before.1, 2 * before.0);
+    fails(&mut tier0);
+    fails(&mut native);
+    assert_eq!(
+        native.state.call_stack.stack_trace(),
+        tier0.state.call_stack.stack_trace()
+    );
+    assert_eq!(hits(&native), before);
+
+    // A VM error leaves live frames. Reset those frames and the heap,
+    // then provide a fresh owner to the same image and installed group.
+    tier0.state.reset();
+    native.state.reset();
+    assert_eq!(hits(&native), before);
+    succeeds(&mut tier0, 7);
+    succeeds(&mut native, 7);
+    assert_eq!(hits(&native), (before.0 + 1, before.1 + 2));
+}
+
+#[test]
+fn a_warm_group_rechecks_policy_and_the_live_record_type_on_every_entry() {
+    use JitPolicy::{AllowNative, Disabled};
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = image();
+    let mut tier0 = machine(&bytes, Disabled);
+    let mut native = machine(&bytes, AllowNative);
+    for field in [3, 4] {
+        succeeds(&mut tier0, field);
+        succeeds(&mut native, field);
+    }
+    assert!(hits(&native).0 > 0);
+    // Same physical layout, same operand and same field bytes. First
+    // change only policy, then only the allocation's actual type.
+    for (policy, kind, commits) in [
+        (Disabled, ROW, false),
+        (AllowNative, ROW, true),
+        (AllowNative, OTHER, false),
+        (AllowNative, ROW, true),
+    ] {
+        let before = hits(&native);
+        native.state.config.jit_policy = policy;
+        let expected = run(&mut tier0, kind, 5);
+        assert_eq!(expected, 3);
+        assert_eq!(run(&mut native, kind, 5), expected);
+        let delta = u64::from(commits);
+        assert_eq!(hits(&native), (before.0 + delta, before.1 + 2 * delta));
+    }
+}
+
+// The third reader returns x + x/(x-1). At 1 it faults after two
+// successful calls. At MAX_SMALL_INT all four readers finish, but the
+// third result requires a box, so the group cannot commit its writes.
+fn four_readers() -> (verum_common::List<u8>, u32) {
+    use super::tests::group;
+
+    let mut ops = verum_common::List::from_iter([I::Nop]);
+    let first_ref = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
+    ops.extend(group(LEAF, Reg(4)));
+    ops.extend(group(LEAF, Reg(5)));
+    ops.extend(group(WRAPPER, Reg(6)));
+    ops.extend(group(LEAF, Reg(7)));
+    ops.push(I::Ret { value: Reg(6) });
+    let third = [
+        I::Call {
+            dst: Reg(1),
+            func_id: LEAF.0,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Dec,
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(3),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(4),
+            a: Reg(1),
+            b: Reg(3),
+        },
+        I::Ret { value: Reg(4) },
+    ];
+    let mut m = module(&ops, Mutability::Immutable, &third, 5);
+    (
+        crate::serialize::serialize_interpreter_cache(&mut m).unwrap(),
+        first_ref,
+    )
+}
+
+// Observe the normal Ref probe before replay can overwrite a stray store.
+// Successful probes on either side rule out an inactive or unlinked site.
+fn check_probe(vm: &mut Interpreter, pc: u32) {
+    use crate::value::MAX_SMALL_INT;
+    let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+    vm.state
+        .call_stack
+        .push_frame(ROOT, width, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(width);
+    vm.state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    let snapshot = |vm: &Interpreter| {
+        let state = &vm.state;
+        let registers = verum_common::List::from_iter((0..u32::from(width)).map(|slot| {
+            (
+                state.registers.get_absolute(slot).to_bits(),
+                state.registers.get_generation_epoch(slot),
+            )
+        }));
+        (
+            registers,
+            state.call_stack.stack_trace(),
+            state.global_instruction_count,
+            state.stats.cbgr_stats.tier0_refs,
+            state.cbgr_deref_source,
+            hits(vm),
+        )
+    };
+    for x in [3, 1, MAX_SMALL_INT, 5] {
+        let input = row(vm, ROW, x);
+        vm.state.set_reg(Reg(0), input);
+        for r in [Reg(4), Reg(5), Reg(6), Reg(7), super::tests::TEMP, ARG] {
+            vm.state.set_reg(r, Value::from_i64(-100 - i64::from(r.0)));
+        }
+        vm.state.call_stack.set_pc(pc);
+        let before = snapshot(vm);
+        let committed = crate::jit::borrowed_run::execute(&mut vm.state, ROOT, pc).unwrap();
+        if x == 1 || x == MAX_SMALL_INT {
+            assert!(!committed);
+            assert_eq!(snapshot(vm), before);
+        } else {
+            assert!(committed);
+            assert_eq!(vm.state.get_reg(Reg(6)).try_as_i64(), Some(x + 1));
+            assert_eq!(vm.state.get_reg(Reg(7)).try_as_i64(), Some(x));
+        }
+    }
+    let frame = vm.state.call_stack.pop_frame().unwrap();
+    vm.state.registers.pop_frame(frame.reg_base);
+}
+
+#[test]
+fn third_reader_fault_and_wide_return_leave_the_entire_probe_uncommitted() {
+    use crate::value::MAX_SMALL_INT;
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pc) = four_readers();
+    let mut tier0 = machine(&bytes, JitPolicy::Disabled);
+    let mut native = machine(&bytes, JitPolicy::AllowNative);
+    for x in [3, 4, 5, MAX_SMALL_INT, 7] {
+        let before = hits(&native);
+        for vm in [&mut tier0, &mut native] {
+            let input = row(vm, ROW, x);
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            let actual = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+            assert_eq!(actual.try_as_i64(), Some(x + 1));
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - refs, 4);
+            assert!(vm.state.call_stack.is_empty());
+        }
+        if x == MAX_SMALL_INT {
+            assert_eq!(hits(&native), before);
+        } else if x == 5 || x == 7 {
+            assert_eq!(hits(&native), (before.0 + 1, before.1 + 4));
+        }
+    }
+    check_probe(&mut native, pc);
+    let before = hits(&native);
+    for vm in [&mut tier0, &mut native] {
+        let input = row(vm, ROW, 1);
+        let refs = vm.state.stats.cbgr_stats.tier0_refs;
+        assert!(matches!(
+            vm.execute_function_with_args(ROOT, &[input]),
+            Err(InterpreterError::DivisionByZero)
+        ));
+        assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - refs, 3);
+        let stack = &vm.state.call_stack;
+        assert_eq!(stack.depth(), 2);
+        assert_eq!(stack.current().unwrap().function, WRAPPER);
+        let caller = stack.parent().unwrap();
+        assert_eq!(caller.function, ROOT);
+        let get = |reg| vm.state.registers.get(caller.reg_base, reg);
+        assert_eq!(get(Reg(0)).to_bits(), input.to_bits());
+        assert_eq!(get(Reg(4)).try_as_i64(), Some(1));
+        assert_eq!(get(Reg(5)).try_as_i64(), Some(1));
+        assert!(get(Reg(6)).is_unit() && get(Reg(7)).is_unit());
+        let loan = get(ARG);
+        assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+        assert_eq!(get(super::tests::TEMP).to_bits(), loan.to_bits());
+        assert_eq!(loan.cbgr_regref_abs(), caller.reg_base);
+        assert_eq!(
+            loan.cbgr_regref_generation(),
+            vm.state.registers.get_generation(caller.reg_base)
+        );
+    }
+    assert_eq!(
+        native.state.call_stack.stack_trace(),
+        tier0.state.call_stack.stack_trace()
+    );
+    assert_eq!(hits(&native), before);
+}

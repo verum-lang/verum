@@ -546,7 +546,7 @@ fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
             execute_native_entry(
                 chain.entry_ptr,
                 3,
-                chain.register_count,
+                chain.frame_reg_count,
                 &[2, 11, 0],
                 &[],
                 fuel,
@@ -607,7 +607,7 @@ fn a_later_bound_failure_preserves_earlier_writes_once() {
         let NativeExit::DeoptToTier0 { vbc_pc, regs, .. } = execute_native_entry(
             chain.entry_ptr,
             3,
-            chain.register_count,
+            chain.frame_reg_count,
             &[1, 0, 0],
             &views,
             99,
@@ -817,10 +817,12 @@ fn emission_failures_cannot_replace_original_entries() {
         .verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
     assert_eq!((singles.len(), chains.len()), (3, 1));
     let mut attempts = 0;
-    let failed = CompiledOsrLoop::install_group(singles.clone(), chains.clone(), |_| {
-        attempts += 1;
-        None
-    });
+    let mut arena = ExecCodeArena::new();
+    let failed =
+        JitCache::install_osr_group_with(&mut arena, singles.clone(), chains.clone(), |_| {
+            attempts += 1;
+            None
+        });
     assert!(failed.is_empty());
     assert_eq!(attempts, 3);
     if !host_supports_native_jit() {
@@ -829,13 +831,14 @@ fn emission_failures_cannot_replace_original_entries() {
     for reject in 0..=3 {
         let mut arena = ExecCodeArena::new();
         let mut attempts = 0;
-        let entries = CompiledOsrLoop::install_group(singles.clone(), chains.clone(), |osr| {
-            attempts += 1;
-            if attempts - 1 == reject {
-                return None;
-            }
-            JitCache::emit_osr_loop(&mut arena, osr, false, &m, &[])
-        });
+        let entries =
+            JitCache::install_osr_group_with(&mut arena, singles.clone(), chains.clone(), |osr| {
+                attempts += 1;
+                if attempts - 1 == reject {
+                    return None;
+                }
+                JitCache::prepare_osr_loop(osr, false, &m, &[])
+            });
         assert_eq!(attempts, if reject == 3 { 4 } else { 3 });
         assert_eq!(entries.len(), if reject == 3 { 3 } else { 2 });
         for (i, osr) in singles.iter().enumerate() {
@@ -1003,11 +1006,59 @@ fn a_wide_native_child_uses_its_own_window_inside_a_compact_chain() {
         };
         let head = &cache.loop_groups[group][0];
         let chain = head.chain.as_deref().unwrap();
-        assert_eq!(chain.register_count, verify::MAX_JIT_REGISTERS);
+        assert_eq!(chain.frame_reg_count, verify::MAX_JIT_REGISTERS);
         assert_eq!(chain.nested_registers, u32::from(verify::MAX_JIT_REGISTERS));
         assert_eq!((head.window_words, chain.window_words), (6, 7));
         assert_eq!(cache.live_frame_exits().returned - before.returned, 1);
         assert_eq!(cache.live_frame_exits().deoptimized, before.deoptimized);
+    }
+}
+
+#[test]
+fn joining_reuses_the_inline_leaf_at_its_original_call_pc() {
+    for (case, phase) in [(Case::MoreViews { call: true }, 0), (Case::LaterCall, 1)] {
+        let m = image(case);
+        let mut pending = None;
+        assert!(verify::verify_resolved_region(
+            &m,
+            ENTRY,
+            &m.typed_facts,
+            true,
+            &mut pending,
+            &mut |_| CalleeResolution::Unavailable,
+        )
+        .is_err());
+        let mut chains = List::new();
+        let mut resolutions = 0;
+        let singles = pending.unwrap().verify(&m, &mut chains, &mut |id| {
+            assert_eq!(id, FunctionId(1));
+            resolutions += 1;
+            let leaf = verify::classify_inline_leaf(&m, id, &m.typed_facts).unwrap();
+            CalleeResolution::InlineLeaf(leaf)
+        });
+        assert_eq!((singles.len(), chains.len(), resolutions), (3, 1, 1));
+        let chain = &mut chains[0];
+        assert_eq!(chain.entry_pc, singles[0].entry_pc);
+        assert_eq!(chain.exit_pcs, singles[2].exit_pcs);
+        let old = singles[phase]
+            .region
+            .instructions
+            .iter()
+            .find(|item| item.inline_leaf.is_some())
+            .unwrap();
+        let region = &mut chain.region;
+        let joined = &region.instructions[region.pc_to_index[&old.pc]];
+        assert_eq!((joined.pc, joined.next_pc), (old.pc, old.next_pc));
+        assert_eq!(joined.instr, old.instr);
+        assert!(!joined.deopt_to_tier0 && joined.native_callee.is_none());
+        assert!(std::ptr::eq(
+            joined.inline_leaf.as_deref().unwrap(),
+            old.inline_leaf.as_deref().unwrap(),
+        ));
+        assert!(verify::expand_inline_leaves(region));
+        assert_eq!((region.frame_reg_count, region.register_count), (8, 10));
+        assert_eq!((region.inlined_max_frames, region.inlined_max_registers), (1, 2));
+        assert_eq!(osr_window_words(chain), Some(10));
     }
 }
 
@@ -1292,11 +1343,14 @@ fn check_wide_call_resume(cache: &JitCache, call_pc: u32) {
             JitArrayView { data: left.as_mut_ptr(), len: 4 },
             JitArrayView { data: right.as_mut_ptr(), len: 3 },
         ];
-        let mut regs = [3, 73, 0, 2, 0, 0, 0, 0];
+        // The first child expands into scratch above the eight guest slots.
+        let mut storage = EMPTY_WINDOW;
+        let regs = register_window(&mut storage, entry.window_words).unwrap();
+        regs[..4].copy_from_slice(&[3, 73, 0, 2]);
         assert!(!entry.has_runtime_ops);
         let exit = run_native_window(
             entry.entry_ptr,
-            &mut regs[..usize::from(entry.window_words)],
+            regs,
             NativeViews::Fixed(&views[..entry.view_params.len()]),
             9,
             &mut 0,

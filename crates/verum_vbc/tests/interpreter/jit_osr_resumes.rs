@@ -354,8 +354,18 @@ fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
     let fault = osr.region.instructions[2].pc;
     let mut arena = ExecCodeArena::new();
     for metered in [false, true] {
-        let entry = JitCache::emit_osr_loop(&mut arena, osr.clone(), metered, &m, &[]).unwrap();
-        assert_eq!((entry.window_words, entry.register_count), (6, MAX_JIT_REGISTERS));
+        let installed = JitCache::install_osr_group(
+            &mut arena,
+            List::from_iter([osr.clone()]),
+            List::new(),
+            metered,
+            &m,
+            &[],
+        );
+        assert_eq!(installed.len(), 1);
+        let entry = &installed[0];
+        assert_eq!(entry.entry_pc, osr.entry_pc);
+        assert_eq!((entry.window_words, entry.frame_reg_count), (6, MAX_JIT_REGISTERS));
         for (divisor, fuel, status, pc, expected) in [
             (0, 2, STATUS_DIVISION_BY_ZERO, fault, 24),
             (2, 0, STATUS_FUEL_EXHAUSTED, osr.entry_pc, 12),
@@ -376,7 +386,7 @@ fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
                 ).unwrap();
                 assert_eq!((exit.status, exit.vbc_pc), (status, pc));
                 let mut state = InterpreterState::new(m.clone());
-                state.registers.push_frame(entry.register_count);
+                state.registers.push_frame(entry.frame_reg_count);
                 let untouched = Reg(MAX_JIT_REGISTERS - 1);
                 state.registers.set(0, untouched, Value::from_i64(-9));
                 entry.resumes.restore(pc, &mut state, 0, buf, &[]).unwrap();
@@ -384,7 +394,7 @@ fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
                 assert_eq!(state.registers.get(0, untouched).try_as_i64(), Some(-9));
                 (exit.remaining_fuel, retired, buf[1], buf[3])
             };
-            assert_eq!(run(entry.window_words), run(entry.register_count));
+            assert_eq!(run(entry.window_words), run(osr.region.register_count));
         }
     }
 }

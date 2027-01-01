@@ -33,7 +33,7 @@ pub(crate) fn resolve_live_list_view(
     receiver: Value,
     writable: bool,
 ) -> Option<(*mut u64, u64)> {
-    resolve_live_indexed_view(state, receiver, ViewStorage::List, writable)
+    resolve_live_indexed_view::<false>(state, receiver, ViewStorage::List, writable)
 }
 
 #[inline]
@@ -44,7 +44,9 @@ fn exposed(state: &InterpreterState, address: usize) -> bool {
 /// Select the storage layout from one live owner lookup. In particular a
 /// direct array does not pass through a failing List descriptor decode.
 /// The loan and both physical allocations are checked anew on every entry.
-pub(super) fn resolve_live_indexed_view(
+/// A group keeps the same field through several calls. Select the stricter
+/// loan rule at compile time without changing the storage representation.
+pub(super) fn resolve_live_indexed_view<const GROUP: bool>(
     state: &InterpreterState,
     receiver: Value,
     shape: ViewStorage,
@@ -56,7 +58,15 @@ pub(super) fn resolve_live_indexed_view(
     {
         return None;
     }
+    if GROUP && !receiver.is_regular_ptr() {
+        return None;
+    }
     let place = super::cbgr_helpers::resolve_receiver_place(state, receiver).ok()?;
+    if GROUP
+        && (place.reference.bits() != receiver.bits() || place.value.bits() != receiver.bits())
+    {
+        return None;
+    }
     if !place.capabilities.has(Capabilities::READ) || !place.value.is_regular_ptr() {
         return None;
     }
@@ -91,7 +101,7 @@ pub(super) fn resolve_live_indexed_view(
     };
     if header.type_id == crate::TypeId::ARRAY {
         // A fixed array embedded in a record must be the field's own
-        // direct object. An indirect List may still use its descriptor.
+        // direct object. Only an individual call can follow an indirect List.
         if matches!(shape, ViewStorage::List)
             || (matches!(shape, ViewStorage::ArrayField { .. })
                 && receiver.bits() != place.value.bits())

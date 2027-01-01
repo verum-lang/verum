@@ -88,7 +88,7 @@ impl JitCache {
         &self.osr_samples
     }
 
-    /// Remove OSR from the legacy combined totals. A saturated or inconsistent
+    /// Exclude OSR and shared-reader groups from the combined totals. A saturated or inconsistent
     /// total does not support exact attribution.
     pub fn whole_function_exits(&self) -> Maybe<LiveFrameExits> {
         let total = self.live_frame_exits();
@@ -97,7 +97,7 @@ impl JitCache {
         }
         let osr = self.osr_samples.totals();
         Some(LiveFrameExits {
-            returned: total.returned.checked_sub(osr.clean)?,
+            returned: total.returned.checked_sub(osr.clean)?.checked_sub(self.borrowed_sequence_exits())?,
             deoptimized: total
                 .deoptimized
                 .checked_sub(osr.deoptimized)?

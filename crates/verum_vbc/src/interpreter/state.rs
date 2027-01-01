@@ -4355,7 +4355,7 @@ impl InterpreterState {
     /// An admitted image may be reused with narrower permission. Enabling
     /// an unadmitted image cannot manufacture a verified function prefix.
     #[inline]
-    pub(in crate::interpreter) fn active_baseline_jit(&self) -> Option<&crate::jit::JitCache> {
+    pub(crate) fn active_baseline_jit(&self) -> Option<&crate::jit::JitCache> {
         let cache = self.baseline_jit.as_deref()?;
         // Capturing CBGR requires every call to pass through dispatch,
         // including callees eligible for a direct, frame-free return.

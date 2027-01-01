@@ -102,10 +102,14 @@ pub(in super::super) fn handle_ref_create(
     // Always create a CBGR register reference.
     // This ensures consistent behavior with RefMut and enables proper
     // dereference semantics for all value types including structs.
-    let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
-    let generation = state.registers.get_generation(abs_index);
-    state.set_reg(dst, encode_cbgr_ref(abs_index, generation));
+    state.set_reg(dst, register_loan(state, src));
     Ok(DispatchResult::Continue)
+}
+
+#[inline]
+pub(super) fn register_loan(state: &InterpreterState, src: Reg) -> Value {
+    let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
+    encode_cbgr_ref(abs_index, state.registers.get_generation(abs_index))
 }
 
 /// RefMut (0x71) - Create mutable reference (Tier 0 - full validation).

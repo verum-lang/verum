@@ -39,6 +39,40 @@ records the verified function range before dispatch adds wrappers.
   at a verified loop header. OSR restores the written registers and
   resumes Tier 0 at the exit PC. If a site fails verification or code
   publication, the VM can still execute the original VBC.
+* An unmetered `Ref` can enter a [group of read-only calls](../../crates/verum_vbc/src/jit/borrowed_run.rs).
+  The [image-local plan](../../crates/verum_vbc/src/jit/borrowed_calls.rs)
+  follows register flow through moves and positional calls. It requires
+  two to sixteen independent scalar results from the same immutable
+  record, verified children and observed direct targets. The VM checks
+  the current loan, live storage, native cells and nested frame limits
+  on each entry. Readers share checked views and fuel. The native caller
+  keeps all results private until the last reader succeeds. On a guard
+  failure, side exit or integer that needs boxing, dispatch runs the
+  original, already charged `Ref`. No guest write has been published.
+  With a sealed local list in the caller, the group must prove its
+  receiver and every destination disjoint from every protected slot.
+  No suspended loan or pending publication may be crossed. A list
+  field that needs a second register lookup also forces normal dispatch.
+
+The dispatch loop uses one byte-indexed table to select candidate
+scalar runs, OSR headers and reader groups. A `Len` can try both OSR
+and a scalar indexed run. Only a completed structural scan can rule
+out all reader groups in a function. This negative result is local to
+the pinned module and archive links. A cold child or a failed loan
+check leaves other sites eligible.
+
+For a successful group, `live_frame_exits().returned` increases by one.
+`borrowed_sequence_exits()` counts these returns and
+`borrowed_sequence_calls()` counts the guest calls they completed.
+With `dispatch_samples`, subtract clean OSR exits and successful groups
+from the total to get whole-function returns. With `heap_census` also
+enabled, `jit_direct_return` and `jit_shared_readers` in the heap census
+identify the caller and opcode PC. The latter uses the first `Ref` PC.
+`jit_frame_return` records the parent and its continuation PC for a
+physical child frame. Decode the original call to relate these two PC
+conventions. A root return is tagged `jit_root_return` at entry PC zero.
+Check for lost samples and unassigned exits before attributing totals.
+Use a separate build without either diagnostic feature for timings.
 
 The [VBC crate defaults](../../crates/verum_vbc/Cargo.toml) include
 `mlir-jit` and omit `portable_loops`. The [default CLI](../../crates/verum_cli/Cargo.toml)

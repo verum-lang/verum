@@ -643,7 +643,27 @@ impl Heap {
         l.variant_losses = l.variant_losses.saturating_add(1);
     }
 
-    pub(in crate::interpreter) fn census_iteration_probe(
+    /// Completed direct native calls share the bounded scheduling ledger.
+    /// The dispatch origin records the opcode PC before its operands are read.
+    #[cfg(feature = "dispatch_samples")]
+    pub(crate) fn census_direct_exit(
+        &mut self,
+        caller: Maybe<FunctionId>,
+        resume_pc: u32,
+        target: FunctionId,
+        reason: &'static str,
+    ) {
+        let Some(origin) = self
+            .census_origin
+            .filter(|site| Some(site.function_id) == caller && site.pc < resume_pc)
+        else {
+            self.census.iteration_losses = self.census.iteration_losses.saturating_add(1);
+            return;
+        };
+        self.census_iteration_probe(origin.function_id, origin.pc, target, reason);
+    }
+
+    pub(crate) fn census_iteration_probe(
         &mut self,
         caller: FunctionId,
         header: u32,

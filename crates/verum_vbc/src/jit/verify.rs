@@ -110,7 +110,8 @@ pub struct VerifiedNativeCall {
     /// Optional zero-frame register-only fast leaf entry (`(x0..x3) -> x0`)
     /// for verified pure, deopt-free, loop-free, call-free integer/bool leaves.
     pub fast_entry_ptr: Option<usize>,
-    /// Callee VBC register count (`<= MAX_JIT_REGISTERS`).
+    /// Native register window. External nominations must match the VBC frame
+    /// exactly. A pinned image entry may have verified inline temporaries.
     pub callee_reg_count: u16,
     /// Verified scalar return slot kind of the callee.
     pub callee_return_kind: ScalarSlotKind,
@@ -158,12 +159,27 @@ pub const MAX_INLINE_LEAF_INSTRS: usize = 32;
 pub const MAX_INLINE_LEAF_REGS: u16 = 32;
 
 /// One pre-verified instruction inside an [`InlineLeafBody`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct InlineLeafInstr {
     pub instr: Instruction,
     pub const_bits: Option<i64>,
     /// Strictly forward internal branch target index (`> idx`), if any.
     pub target_idx: Option<usize>,
+}
+
+impl PartialEq for InlineLeafInstr {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare the encoded constant, including signed zero and NaN payloads.
+        self.const_bits == other.const_bits
+            && self.target_idx == other.target_idx
+            && match (&self.instr, &other.instr) {
+                (
+                    Instruction::LoadF { dst: a, value: x },
+                    Instruction::LoadF { dst: b, value: y },
+                ) => a == b && x.to_bits() == y.to_bits(),
+                (a, b) => a == b,
+            }
+    }
 }
 
 /// Verified pure, total, acyclic, call-free scalar leaf eligible for direct
@@ -1291,6 +1307,11 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
             return false;
         }
     }
+    // Non-call instructions following the final leaf count toward the same
+    // bound. Check before allocating the expanded verifier rows.
+    if new_len > MAX_JIT_INSTRUCTIONS {
+        return false;
+    }
     old_to_new_start.push(new_len);
 
     let new_reg_count = match frame_regs.checked_add(scratch_kinds.len() as u16) {
@@ -1575,15 +1596,23 @@ fn branch_target(instr: &Instruction, next_pc: u32) -> Option<i64> {
     Some(i64::from(next_pc) + i64::from(offset))
 }
 
-// Check external frame metadata before indexing its view array or lowering
-// stack-relative accesses. Cached native targets carry verified sizes.
-fn native_frame_fits(module: &VbcModule, callee: FunctionId, nc: &VerifiedNativeCall) -> bool {
+// Only the image resolver can provide an expanded native window. The cache
+// checks the exact width against its pinned child in segment_bounds before
+// emission. Parameter registers always belong to the original guest frame.
+fn native_frame_fits(
+    module: &VbcModule,
+    callee: FunctionId,
+    nc: &VerifiedNativeCall,
+    route: LoopRoute,
+) -> bool {
     let Some(desc) = module.get_function(callee) else {
         return false;
     };
-    (1..=MAX_JIT_REGISTERS).contains(&nc.callee_reg_count)
-        && nc.callee_reg_count >= desc.register_count
-        && desc.params.len() <= usize::from(nc.callee_reg_count)
+    desc.register_count != 0
+        && desc.params.len() <= usize::from(desc.register_count)
+        && nc.callee_reg_count <= MAX_JIT_REGISTERS
+        && (nc.callee_reg_count == desc.register_count
+            || (route == LoopRoute::Image && nc.callee_reg_count > desc.register_count))
         && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS
         && (nc.fast_entry_ptr.is_none() || (desc.params.len() <= 4 && nc.callee_view_count == 0))
         && permits_native_body(module, desc)
@@ -1603,21 +1632,47 @@ pub fn verify_scalar_region_with_callees(
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
     // An external resolver nominates a target. It must not replace the
     // module's getter with a different value, kind or implementation.
-    verify_resolved_region(module, func_id, facts, allow_entry_cold_deopt, &mut None, &mut |callee| {
-        let candidate = resolve_callee(callee);
-        match candidate {
-            CalleeResolution::ConstGetter { bits, kind }
-                if classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
-            {
-                CalleeResolution::Unavailable
+    let mut region = verify_resolved_region(
+        module,
+        func_id,
+        facts,
+        allow_entry_cold_deopt,
+        &mut None,
+        &mut |callee| {
+            let candidate = resolve_callee(callee);
+            match candidate {
+                CalleeResolution::ConstGetter { bits, kind }
+                    if classify_const_getter(module, callee, facts) != Some((kind, bits)) =>
+                {
+                    CalleeResolution::Unavailable
+                }
+                CalleeResolution::Native(ref nc)
+                    if !native_frame_fits(module, callee, nc, LoopRoute::External) =>
+                {
+                    CalleeResolution::Unavailable
+                }
+                CalleeResolution::InlineLeaf(ref leaf)
+                    if classify_inline_leaf(module, callee, facts).as_deref() != Some(&**leaf) =>
+                {
+                    CalleeResolution::Unavailable
+                }
+                _ => candidate,
             }
-            CalleeResolution::Native(ref nc) if !native_frame_fits(module, callee, nc) =>
-            {
-                CalleeResolution::Unavailable
-            }
-            _ => candidate,
-        }
-    })
+        },
+    )?;
+    // External users may pass the verified graph straight to either emitter.
+    // A nominated inline body has no out-of-line native address.
+    if !expand_inline_leaves(&mut region) {
+        return Err(JitRejectReason::UnsupportedInstruction {
+            pc: region
+                .instructions
+                .iter()
+                .find(|i| i.inline_leaf.is_some())
+                .map_or(0, |i| i.pc),
+            detail: "inlined body exceeds the baseline region or register limit".into(),
+        });
+    }
+    Ok(region)
 }
 
 // Carried only in the corresponding slot of a cache pinned to one immutable
@@ -3738,10 +3793,16 @@ pub fn verify_osr_loop_regions_with_callees(
     facts: &TypedExecutionFacts,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> List<VerifiedOsrLoop> {
-    verify_loop_regions(
-        module, func_id, facts, resolve_callee, LoopRoute::External,
+    let mut loops = verify_loop_regions(
+        module,
+        func_id,
+        facts,
+        resolve_callee,
+        LoopRoute::External,
         None,
-    )
+    );
+    loops.retain_mut(|osr| expand_inline_leaves(&mut osr.region));
+    loops
 }
 
 /// The portable executor can stop before an interior return. Do not pass
@@ -3821,6 +3882,10 @@ fn osr_chain_spans(
                     !i.deopt_to_tier0
                         && independent(&i.instr)
                         && (!matches!(i.instr, I::Call { .. })
+                            // A verified inline leaf has scalar parameters, no
+                            // backedge and no nested call. The combined graph
+                            // takes it from this exact original site below.
+                            || i.inline_leaf.is_some()
                             || i.native_callee.as_deref().is_some_and(|nc| {
                                 nc.callee_view_count == 0 && !nc.callee_has_backedge
                             }))
@@ -3918,8 +3983,15 @@ fn verify_loop_regions(
             {
                 CalleeResolution::Unavailable
             }
+            CalleeResolution::InlineLeaf(ref leaf)
+                if route != LoopRoute::Image
+                    && classify_inline_leaf(module, callee, facts).as_deref()
+                        != Some(&**leaf) =>
+            {
+                CalleeResolution::Unavailable
+            }
             CalleeResolution::Native(ref nc)
-                if !native_frame_fits(module, callee, nc)
+                if !native_frame_fits(module, callee, nc, route)
                     || nc.callee_view_params[..usize::from(nc.callee_view_count)]
                         .iter()
                         .flatten()

@@ -819,6 +819,16 @@ fn osr_window_words(osr: &VerifiedOsrLoop) -> Option<u16> {
     (words <= frame).then_some(words as u16)
 }
 
+/// A verified loop with machine code but no published entry point. Keep
+/// the code paired with its resume map throughout batch installation.
+struct PreparedOsrLoop {
+    osr: VerifiedOsrLoop,
+    window_words: u16,
+    bounds: SegmentBounds,
+    emitted: EmittedCode,
+    resumes: OsrResumes,
+}
+
 /// Compact runtime metadata for one verified mid-function OSR loop region
 /// stored inside [`JitCache`].
 pub struct CompiledOsrLoop {
@@ -1155,7 +1165,7 @@ impl JitCache {
         metered: bool,
         module: &VbcModule,
         slots: &[JitSlot],
-    ) -> Option<(VerifiedOsrLoop, u16, SegmentBounds, EmittedCode, OsrResumes)> {
+    ) -> Option<PreparedOsrLoop> {
         if !verify::expand_inline_leaves(&mut osr.region) {
             return None;
         }
@@ -1163,16 +1173,23 @@ impl JitCache {
         let bounds = segment_bounds(&osr.region, module, slots)?;
         let emitted = emit_host_region(&osr.region, metered).ok()?;
         let resumes = OsrResumes::compile(&mut osr, &emitted.deopt_pcs)?;
-        Some((osr, window_words, bounds, emitted, resumes))
+        Some(PreparedOsrLoop {
+            osr,
+            window_words,
+            bounds,
+            emitted,
+            resumes,
+        })
     }
 
-    fn finalize_osr_loop(
-        osr: VerifiedOsrLoop,
-        window_words: u16,
-        bounds: SegmentBounds,
-        ptr: std::ptr::NonNull<u8>,
-        resumes: OsrResumes,
-    ) -> CompiledOsrLoop {
+    fn finalize_osr_loop(prepared: PreparedOsrLoop, ptr: std::ptr::NonNull<u8>) -> CompiledOsrLoop {
+        let PreparedOsrLoop {
+            osr,
+            window_words,
+            bounds,
+            resumes,
+            ..
+        } = prepared;
         CompiledOsrLoop {
             chain: None,
             entry_pc: osr.entry_pc,
@@ -1199,60 +1216,62 @@ impl JitCache {
         module: &VbcModule,
         slots: &[JitSlot],
     ) -> List<CompiledOsrLoop> {
+        Self::install_osr_group_with(arena, singles, chains, |osr| {
+            Self::prepare_osr_loop(osr, metered, module, slots)
+        })
+    }
+
+    fn install_osr_group_with(
+        arena: &mut ExecCodeArena,
+        singles: List<VerifiedOsrLoop>,
+        chains: List<VerifiedOsrLoop>,
+        mut prepare: impl FnMut(VerifiedOsrLoop) -> Option<PreparedOsrLoop>,
+    ) -> List<CompiledOsrLoop> {
         let count = singles.len();
-        let mut prepared = List::with_capacity(count);
-        for osr in singles {
-            if let Some(p) = Self::prepare_osr_loop(osr, metered, module, slots) {
-                prepared.push(p);
+        let prepared: List<_> = singles.into_iter().filter_map(&mut prepare).collect();
+        let chunks: List<_> = prepared.iter().map(|p| p.emitted.code.as_slice()).collect();
+        let Ok(ptrs) = arena.allocate_batch(chunks.as_slice()) else {
+            return List::new();
+        };
+        let mut installed: List<_> = prepared
+            .into_iter()
+            .zip(ptrs)
+            .map(|(p, ptr)| Self::finalize_osr_loop(p, ptr))
+            .collect();
+
+        // A chain may replace its head only if all individual loops are
+        // available. Failure in the second batch keeps those entries intact.
+        if installed.len() != count || chains.is_empty() {
+            return installed;
+        }
+        let mut targets = List::new();
+        for long in chains {
+            let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc) else {
+                continue;
+            };
+            let Some(&end) = long.exit_pcs.last() else {
+                continue;
+            };
+            let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
+            let Some(skipped) = next.checked_sub(head + 1) else {
+                continue;
+            };
+            let Ok(joined) = u16::try_from(skipped) else {
+                continue;
+            };
+            if let Some(p) = prepare(long) {
+                targets.push((head, joined, p));
             }
         }
-        let mut installed = List::with_capacity(prepared.len());
-        if !prepared.is_empty() {
-            let chunks: Vec<&[u8]> = prepared.iter().map(|p| p.3.code.as_slice()).collect();
-            if let Ok(ptrs) = arena.allocate_batch(&chunks) {
-                for ((osr, window_words, bounds, _, resumes), ptr) in
-                    prepared.into_iter().zip(ptrs.into_iter())
-                {
-                    installed.push(Self::finalize_osr_loop(
-                        osr,
-                        window_words,
-                        bounds,
-                        ptr,
-                        resumes,
-                    ));
-                }
-            }
-        }
-        if installed.len() == count && !chains.is_empty() {
-            let mut chain_targets: List<(usize, u16, VerifiedOsrLoop, u16, SegmentBounds, EmittedCode, OsrResumes)> =
-                List::new();
-            for long in chains {
-                let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc)
-                else {
-                    continue;
-                };
-                let Some(&end) = long.exit_pcs.last() else { continue };
-                let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
-                let Some(skipped) = next.checked_sub(head + 1) else { continue };
-                let Ok(joined) = u16::try_from(skipped) else { continue };
-                if let Some((osr, window_words, bounds, emitted, resumes)) =
-                    Self::prepare_osr_loop(long, metered, module, slots)
-                {
-                    chain_targets.push((head, joined, osr, window_words, bounds, emitted, resumes));
-                }
-            }
-            if !chain_targets.is_empty() {
-                let chunks: Vec<&[u8]> = chain_targets.iter().map(|c| c.5.code.as_slice()).collect();
-                if let Ok(ptrs) = arena.allocate_batch(&chunks) {
-                    for ((head, joined, osr, window_words, bounds, _, resumes), ptr) in
-                        chain_targets.into_iter().zip(ptrs.into_iter())
-                    {
-                        let mut chain =
-                            Self::finalize_osr_loop(osr, window_words, bounds, ptr, resumes);
-                        chain.joined_exits = joined;
-                        installed[head].chain = Some(Box::new(chain));
-                    }
-                }
+        let chunks: List<_> = targets
+            .iter()
+            .map(|(_, _, p)| p.emitted.code.as_slice())
+            .collect();
+        if let Ok(ptrs) = arena.allocate_batch(chunks.as_slice()) {
+            for ((head, joined, p), ptr) in targets.into_iter().zip(ptrs) {
+                let mut chain = Self::finalize_osr_loop(p, ptr);
+                chain.joined_exits = joined;
+                installed[head].chain = Some(Box::new(chain));
             }
         }
         installed

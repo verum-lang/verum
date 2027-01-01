@@ -467,6 +467,99 @@ impl Detach {
     }
 }
 
+impl Locals {
+    /// Only for a linked group of identical shared register loans and
+    /// selected positional, read-only bodies. Check the live entry before
+    /// invocation, before any begin_direct. Never resume a suspended grant,
+    /// confirm a missing frame, or create permission to release storage.
+    pub(in crate::interpreter) fn permits_reader_group(
+        state: &InterpreterState,
+        caller: FunctionId,
+        receiver: Reg,
+        writes: &[(Reg, u8)],
+        reference: Value,
+    ) -> bool {
+        let locals = &state.transient.local_lists;
+        let Some(frame) = state.call_stack.current() else {
+            return false;
+        };
+        if state.call_stack.depth() != 1
+            || frame.function != caller
+            || frame.reg_base != 0
+            || !frame.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || usize::from(frame.reg_count) != state.registers.top()
+            || receiver.0 >= frame.reg_count
+            || !eligible(state, caller)
+            || locals.text_origin() != Some(caller)
+            || locals.append.depth != 0
+            || locals.check_append_frame(1)
+            || locals.text.departing(1)
+            || locals.views.departing(1)
+            || locals.departing(2)
+            || locals.has_value_handoff()
+            || state.cbgr_deref_source.is_some_and(|(src, _)| src == receiver.0)
+            || !reference.is_cbgr_regref()
+            || reference.cbgr_regref_is_mut()
+            || reference.cbgr_regref_abs() != u32::from(receiver.0)
+            || !super::current_operand(state, reference)
+        {
+            return false;
+        }
+        let value = state.get_reg(receiver);
+        if !value.is_regular_ptr() || value.is_nil() {
+            return false;
+        }
+        let address = value.as_ptr::<u8>().addr();
+        locals.detach.permits_group_slots(caller, receiver, writes, frame.reg_count, |g| {
+            let owner = state.get_reg(g.output);
+            address != g.owner.address
+                && address != g.buffer.address
+                && owner.is_regular_ptr()
+                && owner.as_ptr::<u8>().addr() == g.owner.address
+                && slot_generation(state, 0, g.output) == Some(g.generation)
+        })
+    }
+}
+
+impl Detach {
+    // The linker records every destination, including overwritten temporaries.
+    // All arguments are earlier writes in that same group. Only the receiver
+    // is a live input. Every outstanding entry must allow the entire group.
+    fn permits_group_slots(
+        &self,
+        caller: FunctionId,
+        receiver: Reg,
+        writes: &[(Reg, u8)],
+        width: u16,
+        current: impl Fn(&Grant) -> bool,
+    ) -> bool {
+        self.grant.is_none()
+            && !self.entries.is_empty()
+            && !writes.is_empty()
+            && writes.iter().all(|&(r, _)| r.0 < width && r != receiver)
+            && self.entries.iter().all(|g| {
+                g.depth == 1
+                    && g.base == 0
+                    && g.caller == caller
+                    && g.phase == Phase::Caller
+                    && g.pending == Pending::None
+                    && g.publication.is_none()
+                    && g.loan.is_none()
+                    && g.exports.is_none()
+                    && g.split_drop.is_none()
+                    && g.slots.requires_entry
+                    && g.slots.constructor.is_none()
+                    && g.slots.witnessed_unary.is_none()
+                    && g.output.0 < width
+                    && g.slots.contains(g.output)
+                    && !g.slots.contains(receiver)
+                    && writes.iter().all(|&(r, _)| !g.slots.contains(r))
+                    && current(g)
+            })
+    }
+}
+
 impl Grant {
     fn intact(&self, state: &InterpreterState) -> Maybe<Object> {
         let data = self.pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);

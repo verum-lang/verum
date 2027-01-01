@@ -708,6 +708,10 @@ fn matches_integer_literal(value: Value, constant: &Constant) -> bool {
 #[path = "../../../tests/interpreter/integer_literals.rs"]
 mod integer_literals;
 
+#[cfg(test)]
+#[path = "../../../tests/interpreter/region_check.rs"]
+mod region_check;
+
 /// Load a constant from the constant pool and produce a Value.
 pub(crate) fn load_constant(
     state: &mut InterpreterState,
@@ -1556,26 +1560,41 @@ fn handle_dispatch_error(
     })
 }
 
-// Index the byte directly so that adding a family of eligible opcodes
-// doesn't add a sequence of comparisons to every ordinary dispatch.
-static SCALAR_START: [bool; 256] = {
+// A single lookup selects the candidate executors. Eligibility is not
+// permission to enter one: each route still checks live VM state.
+const START_SCALAR: u8 = 1;
+const START_OSR: u8 = 2;
+const START_READERS: u8 = 4;
+static REGION_START: [u8; 256] = {
     use crate::instruction::Opcode;
-    let mut eligible = [false; 256];
-    eligible[Opcode::Len as usize] = true;
-    eligible[Opcode::Mov as usize] = true;
-    eligible[Opcode::Jmp as usize] = true;
-    eligible[Opcode::GetF as usize] = true;
-    eligible[Opcode::LoadI as usize] = true;
-    eligible[Opcode::MulI as usize] = true;
-    eligible[Opcode::AddI as usize] = true;
-    eligible[Opcode::SubI as usize] = true;
-    eligible[Opcode::Extended as usize] = true;
-    eligible[Opcode::AddF as usize] = true;
-    eligible[Opcode::SubF as usize] = true;
-    eligible[Opcode::MulF as usize] = true;
-    eligible[Opcode::DivF as usize] = true;
-    eligible[Opcode::NegF as usize] = true;
-    eligible[Opcode::AbsF as usize] = true;
+    let mut eligible = [0; 256];
+    eligible[Opcode::Len as usize] = START_SCALAR;
+    eligible[Opcode::Mov as usize] = START_SCALAR;
+    eligible[Opcode::Jmp as usize] = START_SCALAR;
+    eligible[Opcode::GetF as usize] = START_SCALAR;
+    eligible[Opcode::LoadI as usize] = START_SCALAR;
+    eligible[Opcode::MulI as usize] = START_SCALAR;
+    eligible[Opcode::AddI as usize] = START_SCALAR;
+    eligible[Opcode::SubI as usize] = START_SCALAR;
+    eligible[Opcode::Extended as usize] = START_SCALAR;
+    eligible[Opcode::AddF as usize] = START_SCALAR;
+    eligible[Opcode::SubF as usize] = START_SCALAR;
+    eligible[Opcode::MulF as usize] = START_SCALAR;
+    eligible[Opcode::DivF as usize] = START_SCALAR;
+    eligible[Opcode::NegF as usize] = START_SCALAR;
+    eligible[Opcode::AbsF as usize] = START_SCALAR;
+    eligible[Opcode::Ref as usize] = START_READERS;
+    eligible[Opcode::Len as usize] |= START_OSR;
+    let mut i = Opcode::EqI as usize;
+    while i <= Opcode::GeF as usize {
+        eligible[i] |= START_OSR;
+        i += 1;
+    }
+    i = Opcode::JmpEq as usize;
+    while i <= Opcode::JmpGe as usize {
+        eligible[i] |= START_OSR;
+        i += 1;
+    }
     eligible
 };
 
@@ -1714,6 +1733,14 @@ fn dispatch_until_return_inner(
         && state.scalar_recording.is_none()
         && state.hessian_input.is_none();
 
+    let region_mask = if baseline_jit {
+        START_SCALAR | START_OSR | START_READERS
+    } else if scalar_runs {
+        START_SCALAR
+    } else {
+        0
+    };
+
     // Outer loop pins the active `Arc<VbcModule>` so the inner hot loop borrows
     // `&module.bytecode` directly without per-instruction `Arc` derefs or
     // `FunctionDescriptor` lookups. Any cross-module swap (`Arc::as_ptr` change)
@@ -1726,6 +1753,10 @@ fn dispatch_until_return_inner(
         let module_bytecode: &[u8] = &pinned_module.bytecode;
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
+        // A negative structural result survives child calls, but never
+        // a change of image or archive links. Keep it local to dispatch.
+        let mut no_reader_groups = None;
+        let mut active_regions = region_mask;
 
         'step: loop {
             if let Some(stop) = charge_step(state, max_instructions, timeout_deadline) {
@@ -1855,6 +1886,11 @@ fn dispatch_until_return_inner(
                         );
                         slice
                     };
+                    active_regions = if no_reader_groups == Some(func_id) {
+                        region_mask & !START_READERS
+                    } else {
+                        region_mask
+                    };
                     cached_func_id = Some(func_id);
                     cached_bc = slice;
                 }
@@ -1896,12 +1932,11 @@ fn dispatch_until_return_inner(
                 // Do not batch past an observable return to an outer dispatcher
                 // or a pending yield. A fallible node reports its own wire site.
                 let opcode_byte = cached_bc[pc];
-                let comparison = (opcode_byte >= crate::instruction::Opcode::EqI as u8
-                    && opcode_byte <= crate::instruction::Opcode::GeF as u8)
-                    || (opcode_byte >= crate::instruction::Opcode::JmpEq as u8
-                        && opcode_byte <= crate::instruction::Opcode::JmpGe as u8);
+                let candidates = REGION_START[opcode_byte as usize];
+                let regions = candidates & active_regions;
                 #[cfg(feature = "portable_loops")]
-                if comparison
+                if candidates & START_OSR != 0
+                    && opcode_byte != crate::instruction::Opcode::Len as u8
                     && scalar_runs
                     && state.transient.portable.may_enter(func_id, pc as u32)
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
@@ -1911,8 +1946,22 @@ fn dispatch_until_return_inner(
                     sample.complete(state, "portable_loop", "continue");
                     continue 'step;
                 }
-                if baseline_jit
-                    && (comparison || opcode_byte == crate::instruction::Opcode::Len as u8)
+                if regions & START_READERS != 0
+                    && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                {
+                    if crate::jit::borrowed_run::execute(state, func_id, pc as u32)? {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "native_readers", "continue");
+                        continue 'step;
+                    }
+                    if state.baseline_jit().is_some_and(|cache| {
+                        cache.excludes_reader_groups(&pinned_module, func_id)
+                    }) {
+                        active_regions &= !START_READERS;
+                        no_reader_groups = Some(func_id);
+                    }
+                }
+                if regions & START_OSR != 0
                     && !state.task_may_suspend
                     && state.call_stack.current_generic_witnesses().is_none()
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
@@ -1935,8 +1984,7 @@ fn dispatch_until_return_inner(
                         | crate::jit::LiveJitStep::ReturnedValue(_) => {}
                     }
                 }
-                if scalar_runs
-                    && SCALAR_START[opcode_byte as usize]
+                if regions & START_SCALAR != 0
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
                     && !(state.task_may_suspend && state.turn_yielded)
                 {

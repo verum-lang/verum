@@ -125,7 +125,7 @@ fn direct_and_packed_array_fallback_preserves_the_entire_loan() {
             vm.state.set_reg(Reg(3), inner);
             for loan in [inner, outer] {
                 assert_eq!(
-                    resolve(&vm.state, loan, shape, true).is_some(),
+                    resolve::<false>(&vm.state, loan, shape, true).is_some(),
                     kind == TypeId::ARRAY && mutable,
                 );
                 let result = update_value(&mut vm, loan, Value::from_i64(0), next);
@@ -139,7 +139,7 @@ fn direct_and_packed_array_fallback_preserves_the_entire_loan() {
             }
         }
         vm.state.registers.bump_generation(4);
-        assert!(resolve(&vm.state, outer, shape, true).is_none());
+        assert!(resolve::<false>(&vm.state, outer, shape, true).is_none());
         assert!(matches!(
             update_value(&mut vm, outer, Value::from_i64(0), zero),
             Err(InterpreterError::CbgrPanic { failure, .. })
@@ -156,13 +156,13 @@ fn fallback_checks_current_owner_rights_before_touching_the_element() {
     for missing in [Capabilities::READ, Capabilities::WRITE] {
         let mut vm = writer();
         let owner = slots(&mut vm, TypeId::ARRAY, &[Value::from_i64(73)]);
-        assert!(resolve(&vm.state, owner, shape, true).is_some());
+        assert!(resolve::<false>(&vm.state, owner, shape, true).is_some());
         let header = owner.as_ptr::<crate::interpreter::ObjectHeader>();
         // SAFETY: the live fixture has no outstanding view.
         unsafe { (*header).attenuate_capabilities(!missing) };
-        assert!(resolve(&vm.state, owner, shape, true).is_none());
+        assert!(resolve::<false>(&vm.state, owner, shape, true).is_none());
         assert_eq!(
-            resolve(&vm.state, owner, shape, false).is_some(),
+            resolve::<false>(&vm.state, owner, shape, false).is_some(),
             missing != Capabilities::READ
         );
         denied(update(&mut vm, owner, Value::from_i64(0)), missing);
@@ -356,31 +356,33 @@ fn native_indexed_view_selects_the_current_storage_each_time() {
         vm.state.set_reg(Reg(4), receiver);
         let target = Some((data.cast::<u64>(), 1));
         for shape in [fixed, dynamic] {
-            assert_eq!(resolve(&vm.state, arg, shape, true), target);
-            assert_eq!(resolve(&vm.state, arg, shape, false), target);
+            assert_eq!(resolve::<false>(&vm.state, arg, shape, true), target);
+            assert_eq!(resolve::<false>(&vm.state, arg, shape, false), target);
         }
-        assert_eq!(resolve(&vm.state, receiver, field, false), target);
+        assert_eq!(resolve::<false>(&vm.state, receiver, field, false), target);
+        assert_eq!(resolve::<true>(&vm.state, receiver, field, false), target);
+        assert!(resolve::<true>(&vm.state, arg, fixed, false).is_none());
         assert_eq!(
             resolve_live_list_view(&vm.state, arg, false).is_some(),
             receiver.bits() == repeated.bits()
         );
         for n in [0, 2, u64::MAX] {
             let mismatch = Shape::Array { length: Some(n) };
-            assert!(resolve(&vm.state, arg, mismatch, false).is_none());
+            assert!(resolve::<false>(&vm.state, arg, mismatch, false).is_none());
         }
     }
     // A field typed as a fixed array cannot introduce a new array loan.
-    assert!(resolve(&vm.state, arg, field, false).is_none());
+    assert!(resolve::<false>(&vm.state, arg, field, false).is_none());
     let shared = Value::cbgr_regref(4, vm.state.registers.get_generation(4), false);
     for shape in [fixed, dynamic] {
-        assert!(resolve(&vm.state, shared, shape, false).is_some());
-        assert!(resolve(&vm.state, shared, shape, true).is_none());
+        assert!(resolve::<false>(&vm.state, shared, shape, false).is_some());
+        assert!(resolve::<false>(&vm.state, shared, shape, true).is_none());
     }
     vm.state.registers.bump_generation(4);
     vm.state.set_reg(Reg(4), direct);
     for shape in [fixed, dynamic] {
-        assert!(resolve(&vm.state, arg, shape, false).is_none());
-        assert!(resolve(&vm.state, arg, shape, true).is_none());
+        assert!(resolve::<false>(&vm.state, arg, shape, false).is_none());
+        assert!(resolve::<false>(&vm.state, arg, shape, true).is_none());
     }
 }
 
@@ -405,10 +407,10 @@ fn native_indexed_view_rejects_non_word_arrays_and_partial_descriptors() {
         Shape::ArrayField { length: 1 },
     ] {
         for receiver in [Value::from_ptr(short.as_ptr()), truncated, bytes] {
-            assert!(resolve(&vm.state, receiver, kind, false).is_none());
-            assert!(resolve(&vm.state, receiver, kind, true).is_none());
+            assert!(resolve::<false>(&vm.state, receiver, kind, false).is_none());
+            assert!(resolve::<false>(&vm.state, receiver, kind, true).is_none());
         }
-        assert!(resolve(&vm.state, array, kind, true).is_some());
+        assert!(resolve::<false>(&vm.state, array, kind, true).is_some());
     }
     let header = array.as_ptr::<crate::interpreter::ObjectHeader>();
     // SAFETY: only the test owns this live fixture, with no pending view.
@@ -418,8 +420,8 @@ fn native_indexed_view_rejects_non_word_arrays_and_partial_descriptors() {
         Shape::Array { length: Some(1) },
         Shape::ArrayField { length: 1 },
     ] {
-        assert!(resolve(&vm.state, array, kind, true).is_none());
-        assert!(resolve(&vm.state, array, kind, false).is_some());
+        assert!(resolve::<false>(&vm.state, array, kind, true).is_none());
+        assert!(resolve::<false>(&vm.state, array, kind, false).is_some());
     }
 }
 
@@ -680,7 +682,7 @@ fn native_backing_identity_is_recomputed_for_the_same_descriptor_and_payload() {
         ] {
             for writable in [false, true] {
                 assert_eq!(
-                    resolve(&vm.state, loan, shape, writable),
+                    resolve::<false>(&vm.state, loan, shape, writable),
                     exact.then_some((buffer.data_ptr().cast(), 1))
                 );
             }

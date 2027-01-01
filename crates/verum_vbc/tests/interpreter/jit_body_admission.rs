@@ -447,12 +447,98 @@ fn emitted_deopt_rows_move_once_and_retain_their_original_values() {
 }
 
 #[test]
+fn external_inline_leaf_preserves_the_sign_of_zero() {
+    use crate::instruction::RegRange;
+    use verum_common::Shared;
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut m = VbcModule::new("signed_zero".into());
+    let mut add = |name: &str, ops: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 1;
+        f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
+        m.add_function(f)
+    };
+    // Nop keeps this outside the two-instruction constant getter profile.
+    let leaf = add(
+        "child",
+        &[
+            I::Nop,
+            I::LoadF {
+                dst: Reg(0),
+                value: -0.0,
+            },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    let caller = add(
+        "caller",
+        &[
+            I::Call {
+                dst: Reg(0),
+                func_id: leaf.0,
+                args: RegRange::new(Reg(0), 0),
+            },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let compile = |body: Shared<verify::InlineLeafBody>| {
+        CompiledScalarRegion::compile_with_callees(
+            JitPolicy::AllowNative,
+            &m,
+            caller,
+            &m.typed_facts,
+            false,
+            &mut |id| {
+                assert_eq!(id, leaf);
+                CalleeResolution::InlineLeaf(body.clone())
+            },
+        )
+    };
+    let body = verify::classify_inline_leaf(&m, leaf, &m.typed_facts).unwrap();
+    let code = compile(body.clone()).unwrap();
+    assert_eq!(code.region().inlined_max_frames, 1);
+    assert_eq!(
+        code.execute(&[], 100).unwrap(),
+        NativeExit::Returned {
+            value: (-0.0_f64).to_bits() as i64,
+            remaining_fuel: 100
+        }
+    );
+
+    // Numeric float equality would accept this different instruction.
+    let mut changed = (*body).clone();
+    changed.instructions[1].instr = I::LoadF {
+        dst: Reg(0),
+        value: 0.0,
+    };
+    assert!(matches!(
+        compile(Shared::new(changed)),
+        Err(JitCompileError::Rejected(
+            JitRejectReason::UnsupportedInstruction { pc: 0, .. }
+        ))
+    ));
+}
+
+#[test]
 fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
     use crate::instruction::{BinaryIntOp, RegRange};
     if !host_supports_native_jit() {
         return;
     }
-    for folded in [false, true] {
+    // Nop excludes constant folding. Crossing the leaf register limit then
+    // forces a native link, while the wide two-instruction getter still folds.
+    for (leaf_width, folded, inlined) in [
+        (3, false, true),
+        (verify::MAX_INLINE_LEAF_REGS + 1, false, false),
+        (u16::MAX, true, false),
+    ] {
         let mut module = VbcModule::new("register_peak".into());
         let mut add = |name: &str, width, ops: &[I]| {
             let mut f = FunctionDescriptor::new(module.intern_string(name));
@@ -463,7 +549,6 @@ fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
             f.bytecode_length = encode_instructions_with_fixup(ops, &mut module.bytecode) as u32;
             module.add_function(f)
         };
-        let leaf_width = if folded { u16::MAX } else { 3 };
         let body = [
             I::Nop,
             I::LoadI { dst: Reg(0), value: 37 },
@@ -493,11 +578,15 @@ fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
         // Precompile the child at depth zero. Reuse must retain its peak.
         let child = cache.get_or_compile(&m, inner).unwrap();
         assert_eq!(child.nested_registers, u32::from(leaf_width));
-        let mut region = verify_scalar_region_with_callees(
+        assert_eq!(child.frame_reg_count, 5);
+        assert_eq!(child.register_count, 5 + if inlined { leaf_width } else { 0 });
+        // Only an image-pinned resolver can supply an expanded native window.
+        let mut region = verify::verify_resolved_region(
             &m,
             outer,
             &m.typed_facts,
             false,
+            &mut None,
             &mut |id| cache.compile_callee(&m, id, 1),
         )
         .unwrap();
@@ -540,7 +629,12 @@ fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
         };
         assert_eq!(entry.nested_frames, 2);
         assert_eq!(entry.nested_registers as usize, peak - 6);
-        assert_eq!(matches!(&cache.slots[0], JitSlot::Unseen), folded);
+        let slot = &cache.slots[leaf.0 as usize];
+        if folded || inlined {
+            assert!(matches!(slot, JitSlot::Unseen));
+        } else {
+            assert!(matches!(slot, JitSlot::Compiled(_)));
+        }
         // The second sibling reuses the first one's slots.
         assert!(run(&mut state, peak));
         assert_eq!(state.get_reg(Reg(2)).try_as_i64(), Some(74));

@@ -27,7 +27,7 @@ fn autodiff_active(state: &InterpreterState) -> bool {
         || !state.grad_reg_nodes.is_empty()
 }
 
-fn resolve_live_record_view(
+fn resolve_live_record_view<const GROUP: bool>(
     state: &InterpreterState,
     receiver: Value,
     expected_type: TypeId,
@@ -41,7 +41,11 @@ fn resolve_live_record_view(
         .ok()?
         .into_record(state)
         .ok()?;
-    if !place.capabilities.has(Capabilities::READ) {
+    // A group has proved stability only for its own register loan. A
+    // forwarded place may live in a slot written by an earlier reader.
+    if (GROUP && place.reference.bits() != receiver.bits())
+        || !place.capabilities.has(Capabilities::READ)
+    {
         return None;
     }
     if writable {
@@ -120,6 +124,45 @@ pub(crate) fn resolve_live_view_table_with_receiver(
     view_params: &[VerifiedArrayViewParam],
     out_views: &mut [JitArrayView],
 ) -> bool {
+    resolve_table::<false>(
+        state,
+        reg_base,
+        receiver,
+        param_offset,
+        view_params,
+        out_views,
+    )
+}
+
+/// Reader groups validate all views before the first guest write. Each
+/// window starts with the same register loan or its already checked view.
+pub(crate) fn resolve_reader_views(
+    state: &InterpreterState,
+    reg_base: u32,
+    receiver: Option<Value>,
+    param_offset: u16,
+    view_params: &[VerifiedArrayViewParam],
+    out_views: &mut [JitArrayView],
+) -> bool {
+    receiver.is_some_and(|r| r.is_cbgr_regref() && !r.cbgr_regref_is_mut())
+        && resolve_table::<true>(
+            state,
+            reg_base,
+            receiver,
+            param_offset,
+            view_params,
+            out_views,
+        )
+}
+
+fn resolve_table<const GROUP: bool>(
+    state: &InterpreterState,
+    reg_base: u32,
+    receiver: Option<Value>,
+    param_offset: u16,
+    view_params: &[VerifiedArrayViewParam],
+    out_views: &mut [JitArrayView],
+) -> bool {
     let read_param = |param_idx: u16| -> Value {
         match receiver {
             Some(recv) if param_idx == 0 => recv,
@@ -136,6 +179,17 @@ pub(crate) fn resolve_live_view_table_with_receiver(
         if slot >= out_views.len() {
             return false;
         }
+        if GROUP
+            && (vp.writable
+                || vp.param_idx != 0
+                || !matches!(
+                    (slot, vp.kind),
+                    (0, ViewKind::Record { .. })
+                        | (_, ViewKind::RecordFieldArray { owner_view_idx: 0, .. })
+                ))
+        {
+            return false;
+        }
         let resolved = match vp.kind {
             ViewKind::List { .. } => {
                 let val = read_param(vp.param_idx);
@@ -143,7 +197,7 @@ pub(crate) fn resolve_live_view_table_with_receiver(
             }
             ViewKind::FixedArray { length, .. } => {
                 let val = read_param(vp.param_idx);
-                list_storage::resolve_live_indexed_view(
+                list_storage::resolve_live_indexed_view::<false>(
                     state,
                     val,
                     ViewStorage::Array {
@@ -154,7 +208,7 @@ pub(crate) fn resolve_live_view_table_with_receiver(
             }
             ViewKind::DynamicArray { .. } => {
                 let val = read_param(vp.param_idx);
-                list_storage::resolve_live_indexed_view(
+                list_storage::resolve_live_indexed_view::<false>(
                     state,
                     val,
                     ViewStorage::Array { length: None },
@@ -166,7 +220,7 @@ pub(crate) fn resolve_live_view_table_with_receiver(
                 field_count,
             } => {
                 let val = read_param(vp.param_idx);
-                resolve_live_record_view(state, val, type_id, field_count, vp.writable)
+                resolve_live_record_view::<GROUP>(state, val, type_id, field_count, vp.writable)
             }
             ViewKind::RecordFieldArray {
                 owner_view_idx,
@@ -190,15 +244,12 @@ pub(crate) fn resolve_live_view_table_with_receiver(
                         .add(usize::from(field_idx))
                         .read_unaligned()
                 };
-                match fixed_len {
-                    Some(length) => list_storage::resolve_live_indexed_view(
-                        state,
-                        field_val,
-                        ViewStorage::ArrayField { length },
-                        vp.writable,
-                    ),
-                    None => list_storage::resolve_live_list_view(state, field_val, vp.writable),
-                }
+                let shape = if let Some(length) = fixed_len {
+                    ViewStorage::ArrayField { length }
+                } else {
+                    ViewStorage::List
+                };
+                list_storage::resolve_live_indexed_view::<GROUP>(state, field_val, shape, vp.writable)
             }
         };
         let Some((data, len)) = resolved else {

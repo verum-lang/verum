@@ -1,0 +1,568 @@
+//! Image-local, straight-line groups of shared record reads. The plan
+//! certifies operand flow and exact PCs, not the live receiver or its loan.
+//! Plans retain only guest indices. A selected sequence borrows the arena.
+
+use super::{
+    CompiledEntry, JitCache, JitSlot, MAX_CALLEE_COMPILE_DEPTH,
+    borrowed_run::MAX_READERS,
+    verify::{
+        MAX_JIT_INSTRUCTIONS, MAX_JIT_REGISTERS, ViewKind, classify_view_param, is_scalar_rep,
+    },
+};
+use crate::{
+    bytecode::decode_instruction,
+    instruction::{Instruction, Reg},
+    interpreter::dispatch_table::handlers::{permits_native_body, positional_target},
+    module::{FunctionId, VbcModule},
+    typed_facts::TypedExecutionFacts,
+    types::TypeId,
+};
+use std::sync::Arc;
+use verum_common::{List, Map};
+
+pub(crate) enum Operation<'a> {
+    Ref {
+        dst: Reg,
+    },
+    Mov {
+        dst: Reg,
+        src: Reg,
+    },
+    Call {
+        dst: Reg,
+        argument: Reg,
+        callee: FunctionId,
+        entry: &'a CompiledEntry,
+    },
+}
+
+pub(crate) struct Step<'a> {
+    pub pc: u32,
+    pub next_pc: u32,
+    pub operation: Operation<'a>,
+}
+
+pub(crate) struct Sequence<'a> {
+    pub caller: FunctionId,
+    pub receiver: Reg,
+    pub required: ViewKind,
+    steps: &'a [Wire],
+    slots: &'a [JitSlot],
+}
+
+impl<'a> Sequence<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// All steps before this boundary have committed their guest writes.
+    /// A declined child resumes at its Call, not the preceding Ref.
+    #[inline]
+    pub fn resume_pc(&self, committed: usize) -> Option<u32> {
+        if committed == self.steps.len() {
+            self.steps.last().map(|step| step.next_pc)
+        } else {
+            self.steps.get(committed).map(|step| step.pc)
+        }
+    }
+
+    #[inline]
+    pub fn step(&self, index: usize) -> Option<Step<'a>> {
+        let &Wire {
+            pc,
+            next_pc,
+            dst,
+            op,
+        } = self.steps.get(index)?;
+        let operation = match op {
+            Op::Ref => Operation::Ref { dst },
+            Op::Mov(src) => Operation::Mov { dst, src },
+            Op::Call(argument, callee) => {
+                let JitSlot::Compiled(entry) = self.slots.get(callee.0 as usize)? else {
+                    return None;
+                };
+                Operation::Call {
+                    dst,
+                    argument,
+                    callee,
+                    entry,
+                }
+            }
+        };
+        Some(Step {
+            pc,
+            next_pc,
+            operation,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Ref,
+    Mov(Reg),
+    Call(Reg, FunctionId),
+}
+
+struct Wire {
+    pc: u32,
+    next_pc: u32,
+    dst: Reg,
+    op: Op,
+}
+
+// All offsets below index one bounded function, never the module bytecode.
+const _: () = assert!(MAX_JIT_INSTRUCTIONS + MAX_READERS <= u16::MAX as usize);
+
+// Allocate the native handle only for a closed, multi-call entry. A cold
+// site or a partially warm suffix occupies no machine-code descriptor.
+enum Ready {
+    Fresh,
+    // The ordinary dispatcher may publish this exact operand later. The
+    // probe only permits another link attempt, never an unchecked call.
+    Waiting(u16),
+    // The direct-site interface cannot encode this operand in this image.
+    Unaddressable,
+    Native(super::borrowed_run::Group),
+}
+
+/// Short-lived dispatch decision. No native pointer, frame or loan survives
+/// the immutable probe. The active policy is checked again on cache take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BorrowedRoute {
+    Prepare,
+    Link,
+    Native,
+}
+
+impl Ready {
+    #[inline]
+    fn route(&self, present: impl FnOnce(u16) -> bool) -> Option<BorrowedRoute> {
+        match self {
+            Self::Native(_) => Some(BorrowedRoute::Native),
+            Self::Fresh => Some(BorrowedRoute::Link),
+            Self::Waiting(operand) => present(*operand).then_some(BorrowedRoute::Link),
+            Self::Unaddressable => None,
+        }
+    }
+}
+
+struct Group {
+    receiver: Reg,
+    type_id: TypeId,
+    fields: u16,
+    callee: FunctionId,
+    // Exclusive step interval [begin, end) of this single Ref and Call.
+    begin: u16,
+    end: u16,
+    // Group indices. The next child to link and the first incompatible
+    // group respectively. Each successful extension is permanent.
+    linked: u16,
+    limit: u16,
+    ready: Option<Box<Ready>>,
+}
+
+impl Group {
+    fn required(&self) -> ViewKind {
+        ViewKind::Record {
+            type_id: self.type_id,
+            field_count: self.fields,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Body {
+    // Structural eligibility only. Child admission and linking remain live checks.
+    has_many: bool,
+    by_pc: Map<u32, u16>,
+    groups: List<Group>,
+    steps: List<Wire>,
+}
+
+pub(super) type Plans = Map<FunctionId, Option<Box<Body>>>;
+
+struct Flow {
+    receiver: Reg,
+    active: Reg,
+    begin: u16,
+    borrowing: bool,
+}
+
+impl Body {
+    // Decode from the physical beginning exactly once, including negative
+    // PCs. Suffix entries share their instructions with the first entry.
+    #[cold]
+    fn read(module: &VbcModule, caller: FunctionId) -> Option<Box<Self>> {
+        let desc = module.get_function(caller)?;
+        let fact = module.typed_facts.get(caller)?;
+        if desc.id != caller
+            || !permits_native_body(module, desc)
+            || !(1..=MAX_JIT_REGISTERS).contains(&desc.register_count)
+            || desc.params.len() != fact.param_reps.len()
+            || fact.param_reps.len() != fact.param_ownership.len()
+            || TypedExecutionFacts::function_bytecode_digest(module, caller).ok()?
+                != fact.bytecode_digest
+        {
+            return None;
+        }
+        let start = desc.bytecode_offset as usize;
+        let end = start.checked_add(desc.bytecode_length as usize)?;
+        let body = module.bytecode.get(start..end)?;
+        let mut plan = Self::default();
+        let mut cursor = 0;
+        let mut complete = 0;
+        let mut flow = None;
+        for _ in 0..MAX_JIT_INSTRUCTIONS {
+            if cursor == body.len() {
+                break;
+            }
+            let pc = cursor as u32;
+            let op = decode_instruction(body, &mut cursor).ok()?;
+            let next_pc = cursor as u32;
+            if let Instruction::Ref { dst, src } = op {
+                plan.steps.truncate(complete);
+                flow = None;
+                if src.0 < desc.register_count && dst.0 < desc.register_count && dst != src {
+                    flow = Some(Flow {
+                        receiver: src,
+                        active: dst,
+                        begin: complete as u16,
+                        borrowing: true,
+                    });
+                    plan.steps.push(Wire {
+                        pc,
+                        next_pc,
+                        dst,
+                        op: Op::Ref,
+                    });
+                }
+                continue;
+            }
+
+            let Some(mut chain) = flow.take() else {
+                continue;
+            };
+            let writable = |dst: Reg| dst.0 < desc.register_count && dst != chain.receiver;
+            let (dst, op) = match op {
+                Instruction::Mov { src, dst }
+                    if src == chain.active && writable(dst) && src != dst =>
+                {
+                    (dst, Op::Mov(src))
+                }
+                Instruction::Call { dst, func_id, args }
+                    if chain.borrowing
+                        && writable(dst)
+                        && args.count == 1
+                        && args.start == chain.active
+                        && dst != args.start =>
+                {
+                    let Some(callee) = positional_target(module, func_id, 1) else {
+                        continue;
+                    };
+                    if callee == caller {
+                        continue;
+                    }
+                    let Some(cf) = module.typed_facts.get(callee) else {
+                        continue;
+                    };
+                    let Some(target) = module.get_function(callee) else {
+                        continue;
+                    };
+                    let Some(root) = classify_view_param(module, target, 0, cf, 0) else {
+                        continue;
+                    };
+                    let ViewKind::Record {
+                        type_id,
+                        field_count,
+                    } = root.kind
+                    else {
+                        continue;
+                    };
+                    if root.writable || !is_scalar_rep(cf.return_rep) {
+                        continue;
+                    }
+                    let index = plan.groups.len() as u16;
+                    plan.by_pc
+                        .insert(plan.steps[usize::from(chain.begin)].pc, index);
+                    plan.groups.push(Group {
+                        receiver: chain.receiver,
+                        type_id,
+                        fields: field_count,
+                        callee,
+                        begin: chain.begin,
+                        end: 0,
+                        linked: index,
+                        limit: index + 1,
+                        ready: None,
+                    });
+                    chain.borrowing = false;
+                    (dst, Op::Call(args.start, callee))
+                }
+                _ => continue,
+            };
+            plan.steps.push(Wire {
+                pc,
+                next_pc,
+                dst,
+                op,
+            });
+            chain.active = dst;
+            if !chain.borrowing {
+                complete = plan.steps.len();
+                plan.groups.last_mut()?.end = complete as u16;
+            }
+            flow = Some(chain);
+        }
+        if cursor != body.len() || plan.groups.is_empty() {
+            return None;
+        }
+        plan.steps.truncate(complete);
+        for i in (1..plan.groups.len()).rev() {
+            let previous = &plan.groups[i - 1];
+            let next = &plan.groups[i];
+            if previous.receiver == next.receiver
+                && previous.required() == next.required()
+                && plan.steps[usize::from(previous.end) - 1].next_pc
+                    == plan.steps[usize::from(next.begin)].pc
+            {
+                plan.has_many = true;
+                plan.groups[i - 1].limit = next.limit;
+            }
+        }
+        Some(Box::new(plan))
+    }
+
+    fn prepare(&mut self, slots: &[JitSlot], pc: u32) -> bool {
+        let Some(&start) = self.by_pc.get(&pc) else {
+            return false;
+        };
+        let index = usize::from(start);
+        let head = &self.groups[index];
+        if head.ready.is_some() {
+            return true;
+        }
+        let mut cursor = head.linked;
+        let limit = head.limit.min(start + MAX_READERS as u16);
+        while cursor < limit {
+            let group = &self.groups[usize::from(cursor)];
+            match slots.get(group.callee.0 as usize) {
+                Some(JitSlot::Compiled(child))
+                    if child.can_link_read_only()
+                        && usize::from(child.nested_frames) < MAX_CALLEE_COMPILE_DEPTH
+                        && child.view_params().first().is_some_and(|root| {
+                            root.param_idx == 0
+                                && root.view_idx == 0
+                                && root.kind == group.required()
+                        }) =>
+                {
+                    // Reuse a suffix already linked from its own entry.
+                    cursor = group.linked.max(cursor + 1).min(limit);
+                }
+                // No speculation. Normal dispatch can warm a missing child.
+                Some(JitSlot::Unseen | JitSlot::Compiling) => break,
+                _ => {
+                    self.groups[index].limit = cursor;
+                    break;
+                }
+            }
+        }
+        let head = &mut self.groups[index];
+        head.linked = cursor;
+        // A later Unseen slot is not a permanent boundary. Preserve the
+        // usable prefix, but delay machine code until the full run is known.
+        if cursor == limit.min(head.limit) && cursor - start >= 2 {
+            head.ready = Some(Box::new(Ready::Fresh));
+        }
+        cursor > start
+    }
+
+    fn selected<'a>(
+        &'a self,
+        slots: &'a [JitSlot],
+        caller: FunctionId,
+        pc: u32,
+    ) -> Option<Sequence<'a>> {
+        let &start = self.by_pc.get(&pc)?;
+        let head = &self.groups[usize::from(start)];
+        if head.linked <= start {
+            return None;
+        }
+        let last = &self.groups[usize::from(head.linked) - 1];
+        Some(Sequence {
+            caller,
+            receiver: head.receiver,
+            required: head.required(),
+            steps: &self.steps.as_slice()[usize::from(head.begin)..usize::from(last.end)],
+            slots,
+        })
+    }
+}
+
+impl JitCache {
+    /// Only the immutable wire shape can rule out this entire caller.
+    /// A not-yet-selected site, cold child or failed live check cannot.
+    pub(crate) fn excludes_reader_groups(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+    ) -> bool {
+        self.is_bound_to(module)
+            && self
+                .borrowed_plans
+                .get(&caller)
+                .is_some_and(|cached| cached.as_deref().is_none_or(|body| !body.has_many))
+    }
+
+    /// A never-inspected caller gets one cold preparation. An inspected
+    /// caller, including a rejected body, is authoritative for this image.
+    #[inline]
+    pub(super) fn borrowed_route(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        pc: u32,
+        present: impl FnOnce(u16) -> bool,
+    ) -> Option<BorrowedRoute> {
+        if self.metered != Some(false)
+            || caller.0 as usize >= self.verified_functions
+            || !self.is_bound_to(module)
+        {
+            return None;
+        }
+        let Some(cached) = self.borrowed_plans.get(&caller) else {
+            return Some(BorrowedRoute::Prepare);
+        };
+        let body = cached.as_deref()?;
+        let &start = body.by_pc.get(&pc)?;
+        let head = &body.groups[usize::from(start)];
+        if let Some(ready) = head.ready.as_deref() {
+            return ready.route(present);
+        }
+        if head.limit <= start + 1 || head.linked >= head.limit {
+            return None;
+        }
+        // Only the first unresolved child can advance this prefix. A final
+        // rejection may also close a prefix of two or more usable calls.
+        let next = body.groups[usize::from(head.linked)].callee;
+        match self.slots.get(next.0 as usize) {
+            Some(JitSlot::Unseen | JitSlot::Compiling) => None,
+            _ => Some(BorrowedRoute::Prepare),
+        }
+    }
+
+    pub(crate) fn prepare_borrowed_calls(
+        &mut self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        pc: u32,
+    ) -> bool {
+        if self.metered != Some(false)
+            || !self.is_bound_to(module)
+            || caller.0 as usize >= self.verified_functions
+        {
+            return false;
+        }
+        self.borrowed_plans
+            .entry(caller)
+            .or_insert_with(|| Body::read(module, caller))
+            .as_deref_mut()
+            .is_some_and(|body| body.prepare(self.slots.as_slice(), pc))
+    }
+
+    pub(crate) fn borrowed_sequence(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        pc: u32,
+    ) -> Option<Sequence<'_>> {
+        if self.metered != Some(false) || !self.is_bound_to(module) {
+            return None;
+        }
+        self.borrowed_plans
+            .get(&caller)?
+            .as_deref()?
+            .selected(self.slots.as_slice(), caller, pc)
+    }
+
+    fn ready_borrowed_plan(&self, caller: FunctionId, pc: u32) -> Option<&Ready> {
+        let body = self.borrowed_plans.get(&caller)?.as_deref()?;
+        let index = usize::from(*body.by_pc.get(&pc)?);
+        body.groups.get(index)?.ready.as_deref()
+    }
+
+    /// Once a site is missing, probe only that operand before rebuilding
+    /// the complete reader group. Never cache a loan or a convention check.
+    pub(crate) fn borrowed_group_can_link(
+        &self,
+        caller: FunctionId,
+        pc: u32,
+        present: impl FnOnce(u16) -> bool,
+    ) -> bool {
+        self.ready_borrowed_plan(caller, pc)
+            .and_then(|ready| ready.route(present))
+            == Some(BorrowedRoute::Link)
+    }
+
+    fn update_borrowed_plan(&mut self, caller: FunctionId, pc: u32, next: Ready) {
+        if let Some(body) = self
+            .borrowed_plans
+            .get_mut(&caller)
+            .and_then(Option::as_deref_mut)
+            && let Some(&index) = body.by_pc.get(&pc)
+            && let Some(plan) = body.groups[usize::from(index)].ready.as_deref_mut()
+            && matches!(plan, Ready::Fresh | Ready::Waiting(_))
+        {
+            *plan = next;
+        }
+    }
+
+    pub(crate) fn defer_borrowed_group(&mut self, caller: FunctionId, pc: u32, call_pc: u32) {
+        // The verifier names the opcode, Sites::plain_body its first operand.
+        let next = match call_pc.checked_add(1).and_then(|p| u16::try_from(p).ok()) {
+            Some(operand) => Ready::Waiting(operand),
+            None => Ready::Unaddressable,
+        };
+        self.update_borrowed_plan(caller, pc, next);
+    }
+
+    pub(super) fn borrowed_group(
+        &self,
+        caller: FunctionId,
+        pc: u32,
+    ) -> Option<&super::borrowed_run::Group> {
+        match self.ready_borrowed_plan(caller, pc)? {
+            Ready::Native(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(super) fn install_borrowed_group(
+        &mut self,
+        caller: FunctionId,
+        pc: u32,
+        group: super::borrowed_run::Group,
+    ) {
+        self.update_borrowed_plan(caller, pc, Ready::Native(group));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn borrowed_calls(
+        &mut self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        pc: u32,
+    ) -> Option<Sequence<'_>> {
+        self.prepare_borrowed_calls(module, caller, pc)
+            .then(|| self.borrowed_sequence(module, caller, pc))?
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_calls.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_fallback.rs"]
+mod fallback;
