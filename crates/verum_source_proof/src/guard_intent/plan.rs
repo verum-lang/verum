@@ -211,6 +211,11 @@ fn formula(
             ExprKind::Literal(value) => match (&value.kind, need) {
                 (LiteralKind::Bool(flag), Bool) => Op::Literal(*flag),
                 (LiteralKind::Int(n), Int) if n.suffix.is_none() => {
+                    // A source minus is a separate unary node. A negative literal
+                    // here holds the bits of a magnitude above i128::MAX.
+                    if n.value < 0 {
+                        return Err(Error::Unsupported);
+                    }
                     let k = i64::try_from(n.value).map_err(|_| Error::Unsupported)?;
                     Op::Integer(IntOp::Constant(k))
                 }

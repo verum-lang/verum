@@ -117,6 +117,45 @@ fn a_weaker_constant_cannot_prove_a_stronger_bound_or_skip_a_later_goal() {
 }
 
 #[test]
+fn a_large_magnitude_cannot_manufacture_a_domain_witness() {
+    use verum_source_proof::guard_intent::{Error, plan::build_integer};
+
+    const SOURCE: &str = r"@verify(formal)
+fn score(p: Int) -> Int
+    requires p >= 0 - 1 && p <= 0
+    ensures result == p
+{ p }";
+    // The real negative lower bound admits zero, even with a zero-weight proof.
+    let file = selected(SOURCE);
+    let goal = statement(one(&file)).unwrap();
+    let proof = packet(&goal, &[(0, json!([[0, 0], [0, 0]]))]);
+    assert_eq!(check(&file, &proof).unwrap()["outcome"], "proved");
+
+    // Both magnitudes have the bits of -1 in the parser's i128 field.
+    // Accepting that value would silently turn an empty interval into [-1, 0].
+    for magnitude in [
+        "340282366920938463463374607431768211455",
+        "0xffffffffffffffffffffffffffffffff",
+    ] {
+        for source in [
+            SOURCE.replace("0 - 1", magnitude),
+            SOURCE.replace("result == p", &format!("result >= {magnitude}")),
+            SOURCE.replace("{ p }", &format!("{{ p * {magnitude} }}")),
+            // In the body, the same mistake could prove a false inequality.
+            SOURCE
+                .replace("result == p", "result <= 0")
+                .replace("{ p }", &format!("{{ {magnitude} }}")),
+        ] {
+            assert_eq!(build_integer(&source, "score"), Err(Error::Unsupported));
+            assert!(matches!(
+                FilePlan::prepare(&source, Scope::WholeFile),
+                Err(Error::Unsupported)
+            ));
+        }
+    }
+}
+
+#[test]
 fn each_implication_needs_a_witness_even_when_its_target_is_an_identity() {
     for clauses in [
         "requires p >= 1 && p <= 0 ensures result == p",
