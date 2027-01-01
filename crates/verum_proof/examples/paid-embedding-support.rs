@@ -28,8 +28,10 @@ const PROFILE: &str = "verum-ascii-embedding-support/1";
 
 fn identity() -> Value {
     let parent = anchor_io::identity();
+    // Same /1 protocol and strict policy. The rebuilt executable now
+    // authenticates both files used by the shared preflight.
     let checker = rw::checker(
-        "Verum ASCII embedding support checker v1",
+        "Verum ASCII embedding support checker v2",
         &[
             PROFILE,
             equal::PROFILE,
@@ -37,6 +39,7 @@ fn identity() -> Value {
             include_str!("paid-embedding-support.rs"),
             include_str!("../src/paid_embedding_equal.rs"),
             include_str!("../src/paid_embedding_support.rs"),
+            include_str!("../src/paid_embedding_stable.rs"),
             include_str!("../src/admission.rs"),
             include_str!("../src/limits.rs"),
         ],

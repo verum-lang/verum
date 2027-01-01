@@ -384,8 +384,9 @@ fn one_registered_support_still_requires_both_extrema_for_each_red_count() {
     });
 }
 
-#[test]
-fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
+fn with_stable_lesson(
+    check: impl FnOnce([Lessons<'_>; 2], Goal<'_>, Submission<'_>, Evidence<'_>),
+) {
     // Both variables genuinely change in the lessons. In the new questions
     // only position 2 changes (box -> lid), while tags stays at position 1.
     const WIDE: Pair<'static> = Pair {
@@ -442,8 +443,16 @@ fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
             },
             Lessons { pair: WIDE, proof },
         ];
+        check(entries, goal, item, evidence);
+    });
+}
+
+#[test]
+fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
+    with_stable_lesson(|entries, goal, item, evidence| {
+        let Lessons { pair, proof } = entries[1];
         let pins = entries.map(|e| equal::pin(e.pair.pin().unwrap()));
-        assert!(equal::verify(pins[1], WIDE, proof).is_ok());
+        assert!(equal::verify(pins[1], pair, proof).is_ok());
         let approved = masks::Approval {
             closed: true,
             lesson_pins: &pins,
@@ -458,7 +467,7 @@ fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
 
         // Keep the same final pivot, but bind the other support and its rank.
         let wide = anchor::Approval {
-            slots: WIDE.slots,
+            slots: pair.slots,
             pivot: 1,
             ..goal.selection
         };
@@ -484,3 +493,6 @@ fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
         );
     });
 }
+
+#[path = "stable.rs"]
+mod stable_profile;

@@ -5,6 +5,7 @@ use crate::{
     paid_embedding_anchor as anchor, paid_embedding_equal as equal,
     paid_embedding_extension as ext,
     paid_embedding_slots::Submission,
+    paid_embedding_stable as stable,
     paid_provenance::renaming::{Atom, Pair},
 };
 
@@ -48,10 +49,20 @@ pub struct Frozen<'a> {
     extension: ext::Approval<'a>,
 }
 
-// Match the direct singleton-variable profile used by paid_embedding_cross.
-// A program choice cannot filter out a competing support. This is a test of
-// the two proposed masks, conditional on verification of the entire image.
-fn fits(pair: Pair<'_>, x: ext::Approval<'_>) -> bool {
+// Only the receiving API selects a policy, never a submitted pair, path
+// or answer. /1 trusts its typed Approval directly. /2 authenticates the
+// submitted registry and the joint goal against two external pins.
+enum Expected {
+    Changed {
+        anchor: [u8; 32],
+    },
+    Stable {
+        registered: [u8; 32],
+        approved: [u8; 32],
+    },
+}
+
+fn fits(pair: Pair<'_>, x: ext::Approval<'_>, expected: &Expected) -> bool {
     let [small, large] = x.slot.masks;
     pair.pattern.len() == x.pattern.len()
         && pair
@@ -62,6 +73,9 @@ fn fits(pair: Pair<'_>, x: ext::Approval<'_>) -> bool {
             .all(|(i, (&a, &b))| match (a, b) {
                 (Atom::Literal(l), Atom::Literal(r)) => l.eq_ignore_ascii_case(r),
                 (Atom::Variable(l), Atom::Variable(r)) => l == i && r == i,
+                (Atom::Variable(k), Atom::Literal(_)) => {
+                    k == i && matches!(expected, Expected::Stable { .. })
+                }
                 _ => false,
             })
         && pair
@@ -79,22 +93,78 @@ pub fn freeze<'a>(
     selection: anchor::Approval<'a>,
     extension: ext::Approval<'a>,
 ) -> Result<Frozen<'a>, Error> {
-    if !approved.closed || approved.lesson_pins.is_empty() {
-        return Err(Error::Open);
+    preflight(
+        Expected::Changed {
+            anchor: approved.anchor_pin,
+        },
+        stable::Registry {
+            closed: approved.closed,
+            lesson_pins: approved.lesson_pins,
+            pair: approved.pair,
+            program: approved.program,
+        },
+        entries,
+        selection,
+        extension,
+    )
+}
+
+// No crate-wide entry point accepts a caller-selected policy plus an
+// unverified registry. Only freeze() above owns the trusted /1 roster.
+pub(crate) fn stable_preflight<'a>(
+    registered: [u8; 32],
+    approved: [u8; 32],
+    registry: stable::Registry<'_>,
+    entries: &[Lessons<'_>],
+    selection: anchor::Approval<'a>,
+    extension: ext::Approval<'a>,
+) -> Result<Frozen<'a>, Error> {
+    preflight(
+        Expected::Stable {
+            registered,
+            approved,
+        },
+        registry,
+        entries,
+        selection,
+        extension,
+    )
+}
+
+fn preflight<'a>(
+    expected: Expected,
+    registry: stable::Registry<'_>,
+    entries: &[Lessons<'_>],
+    selection: anchor::Approval<'a>,
+    extension: ext::Approval<'a>,
+) -> Result<Frozen<'a>, Error> {
+    match expected {
+        Expected::Changed { .. } => registry.validate()?,
+        Expected::Stable { registered, .. } => {
+            if registry.pin()? != registered {
+                return Err(Error::Approval);
+            }
+        }
     }
-    if approved.lesson_pins.len() > 128 || entries.len() > 128 {
+    if entries.len() > 128 {
         return Err(Error::Limit);
     }
-    if entries.len() != approved.lesson_pins.len() {
+    if entries.len() != registry.lesson_pins.len() {
         return Err(Error::Count);
     }
-    if selection.pin().map_err(Error::Anchor)? != approved.anchor_pin
-        || extension.pin().map_err(Error::Extension)? != selection.extension_pin
-    {
+    let anchor_pin = selection.pin().map_err(Error::Anchor)?;
+    let accepted = match expected {
+        Expected::Changed { anchor } => anchor_pin == anchor,
+        Expected::Stable {
+            registered,
+            approved,
+        } => stable::pin(registered, anchor_pin) == approved,
+    };
+    if !accepted || extension.pin().map_err(Error::Extension)? != selection.extension_pin {
         return Err(Error::Approval);
     }
     let mut remaining = crate::admission::MAX_NODES;
-    for (i, (&pin, entry)) in approved.lesson_pins.iter().zip(entries).enumerate() {
+    for (i, (&pin, entry)) in registry.lesson_pins.iter().zip(entries).enumerate() {
         remaining = remaining
             .checked_sub(entry.proof.lessons.records.len())
             .ok_or(Error::Limit)?;
@@ -103,14 +173,14 @@ pub fn freeze<'a>(
     let mut applicable = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| fits(entry.pair, extension));
+        .filter(|(_, entry)| fits(entry.pair, extension, &expected));
     let (first, seed) = applicable.next().ok_or(Error::UnsupportedChoice)?;
-    let mut chosen = (first == approved.pair).then_some(seed);
+    let mut chosen = (first == registry.pair).then_some(seed);
     for (second, entry) in applicable {
         if entry.pair.slots != seed.pair.slots {
             return Err(Error::Ambiguous { first, second });
         }
-        if second == approved.pair {
+        if second == registry.pair {
             chosen = Some(entry);
         }
     }
@@ -121,29 +191,38 @@ pub fn freeze<'a>(
     let pivot = chosen
         .proof
         .pivots
-        .get(approved.program)
+        .get(registry.program)
         .ok_or(Error::UnsupportedChoice)?;
     if selection.pivot != pivot.rank {
         return Err(Error::Pivot);
     }
-    // Keep *all* contenders through the ambiguity check above. Equal-width
-    // lessons can use separate variable indices for two equal words. The
-    // extension uses the first occurrence for every member of a class, so
-    // fits() can transfer only singleton variables. equal::verify checked
-    // the complete spans and the same folded partition in both lessons.
+    // Keep all structural contenders through the ambiguity check. Equal
+    // verified both question partitions. Repetitions involving a variable
+    // in the lessons must be variables at every occurrence, since literals
+    // never change. For retained values in /2 check even later literals.
     let question = chosen.pair.lessons[0].text;
     let word = |image: &crate::paid_embedding::Image| &question[image.left.start..image.left.end];
     for (i, image) in chosen.proof.words.iter().enumerate() {
-        if matches!(chosen.pair.pattern[i], Atom::Variable(_))
-            && chosen.proof.words[..i]
-                .iter()
-                .any(|prev| word(prev).eq_ignore_ascii_case(word(image)))
+        if !matches!(chosen.pair.pattern[i], Atom::Variable(_)) {
+            continue;
+        }
+        if chosen.proof.words[..i]
+            .iter()
+            .any(|prev| word(prev).eq_ignore_ascii_case(word(image)))
+        {
+            return Err(Error::UnsupportedChoice);
+        }
+        // fits permits this combination only for the stable profile.
+        if let Atom::Literal(value) = extension.pattern[i]
+            && extension.pattern.iter().enumerate().any(|(j, other)| {
+                j != i && matches!(other, Atom::Literal(b) if value.eq_ignore_ascii_case(b))
+            })
         {
             return Err(Error::UnsupportedChoice);
         }
     }
     Ok(Frozen {
-        pin: approved.anchor_pin,
+        pin: anchor_pin,
         selection,
         extension,
     })
