@@ -29,6 +29,7 @@ mod osr_resumes;
 
 pub mod aarch64;
 pub mod backend;
+mod block_facts;
 pub(crate) mod borrowed_calls;
 pub(crate) mod borrowed_run;
 #[cfg(test)]

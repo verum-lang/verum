@@ -195,6 +195,36 @@ steps even when no user limit is configured. The tests cover
 [argument windows](../../crates/verum_vbc/tests/jit_call_parity.rs) and
 [the final representable step](../../crates/verum_vbc/tests/jit_retired_steps.rs).
 
+### Sharing facts inside a native basic block
+
+Both machine code emitters use [BlockFacts](../../crates/verum_vbc/src/jit/block_facts.rs)
+while compiling a block. It owns local value numbers, integer expression
+results, checked indices and available field and element values. The four
+tables have fixed capacities. Eviction costs a missed optimization.
+The generated code performs no table lookup. Each emitter still chooses
+physical registers, implements guards and decides where a real call or a
+control-flow join ends a straight-line sequence.
+
+The lifetime of a successful bounds check differs from that of a load.
+A fixed extent can establish the same index bound for another view of
+equal fixed length. Two dynamic lengths require separate checks.
+Reading a value from a register always requires the same view, index
+value and element representation. Reusing a register invalidates the
+facts for its bank. A block reset discards the checks and the contents
+together before value numbers can be reused.
+
+A successful numeric `SetE` establishes the contents of one element.
+The emitter first guards and performs the actual store. Both `SetE` and
+`SetF` then discard all previous view reads because the storage may
+overlap. If the unboxed source is still in a tracked register, `SetE`
+records that register for a subsequent `GetE`. A scratch register used
+to pack an integer cannot supply the unboxed result. If the index
+changes and the subsequent read fails, Tier 0 resumes at the read with
+the original store already visible. The [table tests](../../crates/verum_vbc/tests/interpreter/jit_block_facts.rs)
+and [emitter tests](../../crates/verum_vbc/tests/interpreter/jit_sete_forward.rs)
+cover invalidation, branches that bypass the store and the exact failure
+after an index change. Entry still requires a live owner and write access.
+
 ### Sharing a receiver across calls and loops
 
 A [group of read-only calls](../../crates/verum_vbc/src/jit/borrowed_run.rs)

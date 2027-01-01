@@ -19,6 +19,7 @@
 //! - Direct native `Call` (scalar, view-forwarding, constant getter, fast leaf),
 //! - Mid-function OSR loops, cold-deopt barriers, and exact `PcMapEntry` tables.
 
+use super::block_facts::{BlockFacts, CseBinOp, CseOperand};
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
@@ -809,68 +810,6 @@ fn try_emit_mul_const_x86(asm: &mut X86Assembler, dst: u8, src: u8, c: i64) -> b
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CseOperand {
-    Vn(u32),
-    Const(i64),
-}
-
-impl CseOperand {
-    #[inline]
-    fn canonical_pair(a: Self, b: Self) -> (Self, Self) {
-        let key = |o: Self| match o {
-            Self::Vn(v) => (0u8, i64::from(v)),
-            Self::Const(c) => (1u8, c),
-        };
-        if key(a) <= key(b) {
-            (a, b)
-        } else {
-            (b, a)
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CseBinOp {
-    Add,
-    Sub,
-    Mul,
-}
-
-#[derive(Clone, Copy)]
-struct BinCseEntry {
-    op: CseBinOp,
-    a: CseOperand,
-    b: CseOperand,
-    res_vn: u32,
-    hw: u8,
-}
-
-#[derive(Clone, Copy)]
-struct GetECseEntry {
-    view_idx: u8,
-    idx_op: CseOperand,
-    elem: ArrayElemKind,
-    res_vn: u32,
-    hw: u8,
-}
-
-#[derive(Clone, Copy)]
-struct GetFCseEntry {
-    view_idx: u8,
-    field_slot: u16,
-    kind: ScalarSlotKind,
-    res_vn: u32,
-    hw: u8,
-}
-
-#[derive(Clone, Copy)]
-struct CheckedBound {
-    view_idx: u8,
-    fixed_len: Option<u64>,
-    idx_op: CseOperand,
-}
-
 /// Snapshot of live dirty `X86RegCache` entries and lazy constants that a cold
 /// straight-line guard `DeoptStub` must flush to `[RBX + r*8]` only if the
 /// guard actually triggers (zero hot-path store cost).
@@ -914,17 +853,7 @@ struct X86RegCache {
     dirty_const_regs: List<u16>,
     fp_const_epoch: [u32; 256],
     fp_const_vals: [u64; 256],
-    next_vn: u32,
-    vn_epoch: [u32; 256],
-    reg_vn: [u32; 256],
-    bin_cse: [Option<BinCseEntry>; 12],
-    bin_cse_next: usize,
-    gete_cse: [Option<GetECseEntry>; 8],
-    gete_cse_next: usize,
-    getf_cse: [Option<GetFCseEntry>; 8],
-    getf_cse_next: usize,
-    checked_bounds: [Option<CheckedBound>; 8],
-    checked_bounds_next: usize,
+    facts: BlockFacts<u8>,
     promoted_gpr: Option<(u16, u8)>,
     promoted_fps: [(u16, u8); 6],
     promoted_fps_len: usize,
@@ -955,17 +884,7 @@ impl X86RegCache {
             dirty_const_regs: List::new(),
             fp_const_epoch: [0; 256],
             fp_const_vals: [0; 256],
-            next_vn: 0,
-            vn_epoch: [0; 256],
-            reg_vn: [0; 256],
-            bin_cse: [None; 12],
-            bin_cse_next: 0,
-            gete_cse: [None; 8],
-            gete_cse_next: 0,
-            getf_cse: [None; 8],
-            getf_cse_next: 0,
-            checked_bounds: [None; 8],
-            checked_bounds_next: 0,
+            facts: BlockFacts::default(),
             promoted_gpr: None,
             promoted_fps: [(0, 0); 6],
             promoted_fps_len: 0,
@@ -1005,256 +924,12 @@ impl X86RegCache {
     }
 
     #[inline]
-    fn fresh_vn(&mut self) -> u32 {
-        self.next_vn = self.next_vn.wrapping_add(1).max(1);
-        self.next_vn
-    }
-
-    #[inline]
-    fn vn_of(&mut self, vbc: u16) -> u32 {
-        let idx = usize::from(vbc);
-        if idx < self.reg_vn.len() {
-            if self.vn_epoch[idx] != self.epoch || self.reg_vn[idx] == 0 {
-                let v = self.fresh_vn();
-                self.vn_epoch[idx] = self.epoch;
-                self.reg_vn[idx] = v;
-            }
-            self.reg_vn[idx]
-        } else {
-            self.fresh_vn()
-        }
-    }
-
-    #[inline]
-    fn set_reg_vn(&mut self, vbc: u16, vn: u32) {
-        let idx = usize::from(vbc);
-        if idx < self.reg_vn.len() {
-            if vn == 0 {
-                self.vn_epoch[idx] = 0;
-                self.reg_vn[idx] = 0;
-            } else {
-                self.vn_epoch[idx] = self.epoch;
-                self.reg_vn[idx] = vn;
-            }
-        }
-    }
-
-    #[inline]
     fn cse_operand(&mut self, vbc: u16) -> CseOperand {
         if let Some(c) = self.known_const_val(vbc) {
             CseOperand::Const(c)
         } else {
-            CseOperand::Vn(self.vn_of(vbc))
+            CseOperand::Vn(self.facts.vn_of(vbc))
         }
-    }
-
-    fn invalidate_cse_gpr(&mut self, hw: u8) {
-        for e in &mut self.bin_cse {
-            if e.is_some_and(|x| x.hw == hw) {
-                *e = None;
-            }
-        }
-        for e in &mut self.gete_cse {
-            if e.is_some_and(|x| {
-                matches!(x.elem, ArrayElemKind::Int | ArrayElemKind::TaggedValue) && x.hw == hw
-            }) {
-                *e = None;
-            }
-        }
-        for e in &mut self.getf_cse {
-            if e.is_some_and(|x| {
-                matches!(x.kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) && x.hw == hw
-            }) {
-                *e = None;
-            }
-        }
-    }
-
-    fn invalidate_cse_fp(&mut self, hw: u8) {
-        for e in &mut self.gete_cse {
-            if e.is_some_and(|x| x.elem == ArrayElemKind::Float && x.hw == hw) {
-                *e = None;
-            }
-        }
-        for e in &mut self.getf_cse {
-            if e.is_some_and(|x| x.kind == ScalarSlotKind::Float && x.hw == hw) {
-                *e = None;
-            }
-        }
-    }
-
-    #[inline]
-    fn is_gpr_in_cse(&self, hw: u8) -> bool {
-        self.bin_cse.iter().flatten().any(|x| x.hw == hw)
-            || self
-                .gete_cse
-                .iter()
-                .flatten()
-                .any(|x| {
-                    matches!(x.elem, ArrayElemKind::Int | ArrayElemKind::TaggedValue)
-                        && x.hw == hw
-                })
-            || self.getf_cse.iter().flatten().any(|x| {
-                matches!(x.kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) && x.hw == hw
-            })
-    }
-
-    #[inline]
-    fn is_fp_in_cse(&self, hw: u8) -> bool {
-        self.gete_cse
-            .iter()
-            .flatten()
-            .any(|x| x.elem == ArrayElemKind::Float && x.hw == hw)
-            || self
-                .getf_cse
-                .iter()
-                .flatten()
-                .any(|x| x.kind == ScalarSlotKind::Float && x.hw == hw)
-    }
-
-    fn clear_gete_cse(&mut self) {
-        self.gete_cse = [None; 8];
-    }
-
-    fn clear_getf_cse(&mut self) {
-        self.getf_cse = [None; 8];
-    }
-
-    fn find_bin_cse(&self, op: CseBinOp, a: CseOperand, b: CseOperand) -> Option<(u32, u8)> {
-        let (ka, kb) = if matches!(op, CseBinOp::Add | CseBinOp::Mul) {
-            CseOperand::canonical_pair(a, b)
-        } else {
-            (a, b)
-        };
-        self.bin_cse
-            .iter()
-            .flatten()
-            .find_map(|e| (e.op == op && e.a == ka && e.b == kb).then_some((e.res_vn, e.hw)))
-    }
-
-    fn insert_bin_cse(&mut self, op: CseBinOp, a: CseOperand, b: CseOperand, res_vn: u32, hw: u8) {
-        let (ka, kb) = if matches!(op, CseBinOp::Add | CseBinOp::Mul) {
-            CseOperand::canonical_pair(a, b)
-        } else {
-            (a, b)
-        };
-        let entry = BinCseEntry {
-            op,
-            a: ka,
-            b: kb,
-            res_vn,
-            hw,
-        };
-        for slot in &mut self.bin_cse {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return;
-            }
-        }
-        let i = self.bin_cse_next % self.bin_cse.len();
-        self.bin_cse_next = (i + 1) % self.bin_cse.len();
-        self.bin_cse[i] = Some(entry);
-    }
-
-    fn find_gete_cse(
-        &self,
-        view_idx: u8,
-        idx_op: CseOperand,
-        elem: ArrayElemKind,
-    ) -> Option<(u32, u8)> {
-        self.gete_cse.iter().flatten().find_map(|e| {
-            (e.view_idx == view_idx && e.idx_op == idx_op && e.elem == elem)
-                .then_some((e.res_vn, e.hw))
-        })
-    }
-
-    fn insert_gete_cse(
-        &mut self,
-        view_idx: u8,
-        idx_op: CseOperand,
-        elem: ArrayElemKind,
-        res_vn: u32,
-        hw: u8,
-    ) {
-        let entry = GetECseEntry {
-            view_idx,
-            idx_op,
-            elem,
-            res_vn,
-            hw,
-        };
-        for slot in &mut self.gete_cse {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return;
-            }
-        }
-        let i = self.gete_cse_next % self.gete_cse.len();
-        self.gete_cse_next = (i + 1) % self.gete_cse.len();
-        self.gete_cse[i] = Some(entry);
-    }
-
-    fn find_getf_cse(
-        &self,
-        view_idx: u8,
-        field_slot: u16,
-        kind: ScalarSlotKind,
-    ) -> Option<(u32, u8)> {
-        self.getf_cse.iter().flatten().find_map(|e| {
-            (e.view_idx == view_idx && e.field_slot == field_slot && e.kind == kind)
-                .then_some((e.res_vn, e.hw))
-        })
-    }
-
-    fn insert_getf_cse(
-        &mut self,
-        view_idx: u8,
-        field_slot: u16,
-        kind: ScalarSlotKind,
-        res_vn: u32,
-        hw: u8,
-    ) {
-        let entry = GetFCseEntry {
-            view_idx,
-            field_slot,
-            kind,
-            res_vn,
-            hw,
-        };
-        for slot in &mut self.getf_cse {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return;
-            }
-        }
-        let i = self.getf_cse_next % self.getf_cse.len();
-        self.getf_cse_next = (i + 1) % self.getf_cse.len();
-        self.getf_cse[i] = Some(entry);
-    }
-
-    #[inline]
-    fn is_bound_checked(&self, view_idx: u8, fixed_len: Option<u64>, idx_op: CseOperand) -> bool {
-        self.checked_bounds.iter().flatten().any(|b| {
-            b.idx_op == idx_op
-                && (b.view_idx == view_idx || (fixed_len.is_some() && b.fixed_len == fixed_len))
-        })
-    }
-
-    fn record_bound_checked(&mut self, view_idx: u8, fixed_len: Option<u64>, idx_op: CseOperand) {
-        let entry = CheckedBound {
-            view_idx,
-            fixed_len,
-            idx_op,
-        };
-        for slot in &mut self.checked_bounds {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return;
-            }
-        }
-        let i = self.checked_bounds_next % self.checked_bounds.len();
-        self.checked_bounds_next = (i + 1) % self.checked_bounds.len();
-        self.checked_bounds[i] = Some(entry);
     }
 
     #[inline]
@@ -1451,14 +1126,9 @@ impl X86RegCache {
             self.const_epoch = [0; 256];
             self.const_dirty_epoch = [0; 256];
             self.fp_const_epoch = [0; 256];
-            self.vn_epoch = [0; 256];
         }
         self.dirty_const_regs.clear();
-        self.next_vn = 0;
-        self.bin_cse = [None; 12];
-        self.gete_cse = [None; 8];
-        self.getf_cse = [None; 8];
-        self.checked_bounds = [None; 8];
+        self.facts.clear();
     }
 
     /// Snapshot every live dirty cached GPR, cached XMM, and lazy constant that
@@ -1561,7 +1231,7 @@ impl X86RegCache {
     fn invalidate(&mut self, vbc: u16) {
         self.invalidate_gpr_slot_only(vbc);
         self.invalidate_fp_slot_only(vbc);
-        self.set_reg_vn(vbc, 0);
+        self.facts.set_reg_vn(vbc, 0);
     }
 
     /// Read-only GPR read (for diamond evaluation without mutating cache slots).
@@ -1587,9 +1257,9 @@ impl X86RegCache {
         }
         let disp = i32::from(vbc) * 8;
         for (i, &hw) in self.gpr_regs.iter().enumerate() {
-            if self.gprs[i].is_none() && !self.is_gpr_in_cse(hw) {
+            if self.gprs[i].is_none() && !self.facts.is_gpr_in_cse(hw) {
                 asm.emit_load_i64(hw, regs_base, disp);
-                self.invalidate_cse_gpr(hw);
+                self.facts.invalidate_cse_gpr(hw);
                 self.gprs[i] = Some((vbc, hw, false));
                 return hw;
             }
@@ -1597,7 +1267,7 @@ impl X86RegCache {
         for (i, &hw) in self.gpr_regs.iter().enumerate() {
             if self.gprs[i].is_none() {
                 asm.emit_load_i64(hw, regs_base, disp);
-                self.invalidate_cse_gpr(hw);
+                self.facts.invalidate_cse_gpr(hw);
                 self.gprs[i] = Some((vbc, hw, false));
                 return hw;
             }
@@ -1686,9 +1356,9 @@ impl X86RegCache {
     ) -> u8 {
         self.invalidate_fp_slot_only(dst);
         self.set_known_const(dst, None);
-        self.set_reg_vn(dst, 0);
+        self.facts.set_reg_vn(dst, 0);
         if let Some(hw) = self.find_promoted_gpr(dst) {
-            self.invalidate_cse_gpr(hw);
+            self.facts.invalidate_cse_gpr(hw);
             return hw;
         }
         let len = self.gpr_regs.len();
@@ -1699,7 +1369,7 @@ impl X86RegCache {
                 let h = *hw;
                 if h != avoid_a && h != avoid_b {
                     *dirty = false;
-                    self.invalidate_cse_gpr(h);
+                    self.facts.invalidate_cse_gpr(h);
                     return h;
                 }
                 *s = None;
@@ -1713,10 +1383,10 @@ impl X86RegCache {
                     continue;
                 }
                 let ok = match (pass, self.gprs[i]) {
-                    (0, None) => !self.is_gpr_in_cse(hw),
+                    (0, None) => !self.facts.is_gpr_in_cse(hw),
                     (1, None) => true,
                     (2, Some((r, _, _))) => {
-                        !liveness.is_live_in(cur_idx, r) && !self.is_gpr_in_cse(hw)
+                        !liveness.is_live_in(cur_idx, r) && !self.facts.is_gpr_in_cse(hw)
                     }
                     (3, Some((r, _, _))) => !liveness.is_live_in(cur_idx, r),
                     _ => false,
@@ -1757,7 +1427,7 @@ impl X86RegCache {
             asm.emit_store_i64(regs_base, i32::from(old_r) * 8, old_hw);
         }
         let hw = self.gpr_regs[idx];
-        self.invalidate_cse_gpr(hw);
+        self.facts.invalidate_cse_gpr(hw);
         self.gprs[idx] = Some((dst, hw, false));
         hw
     }
@@ -1770,9 +1440,9 @@ impl X86RegCache {
         let len = self.fp_regs.len();
         for i in 0..len {
             let hw = self.fp_regs[i];
-            if self.fps[i].is_none() && hw != avoid && !self.is_fp_in_cse(hw) {
+            if self.fps[i].is_none() && hw != avoid && !self.facts.is_fp_in_cse(hw) {
                 asm.emit_movsd_load(hw, regs_base, disp);
-                self.invalidate_cse_fp(hw);
+                self.facts.invalidate_cse_fp(hw);
                 self.fps[i] = Some((vbc, hw, false));
                 return hw;
             }
@@ -1781,7 +1451,7 @@ impl X86RegCache {
             let hw = self.fp_regs[i];
             if self.fps[i].is_none() && hw != avoid {
                 asm.emit_movsd_load(hw, regs_base, disp);
-                self.invalidate_cse_fp(hw);
+                self.facts.invalidate_cse_fp(hw);
                 self.fps[i] = Some((vbc, hw, false));
                 return hw;
             }
@@ -1804,9 +1474,9 @@ impl X86RegCache {
     ) -> u8 {
         self.invalidate_gpr_slot_only(dst);
         self.set_fp_const(dst, None);
-        self.set_reg_vn(dst, 0);
+        self.facts.set_reg_vn(dst, 0);
         if let Some(hw) = self.find_promoted_fp(dst) {
-            self.invalidate_cse_fp(hw);
+            self.facts.invalidate_cse_fp(hw);
             return hw;
         }
         let len = self.fp_regs.len();
@@ -1817,7 +1487,7 @@ impl X86RegCache {
                 let h = *hw;
                 if h != avoid_a && h != avoid_b {
                     *dirty = false;
-                    self.invalidate_cse_fp(h);
+                    self.facts.invalidate_cse_fp(h);
                     return h;
                 }
                 *s = None;
@@ -1831,10 +1501,10 @@ impl X86RegCache {
                     continue;
                 }
                 let ok = match (pass, self.fps[i]) {
-                    (0, None) => !self.is_fp_in_cse(hw),
+                    (0, None) => !self.facts.is_fp_in_cse(hw),
                     (1, None) => true,
                     (2, Some((r, _, _))) => {
-                        !liveness.is_live_in(cur_idx, r) && !self.is_fp_in_cse(hw)
+                        !liveness.is_live_in(cur_idx, r) && !self.facts.is_fp_in_cse(hw)
                     }
                     (3, Some((r, _, _))) => !liveness.is_live_in(cur_idx, r),
                     _ => false,
@@ -1875,7 +1545,7 @@ impl X86RegCache {
             asm.emit_movsd_store(regs_base, i32::from(old_r) * 8, old_hw);
         }
         let hw = self.fp_regs[idx];
-        self.invalidate_cse_fp(hw);
+        self.facts.invalidate_cse_fp(hw);
         self.fps[idx] = Some((dst, hw, false));
         hw
     }
@@ -1906,16 +1576,16 @@ impl X86RegCache {
             return false;
         };
         let hw = self.gprs[slot_i].unwrap().1;
-        let src_vn = self.vn_of(src);
+        let src_vn = self.facts.vn_of(src);
         let cval = self.known_const_val(src);
         self.invalidate_fp_slot_only(dst);
         self.invalidate_gpr_slot_only(dst);
         self.gprs[slot_i] = Some((dst, hw, false));
         self.finish_int_store(asm, regs_base, dst, hw, need_mem);
         self.set_known_const(dst, cval);
-        self.set_reg_vn(dst, src_vn);
+        self.facts.set_reg_vn(dst, src_vn);
         self.set_known_const(src, None);
-        self.set_reg_vn(src, 0);
+        self.facts.set_reg_vn(src, 0);
         true
     }
 
@@ -1945,16 +1615,16 @@ impl X86RegCache {
             return false;
         };
         let xhw = self.fps[slot_i].unwrap().1;
-        let src_vn = self.vn_of(src);
+        let src_vn = self.facts.vn_of(src);
         let fp_const = self.known_fp_const_bits(src);
         self.invalidate_gpr_slot_only(dst);
         self.invalidate_fp_slot_only(dst);
         self.fps[slot_i] = Some((dst, xhw, false));
         self.finish_float_xmm_store(asm, regs_base, dst, xhw, need_mem);
         self.set_fp_const(dst, fp_const);
-        self.set_reg_vn(dst, src_vn);
+        self.facts.set_reg_vn(dst, src_vn);
         self.set_fp_const(src, None);
-        self.set_reg_vn(src, 0);
+        self.facts.set_reg_vn(src, 0);
         true
     }
 
@@ -1974,7 +1644,7 @@ impl X86RegCache {
         if self.find_gpr(dst) == Some(hit_hw) {
             self.invalidate_fp_slot_only(dst);
             self.set_known_const(dst, None);
-            self.set_reg_vn(dst, res_vn);
+            self.facts.set_reg_vn(dst, res_vn);
             self.finish_int_store(asm, regs_base, dst, hit_hw, need_mem);
             return;
         }
@@ -1990,20 +1660,20 @@ impl X86RegCache {
             if can_claim {
                 if let Some((old_r, _, _)) = self.gprs[slot_i] {
                     self.set_known_const(old_r, None);
-                    self.set_reg_vn(old_r, 0);
+                    self.facts.set_reg_vn(old_r, 0);
                 }
                 self.invalidate_fp_slot_only(dst);
                 self.invalidate_gpr_slot_only(dst);
                 self.gprs[slot_i] = Some((dst, hit_hw, false));
                 self.finish_int_store(asm, regs_base, dst, hit_hw, need_mem);
-                self.set_reg_vn(dst, res_vn);
+                self.facts.set_reg_vn(dst, res_vn);
                 return;
             }
         }
         let rd = self.alloc_gpr_dst(asm, regs_base, liveness, cur_idx, dst, hit_hw, 255);
         asm.emit_mov_rr(rd, hit_hw);
         self.finish_int_store(asm, regs_base, dst, rd, need_mem);
-        self.set_reg_vn(dst, res_vn);
+        self.facts.set_reg_vn(dst, res_vn);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2022,7 +1692,7 @@ impl X86RegCache {
         if self.find_fp(dst) == Some(hit_xhw) {
             self.invalidate_gpr_slot_only(dst);
             self.set_fp_const(dst, None);
-            self.set_reg_vn(dst, res_vn);
+            self.facts.set_reg_vn(dst, res_vn);
             self.finish_float_xmm_store(asm, regs_base, dst, hit_xhw, need_mem);
             return;
         }
@@ -2038,26 +1708,26 @@ impl X86RegCache {
             if can_claim {
                 if let Some((old_r, _, _)) = self.fps[slot_i] {
                     self.set_fp_const(old_r, None);
-                    self.set_reg_vn(old_r, 0);
+                    self.facts.set_reg_vn(old_r, 0);
                 }
                 self.invalidate_gpr_slot_only(dst);
                 self.invalidate_fp_slot_only(dst);
                 self.fps[slot_i] = Some((dst, hit_xhw, false));
                 self.finish_float_xmm_store(asm, regs_base, dst, hit_xhw, need_mem);
-                self.set_reg_vn(dst, res_vn);
+                self.facts.set_reg_vn(dst, res_vn);
                 return;
             }
         }
         let xd = self.alloc_fp_dst(asm, regs_base, liveness, cur_idx, dst, hit_xhw, 255);
         asm.emit_movapd_rr(xd, hit_xhw);
         self.finish_float_xmm_store(asm, regs_base, dst, xd, need_mem);
-        self.set_reg_vn(dst, res_vn);
+        self.facts.set_reg_vn(dst, res_vn);
     }
 
     fn bind_gpr_exact(&mut self, dst: u16, hw: u8, const_val: Option<i64>) {
         self.invalidate(dst);
         self.set_known_const(dst, const_val);
-        self.invalidate_cse_gpr(hw);
+        self.facts.invalidate_cse_gpr(hw);
         if let Some(idx) = self.gpr_regs.iter().position(|&r| r == hw) {
             self.gprs[idx] = Some((dst, hw, false));
         }
@@ -4814,14 +4484,14 @@ pub fn emit_region_for_abi(
                             src.0,
                             need_mem,
                         ) {
-                            let src_vn = cache.vn_of(src.0);
+                            let src_vn = cache.facts.vn_of(src.0);
                             let cval = cache.known_const_val(src.0);
                             let rs = cache.read_int(&mut asm, RBX, src.0, R10);
                             let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, rs, 255);
                             asm.emit_mov_rr(rd, rs);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
                             cache.set_known_const(dst.0, cval);
-                            cache.set_reg_vn(dst.0, src_vn);
+                            cache.facts.set_reg_vn(dst.0, src_vn);
                         }
                     } else if kind == ScalarSlotKind::Float {
                         if !cache.try_rename_dead_fp_slot(
@@ -4834,14 +4504,14 @@ pub fn emit_region_for_abi(
                             src.0,
                             need_mem,
                         ) {
-                            let src_vn = cache.vn_of(src.0);
+                            let src_vn = cache.facts.vn_of(src.0);
                             let fp_const = cache.known_fp_const_bits(src.0);
                             let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                             let xd = cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, xs, 255);
                             asm.emit_movapd_rr(xd, xs);
                             cache.finish_float_xmm_store(&mut asm, RBX, dst.0, xd, need_mem);
                             cache.set_fp_const(dst.0, fp_const);
-                            cache.set_reg_vn(dst.0, src_vn);
+                            cache.facts.set_reg_vn(dst.0, src_vn);
                         }
                     } else {
                         cache.invalidate(dst.0);
@@ -5106,7 +4776,7 @@ pub fn emit_region_for_abi(
                                 need_mem,
                             )
                         {
-                            let src_vn = cache.vn_of(src.0);
+                            let src_vn = cache.facts.vn_of(src.0);
                             let fp_const = cache.known_fp_const_bits(src.0);
                             let xs = cache.read_float(&mut asm, RBX, src.0, 255);
                             let xd =
@@ -5114,7 +4784,7 @@ pub fn emit_region_for_abi(
                             asm.emit_movapd_rr(xd, xs);
                             cache.finish_float_xmm_store(&mut asm, RBX, dst.0, xd, need_mem);
                             cache.set_fp_const(dst.0, fp_const);
-                            cache.set_reg_vn(dst.0, src_vn);
+                            cache.facts.set_reg_vn(dst.0, src_vn);
                         }
                     }
                     _ => unreachable!("verified CvtToF requires Int/Bool/Float"),
@@ -5140,7 +4810,7 @@ pub fn emit_region_for_abi(
                                 src.0,
                                 need_mem,
                             ) {
-                                let src_vn = cache.vn_of(src.0);
+                                let src_vn = cache.facts.vn_of(src.0);
                                 let cval = cache.known_const_val(src.0);
                                 let rs = cache.read_int(&mut asm, RBX, src.0, R10);
                                 let rd = cache.alloc_gpr_dst(
@@ -5155,7 +4825,7 @@ pub fn emit_region_for_abi(
                                 asm.emit_mov_rr(rd, rs);
                                 cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
                                 cache.set_known_const(dst.0, cval);
-                                cache.set_reg_vn(dst.0, src_vn);
+                                cache.facts.set_reg_vn(dst.0, src_vn);
                             }
                         }
                     }
@@ -5190,7 +4860,9 @@ pub fn emit_region_for_abi(
                 BinaryIntOp::Add => {
                     let op_a = cache.cse_operand(a.0);
                     let op_b = cache.cse_operand(b.0);
-                    if let Some((res_vn, hit_hw)) = cache.find_bin_cse(CseBinOp::Add, op_a, op_b) {
+                    if let Some((res_vn, hit_hw)) =
+                        cache.facts.find_bin_cse(CseBinOp::Add, op_a, op_b)
+                    {
                         cache.emit_int_cse_hit(
                             &mut asm,
                             RBX,
@@ -5241,15 +4913,19 @@ pub fn emit_region_for_abi(
                             rd
                         };
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                        let res_vn = cache.fresh_vn();
-                        cache.set_reg_vn(dst.0, res_vn);
-                        cache.insert_bin_cse(CseBinOp::Add, op_a, op_b, res_vn, rd);
+                        let res_vn = cache.facts.fresh_vn();
+                        cache.facts.set_reg_vn(dst.0, res_vn);
+                        cache
+                            .facts
+                            .insert_bin_cse(CseBinOp::Add, op_a, op_b, res_vn, rd);
                     }
                 }
                 BinaryIntOp::Sub => {
                     let op_a = cache.cse_operand(a.0);
                     let op_b = cache.cse_operand(b.0);
-                    if let Some((res_vn, hit_hw)) = cache.find_bin_cse(CseBinOp::Sub, op_a, op_b) {
+                    if let Some((res_vn, hit_hw)) =
+                        cache.facts.find_bin_cse(CseBinOp::Sub, op_a, op_b)
+                    {
                         cache.emit_int_cse_hit(
                             &mut asm,
                             RBX,
@@ -5295,15 +4971,19 @@ pub fn emit_region_for_abi(
                             rd
                         };
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                        let res_vn = cache.fresh_vn();
-                        cache.set_reg_vn(dst.0, res_vn);
-                        cache.insert_bin_cse(CseBinOp::Sub, op_a, op_b, res_vn, rd);
+                        let res_vn = cache.facts.fresh_vn();
+                        cache.facts.set_reg_vn(dst.0, res_vn);
+                        cache
+                            .facts
+                            .insert_bin_cse(CseBinOp::Sub, op_a, op_b, res_vn, rd);
                     }
                 }
                 BinaryIntOp::Mul => {
                     let op_a = cache.cse_operand(a.0);
                     let op_b = cache.cse_operand(b.0);
-                    if let Some((res_vn, hit_hw)) = cache.find_bin_cse(CseBinOp::Mul, op_a, op_b) {
+                    if let Some((res_vn, hit_hw)) =
+                        cache.facts.find_bin_cse(CseBinOp::Mul, op_a, op_b)
+                    {
                         cache.emit_int_cse_hit(
                             &mut asm,
                             RBX,
@@ -5362,9 +5042,11 @@ pub fn emit_region_for_abi(
                             rd
                         };
                         cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                        let res_vn = cache.fresh_vn();
-                        cache.set_reg_vn(dst.0, res_vn);
-                        cache.insert_bin_cse(CseBinOp::Mul, op_a, op_b, res_vn, rd);
+                        let res_vn = cache.facts.fresh_vn();
+                        cache.facts.set_reg_vn(dst.0, res_vn);
+                        cache
+                            .facts
+                            .insert_bin_cse(CseBinOp::Mul, op_a, op_b, res_vn, rd);
                     }
                 }
                 BinaryIntOp::Div | BinaryIntOp::Mod => {
@@ -5998,7 +5680,7 @@ pub fn emit_region_for_abi(
                     unreachable!("verified GetE requires ArrayView");
                 };
                 let idx_op = cache.cse_operand(idx_reg.0);
-                if let Some((res_vn, hit_hw)) = cache.find_gete_cse(view_idx, idx_op, elem) {
+                if let Some((res_vn, hit_hw)) = cache.facts.find_gete_cse(view_idx, idx_op, elem) {
                     match elem {
                         ArrayElemKind::Float => cache.emit_float_cse_hit(
                             &mut asm,
@@ -6026,7 +5708,7 @@ pub fn emit_region_for_abi(
                 } else {
                     let fixed_len = view_fixed_len(region, view_idx);
                     let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                    if !cache.is_bound_checked(view_idx, fixed_len, idx_op) {
+                    if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
                         if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
                             asm.emit_cmp_imm(ridx, imm);
                         } else {
@@ -6040,7 +5722,7 @@ pub fn emit_region_for_abi(
                             vbc_pc: item.pc,
                             flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                         });
-                        cache.record_bound_checked(view_idx, fixed_len, idx_op);
+                        cache.facts.record_bound_checked(view_idx, fixed_len, idx_op);
                     }
                     let data_hw = pinned.load_view_data(&mut asm, view_idx, R11);
                     asm.emit_load_sib8(RAX, data_hw, ridx);
@@ -6057,9 +5739,9 @@ pub fn emit_region_for_abi(
                                 cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_movq_xmm_gpr(xd, RAX);
                             cache.finish_float_gpr_store(&mut asm, RBX, dst.0, RAX, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, xd);
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_gete_cse(view_idx, idx_op, elem, res_vn, xd);
                         }
                         ArrayElemKind::Int => {
                             asm.emit_mov_rr(R10, RAX);
@@ -6078,18 +5760,18 @@ pub fn emit_region_for_abi(
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_mov_rr(rd, RAX);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
                         }
                         ArrayElemKind::TaggedValue => {
                             let rd =
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_mov_rr(rd, RAX);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
                         }
                     }
                 }
@@ -6112,7 +5794,7 @@ pub fn emit_region_for_abi(
                 let idx_op = cache.cse_operand(idx_reg.0);
                 let fixed_len = view_fixed_len(region, view_idx);
                 let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                if !cache.is_bound_checked(view_idx, fixed_len, idx_op) {
+                if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
                     if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
                         asm.emit_cmp_imm(ridx, imm);
                     } else {
@@ -6126,7 +5808,9 @@ pub fn emit_region_for_abi(
                         vbc_pc: item.pc,
                         flush: cache.snapshot_dirty_for_deopt(&liveness, idx),
                     });
-                    cache.record_bound_checked(view_idx, fixed_len, idx_op);
+                    cache
+                        .facts
+                        .record_bound_checked(view_idx, fixed_len, idx_op);
                 }
                 match elem {
                     ArrayElemKind::Float => {
@@ -6170,7 +5854,13 @@ pub fn emit_region_for_abi(
                         unreachable!("verified SetE rejects TaggedValue")
                     }
                 }
-                cache.clear_gete_cse();
+                let resident = match elem {
+                    ArrayElemKind::Float => cache.find_fp(val.0),
+                    ArrayElemKind::Int => cache.find_gpr(val.0),
+                    ArrayElemKind::TaggedValue => None,
+                };
+                let value = resident.map(|hw| (cache.facts.vn_of(val.0), hw));
+                cache.facts.after_sete(view_idx, idx_op, elem, value);
             }
             Instruction::GetF {
                 dst,
@@ -6190,7 +5880,9 @@ pub fn emit_region_for_abi(
                     }
                     Some(ScalarSlotKind::Float) => {
                         if let Some((res_vn, hit_xhw)) =
-                            cache.find_getf_cse(view_idx, field_slot, ScalarSlotKind::Float)
+                            cache
+                                .facts
+                                .find_getf_cse(view_idx, field_slot, ScalarSlotKind::Float)
                         {
                             cache.emit_float_cse_hit(
                                 &mut asm,
@@ -6217,9 +5909,9 @@ pub fn emit_region_for_abi(
                                 cache.alloc_fp_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_movq_xmm_gpr(xd, RAX);
                             cache.finish_float_gpr_store(&mut asm, RBX, dst.0, RAX, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_getf_cse(
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_getf_cse(
                                 view_idx,
                                 field_slot,
                                 ScalarSlotKind::Float,
@@ -6230,7 +5922,9 @@ pub fn emit_region_for_abi(
                     }
                     Some(ScalarSlotKind::Int) => {
                         if let Some((res_vn, hit_hw)) =
-                            cache.find_getf_cse(view_idx, field_slot, ScalarSlotKind::Int)
+                            cache
+                                .facts
+                                .find_getf_cse(view_idx, field_slot, ScalarSlotKind::Int)
                         {
                             cache.emit_int_cse_hit(
                                 &mut asm,
@@ -6262,9 +5956,9 @@ pub fn emit_region_for_abi(
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_mov_rr(rd, RAX);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_getf_cse(
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_getf_cse(
                                 view_idx,
                                 field_slot,
                                 ScalarSlotKind::Int,
@@ -6275,7 +5969,9 @@ pub fn emit_region_for_abi(
                     }
                     Some(ScalarSlotKind::Bool) => {
                         if let Some((res_vn, hit_hw)) =
-                            cache.find_getf_cse(view_idx, field_slot, ScalarSlotKind::Bool)
+                            cache
+                                .facts
+                                .find_getf_cse(view_idx, field_slot, ScalarSlotKind::Bool)
                         {
                             cache.emit_int_cse_hit(
                                 &mut asm,
@@ -6305,9 +6001,9 @@ pub fn emit_region_for_abi(
                                 cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
                             asm.emit_mov_rr(rd, RAX);
                             cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
-                            let res_vn = cache.fresh_vn();
-                            cache.set_reg_vn(dst.0, res_vn);
-                            cache.insert_getf_cse(
+                            let res_vn = cache.facts.fresh_vn();
+                            cache.facts.set_reg_vn(dst.0, res_vn);
+                            cache.facts.insert_getf_cse(
                                 view_idx,
                                 field_slot,
                                 ScalarSlotKind::Bool,
@@ -6383,7 +6079,7 @@ pub fn emit_region_for_abi(
                     }
                     other => unreachable!("verified SetF unexpected field kind: {other:?}"),
                 }
-                cache.clear_getf_cse();
+                cache.facts.clear_view_reads();
             }
             Instruction::Jmp { .. } => {
                 let (target_idx, target_pc, is_backedge) =
