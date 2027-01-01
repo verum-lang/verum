@@ -32,6 +32,7 @@ pub mod paid_continuation;
 pub mod paid_domain;
 pub mod paid_embedding;
 pub mod paid_embedding_scope;
+pub mod paid_embedding_slots;
 pub mod paid_exposure;
 pub mod paid_lifecycle;
 pub mod paid_prefix;
