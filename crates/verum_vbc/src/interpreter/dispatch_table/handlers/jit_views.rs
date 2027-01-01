@@ -348,3 +348,20 @@ pub(crate) fn resolve_chain_owners(
     }
     true
 }
+
+/// Shared entries have a single validated read-only layout. An interior
+/// reference could point through a slot written between its two uses.
+pub(crate) fn stable_osr_owners(
+    state: &InterpreterState,
+    base: u32,
+    params: &[VerifiedArrayViewParam],
+) -> bool {
+    state.registers.direct_access()
+        && params.iter().enumerate().all(|(slot, p)| {
+            let v = state.registers.get(base, Reg(p.param_idx));
+            !p.writable
+                && usize::from(p.view_idx) == slot
+                && v.is_regular_ptr()
+                && !state.cbgr_mutable_ptrs.contains(&v.as_ptr::<u8>().addr())
+        })
+}

@@ -20,6 +20,10 @@ mod body_admission;
 mod osr_chain;
 
 #[cfg(test)]
+#[path = "../../tests/interpreter/jit_osr_guarded_join.rs"]
+mod osr_guarded_join;
+
+#[cfg(test)]
 #[path = "../../tests/interpreter/jit_osr_resumes.rs"]
 mod osr_resumes;
 
@@ -689,6 +693,7 @@ impl OsrWrite {
 enum OsrNormalExits {
     Single { len: u16, pc: u32, start: u32 },
     Other(Box<[u32]>),
+    Guarded(Box<verify::guarded_join::Contract>),
 }
 
 const _: () = assert!(size_of::<OsrNormalExits>() <= size_of::<List<u32>>());
@@ -713,6 +718,7 @@ impl OsrNormalExits {
         match self {
             Self::Single { pc, .. } => std::slice::from_ref(pc),
             Self::Other(pcs) => pcs,
+            Self::Guarded(gap) => std::slice::from_ref(&gap.normal),
         }
     }
 
@@ -799,7 +805,9 @@ impl OsrResumes {
                     .and_then(|tail| tail.get(..usize::from(*len)));
                 (row, true)
             }
-            Some(other @ OsrNormalExits::Other(_)) => (self.at(pc), other.pcs().contains(&pc)),
+            Some(other @ (OsrNormalExits::Other(_) | OsrNormalExits::Guarded(_))) => {
+                (self.at(pc), other.pcs().contains(&pc))
+            }
             _ => (self.at(pc), false),
         };
         let row = row.ok_or_else(|| InterpreterError::InvalidBytecode {
@@ -1319,17 +1327,67 @@ impl JitCache {
             let Ok(joined) = u16::try_from(skipped) else {
                 continue;
             };
+            // Ordinary chains have no internal side exits. Additional
+            // guarded pairs must retain the exact original head exits.
+            let contract = if long
+                .region
+                .instructions
+                .iter()
+                .take(long.region.instructions.len() - long.exit_pcs.len())
+                .any(|op| op.deopt_to_tier0)
+            {
+                let [start] = installed[head].exits.pcs() else {
+                    continue;
+                };
+                if joined != 1 {
+                    continue;
+                }
+                let Some(c) = verify::guarded_join::Contract::link(
+                    &long,
+                    *start,
+                    installed[head + 1].entry_pc,
+                ) else {
+                    continue;
+                };
+                Some(c)
+            } else {
+                None
+            };
             if let Some(p) = prepare(long) {
-                targets.push((head, joined, p));
+                if let Some(c) = contract {
+                    let short = &installed[head];
+                    if p.window_words < short.window_words
+                        || p.osr.region.frame_reg_count != short.frame_reg_count
+                        || p.osr.region.view_params != short.view_params
+                        || !p.osr.live_in_scalars.starts_with(&short.live_in_scalars)
+                        || p.resumes.at(c.side).is_none()
+                        || p.resumes.at(c.normal).is_none()
+                        || short.resumes.rows.keys().any(|&pc| {
+                            pc < c.side
+                                && !short.exits.pcs().contains(&pc)
+                                && p.resumes.at(pc).is_none()
+                        })
+                        || p.resumes
+                            .rows
+                            .keys()
+                            .any(|&pc| pc < c.side && short.resumes.at(pc).is_none())
+                    {
+                        continue;
+                    }
+                }
+                targets.push((head, joined, contract, p));
             }
         }
         let chunks: List<_> = targets
             .iter()
-            .map(|(_, _, p)| p.emitted.code.as_slice())
+            .map(|(_, _, _, p)| p.emitted.code.as_slice())
             .collect();
         if let Ok(ptrs) = arena.allocate_batch(chunks.as_slice()) {
-            for ((head, joined, p), ptr) in targets.into_iter().zip(ptrs) {
+            for ((head, joined, contract, p), ptr) in targets.into_iter().zip(ptrs) {
                 let mut chain = Self::finalize_osr_loop(p, ptr);
+                if let Some(c) = contract {
+                    chain.exits = OsrNormalExits::Guarded(Box::new(c));
+                }
                 chain.joined_exits = joined;
                 installed[head].chain = Some(Box::new(chain));
             }
@@ -2312,7 +2370,8 @@ pub(crate) fn try_execute_live_osr_loop(
         // Keep the head active when any extra loan or owner check fails.
         // Only the newly appended slots need resolution. No write to the
         // verified prefix or to the guest frame occurs before selection.
-        let loop_entry = loop_entry.for_budget(allowance, before, |chain| {
+        let short = loop_entry;
+        let mut loop_entry = loop_entry.for_budget(allowance, before, |chain| {
             use crate::interpreter::dispatch_table::handlers::jit_views;
             // A later call can require a deeper stack or a wider register
             // window. Keep the admitted head if the extra demand cannot fit.
@@ -2323,10 +2382,34 @@ pub(crate) fn try_execute_live_osr_loop(
                 return false;
             }
             let params = chain.view_params.as_slice();
+            if let OsrNormalExits::Guarded(gap) = &chain.exits {
+                // Only a direct owner can survive the suppressed boundary.
+                // The head has already checked its complete heap layout.
+                return !state.config.count_instructions
+                    && (gap.retired.is_none() || state.config.typed_copy_limits.max_work != 0)
+                    && jit_views::stable_osr_owners(state, reg_base, params);
+            }
             let views = &mut stack_views[..params.len()];
             jit_views::resolve_chain_owners(state, reg_base, params, view_params.len(), views)
                 && chain_views_disjoint(params, views)
         });
+
+        let mut storage = EMPTY_WINDOW;
+        let mut buf = register_window(&mut storage, loop_entry.window_words)?;
+        for (idx, &(reg_idx, kind)) in loop_entry.live_in_scalars.iter().enumerate() {
+            let val = state.registers.get(reg_base, Reg(reg_idx));
+            let Some(raw) = unbox_slot_kind(val, kind) else {
+                if idx >= short.live_in_scalars.len()
+                    && matches!(loop_entry.exits, OsrNormalExits::Guarded(_))
+                {
+                    loop_entry = short;
+                    buf = &mut buf[..usize::from(short.window_words)];
+                    break;
+                }
+                return Ok(LiveJitStep::Skipped);
+            };
+            buf[usize::from(reg_idx)] = raw;
+        }
 
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
             65_536
@@ -2341,18 +2424,6 @@ pub(crate) fn try_execute_live_osr_loop(
             fuel = fuel.min(segments - 1);
         } else if !fits_unmetered(before, loop_entry.max_segment_steps, true) {
             return Ok(LiveJitStep::Skipped);
-        }
-
-        let mut storage = EMPTY_WINDOW;
-        let buf = register_window(&mut storage, loop_entry.window_words)?;
-
-        // Strictly validate and unbox every live-in scalar register.
-        for &(reg_idx, kind) in loop_entry.live_in_scalars.iter() {
-            let val = state.registers.get(reg_base, Reg(reg_idx));
-            let Some(raw) = unbox_slot_kind(val, kind) else {
-                return Ok(LiveJitStep::Skipped);
-            };
-            buf[usize::from(reg_idx)] = raw;
         }
 
         let view_len = loop_entry.view_params.len();
@@ -2410,7 +2481,32 @@ pub(crate) fn try_execute_live_osr_loop(
                 state.global_instruction_count.saturating_add(exit.consumed(fuel));
         }
 
-        clean_loop_exit = loop_entry.resumes.restore(
+        let mut resumes = &loop_entry.resumes;
+        if let OsrNormalExits::Guarded(gap) = &loop_entry.exits {
+            if vbc_pc < gap.side {
+                // Prior bailouts use exactly the original write set.
+                resumes = &short.resumes;
+            } else {
+                // There is no transfer inside the straight-line prefix.
+                // Both the side exit and every subsequent transfer have
+                // already passed the one optional private scalar drop.
+                if let Some(slot) = gap.retired {
+                    crate::interpreter::dispatch_table::handlers::cbgr::retire_register(
+                        &mut state.registers,
+                        reg_base,
+                        slot,
+                    );
+                }
+                if !metered {
+                    state.global_instruction_count += u64::from(if vbc_pc == gap.side {
+                        gap.prefix_steps
+                    } else {
+                        gap.joined_steps
+                    });
+                }
+            }
+        }
+        clean_loop_exit = resumes.restore(
             vbc_pc,
             loop_entry.exits.for_status(status),
             state,

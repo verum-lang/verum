@@ -724,7 +724,23 @@ pub(crate) fn borrowed_site(
         )
 }
 
-pub(crate) fn borrowed_receiver(state: &InterpreterState, src: Reg) -> Option<Value> {
+/// One physical loan and the pointer *stored in* its slot, observed together.
+/// This identifies a binding, not a live heap object. Only the immediately
+/// adjacent, non-suspending reader edge may compare two such observations.
+pub(crate) struct ReaderLoan {
+    pub(crate) reference: Value,
+    owner: Value,
+}
+
+impl ReaderLoan {
+    #[inline]
+    pub(crate) fn same_binding(&self, next: &Self) -> bool {
+        self.reference.bits() == next.reference.bits() && self.owner.bits() == next.owner.bits()
+    }
+}
+
+#[inline]
+pub(crate) fn borrowed_receiver(state: &InterpreterState, src: Reg) -> Option<ReaderLoan> {
     if state.cbgr_deref_source.is_some_and(|(reg, _)| reg == src.0) {
         return None;
     }
@@ -733,7 +749,10 @@ pub(crate) fn borrowed_receiver(state: &InterpreterState, src: Reg) -> Option<Va
     if value.is_nil() || !value.is_regular_ptr() {
         return None;
     }
-    Some(super::cbgr::register_loan(state, src))
+    Some(ReaderLoan {
+        reference: super::cbgr::register_loan(state, src),
+        owner: value,
+    })
 }
 
 #[inline]

@@ -87,6 +87,39 @@ fn row_with_fields(vm: &mut Interpreter, fields: [Value; 3]) -> Value {
 }
 
 #[test]
+fn reader_transfer_requires_both_the_same_slot_loan_and_the_same_owner() {
+    let mut vm = Interpreter::new(VbcModule::new("reader_binding".into()).into());
+    vm.state
+        .call_stack
+        .push_frame(FunctionId(0), 2, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(2);
+    let a = row(&mut vm, 2);
+    let b = row(&mut vm, 2);
+    let loan = |vm: &Interpreter, reg| handlers::borrowed_receiver(&vm.state, Reg(reg)).unwrap();
+
+    vm.state.set_reg(Reg(0), a);
+    let first = loan(&vm, 0);
+    assert!(first.same_binding(&loan(&vm, 0)));
+    // Ordinary moves preserve a slot's generation. Equal CBGR references
+    // therefore cannot distinguish different records of the same shape.
+    vm.state.set_reg(Reg(0), b);
+    let moved = loan(&vm, 0);
+    assert_eq!(first.reference.bits(), moved.reference.bits());
+    assert!(!first.same_binding(&moved));
+
+    vm.state.set_reg(Reg(1), b);
+    assert!(!moved.same_binding(&loan(&vm, 1)));
+    vm.state.registers.bump_generation(0);
+    let fresh = loan(&vm, 0);
+    assert_ne!(fresh.reference.bits(), moved.reference.bits());
+    assert!(!moved.same_binding(&fresh));
+    assert!(fresh.same_binding(&loan(&vm, 0)));
+    vm.state.cbgr_deref_source = Some((0, b.as_ptr::<u8>().addr()));
+    assert!(handlers::borrowed_receiver(&vm.state, Reg(0)).is_none());
+}
+
+#[test]
 fn a_live_field_loan_can_change_between_readers_of_the_same_record() {
     let mut vm = Interpreter::new(VbcModule::new("borrowed_field".into()).into());
     vm.state
@@ -97,7 +130,9 @@ fn a_live_field_loan_can_change_between_readers_of_the_same_record() {
     let first = vm.alloc_list(&[3, 5].map(Value::from_i64)).unwrap();
     let second = vm.alloc_list(&[7, 11].map(Value::from_i64)).unwrap();
     vm.state.set_reg(Reg(1), first);
-    let slot = handlers::borrowed_receiver(&vm.state, Reg(1)).unwrap();
+    let slot = handlers::borrowed_receiver(&vm.state, Reg(1))
+        .unwrap()
+        .reference;
     let indirect = row_with_fields(&mut vm, [slot, first, second]);
     let direct = row_with_fields(&mut vm, [first, first, second]);
     let mut calls = readers(2);
@@ -106,7 +141,9 @@ fn a_live_field_loan_can_change_between_readers_of_the_same_record() {
         let plan = ViewPlan::pack(&[&layout, &layout], calls.as_mut_slice()).unwrap();
         let mut views = [JitArrayView::default(); 2];
         vm.state.set_reg(Reg(0), indirect);
-        let reference = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let reference = handlers::borrowed_receiver(&vm.state, Reg(0))
+            .unwrap()
+            .reference;
         // A normal call can resolve the current list at each entry. A
         // group would retain the first pointer across the write to r1.
         let actual = [first, second].map(|list| {
@@ -125,7 +162,9 @@ fn a_live_field_loan_can_change_between_readers_of_the_same_record() {
         });
         assert_ne!(actual[0], actual[1]);
         vm.state.set_reg(Reg(0), direct);
-        let reference = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let reference = handlers::borrowed_receiver(&vm.state, Reg(0))
+            .unwrap()
+            .reference;
         assert!(plan.resolve(&vm.state, reference, &mut views));
         assert_eq!(views[1].data, actual[0]);
     }
@@ -141,7 +180,9 @@ fn a_second_register_hop_does_not_prove_a_stable_group_receiver() {
     vm.state.registers.push_frame(2);
     let owner = row(&mut vm, 2);
     vm.state.set_reg(Reg(1), owner);
-    let inner = handlers::borrowed_receiver(&vm.state, Reg(1)).unwrap();
+    let inner = handlers::borrowed_receiver(&vm.state, Reg(1))
+        .unwrap()
+        .reference;
     vm.state.set_reg(Reg(0), inner);
     let outer = Value::cbgr_regref(0, vm.state.registers.get_generation(0), false);
     let mut views = [JitArrayView::default()];
@@ -190,7 +231,9 @@ fn mixed_windows_validate_each_projection_once_per_live_receiver() {
     for n in [2, 4] {
         let owner = row(&mut vm, n);
         vm.state.set_reg(Reg(0), owner);
-        let reference = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let reference = handlers::borrowed_receiver(&vm.state, Reg(0))
+            .unwrap()
+            .reference;
         assert!(plan.resolve(&vm.state, reference, &mut views));
         assert_eq!(views[1].len, n as u64);
         for (call, layout) in calls.iter().zip(layouts) {
@@ -215,7 +258,9 @@ fn mixed_windows_validate_each_projection_once_per_live_receiver() {
     let plan = ViewPlan::pack(&[&ab, &bounded], &mut calls.as_mut_slice()[..2]).unwrap();
     assert_eq!(plan.slots, 5);
     assert!(plan.copies.is_empty());
-    let reference = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+    let reference = handlers::borrowed_receiver(&vm.state, Reg(0))
+        .unwrap()
+        .reference;
     assert!(!plan.resolve(&vm.state, reference, &mut views[..5]));
 }
 
@@ -282,11 +327,15 @@ fn reader_edge_resolves_only_the_missing_suffix_at_the_second_ref() {
     let first = vm.alloc_list(&[Value::from_i64(3)]).unwrap();
     let second = vm.alloc_list(&[5, 7].map(Value::from_i64)).unwrap();
     vm.state.set_reg(Reg(1), second);
-    let indirect = handlers::borrowed_receiver(&vm.state, Reg(1)).unwrap();
+    let indirect = handlers::borrowed_receiver(&vm.state, Reg(1))
+        .unwrap()
+        .reference;
     for field in [second, indirect] {
         let owner = row_with_fields(&mut vm, [first, field, first]);
         vm.state.set_reg(Reg(0), owner);
-        let loan = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let loan = handlers::borrowed_receiver(&vm.state, Reg(0))
+            .unwrap()
+            .reference;
         let mut views = [JitArrayView::default(); 3];
         assert!(a.resolve(&vm.state, loan, &mut views[..2]));
         assert!(views[2].data.is_null());
@@ -331,7 +380,9 @@ fn reader_edge_fresh_field_requires_its_own_exact_extent() {
         let later = vm.alloc_list(&input[..len]).unwrap();
         let owner = row_with_fields(&mut vm, [fixed, later, fixed]);
         vm.state.set_reg(Reg(0), owner);
-        let loan = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let loan = handlers::borrowed_receiver(&vm.state, Reg(0))
+            .unwrap()
+            .reference;
         let mut views = [JitArrayView::default(); 3];
         assert!(plan.resolve(&vm.state, loan, &mut views[..2]));
         assert!(views[2].data.is_null());
@@ -364,5 +415,11 @@ fn reader_window_excludes_unreachable_slots_and_preserves_group_outputs() {
         for readers in 2..=MAX_READERS {
             assert_eq!(w.slots(readers), registers + readers);
         }
+    }
+}
+
+impl super::Group {
+    pub(in crate::jit) fn test_frame_bounds(&self) -> (usize, usize, usize) {
+        (self.window.registers(), self.room, self.frames)
     }
 }

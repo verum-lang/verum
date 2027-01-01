@@ -159,22 +159,18 @@ fn warm_second_child_division_fault_does_not_publish_a_group_or_duplicate_loans(
     assert_eq!(hits(&native), (before.0 + 1, before.1 + 2));
 }
 
-#[test]
-fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
+const DIVIDE: crate::module::FunctionId = crate::module::FunctionId(5);
+
+fn nested_image(ops: &[I], width: u16) -> (verum_common::List<u8>, u32) {
     use crate::{
         bytecode::encode_instructions_with_fixup,
         instruction::CompareOp,
-        jit::{JitArrayView, JitSlot, NativeExit, verify::ScalarSlotKind},
         module::{FunctionDescriptor, FunctionId, ParamDescriptor},
         typed_facts::TypedExecutionFacts,
         types::TypeRef,
     };
-    if !host_supports_native_jit() {
-        return;
-    }
     const SIGN: FunctionId = FunctionId(3);
     const ZERO: FunctionId = FunctionId(4);
-    const DIVIDE: FunctionId = FunctionId(5);
     let call = |id: FunctionId, dst| I::Call {
         dst: Reg(dst),
         func_id: id.0,
@@ -194,7 +190,7 @@ fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
         I::Ret { value: Reg(2) },
     ];
     let call_pc = encode_instructions_with_fixup(&wrapper[..3], &mut Default::default()) as u32;
-    let mut m = module(&wire(), Mutability::Immutable, &wrapper, 4);
+    let mut m = module(ops, Mutability::Immutable, &wrapper, width);
     let sign = [
         I::LoadI {
             dst: Reg(2),
@@ -250,7 +246,9 @@ fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
     for (id, name, ty, width, body) in [
         (SIGN, "sign", TypeId::FLOAT, 3, sign.as_slice()),
         (ZERO, "zero", TypeId::BOOL, 2, zero.as_slice()),
-        (DIVIDE, "divide", TypeId::INT, 3, divide.as_slice()),
+        // The out-of-line call must reserve more guest slots than either
+        // inline leaf uses. Only the three inline slots widen the wrapper.
+        (DIVIDE, "divide", TypeId::INT, 9, divide.as_slice()),
     ] {
         let mut f = FunctionDescriptor::new(m.intern_string(name));
         f.id = id;
@@ -268,6 +266,16 @@ fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
     m.finalize_header();
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
     let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+    (bytes, call_pc)
+}
+
+#[test]
+fn failed_nested_call_keeps_pre_call_float_and_bool_after_inline_slot_reuse() {
+    use crate::jit::{JitArrayView, JitSlot, NativeExit, verify::ScalarSlotKind};
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, call_pc) = nested_image(&wire(), 4);
     let mut slow = machine(&bytes, JitPolicy::Disabled);
     let mut native = machine(&bytes, JitPolicy::AllowNative);
     for n in [3, 4, -3] {
@@ -418,8 +426,7 @@ fn four_readers() -> (verum_common::List<u8>, u32) {
 
 // Observe the normal Ref probe before replay can overwrite a stray store.
 // Successful probes on either side rule out an inactive or unlinked site.
-fn check_probe(vm: &mut Interpreter, pc: u32) {
-    use crate::value::MAX_SMALL_INT;
+fn check_probe<const N: usize>(vm: &mut Interpreter, pc: u32, cases: &[(i64, Option<[i64; N]>)]) {
     let width = vm.state.module.get_function(ROOT).unwrap().register_count;
     vm.state
         .call_stack
@@ -448,26 +455,97 @@ fn check_probe(vm: &mut Interpreter, pc: u32) {
             hits(vm),
         )
     };
-    for x in [3, 1, MAX_SMALL_INT, 5] {
+    for &(x, expected) in cases {
         let input = row(vm, ROW, x);
         vm.state.set_reg(Reg(0), input);
-        for r in [Reg(4), Reg(5), Reg(6), Reg(7), super::tests::TEMP, ARG] {
+        for r in (4..4 + N as u16).map(Reg).chain([super::tests::TEMP, ARG]) {
             vm.state.set_reg(r, Value::from_i64(-100 - i64::from(r.0)));
         }
         vm.state.call_stack.set_pc(pc);
         let before = snapshot(vm);
         let committed = crate::jit::borrowed_run::execute(&mut vm.state, ROOT, pc).unwrap();
-        if x == 1 || x == MAX_SMALL_INT {
+        let Some(values) = expected else {
             assert!(!committed);
             assert_eq!(snapshot(vm), before);
-        } else {
-            assert!(committed);
-            assert_eq!(vm.state.get_reg(Reg(6)).try_as_i64(), Some(x + 1));
-            assert_eq!(vm.state.get_reg(Reg(7)).try_as_i64(), Some(x));
+            continue;
+        };
+        assert!(committed);
+        let (exits, calls) = before.5;
+        assert_eq!(hits(vm), (exits + 1, calls + N as u64));
+        assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - before.3, N as u64);
+        for (i, value) in values.into_iter().enumerate() {
+            let actual = vm.state.get_reg(Reg(4 + i as u16));
+            assert_eq!(actual.try_as_i64(), Some(value), "reader {i}, x={x}");
         }
     }
     let frame = vm.state.call_stack.pop_frame().unwrap();
     vm.state.registers.pop_frame(frame.reg_base);
+}
+
+#[test]
+fn inlined_reader_scratch_is_disjoint_from_earlier_group_results() {
+    use super::tests::group;
+    use crate::{
+        interpreter::CallStack,
+        jit::{JitSlot, verify::MAX_JIT_REGISTERS},
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    // Three live returns precede the widest reader. Its inline leaves
+    // reuse three slots. Only checking the first return would miss overlap
+    // because the first scratch argument is also x. End with a narrower
+    // reader to catch using the final child's width instead of the maximum.
+    let mut ops = verum_common::List::from_iter([I::Nop]);
+    let pc = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
+    for (i, id) in [LEAF, LEAF, LEAF, WRAPPER, LEAF].into_iter().enumerate() {
+        ops.extend(group(id, Reg(4 + i as u16)));
+    }
+    ops.push(I::Ret { value: Reg(7) });
+
+    for width in [4, MAX_JIT_REGISTERS - 3] {
+        let (bytes, _) = nested_image(&ops, width);
+        let mut slow = machine(&bytes, JitPolicy::Disabled);
+        let mut native = machine(&bytes, JitPolicy::AllowNative);
+        for x in [3, 4, -3] {
+            for vm in [&mut slow, &mut native] {
+                let input = row(vm, ROW, x);
+                let before = vm.state.stats.cbgr_stats.tier0_refs;
+                let value = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+                assert_eq!(value.try_as_i64(), Some(12 / x));
+                assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - before, 5);
+                assert!(vm.state.call_stack.is_empty());
+            }
+        }
+        let cache = native.state.baseline_jit().unwrap();
+        let JitSlot::Compiled(entry) = &cache.slots[WRAPPER.0 as usize] else {
+            panic!("missing compiled wrapper");
+        };
+        assert_eq!(entry.frame_reg_count, width);
+        assert_eq!(entry.register_count(), width + 3);
+        assert_eq!((entry.nested_frames, entry.nested_registers), (1, 9));
+        // Inspect the sealed layout too. A backend may keep an entire
+        // inline leaf in CPU registers without spilling any scratch word.
+        let group = cache.borrowed_group(ROOT, pc).unwrap();
+        let guest = usize::from(width);
+        assert_eq!(group.test_frame_bounds(), (guest + 3, guest + 9, 2));
+
+        // The nested child still needs guest frame admission. Denial and
+        // an actual division fault must leave every slot untouched.
+        native.state.call_stack = CallStack::with_max_depth(2);
+        check_probe::<5>(&mut native, pc, &[(3, None)]);
+        native.state.call_stack = CallStack::with_max_depth(3);
+        check_probe(
+            &mut native,
+            pc,
+            &[
+                (3, Some([3, 3, 3, 4, 3])),
+                (0, None),
+                (-4, Some([-4, -4, -4, -3, -4])),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -495,7 +573,16 @@ fn third_reader_fault_and_wide_return_leave_the_entire_probe_uncommitted() {
             assert_eq!(hits(&native), (before.0 + 1, before.1 + 4));
         }
     }
-    check_probe(&mut native, pc);
+    check_probe(
+        &mut native,
+        pc,
+        &[
+            (3, Some([3, 3, 4, 3])),
+            (1, None),
+            (MAX_SMALL_INT, None),
+            (5, Some([5, 5, 6, 5])),
+        ],
+    );
     let before = hits(&native);
     for vm in [&mut tier0, &mut native] {
         let input = row(vm, ROW, 1);

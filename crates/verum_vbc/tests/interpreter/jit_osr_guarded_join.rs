@@ -1,0 +1,470 @@
+//! A forward branch separates two read-only loops. Only the taken edge
+//! can keep the first validated descriptor through the second loop.
+use super::*;
+use crate::{
+    bytecode::{decode_instruction, encode_instructions_with_fixup},
+    instruction::{BinaryFloatOp, CompareOp, Instruction as I, UnaryFloatOp, UnaryIntOp},
+    interpreter::{InterpreterConfig, InterpreterImage},
+    module::{FunctionDescriptor, ParamDescriptor},
+    types::{TypeId, TypeRef},
+};
+const ENTRY: FunctionId = FunctionId(0);
+const N: Reg = Reg(0);
+const GATE: Reg = Reg(1);
+const SUM: Reg = Reg(2);
+const CELLS: Reg = Reg(3);
+const IDX: Reg = Reg(4);
+const VAL: Reg = Reg(5);
+const TEMP: Reg = Reg(6);
+const COND: Reg = Reg(7);
+
+#[derive(Debug, Clone, Copy)]
+enum Case {
+    Shared,
+    DifferentOwner,
+    ColdHead,
+    WrittenInteger,
+    ReplaceOwner,
+    ReuseDrop,
+    NoForwardEdge,
+    LongArm,
+    SideReturn(Reg),
+}
+
+fn image(case: Case) -> (Arc<VbcModule>, List<u32>) {
+    let mut m = VbcModule::new("guarded_join".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("twice"));
+    f.id = ENTRY;
+    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    f.register_count = 9;
+    for (name, ty) in [
+        ("n", TypeId::INT),
+        ("gate", TypeId::INT),
+        ("sum", TypeId::FLOAT),
+        ("cells", TypeId::LIST),
+    ] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+    }
+    let mut code = List::from_iter([
+        I::NewList {
+            dst: Reg(8),
+            capacity_hint: 0,
+        },
+        I::LoadI { dst: IDX, value: 0 },
+    ]);
+    for second in [false, true] {
+        if second {
+            code.push(I::LoadI {
+                dst: TEMP,
+                value: 1,
+            });
+            code.push(I::CmpI {
+                op: CompareOp::Lt,
+                dst: COND,
+                a: GATE,
+                b: TEMP,
+            });
+            code.push(I::DropTyped {
+                src: TEMP,
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            });
+            code.push(if matches!(case, Case::NoForwardEdge) {
+                I::Nop
+            } else {
+                I::JmpNot {
+                    cond: COND,
+                    offset: if matches!(case, Case::LongArm) { 6 } else { 2 },
+                }
+            });
+            code.push(match case {
+                Case::SideReturn(value) => I::Ret { value },
+                _ => I::UnaryF {
+                    op: UnaryFloatOp::Neg,
+                    dst: SUM,
+                    src: SUM,
+                },
+            });
+            if matches!(case, Case::LongArm) {
+                code.push(I::TryBegin { handler_offset: 3 });
+                code.push(I::TryEnd);
+                code.push(I::Jmp { offset: 2 });
+                code.push(I::RethrowException);
+            }
+            code.push(match case {
+                Case::ReplaceOwner => I::Mov {
+                    dst: CELLS,
+                    src: Reg(8),
+                },
+                Case::ReuseDrop => I::LoadI {
+                    dst: TEMP,
+                    value: 1,
+                },
+                _ => I::Nop,
+            });
+            code.push(I::LoadI { dst: IDX, value: 0 });
+        }
+        let arr = if second && matches!(case, Case::DifferentOwner) {
+            Reg(8)
+        } else {
+            CELLS
+        };
+        let extra = if second {
+            0
+        } else {
+            match case {
+                Case::ColdHead => 2,
+                Case::WrittenInteger => 1,
+                _ => 0,
+            }
+        };
+        code.push(I::JmpCmp {
+            op: CompareOp::Ge,
+            a: IDX,
+            b: N,
+            offset: 5 + extra,
+        });
+        if extra == 2 {
+            code.push(I::JmpCmp {
+                op: CompareOp::Ge,
+                a: GATE,
+                b: IDX,
+                offset: 2,
+            });
+            code.push(I::DebugPrint { value: IDX });
+        } else if extra == 1 {
+            code.push(I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: GATE,
+                src: GATE,
+            });
+        }
+        code.push(I::GetE {
+            dst: VAL,
+            arr,
+            idx: IDX,
+        });
+        code.push(I::BinaryF {
+            op: BinaryFloatOp::Add,
+            dst: SUM,
+            a: SUM,
+            b: VAL,
+        });
+        code.push(I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: IDX,
+            src: IDX,
+        });
+        code.push(I::Jmp { offset: -4 - extra });
+    }
+    code.push(I::Ret { value: SUM });
+    f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut pcs = List::new();
+    let mut cursor = 0;
+    while cursor < m.bytecode.len() {
+        pcs.push(cursor as u32);
+        decode_instruction(&m.bytecode, &mut cursor).unwrap();
+    }
+    (Arc::new(m), pcs)
+}
+
+#[test]
+fn only_a_stable_shared_view_and_one_private_lifetime_can_cross() {
+    for case in [
+        Case::Shared,
+        Case::DifferentOwner,
+        Case::ColdHead,
+        Case::WrittenInteger,
+        Case::ReplaceOwner,
+        Case::ReuseDrop,
+        Case::NoForwardEdge,
+        Case::SideReturn(SUM),
+        Case::SideReturn(Reg(9)), // outside this frame, even on the deopt edge
+    ] {
+        let (m, pc) = image(case);
+        let mut pending = None;
+        assert!(
+            verify::verify_resolved_region(
+                &m,
+                ENTRY,
+                &m.typed_facts,
+                true,
+                &mut pending,
+                &mut |_| CalleeResolution::Unavailable
+            )
+            .is_err()
+        );
+        let mut chains = List::new();
+        let loops = pending
+            .unwrap()
+            .verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
+        assert_eq!(loops.len(), 2, "{case:?}");
+        let contract = chains.first().and_then(|joined| {
+            verify::guarded_join::Contract::link(joined, loops[0].exit_pcs[0], loops[1].entry_pc)
+        });
+        assert_eq!(
+            contract.is_some(),
+            matches!(case, Case::Shared | Case::ColdHead | Case::SideReturn(SUM)),
+            "{case:?}"
+        );
+        if let Some(c) = contract {
+            let shift = if matches!(case, Case::ColdHead) { 2 } else { 0 };
+            assert_eq!(
+                (c.side, c.normal, c.retired),
+                (pc[11 + shift], pc[19 + shift], Some(TEMP))
+            );
+            assert_eq!((c.prefix_steps, c.joined_steps), (4, 7));
+            let long = &chains[0];
+            assert_eq!(long.region.view_params, loops[0].region.view_params);
+            if shift != 0 {
+                assert!(long.region.instructions[long.region.pc_to_index[&pc[4]]].deopt_to_tier0);
+            }
+            assert!(
+                long.region.instructions[long.region.pc_to_index[&pc[11 + shift]]].deopt_to_tier0
+            );
+            assert!(long.live_in_scalars.starts_with(&loops[0].live_in_scalars));
+            assert!(
+                long.live_in_scalars
+                    .contains(&(GATE.0, ScalarSlotKind::Int))
+            );
+        }
+    }
+}
+
+#[test]
+fn both_paths_match_tier_zero_and_keep_exact_cutoffs() {
+    let (m, _) = image(Case::Shared);
+    for gate in [0, 1] {
+        for limit in [16, 17, 18, 19, 20, 21, 22, 64, 128] {
+            let run = |jit_policy| {
+                let mut vm = InterpreterImage::from_linked(Arc::clone(&m))
+                    .unwrap()
+                    .instantiate(InterpreterConfig {
+                        jit_policy,
+                        max_instructions: limit,
+                        timeout_ms: 0,
+                        count_instructions: false,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let cells = vm.alloc_list(&[Value::from_f64(3.0)]).unwrap();
+                let result = vm.execute_function_with_args(
+                    ENTRY,
+                    &[
+                        Value::from_i64(1),
+                        Value::from_i64(gate),
+                        Value::from_f64(2.5),
+                        cells,
+                    ],
+                );
+                let value = match result {
+                    Ok(v) => Ok(v.try_as_f64().unwrap()),
+                    Err(InterpreterError::InstructionLimitExceeded { count, limit }) => {
+                        Err((count, limit))
+                    }
+                    other => panic!("{other:?}"),
+                };
+                if limit == 128 {
+                    assert_eq!(value, Ok(if gate == 0 { -2.5 } else { 8.5 }));
+                    if jit_policy == JitPolicy::AllowNative && host_supports_native_jit() {
+                        assert_eq!(
+                            vm.state.baseline_jit().unwrap().joined_osr_exits(),
+                            u64::from(gate == 1)
+                        );
+                    }
+                }
+                (
+                    value,
+                    vm.state.global_instruction_count,
+                    vm.state.call_stack.current().map(|f| f.pc),
+                )
+            };
+            assert_eq!(
+                run(JitPolicy::AllowNative),
+                run(JitPolicy::Disabled),
+                "gate={gate}, limit={limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recheck_extra_input_owner_and_work_before_crossing_each_time() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (m, pc) = image(Case::Shared);
+    for limit in [0, 128] {
+        let mut vm = InterpreterImage::from_linked(Arc::clone(&m))
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: JitPolicy::AllowNative,
+                max_instructions: limit,
+                timeout_ms: 0,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let first = vm.alloc_list(&[Value::from_f64(3.0)]).unwrap();
+        let second = vm.alloc_list(&[Value::from_f64(4.0)]).unwrap();
+        let args = [
+            Value::from_i64(1),
+            Value::from_i64(1),
+            Value::from_f64(2.5),
+            first,
+        ];
+        assert_eq!(
+            vm.execute_function_with_args(ENTRY, &args)
+                .unwrap()
+                .try_as_f64(),
+            Some(8.5)
+        );
+        let s = &mut vm.state;
+        assert_eq!(s.registers.top(), 0);
+        s.call_stack.push_frame(ENTRY, 9, 0, Reg(0)).unwrap();
+        s.registers.push_frame(9);
+        let mut check = |gate, work, cells, budget, expected_pc: usize, sum: f64, steps: u64| {
+            s.config.max_instructions = budget;
+            s.config.typed_copy_limits.max_work = work;
+            s.global_instruction_count = 1;
+            s.set_pc(pc[2]);
+            s.set_reg(N, args[0]);
+            s.set_reg(SUM, args[2]);
+            s.set_reg(CELLS, cells);
+            s.set_reg(GATE, gate);
+            s.set_reg(IDX, Value::from_i64(0));
+            s.set_reg(TEMP, Value::from_i64(41));
+            let before = s.registers.get_generation(u32::from(TEMP.0));
+            let joined = s.baseline_jit().unwrap().joined_osr_exits();
+            let step = try_execute_live_osr_loop(s, ENTRY, pc[2], budget, None).unwrap();
+            assert!(matches!(step, LiveJitStep::Deopted));
+            assert_eq!(s.call_stack.current().unwrap().pc, pc[expected_pc]);
+            assert_eq!(s.get_reg(SUM).try_as_f64(), Some(sum));
+            assert_eq!(s.global_instruction_count, steps);
+            assert_eq!(
+                s.baseline_jit().unwrap().joined_osr_exits(),
+                joined + u64::from(expected_pc == 19)
+            );
+            let crossed = matches!(expected_pc, 11 | 14 | 19);
+            assert_eq!(
+                s.registers.get_generation(u32::from(TEMP.0)),
+                before + u32::from(crossed)
+            );
+            assert_eq!(s.get_reg(TEMP).is_unit(), crossed);
+        };
+        let full = if limit == 0 { 10 } else { 18 };
+        let short = if limit == 0 { 2 } else { 6 };
+        check(args[1], 1, first, limit, 19, 8.5, full);
+        check(Value::unit(), 1, first, limit, 7, 5.5, short);
+        check(args[1], 0, first, limit, 7, 5.5, short);
+        check(
+            Value::from_i64(0),
+            1,
+            first,
+            limit,
+            11,
+            5.5,
+            if limit == 0 { 6 } else { 10 },
+        );
+        if limit != 0 {
+            // At 17 only the short entry fits. Reserving 18 admits the
+            // pair with zero backedge fuel. The next multiple reaches
+            // the second backedge after exactly one retirement.
+            check(args[1], 1, first, 17, 7, 5.5, 6);
+            check(args[1], 1, first, 18, 2, 5.5, 5);
+            check(args[1], 1, first, 35, 2, 5.5, 5);
+            check(args[1], 1, first, 36, 14, 8.5, 17);
+            check(Value::from_i64(0), 1, first, 36, 11, 5.5, 10);
+            check(args[1], 1, first, 54, 19, 8.5, 18);
+        }
+        check(args[1], 1, second, limit, 19, 10.5, full);
+    }
+}
+
+#[test]
+fn skipped_handler_keeps_its_original_pc_only_in_the_vm() {
+    let (m, pc) = image(Case::LongArm);
+    let mut pending = None;
+    assert!(
+        verify::verify_resolved_region(&m, ENTRY, &m.typed_facts, true, &mut pending, &mut |_| {
+            CalleeResolution::Unavailable
+        },)
+        .is_err()
+    );
+    let mut chains = List::new();
+    let loops = pending
+        .unwrap()
+        .verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
+    assert_eq!((loops.len(), chains.len()), (2, 1));
+    let joined = &chains[0];
+    let code = &joined.region;
+    let side = code.pc_to_index[&pc[11]];
+    assert_eq!(code.instructions.len(), 18);
+    assert!(code.instructions[side].deopt_to_tier0);
+    assert_eq!(code.instructions[side + 1].pc, pc[16]);
+    for address in &pc.as_slice()[12..16] {
+        assert!(!code.pc_to_index.contains_key(address));
+    }
+    for (i, item) in code.instructions.iter().enumerate() {
+        assert_eq!(code.pc_to_index[&item.pc], i);
+        if let Some((t, addr, back)) = item.branch_target {
+            assert_eq!(code.instructions[t].pc, addr);
+            assert_eq!(back, t <= i);
+        }
+    }
+    let c = verify::guarded_join::Contract::link(joined, pc[7], pc[18]).unwrap();
+    assert_eq!((c.side, c.normal, c.joined_steps), (pc[11], pc[23], 7));
+}
+
+#[test]
+fn fuel_is_shared_between_backedges_and_written_back_at_the_side_exit() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (m, pc) = image(Case::Shared);
+    let mut cache = JitCache::new(&m, 1);
+    for metered in [false, true] {
+        cache.select_metering(metered);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        let first = cache.get_or_compile_osr_loop(&m, ENTRY, pc[2]).unwrap();
+        let pair = first.chain.as_deref().unwrap();
+        assert_eq!((first.max_segment_steps, pair.max_segment_steps), (6, 18));
+        let mut value = Value::from_f64(3.0).bits();
+        let views = [JitArrayView {
+            data: &mut value,
+            len: 1,
+        }];
+        for (gate, fuel, status, target, left, steps) in [
+            (1, 0, STATUS_FUEL_EXHAUSTED, 2, 0, 5),
+            (1, 1, STATUS_FUEL_EXHAUSTED, 14, 0, 17),
+            (0, 5, STATUS_DEOPT_TO_TIER0, 11, 4, 10),
+            (1, 5, STATUS_DEOPT_TO_TIER0, 19, 3, 18),
+        ] {
+            let mut storage = EMPTY_WINDOW;
+            let buf = register_window(&mut storage, pair.window_words).unwrap();
+            buf[usize::from(N.0)] = 1;
+            buf[usize::from(GATE.0)] = gate;
+            buf[usize::from(SUM.0)] = 2.5f64.to_bits() as i64;
+            let mut retired = 0;
+            let out = run_native_window(
+                pair.entry_ptr,
+                buf,
+                NativeViews::Fixed(&views),
+                fuel,
+                &mut retired,
+            )
+            .unwrap();
+            assert_eq!(
+                (out.status, out.vbc_pc, out.remaining_fuel),
+                (status, pc[target], left)
+            );
+            assert_eq!(retired, if metered { steps } else { 0 });
+        }
+    }
+}

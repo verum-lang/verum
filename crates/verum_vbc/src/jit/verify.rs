@@ -3893,6 +3893,8 @@ enum LoopRoute {
     Portable,
 }
 
+pub(super) mod guarded_join;
+
 // Propose disjoint chains only after verifying their constituent loops.
 // A clean loop must leave through its lexical successor. The intervening
 // code has no control transfers, calls, storage operations or ownership
@@ -3903,6 +3905,7 @@ fn osr_chain_spans(
     indices: &Map<u32, usize>,
     allowed: impl Fn(&Instruction) -> bool,
     address_taken: &RegisterSet,
+    guarded: &mut Map<usize, guarded_join::Span>,
 ) -> List<(usize, usize)> {
     use Instruction as I;
 
@@ -3989,6 +3992,15 @@ fn osr_chain_spans(
     {
         spans.push((first, tail));
     }
+    guarded_join::propose(
+        loops,
+        decoded,
+        indices,
+        allowed,
+        independent,
+        &mut spans,
+        guarded,
+    );
     if spans.is_empty() {
         return spans;
     }
@@ -4021,7 +4033,17 @@ fn osr_chain_spans(
             return List::new();
         }
     }
-    spans.retain(|&(first, tail)| !extra_targets.as_slice()[first + 1..=tail].contains(&true));
+    spans.retain(|&(first, tail)| {
+        if let Some(span) = guarded.get(&first) {
+            // The skipped arm has no executable native instructions.
+            // A handler may enter that original VM-only area, never a
+            // live interior block of the proposed native region.
+            !extra_targets.as_slice()[first + 1..span.skip].contains(&true)
+                && !extra_targets.as_slice()[span.take..=tail].contains(&true)
+        } else {
+            !extra_targets.as_slice()[first + 1..=tail].contains(&true)
+        }
+    });
     spans
 }
 
@@ -4526,6 +4548,7 @@ fn verify_loop_regions(
     let mut calls = CallDescriptors::default();
     let mut ranges = intervals.into_iter();
     let mut joining = false;
+    let mut guarded = Map::new();
     'interval: loop {
         let range = ranges.next();
         let range = if range.is_none()
@@ -4537,6 +4560,7 @@ fn verify_loop_regions(
             joining = true;
             ranges = osr_chain_spans(
                 &results, &decoded, &pc_to_full_idx, &is_osr_op_allowed, &address_taken,
+                &mut guarded,
             ).into_iter();
             ranges.next()
         } else {
@@ -4572,6 +4596,7 @@ fn verify_loop_regions(
             None
         };
 
+        let guarded_span = guarded.get(&start_idx).copied();
         let mut call_owner = join_head;
         let body_len = end_idx - start_idx + 1;
         // Pass 1: check every instruction in [start_idx..=end_idx] against the
@@ -4595,6 +4620,13 @@ fn verify_loop_regions(
         for rel in 0..body_len {
             let full_idx = start_idx + rel;
             let (_, _, ref instr) = decoded[full_idx];
+            if let (Some(span), Some(head)) = (guarded_span, join_head)
+                && span.barrier(full_idx, start_idx, &results[head])
+            {
+                loop_deopt[rel] = true;
+                has_cold_deopt = true;
+                continue;
+            }
             // Cold paths must use the same admission rules as span discovery.
             // A bypass around a faulting literal or an addressed DropTyped
             // makes the loop eligible, but the operation still belongs to Tier 0.
@@ -5890,7 +5922,8 @@ fn verify_loop_regions(
             let item = &region_instrs[idx];
             if item.deopt_to_tier0 {
                 if let Instruction::Ret { value } = item.instr
-                    && states[idx][usize::from(value.0)] != rep_to_slot_kind(fact.return_rep)
+                    && states[idx].get(usize::from(value.0)).copied()
+                        != Some(rep_to_slot_kind(fact.return_rep))
                 {
                     continue 'interval;
                 }
@@ -6786,7 +6819,7 @@ fn verify_loop_regions(
             instructions: region_instrs,
             pc_to_index: region_pc_to_index,
         };
-        let verified = VerifiedOsrLoop {
+        let mut verified = VerifiedOsrLoop {
             entry_pc: decoded[start_idx].0,
             exit_pcs,
             live_in_scalars,
@@ -6794,6 +6827,26 @@ fn verify_loop_regions(
             region,
         };
         if let Some(head) = join_head {
+            if let Some(span) = guarded_span {
+                if let Some(tail) = results.get(head + 1)
+                    && tail.entry_pc == decoded[span.tail].0
+                    && verified.region.instructions.iter().all(|op| {
+                        op.deopt_to_tier0
+                            || match op.instr {
+                                Instruction::Mov { src, .. } => {
+                                    op.in_slot_kinds[usize::from(src.0)].is_live_value()
+                                }
+                                _ => true,
+                            }
+                    })
+                    && guarded_join::Span::permits(&mut verified, &results[head], tail)
+                    && span.prune(start_idx, &mut verified.region)
+                    && let Some(out) = chains.as_deref_mut()
+                {
+                    out.push(verified);
+                }
+                continue;
+            }
             // Keep scalar-only entries free of heap guards. An entry already
             // borrowing arrays can append direct views in unused slots. The
             // entire span has proved no writes to their registers. Require

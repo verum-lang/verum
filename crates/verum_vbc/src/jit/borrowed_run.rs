@@ -248,7 +248,7 @@ impl JitCache {
         pc: u32,
     ) -> Option<u16> {
         let sequence = self.borrowed_sequence(&state.module, caller, pc)?;
-        let reference = handlers::borrowed_receiver(state, sequence.receiver)?;
+        let reference = handlers::borrowed_receiver(state, sequence.receiver)?.reference;
         let mut group = Group {
             entry: 0,
             #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
@@ -422,7 +422,7 @@ impl JitCache {
 }
 
 struct Admission {
-    reference: Value,
+    loan: handlers::ReaderLoan,
     charged: u64,
 }
 
@@ -473,15 +473,15 @@ impl Group {
         {
             return None;
         }
-        let reference = handlers::borrowed_receiver(state, self.receiver)?;
+        let loan = handlers::borrowed_receiver(state, self.receiver)?;
         handlers::can_commit_readers(
             state,
             caller,
             self.receiver,
             self.writes.as_slice(),
-            reference,
+            loan.reference,
         )
-        .then_some(Admission { reference, charged })
+        .then_some(Admission { loan, charged })
     }
 
     #[inline(never)]
@@ -495,7 +495,7 @@ impl Group {
         let Some(first) = self.admit(state, caller, true) else {
             return Ok(false);
         };
-        let reference = first.reference;
+        let reference = first.loan.reference;
         // Most readers share a single layout. Initialize only the live
         // layout windows. Their offsets match those used by the emitter.
         const EMPTY: [JitArrayView; MAX_VIEWS] = [JitArrayView {
@@ -513,7 +513,7 @@ impl Group {
         let width = transfer.map_or(slots, |(_, next)| slots.max(next.views.slots));
         let views = storage[..width].write_copy_of_slice(&EMPTY[..width]);
         if !self.views.resolve(state, reference, &mut views[..slots])
-            || !self.invoke_window(state, caller, first, &views[..slots], returned)?
+            || !self.invoke_window(state, caller, &first, &views[..slots], returned)?
         {
             return Ok(false);
         }
@@ -523,7 +523,6 @@ impl Group {
         // A view table can survive only this one uninterrupted, closed
         // scalar edge. No resolution, linking or dispatch in the middle.
         let base = state.reg_base();
-        let owner = state.get_reg(self.receiver);
         if edge
             .commit(state, caller, self.receiver, reference)
             .is_none()
@@ -531,14 +530,14 @@ impl Group {
             return Ok(true);
         }
         // From here on any declined second call resumes at its unpaid Ref.
-        // Even the same CBGR address and generation need not imply the same
-        // owner after a Mov, so guard the owner as well as the fresh loan.
+        // Compare the two admission snapshots. The first precedes all
+        // writes and the second follows the edge. Neither a matching slot
+        // alone nor the pointer alone authorizes reusing a validated view.
         if state.reg_base() == base
-            && state.get_reg(self.receiver).bits() == owner.bits()
             && live_allowance(state, state.config.max_instructions).is_none()
             && handlers::can_group_readers(state, caller)
             && let Some(second) = next.admit(state, caller, false)
-            && second.reference.bits() == reference.bits()
+            && first.loan.same_binding(&second.loan)
         {
             let views = &mut views[..next.views.slots];
             if slots < next.views.slots {
@@ -548,7 +547,7 @@ impl Group {
                 if !handlers::jit_views::resolve_reader_views(
                     state,
                     base,
-                    Some(second.reference),
+                    Some(second.loan.reference),
                     0,
                     &checks[slots..],
                     views,
@@ -559,7 +558,7 @@ impl Group {
             #[cfg(test)]
             self.transfer_attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            next.invoke_window(state, caller, second, views, returned)?;
+            next.invoke_window(state, caller, &second, views, returned)?;
         }
         Ok(true)
     }
@@ -568,10 +567,12 @@ impl Group {
         &self,
         state: &mut InterpreterState,
         _caller: FunctionId,
-        Admission { reference, charged }: Admission,
+        admission: &Admission,
         views: &[JitArrayView],
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
+        let reference = admission.loan.reference;
+        let charged = admission.charged;
         const LIMIT: usize = STACK_REG_WINDOW + MAX_READERS;
         let mut storage = [std::mem::MaybeUninit::<i64>::uninit(); LIMIT];
         let len = self.window.slots(self.results.len());

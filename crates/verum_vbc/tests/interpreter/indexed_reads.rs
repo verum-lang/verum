@@ -1856,7 +1856,7 @@ fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     assert!(link(0, &[(Reg(2), 1), (Reg(14), 0)]).is_none());
     assert!(link(0, &[(Reg(8), 1)]).is_none());
     let edge = link(0, &writes).unwrap();
-    let reference = borrowed_receiver(s, Reg(0)).unwrap();
+    let reference = borrowed_receiver(s, Reg(0)).unwrap().reference;
     s.set_reg(Reg(8), reference);
     s.set_reg(Reg(13), Value::from_i64(55));
     let generation = s.registers.get_generation_epoch(12);

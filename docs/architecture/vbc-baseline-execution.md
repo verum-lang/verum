@@ -160,6 +160,28 @@ steps even when no user limit is configured. The tests cover
 [argument windows](../../crates/verum_vbc/tests/jit_call_parity.rs) and
 [the final representable step](../../crates/verum_vbc/tests/jit_retired_steps.rs).
 
+### Sharing a receiver across calls and loops
+
+A [group of read-only calls](../../crates/verum_vbc/src/jit/borrowed_run.rs)
+uses the largest native register prefix of its members, including inlined
+temporaries. Deferred results start immediately after that prefix. A single
+call uses the ordinary result pointer. Admission still reserves the full
+guest frame depth and register capacity. The cache links static layouts
+once both entries belong to the same caller in the active image. It
+retains no receiver address across invocations. After a scalar branch, the
+second entry checks the owner and loan again before reusing a view.
+If admission fails after the first call and branch have committed, the
+VM resumes at the reference instruction and charges it exactly once.
+
+The [loop verifier](../../crates/verum_vbc/src/jit/verify/guarded_join.rs)
+can join two independently verified loops over the same read-only array
+views across one forward conditional. The fallthrough arm remains in the
+interpreter. Its first bytecode offset is a side exit. A taken branch
+continues into the second loop with the same fuel and register window.
+The shorter entry stays available when a new scalar input, owner check
+or budget rules out the longer path. Tests cover [both branches, register
+bounds and backedge accounting](../../crates/verum_vbc/tests/interpreter/jit_osr_guarded_join.rs).
+
 ### Measuring native execution
 
 Run the same CLI and standard library with both baseline policies using
@@ -222,6 +244,11 @@ PC, with an unattributed remainder. For [logical step checks](../../crates/verum
 set a nonzero `max_instructions` to meter frame and loop execution.
 Unmetered fuel counts backedges. Enabling `count_instructions` disables
 these native paths.
+For a group of readers, one completed native invocation contributes one
+return. To reconstruct the logical count, subtract completed groups from
+the return count and add the number of calls in those groups. Report
+side exits separately. For a conditional loop join, a skipped arm can
+add a side exit even as the total number of exits falls.
 
 ## Original experiment and measurements (T6607)
 
