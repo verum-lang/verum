@@ -253,18 +253,19 @@ impl CheckedTextBytes {
         if !state.cbgr_mutable_ptrs.is_empty() && state.cbgr_mutable_ptrs.contains(&ptr.addr()) {
             return Ok(None);
         }
-        let Some(object) = state.heap.get_object(ptr.wrapping_add(heap::OBJECT_HEADER_SIZE)) else {
+        let Some(record) = RecordAllocation::lookup(state, ptr) else {
             return Ok(None);
         };
-        if object.type_id() != TypeId::TEXT {
+        let header = record.object.header();
+        if !header.is_valid() || header.generation == 0 || header.type_id != TypeId::TEXT {
             return Ok(None);
         }
-        if !object.header().flags.intersects(heap::ObjectFlags::TEXT_STORAGE) {
+        if !header.flags.intersects(heap::ObjectFlags::TEXT_STORAGE) {
             // Legacy raw records have display semantics but no storage receipt.
-            super::byte_span::require(object.header().capabilities, Capabilities::READ)?;
+            super::byte_span::require(header.capabilities, Capabilities::READ)?;
             return Ok(None);
         }
-        let storage = TextStorage::checked(state, v)?;
+        let storage = TextStorage::from_record(record)?;
         storage.read_extent(state)?;
         Ok(Some(CheckedTextBytes::Heap {
             ptr: storage.data,
@@ -734,35 +735,47 @@ struct SplitOutput<'a> {
     state: &'a mut InterpreterState,
     backing: Maybe<heap::Object>,
     list: Maybe<heap::Object>,
+    capacity: usize,
     initialized: usize,
 }
 
 impl<'a> SplitOutput<'a> {
     fn new(state: &'a mut InterpreterState, count: usize) -> InterpreterResult<Self> {
         let backing = state.heap.alloc_array(TypeId::UNIT, count)?;
-        let mut out = Self { state, backing: Some(backing), list: None, initialized: 0 };
+        // alloc_array checked the byte count. Only this builder owns the
+        // fresh, fixed-size array until publication or rollback. It never
+        // exports a slot or invokes guest code while populating fields.
+        let bytes = backing.size() as usize;
+        let mut out = Self {
+            state,
+            backing: Some(backing),
+            list: None,
+            capacity: count,
+            initialized: 0,
+        };
         out.state.record_allocation();
+        if bytes != count * size_of::<Value>() {
+            return Err(invalid("Text split requires an exact slot array"));
+        }
         out.list = Some(out.state.heap.alloc(TypeId::LIST, 3 * size_of::<Value>())?);
         out.state.record_allocation();
         Ok(out)
     }
 
     fn push(&mut self, source: &CheckedTextBytes, start: usize, end: usize) -> InterpreterResult<()> {
-        let backing = self.backing.as_ref().expect("unpublished split");
-        let fields = backing.size() as usize / size_of::<Value>();
-        if self.initialized >= fields
-            || start > end || end > source.as_slice().len()
-        {
+        if self.initialized >= self.capacity {
             return Err(invalid("Text split exceeded its checked extent"));
         }
-        // The validated source remains live. Allocation neither calls guest
-        // code nor moves existing objects in this heap.
-        let bytes = &source.as_slice()[start..end];
+        // Borrow only this field for the copy. A heap allocation cannot move
+        // the checked source and no input slice is retained by SplitOutput.
+        let bytes = source.as_slice().get(start..end)
+            .ok_or_else(|| invalid("Text split exceeded its checked extent"))?;
         let text = if let Some(small) = small_subslice(bytes) {
             small
         } else {
-            Value::from_ptr(self.state.heap.alloc_split_text(bytes, fields)?.as_ptr())
+            Value::from_ptr(self.state.heap.alloc_split_text(bytes, self.capacity)?.as_ptr())
         };
+        let backing = self.backing.as_mut().expect("unpublished split");
         // SAFETY: the exact slot array is exclusive and the next index fits.
         unsafe { backing.data_ptr().cast::<Value>().add(self.initialized).write(text) };
         self.initialized += 1;
@@ -779,7 +792,7 @@ impl<'a> SplitOutput<'a> {
     fn publish_with_view(mut self) -> InterpreterResult<(Value, (*const u64, usize))> {
         let backing = self.backing.as_mut().expect("unpublished split");
         let list = self.list.as_mut().expect("allocated split descriptor");
-        if self.initialized != backing.size() as usize / size_of::<Value>() {
+        if self.initialized != self.capacity {
             return Err(invalid("Text split did not fill its checked extent"));
         }
         let len = self.initialized;
@@ -878,6 +891,25 @@ pub(super) fn cmp_checked(
     })
 }
 
+/// An exact directory hit, shared by classification and decoding under one
+/// immutable VM borrow. This proves neither a Text layout nor read permission.
+struct RecordAllocation<'a> {
+    state: &'a InterpreterState,
+    object: heap::Object,
+    payload_size: usize,
+}
+
+impl<'a> RecordAllocation<'a> {
+    #[inline]
+    fn lookup(state: &'a InterpreterState, address: *mut u8) -> Maybe<Self> {
+        let backing = state.heap.exact_backing(address)?;
+        // SAFETY: exact_backing supplied the allocator's original occupied
+        // header. The VM borrow prevents retirement while decoding it.
+        let object = unsafe { heap::Object::from_raw(backing.owner?.cast()) }?;
+        Some(Self { state, object, payload_size: backing.payload_size? })
+    }
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(crate) struct TextStorage {
     pub object: heap::Object,
@@ -893,15 +925,18 @@ impl TextStorage {
         if !value.is_regular_ptr() || value.is_nil() {
             return Err(invalid("Text requires a live record allocation"));
         }
-        let pointer = value.as_ptr::<heap::ObjectHeader>();
-        let Some(backing) = state.heap.exact_backing(pointer.cast()) else {
-            return Err(invalid("Text requires a live record allocation"));
-        };
-        // SAFETY: exact live allocation membership precedes all reads.
-        let header = unsafe { &*pointer };
+        let record = RecordAllocation::lookup(state, value.as_ptr::<u8>())
+            .ok_or_else(|| invalid("Text requires a live record allocation"))?;
+        Self::from_record(record)
+    }
+
+    fn from_record(record: RecordAllocation<'_>) -> InterpreterResult<Self> {
+        let RecordAllocation { state, object, payload_size } = record;
+        let pointer = object.as_ptr();
+        let header = object.header();
         if !header.is_valid() || header.type_id != TypeId::TEXT
             || (header.size as usize) < heap::TEXT_RECORD_SIZE
-            || backing.payload_size != Some(header.size as usize)
+            || payload_size != header.size as usize
         {
             return Err(invalid("Text requires its complete declared record"));
         }
@@ -972,9 +1007,6 @@ impl TextStorage {
                 return Err(invalid("Text byte buffer exceeds its live allocation"));
             }
         }
-        // SAFETY: exact membership and the complete header were checked above.
-        let object = unsafe { heap::Object::from_raw(pointer) }
-            .ok_or_else(|| invalid("Text record pointer is null"))?;
         Ok(Self { object, data, len, capacity, inline })
     }
 

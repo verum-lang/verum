@@ -946,6 +946,57 @@ fn generic_order_borrows_utf8_split_and_trim_fields_and_keeps_rendered_order() {
 }
 
 #[test]
+fn direct_text_requires_exact_header_and_complete_physical_record() {
+    let mut vm = vm();
+    let value = owned(&mut vm, b"value", 10);
+    let storage = TextStorage::checked(&vm.state, value).unwrap();
+    let payload = Value::from_ptr(storage.object.data_ptr());
+    assert!(CheckedTextBytes::direct(&vm.state, payload).unwrap().is_none());
+    assert!(TextStorage::checked(&vm.state, payload).is_err());
+
+    // Model a physically short extent without corrupting the allocator header.
+    let mut record = RecordAllocation::lookup(&vm.state, value.as_ptr::<u8>()).unwrap();
+    assert_eq!(record.payload_size, storage.object.header().size as usize);
+    record.payload_size -= 1;
+    assert!(matches!(
+        TextStorage::from_record(record),
+        Err(InterpreterError::InvalidOperand { message })
+            if message.contains("complete declared record")
+    ));
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
+fn direct_text_reclassifies_live_headers_before_each_pair() {
+    let mut vm = vm();
+    let value = owned(&mut vm, b"value", 10);
+    let peer = Value::from_small_string("value").unwrap();
+    let storage = TextStorage::checked(&vm.state, value).unwrap();
+    let header = storage.object.as_ptr();
+    let saved = *storage.object.header();
+    for (left, right) in [(value, peer), (peer, value)] {
+        let compare = || structural_text_eq(&vm.state, left, right);
+        assert_eq!(compare().unwrap(), Some(true));
+        // SAFETY: this fixture owns the descriptor. Change only its classification
+        // and read rights between calls and restore it before destruction.
+        unsafe { (*header).generation = 0 };
+        assert_eq!(compare().unwrap(), None);
+        // SAFETY: same live record, presenting a legacy descriptor without a receipt.
+        unsafe {
+            (*header).generation = saved.generation;
+            (*header).flags.remove(heap::ObjectFlags::TEXT_STORAGE);
+        }
+        assert_eq!(compare().unwrap(), None);
+        // SAFETY: revoke READ for this fixture's legacy descriptor.
+        unsafe { (*header).capabilities = Capabilities::WRITE };
+        assert!(matches!(compare(), Err(InterpreterError::CapabilityDenied { .. })));
+        // SAFETY: no allocation or retirement occurred during the comparisons.
+        unsafe { *header = saved };
+    }
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
 fn structural_equality_rechecks_both_read_grants_after_success() {
     recheck_comparison_grants(true);
 }
@@ -1479,6 +1530,82 @@ fn split_failed_allocation_retires_only_the_unpublished_prefix() {
     assert!(out.publish().is_err());
     assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), live);
     assert_storage(&vm, src, b"1234567a\0b", 16);
+}
+
+#[test]
+fn split_rejects_invalid_ranges_and_overfill_before_allocating_a_field() {
+    let mut vm = vm();
+    let bytes = b"long field";
+    let value = owned(&mut vm, bytes, bytes.len());
+    let live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    let before = vm.state.heap.stats().clone();
+    {
+        let source = CheckedTextBytes::resolve(&vm.state, value).unwrap();
+        let mut out = SplitOutput::new(&mut vm.state, 1).unwrap();
+        for (start, end) in [(2, 1), (0, bytes.len() + 1)] {
+            assert!(matches!(out.push(&source, start, end), Err(InterpreterError::InvalidOperand { .. })));
+        }
+        out.push(&source, 0, bytes.len()).unwrap();
+        assert!(matches!(out.push(&source, 0, bytes.len()), Err(InterpreterError::InvalidOperand { .. })));
+    }
+    let after = vm.state.heap.stats();
+    assert_eq!(after.total_allocs - before.total_allocs, 3);
+    assert_eq!(after.total_frees - before.total_frees, 3);
+    assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), live);
+    assert_storage(&vm, value, bytes, bytes.len());
+    TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
+}
+
+#[test]
+fn split_revalidates_input_after_publication_and_revocation() {
+    let mut vm = vm();
+    vm.state.config.cbgr_enabled = true;
+    let value = owned(&mut vm, b"long field/abc", 20);
+    let sep = Value::from_small_string("/").unwrap();
+    let published = split_checked(&mut vm.state, value, sep).unwrap();
+    let storage = TextStorage::checked(&vm.state, value).unwrap();
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(
+        &mut vm.state, storage.data as i64,
+    ).is_some());
+    let before = vm.state.heap.stats().total_allocs;
+    for (left, right) in [(value, sep), (sep, value)] {
+        assert!(matches!(
+            split_checked(&mut vm.state, left, right),
+            Err(InterpreterError::CbgrViolation { .. })
+        ));
+    }
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    storage.destroy(&mut vm.state).unwrap();
+    let fields = vm.state.list_elements(published).unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(vm.read_text(fields[0]).as_deref(), Some("long field"));
+    assert_eq!(vm.read_text(fields[1]).as_deref(), Some("abc"));
+}
+
+#[test]
+fn split_backing_stays_private_until_publication() {
+    let mut vm = vm();
+    let value = owned(&mut vm, b"long field", 10);
+    let source = CheckedTextBytes::resolve(&vm.state, value).unwrap();
+    let mut out = SplitOutput::new(&mut vm.state, 2).unwrap();
+    let base = out.backing.as_ref().unwrap().as_ptr();
+    for end in [10, 3] {
+        out.push(&source, 0, end).unwrap();
+        let backing = out.backing.as_ref().unwrap();
+        assert_eq!(backing.as_ptr(), base);
+        assert_eq!(backing.size() as usize, 2 * size_of::<Value>());
+        assert!(!out.state.heap.has_projections(base.addr()));
+        assert!(!backing.issued_to_list(out.list.as_ref().unwrap().header(), &out.state.heap));
+    }
+    let (list, (data, count)) = out.publish_with_view().unwrap();
+    assert_eq!(count, 2);
+    let backing = vm.state.heap.get_object(data.cast_mut().cast::<u8>()).unwrap();
+    assert_eq!(backing.as_ptr(), base);
+    let owner = vm.state.heap.get_object(
+        list.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE),
+    ).unwrap();
+    assert!(backing.issued_to_list(owner.header(), &vm.state.heap));
+    TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
 }
 
 #[test]
