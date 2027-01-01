@@ -527,6 +527,113 @@ fn external_inline_leaf_preserves_the_sign_of_zero() {
 }
 
 #[test]
+fn sequential_inline_leaves_share_scratch_while_the_first_result_is_live() {
+    use crate::{
+        instruction::{BinaryIntOp, RegRange},
+        interpreter::{InterpreterConfig, InterpreterImage},
+        module::ParamDescriptor,
+    };
+    let mut m = VbcModule::new("inline_window".into());
+    let mut add = |name: &str, width, body: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = width;
+        f.params.push(ParamDescriptor {
+            name: m.intern_string("x"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(body, &mut m.bytecode) as u32;
+        m.add_function(f)
+    };
+    // The predicate becomes an integer on the subtraction arm. Swap
+    // its slot with the bound on the next call, then grow by one slot.
+    let trim = |pivot, delta, bias, gate, bound, out| {
+        [
+            I::LoadI { dst: bound, value: pivot },
+            I::CmpI { op: CompareOp::Gt, dst: gate, a: Reg(0), b: bound },
+            I::JmpNot { cond: gate, offset: 4 },
+            I::LoadI { dst: gate, value: delta },
+            I::BinaryI { op: BinaryIntOp::Sub, dst: out, a: Reg(0), b: gate },
+            I::Ret { value: out },
+            I::LoadI { dst: bound, value: bias },
+            I::BinaryI { op: BinaryIntOp::Add, dst: out, a: Reg(0), b: bound },
+            I::Ret { value: out },
+        ]
+    };
+    let first = add("first", 3, &trim(256, 1, 1, Reg(2), Reg(1), Reg(1)));
+    let second = add("second", 4, &trim(315, 4, 6, Reg(1), Reg(2), Reg(3)));
+    let caller = add(
+        "combine",
+        3,
+        &[
+            I::Call { dst: Reg(1), func_id: first.0, args: RegRange::new(Reg(0), 1) },
+            I::Call { dst: Reg(2), func_id: second.0, args: RegRange::new(Reg(1), 1) },
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(0), a: Reg(1), b: Reg(2) },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    m.finalize_header();
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let region = verify_scalar_region_with_callees(&m, caller, &m.typed_facts, false, &mut |id| {
+        CalleeResolution::InlineLeaf(verify::classify_inline_leaf(&m, id, &m.typed_facts).unwrap())
+    })
+    .unwrap();
+    assert_eq!((region.frame_reg_count, region.register_count), (3, 7));
+    assert_eq!((region.inlined_max_frames, region.inlined_max_registers), (1, 4));
+    let kinds = region
+        .instructions
+        .iter()
+        .filter_map(|op| {
+            let r = match op.instr {
+                I::JmpNot { cond, .. } => cond,
+                I::BinaryI { op: BinaryIntOp::Sub, b, .. } => b,
+                _ => return None,
+            };
+            Some((r, op.in_slot_kinds[usize::from(r.0)]))
+        })
+        .collect::<List<_>>();
+    use ScalarSlotKind::{Bool, Int};
+    assert_eq!(kinds.as_slice(), &[(Reg(5), Bool), (Reg(5), Int), (Reg(4), Bool), (Reg(4), Int)]);
+
+    let module = Arc::new(m);
+    for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        if jit_policy == JitPolicy::AllowNative && !host_supports_native_jit() {
+            continue;
+        }
+        let mut vm = InterpreterImage::from_linked(module.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                max_instructions: 0,
+                timeout_ms: 0,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        // Each threshold and the immediately following input. The second
+        // predicate sees 315 and 316 on the final two executions.
+        for (x, expected) in [(256, 520), (257, 518), (316, 636), (317, 628)] {
+            let got = vm.execute_function_with_args(caller, &[Value::from_i64(x)]).unwrap();
+            assert_eq!(got.try_as_i64(), Some(expected));
+        }
+        if jit_policy == JitPolicy::AllowNative {
+            let cache = vm.state.baseline_jit().unwrap();
+            let JitSlot::Compiled(entry) = &cache.slots[caller.0 as usize] else {
+                panic!("expected a native caller");
+            };
+            assert_eq!(entry.register_count(), 7);
+            assert_eq!(cache.live_frame_exits().returned, 4);
+            for id in [first, second] {
+                assert!(matches!(cache.slots[id.0 as usize], JitSlot::Unseen));
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
     use crate::instruction::{BinaryIntOp, RegRange};
     if !host_supports_native_jit() {
