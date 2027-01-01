@@ -6,7 +6,7 @@ use crate::{
     interpreter::{
         CbgrTarget, CbgrViolationKind,
         dispatch_table::handlers::{
-            jit_views::{chain_owners_disjoint, resolve_live_view_table},
+            jit_views::{resolve_chain_owners, resolve_live_view_table},
             memory_collections::{get_index, set_field},
         },
     },
@@ -481,7 +481,7 @@ fn native_record_field_rebinds_after_setf_in_the_same_frame() {
         set_field(s, Reg(0), 0, Reg(4)).unwrap();
         assert!(resolve_live_view_table(s, base, &params, &mut views));
         assert_eq!((views[1].data, views[1].len), (data.cast::<u64>(), 1));
-        assert!(chain_owners_disjoint(s, base, &params, &views));
+        assert!(resolve_chain_owners(s, base, &params, params.len(), &mut views));
     }
 }
 
@@ -524,7 +524,10 @@ fn native_record_field_blocks_a_writable_tail_over_the_child_descriptor() {
             // A store via the tail would change the second descriptor's
             // length even though all three element ranges are disjoint.
             assert_eq!(views[2].data, descriptor.cast::<u64>());
-            assert_eq!(chain_owners_disjoint(s, base, &params, &views), !writable);
+            assert_eq!(
+                resolve_chain_owners(s, base, &params, params.len(), &mut views),
+                !writable
+            );
         }
     }
 }

@@ -112,10 +112,10 @@ impl JitRuntimeContext {
         view_params: &[VerifiedArrayViewParam],
         max_instructions: u64,
         before_global_count: u64,
-        retired_ptr: *const u64,
         metered: bool,
         timeout_deadline: Option<Instant>,
     ) -> Self {
+        debug_assert_eq!(views.len(), view_params.len());
         Self {
             state: std::ptr::from_mut(state),
             reg_base,
@@ -132,7 +132,7 @@ impl JitRuntimeContext {
             view_count: view_params.len(),
             max_instructions,
             before_global_count,
-            retired_ptr,
+            retired_ptr: std::ptr::null(),
             metered,
             timeout_deadline,
             pending_error: None,

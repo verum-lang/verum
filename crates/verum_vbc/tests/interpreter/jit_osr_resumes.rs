@@ -21,6 +21,51 @@ fn regions(mut module: VbcModule, code: &[I]) -> List<VerifiedOsrLoop> {
     verify_osr_loop_regions(&module, id, &module.typed_facts)
 }
 
+#[test]
+fn only_reachable_jumps_can_name_a_new_external_exit() {
+    let check = |route, site| {
+        let code = [
+            I::LoadI { dst: Reg(0), value: 0 },
+            I::LoadI { dst: Reg(1), value: 4 },
+            // Region indices 0..=5. The header exits to 6, the inner
+            // jump to 7. Only the path through index 4 can loop.
+            I::JmpCmp { op: CompareOp::Ge, a: Reg(0), b: Reg(1), offset: 6 },
+            route,
+            site,
+            I::Jmp { offset: 4 },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+            I::Jmp { offset: -5 },
+            I::Nop,
+            I::Ret { value: Reg(0) },
+        ];
+        regions(VbcModule::new("external_exit".into()), &code)
+    };
+    // No cold barrier. The skipped jump has no exit slot and the entire
+    // unverified interval must be declined without indexing a missing PC.
+    assert!(check(I::Jmp { offset: 3 }, I::Nop).is_empty());
+
+    let branch = || I::JmpCmp { op: CompareOp::Ne, a: Reg(0), b: Reg(1), offset: 3 };
+    let both = check(branch(), I::Nop);
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].exit_pcs.len(), 2);
+    let region = &both[0].region;
+    let (slot, pc, back) = region.instructions[3].branch_target.unwrap();
+    assert!(!back);
+    assert_eq!(pc, both[0].exit_pcs[1]);
+    assert_eq!(region.pc_to_index[&pc], slot);
+    assert_eq!(region.instructions[slot].pc, pc);
+
+    // An unsupported operation can still hand off to Tier 0. Its
+    // unreachable successor must not acquire a synthetic native exit.
+    let cold = check(branch(), I::NewList { dst: Reg(2), capacity_hint: 0 });
+    assert_eq!(cold.len(), 1);
+    assert_eq!(cold[0].exit_pcs.len(), 1);
+    for op in &cold[0].region.instructions.as_slice()[2..=3] {
+        assert!(op.deopt_to_tier0);
+        assert!(op.branch_target.is_none());
+    }
+}
+
 // A branch bypasses the last operation on all but the last trip. A native
 // backedge exists even when the operation must be handed back to Tier 0.
 fn check_bypass(module: VbcModule, setup: I, op: I, must_exit: bool) {
@@ -84,10 +129,9 @@ fn check_bypass(module: VbcModule, setup: I, op: I, must_exit: bool) {
                     let exit = run_native_window(
                         ptr,
                         &mut buf,
-                        std::ptr::null_mut(),
+                        NativeViews::Fixed(&[]),
                         fuel,
                         &mut retired,
-                        std::ptr::null_mut(),
                     ).unwrap();
                     assert_eq!((exit.status, exit.vbc_pc), (status, pc));
                     assert_eq!((exit.remaining_fuel, retired), (0, steps));
@@ -326,10 +370,9 @@ fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
                 let exit = run_native_window(
                     entry.entry_ptr,
                     buf,
-                    std::ptr::null_mut(),
+                    NativeViews::Fixed(&[]),
                     fuel,
                     &mut retired,
-                    std::ptr::null_mut(),
                 ).unwrap();
                 assert_eq!((exit.status, exit.vbc_pc), (status, pc));
                 let mut state = InterpreterState::new(m.clone());

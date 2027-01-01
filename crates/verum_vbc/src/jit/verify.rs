@@ -2960,9 +2960,8 @@ fn osr_chain_spans(
             && osr.region.instructions.as_slice()[..count]
                 .iter()
                 .all(|i| {
-                    // Keep a native call only in its original entry loop. The
-                    // image resolver already required a pure scalar callee
-                    // here. It cannot touch a pinned view or spend loop fuel.
+                    // Every constituent may call a pure scalar child. The
+                    // combined graph rechecks the link at its original PC.
                     !i.deopt_to_tier0
                         && independent(&i.instr)
                         && (!matches!(i.instr, I::Call { .. })
@@ -2972,7 +2971,6 @@ fn osr_chain_spans(
                 });
         if let Some((first, last, tail)) = run {
             if clean
-                && !osr.region.has_calls
                 && tail < start
                 && decoded[tail + 1..start].iter().all(|(_, _, op)| {
                     matches!(
@@ -3480,6 +3478,18 @@ fn verify_loop_regions(
             continue 'interval;
         }
 
+        // One head lookup seeds the call cursor and the final prefix checks.
+        let join_head = if joining {
+            let Ok(head) = results.binary_search_by_key(&decoded[start_idx].0, |l| l.entry_pc)
+            else {
+                continue 'interval;
+            };
+            Some(head)
+        } else {
+            None
+        };
+
+        let mut call_owner = join_head;
         let body_len = end_idx - start_idx + 1;
         // Pass 1: check every instruction in [start_idx..=end_idx] against the
         // pure scalar + array/record-view + pure-callee OSR whitelist. Any
@@ -3487,11 +3497,12 @@ fn verify_loop_regions(
         // becomes a recoverable `deopt_to_tier0` exit barrier; loops whose
         // backedge cannot be reached without hitting a deopt are rejected.
         let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
-        let mut loop_native_callees: List<Option<Shared<VerifiedNativeCall>>> =
-            List::from_elem(None, body_len);
+        // Sorted by the original instruction index, including calls that
+        // may turn out to be unreachable behind a cold exit.
+        let mut loop_native_callees: List<(usize, Shared<VerifiedNativeCall>)> = List::new();
         let mut loop_deopt: Vec<bool> = vec![false; body_len];
         let mut has_cold_deopt = false;
-        let mut loop_has_calls = false;
+        let mut has_callee_views = false;
         let mut loop_has_runtime_ops = false;
         let mut written_mask: Vec<bool> = vec![false; n_regs];
         let mut exit_pcs: List<u32> = List::new();
@@ -3519,6 +3530,37 @@ fn verify_loop_regions(
                     let Some(cf) = facts.get(callee_id) else {
                         continue 'interval;
                     };
+                    if let Some(owner) = call_owner.as_mut() {
+                        // The original loops are sorted and disjoint. Advance
+                        // past call-free loops as the call PCs increase.
+                        let pc = decoded[full_idx].0;
+                        while results.get(*owner + 1).is_some_and(|l| l.entry_pc <= pc) {
+                            *owner += 1;
+                        }
+                        let region = &results[*owner].region;
+                        let Some(site) = region
+                            .pc_to_index
+                            .get(&pc)
+                            .and_then(|&idx| region.instructions.get(idx))
+                        else {
+                            continue 'interval;
+                        };
+                        let Some(link) = site.native_callee.as_ref() else {
+                            continue 'interval;
+                        };
+                        if site.pc != pc
+                            || site.next_pc != decoded[full_idx].1
+                            || &site.instr != instr
+                            || site.deopt_to_tier0
+                            || link.callee_view_count != 0
+                            || link.callee_has_backedge
+                            || !cf.pure_no_alloc
+                        {
+                            continue 'interval;
+                        }
+                        loop_native_callees.push((rel, link.clone()));
+                        continue;
+                    }
                     match safe_resolve(callee_id) {
                         CalleeResolution::ConstGetter { bits, .. }
                             if args.count == 0 && cf.pure_no_alloc =>
@@ -3532,7 +3574,8 @@ fn verify_loop_regions(
                                     && nc.callee_view_count > 0
                                     && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
                         {
-                            loop_native_callees[rel] = Some(calls.retain(callee_id, nc));
+                            has_callee_views |= nc.callee_view_count != 0;
+                            loop_native_callees.push((rel, calls.retain(callee_id, nc)));
                             true
                         }
                         _ => false,
@@ -3551,7 +3594,6 @@ fn verify_loop_regions(
                 loop_deopt[rel] = true;
                 has_cold_deopt = true;
                 loop_consts[rel] = None;
-                loop_native_callees[rel] = None;
             } else if returns && scalar_return(instr) {
                 loop_deopt[rel] = true;
             }
@@ -3612,14 +3654,19 @@ fn verify_loop_regions(
         }
         let mut live_backedge_found = false;
         for rel in 0..body_len {
-            if !reachable_from_header[rel] || loop_deopt[rel] {
+            if !reachable_from_header[rel] {
+                // An unreachable instruction can be represented only as a
+                // cold stub. It has no slot in the live exit table below.
+                if !has_cold_deopt {
+                    continue 'interval;
+                }
+                continue;
+            }
+            if loop_deopt[rel] {
                 continue;
             }
             let full_idx = start_idx + rel;
             let (pc, next_pc, ref instr) = decoded[full_idx];
-            if loop_native_callees[rel].is_some() {
-                loop_has_calls = true;
-            }
             if matches!(instr, Instruction::MemExtended { sub_op, operands }
                 if super::backend::decode_list_fill(*sub_op, operands).is_some())
             {
@@ -3748,11 +3795,18 @@ fn verify_loop_regions(
                         ..
                     } => {
                         if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
-                            let nc_opt = loop_native_callees[rel].as_deref();
                             for k in 0..u16::from(args.count) {
                                 if usize::from(args.start.0.saturating_add(k)) != reg {
                                     continue;
                                 }
+                                let nc_opt = if has_callee_views {
+                                    loop_native_callees
+                                        .binary_search_by_key(&rel, |&(site, _)| site)
+                                        .ok()
+                                        .map(|i| &*loop_native_callees[i].1)
+                                } else {
+                                    None
+                                };
                                 if let Some(nc) = nc_opt
                                     && nc.callee_view_count > 0
                                     && let Some(cvp) = nc.callee_view_params
@@ -4435,7 +4489,9 @@ fn verify_loop_regions(
                     }
                     Some((tgt_rel, target_pc, is_back))
                 } else {
-                    let exit_slot = exit_pc_to_slot[&target_pc];
+                    let Some(&exit_slot) = exit_pc_to_slot.get(&target_pc) else {
+                        continue 'interval;
+                    };
                     Some((body_len + exit_slot, target_pc, false))
                 }
             } else {
@@ -4449,15 +4505,21 @@ fn verify_loop_regions(
                 branch_target: branch_target_mapped,
                 const_bits: if is_deopt { None } else { loop_consts[rel] },
                 deopt_to_tier0: is_deopt,
-                native_callee: if is_deopt {
-                    None
-                } else {
-                    loop_native_callees[rel].take()
-                },
+                native_callee: None,
                 call_view_map: None,
                 resolved_field_kind: None,
                 in_slot_kinds: List::new(),
             });
+        }
+        // Move only reachable links, by their own sites. Dropping a cold
+        // link cannot shift a later target to the wrong Call.
+        let mut loop_has_calls = false;
+        for (rel, link) in loop_native_callees {
+            let site = &mut region_instrs[rel];
+            if reachable_from_header[rel] && !site.deopt_to_tier0 {
+                site.native_callee = Some(link);
+                loop_has_calls = true;
+            }
         }
         for (exit_slot, &exit_pc) in exit_pcs.iter().enumerate() {
             let r_idx = body_len + exit_slot;
@@ -5317,15 +5379,12 @@ fn verify_loop_regions(
             written_regs,
             region,
         };
-        if joining {
+        if let Some(head) = join_head {
             // Keep scalar-only entries free of heap guards. An entry already
             // borrowing arrays can append direct views in unused slots. The
             // entire span has proved no writes to their registers. Require
             // the original prefix verbatim, including types and permissions.
             let views = verified.region.view_params.as_slice();
-            let Ok(head) = results.binary_search_by_key(&verified.entry_pc, |l| l.entry_pc) else {
-                continue;
-            };
             let prefix = results[head].region.view_params.as_slice();
             if (views.is_empty() || !prefix.is_empty())
                 && views.starts_with(prefix)

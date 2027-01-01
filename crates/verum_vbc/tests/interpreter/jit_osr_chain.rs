@@ -35,6 +35,9 @@ enum Case {
     ArrayFault(usize),
     MoreViews { call: bool },
     Repeated,
+    LaterCall,
+    TwoCalls,
+    Fill(usize),
 }
 
 fn image(case: Case) -> Arc<VbcModule> {
@@ -50,8 +53,13 @@ fn image(case: Case) -> Arc<VbcModule> {
             ..Default::default()
         });
     }
-    let extended = matches!(case, Case::MoreViews { .. } | Case::Repeated);
-    let calls = matches!(case, Case::MoreViews { call: true } | Case::Repeated);
+    let call_phases: &[usize] = match case {
+        Case::MoreViews { call: true } | Case::Repeated => &[0],
+        Case::LaterCall => &[1],
+        Case::TwoCalls | Case::Fill(_) => &[0, 1],
+        _ => &[],
+    };
+    let extended = !call_phases.is_empty() || matches!(case, Case::MoreViews { .. });
     if extended || matches!(case, Case::ArrayFault(_) | Case::LaterView | Case::MoveView) {
         for name in ["index", "scratch", "value", "cells"] {
             f.params.push(ParamDescriptor {
@@ -185,7 +193,7 @@ fn image(case: Case) -> Arc<VbcModule> {
             || (phase > 0 && matches!(case, Case::LaterView));
         let repeated = phase == 0 && matches!(case, Case::Repeated);
         let body = if repeated {
-            9
+            10
         } else if array {
             6
         } else {
@@ -199,17 +207,17 @@ fn image(case: Case) -> Arc<VbcModule> {
         });
         if array {
             let arr = if extended && phase > 0 { Reg(6) } else { Reg(5) };
-            let call = calls && phase == 0;
-            let src = if call { Reg(3) } else { Reg(4) };
+            let child = call_phases.iter().position(|&p| p == phase);
+            let src = if child.is_some() { Reg(3) } else { Reg(4) };
             code.push(I::GetE {
                 dst: src,
                 arr,
                 idx: INDEX,
             });
-            code.push(if call {
+            code.push(if let Some(index) = child {
                 I::Call {
                     dst: Reg(4),
-                    func_id: 1,
+                    func_id: index as u32 + 1,
                     args: crate::instruction::RegRange::new(src, 1),
                 }
             } else {
@@ -220,14 +228,15 @@ fn image(case: Case) -> Arc<VbcModule> {
                 }
             });
             if repeated {
-                // Skip only the middle site. A native backedge survives its refusal.
+                // Bypass two sites. If the second call exits cold, the third
+                // was resolved but cannot execute. The fourth is still live.
                 code.push(I::JmpCmp {
                     op: CompareOp::Ne,
                     a: src,
                     b: INDEX,
-                    offset: 2,
+                    offset: 3,
                 });
-                for (input, dst) in [(src, Reg(4)), (Reg(4), src)] {
+                for (input, dst) in [(src, Reg(4)), (src, Reg(4)), (Reg(4), src)] {
                     code.push(I::Call {
                         dst,
                         func_id: 1,
@@ -235,10 +244,17 @@ fn image(case: Case) -> Arc<VbcModule> {
                     });
                 }
             }
-            code.push(I::SetE {
-                arr,
-                idx: INDEX,
-                value: Reg(4),
+            code.push(if matches!(case, Case::Fill(which) if which == phase) {
+                I::MemExtended {
+                    sub_op: crate::instruction::MemSubOpcode::ListFill.to_byte(),
+                    operands: [arr.0 as u8, 4, LIMIT.0 as u8].into(),
+                }
+            } else {
+                I::SetE {
+                    arr,
+                    idx: INDEX,
+                    value: Reg(4),
+                }
             });
         } else {
             code.push(I::UnaryI {
@@ -282,10 +298,17 @@ fn image(case: Case) -> Arc<VbcModule> {
     }
     m.add_function(f);
     m.header.function_table_count = 1;
-    if calls {
-        let mut child = FunctionDescriptor::new(m.intern_string("increment"));
-        child.id = FunctionId(1);
-        child.register_count = 2;
+    for index in 0..call_phases.len() {
+        use crate::instruction::BinaryIntOp;
+
+        let id = index as u32 + 1;
+        // The second child uses a wider guest frame. Its runtime divisor
+        // can fault after the first phase has already written through a view.
+        let wide = index == 1;
+        let name = if wide { "quotient" } else { "increment" };
+        let mut child = FunctionDescriptor::new(m.intern_string(name));
+        child.id = FunctionId(id);
+        child.register_count = if wide { verify::MAX_JIT_REGISTERS } else { 2 };
         child.params.push(ParamDescriptor {
             name: m.intern_string("input"),
             type_ref: TypeRef::Concrete(TypeId::INT),
@@ -293,19 +316,23 @@ fn image(case: Case) -> Arc<VbcModule> {
         });
         child.return_type = TypeRef::Concrete(TypeId::INT);
         child.bytecode_offset = m.bytecode.len() as u32;
-        child.bytecode_length = encode_instructions_with_fixup(
-            &[
-                I::UnaryI {
-                    op: UnaryIntOp::Inc,
-                    dst: Reg(1),
-                    src: Reg(0),
-                },
-                I::Ret { value: Reg(1) },
-            ],
-            &mut m.bytecode,
-        ) as u32;
+        let mut ops = List::new();
+        if wide {
+            ops.push(I::LoadI { dst: Reg(1), value: 7 });
+            for op in [BinaryIntOp::Sub, BinaryIntOp::Div] {
+                ops.push(I::BinaryI { op, dst: Reg(1), a: Reg(0), b: Reg(1) });
+            }
+        } else {
+            ops.push(I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(1),
+                src: Reg(0),
+            });
+        }
+        ops.push(I::Ret { value: Reg(1) });
+        child.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
         m.add_function(child);
-        m.header.function_table_count = 2;
+        m.header.function_table_count = id + 1;
     }
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
     Arc::new(m)
@@ -327,46 +354,60 @@ fn unavailable_middle_call_keeps_its_own_cold_pc_and_the_next_link() {
             pcs.push(pc);
         }
     }
-    assert_eq!(pcs.len(), 3);
+    assert_eq!(pcs.len(), 4);
     for cold in [false, true] {
         let mut cache = JitCache::new(&m, 2);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        let JitSlot::CheckLoops(candidate) = cache.slots[0] else {
+            panic!("expected pending loops");
+        };
+        let mut chains = List::new();
         let mut seen = 0;
-        let parts = verify::verify_osr_loop_regions_with_callees(
-            &m,
-            ENTRY,
-            &m.typed_facts,
-            &mut |id| {
-                assert_eq!(id, FunctionId(1));
-                seen += 1;
-                if cold && seen == 2 {
-                    CalleeResolution::Unavailable
-                } else {
-                    cache.compile_callee(&m, id, 1)
-                }
-            },
-        );
-        assert_eq!(seen, 3, "resolution must run separately at every site");
+        let parts = candidate.verify(&m, &mut chains, &mut |id| {
+            assert_eq!(id, FunctionId(1));
+            seen += 1;
+            if cold && seen == 2 {
+                CalleeResolution::Unavailable
+            } else {
+                cache.compile_callee(&m, id, 1)
+            }
+        });
+        assert_eq!(seen, pcs.len(), "only the original PCs require resolution");
         assert_eq!(parts.len(), 3);
         let osr = &parts[0];
         let region = &osr.region;
         for (i, pc) in pcs.iter().enumerate() {
             let op = &region.instructions[region.pc_to_index[pc]];
             assert_eq!(op.pc, *pc);
-            assert_eq!(op.deopt_to_tier0, cold && i == 1);
-            assert_eq!(op.native_callee.is_none(), cold && i == 1);
+            assert_eq!(op.deopt_to_tier0, cold && matches!(i, 1 | 2));
+            assert_eq!(op.native_callee.is_none(), cold && matches!(i, 1 | 2));
         }
         let first = &region.instructions[region.pc_to_index[&pcs[0]]];
-        let last = &region.instructions[region.pc_to_index[&pcs[2]]];
+        let last = &region.instructions[region.pc_to_index[&pcs[3]]];
         assert!(std::ptr::eq(
             first.native_callee.as_deref().unwrap(),
             last.native_callee.as_deref().unwrap(),
         ));
+        let joined = chains.iter().find(|joined| joined.entry_pc == osr.entry_pc);
         if cold {
+            assert!(joined.is_none());
             let code = emit_host_region(region, false).unwrap();
             let map = OsrResumes::compile(&mut osr.clone(), &code.deopt_pcs).unwrap();
             let writes = map.at(pcs[1]).expect("missing cold Call resume");
             assert!(writes.contains(&OsrWrite::Int(INDEX)));
             assert!(writes.contains(&OsrWrite::Int(Reg(3))));
+        } else {
+            let chain = &joined.expect("join with calls in the head").region;
+            for pc in &pcs {
+                let old = &region.instructions[region.pc_to_index[pc]];
+                let new = &chain.instructions[chain.pc_to_index[pc]];
+                assert_eq!((new.pc, new.next_pc), (*pc, old.next_pc));
+                assert!(std::ptr::eq(
+                    old.native_callee.as_deref().unwrap(),
+                    new.native_callee.as_deref().unwrap(),
+                ));
+            }
+            assert!(segment_bounds(chain, &m, &cache.slots).is_some());
         }
     }
 }
@@ -492,14 +533,15 @@ fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
         let chain = first.chain.as_deref().unwrap();
         let bound = chain.max_segment_steps;
         assert!(bound > first.max_segment_steps);
+        let empty = |c: &CompiledOsrLoop| chain_views_disjoint(c.view_params.as_slice(), &[]);
         assert!(std::ptr::eq(
-            first.for_budget(Some(bound - 1), 0, |p| chain_views_disjoint(p, &[])),
+            first.for_budget(Some(bound - 1), 0, empty),
             first
         ));
-        assert!(std::ptr::eq(first.for_budget(Some(bound), 0, |p| chain_views_disjoint(p, &[])), chain));
+        assert!(std::ptr::eq(first.for_budget(Some(bound), 0, empty), chain));
         let edge = u64::MAX - bound * (NATIVE_FUEL + 1);
-        assert!(std::ptr::eq(first.for_budget(None, edge, |p| chain_views_disjoint(p, &[])), first));
-        assert!(std::ptr::eq(first.for_budget(None, edge - 1, |p| chain_views_disjoint(p, &[])), chain));
+        assert!(std::ptr::eq(first.for_budget(None, edge, empty), first));
+        assert!(std::ptr::eq(first.for_budget(None, edge - 1, empty), chain));
         let run = |fuel, retired: &mut u64| {
             execute_native_entry(
                 chain.entry_ptr,
@@ -577,6 +619,73 @@ fn a_later_bound_failure_preserves_earlier_writes_once() {
         assert_eq!(vbc_pc, loops[phase].region.instructions[1].pc);
         assert_eq!(regs[2], 1);
         assert_eq!(slot, Value::from_i64(11 + phase as i64).bits());
+    }
+}
+
+#[test]
+fn bounded_chain_ranges_match_exact_pairs_in_any_slot_order() {
+    fn oracle(params: &[VerifiedArrayViewParam], views: &[JitArrayView]) -> bool {
+        let extent = |v: &JitArrayView| {
+            let start = v.data.addr();
+            let bytes = usize::try_from(v.len).ok()?.checked_mul(size_of::<u64>())?;
+            Some(start..start.checked_add(bytes)?)
+        };
+        for (i, p) in params.iter().enumerate() {
+            for (j, q) in params[..i].iter().enumerate() {
+                if !p.writable && !q.writable {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (extent(&views[i]), extent(&views[j])) else {
+                    return false;
+                };
+                if a.start.max(b.start) < a.end.min(b.end) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    let mut words = [0_u64; MAX_JIT_VIEWS * 4];
+    let base = words.as_mut_ptr();
+    let mut params = std::array::from_fn::<_, MAX_JIT_VIEWS, _>(|i| VerifiedArrayViewParam {
+        param_idx: i as u16,
+        view_idx: i as u8,
+        kind: verify::ViewKind::DynamicArray { elem: verify::ArrayElemKind::Int },
+        writable: i % 3 == 0,
+    });
+    let mut views = std::array::from_fn::<_, MAX_JIT_VIEWS, _>(|i| JitArrayView {
+        data: base.wrapping_add(4 * i),
+        len: 3,
+    });
+    for _ in 0..2 {
+        for shift in 0..MAX_JIT_VIEWS {
+            // Ascending, descending and wrapped ranges with gaps. Move a
+            // single view into an earlier range or let it straddle a gap.
+            views.rotate_left(shift);
+            assert!(chain_views_disjoint(&params, &views));
+            for i in 0..MAX_JIT_VIEWS {
+                let saved = views[i];
+                let peer = views[(i + 3) % MAX_JIT_VIEWS];
+                for len in [0, 1, 3, u64::MAX] {
+                    for offset in [0, 1, 3] {
+                        views[i] = JitArrayView { data: peer.data.wrapping_add(offset), len };
+                        for write in [false, true] {
+                            params[i].writable = write;
+                            assert_eq!(
+                                chain_views_disjoint(&params, &views),
+                                oracle(&params, &views),
+                                "slot={i} shift={shift} len={len} offset={offset} write={write}",
+                            );
+                        }
+                        params[i].writable = i % 3 == 0;
+                    }
+                }
+                views[i] = saved;
+            }
+            views.rotate_right(shift);
+        }
+        views.reverse();
     }
 }
 
@@ -781,6 +890,76 @@ fn scalar_head_and_later_view_recheck_aliases_on_every_entry() {
 }
 
 #[test]
+fn a_later_call_checks_guest_room_without_disabling_the_head() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = image(Case::LaterCall);
+    for max_stack_depth in [1, 2] {
+        for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+            let mut vm = InterpreterImage::from_linked(m.clone())
+                .unwrap()
+                .instantiate(InterpreterConfig {
+                    jit_policy,
+                    max_stack_depth,
+                    timeout_ms: 0,
+                    max_instructions: 0,
+                    count_instructions: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            let left = vm.alloc_list(&[Value::from_i64(10); 3]).unwrap();
+            let right = vm.alloc_list(&[Value::from_i64(20); 3]).unwrap();
+            let mut args = [3, 7, 0, 0, 0, 0, 0].map(Value::from_i64);
+            args[5] = left;
+            args[6] = right;
+            let result = vm.execute_function_with_args(ENTRY, &args);
+            let fits = max_stack_depth == 2;
+            if fits {
+                assert_eq!(result.unwrap().try_as_i64(), Some(7));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::StackOverflow { depth: 1, max_depth: 1 })
+                ));
+            }
+            // The caller finishes the first loop even on refusal. The
+            // second loop calls before its first store to the other list.
+            for (cells, value) in [(left, 11), (right, if fits { 22 } else { 20 })] {
+                let elements = vm.state.list_elements(cells).unwrap();
+                assert_eq!(elements.len(), 3);
+                assert!(elements.iter().all(|v| v.try_as_i64() == Some(value)));
+            }
+            if jit_policy == JitPolicy::Disabled {
+                continue;
+            }
+            let cache = vm.state.baseline_jit().unwrap();
+            assert_eq!(cache.live_frame_exits().returned, 1);
+            assert_eq!(cache.joined_osr_exits(), if fits { 2 } else { 0 });
+            let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
+                panic!("expected independent OSR entries");
+            };
+            let entries = &cache.loop_groups[group];
+            assert_eq!(entries.len(), 3);
+            let head = &entries[0];
+            let chain = head.chain.as_deref().unwrap();
+            let need = |e: &CompiledOsrLoop| (e.nested_frames, e.nested_registers);
+            assert_eq!(need(head), (0, 0));
+            assert_eq!(need(&entries[1]), (1, 2));
+            assert_eq!(need(&entries[2]), (0, 0));
+            assert_eq!(need(chain), (1, 2));
+            assert!(head.fits_guest_room(0, 0));
+            // Exercise the slot limit independently of depth without
+            // allocating an almost full VM register file.
+            for (frames, slots, expected) in [(0, 2, head), (1, 1, head), (1, 2, chain)] {
+                let selected = head.for_budget(None, 0, |c| c.fits_guest_room(frames, slots));
+                assert!(std::ptr::eq(selected, expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_wide_native_child_uses_its_own_window_inside_a_compact_chain() {
     if !host_supports_native_jit() {
         return;
@@ -833,6 +1012,309 @@ fn a_wide_native_child_uses_its_own_window_inside_a_compact_chain() {
 }
 
 #[test]
+fn joining_reuses_only_the_calls_admitted_at_each_original_pc() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = image(Case::TwoCalls);
+    let mut cursor = 0;
+    let mut pcs = List::new();
+    while cursor < m.get_function(ENTRY).unwrap().bytecode_length as usize {
+        let pc = cursor as u32;
+        if let I::Call { func_id, .. } =
+            crate::bytecode::decode_instruction(&m.bytecode, &mut cursor).unwrap()
+        {
+            pcs.push((pc, cursor as u32, func_id));
+        }
+    }
+    assert_eq!(pcs.len(), 2);
+    for verified in [2, 3] {
+        let mut cache = JitCache::new(&m, verified);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        let JitSlot::CheckLoops(candidate) = cache.slots[ENTRY.0 as usize] else {
+            panic!("expected pending loops");
+        };
+        let mut calls = List::new();
+        let mut chains = List::new();
+        let singles = candidate.verify(&m, &mut chains, &mut |id| {
+            calls.push(id);
+            cache.compile_callee(&m, id, 1)
+        });
+        assert_eq!(calls.as_slice(), &[FunctionId(1), FunctionId(2)]);
+        if verified == 2 {
+            // Child 2 is outside the admitted prefix. Preserve the two
+            // independent loops, without joining across the missing call.
+            assert_eq!(singles.len(), 2);
+            let kept = singles.iter()
+                .flat_map(|part| part.region.instructions.iter())
+                .filter(|op| op.native_callee.is_some())
+                .map(|op| (op.pc, op.next_pc))
+                .collect::<List<_>>();
+            assert_eq!(kept.as_slice(), &[(pcs[0].0, pcs[0].1)]);
+            assert!(chains.is_empty());
+            continue;
+        }
+        assert_eq!((singles.len(), chains.len()), (3, 1));
+        let chain = &chains[0].region;
+        for (single, &(pc, next, id)) in singles.as_slice()[..2].iter().zip(&pcs) {
+            let call = single
+                .region
+                .instructions
+                .iter()
+                .find(|op| op.native_callee.is_some())
+                .unwrap();
+            assert_eq!((call.pc, call.next_pc), (pc, next));
+            assert!(matches!(call.instr, I::Call { func_id, .. } if func_id == id));
+            let joined = &chain.instructions[chain.pc_to_index[&pc]];
+            assert_eq!((joined.pc, joined.next_pc), (pc, next));
+            assert_eq!(joined.instr, call.instr);
+            assert!(std::ptr::eq(
+                joined.native_callee.as_deref().unwrap(),
+                call.native_callee.as_deref().unwrap(),
+            ));
+        }
+        assert!(segment_bounds(chain, &m, &cache.slots).is_some());
+    }
+}
+
+#[test]
+fn a_resizing_bridge_splits_a_chain_without_losing_its_two_resumes() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    // In phases 0 and 1 the fill consumes a native child's result. Phase 2
+    // is a control with a bridge but no child. Keep adjacent pure calls.
+    for (phase, span) in [(0, Some((1, 2))), (1, None), (2, Some((0, 1)))] {
+        let m = image(Case::Fill(phase));
+        let mut cache = JitCache::new(&m, 3);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        let JitSlot::CheckLoops(candidate) = cache.slots[0] else {
+            panic!("expected pending loops");
+        };
+        let mut calls = List::new();
+        let mut chains = List::new();
+        let singles = candidate.verify(&m, &mut chains, &mut |id| {
+            calls.push(id);
+            cache.compile_callee(&m, id, 1)
+        });
+        assert_eq!(calls.as_slice(), &[FunctionId(1), FunctionId(2)]);
+        assert_eq!(singles.len(), 3, "phase {phase}");
+        for (i, osr) in singles.iter().enumerate() {
+            assert_eq!(osr.region.has_runtime_ops, i == phase);
+            assert_eq!(osr.region.has_calls, i < 2);
+        }
+        assert_eq!(chains.len(), usize::from(span.is_some()), "phase {phase}");
+        if let Some((begin, end)) = span {
+            assert_eq!(chains[0].entry_pc, singles[begin].entry_pc);
+            assert_eq!(chains[0].exit_pcs, singles[end].exit_pcs);
+            assert!(chains[0].region.has_calls);
+            assert!(!chains[0].region.has_runtime_ops);
+        }
+
+        let osr = &singles[phase];
+        let region = &osr.region;
+        let fill = region.instructions.iter()
+            .find(|item| matches!(item.instr, I::MemExtended { .. }))
+            .unwrap();
+        assert!(!fill.deopt_to_tier0);
+        assert!(fill.native_callee.is_none());
+        // Metered dispatch resolves native children in guest frames.
+        // Exercise both modes on the call-free fill.
+        let modes: &[bool] = if region.has_calls { &[false] } else { &[false, true] };
+        for &metered in modes {
+            for emitted in [
+                aarch64::emit_region(region, metered).unwrap(),
+                x86_64::emit_region_for_abi(region, metered, X86CallingConv::SysV),
+                x86_64::emit_region_for_abi(region, metered, X86CallingConv::Win64),
+            ] {
+                let map = OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).unwrap();
+                let before = map.at(fill.pc).unwrap();
+                let after = map.at(fill.next_pc).unwrap();
+                assert!(before.contains(&OsrWrite::Int(INDEX)));
+                assert!(after.contains(&OsrWrite::Int(INDEX)));
+                // Replaying before a fill needs its value. After the effect
+                // r4 is overwritten before its next use, even on the backedge.
+                assert!(before.contains(&OsrWrite::Int(Reg(4))));
+                assert!(!after.contains(&OsrWrite::Int(Reg(4))));
+            }
+        }
+    }
+}
+
+#[test]
+fn two_children_preserve_the_first_store_and_stop_inside_the_wide_call() {
+    let m = image(Case::TwoCalls);
+    let quotient = m.typed_facts.get(FunctionId(2)).unwrap();
+    assert!(quotient.pure_no_alloc && quotient.may_throw);
+    let mut next = 0;
+    let call_pc = loop {
+        let pc = next as u32;
+        if let I::Call { func_id: 2, .. } =
+            crate::bytecode::decode_instruction(&m.bytecode, &mut next).unwrap()
+        {
+            break pc;
+        }
+    };
+    // Setup, three iterations of phase 0 (including two steps in child 1),
+    // its exit test, reset and the first test/GetE in phase 1.
+    let before_call = 4 + 3 * (6 + 2) + 1 + 1 + 2;
+    let full = 4 + 3 * (6 + 2 + 6 + 4 + 6) + 3 + 2 + 1;
+    let run = |jit_policy, limit: u64, trap| {
+        let mut vm = InterpreterImage::from_linked(m.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                max_stack_depth: 2,
+                timeout_ms: 0,
+                max_instructions: limit,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut args = [3, 73, 0, 0, 0, 0, 0].map(Value::from_i64);
+        args[5] = vm.alloc_list(&[10, 20, 30, 40].map(Value::from_i64)).unwrap();
+        let right = if trap { [9, 7, 9] } else { [9; 3] };
+        args[6] = vm.alloc_list(&right.map(Value::from_i64)).unwrap();
+        let result = vm.execute_function_with_args(ENTRY, &args);
+        let stopped = if limit != 0 && limit < full {
+            assert!(matches!(result, Err(InterpreterError::InstructionLimitExceeded {
+                count, limit: reported
+            }) if reported == limit && count == limit + 1));
+            assert_eq!(vm.state.global_instruction_count, limit + 1);
+            let frame = vm.state.call_stack.current().unwrap();
+            // Call, LoadI, Sub, Div and Ret. A partial budget must leave
+            // the wide child on the guest stack until its Ret executes.
+            let inside = limit > before_call && limit <= before_call + 4;
+            assert_eq!(frame.function, if inside { FunctionId(2) } else { ENTRY });
+            if inside {
+                let reg = |r| vm.state.registers.get(frame.reg_base, Reg(r)).try_as_i64();
+                assert_eq!(reg(0), Some(9));
+                if limit >= before_call + 2 {
+                    assert_eq!(reg(1), Some([7, 2, 4][(limit - before_call - 2) as usize]));
+                }
+            }
+            if limit == before_call {
+                assert_eq!(frame.pc, call_pc);
+            } else if limit == before_call + 1 {
+                assert_eq!(frame.pc, 0);
+            } else if limit == before_call + 5 {
+                assert_eq!(frame.pc, next as u32);
+            }
+            Some(frame.pc)
+        } else {
+            if trap {
+                assert!(matches!(result, Err(InterpreterError::DivisionByZero)));
+            } else {
+                assert_eq!(result.unwrap().try_as_i64(), Some(73));
+                if limit != 0 {
+                    assert_eq!(vm.state.global_instruction_count, full);
+                }
+            }
+            None
+        };
+        let saved = |v| vm.state.list_elements(v).unwrap().into_iter()
+            .map(|x| x.try_as_i64().unwrap()).collect::<List<_>>();
+        assert_eq!(saved(args[5]).as_slice(), &[11, 21, 31, 40]);
+        let expected = if trap {
+            [4, 7, 9]
+        } else if limit == 0 || limit >= full - 1 {
+            [5; 3]
+        } else if limit == before_call + 6 {
+            [4, 9, 9]
+        } else {
+            [9; 3]
+        };
+        assert_eq!(saved(args[6]).as_slice(), &expected);
+        if host_supports_native_jit() && jit_policy == JitPolicy::AllowNative {
+            let cache = vm.state.baseline_jit().unwrap();
+            assert_eq!(cache.joined_osr_exits(), if limit == 0 && !trap { 2 } else { 0 });
+            if trap {
+                assert!(cache.live_frame_exits().deoptimized > 0);
+                check_wide_call_resume(cache, call_pc);
+            }
+        }
+        stopped
+    };
+    let check = |limit, trap| {
+        let expected = run(JitPolicy::Disabled, limit, trap);
+        assert_eq!(run(JitPolicy::AllowNative, limit, trap), expected, "limit={limit}");
+    };
+    check(0, true);
+    check(0, false);
+    for limit in before_call..=before_call + 6 {
+        check(limit, false);
+    }
+    check(full - 1, false);
+    check(full, false);
+}
+
+fn check_wide_call_resume(cache: &JitCache, call_pc: u32) {
+    let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
+        panic!("expected native loops");
+    };
+    let entries = &cache.loop_groups[group];
+    let head = &entries[0];
+    let chain = head.chain.as_deref().unwrap();
+    let width = usize::from(verify::MAX_JIT_REGISTERS);
+    assert_eq!((head.nested_frames, head.nested_registers), (1, 2));
+    assert_eq!((chain.nested_frames, chain.nested_registers as usize), (1, width));
+    // One pass over each retained instruction, including the synthetic
+    // exit and the two callee bodies. Sequential frames only need peak room.
+    assert_eq!((head.max_segment_steps, chain.max_segment_steps), (9, 27));
+    assert!(entries[2].admit_calls(&mut None, || panic!("call-free entry")));
+    assert_eq!(
+        chain.resumes.at(call_pc).unwrap(),
+        &[OsrWrite::Int(INDEX), OsrWrite::Int(Reg(3))]
+    );
+    for (frames, slots, expected) in [
+        (0, width, None),
+        (1, 1, None),
+        (1, 2, Some(head)),
+        (1, width - 1, Some(head)),
+        (1, width, Some(chain)),
+    ] {
+        let mut room = None;
+        let mut reads = 0;
+        let mut admit = |e: &CompiledOsrLoop| {
+            e.admit_calls(&mut room, || {
+                reads += 1;
+                (frames, slots)
+            })
+        };
+        let chosen = admit(head).then(|| head.for_budget(None, 0, admit));
+        assert_eq!(reads, 1);
+        assert_eq!(chosen.map(|e| e.entry_ptr), expected.map(|e| e.entry_ptr));
+        let Some(entry) = chosen else { continue };
+        let pack = |x| Value::from_i64(x).bits();
+        let mut left = [10, 20, 30, 40].map(pack);
+        let mut right = [9, 7, 9].map(pack);
+        let views = [
+            JitArrayView { data: left.as_mut_ptr(), len: 4 },
+            JitArrayView { data: right.as_mut_ptr(), len: 3 },
+        ];
+        let mut regs = [3, 73, 0, 2, 0, 0, 0, 0];
+        assert!(!entry.has_runtime_ops);
+        let exit = run_native_window(
+            entry.entry_ptr,
+            &mut regs[..usize::from(entry.window_words)],
+            NativeViews::Fixed(&views[..entry.view_params.len()]),
+            9,
+            &mut 0,
+        ).unwrap();
+        assert_eq!(exit.status, STATUS_DEOPT_TO_TIER0);
+        assert_eq!(left, [11, 21, 31, 40].map(pack));
+        if slots < width {
+            assert_eq!((exit.vbc_pc, exit.remaining_fuel), (head.exit_pcs[0], 6));
+            assert_eq!(right, [9, 7, 9].map(pack));
+        } else {
+            assert_eq!((exit.vbc_pc, exit.remaining_fuel), (call_pc, 5));
+            assert_eq!((regs[2], regs[3]), (1, 7));
+            assert_eq!(right, [4, 7, 9].map(pack));
+        }
+    }
+}
+
+#[test]
 fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
     if !host_supports_native_jit() {
         return;
@@ -861,8 +1343,11 @@ fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
         assert_eq!((first.nested_registers, chain.nested_registers), (2, 2));
         let mut slots = [0_u64; 2];
         let views = slots.each_mut().map(|slot| JitArrayView { data: slot, len: 1 });
-        assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views[..1])), first));
-        assert!(std::ptr::eq(first.for_budget(None, 0, |p| chain_views_disjoint(p, &views)), chain));
+        let select = |table: &[JitArrayView]| {
+            first.for_budget(None, 0, |c| chain_views_disjoint(c.view_params.as_slice(), table))
+        };
+        assert!(std::ptr::eq(select(&views[..1]), first));
+        assert!(std::ptr::eq(select(&views), chain));
         let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
             panic!("expected independent OSR entries");
         };
@@ -875,7 +1360,7 @@ fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
 #[test]
 fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
     use crate::interpreter::dispatch_table::handlers::jit_views::{
-        chain_owners_disjoint, resolve_live_view_table,
+        resolve_chain_owners, resolve_live_view_table,
     };
 
     let mut vm = InterpreterImage::from_linked(image(Case::MoreViews { call: false }))
@@ -884,6 +1369,7 @@ fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
         .unwrap();
     let a = vm.alloc_list(&[Value::from_i64(17); 2]).unwrap();
     let separate = vm.alloc_list(&[Value::from_i64(23); 2]).unwrap();
+    let guard = vm.alloc_list(&[Value::from_i64(37); 2]).unwrap();
     // B's two Int cells are A's length and capacity. Both individual views
     // resolve and their element ranges are disjoint. A store through B would
     // invalidate A's descriptor before the next use of A in the chain.
@@ -912,6 +1398,7 @@ fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
     assert_eq!(state.registers.push_frame(8), base);
     assert_ne!(base, 0);
 
+    state.registers.set(base, Reg(7), guard);
     // Change the registration order independently of the physical registers.
     // Re-enter the same frame with disjoint, overlapping, then disjoint owners.
     for registers in [[5u16, 6], [6, 5]] {
@@ -941,10 +1428,40 @@ fn osr_chain_rechecks_descriptor_as_backing_in_both_view_orders() {
                         assert_eq!(views[b_slot].data == descriptor, conflict);
                         assert!(chain_views_disjoint(&params, &views));
                         assert_eq!(
-                            chain_owners_disjoint(state, base, &params, &views),
+                            resolve_chain_owners(state, base, &params, params.len(), &mut views),
                             !(conflict && b_write),
                             "registers={registers:?} A={a_slot} write=({a_write},{b_write}) overlap={conflict}"
                         );
+                        // An unrelated slot can precede, follow, or separate the
+                        // two aliases. Resolve the prefix once, then check that
+                        // a failed attempt never changes a valid head slot.
+                        let extra = VerifiedArrayViewParam {
+                            param_idx: 7,
+                            view_idx: 2,
+                            writable: true,
+                            ..params[0]
+                        };
+                        for n in 0..3 {
+                            let mut wide = [params[0], params[1], extra];
+                            wide.rotate_left(n);
+                            for (i, p) in wide.iter_mut().enumerate() {
+                                p.view_idx = i as u8;
+                            }
+                            let mut table = [JitArrayView::default(); 3];
+                            assert!(resolve_live_view_table(state, base, &wide[..1], &mut table));
+                            let first = table[0];
+                            assert_eq!(
+                                resolve_chain_owners(state, base, &wide, 1, &mut table),
+                                !(conflict && b_write)
+                            );
+                            let addr = guard.as_ptr::<u8>().addr();
+                            assert!(state.cbgr_mutable_ptrs.insert(addr));
+                            assert!(!resolve_chain_owners(state, base, &wide, 1, &mut table));
+                            assert!(state.cbgr_mutable_ptrs.remove(&addr));
+                            wide[1].view_idx = 0;
+                            assert!(!resolve_chain_owners(state, base, &wide, 1, &mut table));
+                            assert_eq!((table[0].data, table[0].len), (first.data, first.len));
+                        }
                     }
                 }
             }

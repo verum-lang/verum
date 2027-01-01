@@ -209,32 +209,42 @@ pub(crate) fn resolve_live_view_table_with_receiver(
     true
 }
 
-/// Element ranges alone cannot detect a write into another List's descriptor.
-/// Check all owners, including the first loop's, before lending any view across
-/// an original return to the interpreter. A direct array owns its own payload.
-pub(crate) fn chain_owners_disjoint(
+/// Validate owners and resolve only newly appended views. A write into
+/// another List's descriptor can invalidate a disjoint element range.
+pub(crate) fn resolve_chain_owners(
     state: &InterpreterState,
     reg_base: u32,
     params: &[VerifiedArrayViewParam],
-    views: &[JitArrayView],
+    prefix: usize,
+    views: &mut [JitArrayView],
 ) -> bool {
-    if params.len() != views.len() {
+    use crate::jit::verify::MAX_JIT_VIEWS;
+
+    let Some(tail) = params.get(prefix..) else { return false };
+    if params.len() != views.len() || params.len() > MAX_JIT_VIEWS {
         return false;
     }
-    if !params.iter().any(|p| p.writable) {
+    let writable = params.iter().any(|p| p.writable);
+    if !writable && tail.is_empty() {
         return true;
     }
-    params.iter().all(|p| {
-        // For a derived view the register names a record, not the
-        // descriptor in its field. Do not extend a writable lifetime
-        // unless each slot names its owner, as in osr_chain_spans.
-        if matches!(p.kind, ViewKind::RecordFieldArray { .. }) {
+
+    let mut payloads = [0usize; MAX_JIT_VIEWS];
+    for (i, p) in params.iter().enumerate() {
+        if i < prefix && !writable {
+            continue;
+        }
+        // Tail resolution must never overwrite a previously admitted
+        // slot, even on an invalid table or incomplete tail.
+        if usize::from(p.view_idx) != i
+            || (writable && matches!(p.kind, ViewKind::RecordFieldArray { .. }))
+        {
             return false;
         }
         let mut owner = state.registers.get(reg_base, Reg(p.param_idx));
-        // Only a loan from an older frame can outlive all register writes in
-        // this region. The view resolver already checked its permissions.
-        if owner.is_cbgr_regref() {
+        // Only the validated prefix may use a loan from an older frame.
+        // The tail still requires a direct pointer before any resolution.
+        if i < prefix && owner.is_cbgr_regref() {
             let Ok(Some(slot)) = cbgr_helpers::live_register_slot(state, owner) else {
                 return false;
             };
@@ -247,12 +257,43 @@ pub(crate) fn chain_owners_disjoint(
             return false;
         }
         let base = owner.as_ptr::<u8>();
-        let payload = base.wrapping_add(heap::OBJECT_HEADER_SIZE);
-        !state.cbgr_mutable_ptrs.contains(&base.addr())
-            && params.iter().zip(views).all(|(other, view)| {
-                !other.writable
-                    || p.view_idx == other.view_idx
-                    || view.data.cast::<u8>() != payload
-            })
-    })
+        if state.cbgr_mutable_ptrs.contains(&base.addr()) {
+            return false;
+        }
+        payloads[i] = base.wrapping_add(heap::OBJECT_HEADER_SIZE).addr();
+    }
+    if !tail.is_empty() && !resolve_live_view_table(state, reg_base, tail, views) {
+        return false;
+    }
+    if !writable || params.len() < 2 {
+        return true;
+    }
+
+    if params.len() == 2 {
+        return !(params[0].writable && views[0].data.addr() == payloads[1]
+            || params[1].writable && views[1].data.addr() == payloads[0]);
+    }
+
+    // Each prior owner and every prior writable backing start lie in
+    // [lo, hi]. Keep even zero-length views in this descriptor check.
+    let (mut lo, mut hi) = (usize::MAX, 0);
+    for (i, p) in params.iter().enumerate() {
+        let payload = payloads[i];
+        let data = views[i].data.addr();
+        let key = if p.writable { data } else { payload };
+        let first = payload.min(key);
+        let last = payload.max(key);
+        if first <= hi && lo <= last {
+            for j in 0..i {
+                if (p.writable && payloads[j] == data)
+                    || (params[j].writable && views[j].data.addr() == payload)
+                {
+                    return false;
+                }
+            }
+        }
+        lo = lo.min(first);
+        hi = hi.max(last);
+    }
+    true
 }

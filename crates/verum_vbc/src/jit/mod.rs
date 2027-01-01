@@ -345,18 +345,12 @@ fn execute_native_entry(
         });
     }
     regs[..args.len()].copy_from_slice(args);
-    let views_ptr = if views.is_empty() {
-        std::ptr::null_mut()
-    } else {
-        views.as_ptr().cast_mut()
-    };
     let exit = run_native_window(
         entry_ptr,
         regs,
-        views_ptr,
+        NativeViews::Fixed(views),
         fuel,
         retired,
-        std::ptr::null_mut(),
     )?;
     let WindowExit { status, value, vbc_pc, remaining_fuel } = exit;
     let snapshot = || List::from_iter(regs.iter().copied());
@@ -865,21 +859,35 @@ impl CompiledOsrLoop {
     }
 
     #[inline]
+    fn fits_guest_room(&self, frames: usize, slots: usize) -> bool {
+        usize::from(self.nested_frames) <= frames && self.nested_registers as usize <= slots
+    }
+
+    // The guest stack and physical page reservation do not change while
+    // resolving the head and its optional tail. Read both limits on the
+    // first actual call demand and discard the snapshot before execution.
+    #[inline]
+    fn admit_calls(
+        &self,
+        room: &mut Option<(usize, usize)>,
+        read: impl FnOnce() -> (usize, usize),
+    ) -> bool {
+        if self.nested_frames == 0 {
+            return true;
+        }
+        let (frames, slots) = *room.get_or_insert_with(read);
+        self.fits_guest_room(frames, slots)
+    }
+
+    #[inline]
     fn for_budget(
         &self,
         allowance: Option<u64>,
         before: u64,
-        admit_views: impl FnOnce(&[VerifiedArrayViewParam]) -> bool,
+        admit: impl FnOnce(&Self) -> bool,
     ) -> &Self {
         let Some(chain) = self.chain.as_deref() else { return self };
-        let fits = chain.fits_budget(allowance, before);
-        // The caller has checked the head's frame depth. An incomplete
-        // table (including a failed tail guard) never selects the chain.
-        if fits
-            && chain.nested_frames <= self.nested_frames
-            && chain.nested_registers <= self.nested_registers
-            && admit_views(&chain.view_params)
-        {
+        if chain.fits_budget(allowance, before) && admit(chain) {
             chain
         } else {
             self
@@ -1538,18 +1546,12 @@ pub(crate) fn try_execute_direct_call(
             return Ok(DirectOutcome::Fallback);
         }
 
-        let views_ptr = if active_views.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            active_views.as_ptr().cast_mut()
-        };
         let exit = run_native_window(
             entry.entry_ptr,
             regs,
-            views_ptr,
+            NativeViews::Fixed(active_views),
             NATIVE_FUEL,
             &mut 0,
-            std::ptr::null_mut(),
         )?;
         if exit.status != STATUS_NORMAL_RETURN && !view_params.iter().any(|vp| vp.writable) {
             return Ok(DirectOutcome::Fallback);
@@ -1653,7 +1655,7 @@ fn execute_live_frame(
         return Ok(LiveJitStep::Skipped);
     };
 
-    let mut bridge_stats = RuntimeBridgeStats::default();
+    let mut bridge = None;
     let mut deferred_error: Option<InterpreterError> = None;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let metered = allowance.is_some();
@@ -1713,51 +1715,33 @@ fn execute_live_frame(
         }) {
             return Ok(LiveJitStep::Skipped);
         }
-        let mut retired = 0u64;
         let view_len = view_params.len();
-        let views_ptr = if view_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            stack_views.as_mut_ptr()
-        };
-        let max_allowed = allowance.map_or(u64::MAX, |a| before.saturating_add(a));
-        let (exit, pending_err) = if entry.has_runtime_ops {
-            let mut rt_ctx = runtime_bridge::JitRuntimeContext::new(
+        let mut retired = 0;
+        let active_views = &mut stack_views[..view_len];
+        let exit = if entry.has_runtime_ops {
+            run_bridged_window(
+                entry.entry_ptr,
+                regs,
+                active_views,
+                fuel,
+                &mut retired,
                 state,
                 reg_base,
-                &mut stack_views[..view_len],
                 view_params,
-                max_allowed,
                 before,
-                &retired,
-                metered,
+                allowance,
                 timeout_deadline,
-            );
-            let exit = run_native_window(
-                entry.entry_ptr,
-                regs,
-                views_ptr,
-                fuel,
-                &mut retired,
-                std::ptr::from_mut(&mut rt_ctx),
-            )?;
-            bridge_stats.merge(rt_ctx.stats);
-            let err_info = rt_ctx.pending_error.take().map(|error| {
-                (rt_ctx.pending_error_pc, rt_ctx.pending_error_opcode, error)
-            });
-            (exit, err_info)
+                &mut bridge,
+            )?
         } else {
-            let exit = run_native_window(
+            run_native_window(
                 entry.entry_ptr,
                 regs,
-                views_ptr,
+                NativeViews::Fixed(active_views),
                 fuel,
                 &mut retired,
-                std::ptr::null_mut(),
-            )?;
-            (exit, None)
+            )?
         };
-        let active_views = &stack_views[..view_len];
 
         if metered {
             if retired == 0
@@ -1787,22 +1771,7 @@ fn execute_live_frame(
             active_views,
         )?;
         if exit.status == STATUS_RUNTIME_ERROR {
-            let (err_pc, err_op, error) = pending_err.unwrap_or_else(|| {
-                (
-                    exit.vbc_pc,
-                    crate::instruction::Opcode::MemExtended as u8,
-                    InterpreterError::InvalidBytecode {
-                        pc: exit.vbc_pc as usize,
-                        message: "missing runtime bridge error".into(),
-                    },
-                )
-            });
-            state.call_stack.set_pc(exit.vbc_pc.saturating_add(1));
-            deferred_error = Some(error);
-            return Ok(LiveJitStep::RuntimeError {
-                pc: err_pc,
-                opcode: err_op,
-            });
+            return Ok(defer_bridge_error(state, exit.vbc_pc, &mut bridge, &mut deferred_error));
         }
         state.call_stack.set_pc(exit.vbc_pc);
         Ok(LiveJitStep::Deopted)
@@ -1810,7 +1779,9 @@ fn execute_live_frame(
 
     // Account once per completed transition, outside the native loop and
     // only after boxing or register materialization succeeded.
-    cache.runtime_bridge.merge(bridge_stats);
+    if let Some(completed) = bridge {
+        cache.runtime_bridge.merge(completed.stats);
+    }
     cache.pending_runtime_error = deferred_error;
     match &step_result {
         Ok(LiveJitStep::ReturnedValue(_)) => {
@@ -1854,13 +1825,91 @@ impl WindowExit {
     }
 }
 
+/// Ordinary native entries can write payloads but never replace descriptors.
+/// A runtime call can move storage and must refresh the very table in the ABI.
+enum NativeViews<'a> {
+    Fixed(&'a [JitArrayView]),
+    Refreshable(&'a mut runtime_bridge::JitRuntimeContext),
+}
+
+struct BridgeExit {
+    stats: RuntimeBridgeStats,
+    fault: Option<(u32, u8, InterpreterError)>,
+}
+
+/// Called after the relevant resume map has materialized the guest frame.
+#[cold]
+fn defer_bridge_error(
+    state: &mut InterpreterState,
+    exit_pc: u32,
+    bridge: &mut Option<BridgeExit>,
+    deferred: &mut Option<InterpreterError>,
+) -> LiveJitStep {
+    let (pc, opcode, error) = bridge.as_mut().and_then(|b| b.fault.take()).unwrap_or_else(|| {
+        (
+            exit_pc,
+            crate::instruction::Opcode::MemExtended as u8,
+            InterpreterError::InvalidBytecode {
+                pc: exit_pc as usize,
+                message: "missing runtime bridge error".into(),
+            },
+        )
+    });
+    state.call_stack.set_pc(exit_pc.saturating_add(1));
+    *deferred = Some(error);
+    LiveJitStep::RuntimeError { pc, opcode }
+}
+
+/// Only runtime-capable entries need a VM context. Keep its large error
+/// slot off both ordinary native paths and collect telemetry exactly once.
+#[inline(never)]
+fn run_bridged_window(
+    entry_ptr: usize,
+    buf: &mut [i64],
+    views: &mut [JitArrayView],
+    fuel: u64,
+    retired: &mut u64,
+    state: &mut InterpreterState,
+    reg_base: u32,
+    params: &[VerifiedArrayViewParam],
+    before: u64,
+    allowance: Option<u64>,
+    deadline: Option<Instant>,
+    completed: &mut Option<BridgeExit>,
+) -> InterpreterResult<WindowExit> {
+    let mut ctx = runtime_bridge::JitRuntimeContext::new(
+        state,
+        reg_base,
+        views,
+        params,
+        allowance.map_or(u64::MAX, |a| before.saturating_add(a)),
+        before,
+        allowance.is_some(),
+        deadline,
+    );
+    let exit = run_native_window(
+        entry_ptr,
+        buf,
+        NativeViews::Refreshable(&mut ctx),
+        fuel,
+        retired,
+    )?;
+    *completed = Some(BridgeExit {
+        stats: ctx.stats,
+        fault: ctx
+            .pending_error
+            .map(|error| (ctx.pending_error_pc, ctx.pending_error_opcode, error)),
+    });
+    Ok(exit)
+}
+
+#[inline]
 fn run_native_window(
     entry_ptr: usize,
     buf: &mut [i64],
-    views_ptr: *mut JitArrayView,
+    views: NativeViews<'_>,
     fuel: u64,
     retired: &mut u64,
-    ctx_ptr: *mut runtime_bridge::JitRuntimeContext,
 ) -> InterpreterResult<WindowExit> {
     #[allow(unused_mut)]
     let mut rem_fuel = fuel;
@@ -1868,6 +1917,23 @@ fn run_native_window(
     #[allow(unused_mut)]
     let mut deopt_pc: u32 = 0;
     let retired_ptr = std::ptr::from_mut(retired);
+    // Derive each pointer exactly once. In particular, do not take a fresh
+    // exclusive reference to the live counter or table after handing their
+    // addresses to the runtime. Both aliases end at the native return.
+    let (views_ptr, ctx_ptr) = match views {
+        NativeViews::Fixed(table) => {
+            let ptr = if table.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                table.as_ptr().cast_mut()
+            };
+            (ptr, std::ptr::null_mut())
+        }
+        NativeViews::Refreshable(ctx) => {
+            ctx.retired_ptr = retired_ptr;
+            (ctx.views, std::ptr::from_mut(ctx))
+        }
+    };
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let status = {
         // SAFETY: the selected entry is W^X-sealed code emitted for this ABI.
@@ -1924,28 +1990,39 @@ fn chain_views_disjoint(params: &[VerifiedArrayViewParam], views: &[JitArrayView
         let bytes = usize::try_from(v.len).ok()?.checked_mul(size_of::<u64>())?;
         Some(start..start.checked_add(bytes)?)
     };
+    // As before, even an empty writable peer requires checked arithmetic.
+    // No extent is needed for a single view or an entirely read-only set.
+    let check = params.len() > 1 && params.iter().any(|p| p.writable);
+    let (mut lo, mut hi) = (usize::MAX, 0);
     for (i, a) in params.iter().enumerate() {
         if usize::from(a.view_idx) != i {
             return false;
         }
-        for b in &params[..i] {
-            if !a.writable && !b.writable {
-                continue;
+        if !check {
+            continue;
+        }
+        let Some(left) = extent(&views[i]) else { return false };
+        if left.is_empty() {
+            continue;
+        }
+        // All preceding nonempty ranges lie in [lo, hi). Only an
+        // intersection with this hull needs individual comparisons.
+        if left.start < hi && lo < left.end {
+            if i == 1 && (a.writable || params[0].writable) {
+                return false;
             }
-            let Some(left) = extent(&views[usize::from(a.view_idx)]) else {
-                return false;
-            };
-            let Some(right) = extent(&views[usize::from(b.view_idx)]) else {
-                return false;
-            };
-            if !left.is_empty()
-                && !right.is_empty()
-                && left.start < right.end
-                && right.start < left.end
-            {
-                return false;
+            for (b, v) in params[..i].iter().zip(views) {
+                if !a.writable && !b.writable {
+                    continue;
+                }
+                let Some(right) = extent(v) else { return false };
+                if !right.is_empty() && left.start < right.end && right.start < left.end {
+                    return false;
+                }
             }
         }
+        lo = lo.min(left.start);
+        hi = hi.max(left.end);
     }
     true
 }
@@ -1980,7 +2057,7 @@ pub(crate) fn try_execute_live_osr_loop(
 
     let mut clean_loop_exit = false;
     let mut joined_exits = 0;
-    let mut bridge_stats = RuntimeBridgeStats::default();
+    let mut bridge = None;
     let mut deferred_error: Option<InterpreterError> = None;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let allowance = live_allowance(state, max_instructions);
@@ -1990,11 +2067,13 @@ pub(crate) fn try_execute_live_osr_loop(
         else {
             return Ok(LiveJitStep::Skipped);
         };
-        if loop_entry.register_count > frame_reg_count
-            || (loop_entry.nested_frames != 0
-                && (!state.call_stack.can_push_frames(usize::from(loop_entry.nested_frames))
-                    || loop_entry.nested_registers as usize > state.registers.frame_room()))
-        {
+        let mut room = None;
+        let mut has_room = |entry: &CompiledOsrLoop| {
+            entry.admit_calls(&mut room, || {
+                (state.call_stack.frame_room(), state.registers.frame_room())
+            })
+        };
+        if loop_entry.register_count > frame_reg_count || !has_room(loop_entry) {
             return Ok(LiveJitStep::Skipped);
         }
 
@@ -2018,17 +2097,20 @@ pub(crate) fn try_execute_live_osr_loop(
         // Keep the head active when any extra loan or owner check fails.
         // Only the newly appended slots need resolution. No write to the
         // verified prefix or to the guest frame occurs before selection.
-        let loop_entry = loop_entry.for_budget(allowance, before, |params| {
+        let loop_entry = loop_entry.for_budget(allowance, before, |chain| {
             use crate::interpreter::dispatch_table::handlers::jit_views;
-            let tail = &params[view_params.len()..];
+            // A later call can require a deeper stack or a wider register
+            // window. Keep the admitted head if the extra demand cannot fit.
+            if (chain.nested_frames > loop_entry.nested_frames
+                || chain.nested_registers > loop_entry.nested_registers)
+                && !has_room(chain)
+            {
+                return false;
+            }
+            let params = chain.view_params.as_slice();
             let views = &mut stack_views[..params.len()];
-            (tail.is_empty()
-                || (tail.iter().all(|p| {
-                    let v = state.registers.get(reg_base, Reg(p.param_idx));
-                    v.is_regular_ptr() && !state.cbgr_mutable_ptrs.contains(&v.as_ptr::<u8>().addr())
-                }) && jit_views::resolve_live_view_table(state, reg_base, tail, views)))
+            jit_views::resolve_chain_owners(state, reg_base, params, view_params.len(), views)
                 && chain_views_disjoint(params, views)
-                && jit_views::chain_owners_disjoint(state, reg_base, params, views)
         });
 
         let mut fuel: u64 = if state.config.cancel_flag.is_some() || timeout_deadline.is_some() {
@@ -2058,51 +2140,33 @@ pub(crate) fn try_execute_live_osr_loop(
             buf[usize::from(reg_idx)] = raw;
         }
 
-        let mut retired = 0u64;
         let view_len = loop_entry.view_params.len();
-        let views_ptr = if view_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            stack_views.as_mut_ptr()
-        };
-        let max_allowed = allowance.map_or(u64::MAX, |a| before.saturating_add(a));
-        let (exit, pending_err) = if loop_entry.has_runtime_ops {
-            let mut rt_ctx = runtime_bridge::JitRuntimeContext::new(
+        let mut retired = 0;
+        let active_views = &mut stack_views[..view_len];
+        let exit = if loop_entry.has_runtime_ops {
+            run_bridged_window(
+                loop_entry.entry_ptr,
+                buf,
+                active_views,
+                fuel,
+                &mut retired,
                 state,
                 reg_base,
-                &mut stack_views[..view_len],
                 loop_entry.view_params.as_slice(),
-                max_allowed,
                 before,
-                &retired,
-                metered,
+                allowance,
                 timeout_deadline,
-            );
-            let exit = run_native_window(
-                loop_entry.entry_ptr,
-                buf,
-                views_ptr,
-                fuel,
-                &mut retired,
-                std::ptr::from_mut(&mut rt_ctx),
-            )?;
-            bridge_stats.merge(rt_ctx.stats);
-            let err_info = rt_ctx.pending_error.take().map(|error| {
-                (rt_ctx.pending_error_pc, rt_ctx.pending_error_opcode, error)
-            });
-            (exit, err_info)
+                &mut bridge,
+            )?
         } else {
-            let exit = run_native_window(
+            run_native_window(
                 loop_entry.entry_ptr,
                 buf,
-                views_ptr,
+                NativeViews::Fixed(active_views),
                 fuel,
                 &mut retired,
-                std::ptr::null_mut(),
-            )?;
-            (exit, None)
+            )?
         };
-        let active_views = &stack_views[..view_len];
         let WindowExit { status, vbc_pc, .. } = exit;
         if !matches!(
             status,
@@ -2133,22 +2197,7 @@ pub(crate) fn try_execute_live_osr_loop(
 
         loop_entry.resumes.restore(vbc_pc, state, reg_base, buf, active_views)?;
         if status == STATUS_RUNTIME_ERROR {
-            let (err_pc, err_op, error) = pending_err.unwrap_or_else(|| {
-                (
-                    vbc_pc,
-                    crate::instruction::Opcode::MemExtended as u8,
-                    InterpreterError::InvalidBytecode {
-                        pc: vbc_pc as usize,
-                        message: "missing runtime bridge error".into(),
-                    },
-                )
-            });
-            state.call_stack.set_pc(vbc_pc.saturating_add(1));
-            deferred_error = Some(error);
-            return Ok(LiveJitStep::RuntimeError {
-                pc: err_pc,
-                opcode: err_op,
-            });
+            return Ok(defer_bridge_error(state, vbc_pc, &mut bridge, &mut deferred_error));
         }
         state.call_stack.set_pc(vbc_pc);
         clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
@@ -2167,7 +2216,9 @@ pub(crate) fn try_execute_live_osr_loop(
         Ok(LiveJitStep::Deopted)
     })();
 
-    cache.runtime_bridge.merge(bridge_stats);
+    if let Some(completed) = bridge {
+        cache.runtime_bridge.merge(completed.stats);
+    }
     cache.pending_runtime_error = deferred_error;
     match &step_result {
         Ok(LiveJitStep::Deopted) if clean_loop_exit => {

@@ -210,7 +210,12 @@ impl CallStack {
 
     #[inline]
     pub(crate) fn can_push_frames(&self, count: usize) -> bool {
-        count <= self.max_depth.saturating_sub(self.frames.len())
+        count <= self.frame_room()
+    }
+
+    #[inline]
+    pub(crate) fn frame_room(&self) -> usize {
+        self.max_depth.saturating_sub(self.frames.len())
     }
 
     /// Pushes a new call frame.
