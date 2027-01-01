@@ -526,7 +526,7 @@ struct FfiCallbackInfo {
 // retain a declaration. Only the former selects indexed List storage.
 enum RedirectedMethod<'a> {
     Indexed(&'a (verum_common::Text, verum_ast::Span)),
-    Checked(&'a (verum_common::Text, verum_ast::Span)),
+    Checked(&'a (verum_common::Text, verum_ast::Span), &'a str),
 }
 
 impl VbcCodegen {
@@ -13700,7 +13700,7 @@ impl VbcCodegen {
         } else { None };
         let method_ident = verum_ast::Ident::new(method_name, receiver.span);
         let redirected = indexed_source.map(RedirectedMethod::Indexed)
-            .or_else(|| checked_source.map(RedirectedMethod::Checked));
+            .or_else(|| checked_source.map(|site| RedirectedMethod::Checked(site, qualified_name)));
         let result = self.compile_method_call_inner(receiver, &method_ident, args, None, type_args, false, redirected)?;
         Ok(Some(result))
     }
@@ -13979,13 +13979,55 @@ impl VbcCodegen {
         Some(resolved.into())
     }
 
-    /// Storage-identical scalar declarations can own different methods.
-    /// Recover the selected source name from a live binding or cast only
-    /// when the expression's own type independently agrees with that owner.
+    pub(super) fn checked_instance_source(
+        expr: &Expr,
+    ) -> Option<(&str, &(verum_common::Text, verum_ast::Span))> {
+        match expr.resolved_call_target()? {
+            verum_ast::expr::ResolvedCallTarget::StaticCall {
+                qualified_name, source_method: Some(site), type_prefix_receiver: false, ..
+            } => Some((qualified_name.as_str(), site)),
+            _ => None,
+        }
+    }
+
+    /// A computed value has no binding to recover its scalar spelling from.
+    /// Preserve the checked member only if the declared receiver, physical
+    /// declaration and argument count agree with the linked implementation.
+    fn checked_scalar_member(
+        &self, family: &str, (origin, span): &(verum_common::Text, verum_ast::Span),
+        method: &str, argument_count: usize,
+    ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
+        let owner = Self::method_id_type_name(family)?;
+        let id = crate::types::TypeId::from_well_known_scalar_name(owner)?;
+        if !id.is_numeric() || family.rsplit('.').next() != Some(method) {
+            return None;
+        }
+        let key = self.numeric_method_key(owner, method, argument_count)?;
+        let function = self.ctx.lookup_qualified_function(&key)?;
+        let declaration = self.declared_callable_descriptors.get(&function.id)?;
+        let module = self.ctx.strings.get(declaration.origin_module?.0 as usize)?;
+        let signature = declaration.source_signature.as_deref()?;
+        if module.as_str() != origin.as_str() || !signature.is_method() || signature.name.as_str() != method
+            || signature.span.start != span.start || signature.span.end != span.end
+            || !function.param_names.first().is_some_and(|p| p == "self")
+        {
+            return None;
+        }
+        Some((key.into(), function, crate::types::TypeRef::Concrete(id)))
+    }
+
+    /// All result queries and instruction selection use the same checked
+    /// source. Unresolved expressions may still carry a binding or a cast.
     pub(super) fn scalar_operand_method(
         &self, receiver: &Expr, method: &str, argument_count: usize,
+        checked: Option<(&str, &(verum_common::Text, verum_ast::Span))>,
     ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
         use crate::types::TypeRef;
+        if let Some((family, source)) = checked
+            && let Some(selected) = self.checked_scalar_member(family, source, method, argument_count)
+        {
+            return Some(selected);
+        }
         let receiver = Self::normalized_place(receiver);
         let (declared, ty) = match &receiver.kind {
             ExprKind::Cast { ty, .. } => {
@@ -17055,7 +17097,11 @@ impl VbcCodegen {
         // Check receiver type to prefix method name for correct dispatch.
         // For primitive types (Byte, Int32, UInt64), use type$ prefix.
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
-        let scalar_operand = self.scalar_operand_method(receiver, method.name.as_str(), args.len());
+        let checked_scalar = match &redirected {
+            Some(RedirectedMethod::Checked(site, key)) => Some((*key, *site)),
+            _ => None,
+        };
+        let scalar_operand = self.scalar_operand_method(receiver, method.name.as_str(), args.len(), checked_scalar);
         let (scalar_owner_key, selected) = match scalar_operand {
             Some((key, function, owner)) => (Some(key),
                 Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
@@ -17861,7 +17907,7 @@ impl VbcCodegen {
         // the receiver nor the argument count can recover the selected body.
         let (checked_source, indexed_storage) = match redirected {
             Some(RedirectedMethod::Indexed(source)) => (Some(source), true),
-            Some(RedirectedMethod::Checked(source)) if receiver_result_declaration.as_ref()
+            Some(RedirectedMethod::Checked(source, _)) if receiver_result_declaration.as_ref()
                 .is_some_and(|ty| crate::receiver_methods::pointee(ty).structural_receiver_kind().is_some()) =>
                 (Some(source), false),
             _ => (None, false),

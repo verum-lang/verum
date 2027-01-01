@@ -211,7 +211,7 @@ impl VbcCodegen {
                 continue;
             }
             if let Some(owner) = types.callable.as_ref() {
-                let selected = match self.scalar_operand_method(receiver, method.as_str(), args.len()) {
+                let selected = match self.scalar_operand_method(receiver, method.as_str(), args.len(), Self::checked_instance_source(expr)) {
                     Some((_, function, owner)) => Ok(Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
                     None => self.declared_receiver_call(owner, method.name.as_str(), args, type_args, 0),
                 };

@@ -2001,7 +2001,7 @@ impl VbcCodegen {
                     let owner = expanded.filter(|ty| matches!(ty, TypeRef::Instantiated { .. }));
                     return output(callable, owner.as_ref(), type_args, args);
                 }
-                if let Some((_, function, owner)) = self.scalar_operand_method(receiver, method.as_str(), args.len()) {
+                if let Some((_, function, owner)) = self.scalar_operand_method(receiver, method.as_str(), args.len(), Self::checked_instance_source(expr)) {
                     return output(function, Some(&owner), type_args, args);
                 }
                 if let Some(receiver) = self.source_expression_declaration(receiver, None, depth + 1) {
