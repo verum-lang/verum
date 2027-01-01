@@ -242,6 +242,61 @@ fn even_a_newly_approved_matrix_must_match_every_cell() {
 }
 
 #[test]
+fn unchanged_matrix_and_spans_do_not_reauthorize_a_renamed_insertion() {
+    let old = [SHORT, TWO];
+    let fresh = [
+        SHORT,
+        Scope {
+            counts: &[WHO, TAG, count("tan", 2, 2), count("lid", 1, 1)],
+            ..TWO
+        },
+    ];
+    let a = plan(words("Who tags red red lid?"), &DOUBLE);
+    let b = plan(words("Who tags tan tan lid?"), &DOUBLE);
+    let before = slot(a.pin().unwrap(), old);
+    let after = slot(b.pin().unwrap(), fresh);
+    assert_ne!(before.root, after.root);
+    check(before, a, old).unwrap();
+    check(after, b, fresh).unwrap();
+    // All masks, counts and physical paths are unchanged. Isolate the
+    // stale spelling from a stale root and from stale witness approval.
+    assert_eq!(
+        check(after, b, old),
+        Err(Error::Scope(scope::Error::Inventory(1)))
+    );
+    assert_eq!(
+        check(before, b, fresh),
+        Err(Error::Plan(path::Failure::Approval))
+    );
+    let sites = [image(0, 0), image(1, 1), image(2, 4)];
+    let replay = |p, root, pin| {
+        let full = path::Witness::Full(&sites);
+        path::verify(
+            p,
+            root,
+            path::Evidence {
+                pin,
+                earliest: full,
+                latest: full,
+            },
+            10,
+        )
+    };
+    assert_eq!(
+        replay(a, before.root, before.root).unwrap().outcome,
+        path::Outcome::Unique
+    );
+    assert_eq!(
+        replay(b, after.root, before.root),
+        Err(path::Failure::Approval)
+    );
+    assert_eq!(
+        replay(b, after.root, after.root).unwrap().outcome,
+        path::Outcome::Unique
+    );
+}
+
+#[test]
 fn same_root_and_totals_cannot_reassign_a_repeated_word() {
     let axes = axes("red red?", "red red lid?");
     let left = Scope {
