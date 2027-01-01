@@ -657,8 +657,9 @@ pub(crate) fn do_return(
         state.tasks.complete(task_id, value);
     }
 
-    // If stack is now empty, return the value (final return from main)
-    if state.call_stack.is_empty() {
+    // A new host entry has no return slot or resume PC in a prior frame.
+    // Keep any deliberate writes through guest references to that frame.
+    if state.call_stack.is_empty() || frame.return_reg == HOST_RESULT {
         return Ok(DispatchResult::FinalReturn(value));
     }
 
@@ -837,6 +838,7 @@ enum DispatchExit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DispatchBoundary {
     Ordinary,
+    SuspendedHost,
     Synchronous,
     Destructor,
     ProtectedThrow,
@@ -869,6 +871,24 @@ fn run_sync_frame(
     }
 }
 
+// A wire register has at most fifteen payload bits (decode_reg). This
+// private destination survives tail transfer and introduces no VM-wide
+// return mode that a nested callback or a suspended turn could inherit.
+pub(super) const HOST_RESULT: Reg = Reg(u16::MAX);
+
+#[cold]
+pub(super) fn run_suspended_host(
+    state: &mut InterpreterState,
+    function: FunctionId,
+    register_count: u16,
+    initialize: impl FnOnce(&mut InterpreterState, u32),
+) -> InterpreterResult<Value> {
+    match run_sync_frame_outcome(state, function, register_count, DispatchBoundary::SuspendedHost, initialize)? {
+        SyncFrameOutcome::Returned(value) => Ok(value),
+        SyncFrameOutcome::Thrown(value) => Err(handlers::exceptions::unhandled_throw_error(state, value)),
+    }
+}
+
 fn run_sync_frame_outcome(
     state: &mut InterpreterState,
     function: FunctionId,
@@ -880,13 +900,17 @@ fn run_sync_frame_outcome(
     let reg_top = state.registers.top();
     let caller_base = state.reg_base();
     let return_pc = state.pc();
-    let saved_r0 = state.registers.get(caller_base, Reg(0));
+    let host = boundary == DispatchBoundary::SuspendedHost;
+    let target = if host { HOST_RESULT } else { Reg(0) };
+    let saved_r0 = (!host).then(|| state.registers.get(caller_base, Reg(0)));
     let handlers = std::mem::take(&mut state.exception_handlers);
     let exception = state.current_exception.take();
     let pending_call = super::state::SuspendedCall::take(state);
     let result = (|| -> InterpreterResult<SyncFrameOutcome> {
-        let base = state.call_stack.push_frame(function, register_count, return_pc, Reg(0))?;
-        state.tasks.observe_task_entry(&state.module, function);
+        let base = state.call_stack.push_frame(function, register_count, return_pc, target)?;
+        if !host {
+            state.tasks.observe_task_entry(&state.module, function);
+        }
         state.registers.try_push_frame(register_count)
             .map_err(|new_top| InterpreterError::StackOverflow {
                 depth: new_top, max_depth: crate::interpreter::registers::MAX_SIZE,
@@ -922,7 +946,7 @@ fn run_sync_frame_outcome(
     state.exception_handlers = handlers;
     state.current_exception = exception;
     pending_call.restore(state);
-    if state.call_stack.depth() == depth {
+    if let Some(saved_r0) = saved_r0 && state.call_stack.depth() == depth {
         // do_return uses r0 as the return destination; this API returns Value
         // directly and must preserve the caller's actual r0 on either path.
         state.registers.set(caller_base, Reg(0), saved_r0);

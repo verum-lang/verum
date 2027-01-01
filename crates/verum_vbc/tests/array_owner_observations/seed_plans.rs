@@ -169,9 +169,8 @@ fn a_nested_host_entry_cannot_publish_the_outer_frames_warm_fill() {
         assert_eq!(vm.state.pc(), 0);
         assert_eq!(vm.state.heap.stats().elided_allocs, before);
 
-        // A nested host call returns into the suspended frame's r0.
-        // Restore its bound before ordinary top-level dispatch resumes.
-        vm.state.set_reg(Reg(0), limit);
+        // The host receives the inner result. The stopped frame keeps its own bound.
+        assert_eq!(vm.state.get_reg(Reg(0)), limit);
         let result = dispatch_loop_table(&mut vm.state).unwrap();
         let outer = result.try_as_i64().unwrap() as *mut u8;
         assert_eq!(vm.state.call_stack.depth(), 0);

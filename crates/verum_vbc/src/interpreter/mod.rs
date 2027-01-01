@@ -259,20 +259,21 @@ pub fn execute_table_with_args(
     // Push initial frame — large enough for both the callee's own registers
     // and any host-supplied arguments.
     let reg_count = func.register_count.max(args.len() as u16);
-    let base = state.call_stack.push_frame(
-        func_id,
-        reg_count,
-        0, // No return pc for initial call
-        Reg(0),
-    )?;
-
-    // Allocate registers
-    state.registers.push_frame(reg_count);
-
-    // Seed arguments into the frame's first registers (param slots), using the
-    // same base the dispatch loop reads from.
-    for (i, arg) in args.iter().enumerate() {
-        state.registers.set(base, Reg(i as u16), *arg);
+    // A direct host entry over a live handler has a synchronous lifetime.
+    // Its own failures (including a fuel stop) return to the host, leaving
+    // the older frame and its exception packet available for resumption.
+    let protected = entry_depth != 0
+        && (state.current_exception.is_some() || !state.exception_handlers.is_empty());
+    let initialize = |state: &mut InterpreterState, base| {
+        for (i, arg) in args.iter().enumerate() {
+            state.registers.set(base, Reg(i as u16), *arg);
+        }
+    };
+    if !protected {
+        let target = if entry_depth == 0 { Reg(0) } else { dispatch_table::HOST_RESULT };
+        let base = state.call_stack.push_frame(func_id, reg_count, 0, target)?;
+        state.registers.push_frame(reg_count);
+        initialize(state, base);
     }
 
     // An equality diagnostic names a register and the immediately
@@ -283,7 +284,11 @@ pub fn execute_table_with_args(
     // A host entry cannot consume a suspended caller's method prefix.
     // In particular, a fuel or cancellation stop bypasses normal Ret.
     let previous_call = state::SuspendedCall::take(state);
-    let result = dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth);
+    let result = if protected {
+        dispatch_table::run_suspended_host(state, func_id, reg_count, initialize)
+    } else {
+        dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth)
+    };
     if entry_depth == 0 {
         state::SuspendedCall::default().restore(state);
     } else {

@@ -218,3 +218,111 @@ fn a_nested_host_entry_preserves_the_suspended_callers_operands() {
         Some([TypeRef::Concrete(TypeId::BOOL)].as_slice())
     );
 }
+
+#[rustfmt::skip]
+fn suspended_host() -> Interpreter {
+    use verum_vbc::{CbgrTier, Mutability, jit::JitPolicy};
+    let mut m = VbcModule::new("suspended_host".into());
+    for (name, n, last) in [
+        ("outer", 17, I::GetException { dst: Reg(2) }),
+        ("inner", 24, I::RethrowException),
+    ] {
+        add(&mut m, name, None, &[
+            I::LoadI { dst: Reg(0), value: n },
+            I::RefMut { dst: Reg(1), src: Reg(0) },
+            I::TryBegin { handler_offset: 2 },
+            I::Throw { error: Reg(0) },
+            last,
+            I::Ret { value: Reg(2) },
+        ]);
+    }
+    add(&mut m, "write_through_loan", None, &[
+        I::LoadI { dst: Reg(1), value: 29 },
+        I::DerefMut { ref_reg: Reg(0), value: Reg(1) },
+        I::LoadI { dst: Reg(2), value: 41 },
+        I::Ret { value: Reg(2) },
+    ]);
+    let name = m.intern_string("loan");
+    m.get_function_mut(FunctionId(2)).unwrap().params.push(ParamDescriptor {
+        name, type_ref: TypeRef::reference(INT, Mutability::Mutable, CbgrTier::Tier0),
+        ..Default::default()
+    });
+    m.finalize_header();
+    InterpreterImage::from_linked(m.into()).unwrap().instantiate(InterpreterConfig {
+        cbgr_enabled: true, timeout_ms: 0, jit_policy: JitPolicy::Disabled,
+        ..Default::default()
+    }).unwrap()
+}
+
+#[test]
+fn a_second_host_entry_cannot_consume_an_outer_handler_or_pending_exception() {
+    use verum_vbc::interpreter::dispatch_loop_table;
+    // Stop after TryBegin or after the first Throw, before GetException.
+    for stop in [3, 4] {
+        let mut vm = suspended_host();
+        vm.state.config.max_instructions = stop;
+        assert!(matches!(
+            vm.execute_function(FunctionId(0)),
+            Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == stop + 1
+        ));
+        let saved = vm.state.call_stack.stack_trace();
+        let top = vm.state.registers.top();
+        let version = vm.state.registers.get_generation_epoch(0);
+        let loan = vm.state.get_reg(Reg(1));
+        assert!(loan.is_cbgr_regref());
+        assert_eq!(loan.cbgr_regref_generation(), version.0);
+        let handler = |vm: &Interpreter| {
+            vm.state
+                .exception_handlers
+                .peek()
+                .map(|h| (h.stack_depth, h.reg_base, h.func_id, h.handler_pc))
+        };
+        let active = handler(&vm);
+        assert_eq!(active.is_some(), stop == 3);
+
+        // The protected inner call is synchronous. A fuel error is reported
+        // verbatim, but only the suspended outer frame may be resumed.
+        for allowance in [3, 4, 0] {
+            let limit = if allowance == 0 {
+                0
+            } else {
+                vm.state.global_instruction_count + allowance
+            };
+            vm.state.config.max_instructions = limit;
+            let error = vm.execute_function(FunctionId(1)).unwrap_err();
+            if allowance == 0 {
+                assert!(
+                    matches!(error, InterpreterError::Panic {message} if message == "unhandled exception: 24")
+                );
+            } else {
+                assert!(
+                    matches!(error, InterpreterError::InstructionLimitExceeded { count, limit: n }
+                    if n == limit && count == limit + 1 && vm.state.global_instruction_count == count)
+                );
+            }
+            assert_eq!(vm.state.call_stack.stack_trace(), saved);
+            assert_eq!(vm.state.registers.top(), top);
+            assert_eq!(vm.state.get_reg(Reg(0)).try_as_i64(), Some(17));
+            assert_eq!(vm.state.get_reg(Reg(1)), loan);
+            assert_eq!(vm.state.registers.get_generation_epoch(0), version);
+            assert_eq!(handler(&vm), active);
+            assert_eq!(vm.state.current_exception.is_some(), stop == 4);
+        }
+
+        // The host receives 41. Its explicit mutable loan writes 29, and
+        // must neither be overwritten by 41 nor restored to the old 17.
+        let result = vm
+            .execute_function_with_args(FunctionId(2), &[loan])
+            .unwrap();
+        assert_eq!(result.try_as_i64(), Some(41));
+        assert_eq!(vm.state.call_stack.stack_trace(), saved);
+        assert_eq!(vm.state.get_reg(Reg(0)).try_as_i64(), Some(29));
+        assert_eq!(vm.state.registers.get_generation_epoch(0), version);
+        assert_eq!(handler(&vm), active);
+        let answer = dispatch_loop_table(&mut vm.state).unwrap();
+        assert_eq!(answer.try_as_i64(), Some(if stop == 3 { 29 } else { 17 }));
+        assert!(vm.state.call_stack.is_empty());
+        assert!(vm.state.current_exception.is_none());
+        assert!(vm.state.exception_handlers.is_empty());
+    }
+}
