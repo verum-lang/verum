@@ -675,21 +675,15 @@ fn warm_group_tail_and_singleton_stop_before_the_gap_and_roll_back() {
     vm.state.registers.pop_frame(frame.reg_base);
 }
 
-#[test]
-fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
+fn writable_increment_image(width: u16) -> (verum_common::List<u8>, u32, u32) {
     use super::tests::TEMP;
     use crate::{
         bytecode::encode_instructions_with_fixup,
-        jit::try_execute_direct_call,
         module::{FunctionDescriptor, FunctionId, ParamDescriptor},
         typed_facts::TypedExecutionFacts,
         types::TypeRef,
     };
-    if !host_supports_native_jit() {
-        return;
-    }
     const INC: FunctionId = FunctionId(3);
-    const WIDTH: u16 = 4;
     let root = [
         I::RefMut {
             dst: ARG,
@@ -731,7 +725,7 @@ fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
         },
         I::Ret { value: Reg(2) },
     ];
-    let mut m = module(&root, Mutability::Mutable, &wrapper, WIDTH);
+    let mut m = module(&root, Mutability::Mutable, &wrapper, width);
     let mut inc = FunctionDescriptor::new(m.intern_string("increment"));
     inc.id = INC;
     inc.params.push(ParamDescriptor {
@@ -757,6 +751,61 @@ fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
     m.finalize_header();
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
     let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+    let resume = encode_instructions_with_fixup(&root[..2], &mut Default::default()) as u32;
+    let div = encode_instructions_with_fixup(&wrapper[..4], &mut Default::default()) as u32;
+    (bytes, resume, div)
+}
+
+fn writable_field(s: &crate::interpreter::InterpreterState, owner: Value) -> Option<i64> {
+    let data = owner
+        .as_ptr::<u8>()
+        .wrapping_add(crate::interpreter::OBJECT_HEADER_SIZE);
+    let object = s.heap.get_object(data).unwrap();
+    Value::from_bits(u64::from_ne_bytes(object.data_slice().try_into().unwrap())).try_as_i64()
+}
+
+fn probe_writable(
+    state: &mut crate::interpreter::InterpreterState,
+    owner: Value,
+    resume: u32,
+) -> (bool, Value) {
+    use super::tests::TEMP;
+    use crate::jit::try_execute_direct_call;
+    let width = state.module.get_function(ROOT).unwrap().register_count;
+    let base = state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    assert_eq!(state.registers.push_frame(width), base);
+    state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    state.call_stack.set_pc(resume);
+    state.set_reg(Reg(0), owner);
+    let loan = Value::cbgr_regref(base, state.registers.get_generation(base), true);
+    state.set_reg(ARG, loan);
+    let room = state.registers.frame_room();
+    assert_eq!(writable_field(state, owner), Some(0));
+    let entered = try_execute_direct_call(
+        state,
+        base,
+        WRAPPER,
+        None,
+        RegRange::new(ARG, 1),
+        TEMP,
+        resume,
+        room,
+    )
+    .unwrap();
+    (entered, loan)
+}
+
+#[test]
+fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    const WIDTH: u16 = 4;
+    let (bytes, resume, div) = writable_increment_image(WIDTH);
     let mut slow = machine(&bytes, JitPolicy::Disabled);
     let owner = row(&mut slow, ROW, 0);
     assert!(matches!(
@@ -772,43 +821,9 @@ fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
     let mut native = machine(&bytes, JitPolicy::AllowNative);
     let owner = row(&mut native, ROW, 0);
     let state = &mut native.state;
-    let width = state.module.get_function(ROOT).unwrap().register_count;
-    let resume = encode_instructions_with_fixup(&root[..2], &mut Default::default()) as u32;
-    let div = encode_instructions_with_fixup(&wrapper[..4], &mut Default::default()) as u32;
-    let base = state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
-    assert_eq!(state.registers.push_frame(width), base);
-    state
-        .call_stack
-        .current_mut()
-        .unwrap()
-        .parameter_convention_checked = true;
-    state.call_stack.set_pc(resume);
-    state.set_reg(Reg(0), owner);
-    let loan = Value::cbgr_regref(base, state.registers.get_generation(base), true);
-    state.set_reg(ARG, loan);
-    let room = state.registers.frame_room();
-    let field = |s: &crate::interpreter::InterpreterState| {
-        let data = owner
-            .as_ptr::<u8>()
-            .wrapping_add(crate::interpreter::OBJECT_HEADER_SIZE);
-        let object = s.heap.get_object(data).unwrap();
-        Value::from_bits(u64::from_ne_bytes(object.data_slice().try_into().unwrap())).try_as_i64()
-    };
-    assert_eq!(field(state), Some(0));
-    assert!(
-        try_execute_direct_call(
-            state,
-            base,
-            WRAPPER,
-            None,
-            RegRange::new(ARG, 1),
-            TEMP,
-            resume,
-            room,
-        )
-        .unwrap()
-    );
-    assert_eq!(field(state), Some(1));
+    let (entered, loan) = probe_writable(state, owner, resume);
+    assert!(entered);
+    assert_eq!(writable_field(state, owner), Some(1));
     let cache = state.baseline_jit().unwrap();
     let crate::jit::JitSlot::Compiled(entry) = &cache.slots[WRAPPER.0 as usize] else {
         panic!("expected installed writable wrapper");
@@ -835,5 +850,75 @@ fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
         state.call_stack.stack_trace(),
         slow.state.call_stack.stack_trace()
     );
-    assert_eq!(field(state), Some(1), "no replay of the earlier SetF");
+    assert_eq!(
+        writable_field(state, owner),
+        Some(1),
+        "no replay of the earlier SetF"
+    );
+}
+
+#[test]
+fn writable_deopt_separates_the_native_window_limit_from_guest_capacity() {
+    use crate::{
+        interpreter::{CallStack, RegisterFile},
+        jit::{JitSlot, verify::MAX_JIT_REGISTERS},
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    // The caller is live. The wrapper may need one additional child frame,
+    // but its two private inline slots are never guest registers at deopt.
+    const EXACT: u16 = MAX_JIT_REGISTERS - 2;
+    for (width, depth, short, admit) in [
+        (EXACT, 2, 0, false),     // no room for the inlined callee
+        (EXACT + 1, 3, 0, false), // one word over the native window limit
+        (EXACT, 3, 0, true),      // exact native, guest and frame boundaries
+        (EXACT, 3, 1, true),      // guest buffer may grow by demand
+    ] {
+        let (bytes, resume, div) = writable_increment_image(width);
+        let mut vm = machine(&bytes, JitPolicy::AllowNative);
+        let owner = row(&mut vm, ROW, 0);
+        let state = &mut vm.state;
+        let caller = usize::from(state.module.get_function(ROOT).unwrap().register_count);
+        let guest_top = caller + usize::from(width);
+        let capacity = guest_top - short;
+        state.config.max_stack_depth = depth;
+        state.call_stack = CallStack::with_max_depth(depth);
+        state.registers = RegisterFile::with_capacity(capacity);
+        // The helper passes RegisterFile::frame_room() unchanged. The
+        // backing buffer is growable, independent of the fixed VM limit.
+        let (entered, loan) = probe_writable(state, owner, resume);
+        assert_eq!(entered, admit, "width={width} depth={depth} short={short}");
+        let cache = state.baseline_jit().unwrap();
+        let exits = cache.live_frame_exits();
+        assert_eq!((exits.returned, exits.deoptimized), (0, u64::from(admit)));
+        assert_eq!(writable_field(state, owner), Some(i64::from(admit)));
+        let current = state.call_stack.current().unwrap();
+        if !admit {
+            assert_eq!((current.function, current.pc), (ROOT, resume));
+            assert_eq!(state.get_reg(ARG).bits(), loan.bits());
+            assert_eq!(state.registers.top(), caller);
+            assert_eq!(state.registers.capacity(), capacity);
+            assert_eq!(state.call_stack.depth(), 1);
+            continue;
+        }
+        let JitSlot::Compiled(entry) = &cache.slots[WRAPPER.0 as usize] else {
+            panic!("missing writable entry");
+        };
+        assert_eq!(entry.register_count(), MAX_JIT_REGISTERS);
+        assert_eq!(entry.frame_reg_count, width);
+        assert_eq!((entry.nested_frames, entry.nested_registers), (1, 2));
+        assert_eq!((current.function, current.pc), (WRAPPER, div));
+        assert_eq!(current.reg_count, width);
+        assert_eq!(state.call_stack.depth(), 2);
+        assert_eq!(state.registers.top(), guest_top);
+        assert_eq!(state.get_reg(Reg(0)).bits(), loan.bits());
+        assert_eq!(state.get_reg(Reg(width - 1)).bits(), Value::unit().bits());
+        if short == 0 {
+            assert_eq!(state.registers.capacity(), capacity);
+        } else {
+            assert!(state.registers.capacity() >= guest_top);
+        }
+    }
 }
