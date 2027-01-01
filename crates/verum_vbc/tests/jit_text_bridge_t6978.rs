@@ -938,6 +938,50 @@ fn concat_keeps_method_loan_and_display_outside_the_native_prefix() {
     }
 }
 
+#[cfg(feature = "dispatch_samples")]
+#[test]
+fn osr_scan_distinguishes_closed_concat_rejection_and_deferred_render() {
+    use verum_vbc::jit::JitCache;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Int suffix forces the closed example through OSR instead of a
+    // whole Text function. The method arm has a separate live backedge.
+    for (method, overlap, expected) in [
+        (false, false, None),
+        (false, true, Some(("scan_unsupported_instruction", 7usize))),
+        (true, false, Some(("scan_deferred_runtime", 5usize))),
+    ] {
+        let ty = if method { TypeId::TEXT } else { TypeId::INT };
+        let (mut m, id, pcs) = concat_graph("", ty, method);
+        if overlap {
+            let bad = I::Concat { dst: Reg(5), a: Reg(5), b: Reg(6) };
+            let mut encoded = Default::default();
+            verum_vbc::bytecode::encode_instruction(&bad, &mut encoded);
+            m.bytecode[pcs[7] as usize..pcs[8] as usize].copy_from_slice(&encoded);
+            m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        }
+        let module = Arc::new(m);
+        let mut cache = JitCache::new(&module, 1);
+        assert!(cache.get_or_compile(&module, id).is_none());
+        for _ in 0..2 {
+            let installed = cache.get_or_compile_osr_loop(&module, id, pcs[2]).is_some();
+            assert_eq!(installed, !overlap);
+        }
+        let samples = cache.osr_samples();
+        let mut decisions = samples.admissions().filter(|r| r.outcome.starts_with("scan_"));
+        if let Some((reason, index)) = expected {
+            let row = decisions.next().unwrap();
+            assert_eq!((row.function_id, row.header_pc), (id, Some(pcs[2])));
+            assert_eq!((row.outcome, row.pc, row.attempts), (reason, Some(pcs[index]), 1));
+        }
+        assert!(decisions.next().is_none());
+        assert_eq!(samples.admission_losses(), 0);
+        assert_eq!(samples.totals(), Default::default());
+    }
+}
+
 #[test]
 fn concat_direct_or_display_fallback_preserves_owners_and_charges() {
     use verum_vbc::jit::verify::ScalarSlotKind;

@@ -5013,8 +5013,10 @@ fn verify_loop_regions(
                     }
                 }
             }
+            // A Concat barrier can still qualify on the closed-span pass.
+            // Report that decision only once the retry has been resolved.
             #[cfg(feature = "dispatch_samples")]
-            if !reaches_backedge {
+            if !reaches_backedge && (!saw_concat || allow_returns) {
                 let why = if barrier.is_some() {
                     "scan_unsupported_instruction"
                 } else {
@@ -5032,17 +5034,22 @@ fn verify_loop_regions(
         // Give all ordinary intervals priority, even an enclosing one
         // discovered later. Reject partial routes through other barriers.
         concat_spans.retain(|&(s, e)| {
-            if covered.as_slice()[s..=e].contains(&true)
-                || !decoded.as_slice()[s..=e].iter().all(|(_, _, op)| match op {
+            if covered.as_slice()[s..=e].contains(&true) {
+                return false;
+            }
+            for (_pc, _, op) in &decoded.as_slice()[s..=e] {
+                let allowed = match op {
                     Instruction::Concat { dst, a, b } => {
                         dst.0 < reg_limit && a.0 < reg_limit && b.0 < reg_limit
                             && dst != a && dst != b
                             && !address_taken.contains(usize::from(dst.0))
                     }
                     _ => is_osr_op_allowed(op),
-                })
-            {
-                return false;
+                };
+                if !allowed {
+                    trace_scan!(note(Some(decoded[s].0), "scan_unsupported_instruction", Some(*_pc)));
+                    return false;
+                }
             }
             covered.as_mut_slice()[s..=e].fill(true);
             intervals.push((s, e));
@@ -5314,6 +5321,8 @@ fn verify_loop_regions(
         // borrow) on every iteration of an entirely numeric hot path.
         // Keep each original exit for branches into the suffix. Build live
         // sets, charges and resume rows from the revised edges below.
+        #[cfg(feature = "dispatch_samples")]
+        let mut deferred = List::new();
         if has_cold_deopt {
             let mut must_exit = false;
             for rel in (1..body_len).rev() {
@@ -5327,6 +5336,10 @@ fn verify_loop_regions(
                         must_exit = false;
                     } else if needs_runtime(instr, rel) {
                         loop_deopt[rel] = true;
+                        #[cfg(feature = "dispatch_samples")]
+                        if scan.is_some() && !joining {
+                            deferred.push(rel);
+                        }
                     }
                 }
             }
@@ -7527,6 +7540,14 @@ fn verify_loop_regions(
             continue;
         }
         trace_scan!(finish(true));
+        // These are verified static exits. A deferred suffix may contain
+        // several runtime ops, but only reachable sites can resume Tier 0.
+        #[cfg(feature = "dispatch_samples")]
+        for &rel in deferred.iter().rev() {
+            if reachable_from_header[rel] {
+                trace_scan!(note(Some(verified.entry_pc), "scan_deferred_runtime", Some(decoded[start_idx + rel].0)));
+            }
+        }
         results.push(verified);
     }
 
