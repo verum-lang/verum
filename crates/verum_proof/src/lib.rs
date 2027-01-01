@@ -28,6 +28,7 @@ pub mod one_loss_utf16;
 pub mod paid_admission;
 pub mod paid_attempts;
 pub mod paid_chain;
+pub mod paid_continuation;
 pub mod paid_domain;
 pub mod paid_exposure;
 pub mod paid_lifecycle;
