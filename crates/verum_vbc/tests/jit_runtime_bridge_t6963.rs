@@ -98,9 +98,9 @@ fn add_fn(
 }
 
 fn finalize_image(module: &mut VbcModule) -> List<u8> {
-    if module.header.version_minor < LIST_FILL_VERSION {
-        module.header.version_minor = LIST_FILL_VERSION;
-    }
+    // A cache must use the current format, even when the operation
+    // under test predates it. Never upgrade the header at serialization.
+    assert_eq!(module.header.version_minor, verum_vbc::format::VERSION_MINOR);
     module.typed_facts = TypedExecutionFacts::derive_for_module(module);
     verum_vbc::serialize::serialize_interpreter_cache(module).expect("serialize cache")
 }
@@ -136,7 +136,6 @@ fn instantiate(
 ///   `fill_and_sum(&mut xs, val, count)`, and returns the sum.
 fn build_float_fill_module(cap_hint: u16) -> (VbcModule, List<u8>) {
     let mut m = VbcModule::new("t6963_float".into());
-    m.header.version_minor = LIST_FILL_VERSION;
 
     // fn 0: fill_and_sum(r0: &mut List<Float>, r1: Float, r2: Int) -> Float
     // r3 = len, r4 = i, r5 = sum, r6 = cond, r7 = elem, r8 = 1.0, r9 = 1
@@ -320,7 +319,6 @@ fn aliased_list_view_is_refreshed_in_place_after_relocating_fill() {
     }
 
     let mut m = VbcModule::new("t6963_alias".into());
-    m.header.version_minor = LIST_FILL_VERSION;
 
     // fn 0: fill_and_read_alias(a: &mut List<Int>, b: &List<Int>, val: Int, count: Int) -> Int
     // Calls ListFill(a, val, count) relocating 0 -> count, then reads Len(b) + b[0] + b[count - 1]!
@@ -573,7 +571,6 @@ fn failure_after_effects_preserves_state_try_catch_and_exact_metered_steps() {
     }
 
     let mut m = VbcModule::new("t6963_post_effect".into());
-    m.header.version_minor = LIST_FILL_VERSION;
 
     // fn 0: fill_twice(xs: &mut List<Int>, v1: Int, n1: Int, v2: Int, n2: Int) -> Int
     // First ListFill commits `n1` copies of `v1`; second ListFill fails because `xs` is non-empty!
@@ -722,7 +719,6 @@ fn osr_loop_executes_list_fill_natively_and_preserves_parity() {
     }
 
     let mut m = VbcModule::new("t6963_osr".into());
-    m.header.version_minor = LIST_FILL_VERSION;
 
     // Allocating function (not whole-body JIT eligible because of NewList):
     // Allocates empty `xs` (cap 0 -> DEFAULT_CAP 8), then enters a loop `i = 0..24`:
