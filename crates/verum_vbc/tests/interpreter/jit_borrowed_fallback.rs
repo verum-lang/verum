@@ -1146,6 +1146,15 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
 
 #[test]
 fn linked_reader_scratch_preserves_each_budget_and_publication_boundary() {
+    check_linked_reader_scratch(false);
+}
+
+#[test]
+fn sealed_reader_entries_keep_exact_ref_boundaries_without_cold_wires() {
+    check_linked_reader_scratch(true);
+}
+
+fn check_linked_reader_scratch(detach_wires: bool) {
     use crate::jit::{NATIVE_FUEL, borrowed_run::execute};
     if !host_supports_native_jit() {
         return;
@@ -1173,6 +1182,21 @@ fn linked_reader_scratch_preserves_each_budget_and_publication_boundary() {
             pc as u32
         }));
         assert_eq!(cursor, body.len());
+        if detach_wires {
+            // Test-only isolation of an installed pair. Other, unbound
+            // sites still require the original wire in production.
+            let cache = vm.state.baseline_jit.as_mut().unwrap();
+            let body = cache.borrowed_plans.get_mut(&ROOT).unwrap().as_deref_mut().unwrap();
+            let a = body.by_pc[&pcs[1]];
+            let b = body.by_pc[&pcs[9]];
+            body.steps.clear();
+            for (i, pc, wrong) in [(a, pcs[1], pcs[9]), (b, pcs[9], pcs[1])] {
+                assert!(body.native_at(pc, i).is_some());
+                assert!(body.native_at(wrong, i).is_none());
+                assert!(body.native_at(pc + 1, i).is_none());
+                assert!(body.native_at(pc, u16::MAX).is_none());
+            }
+        }
         vm.state
             .call_stack
             .push_frame(ROOT, width, 0, Reg(0))

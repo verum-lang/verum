@@ -1903,3 +1903,130 @@ fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     assert_eq!(s.registers.get_generation(12), retired.0 + 1);
     assert_slots(s, &expected);
 }
+
+#[test]
+fn reader_edge_checks_all_destinations_once_and_preserves_publication_order() {
+    use crate::interpreter::dispatch_table::handlers::borrowed_receiver;
+    let retired = I::DropTyped {
+        src: Reg(12),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+    };
+    let head = [
+        I::LoadI {
+            dst: Reg(12),
+            value: 1,
+        },
+        retired,
+        I::LoadI {
+            dst: Reg(9),
+            value: 2,
+        },
+    ];
+    // One overlapping destination, a second written twice and a retired
+    // slot. The edge must still charge all three arm instructions.
+    let arm = [
+        I::LoadI {
+            dst: Reg(13),
+            value: 3,
+        },
+        I::LoadI {
+            dst: Reg(12),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(13),
+            value: 5,
+        },
+    ];
+    for (prefix, tail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut code = List::new();
+        if prefix {
+            code.extend(head.iter().cloned());
+        }
+        code.push(I::JmpIf {
+            cond: Reg(2),
+            offset: 2,
+        });
+        code.push(I::Ret { value: Reg(2) });
+        if tail {
+            code.extend(arm.iter().cloned());
+        }
+        let target = code.len();
+        code.push(I::Ref {
+            dst: Reg(17),
+            src: Reg(0),
+        });
+        code.push(I::Ret { value: Reg(2) });
+        let mut vm = frame(code.as_slice());
+        let s = &mut vm.state;
+        s.config.max_instructions = 0;
+        s.set_reg(Reg(2), Value::from_bool(true));
+        let mut pc = 0;
+        for _ in 0..target {
+            decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+        }
+        let reference = borrowed_receiver(s, Reg(0)).unwrap().reference;
+        s.set_reg(Reg(8), reference);
+        let edge = super::ReaderEdge::link(
+            &s.module,
+            ID,
+            0,
+            Reg(0),
+            &[(Reg(2), 1), (Reg(8), 0)],
+            (pc as u32, 1),
+        )
+        .unwrap();
+
+        let mut seen = 0;
+        let writes = edge
+            .checked_arm(|writes| {
+                seen += 1;
+                assert_eq!(writes.iter().filter(|(r, _)| *r == Reg(12)).count(), 1);
+                assert_eq!(writes.iter().any(|(r, _)| *r == Reg(9)), prefix);
+                assert_eq!(writes.iter().any(|(r, _)| *r == Reg(13)), tail);
+                true
+            })
+            .unwrap();
+        assert_eq!(seen, usize::from(prefix || tail));
+        assert_eq!(writes.len(), if tail { 2 } else { 0 });
+        if tail {
+            assert_eq!((writes[0].0, writes[1].0), (Reg(13), Reg(12)));
+        }
+        // A conflict in either arm, including just the shared destination,
+        // vetoes the whole decision. No admission survives into the next call.
+        for (blocked, conflict) in [(9, prefix), (12, prefix || tail), (13, tail), (14, false)] {
+            assert_eq!(
+                edge.checked_arm(|writes| writes.iter().all(|(r, _)| *r != Reg(blocked)))
+                    .is_none(),
+                conflict
+            );
+        }
+        let count = s.global_instruction_count;
+        let initial_generation = s.registers.get_generation(12);
+        let before = slots(s);
+        for _ in 0..target - 1 {
+            ordinary(s).unwrap();
+        }
+        let expected = slots(s);
+        assert_eq!(s.pc(), pc as u32);
+        assert_eq!(
+            s.registers.get_generation(12),
+            initial_generation + u32::from(prefix)
+        );
+        for (r, &v) in before.iter().enumerate() {
+            s.set_reg(Reg(r as u16), v);
+        }
+        s.set_pc(0);
+        s.global_instruction_count = count;
+        edge.commit(s, ID, Reg(0), reference).unwrap();
+        assert_slots(s, &expected);
+        assert_eq!(
+            s.registers.get_generation(12),
+            initial_generation + 2 * u32::from(prefix)
+        );
+        assert_eq!(
+            (s.pc(), s.global_instruction_count),
+            (pc as u32, count + (target - 1) as u64)
+        );
+    }
+}

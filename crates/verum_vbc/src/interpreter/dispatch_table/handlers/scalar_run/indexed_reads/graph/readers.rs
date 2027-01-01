@@ -16,7 +16,10 @@ pub(crate) struct ReaderEdge {
     // The other outcome resumes ordinary dispatch at the first scalar PC.
     required: bool,
     arm_pc: u32,
-    assignments: List<(Reg, Id)>,
+    // Arm assignments first, followed by any prefix-only destinations.
+    // With no assignments the prefix already owns the complete write set.
+    arm_writes: List<(Reg, Id)>,
+    assignment_count: u8,
     steps: u8,
     start: u32,
     pub(crate) next_pc: u32,
@@ -124,18 +127,48 @@ impl ReaderEdge {
             }
             *id = plan.intern(tail.values[usize::from(*id)])?;
         }
+        // Both sets are checked at the same pre-publication state. The
+        // ownership predicate uses only destination registers. Keep the
+        // original value numbers and ordering for each separate publication.
+        let assignment_count = u8::try_from(tail.outputs.len()).ok()?;
+        if assignment_count != 0 {
+            for &output in &plan.outputs {
+                if !tail.outputs.iter().any(|&(dst, _)| dst == output.0) {
+                    tail.outputs.push(output);
+                }
+            }
+        }
         Some(Heap::new(Self {
             plan,
             drops,
             test,
             required: arms[1] == arm_pc,
             arm_pc,
-            assignments: tail.outputs,
+            arm_writes: tail.outputs,
+            assignment_count,
             steps: tail.steps,
             start,
             next_pc,
             next_index,
         }))
+    }
+
+    // A single decision covers all writes, including the temporary
+    // retirements in plan.outputs. An empty edge requires no grant.
+    #[inline]
+    pub(in super::super) fn checked_arm(
+        &self,
+        permits: impl FnOnce(&[(Reg, Id)]) -> bool,
+    ) -> Maybe<&[(Reg, Id)]> {
+        let writes = if self.arm_writes.is_empty() {
+            &self.plan.outputs
+        } else {
+            &self.arm_writes
+        };
+        if !writes.is_empty() && !permits(writes.as_slice()) {
+            return None;
+        }
+        Some(&self.arm_writes.as_slice()[..usize::from(self.assignment_count)])
     }
 
     /// A miss leaves the scalar continuation uncharged at its original PC.
@@ -151,9 +184,6 @@ impl ReaderEdge {
         let count = state.global_instruction_count;
         let branch = count.checked_add(u64::from(self.plan.steps))?;
         let due = branch.checked_add(u64::from(self.steps))?;
-        let permits = |outputs: &[(Reg, Id)]| {
-            outputs.is_empty() || can_commit_readers(state, caller, receiver, outputs, reference)
-        };
         if state.pc() != self.start
             || state.config.typed_copy_limits.max_work == 0
             || state.config.trace_enabled
@@ -163,11 +193,11 @@ impl ReaderEdge {
             || !transient::verified_entry(state, caller)
             || state.transient.observes_branch()
             || state.transient.pending_projection()
-            || !permits(&self.plan.outputs)
-            || !permits(&self.assignments)
         {
             return None;
         }
+        let assignments = self
+            .checked_arm(|writes| can_commit_readers(state, caller, receiver, writes, reference))?;
         let mut values = [Value::unit(); VALUES];
         self.plan.evaluate(state, &mut values, None, 0, None)?;
         let condition = values[usize::from(self.test)];
@@ -193,7 +223,7 @@ impl ReaderEdge {
         state.global_instruction_count = branch;
         state.call_stack.set_pc(self.arm_pc);
         transient::conditional_edge(state, self.plan.resume, self.arm_pc);
-        for &(dst, id) in &self.assignments {
+        for &(dst, id) in assignments {
             data_movement::set_constant(state, dst, values[usize::from(id)]);
         }
         state.global_instruction_count = due;

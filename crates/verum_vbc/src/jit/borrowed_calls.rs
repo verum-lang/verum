@@ -125,7 +125,12 @@ enum Ready {
     Waiting(u16),
     // The direct-site interface cannot encode this operand in this image.
     Unaddressable,
-    Native(super::borrowed_run::Group),
+    // Seal the physical Ref once, together with the image-local entry.
+    // Neither a cold wire nor an ordinal alone authorizes execution.
+    Native {
+        pc: u32,
+        group: super::borrowed_run::Group,
+    },
 }
 
 /// Short-lived dispatch decision. No native pointer, frame or loan survives
@@ -144,7 +149,7 @@ impl Ready {
         match self {
             Self::Fresh => true,
             Self::Waiting(operand) => present(*operand),
-            Self::Native(_) | Self::Unaddressable => false,
+            Self::Native { .. } | Self::Unaddressable => false,
         }
     }
 }
@@ -460,11 +465,12 @@ impl Body {
         {
             return;
         }
-        if let (Some(Ready::Native(first)), Some(Ready::Native(second))) =
-            (a.ready.as_deref_mut(), b.ready.as_deref())
+        if let (
+            Some(Ready::Native { group: first, .. }),
+            Some(Ready::Native { pc, group: second }),
+        ) = (a.ready.as_deref_mut(), b.ready.as_deref())
         {
-            let pc = self.steps[usize::from(b.begin)].pc;
-            first.link_edge(module, caller, second, (pc, next));
+            first.link_edge(module, caller, second, (*pc, next));
         } else {
             return;
         }
@@ -476,8 +482,10 @@ impl Body {
             let [prev, next] = &mut self.groups.as_mut_slice()[end - 1..=end] else {
                 break;
             };
-            let (Some(Ready::Native(left)), Some(Ready::Native(right))) =
-                (prev.ready.as_deref_mut(), next.ready.as_deref())
+            let (
+                Some(Ready::Native { group: left, .. }),
+                Some(Ready::Native { group: right, .. }),
+            ) = (prev.ready.as_deref_mut(), next.ready.as_deref())
             else {
                 break;
             };
@@ -487,18 +495,16 @@ impl Body {
         }
     }
 
-    // The dispatch probe and each edge already resolved by_pc. Retain
-    // the exact Ref check for both lookups on this one borrowed Body.
+    // Dispatch and every linked edge carry a local ordinal. Check its
+    // exact Ref against the sealed entry without chasing head.begin into
+    // the cold operand stream or retaining any live register binding.
     #[inline]
     pub(super) fn native_at(&self, pc: u32, index: u16) -> Option<&super::borrowed_run::Group> {
         let head = self.groups.get(usize::from(index))?;
-        if self.steps.get(usize::from(head.begin))?.pc != pc {
+        let Ready::Native { pc: start, group } = head.ready.as_deref()? else {
             return None;
-        }
-        match head.ready.as_deref()? {
-            Ready::Native(group) => Some(group),
-            _ => None,
-        }
+        };
+        (*start == pc).then_some(group)
     }
 
     fn selected<'a>(
@@ -563,7 +569,7 @@ impl JitCache {
         let head = &body.groups[usize::from(start)];
         if let Some(ready) = head.ready.as_deref() {
             return match ready {
-                Ready::Native(_) => Some(BorrowedRoute::Native(start)),
+                Ready::Native { .. } => Some(BorrowedRoute::Native(start)),
                 _ => ready.can_link(present).then_some(BorrowedRoute::Link),
             };
         }
@@ -644,7 +650,12 @@ impl JitCache {
     ) -> Option<(&mut Body, u16)> {
         let body = self.borrowed_plans.get_mut(&caller)?.as_deref_mut()?;
         let &index = body.by_pc.get(&pc)?;
-        let plan = body.groups[usize::from(index)].ready.as_deref_mut()?;
+        let head = body.groups.get_mut(usize::from(index))?;
+        let first = body.steps.get(usize::from(head.begin))?;
+        if first.pc != pc || !matches!(first.op, Op::Ref) {
+            return None;
+        }
+        let plan = head.ready.as_deref_mut()?;
         if !matches!(plan, Ready::Fresh | Ready::Waiting(_)) {
             return None;
         }
@@ -689,7 +700,7 @@ impl JitCache {
         pc: u32,
         group: super::borrowed_run::Group,
     ) -> Option<u16> {
-        let (body, index) = self.update_borrowed_plan(caller, pc, Ready::Native(group))?;
+        let (body, index) = self.update_borrowed_plan(caller, pc, Ready::Native { pc, group })?;
         body.link_edge(module, caller, index);
         if let Some(next) = index.checked_add(1) {
             body.link_edge(module, caller, next);
