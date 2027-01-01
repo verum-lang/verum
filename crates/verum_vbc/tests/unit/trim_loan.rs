@@ -873,6 +873,44 @@ fn checked_equal_and_extent_preserve_the_source_and_end_the_loan_at_drop() {
 }
 
 #[test]
+fn short_binary_trim_preserves_exact_length_and_distinct_spellings() {
+    for (input, peer, len) in [
+        (b" a\0b /tail".as_slice(), "a", 3),
+        (b" \xff /tail", "\u{fffd}", 1),
+    ] {
+        let run = |verified| {
+            let mut vm = fixture(verified, false, |_, ops| {
+                ops[11] = I::TextExtended {
+                    sub_op: TextSubOpcode::ByteLen as u8,
+                    operands: vec![8, 5],
+                };
+                ops[12] = I::TextExtended {
+                    sub_op: TextSubOpcode::Eq as u8,
+                    operands: vec![6, 5, 2],
+                };
+                ops[13] = I::Not { dst: Reg(6), src: Reg(6) };
+                ops[14] = I::DropTyped { src: Reg(5), type_ref: TEXT };
+                ops[15] = I::Nop;
+            });
+            let (list, first) = parts(&mut vm, input);
+            let peer = Value::from_small_string(peer).unwrap();
+            // Stop just after Drop, before any further register writes.
+            vm.state.config.max_instructions = 15;
+            let err = vm
+                .execute_function_with_args(FunctionId(0), &[list, Value::from_i64(0), peer])
+                .unwrap_err();
+            assert_eq!(vm.state.get_reg(Reg(8)).try_as_i64(), Some(len));
+            assert_eq!(vm.state.get_reg(Reg(6)).try_as_bool(), Some(true));
+            assert!(vm.state.get_reg(Reg(5)).is_unit());
+            assert_eq!(vm.state.heap.stats().elided_allocs, u64::from(verified));
+            assert_eq!(vm.state.list_elements(list).unwrap()[0].to_bits(), first.to_bits());
+            (format!("{err:?}"), vm.state.pc(), vm.state.global_instruction_count)
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
+
+#[test]
 fn trim_equality_between_two_aliases_replays_without_a_partial_commit() {
     // r4 is the producer, r5 its Mov alias. No operand supplies an
     // independent reader. Exercise both orders and an identical slot.

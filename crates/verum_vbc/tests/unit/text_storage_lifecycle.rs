@@ -1533,6 +1533,78 @@ fn split_failed_allocation_retires_only_the_unpublished_prefix() {
 }
 
 #[test]
+fn split_refuses_incomplete_publication_then_reenters_trim_at_exact_budget() {
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeRef,
+        bytecode::encode_instruction, instruction::TextSubOpcode, interpreter::InterpreterConfig,
+    };
+
+    let mut module = VbcModule::new("split_retry".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("last_length"));
+    entry.id = FunctionId(0);
+    entry.register_count = 8;
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    for op in [
+        I::TextExtended { sub_op: TextSubOpcode::Split as u8, operands: vec![4, 0, 1] },
+        I::GetE { dst: Reg(5), arr: Reg(4), idx: Reg(2) },
+        I::TextExtended { sub_op: TextSubOpcode::Trim as u8, operands: vec![6, 5, 3] },
+        I::TextExtended { sub_op: TextSubOpcode::ByteLen as u8, operands: vec![7, 6] },
+        I::DropTyped { src: Reg(6), type_ref: text.clone() },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: TypeRef::Instantiated { base: TypeId::LIST, args: vec![text] },
+        },
+        I::Ret { value: Reg(7) },
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+
+    // One CBGR owner, list and three-slot backing, two heap fields and
+    // independent Trim. The middle field is inline. NUL requires a record.
+    const INPUT: &[u8] = b"1234567/a/ x\0y ";
+    const RECORD: usize = heap::OBJECT_HEADER_SIZE + heap::TEXT_RECORD_SIZE;
+    const PEAK: usize = 6 * RECORD + 7 + 5 + 3;
+    let mut config = InterpreterConfig { max_heap_size: PEAK, ..Default::default() };
+    config.typed_copy_limits.max_work = 3 + 2;
+    let mut vm = Interpreter::try_new_with_config(module.into(), config).unwrap();
+    let line = owned(&mut vm, INPUT, INPUT.len());
+    let args = [line, Value::from_small_string("/").unwrap(), Value::from_i64(2), Value::from_i64(0)];
+    for _ in 0..8 {
+        let before = vm.state.heap.stats().clone();
+        let source = CheckedTextBytes::resolve(&vm.state, line).unwrap();
+        let mut out = SplitOutput::new(&mut vm.state, 3).unwrap();
+        out.push(&source, 0, 7).unwrap();
+        out.push(&source, 8, 9).unwrap();
+        assert!(matches!(out.push(&source, 10, INPUT.len() + 1),
+            Err(InterpreterError::InvalidOperand { message }) if message.contains("exceeded")));
+        assert!(matches!(out.publish_with_view(),
+            Err(InterpreterError::InvalidOperand { message }) if message.contains("did not fill")));
+        let rolled_back = vm.state.heap.stats().clone();
+        assert_eq!(rolled_back.total_allocs - before.total_allocs, 3);
+        assert_eq!(rolled_back.total_frees - before.total_frees, 3);
+        assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), (1, RECORD));
+
+        let start = vm.state.global_instruction_count;
+        vm.state.config.max_instructions = start + 7;
+        assert_eq!(vm.execute_function_with_args(id, &args).unwrap().try_as_i64(), Some(3));
+        assert_eq!(vm.state.global_instruction_count, start + 7);
+        assert_eq!(vm.state.call_stack.depth(), 0);
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - rolled_back.total_allocs, 5);
+        assert_eq!(after.total_frees - rolled_back.total_frees, 5);
+        assert_eq!(after.peak_bytes, PEAK);
+        assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), (1, RECORD));
+        assert_storage(&vm, line, INPUT, INPUT.len());
+    }
+    TextStorage::checked(&vm.state, line).unwrap().destroy(&mut vm.state).unwrap();
+    assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), (0, 0));
+    assert!(vm.state.cbgr_bridge_extents.is_empty());
+}
+
+#[test]
 fn split_rejects_invalid_ranges_and_overfill_before_allocating_a_field() {
     let mut vm = vm();
     let bytes = b"long field";
