@@ -41,6 +41,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::cow_collections::{CowList, CowMap};
 use crate::ty::{Substitution, Type, TypeVar};
 use verum_ast::{
     span::Span,
@@ -2194,31 +2195,31 @@ pub(crate) struct ProtocolBindingReceipt {
 
 pub struct ProtocolChecker {
     /// Registered protocols
-    protocols: Map<Text, Protocol>,
+    protocols: CowMap<Text, Protocol>,
     type_authority: type_authority::TypeAuthority,
     protocol_revisions: Map<Text, Arc<AtomicBool>>,
     /// Protocol implementations
-    impls: List<ProtocolImpl>,
+    impls: CowList<ProtocolImpl>,
     /// Successful source publications retain one exact declaration, shared by
     /// pre-registration, imported source, and body checking.
-    source_impls: Map<(Text, Span), (Arc<verum_ast::decl::ImplDecl>, usize)>,
+    source_impls: CowMap<(Text, Span), (Arc<verum_ast::decl::ImplDecl>, usize)>,
     /// The registered source block of a mutable generic method. None marks a
     /// collision between two different declarations in the same source owner.
-    receiver_application_owners: Map<(Text, Span), Option<Span>>,
+    receiver_application_owners: CowMap<(Text, Span), Option<Span>>,
     /// Span lookup narrows the candidates. Only the registered implementation
     /// identity can supply its concrete method body.
-    source_impl_owners: Map<Span, List<Text>>,
+    source_impl_owners: CowMap<Span, List<Text>>,
     /// Implementation index for fast lookup
     /// Coarse keys route to candidates; exact declarations remain authoritative.
-    impl_index: Map<(Text, Text), List<usize>>,
+    impl_index: CowMap<(Text, Text), List<usize>>,
     /// Overlap candidates by protocol and proven nominal target constructor.
-    impls_by_protocol: Map<Text, ImplOverlapIndex>,
+    impls_by_protocol: CowMap<Text, ImplOverlapIndex>,
     /// Indices into `self.impls` grouped by `make_protocol_key(&impl_.protocol)`
     /// for O(impls_for_protocol) Stage-2 generic/specialization lookup.
-    impls_by_protocol_key: Map<Text, List<usize>>,
+    impls_by_protocol_key: CowMap<Text, List<usize>>,
     /// Indices into `self.impls` grouped by `make_type_key(&impl_.for_type)`
     /// for O(impls_for_type) sub-protocol hierarchy lookup.
-    impls_by_type_key: Map<Text, List<usize>>,
+    impls_by_type_key: CowMap<Text, List<usize>>,
     #[cfg(test)]
     registration_overlap_comparisons: usize,
     /// Derivable protocols (can be automatically derived)
@@ -2226,27 +2227,27 @@ pub struct ProtocolChecker {
     /// Current cog being compiled (for orphan rule checking)
     current_crate: Maybe<Text>,
     /// Map from type name to defining cog (for orphan rule checking)
-    type_crates: Map<Text, Text>,
+    type_crates: CowMap<Text, Text>,
     /// Cache for protocol hierarchy traversal results (protocol_name -> all methods)
-    methods_cache: Map<Text, List<ProtocolMethod>>,
+    methods_cache: CowMap<Text, List<ProtocolMethod>>,
     /// Cache for superprotocol hierarchy (protocol_name -> all superprotocol names)
-    superprotocol_cache: Map<Text, List<Text>>,
+    superprotocol_cache: CowMap<Text, List<Text>>,
     /// Cache for protocol implementation lookups (type_key, protocol_key) -> impl exists
     ///
     /// This cache stores the results of `implements()` checks to avoid repeated
     /// resolution when the same type/protocol pair is queried multiple times.
     /// Each candidate retains the exact queried receiver and protocol. A key
     /// collision can cause a miss, but cannot supply another query's answer.
-    impl_check_cache: Map<(Text, Text), List<(Type, Path, bool)>>,
+    impl_check_cache: CowMap<(Text, Text), List<(Type, Path, bool)>>,
 
     /// Method signatures explicitly registered for a receiver and method name.
-    method_registry: Map<(Text, Text), MethodSignature>,
+    method_registry: CowMap<(Text, Text), MethodSignature>,
 
     /// Map from variant type signature to named type name
     /// This enables protocol lookups on expanded variant types by mapping
     /// them back to their declared named type (e.g., "Variant(None|Some)" -> "Maybe")
     /// Spec: stdlib-agnostic protocol resolution
-    variant_type_names: Map<Text, Text>,
+    variant_type_names: CowMap<Text, Text>,
 
     /// Every type that declares a given variant signature, not just the one
     /// that registered first.
@@ -2271,11 +2272,11 @@ pub struct ProtocolChecker {
     /// ask whether that name is AMONG the claimants — a question whose answer
     /// does not depend on who registered first. Kept sorted for a stable
     /// rendering.
-    variant_type_name_candidates: Map<Text, List<Text>>,
+    variant_type_name_candidates: CowMap<Text, List<Text>>,
 
     /// Cache for method resolution: (type_key, protocol_key, method_name) -> MethodResolution
     /// Avoids repeated find_impl + method lookup for the same type/protocol/method triple
-    method_resolution_cache: Map<(Text, Text, Text), List<(Type, Path, MethodResolution)>>,
+    method_resolution_cache: CowMap<(Text, Text, Text), List<(Type, Path, MethodResolution)>>,
 
     /// Per-instance bounded cache for `implements_optimistic` (T0752).
     /// Reclaimed in O(1) when this `ProtocolChecker` is dropped on any thread.
@@ -2398,29 +2399,29 @@ impl ProtocolChecker {
     /// Create a new protocol checker
     pub fn new() -> Self {
         let mut checker = Self {
-            protocols: Map::new(),
+            protocols: CowMap::new(),
             type_authority: Default::default(),
             protocol_revisions: Map::new(),
-            impls: List::new(),
-            source_impls: Map::new(),
-            receiver_application_owners: Map::new(),
-            source_impl_owners: Map::new(),
-            impl_index: Map::new(),
-            impls_by_protocol: Map::new(),
-            impls_by_protocol_key: Map::new(),
-            impls_by_type_key: Map::new(),
+            impls: CowList::new(),
+            source_impls: CowMap::new(),
+            receiver_application_owners: CowMap::new(),
+            source_impl_owners: CowMap::new(),
+            impl_index: CowMap::new(),
+            impls_by_protocol: CowMap::new(),
+            impls_by_protocol_key: CowMap::new(),
+            impls_by_type_key: CowMap::new(),
             #[cfg(test)]
             registration_overlap_comparisons: 0,
             derivable: Set::new(),
             current_crate: Maybe::None,
-            type_crates: Map::new(),
-            methods_cache: Map::new(),
-            superprotocol_cache: Map::new(),
-            impl_check_cache: Map::new(),
-            method_registry: Map::new(),
-            variant_type_names: Map::new(),
-            variant_type_name_candidates: Map::new(),
-            method_resolution_cache: Map::new(),
+            type_crates: CowMap::new(),
+            methods_cache: CowMap::new(),
+            superprotocol_cache: CowMap::new(),
+            impl_check_cache: CowMap::new(),
+            method_registry: CowMap::new(),
+            variant_type_names: CowMap::new(),
+            variant_type_name_candidates: CowMap::new(),
+            method_resolution_cache: CowMap::new(),
             optimistic_cache: OptimisticImplCache::default(),
             checker_id: allocate_checker_id(),
             resolution_revision: allocate_checker_id(),
@@ -2494,29 +2495,29 @@ impl ProtocolChecker {
     /// without interference from standard library protocols.
     pub fn new_empty() -> Self {
         Self {
-            protocols: Map::new(),
+            protocols: CowMap::new(),
             type_authority: Default::default(),
             protocol_revisions: Map::new(),
-            impls: List::new(),
-            source_impls: Map::new(),
-            receiver_application_owners: Map::new(),
-            source_impl_owners: Map::new(),
-            impl_index: Map::new(),
-            impls_by_protocol: Map::new(),
-            impls_by_protocol_key: Map::new(),
-            impls_by_type_key: Map::new(),
+            impls: CowList::new(),
+            source_impls: CowMap::new(),
+            receiver_application_owners: CowMap::new(),
+            source_impl_owners: CowMap::new(),
+            impl_index: CowMap::new(),
+            impls_by_protocol: CowMap::new(),
+            impls_by_protocol_key: CowMap::new(),
+            impls_by_type_key: CowMap::new(),
             #[cfg(test)]
             registration_overlap_comparisons: 0,
             derivable: Set::new(),
             current_crate: Maybe::None,
-            type_crates: Map::new(),
-            methods_cache: Map::new(),
-            superprotocol_cache: Map::new(),
-            impl_check_cache: Map::new(),
-            method_registry: Map::new(),
-            variant_type_names: Map::new(),
-            variant_type_name_candidates: Map::new(),
-            method_resolution_cache: Map::new(),
+            type_crates: CowMap::new(),
+            methods_cache: CowMap::new(),
+            superprotocol_cache: CowMap::new(),
+            impl_check_cache: CowMap::new(),
+            method_registry: CowMap::new(),
+            variant_type_names: CowMap::new(),
+            variant_type_name_candidates: CowMap::new(),
+            method_resolution_cache: CowMap::new(),
             optimistic_cache: OptimisticImplCache::default(),
             checker_id: allocate_checker_id(),
             resolution_revision: allocate_checker_id(),
@@ -2647,7 +2648,7 @@ impl ProtocolChecker {
     /// allowing methods to be registered as .vr files are parsed.
     pub fn method_registry_mut(&mut self) -> &mut Map<(Text, Text), MethodSignature> {
         self.invalidate_impl_cache();
-        &mut self.method_registry
+        self.method_registry.make_mut()
     }
 
     /// Get read-only access to the method registry
@@ -5811,7 +5812,7 @@ impl ProtocolChecker {
         // Validate the complete source before using its indexed implementation;
         // equal method names or equal receiver types do not establish ownership.
         let Some(index) = self.source_impl_index(owner, declaration)? else { return Ok(()); };
-        if let Some(target) = self.impls[index].methods.get_mut(&method.name.name)
+        if let Some(target) = self.impls.make_mut()[index].methods.get_mut(&method.name.name)
             && target.copy_callable_contract(checked)
         {
             self.invalidate_impl_cache();
@@ -5844,7 +5845,7 @@ impl ProtocolChecker {
                 None => return Ok(()),
             },
         };
-        if let Some(target) = self.impls[index].methods.get_mut(&method.name.name)
+        if let Some(target) = self.impls.make_mut()[index].methods.get_mut(&method.name.name)
             && target.copy_callable_contract(checked)
         {
             self.invalidate_impl_cache();

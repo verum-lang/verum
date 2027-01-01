@@ -194,6 +194,7 @@ pub mod continuation_calculus; // Delimited continuations
 pub mod contracts; // Precondition and postcondition validation
 pub mod contracts_old; // Dependent contracts with old()
 pub mod control_flow; // Flow-sensitive analysis for @must_handle
+pub mod cow_collections; // O(1) Arc-backed copy-on-write collections for prelude forks
 pub mod dependent_helpers; // Helper methods for dependent type checking
 pub mod dependent_integration; // Integration with verum_smt dependent types (Dependent types (future v2.0+): Pi types, Sigma types, equality types, universe hierarchy, dependent pattern matching, termination checking — )
 pub mod dependent_match; // Dependent pattern matching (Dependent pattern matching: patterns that refine types in branches, with coverage checking and type narrowing — )

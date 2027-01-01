@@ -1694,14 +1694,20 @@ impl<'s> CompilationPipeline<'s> {
         });
 
         // A single session, one embedded archive and a uniform declaration
-        // prefix. Never bypass a user-written mount or reuse user type facts.
-        let share_prelude = self.mode == CompilationMode::Interpret
+        // prefix. Eligibility is checked per sibling so mixed projects still
+        // reuse the prelude on eligible files without bypassing explicit mounts.
+        let share_prelude_session = self.mode == CompilationMode::Interpret
             && siblings.len() > 1
             && self.stdlib_metadata.is_embedded()
-            && self.stdlib_source_root().is_none()
-            && siblings.iter().all(|(path, module)| {
-                verum_types::SiblingPrelude::eligible(path.as_str(), module)
-            });
+            && self.stdlib_source_root().is_none();
+        let session_registry = self.session.module_registry();
+        let target_config = self.session.cfg_evaluator().config().clone();
+        let protocols_cfg = &self.session.language_features().protocols;
+        let coherence_mode = verum_types::protocol::CoherenceMode::from_manifest_str(
+            protocols_cfg.coherence.as_str(),
+        );
+        let hkt_enabled = protocols_cfg.higher_kinded_protocols;
+        let gat_enabled = protocols_cfg.generic_associated_types;
         let mut prelude: Option<verum_types::SiblingPrelude> = None;
         let mut prelude_hits = 0usize;
         let mut first_err: Option<anyhow::Error> = None;
@@ -1715,29 +1721,47 @@ impl<'s> CompilationPipeline<'s> {
             self.collect_safety_diagnostics(module);
             self.validate_context_for_owner(module, path.as_str());
 
-            let mut checker = Box::new(TypeChecker::with_shared_methods(shared_inherent_methods.clone()));
-            let registry = self.configure_checker_inputs(&mut checker);
-            for ctx_name in &extra_contexts {
-                checker.register_protocol_as_context(ctx_name.clone());
-            }
-            checker.register_builtins();
-            if !path.as_str().is_empty() {
-                checker.set_current_module_path(path.as_str());
-            }
-            if let Some(library) = &library {
-                checker.set_core_snapshot(library);
-            }
-            // Fork before installing the per-file dependent checker. A seed
-            // carries archive declarations, never an SMT backend or proof state.
-            let eligible = share_prelude && first_err.is_none() && !self.session.has_errors();
-            let reused = if eligible
-                && let Some(fork) = prelude.as_ref().and_then(|s| s.fork(&checker, module))
+            let eligible = share_prelude_session
+                && first_err.is_none()
+                && !self.session.has_errors()
+                && verum_types::SiblingPrelude::eligible(path.as_str(), module);
+
+            // Fast-path: fork directly from the captured prelude without
+            // allocating, configuring, and discarding a throwaway TypeChecker.
+            let (mut checker, registry, reused) = if eligible
+                && let Some(library) = &library
+                && let Some(fork) = prelude.as_ref().and_then(|s| {
+                    s.fork_direct(
+                        path.as_str(),
+                        module,
+                        &session_registry,
+                        Some(&self.lazy_resolver),
+                        &shared_inherent_methods,
+                        library,
+                        &target_config,
+                        hkt_enabled,
+                        gat_enabled,
+                        coherence_mode,
+                    )
+                })
             {
-                checker = fork;
                 prelude_hits += 1;
-                true
+                (fork, session_registry.clone(), true)
             } else {
-                false
+                let mut checker =
+                    Box::new(TypeChecker::with_shared_methods(shared_inherent_methods.clone()));
+                let registry = self.configure_checker_inputs(&mut checker);
+                for ctx_name in &extra_contexts {
+                    checker.register_protocol_as_context(ctx_name.clone());
+                }
+                checker.register_builtins();
+                if !path.as_str().is_empty() {
+                    checker.set_current_module_path(path.as_str());
+                }
+                if let Some(library) = &library {
+                    checker.set_core_snapshot(library);
+                }
+                (checker, registry, false)
             };
             let has_proof_items = module.items.iter().any(|item| {
                 matches!(
@@ -1936,7 +1960,7 @@ impl<'s> CompilationPipeline<'s> {
 
         if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
             eprintln!(
-                "[run_interpreter] sibling prelude hits {prelude_hits}/{} eligible={share_prelude} captured={}",
+                "[run_interpreter] sibling prelude hits {prelude_hits}/{} eligible={share_prelude_session} captured={}",
                 siblings.len(), prelude.is_some(),
             );
         }
@@ -1960,19 +1984,28 @@ fn prescan_stdlib_scope(
     {
         return None;
     }
-    let parser = verum_fast_parser::FastParser::new();
-    let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for path in project_files {
+    let parse_one = |path: &PathBuf| -> Option<Module> {
         let source = std::fs::read_to_string(path).ok()?;
-        let mut module = parser
+        let mut module = verum_fast_parser::FastParser::new()
             .parse_module_str(&source, verum_ast::FileId::new(0))
             .ok()?;
         // The implicit prelude mount is injected before the real
         // parse below — mirror it here so the closure includes what
         // the prelude pulls in.
         crate::pipeline::inject_implicit_prelude_mount(&mut module);
-        let set = crate::stdlib_reachability::compute_reachable_stdlib_modules(&module)?;
-        union.extend(set);
-    }
-    Some(union)
+        Some(module)
+    };
+    let modules: Vec<Module> = if project_files.len() >= 4 {
+        use rayon::prelude::*;
+        project_files
+            .par_iter()
+            .map(parse_one)
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        project_files
+            .iter()
+            .map(parse_one)
+            .collect::<Option<Vec<_>>>()?
+    };
+    crate::stdlib_reachability::compute_reachable_stdlib_modules_batch(modules.iter())
 }

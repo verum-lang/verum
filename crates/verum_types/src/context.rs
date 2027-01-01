@@ -8,6 +8,7 @@
 //! - Type parameters with bounds: generic constraints (T: Protocol) tracked and verified at instantiation
 //! - Module tracking for qualified type resolution (Import and re-export system: "mount module.{item1, item2}" for imports, pub use for re-exports, glob imports — )
 
+use crate::cow_collections::{CowIndexMap, CowMap, CowSet};
 use crate::protocol::ProtocolBound;
 use crate::ty::{Substitution, Type, TypeVar, UniverseLevel, ValueId, ValueTerm};
 pub use crate::variance::Variance;
@@ -1782,7 +1783,7 @@ impl RecordPlace {
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
     /// Current scope bindings
-    bindings: IndexMap<Text, TypeScheme>,
+    bindings: CowIndexMap<Text, TypeScheme>,
     /// Sparse lexical record places. A mutable binding cannot acquire a stable
     /// projection identity. Immutable bindings receive one on their first use.
     record_places: Map<Text, RecordPlace>,
@@ -1791,8 +1792,8 @@ pub struct TypeEnv {
     type_parameter_mirrors: Set<Text>,
     /// Roles supplied by the declaration that installed a binding. In
     /// particular, a root value cannot be identified from its type scheme.
-    declared_values: Set<Text>,
-    constant_values: Set<Text>,
+    declared_values: CowSet<Text>,
+    constant_values: CowSet<Text>,
     meta_parameter_values: Set<Text>,
     /// The declaration telescope survives same-scope runtime value shadowing.
     meta_parameters: Map<Text, Type>,
@@ -1819,12 +1820,12 @@ impl TypeEnv {
     /// Create a new empty environment
     pub fn new() -> Self {
         Self {
-            bindings: IndexMap::new(),
+            bindings: CowIndexMap::new(),
             record_places: Map::new(),
             expression_temporaries: Set::new(),
             type_parameter_mirrors: Set::new(),
-            declared_values: Set::new(),
-            constant_values: Set::new(),
+            declared_values: CowSet::new(),
+            constant_values: CowSet::new(),
             meta_parameter_values: Set::new(),
             meta_parameters: Map::new(),
             eq_term_bindings: Map::new(),
@@ -1842,12 +1843,12 @@ impl TypeEnv {
     /// use push_scope/pop_scope which avoids cloning.
     pub fn child(&self) -> Self {
         Self {
-            bindings: IndexMap::new(),
+            bindings: CowIndexMap::new(),
             record_places: Map::new(),
             expression_temporaries: Set::new(),
             type_parameter_mirrors: Set::new(),
-            declared_values: Set::new(),
-            constant_values: Set::new(),
+            declared_values: CowSet::new(),
+            constant_values: CowSet::new(),
             meta_parameter_values: Set::new(),
             meta_parameters: Map::new(),
             eq_term_bindings: Map::new(),
@@ -3343,26 +3344,26 @@ pub struct TypeContext {
     /// Current typing environment
     pub env: TypeEnv,
     /// Named type definitions (unqualified for backward compatibility)
-    pub type_defs: Map<Text, Type>,
+    pub type_defs: CowMap<Text, Type>,
     /// Type aliases map: alias_name -> target_type
     /// Used for resolving `type Int is i64;` style aliases
     /// When looking up a type, we follow alias chains until we reach a non-alias type
-    pub type_aliases: Map<Text, Type>,
+    pub type_aliases: CowMap<Text, Type>,
     /// Language declarations captured only by their actual registrars. Source
     /// aliases and cached consumer spellings cannot grant or replace this authority.
-    builtin_type_definitions: Map<Text, Type>,
+    builtin_type_definitions: CowMap<Text, Type>,
     /// Exact writes made while a source declaration and its dependencies load.
     /// This journals type namespaces only, not the complete type checker.
     type_definition_journal: TypeDefinitionJournal,
     /// Module-qualified type definitions
     /// Maps (module_id, type_name) -> Type
     /// Import and re-export system: "mount module.{item1, item2}" for imports, pub use for re-exports, glob imports — Qualified type lookup
-    pub module_type_defs: Map<(ModuleId, Text), Type>,
+    pub module_type_defs: CowMap<(ModuleId, Text), Type>,
     /// Module-qualified type aliases
     /// Maps (module_id, alias_name) -> target_type
-    pub module_type_aliases: Map<(ModuleId, Text), Type>,
+    pub module_type_aliases: CowMap<(ModuleId, Text), Type>,
     /// Protocol implementations (type -> protocol -> impl)
-    pub protocol_impls: Map<Text, Map<Text, ProtocolImpl>>,
+    pub protocol_impls: CowMap<Text, Map<Text, ProtocolImpl>>,
     /// Allowed contexts in current scope
     pub allowed_contexts: Set<Text>,
     /// T0266 — dependent value-parameter ARITY per indexed type family
@@ -3374,14 +3375,14 @@ pub struct TypeContext {
     /// Inductive type constructors for exhaustiveness checking
     /// Maps type name -> list of constructors
     /// Dependent type checking: bidirectional type checking with dependent types, elaboration to core calculus — .1 - Inductive Types
-    pub inductive_constructors: Map<Text, List<crate::ty::InductiveConstructor>>,
+    pub inductive_constructors: CowMap<Text, List<crate::ty::InductiveConstructor>>,
     /// Protocol bounds on type variables
     /// Generic Associated Types (GATs): associated types with their own type parameters, enabling lending iterators and monadic abstractions — .4 - GAT where clause constraints
     ///
     /// Maps TypeVar -> List<ProtocolBound> for constraint checking during
     /// GAT instantiation and generic function type checking.
     /// Example: `fn sort<T: Ord>(list: List<T>) -> List<T>` binds T -> [Ord]
-    pub type_var_bounds: Map<TypeVar, List<ProtocolBound>>,
+    pub type_var_bounds: CowMap<TypeVar, List<ProtocolBound>>,
 
     /// Audit-A4: meta-parameter / const-generic environment.
     ///
@@ -3454,18 +3455,18 @@ impl TypeContext {
     pub fn new_minimal() -> Self {
         Self {
             env: TypeEnv::new(),
-            type_defs: Map::new(),
-            type_aliases: Map::new(),
-            builtin_type_definitions: Map::new(),
+            type_defs: CowMap::new(),
+            type_aliases: CowMap::new(),
+            builtin_type_definitions: CowMap::new(),
             type_definition_journal: TypeDefinitionJournal::default(),
-            module_type_defs: Map::new(),
-            module_type_aliases: Map::new(),
-            protocol_impls: Map::new(),
+            module_type_defs: CowMap::new(),
+            module_type_aliases: CowMap::new(),
+            protocol_impls: CowMap::new(),
             allowed_contexts: Set::new(),
             dependent_value_params: Map::new(),
-            type_var_bounds: Map::new(),
+            type_var_bounds: CowMap::new(),
             meta_param_environment: Map::new(),
-            inductive_constructors: Map::new(),
+            inductive_constructors: CowMap::new(),
         }
     }
 

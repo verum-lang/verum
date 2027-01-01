@@ -12,6 +12,7 @@ use verum_vbc::{codegen::VbcCodegen, types::TypeId};
 pub(crate) struct CheckedOperations {
     direct: Set<(Span, Span)>,
     map_literals: Map<Span, verum_ast::Type>,
+    method_receivers: Map<(Span, Span), verum_common::Text>,
 }
 
 impl CheckedOperations {
@@ -30,6 +31,59 @@ impl CheckedOperations {
         })
     }
 
+    fn nominal_path_name(path: &verum_ast::Path) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(ident) = path.as_ident() {
+            return Some(ident.name.as_str().into());
+        }
+        let mut name = String::new();
+        for segment in &path.segments {
+            let verum_ast::ty::PathSegment::Name(ident) = segment else {
+                return None;
+            };
+            if !name.is_empty() {
+                name.push('.');
+            }
+            name.push_str(ident.name.as_str());
+        }
+        (!name.is_empty()).then(|| name.into())
+    }
+
+    fn well_known_owner(ty: &Type) -> Option<verum_common::well_known_types::WellKnownType> {
+        use verum_common::well_known_types::WellKnownType;
+        match ty {
+            Type::Generic { name, args } => {
+                let (owner, leaf) = name.rsplit_once('.')?;
+                let wkt = WellKnownType::from_declaration(leaf, owner)?;
+                let arity_ok = match wkt {
+                    WellKnownType::List
+                    | WellKnownType::Set
+                    | WellKnownType::Maybe
+                    | WellKnownType::Deque => args.len() == 1,
+                    WellKnownType::Map | WellKnownType::Result => args.len() == 2,
+                    WellKnownType::Text => args.is_empty(),
+                    _ => false,
+                };
+                arity_ok.then_some(wkt)
+            }
+            Type::Named { path, args } => {
+                let name = Self::nominal_path_name(path)?;
+                let (owner, leaf) = name.rsplit_once('.')?;
+                let wkt = WellKnownType::from_declaration(leaf, owner)?;
+                let arity_ok = match wkt {
+                    WellKnownType::List
+                    | WellKnownType::Set
+                    | WellKnownType::Maybe
+                    | WellKnownType::Deque => args.len() == 1,
+                    WellKnownType::Map | WellKnownType::Result => args.len() == 2,
+                    WellKnownType::Text => args.is_empty(),
+                    _ => false,
+                };
+                arity_ok.then_some(wkt)
+            }
+            _ => None,
+        }
+    }
+
     /// Use only built-in storage or the declared owner of List. In particular,
     /// a nominal type's last component cannot authorize dropping an Index call.
     fn direct_index(mut ty: &Type) -> bool {
@@ -37,17 +91,47 @@ impl CheckedOperations {
         for _ in 0..64 {
             match ty.base() {
                 Type::Array { .. } | Type::Slice { .. } | Type::Text | Type::Tuple(_) => return true,
-                Type::Reference { inner, .. } | Type::CheckedReference { inner, .. }
+                Type::Reference { inner, .. }
+                | Type::CheckedReference { inner, .. }
                 | Type::UnsafeReference { inner, .. } => ty = inner,
-                Type::Generic { name, args } if args.len() == 1 => {
-                    return name.rsplit_once('.').is_some_and(|(owner, leaf)|
-                        WellKnownType::from_declaration(leaf, owner) == Some(WellKnownType::List)
-                    );
+                other => {
+                    return Self::well_known_owner(other) == Some(WellKnownType::List);
                 }
-                _ => return false,
             }
         }
         false
+    }
+
+    /// Verified concrete receiver owner for method-call archive reachability.
+    /// Peels references and refinements only; excludes auto-deref smart
+    /// pointers (`Heap`, `Shared`) and nominal user types.
+    fn direct_method_receiver(mut ty: &Type) -> Option<&'static str> {
+        use verum_common::well_known_types::WellKnownType;
+        for _ in 0..64 {
+            match ty.base() {
+                Type::Text => return Some("Text"),
+                Type::Int => return Some("Int"),
+                Type::Float => return Some("Float"),
+                Type::Bool => return Some("Bool"),
+                Type::Char => return Some("Char"),
+                Type::Reference { inner, .. }
+                | Type::CheckedReference { inner, .. }
+                | Type::UnsafeReference { inner, .. } => ty = inner,
+                other => {
+                    return match Self::well_known_owner(other)? {
+                        WellKnownType::Text => Some("Text"),
+                        WellKnownType::List => Some("List"),
+                        WellKnownType::Map => Some("Map"),
+                        WellKnownType::Set => Some("Set"),
+                        WellKnownType::Maybe => Some("Maybe"),
+                        WellKnownType::Result => Some("Result"),
+                        WellKnownType::Deque => Some("Deque"),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        None
     }
 
     /// Capture only the operands of actual operator sites. Resolve each
@@ -58,6 +142,7 @@ impl CheckedOperations {
             file: verum_ast::FileId,
             pairs: Set<(Span, Span)>,
             maps: Map<Span, verum_ast::Type>,
+            methods: Map<(Span, Span), verum_common::Text>,
         }
         impl<T: Borrow<Type>, F: Fn(Span) -> Option<T>> IterativeCallbacks for Sites<F> {
             fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
@@ -68,6 +153,17 @@ impl CheckedOperations {
                     && let Some(application) = ty.borrow().checked_map_literal_application(expr.span)
                 {
                     self.maps.insert(expr.span, application);
+                }
+                if let ExprKind::MethodCall { receiver, .. } = &expr.kind
+                    && expr.span.file_id == self.file
+                    && receiver.span.file_id == self.file
+                    && !expr.span.is_empty()
+                    && !receiver.span.is_empty()
+                    && let Some(ty) = (self.lookup)(receiver.span)
+                    && let Some(owner) = CheckedOperations::direct_method_receiver(ty.borrow())
+                {
+                    self.methods
+                        .insert((expr.span, receiver.span), verum_common::Text::from(owner));
                 }
                 let (operands, test): (&[Expr], fn(&Type) -> bool) = match &expr.kind {
                     ExprKind::Index { expr: base, index } if !matches!(index.kind, ExprKind::Range { .. }) =>
@@ -108,14 +204,15 @@ impl CheckedOperations {
             file: module.file_id,
             pairs: Set::new(),
             maps: Map::new(),
+            methods: Map::new(),
         });
         for item in &module.items {
             if sites.traverse_item(item).is_err() {
                 return;
             }
         }
-        let Sites { pairs: candidates, maps, .. } = sites.into_inner();
-        if candidates.is_empty() && maps.is_empty() {
+        let Sites { pairs: candidates, maps, methods, .. } = sites.into_inner();
+        if candidates.is_empty() && maps.is_empty() && methods.is_empty() {
             return;
         }
 
@@ -140,6 +237,7 @@ impl CheckedOperations {
             pending: candidates
                 .iter()
                 .flat_map(|&(site, operand)| [site, operand])
+                .chain(methods.keys().flat_map(|&(site, recv)| [site, recv]))
                 .chain(maps.keys().copied())
                 .collect(),
             unique: Set::new(),
@@ -153,6 +251,11 @@ impl CheckedOperations {
         for (span, ty) in maps {
             if unique.contains(&span) {
                 self.map_literals.insert(span, ty);
+            }
+        }
+        for ((site, recv), owner) in methods {
+            if unique.contains(&site) && unique.contains(&recv) {
+                self.method_receivers.insert((site, recv), owner);
             }
         }
         self.direct.extend(
@@ -172,5 +275,11 @@ impl CheckedOperations {
 
     pub(super) fn is_direct(&self, site: &Expr, operand: &Expr) -> bool {
         self.direct.contains(&(site.span, operand.span))
+    }
+
+    pub(super) fn method_receiver(&self, site: &Expr, receiver: &Expr) -> Option<&str> {
+        self.method_receivers
+            .get(&(site.span, receiver.span))
+            .map(verum_common::Text::as_str)
     }
 }

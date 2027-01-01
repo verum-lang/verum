@@ -158,6 +158,11 @@ impl SiblingPrelude {
     pub fn fork(&self, configured: &TypeChecker, module: &Module) -> Option<Box<TypeChecker>> {
         let path = configured.current_module_path.as_str();
         let registry = configured.module_registry.read();
+        let methods_equal = {
+            let guard = configured.inherent_methods.read();
+            (self.seed.inherent_methods.is_empty() && guard.is_empty())
+                || self.seed.inherent_methods == *guard
+        };
         if !Self::eligible(path, module)
             || self.owner.as_str().rsplit_once('.').map(|p| p.0)
                 != path.rsplit_once('.').map(|p| p.0)
@@ -179,13 +184,13 @@ impl SiblingPrelude {
             || !configured.deferred_soundness_errors.is_empty()
             || !configured.deferred_refinement_names.is_empty()
             || !configured.diagnostic_sources().is_empty()
-            || self.seed.inherent_methods != *configured.inherent_methods.read()
+            || !methods_equal
         {
             if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
                 eprintln!(
                     "[sibling prelude] fork declined, changed_registry={} changed_methods={}",
                     registry.generation() != self.registry.generation(),
-                    self.seed.inherent_methods != *configured.inherent_methods.read()
+                    !methods_equal
                 );
             }
             return None;
@@ -210,6 +215,87 @@ impl SiblingPrelude {
         fork.metadata_names = configured.metadata_names.clone();
         fork.metadata_source_owners = configured.metadata_source_owners.clone();
         fork.metadata_impls_by_owner = configured.metadata_impls_by_owner.clone();
+        fork.metadata_impl_receipts = self.impl_receipts.clone();
+        fork.metadata_inherent_receipts = self.inherent_receipts.clone();
+        fork.stdlib_tail_registered = self.tail.clone();
+        fork.type_registry = self.type_registry.clone();
+        fork.type_var_bounds = self.type_var_bounds.clone();
+        fork.type_var_type_bounds = self.type_var_type_bounds.clone();
+        fork.hkt_type_var_by_name = self.hkt_type_var_by_name.clone();
+        Some(fork)
+    }
+
+    /// Fork directly from session-level inputs without constructing and
+    /// discarding a throwaway `TypeChecker` on every sibling hit.
+    ///
+    /// Preserves every guard from [`Self::fork`]: a miss returns `None` so the
+    /// caller runs the full configuration + declaration registration path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_direct(
+        &self,
+        module_path: &str,
+        module: &Module,
+        module_registry: &verum_common::Shared<parking_lot::RwLock<ModuleRegistry>>,
+        lazy_resolver: Option<&verum_modules::SharedModuleResolver>,
+        inherent_methods: &verum_common::Shared<
+            parking_lot::RwLock<Map<Text, Map<Text, crate::context::TypeScheme>>>,
+        >,
+        library: &crate::CoreMetadataSnapshot,
+        target_config: &verum_ast::cfg::TargetConfig,
+        higher_kinded_protocols_enabled: bool,
+        generic_associated_types_enabled: bool,
+        coherence_mode: CoherenceMode,
+    ) -> Option<Box<TypeChecker>> {
+        if !Self::eligible(module_path, module)
+            || self.owner.as_str().rsplit_once('.').map(|p| p.0)
+                != module_path.rsplit_once('.').map(|p| p.0)
+            || !Arc::ptr_eq(&self.metadata, library.index())
+            || target_config != &self.seed.target_config
+            || !self.seed.current_cog_name.is_empty()
+            || higher_kinded_protocols_enabled != self.seed.higher_kinded_protocols_enabled
+            || generic_associated_types_enabled != self.seed.generic_associated_types_enabled
+            || coherence_mode != CoherenceMode::Strict
+        {
+            return None;
+        }
+        {
+            let registry = module_registry.read();
+            if registry.has_observations() || registry.generation() != self.registry.generation() {
+                if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+                    eprintln!("[sibling prelude] fork_direct declined, changed_registry=true");
+                }
+                return None;
+            }
+        }
+        {
+            let guard = inherent_methods.read();
+            let methods_equal = (self.seed.inherent_methods.is_empty() && guard.is_empty())
+                || self.seed.inherent_methods == *guard;
+            if !methods_equal {
+                if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+                    eprintln!("[sibling prelude] fork_direct declined, changed_methods=true");
+                }
+                return None;
+            }
+        }
+        let mut roots = Set::new();
+        collect_named_types_from_module(module, &mut roots);
+        if roots != self.roots {
+            if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+                eprintln!("[sibling prelude] different registration roots");
+            }
+            return None;
+        }
+        let mut fork = TypeChecker::fork_seed(&self.seed, inherent_methods.clone());
+        fork.prelude_seed = None;
+        fork.prelude_seed_applied = false;
+        fork.set_module_registry(module_registry.clone());
+        fork.lazy_resolver = lazy_resolver.cloned();
+        fork.current_module_path = Text::from(module_path);
+        fork.core_metadata = Some(Arc::clone(library.index()));
+        fork.metadata_names = std::cell::OnceCell::from(Arc::clone(&library.names));
+        fork.metadata_source_owners = Arc::clone(&library.source_owners);
+        fork.metadata_impls_by_owner = library.implementations.clone();
         fork.metadata_impl_receipts = self.impl_receipts.clone();
         fork.metadata_inherent_receipts = self.inherent_receipts.clone();
         fork.stdlib_tail_registered = self.tail.clone();

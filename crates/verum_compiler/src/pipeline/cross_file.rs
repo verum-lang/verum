@@ -627,24 +627,14 @@ impl<'s> CompilationPipeline<'s> {
         if !self.stdlib_metadata.is_embedded() || std::env::var("VERUM_FULL_STDLIB").is_ok() {
             return None;
         }
-        let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut any_resolved = false;
-        for path in user_paths {
-            let Some(module_rc) = self.modules.get(path) else {
-                continue;
-            };
-            let Some(set) =
-                crate::stdlib_reachability::compute_reachable_stdlib_modules(module_rc)
-            else {
-                // Embedded dep graph unavailable — bail to full-registration mode.
-                return None;
-            };
-            any_resolved = true;
-            for m in set {
-                union.insert(m);
-            }
+        let modules: Vec<&Module> = user_paths
+            .iter()
+            .filter_map(|path| self.modules.get(path).map(Arc::as_ref))
+            .collect();
+        if modules.is_empty() {
+            return None;
         }
-        if any_resolved { Some(union) } else { None }
+        crate::stdlib_reachability::compute_reachable_stdlib_modules_batch(modules)
     }
 
     /// Filtered variant of [`register_modules_for_cross_file_resolution`].

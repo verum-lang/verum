@@ -3217,6 +3217,9 @@ impl<'a> ArchiveCtxCache<'a> {
         for sib in sibling_modules {
             harvest.collect_scope(&sib.items);
         }
+        if !harvest.qualified_methods.is_empty() {
+            harvest.resolve_qualified_methods(self.graph()?);
+        }
         let (mut wanted, bare_method_seeds) = harvest.into_wanted(Some(archive));
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
@@ -5569,6 +5572,10 @@ pub(crate) struct Harvest<'a> {
     nested_mount_scope: bool,
     /// A binding shadows a value but never a selector on a receiver.
     selectors: HashSet<String>,
+    /// Verified `(receiver_owner, method_name)` pairs from `CheckedOperations`
+    /// that resolve directly against `SymbolGraph` without fanning a bare method
+    /// name across unrelated stdlib modules (e.g. `Text.trim` vs SQLite `trim`).
+    qualified_methods: verum_common::List<(verum_common::Text, verum_common::Text)>,
     /// Private non-glob mounts `(local_binding, expanded_wanted_names)` that
     /// are admitted only when `local_binding` is actually referenced (T0753).
     deferred_mounts: verum_common::List<(verum_common::Text, verum_common::List<verum_common::Text>)>,
@@ -5603,6 +5610,38 @@ impl Harvest<'_> {
         self.selectors.insert(name);
     }
 
+    /// Resolve verified `(owner, method)` pairs against the archive `SymbolGraph`.
+    /// When the exact `<Owner>.<method>` (or canonical module-qualified spelling)
+    /// exists in the graph, insert only the qualified seed(s) and avoid fanning
+    /// the bare method name to unrelated stdlib modules. Otherwise fall back
+    /// conservatively to `selectors` so deref-coerced and blanket protocol
+    /// methods are never missed.
+    fn resolve_qualified_methods(&mut self, graph: &SymbolGraph) {
+        use verum_common::well_known_types::WellKnownType;
+        for (owner, method) in self.qualified_methods.drain(..) {
+            let qualified = format!("{}.{}", owner.as_str(), method.as_str());
+            let mut matched_exact = false;
+            if graph.has_symbol(&qualified) {
+                self.names.insert(qualified.clone());
+                matched_exact = true;
+            }
+            if let Some(wkt) = WellKnownType::from_name(owner.as_str()) {
+                for archive_mod in wkt.canonical_archive_modules() {
+                    let canonical = format!("{archive_mod}.{}.{}", owner.as_str(), method.as_str());
+                    if graph.has_symbol(&canonical) {
+                        self.names.insert(canonical);
+                        self.names.insert(qualified.clone());
+                        matched_exact = true;
+                    }
+                }
+            }
+            if !matched_exact {
+                self.names.insert(qualified);
+                self.selectors.insert(method.into_string());
+            }
+        }
+    }
+
     /// Only cap names used exclusively as methods, after removing locals
     /// from value references and combining all files of the compilation.
     /// Private non-glob mounts are admitted only if their local binding
@@ -5611,6 +5650,11 @@ impl Harvest<'_> {
         mut self,
         archive: Option<&VbcArchive>,
     ) -> (HashSet<String>, HashSet<String>) {
+        // Conservative fallback if caller did not resolve against SymbolGraph.
+        for (owner, method) in self.qualified_methods.drain(..) {
+            self.names.insert(format!("{}.{}", owner.as_str(), method.as_str()));
+            self.selectors.insert(method.into_string());
+        }
         self.names.extend(self.direct_calls.into_iter().map(Text::into_string));
         // Resolve after collecting every source unit, including later aliases.
         // Imported default bodies without source scope remain conservative.
@@ -5853,6 +5897,7 @@ fn harvest_names_in_function(
     out.nested_mount_scope |= local.nested_mount_scope;
     out.mount_uses.extend(local.mount_uses);
     out.selectors.extend(local.selectors);
+    out.qualified_methods.extend(local.qualified_methods);
     out.numeric_uses.extend(local.numeric_uses);
     out.deferred_mounts.extend(local.deferred_mounts);
     out.glob_modules.extend(local.glob_modules);
@@ -6463,22 +6508,18 @@ fn harvest_names_in_expr(
             // Same program, same answer, 400x the compile time; the
             // documented "qualified path for a one-off" idiom read as a
             // hang.
-            if let Some(last) = receiver_type_name(receiver) {
-                out.insert(format!("{}.{}", last, method.name));
+            if let Some(owner) = out
+                .checked
+                .and_then(|checked| checked.method_receiver(expr, receiver))
+            {
+                out.qualified_methods
+                    .push((verum_common::Text::from(owner), method.name.clone()));
+            } else {
+                if let Some(last) = receiver_type_name(receiver) {
+                    out.insert(format!("{}.{}", last, method.name));
+                }
+                out.insert_bare_method(method.name.to_string());
             }
-            // INSTANCE-METHOD keep seed (ARCHIVE-MERGE-MISSING-FN /
-            // task #24 leg 2): `r.unwrap_err()` on a VARIABLE receiver
-            // harvested nothing, so an archive method with no archive-
-            // internal static caller (`Result.unwrap_err` — its
-            // siblings unwrap/expect survive only through OTHER stdlib
-            // bodies' Call edges) was pruned from the merge keep set;
-            // the AOT CallM then degraded to const-zero and `e = 0`
-            // matched `Empty` by the null path (historical stale-green
-            // in every error-path probe). Seed the BARE method name —
-            // the keep closure's CALLM rule already resolves bare keys
-            // to every same-suffix candidate ("presence-only over-keep;
-            // dispatch precision is the runtime's job").
-            out.insert_bare_method(method.name.to_string());
             harvest_names_in_expr(receiver, out);
             for ga in type_args.iter() {
                 harvest_names_in_generic_arg(ga, out);

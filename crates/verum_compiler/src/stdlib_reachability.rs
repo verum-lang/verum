@@ -52,40 +52,59 @@ use crate::stdlib_index::{self, StdlibModuleIndex};
 /// (e.g. minimal builds without `core/`); callers should fall back to
 /// the full-load path in that case.
 pub fn compute_reachable_stdlib_modules(user: &Module) -> Option<HashSet<String>> {
+    compute_reachable_stdlib_modules_batch(std::iter::once(user))
+}
+
+/// Compute one union transitive closure of stdlib modules across multiple
+/// user modules (e.g. entry + all project siblings) using a single deduplicated
+/// seed set, one prelude seed expansion, and one `DepGraph::reachable_from` BFS.
+///
+/// Equivalent to unioning per-module [`compute_reachable_stdlib_modules`] calls
+/// while eliminating N× redundant prelude-seed and dep-graph BFS passes on
+/// multi-file projects (T6977).
+pub fn compute_reachable_stdlib_modules_batch<'a>(
+    modules: impl IntoIterator<Item = &'a Module>,
+) -> Option<HashSet<String>> {
     let graph = stdlib_dep_graph::get_dep_graph()?;
     let index = stdlib_index::get_module_index()?;
 
-    // Build the seed set: user mounts ⋃ implicit prelude.
-    //
+    let mut seeds: Vec<String> = Vec::new();
+    let mut seen_seeds: HashSet<String> = HashSet::new();
+    let mut has_core_root_glob = false;
+    let mut any_module = false;
 
-    // The prelude must be in the seed set because `core/mod.vr`'s
+    for user in modules {
+        any_module = true;
+        for seed in collect_user_mount_seeds(user) {
+            if seen_seeds.insert(seed.clone()) {
+                seeds.push(seed);
+            }
+        }
+        has_core_root_glob |= user_has_core_root_glob(user);
+        for seed in collect_qualified_path_seeds(user, index) {
+            if seen_seeds.insert(seed.clone()) {
+                seeds.push(seed);
+            }
+        }
+    }
+
+    if !any_module {
+        return Some(HashSet::new());
+    }
+
+    // The prelude must be in the seed set once because `core/mod.vr`'s
     // `public mount super.X` re-exports define the symbols that are
-    // available without an explicit `mount` (List, Map, Maybe, Result,
-    // …). User code may reference these without ever writing `mount
-    // core.collections`, so the BFS must seed them unconditionally.
-    let mut seeds = collect_user_mount_seeds(user);
-    let has_core_root_glob = user_has_core_root_glob(user);
-    seeds.extend(prelude_seeds(index));
-    // A qualified path used in an expression — `core.time.Duration.from_secs(30)`,
-    // the documented spelling for a one-off use — names a module just as a
-    // `mount` does, and must seed the closure the same way.
-    //
-    // It did not, and the consequence was not a resolution failure but a
-    // COST CLIFF: the late resolver picked the symbol up by walking far
-    // more than the closure would have, and a one-line program took
-    // 6 min 19 s where the mounted spelling took about a second. A
-    // 400× cliff attached to a documented idiom reads as a hang, and
-    // the program's own correctness gives no hint that anything is wrong.
-    seeds.extend(collect_qualified_path_seeds(user, index));
+    // available without an explicit `mount` (List, Map, Maybe, Result, …).
+    for seed in prelude_seeds(index) {
+        if seen_seeds.insert(seed.clone()) {
+            seeds.push(seed);
+        }
+    }
 
     if seeds.is_empty() && !has_core_root_glob {
         return Some(HashSet::new());
     }
 
-    // BFS produces a superset that includes seed-derived parent paths
-    // and nested-leaf candidates that may not correspond to any real
-    // stdlib module. Filter against the index so the returned set only
-    // contains paths the loader can actually resolve to a `.vr` source.
     let candidate = if seeds.is_empty() {
         HashSet::new()
     } else {
@@ -95,10 +114,6 @@ pub fn compute_reachable_stdlib_modules(user: &Module) -> Option<HashSet<String>
         .into_iter()
         .filter(|m| index.module_to_file(m).is_some())
         .collect();
-    // Keep `"core"` itself as a non-expanding module when the user wrote
-    // `mount core.*;` so direct top-level items (e.g. `VERSION`) resolve
-    // without BFS-expanding `core/mod.vr`'s glob re-exports across the entire
-    // standard library (T0828).
     if has_core_root_glob && index.module_to_file("core").is_some() {
         real.insert("core".to_string());
     }

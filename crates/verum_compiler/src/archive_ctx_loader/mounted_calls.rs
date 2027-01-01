@@ -14,17 +14,37 @@ impl Harvest<'_> {
         metadata: &CoreMetadataIndex,
     ) {
         // The checker records one binding per name in the entry. A nested
-        // namespace, competing mount or glob needs a separate scope witness.
-        // The implicit prelude is lower priority than an explicit binding.
-        // A source-written glob (even of the prelude) stays conservative.
-        let only_prelude = self.glob_modules.len() == 1
-            && self.glob_modules.contains_borrowed(verum_ast::prelude::IMPLICIT_PRELUDE)
+        // namespace, competing mount or non-prelude glob needs a separate scope
+        // witness. An explicit source-written `mount core.prelude.*;` is safe
+        // for any name not exported/re-exported by `core.prelude` itself
+        // (verified against metadata + symbol manifest below) while keeping
+        // prelude-exported names conservative when written explicitly.
+        let has_only_prelude_glob = self.glob_modules.len() == 1
+            && self.glob_modules.contains_borrowed(verum_ast::prelude::IMPLICIT_PRELUDE);
+        let prelude_was_injected = has_only_prelude_glob
             && entry.items.iter().any(|item| {
                 verum_ast::prelude::is_injected_prelude_mount(item, entry.file_id)
             });
-        if self.nested_mount_scope || (!self.glob_modules.is_empty() && !only_prelude) {
+        if self.nested_mount_scope || (!self.glob_modules.is_empty() && !has_only_prelude_glob) {
             return;
         }
+        let prelude_exports_name = |name: &str| -> bool {
+            let prelude_mod = verum_common::Text::from(verum_ast::prelude::IMPLICIT_PRELUDE);
+            if metadata
+                .module_reexports()
+                .get(&prelude_mod)
+                .is_some_and(|rows| rows.iter().any(|(exported, _, _)| exported.as_str() == name))
+            {
+                return true;
+            }
+            if crate::stdlib_symbol_manifest::get_manifest()
+                .and_then(|m| m.module(verum_ast::prelude::IMPLICIT_PRELUDE))
+                .is_some_and(|syms| syms.public().any(|s| s.name == name))
+            {
+                return true;
+            }
+            false
+        };
         let mut private = Map::<&Text, Maybe<&Text>>::new();
         for (local, paths) in &self.deferred_mounts {
             if self.direct_calls.contains(local) {
@@ -38,6 +58,10 @@ impl Harvest<'_> {
         let trace = std::env::var_os("VERUM_TRACE_WANTED").is_some();
         for (local, path) in private {
             let Some(path) = path else { continue };
+            if has_only_prelude_glob && !prelude_was_injected && prelude_exports_name(local.as_str())
+            {
+                continue;
+            }
             let Some((owner, leaf)) = path.rsplit_once('.') else {
                 continue;
             };

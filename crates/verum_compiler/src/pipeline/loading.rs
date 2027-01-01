@@ -915,7 +915,11 @@ impl<'s> CompilationPipeline<'s> {
 
         // A skipped or unreadable sibling must not silently disappear from
         // the cache descriptor, even on a best-effort compilation path.
-        let mut loaded = 0;
+        //
+        // Preserve deterministic collision detection, FileId allocation order,
+        // and diagnostic emission while reading + parsing multi-file projects
+        // in parallel via rayon (T6977).
+        let mut to_load: Vec<(Text, &PathBuf)> = Vec::with_capacity(project_files.len());
         for file_path in &project_files {
             let module_path_str = Text::from(Self::project_module_path_for(
                 &input_dir,
@@ -935,8 +939,28 @@ impl<'s> CompilationPipeline<'s> {
             if self.modules.contains_key(&module_path_str) {
                 continue;
             }
+            to_load.push((module_path_str, file_path));
+        }
 
-            let source_text = match std::fs::read_to_string(file_path) {
+        let read_sources: Vec<std::io::Result<String>> = if to_load.len() >= 4 {
+            use rayon::prelude::*;
+            to_load
+                .par_iter()
+                .map(|(_, file_path)| std::fs::read_to_string(file_path))
+                .collect()
+        } else {
+            to_load
+                .iter()
+                .map(|(_, file_path)| std::fs::read_to_string(file_path))
+                .collect()
+        };
+
+        let mut loaded = 0;
+        let mut prepared: Vec<(Text, &PathBuf, String, FileId)> = Vec::with_capacity(to_load.len());
+        for ((module_path_str, file_path), source_res) in
+            to_load.into_iter().zip(read_sources.into_iter())
+        {
+            let source_text = match source_res {
                 Ok(s) => s,
                 Err(e) => {
                     debug!(
@@ -947,10 +971,55 @@ impl<'s> CompilationPipeline<'s> {
                     continue;
                 }
             };
-
             let file_id = self.session.load_file_snapshot(file_path, Some(&source_text))?;
             loaded += 1;
-            match self.parse_project_module(&module_path_str, &source_text, file_id) {
+            prepared.push((module_path_str, file_path, source_text, file_id));
+        }
+
+        let cfg_evaluator = self.session.cfg_evaluator().clone();
+        let derive_enabled = self.session.language_features().meta.derive;
+        let inject_prelude = matches!(self.build_mode, super::BuildMode::Normal);
+        let parsed_results: Vec<Result<Module>> = if prepared.len() >= 4 {
+            use rayon::prelude::*;
+            prepared
+                .par_iter()
+                .map(|(module_path_str, _, source_text, file_id)| {
+                    let mut module = Self::parse_module_file(
+                        module_path_str,
+                        source_text,
+                        *file_id,
+                        &cfg_evaluator,
+                        derive_enabled,
+                    )?;
+                    if inject_prelude {
+                        super::inject_implicit_prelude_mount(&mut module);
+                    }
+                    Ok(module)
+                })
+                .collect()
+        } else {
+            prepared
+                .iter()
+                .map(|(module_path_str, _, source_text, file_id)| {
+                    let mut module = Self::parse_module_file(
+                        module_path_str,
+                        source_text,
+                        *file_id,
+                        &cfg_evaluator,
+                        derive_enabled,
+                    )?;
+                    if inject_prelude {
+                        super::inject_implicit_prelude_mount(&mut module);
+                    }
+                    Ok(module)
+                })
+                .collect()
+        };
+
+        for ((module_path_str, file_path, source_text, _file_id), parsed) in
+            prepared.into_iter().zip(parsed_results.into_iter())
+        {
+            match parsed {
                 Ok(module) => {
                     let module_path = ModulePath::from_str(module_path_str.as_str());
                     let module_registry = self.session.module_registry();
@@ -1052,13 +1121,9 @@ impl<'s> CompilationPipeline<'s> {
         if std::env::var("VERUM_FULL_STDLIB").is_ok() {
             return None;
         }
-        let mut union = crate::stdlib_reachability::compute_reachable_stdlib_modules(entry)?;
-        for sibling in self.project_modules.values() {
-            let sibling_set =
-                crate::stdlib_reachability::compute_reachable_stdlib_modules(sibling)?;
-            union.extend(sibling_set);
-        }
-        Some(union)
+        crate::stdlib_reachability::compute_reachable_stdlib_modules_batch(
+            std::iter::once(entry).chain(self.project_modules.values().map(Arc::as_ref)),
+        )
     }
 
     /// Recursively discover all `.vr` files under `dir`, skipping hidden

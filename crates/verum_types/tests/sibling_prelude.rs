@@ -237,3 +237,179 @@ fn check_prefix(registry: ModuleRegistry, snapshot: CoreMetadataSnapshot, source
     assert!(SiblingPrelude::capture(&first, &a, &registered).is_none());
     assert!(seed.fork(&next, &b).is_none());
 }
+
+#[test]
+fn fork_direct_matches_guards_and_preserves_cow_isolation() {
+    let source = "public fn answer() -> Int { 42 }";
+    let file = FileId::new(1);
+    let ast = FastParser::new().parse_module_str(source, file).unwrap();
+    let id = ModuleId::new(0);
+    let path = ModulePath::from_str("core.prelude");
+    let mut info = ModuleInfo::new(id, path.clone(), ast.clone(), file, source.into());
+    info.exports = extract_exports_from_module(&ast, id, &path).unwrap();
+    let mut base_registry = ModuleRegistry::new();
+    base_registry.register(info);
+
+    let snapshot = archive();
+    let registry = Shared::new(parking_lot::RwLock::new(base_registry));
+    let methods = Shared::new(parking_lot::RwLock::new(Map::new()));
+    let target_cfg = verum_ast::cfg::TargetConfig::default();
+
+    let a = sibling(2, "fn first() -> Int { answer() }");
+    let b = sibling(3, "fn second() -> Int { answer() }");
+    let c = sibling(4, "fn third() -> Int { answer() }");
+
+    let mut first = TypeChecker::with_shared_methods(methods.clone());
+    first.set_cfg_target(target_cfg.clone());
+    first.set_module_registry(registry.clone());
+    first.register_builtins();
+    first.set_current_module_path("app.first");
+    first.set_core_snapshot(&snapshot);
+    let registered = registry.read().clone();
+    first.register_stdlib_types_for_module(&a);
+    let ItemKind::Mount(import) = &a.items[0].kind else {
+        panic!("implicit prelude")
+    };
+    first
+        .process_import(import, "app.first", &registered)
+        .unwrap();
+    let seed = SiblingPrelude::capture(&first, &a, &registered).expect("clean prelude capture");
+
+    // Direct fork succeeds without building a throwaway TypeChecker.
+    let mut fork_b = seed
+        .fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .expect("fork_direct should hit on matching sibling");
+    assert_eq!(fork_b.current_module_path().as_str(), "app.second");
+    fork_b.check_item(&b.items[1]).unwrap();
+    // Mutating COW type_defs / env inside fork_b must never leak into fork_c.
+    fork_b
+        .context_mut()
+        .define_type(Text::from("PrivateToB"), Type::Int);
+    assert!(fork_b.context_mut().lookup_type("PrivateToB").is_some());
+
+    let mut fork_c = seed
+        .fork_direct(
+            "app.third",
+            &c,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .expect("fork_direct should hit on second sibling");
+    assert!(
+        fork_c.context_mut().lookup_type("PrivateToB").is_none(),
+        "COW mutation in fork_b must not leak into fork_c"
+    );
+    fork_c.check_item(&c.items[1]).unwrap();
+
+    // Negative controls: every guard rejects mismatches cleanly.
+    assert!(
+        seed.fork_direct(
+            "other.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .is_none()
+    );
+    assert!(
+        seed.fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &archive(),
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .is_none()
+    );
+    assert!(
+        seed.fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            true,
+            false,
+            CoherenceMode::Strict,
+        )
+        .is_none()
+    );
+    assert!(
+        seed.fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Lenient,
+        )
+        .is_none()
+    );
+    methods.write().insert("Injected".into(), Map::new());
+    assert!(
+        seed.fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .is_none()
+    );
+    methods.write().remove(&Text::from("Injected"));
+    registry.write().register_path_alias("prefix", "other");
+    assert!(
+        seed.fork_direct(
+            "app.second",
+            &b,
+            &registry,
+            None,
+            &methods,
+            &snapshot,
+            &target_cfg,
+            false,
+            false,
+            CoherenceMode::Strict,
+        )
+        .is_none()
+    );
+}
