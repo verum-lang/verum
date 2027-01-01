@@ -2303,7 +2303,11 @@ fn two_fresh_receivers_resume_between_stores_after_an_osr_exit() {
         };
         // 1 + 2*6 + 1 head steps, two six-op constructions, one reset.
         // On each stop the dispatch counter includes one unpaid attempt.
+        let mut first = None;
         let stops = [
+            (20, 13, [71, 71], [71, 71]), // before NewList replaces BUILD
+            (21, 14, [71, 71], [87, 87]), // before B's seed, length zero
+            (23, 16, [71, 71], [87, 87]), // before B's second push
             (25, 18, [71, 71], [87, 87]), // before publishing B
             (27, 20, [71, 71], [87, 87]), // tail header
             (30, 23, [71, 71], [87, 87]), // before A[0]
@@ -2332,10 +2336,24 @@ fn two_fresh_receivers_resume_between_stores_after_an_osr_exit() {
             assert_eq!(s.get_reg(INPUT).to_bits(), input.to_bits());
             assert_eq!(values(&vm, input), [4, 20]);
             assert_eq!(values(&vm, s.get_reg(A)), a);
-            assert_eq!(values(&vm, s.get_reg(BUILD)), b);
+            let backing = s.list_elements(s.get_reg(BUILD)).unwrap();
+            let len = match paid {
+                21 => 0,
+                23 => 1,
+                _ => 2,
+            };
+            assert_eq!(backing.len(), len);
+            for (cell, &expected) in backing.iter().zip(&b[..len]) {
+                assert_eq!(cell.try_as_i64(), Some(expected));
+            }
             let live = [A, BUILD].map(|r| s.get_reg(r).to_bits());
-            assert_ne!(live[0], live[1]);
-            assert_eq!(*owners.get_or_insert(live), live);
+            assert_eq!(*first.get_or_insert(live[0]), live[0]);
+            if paid == 20 {
+                assert_eq!(live[0], live[1]);
+            } else {
+                assert_ne!(live[0], live[1]);
+                assert_eq!(*owners.get_or_insert(live), live);
+            }
             assert_eq!(s.get_reg(B).to_bits() == live[1], paid > 25);
             let versions = [INPUT, BUILD, A, B].map(|r| {
                 s.registers
