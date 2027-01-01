@@ -1792,3 +1792,56 @@ fn indexed_trim_preserves_every_partial_budget_and_cancellation_boundary() {
         }
     }
 }
+
+#[test]
+fn fitting_seed_initializes_spare_slots_and_refuses_an_unpaid_poll() {
+    use crate::interpreter::dispatch_table::{
+        handlers::list_storage::resolve_live_list_view, osr_construction,
+    };
+    for (len, value, interrupt) in [(8, -0.0, false), (7, 3.25, false), (7, -0.0, true)] {
+        let mut seq = append_body(8, len);
+        seq.insert(2, I::LoadF { dst: Reg(1), value });
+        let (mut vm, _, _) = frame(&seq, 0);
+        let (mut reference, _, _) = frame(&seq, 0);
+        let (s, oracle) = (&mut vm.state, &mut reference.state);
+        s.config.timeout_ms = 0;
+        s.config.max_instructions = 0;
+        oracle.config.count_instructions = true;
+        ordinary(s, 1);
+        ordinary(oracle, 1);
+        if interrupt {
+            // NewList can run, but its last push crosses the next poll.
+            s.global_instruction_count = 225;
+            oracle.global_instruction_count = 225;
+            let deadline = Some(std::time::Instant::now());
+            s.dispatch_deadline = deadline;
+            let image = s.module.clone();
+            assert!(
+                osr_construction::advance(s, &image.bytecode, ID, 0, deadline)
+                    .unwrap()
+                    .is_none()
+            );
+            ordinary(oracle, 1);
+        } else {
+            ordinary(s, 1);
+            ordinary(oracle, 7 + 6 * (len as u64 - 1) + 4);
+        }
+        compare_lists(s, oracle);
+        let (data, count) = resolve_live_list_view(s, s.get_reg(LIST), false).unwrap();
+        assert_eq!(count, if interrupt { 0 } else { len as u64 });
+        let backing = s.heap.get_object(data.cast()).unwrap();
+        assert_eq!(backing.type_id(), TypeId::LIST);
+        assert_eq!(backing.data_slice().len(), 8 * size_of::<Value>());
+        for (i, word) in backing.data_slice().chunks_exact(8).enumerate() {
+            let bits = if i < count as usize {
+                value.to_bits()
+            } else {
+                0
+            };
+            assert_eq!(word, bits.to_ne_bytes());
+        }
+        assert_eq!(s.heap.stats().total_allocs, 2);
+        assert_eq!(s.heap.stats().elided_allocs, 0);
+        assert_eq!(s.heap.stats().peak_bytes, oracle.heap.stats().peak_bytes);
+    }
+}

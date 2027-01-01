@@ -114,3 +114,17 @@ fn failed_hash_reservations_preserve_owners_and_both_table_layouts() {
     check(Storage::MethodMap, TypeId::MAP, 4);
     check(Storage::MethodSet, TypeId::SET, 4);
 }
+
+#[test]
+fn invalid_initial_prefix_does_not_retry_as_an_empty_list() {
+    let mut s = InterpreterState::new(VbcModule::new("invalid_seed".into()).into());
+    let error = Storage::List
+        .allocate_with(&mut s, 8, Some((9, Value::from_i64(1))), |_| None)
+        .unwrap_err();
+    assert!(matches!(error, InterpreterError::InvalidOperand { .. }));
+    assert_eq!(s.heap.object_count(), 0);
+    let stats = s.heap.stats();
+    assert_eq!((stats.total_allocs, stats.total_frees), (1, 1));
+    let (owner, _) = Storage::List.allocate(&mut s, 8).unwrap();
+    assert_eq!(slot(&owner, 0), Value::from_i64(0).bits());
+}

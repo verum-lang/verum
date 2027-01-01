@@ -47,16 +47,18 @@ impl Storage {
         state: &mut InterpreterState,
         capacity: usize,
     ) -> InterpreterResult<(heap::Object, heap::Object)> {
-        self.allocate_with(state, capacity, |_| None)
+        self.allocate_with(state, capacity, None, |_| None)
     }
 
     /// A verified, uninterrupted fill can construct the final backing after
-    /// owner allocation. A miss must leave no logical charge or register write.
+    /// owner allocation. An initial prefix remains hidden at length zero
+    /// until its caller commits or clears it before any guest access.
     #[inline]
     pub(super) fn allocate_with(
         self,
         state: &mut InterpreterState,
         mut capacity: usize,
+        prefix: Maybe<(usize, Value)>,
         fill: impl FnOnce(&mut InterpreterState) -> Maybe<(heap::Object, usize, usize)>,
     ) -> InterpreterResult<(heap::Object, heap::Object)> {
         let (kind, slots) = match self {
@@ -76,7 +78,12 @@ impl Storage {
                     length = len;
                     Ok(backing)
                 }
-                None => state.heap.alloc_array(TypeId::LIST, capacity),
+                None => {
+                    let (len, seed) = prefix.unwrap_or((0, Value::from_bits(0)));
+                    state
+                        .heap
+                        .alloc_array_prefix(TypeId::LIST, capacity, len, seed)
+                }
             },
             _ => state.heap.alloc_hash_buckets(capacity),
         };

@@ -333,15 +333,27 @@ impl Growth {
                 .is_some_and(|r| r.final_len <= initial)
         });
         let mut complete = None;
+        let in_place = reserved.as_ref().and_then(|start| {
+            if overlap || state.transient.observes_branch() {
+                return None;
+            }
+            let seed = seed.as_ref()?;
+            let value = seed.value?;
+            let fill = start.visit.window(state, initial, value, false)?;
+            Some((start, seed, value, fill))
+        });
+        let prefix = in_place
+            .as_ref()
+            .map(|(_, _, value, fill)| (fill.len, *value));
         let (owner, backing) =
-            super::super::Storage::List.allocate_with(state, initial, |state| {
+            super::super::Storage::List.allocate_with(state, initial, prefix, |state| {
                 let visit = &start.as_ref()?.visit;
                 let value = seed.as_ref()?.value?;
                 let fill = visit.window(state, initial, value, false)?;
+                let len = fill.len;
                 if !Seed::may_publish(state, poll, &fill) {
                     return None;
                 }
-                let len = fill.len;
                 if overlap {
                     // The old pair normally retires after the initial reservation.
                     // Keep it live through allocation of the final backing only
@@ -404,32 +416,28 @@ impl Growth {
             if state.call_stack.depth() > 1 {
                 Locals::return_candidate(state, list, initial, &owner, &backing);
             }
-            if !overlap
-                && builder.is_none()
-                && let (Some(start), Some(seed)) = (reserved, seed.as_ref())
-                && let Some(value) = seed.value
-                && let Some(fill) = start.visit.window(state, initial, value, false)
-                && fill.len <= initial
-                && super::slot_generation(state, start.base, list) == Some(start.slot)
-                && !state.transient.observes_branch()
-                && Seed::may_publish(state, poll, &fill)
-            {
-                // SAFETY: allocate_with just returned a fresh three-slot LIST
-                // and its zeroed, Value-aligned initial-slot backing. Ownership
-                // checks run without guest callbacks. No replacement, projection
-                // or release intervenes. Preserve the tail and negative zero.
-                unsafe {
-                    if value.to_bits() != 0 {
-                        let slots = backing.data_ptr().cast::<Value>();
-                        std::slice::from_raw_parts_mut(slots, fill.len).fill(value);
+            if let Some((start, seed, value, fill)) = in_place {
+                if builder.is_none()
+                    && super::slot_generation(state, start.base, list) == Some(start.slot)
+                    && !state.transient.observes_branch()
+                    && Seed::may_publish(state, poll, &fill)
+                {
+                    // SAFETY: this fresh three-slot descriptor has no guest
+                    // readers until the callback-free constructor returns.
+                    unsafe {
+                        owner
+                            .data_ptr()
+                            .cast::<Value>()
+                            .write(Value::from_i64(fill.len as i64));
                     }
-                    owner
-                        .data_ptr()
-                        .cast::<Value>()
-                        .write(Value::from_i64(fill.len as i64));
+                    seed.publish(state);
+                    fill.publish(state, start.visit.after_push);
+                } else if value.to_bits() != 0 {
+                    // SAFETY: no guest instruction ran. Builder and return
+                    // checks retain identity only. Restore the exact ordinary
+                    // empty backing, including every unobservable spare slot.
+                    unsafe { backing.data_ptr().cast::<Value>().write_bytes(0, fill.len) };
                 }
-                seed.publish(state);
-                fill.publish(state, start.visit.after_push);
             }
         }
         Ok(())

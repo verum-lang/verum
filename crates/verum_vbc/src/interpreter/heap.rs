@@ -1708,7 +1708,7 @@ impl Heap {
     /// reuse. The general byte initializer still receives zeroed storage.
     #[inline]
     #[cfg_attr(feature = "heap_census", track_caller)]
-    fn alloc_array_prefix(
+    pub(super) fn alloc_array_prefix(
         &mut self,
         element_type: TypeId,
         length: usize,
