@@ -1757,3 +1757,150 @@ fn a_short_reader_invalidates_the_discarded_suffix_before_the_next_projection() 
     vm.state.call_stack.pop_frame().unwrap();
     vm.state.registers.pop_frame(base);
 }
+
+#[test]
+fn sixteen_readers_leave_the_last_edge_and_seventeenth_ref_to_dispatch() {
+    use super::tests::group;
+    use crate::{
+        bytecode::decode_instruction, instruction::CompareOp,
+        interpreter::dispatch_table::dispatch_loop_table, jit::borrowed_run::execute,
+    };
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut ops = verum_common::List::from_iter([I::Nop]);
+    for i in 0..16 {
+        let result = Reg(4 + i);
+        let zero = Reg(40 + i);
+        let test = Reg(64 + i);
+        ops.extend(group(LEAF, result));
+        ops.extend([
+            I::LoadI {
+                dst: zero,
+                value: 0,
+            },
+            I::CmpI {
+                op: CompareOp::Ne,
+                dst: test,
+                a: result,
+                b: zero,
+            },
+            I::JmpIf {
+                cond: test,
+                offset: 2,
+            },
+            I::Ret { value: result },
+        ]);
+    }
+    ops.extend(group(WRAPPER, Reg(20)));
+    ops.push(I::Ret { value: Reg(20) });
+    let bytes = image_for(&ops);
+    let mut vm = machine(&bytes, JitPolicy::AllowNative);
+    for n in [3, 4, 5] {
+        let input = row(&mut vm, ROW, n);
+        let out = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+        assert_eq!(out.try_as_i64(), Some(12 / (n - 1)));
+    }
+    let root = vm.state.module.get_function(ROOT).unwrap();
+    let mut cursor = root.bytecode_offset as usize;
+    let width = root.register_count;
+    let pcs = verum_common::List::from_iter(ops.iter().map(|_| {
+        let pc = cursor as u32 - root.bytecode_offset;
+        decode_instruction(&vm.state.module.bytecode, &mut cursor).unwrap();
+        pc
+    }));
+    let first = pcs[1];
+    let sixteenth = pcs[1 + 15 * 8];
+    let unpaid_edge = pcs[1 + 15 * 8 + 4];
+    let last_return = *pcs.last().unwrap();
+
+    for cancel in [false, true] {
+        let input = row(&mut vm, ROW, 3);
+        let s = &mut vm.state;
+        s.config.jit_policy = JitPolicy::AllowNative;
+        s.config.count_instructions = false;
+        s.config.max_instructions = 0;
+        let base = s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        s.registers.push_frame(width);
+        s.call_stack
+            .current_mut()
+            .unwrap()
+            .parameter_convention_checked = true;
+        s.set_reg(Reg(0), input);
+
+        // Rule out a false positive caused by a missing final link.
+        s.set_pc(sixteenth);
+        s.global_instruction_count = 1;
+        assert!(s.in_test_dispatch(|s| execute(s, ROOT, sixteenth).unwrap()));
+        assert_eq!((s.pc(), s.global_instruction_count), (last_return, 11));
+        assert_eq!(s.get_reg(Reg(20)).try_as_i64(), Some(6));
+        for reg in (4..=20).map(Reg).chain([Reg(55), Reg(79)]) {
+            s.set_reg(reg, Value::unit());
+        }
+
+        // 16 x four wire operations plus 15 x three edge operations.
+        // One Ref has been charged. Land exactly before the next poll.
+        s.set_pc(first);
+        s.global_instruction_count = 147;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let instructions = s.stats.instructions;
+        let returned = s.baseline_jit().unwrap().live_frame_exits().returned;
+        #[cfg(feature = "dispatch_samples")]
+        let transferred = s.baseline_jit().unwrap().borrowed_window_transfers();
+        s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        assert!(!s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
+        s.config.cancel_flag = None;
+        s.config.count_instructions = true;
+        assert!(!s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
+        s.config.count_instructions = false;
+        assert_eq!((s.pc(), s.global_instruction_count), (first, 147));
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs);
+
+        assert!(s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
+        assert_eq!((s.pc(), s.global_instruction_count), (unpaid_edge, 255));
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 16);
+        let cache = s.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits().returned, returned + 16);
+        #[cfg(feature = "dispatch_samples")]
+        assert_eq!(cache.borrowed_window_transfers(), transferred + 15);
+        for i in 4..20 {
+            assert_eq!(s.get_reg(Reg(i)).try_as_i64(), Some(3));
+        }
+        for reg in [Reg(20), Reg(55), Reg(79)] {
+            assert!(s.get_reg(reg).is_unit());
+        }
+
+        s.config.jit_policy = JitPolicy::Disabled;
+        s.config.count_instructions = true;
+        if cancel {
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+            assert!(matches!(
+                dispatch_loop_table(s),
+                Err(InterpreterError::InstructionLimitExceeded {
+                    count: 256,
+                    limit: 0
+                })
+            ));
+            assert_eq!(s.pc(), unpaid_edge);
+            assert_eq!(s.stats.instructions, instructions);
+            assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 16);
+            assert!(s.get_reg(Reg(55)).is_unit());
+            s.call_stack.pop_frame().unwrap();
+            s.registers.pop_frame(base);
+        } else {
+            // Edge + Ref/Mov/Call/Mov + wrapper (5), leaf (2), Ret.
+            s.config.max_instructions = 270;
+            assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(6));
+            assert_eq!(s.global_instruction_count, 270);
+            assert_eq!(s.stats.instructions, instructions + 15);
+            assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 17);
+            assert!(s.call_stack.is_empty());
+        }
+        assert_eq!(
+            s.baseline_jit().unwrap().live_frame_exits().returned,
+            returned + 16
+        );
+    }
+}
