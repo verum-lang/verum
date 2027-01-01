@@ -166,6 +166,8 @@ fn trim_consumes_the_selected_path_only_and_preserves_the_split_owner() {
         (b"   abc\0defgh  /next part".as_slice(), "z", false, true),
         (b"abcdefgh/next part", "z", false, true),
         (b"abcdefgh/next part", "ab", false, false),
+        (b" ab\0 /tail", "ab", false, false),
+        (b" \xff /tail", "z", false, true),
         (b"abcdefgh/next part", "z", true, false),
         (b"   abc   /next part", "z", false, false),
     ] {
@@ -778,6 +780,8 @@ fn checked_equal_and_extent_preserve_the_source_and_end_the_loan_at_drop() {
         (b"abc\0defg/tail".as_slice(), true, true),
         (b"  abc\0defg  /tail", false, true),
         (b"longer input/tail", true, false),
+        (b"a\0b/tail", true, false),
+        (b" \xff /tail", false, false),
     ] {
         for (query, reverse) in [
             (TextSubOpcode::Eq, false),
@@ -1360,7 +1364,7 @@ fn trim_inline_commits_only_at_the_exact_clone_or_drop_budget() {
 }
 
 #[test]
-fn trim_inline_refuses_short_binary_and_an_outstanding_register_alias() {
+fn trim_refuses_short_binary_before_drop_budget_and_protects_register_aliases() {
     for input in [b" a\0b /tail".as_slice(), b" \xff /tail", b" ab /tail"] {
         let mut vm = machine(true, false);
         let (list, _) = parts(&mut vm, input);
@@ -1402,6 +1406,19 @@ fn trim_inline_refuses_short_binary_and_an_outstanding_register_alias() {
             before
         );
         assert_eq!(s.exception_handlers.len(), 0);
+        if input != b" ab /tail" {
+            // The binary fields miss the prefix, so only instruction 14
+            // retires their length-bearing result. A 13-step budget above
+            // must leave the producer untouched.
+            let before = s.heap.stats().clone();
+            s.config.max_instructions = 14;
+            assert!(super::Locals::execute_trim(s).unwrap());
+            assert_eq!(s.global_instruction_count, 14);
+            assert!(s.get_reg(Reg(5)).is_unit());
+            assert_eq!(s.heap.stats().elided_allocs - before.elided_allocs, 1);
+            assert_eq!(s.heap.stats().total_allocs - before.total_allocs, 1);
+            assert_eq!(s.heap.stats().total_frees - before.total_frees, 1);
+        }
     }
 }
 

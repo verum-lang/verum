@@ -258,12 +258,13 @@ fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
     let loan = reads.read(source)?;
     let bounds = trim_bounds(loan.bytes(), state.get_reg(p.mode)).ok()?;
     let bytes = loan.bytes().get(bounds.clone())?;
-    let finish = if bytes.len() <= 6 {
-        // A short malformed or NUL-containing result still needs a real
-        // length-bearing allocation. Leave it on the original wire path.
-        Finish::Inline(small_subslice(bytes)?)
-    } else {
-        Finish::Retire(bytes.len())
+    // Use the same codec as ordinary Trim. Even a short result needs a
+    // length-bearing record for NUL or incomplete UTF-8. It may retire
+    // under the same closed loan as a longer result, never as an inline
+    // word. PublishBefore still materializes its exact bytes on escape.
+    let finish = match small_subslice(bytes) {
+        Some(word) => Finish::Inline(word),
+        None => Finish::Retire(bytes.len()),
     };
     let mut out = Commit {
         words: [Value::unit(); WIDTH],

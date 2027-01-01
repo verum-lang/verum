@@ -6,8 +6,9 @@ use super::super::super::state::InterpreterState;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, resolve_receiver};
 use super::memory_collections::shared_cell_inner_value;
 use crate::types::TypeId;
-use crate::value::Value;
+use crate::value::{SmallString, Value};
 use std::borrow::Cow;
+use verum_common::Maybe;
 
 // ============================================================================
 // Value Comparison Helpers
@@ -217,19 +218,19 @@ pub(super) fn is_string_id(v: &Value, state: &InterpreterState) -> bool {
 /// Resolve a Value to its string content, handling all three representations:
 /// small string, heap string, or string table ID.
 pub(super) fn resolve_string_value(v: &Value, state: &InterpreterState) -> String {
-    with_resolved_string(v, state, |text| text.into_owned())
+    resolved_string_view(v, state, &mut None).into_owned()
 }
 
-/// Preserve the structural renderer, including module IDs, lossy byte views
-/// and the identity spelling of malformed Text. The callback cannot retain
-/// a reference to inline bytes or a temporary fallback spelling.
-fn with_resolved_string<T>(
+/// One compatibility renderer for owned strings and mixed comparisons.
+/// The VM borrow pins heap and module data. Caller-local storage bounds
+/// the view to this read and keeps the inline spelling live without a copy.
+fn resolved_string_view<'a>(
     v: &Value,
-    state: &InterpreterState,
-    read: impl FnOnce(Cow<'_, str>) -> T,
-) -> T {
+    state: &'a InterpreterState,
+    inline: &'a mut Maybe<SmallString>,
+) -> Cow<'a, str> {
     if v.is_small_string() {
-        return read(Cow::Borrowed(v.as_small_string().as_str()));
+        return Cow::Borrowed(inline.insert(v.as_small_string()).as_str());
     }
     // BYTE_SLICE byte view (ARCH-P5) — same classification as the
     // `is_heap_string` BYTE_SLICE branch above, so cross-
@@ -239,12 +240,12 @@ fn with_resolved_string<T>(
     if let Some((p, len)) = heap::value_as_byte_slice(v) {
         let len = len as usize;
         if len == 0 {
-            return read(Cow::Borrowed(""));
+            return Cow::Borrowed("");
         }
         // SAFETY: BYTE_SLICE producer contract — `len` readable bytes
         // at `p` (never-null).
         let bytes = unsafe { std::slice::from_raw_parts(p, len) };
-        return read(String::from_utf8_lossy(bytes));
+        return String::from_utf8_lossy(bytes);
     }
     if v.is_ptr() && !v.is_nil() && !v.is_boxed_int() {
         let ptr = v.as_ptr::<u8>();
@@ -261,11 +262,11 @@ fn with_resolved_string<T>(
                     // guarantee the record payload contract.
                     if let Some((b_ptr, b_len)) = heap::text_record_payload(ptr) {
                         if b_ptr.is_null() || b_len == 0 {
-                            return read(Cow::Borrowed(""));
+                            return Cow::Borrowed("");
                         }
                         let bytes = std::slice::from_raw_parts(b_ptr, b_len);
                         if let Ok(s) = std::str::from_utf8(bytes) {
-                            return read(Cow::Borrowed(s));
+                            return Cow::Borrowed(s);
                         }
                     }
                 }
@@ -275,10 +276,18 @@ fn with_resolved_string<T>(
     if v.is_int() && !v.is_bool() {
         let idx = v.as_i64();
         if let Some(s) = state.module.get_string(crate::types::StringId(idx as u32)) {
-            return read(Cow::Borrowed(s));
+            return Cow::Borrowed(s);
         }
     }
-    read(Cow::Owned(format!("<value:{}>", v.to_bits())))
+    Cow::Owned(format!("<value:{}>", v.to_bits()))
+}
+
+// Keep both inline slots and any lossy spellings out of recursive EqG
+// frames. Entries are rendered only after the direct pair checks.
+#[inline(never)]
+fn mixed_text_eq(left: &Value, right: &Value, state: &InterpreterState) -> bool {
+    let (mut a, mut b) = (None, None);
+    resolved_string_view(left, state, &mut a) == resolved_string_view(right, state, &mut b)
 }
 
 /// Check if a type_id represents an array-like type (flat value array, List, or Array).
@@ -688,9 +697,7 @@ fn deep_value_eq_depth(va: &Value, vb: &Value, state: &InterpreterState, depth: 
         }
         // The direct pair check above also validates any canonical peer
         // before the compatibility renderer sees a mixed pair.
-        return Ok(with_resolved_string(va, state, |a| {
-            with_resolved_string(vb, state, |b| a.as_ref() == b.as_ref())
-        }));
+        return Ok(mixed_text_eq(va, vb, state));
     }
 
     // Pure integer comparison (only when neither is a string ID)
