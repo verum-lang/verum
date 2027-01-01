@@ -3527,6 +3527,34 @@ fn rep_to_osr_entry_kind(rep: ValueRep) -> Option<OsrEntryKind> {
     }
 }
 
+/// A move into a cold call has no typed consumer inside the native loop.
+/// For an unmodified value parameter its declared scalar representation is
+/// a candidate entry guard. A register can have been reused before the
+/// header, so the live frame still has to pass unbox_slot_kind at entry.
+fn forwarded_scalar(
+    desc: &crate::module::FunctionDescriptor,
+    fact: &crate::typed_facts::FunctionExecutionFact,
+    reg: usize,
+) -> Option<OsrEntryKind> {
+    use crate::typed_facts::OwnershipFact;
+    let ty = &desc.params.get(reg)?.type_ref;
+    if fact.param_ownership.get(reg) != Some(&OwnershipFact::UniqueOwned)
+        || desc.semantic_params.as_ref()
+            .and_then(|params| params.get(reg))
+            .and_then(Option::as_ref)
+            .is_some_and(|sem| sem != ty)
+    {
+        return None;
+    }
+    let rep = *fact.param_reps.get(reg)?;
+    match (ty, rep) {
+        (TypeRef::Concrete(TypeId::INT), ValueRep::UnboxedI64)
+        | (TypeRef::Concrete(TypeId::FLOAT), ValueRep::UnboxedF64)
+        | (TypeRef::Concrete(TypeId::BOOL), ValueRep::UnboxedBool) => rep_to_osr_entry_kind(rep),
+        _ => None,
+    }
+}
+
 /// A verifier row for a checked register window. Liveness and inherited
 /// entry values use separate tables with the same bounded representation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6193,7 +6221,11 @@ fn verify_loop_regions(
             if !header_live.contains(r) {
                 continue;
             }
-            let Some(ek) = entry_kinds[r] else {
+            // First-use inference is authoritative. Only fill a gap for
+            // an invariant input, never a loop-carried definition.
+            let Some(ek) = entry_kinds[r].or_else(|| {
+                if written_mask[r] { None } else { forwarded_scalar(desc, fact, r) }
+            }) else {
                 continue 'interval;
             };
             match ek {

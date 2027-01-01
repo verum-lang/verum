@@ -913,3 +913,146 @@ fn decimal_envelope_and_mandatory_side_exit_do_not_speculate() {
     assert!(render.deopt_to_tier0);
     assert!(!region.has_runtime_ops);
 }
+
+#[test]
+fn osr_forwarded_scalar_requires_consistent_value_parameter_and_live_tag() {
+    let check = |ty, semantic: Option<TypeId>| {
+        let mut module = VbcModule::new("forwarded".into());
+        let mut f = FunctionDescriptor::new(module.intern_string("forward"));
+        f.id = FunctionId(0);
+        f.register_count = 4;
+        f.params.push(ParamDescriptor {
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+        f.semantic_params = semantic.map(|t| List::from_iter([Some(TypeRef::Concrete(t))]));
+        f.return_type = TypeRef::Concrete(ty);
+        // The copy reaches the exit, but never a typed use in the loop.
+        let code = [
+            I::LoadI { dst: Reg(1), value: 0 },
+            I::LoadI { dst: Reg(2), value: 5 },
+            I::Mov { dst: Reg(3), src: Reg(0) },
+            I::JmpCmp { op: CompareOp::Ge, a: Reg(1), b: Reg(2), offset: 4 },
+            I::Mov { dst: Reg(3), src: Reg(0) },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(1) },
+            I::Jmp { offset: -3 },
+            I::Ret { value: Reg(3) },
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&code, &mut module.bytecode) as u32;
+        let id = module.add_function(f);
+        module.header.function_table_count = 1;
+        module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+        verify_osr_loop_regions(&module, id, &module.typed_facts)
+    };
+    for (ty, kind, wrong) in [
+        (TypeId::INT, K::Int, Value::from_bool(true)),
+        (TypeId::BOOL, K::Bool, Value::from_i64(1)),
+        (TypeId::FLOAT, K::Float, Value::from_i64(0)),
+    ] {
+        let loops = check(ty, Some(ty));
+        assert_eq!(loops.len(), 1, "{ty:?}");
+        let region = &loops[0];
+        assert!(region.live_in_scalars.contains(&(0, kind)));
+        assert!(!region.written_regs.contains(&0));
+        assert_eq!(unbox_slot_kind(wrong, kind), None);
+    }
+    assert!(check(TypeId::INT, Some(TypeId::BOOL)).is_empty());
+    assert!(check(TypeId::TEXT, None).is_empty());
+}
+
+#[test]
+fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
+    use crate::instruction::RegRange;
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+
+    // The handler keeps this ordinary callee out of the scalar region.
+    let child = [
+        I::TryBegin { handler_offset: 4 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
+        I::TryEnd,
+        I::Ret { value: Reg(2) },
+        I::RethrowException,
+    ];
+    let parent = [
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(2), b: Reg(3), offset: 7 },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(2), b: Reg(3), offset: 4 },
+        I::Mov { dst: Reg(4), src: Reg(0) },
+        I::Mov { dst: Reg(5), src: Reg(1) },
+        I::Call { dst: Reg(6), func_id: 0, args: RegRange::new(Reg(4), 2) },
+        I::Jmp { offset: -6 },
+        I::Ret { value: Reg(2) },
+    ];
+    let mut m = VbcModule::new("cold_moves".into());
+    let id = FunctionId(1);
+    for (fid, name, count, ops) in [
+        (FunctionId(0), "cold_add", 2, child.as_slice()),
+        (id, "forward", 4, parent.as_slice()),
+    ] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = fid;
+        f.register_count = 7;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        for _ in 0..count {
+            f.params.push(ParamDescriptor {
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
+        assert_eq!(m.add_function(f), fid);
+    }
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let call = &loops[0].region.instructions[5];
+    assert!(call.deopt_to_tier0 && matches!(call.instr, I::Call { .. }));
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut vm = InterpreterImage::from_linked(m.into()).unwrap().instantiate(InterpreterConfig {
+        jit_policy: JitPolicy::AllowNative, max_instructions: 1000,
+        count_instructions: false, timeout_ms: 0, cancel_flag: None, ..Default::default()
+    }).unwrap();
+    vm.execute_function_with_args(id, &[1, 2, 0, 0].map(Value::from_i64)).unwrap();
+    let s = &mut vm.state;
+    let base = s.call_stack.push_frame(id, 7, 0, Reg(0)).unwrap();
+    s.registers.push_frame(7);
+    s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+    // Exercise both tag checks around a successful transfer in the same VM.
+    let wide = [i64::MAX, i64::MIN].map(Value::from_i64);
+    for bad in [Some(1usize), None, Some(0), None] {
+        let mut input = [0, 0, 0, 2, -4, -5, -6].map(Value::from_i64);
+        input[..2].copy_from_slice(&wide);
+        if let Some(i) = bad {
+            input[i] = Value::from_bool(true);
+        }
+        for (i, v) in input.into_iter().enumerate() {
+            s.set_reg(Reg(i as u16), v);
+        }
+        s.set_pc(0);
+        s.global_instruction_count = 1;
+        let step = try_execute_live_osr_loop(s, id, 0, 1000, None).unwrap();
+        assert_eq!(s.call_stack.depth(), 1);
+        if bad.is_some() {
+            assert_eq!(step, LiveJitStep::Skipped);
+            assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+        } else {
+            assert_eq!(step, LiveJitStep::Deopted);
+            // Four instructions on the bypass, five to reach Call.
+            assert_eq!((s.pc(), s.global_instruction_count), (call.pc, 9));
+            input[2] = Value::from_i64(2);
+            assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(i64::MAX));
+            assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(i64::MIN));
+        }
+        for (i, v) in input.into_iter().enumerate() {
+            if bad.is_some() || !matches!(i, 4 | 5) {
+                assert_eq!(s.get_reg(Reg(i as u16)).bits(), v.bits());
+            }
+        }
+    }
+    s.call_stack.pop_frame().unwrap();
+    s.registers.pop_frame(base);
+}

@@ -240,6 +240,14 @@ impl JitCache {
         self.borrowed_calls_count
     }
 
+    /// Additional native reader windows committed before returning to
+    /// dispatch. A multi-call window counts once in the return ledger and
+    /// adds no transfer. A declined or faulting second window adds none.
+    #[cfg(feature = "dispatch_samples")]
+    pub fn borrowed_window_transfers(&self) -> u64 {
+        self.borrowed_window_transfers
+    }
+
     #[cold]
     fn link_readers(
         &mut self,
@@ -411,6 +419,13 @@ impl JitCache {
         let count = group.results.len() as u64;
         let mut returned = 0;
         let result = group.invoke(frame, body, &mut returned);
+        #[cfg(feature = "dispatch_samples")]
+        {
+            // Only invoke_window increments returned, after publication.
+            self.borrowed_window_transfers = self
+                .borrowed_window_transfers
+                .saturating_add(returned.saturating_sub(1));
+        }
         if count > 1 && returned != 0 {
             self.borrowed_exits = self.borrowed_exits.saturating_add(1);
             self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);

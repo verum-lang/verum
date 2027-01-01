@@ -1122,10 +1122,21 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
         assert_eq!(expected_value, 2);
         assert_eq!(run(&mut fast, kind, 7), expected_value);
         assert_eq!(attempts(&fast), expected);
+        #[cfg(feature = "dispatch_samples")]
+        assert_eq!(
+            fast.state.baseline_jit().unwrap().borrowed_window_transfers(),
+            expected
+        );
     }
     fails(&mut slow);
     fails(&mut fast);
     assert_eq!(attempts(&fast), 3);
+    // The first result survived. The attempted second window faulted.
+    #[cfg(feature = "dispatch_samples")]
+    assert_eq!(
+        fast.state.baseline_jit().unwrap().borrowed_window_transfers(),
+        2
+    );
     assert_eq!(
         fast.state.call_stack.stack_trace(),
         slow.state.call_stack.stack_trace()
@@ -1234,6 +1245,10 @@ fn reader_edge_links_if_second_window_warmed_first() {
                 .load(std::sync::atomic::Ordering::Relaxed)
         });
         assert_eq!(seen, attempts, "input {value}");
+        // A direct arrival at the second Ref on -2 commits one isolated
+        // window and must not advance the number of transfers.
+        #[cfg(feature = "dispatch_samples")]
+        assert_eq!(cache.borrowed_window_transfers(), attempts, "input {value}");
         assert_eq!(hits(&fast), (0, 0));
     }
 }

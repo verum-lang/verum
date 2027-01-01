@@ -212,6 +212,12 @@ fn warm_shared_reads_rebind_the_owner_and_keep_the_last_loan() {
             let after = hits(&native);
             if shared && round > 0 {
                 assert_eq!(after, (before.0 + 1, before.1 + 2));
+                // Two reads in the same native window do not cross an edge.
+                #[cfg(feature = "dispatch_samples")]
+                assert_eq!(
+                    native.state.baseline_jit().unwrap().borrowed_window_transfers(),
+                    0
+                );
             } else if !shared {
                 assert_eq!(after, (0, 0));
             }

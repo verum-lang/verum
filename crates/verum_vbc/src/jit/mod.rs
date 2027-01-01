@@ -1080,6 +1080,8 @@ pub struct JitCache {
     borrowed_plans: borrowed_calls::Plans,
     borrowed_exits: u64,
     borrowed_calls_count: u64,
+    #[cfg(feature = "dispatch_samples")]
+    borrowed_window_transfers: u64,
     runtime_bridge: RuntimeBridgeStats,
     /// Cold slot carrying a typed error raised by a native runtime bridge
     /// callout so [`LiveJitStep`] remains a 16-byte `Copy` enum with zero
@@ -1105,6 +1107,8 @@ impl JitCache {
             borrowed_plans: borrowed_calls::Plans::default(),
             borrowed_exits: 0,
             borrowed_calls_count: 0,
+            #[cfg(feature = "dispatch_samples")]
+            borrowed_window_transfers: 0,
             runtime_bridge: RuntimeBridgeStats::default(),
             pending_runtime_error: None,
             #[cfg(feature = "dispatch_samples")]
