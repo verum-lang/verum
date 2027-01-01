@@ -71,7 +71,7 @@ const RESOURCE_UNITS: &[(&str, &str)] = &[
     ("collections/map.vr", concat!(
         "Map Slot INITIAL_CAPACITY EMPTY TOMBSTONE LOAD_FACTOR_NUM LOAD_FACTOR_DEN ",
         "Slot<K,V>.try_allocate_table Slot<K,V>.initialize_table Map<K,V>.new Map<K,V>.get ",
-        "Map<K,V>.lookup_key_index Map<K,V>.find_index Map<K,V>.slot_address Map<K,V>.make_hash_val ",
+        "Map<K,V>.lookup_key_index Map<K,V>.find_index Map<K,V>.find_index_from Map<K,V>.slot_address Map<K,V>.make_hash_val ",
         "Map<K,V>.insert Map<K,V>.insert_internal Map<K,V>.insert_vacant Map<K,V>.write_vacant ",
         "Map<K,V>.open_bucket Map<K,V>.advance_bucket Map<K,V>.take_slot_at Map<K,V>.is_occupied_at ",
         "Map<K,V>.ensure_capacity Map<K,V>.resize Map<K,V>.try_resize Map<K,V>.swap_in_table ",
@@ -1085,21 +1085,23 @@ fn probe() -> Int {
         // The canonical VBC 2.167 exchange must address the value at byte
         // eight of a four-word Slot. A generic pointer replace cannot
         // check the bucket extent or identify the value field.
-        {
+        // Public insertion has its own probe and exchange. Check the two
+        // producers independently, including the path executed by probe.
+        for name in ["insert", "insert_internal"] {
             use verum_vbc::instruction::MemSubOpcode;
-            let f = method("insert_internal");
+            let f = method(name);
             let start = f.bytecode_offset as usize;
             let ops = decode_instructions(&m.bytecode[start..start + f.bytecode_length as usize]).unwrap();
             let mut exchanges = 0;
             for op in &ops {
                 let Instruction::MemExtended { sub_op, operands } = op else { continue };
-                assert_ne!(*sub_op, MemSubOpcode::Replace as u8, "{route}: untyped replace");
+                assert_ne!(*sub_op, MemSubOpcode::Replace as u8, "{route} {name}: untyped replace");
                 if *sub_op == MemSubOpcode::MapReplaceValue as u8 {
-                    assert!(operands.ends_with(&[32, 8]), "{route}: wrong slot layout {op:?}");
+                    assert!(operands.ends_with(&[32, 8]), "{route} {name}: wrong slot layout {op:?}");
                     exchanges += 1;
                 }
             }
-            assert_eq!(exchanges, 1, "{route}: expected one checked Map value exchange");
+            assert_eq!(exchanges, 1, "{route} {name}: expected one checked Map value exchange");
         }
         #[cfg(feature = "heap_census")]
         let (slot, take) = (*base, producer.id);
