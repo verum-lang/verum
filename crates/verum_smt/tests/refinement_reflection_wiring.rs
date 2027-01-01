@@ -11,6 +11,7 @@ fn double_def() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("double"),
         parameters: List::from_iter([Text::from("n")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from("(* 2 n)"),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -22,6 +23,7 @@ fn add_def() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("add"),
         parameters: List::from_iter([Text::from("a"), Text::from("b")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from("(+ a b)"),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Int"), Text::from("Int")]),

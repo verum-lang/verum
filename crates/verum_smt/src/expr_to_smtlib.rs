@@ -2159,6 +2159,7 @@ pub fn try_reflect_function_with_env(
             parameters: params.iter().map(|(n, _)| Text::from(n.as_str())).collect(),
             // The EMPTY body is the signal. `to_smtlib_decl` still
             // emits the declaration; `to_smtlib_axiom` emits nothing.
+            requires_smtlib: verum_common::List::new(),
             body_smtlib: Text::from(""),
             return_sort: Text::from(return_sort.as_str()),
             parameter_sorts: params.iter().map(|(_, s)| Text::from(s.as_str())).collect(),
@@ -2246,11 +2247,22 @@ pub fn try_reflect_function_with_env(
         Err(e) => return opaque(&format!("body does not translate: {}", e)),
     };
 
+    // Retain the declared domain independently from the body. An importer
+    // can still rename the declaration before the registry emits its axiom.
+    let mut requires_smtlib = verum_common::List::with_capacity(func.requires.len());
+    for requirement in &func.requires {
+        let Ok(predicate) = expr_to_smtlib_env(requirement, &env, &mut aux) else {
+            return opaque("cannot translate the full precondition");
+        };
+        requires_smtlib.push(Text::from(predicate));
+    }
+
     aux.extend(sort_decls(&params, &return_sort));
 
     Some(crate::refinement_reflection::ReflectedFunction {
         name: Text::from(func.name.name.as_str()),
         parameters: params.iter().map(|(n, _)| Text::from(n.as_str())).collect(),
+        requires_smtlib,
         body_smtlib: Text::from(body_smtlib),
         return_sort: Text::from(return_sort),
         parameter_sorts: params.iter().map(|(_, s)| Text::from(s.as_str())).collect(),

@@ -29,6 +29,7 @@ fn definitional() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("double"),
         parameters: List::from_iter([Text::from("n")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from("(* 2 n)"),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -42,6 +43,7 @@ fn opaque() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("sum_all"),
         parameters: List::from_iter([Text::from("xs")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from(""),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Verum!List")]),
@@ -56,6 +58,7 @@ fn caller_of_opaque() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("twice_sum"),
         parameters: List::from_iter([Text::from("xs")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from("(* 2 (sum_all xs))"),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Verum!List")]),

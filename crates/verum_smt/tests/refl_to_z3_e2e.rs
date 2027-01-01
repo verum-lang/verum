@@ -26,6 +26,7 @@ fn add_def() -> ReflectedFunction {
     ReflectedFunction {
         name: Text::from("add"),
         parameters: List::from_iter([Text::from("a"), Text::from("b")]),
+        requires_smtlib: List::new(),
         body_smtlib: Text::from("(+ a b)"),
         return_sort: Text::from("Int"),
         parameter_sorts: List::from_iter([Text::from("Int"), Text::from("Int")]),
@@ -60,7 +61,10 @@ fn rejected_smtlib_never_returns_a_solver_verdict() {
     use verum_smt::smtlib_check::{CheckError, check_smtlib_string};
     for input in [
         "(assert false) (assert missing_symbol) (check-sat)",
-        "(assert (= true 1)) (check-sat)",
+        "(assert (= true #b1)) (check-sat)",
+        // With the pinned Z3, Bool can coerce to the numerals 0 and 1.
+        // Disable coercion explicitly to exercise the Bool/Int sort error.
+        "(set-option :int-real-coercions false) (assert (= true 1)) (check-sat)",
         "(assert true)\0(assert false) (check-sat)",
     ] {
         assert!(matches!(
@@ -68,6 +72,24 @@ fn rejected_smtlib_never_returns_a_solver_verdict() {
             Err(CheckError::InvalidInput(message)) if !message.is_empty()
         ));
     }
+}
+
+#[test]
+fn raw_z3_coercion_policy_is_isolated_per_query() {
+    use verum_smt::smtlib_check::{CheckError, CheckVerdict, check_smtlib_string};
+
+    let eq = "(assert (= true 1)) (check-sat)";
+    let strict = format!("(set-option :int-real-coercions false) {eq}");
+    assert_eq!(check_smtlib_string(eq, "z3", 5).unwrap(), CheckVerdict::Sat);
+    assert!(matches!(
+        check_smtlib_string(&strict, "z3", 5),
+        Err(CheckError::InvalidInput(message)) if !message.is_empty()
+    ));
+    assert_eq!(check_smtlib_string(eq, "z3", 5).unwrap(), CheckVerdict::Sat);
+    assert_eq!(
+        check_smtlib_string("(assert (not (= true 1))) (check-sat)", "z3", 5).unwrap(),
+        CheckVerdict::Unsat
+    );
 }
 
 #[test]

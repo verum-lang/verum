@@ -116,6 +116,7 @@ fn t6133_reflection_isolates_poison_entry_without_dropping_healthy_siblings() {
         .register(ReflectedFunction {
             name: Text::from("double_it"),
             parameters: List::from_iter([Text::from("x")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("(+ x x)"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -127,6 +128,7 @@ fn t6133_reflection_isolates_poison_entry_without_dropping_healthy_siblings() {
         .register(ReflectedFunction {
             name: Text::from("poisoned"),
             parameters: List::from_iter([Text::from("v")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("v"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Verum!BadSort")]),

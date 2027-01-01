@@ -59,6 +59,9 @@ pub struct ReflectedFunction {
     /// SMT-LIB rendering of the function body, with parameters
     /// referenced as bare identifiers.
     pub body_smtlib: Text,
+    /// Source preconditions, in order, with the same bindings as the body.
+    /// Only their intersection is constrained by the defining equation.
+    pub requires_smtlib: List<Text>,
     /// SMT-LIB sort of the function's return value (e.g., `"Int"`).
     pub return_sort: Text,
     /// SMT-LIB sorts of the parameters, in order.
@@ -72,47 +75,57 @@ pub struct ReflectedFunction {
 }
 
 impl ReflectedFunction {
-    /// Render the universally-quantified axiom in SMT-LIB form:
-    /// `(forall ((x₁ S₁) ... (xₙ Sₙ)) (= (f x₁ ... xₙ) body))`.
-    ///
-    /// An entry with an EMPTY body is an OPAQUE declaration — a
-    /// function whose body this translator could not express, kept so
-    /// its NAME is declared rather than absent (T0905). It has no
-    /// axiom to state, and the empty Text is how it says so: the
-    /// alternative, `(= (f x) )`, is not a weaker axiom but a syntax
-    /// error that Z3 rejects for the whole block.
+    fn formula_tokens(&self) -> impl Iterator<Item = &str> {
+        self.requires_smtlib
+            .iter()
+            .chain(std::iter::once(&self.body_smtlib))
+            .flat_map(|s| s.as_str().split(|c: char| c == '(' || c == ')' || c.is_whitespace()))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Quantify the parameters and guard the equation with every source
+    /// precondition. An opaque declaration has no defining equation.
     pub fn to_smtlib_axiom(&self) -> Text {
-        if self.body_smtlib.as_str().is_empty() {
+        if self.body_smtlib.is_empty() {
             return Text::from("");
         }
-        let mut out = String::with_capacity(64 + self.body_smtlib.as_str().len());
-        if self.parameters.is_empty() {
-            // Nullary functions reflect as a plain equality.
-            out.push_str(&format!(
-                "(assert (= ({}) {}))",
-                self.name.as_str(),
-                self.body_smtlib.as_str()
-            ));
-        } else {
-            out.push_str("(assert (forall (");
-            for (p, s) in self.parameters.iter().zip(self.parameter_sorts.iter()) {
-                out.push_str(&format!("({} {}) ", p.as_str(), s.as_str()));
-            }
-            // remove trailing space
-            if out.ends_with(' ') {
-                out.pop();
-            }
-            out.push_str(") (= (");
-            out.push_str(self.name.as_str());
-            for p in self.parameters.iter() {
-                out.push(' ');
-                out.push_str(p.as_str());
+        let mut out = Text::with_capacity(64 + self.body_smtlib.as_str().len());
+        out.push_str("(assert ");
+        if !self.parameters.is_empty() {
+            out.push_str("(forall (");
+            for (i, (p, s)) in self.parameters.iter().zip(self.parameter_sorts.iter()).enumerate() {
+                if i != 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({p} {s})"));
             }
             out.push_str(") ");
-            out.push_str(self.body_smtlib.as_str());
-            out.push_str(")))");
         }
-        Text::from(out)
+        if !self.requires_smtlib.is_empty() {
+            out.push_str("(=> (and");
+            for condition in &self.requires_smtlib {
+                out.push(' ');
+                out.push_str(condition.as_str());
+            }
+            out.push_str(") ");
+        }
+        out.push_str("(= (");
+        out.push_str(self.name.as_str());
+        for p in &self.parameters {
+            out.push(' ');
+            out.push_str(p.as_str());
+        }
+        out.push_str(") ");
+        out.push_str(self.body_smtlib.as_str());
+        out.push(')');
+        if !self.requires_smtlib.is_empty() {
+            out.push(')');
+        }
+        if !self.parameters.is_empty() {
+            out.push(')');
+        }
+        out.push(')');
+        out
     }
 
     /// Render the function declaration: `(declare-fun f (S₁ … Sₙ) S)`.
@@ -397,10 +410,7 @@ impl RefinementReflectionRegistry {
         let mut path_consts: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for n in names {
-            for tok in self.by_name[*n]
-                .body_smtlib
-                .as_str()
-                .split(|c: char| c == '(' || c == ')' || c.is_whitespace())
+            for tok in self.by_name[*n].formula_tokens()
                 .filter(|t| t.starts_with("path_"))
             {
                 path_consts.insert(tok.to_string());
@@ -554,12 +564,7 @@ impl RefinementReflectionRegistry {
         // bitwise operation, and its bound name is minted through
         // `solver_symbols` so it is recognised as ours rather than read
         // as an undeclared reference (T0965).
-        for tok in f
-            .body_smtlib
-            .as_str()
-            .split(|c: char| c == '(' || c == ')' || c.is_whitespace())
-            .filter(|t| !t.is_empty())
-        {
+        for tok in f.formula_tokens() {
             if is_smtlib_builtin_symbol(tok) {
                 continue;
             }
@@ -665,6 +670,7 @@ mod tests {
         ReflectedFunction {
             name: Text::from("double"),
             parameters: List::from_iter([Text::from("n")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("(* 2 n)"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -676,6 +682,7 @@ mod tests {
         ReflectedFunction {
             name: Text::from("add"),
             parameters: List::from_iter([Text::from("a"), Text::from("b")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("(+ a b)"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int"), Text::from("Int")]),
@@ -687,6 +694,7 @@ mod tests {
         ReflectedFunction {
             name: Text::from("zero"),
             parameters: List::new(),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("0"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::new(),
@@ -815,6 +823,7 @@ mod tests {
         ReflectedFunction {
             name: Text::from("uses_helper"),
             parameters: List::from_iter([Text::from("x")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("(helper_unreflected x)"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -860,6 +869,7 @@ mod tests {
         let mk = |name: &str, body: &str| ReflectedFunction {
             name: Text::from(name),
             parameters: List::from_iter([Text::from("x")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from(body),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int")]),
@@ -884,6 +894,7 @@ mod tests {
         let fact = ReflectedFunction {
             name: Text::from("fact"),
             parameters: List::from_iter([Text::from("n")]),
+            requires_smtlib: List::new(),
             body_smtlib: Text::from("(ite (= n 0) 1 (* n (fact (- n 1))))"),
             return_sort: Text::from("Int"),
             parameter_sorts: List::from_iter([Text::from("Int")]),

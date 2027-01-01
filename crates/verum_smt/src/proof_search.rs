@@ -4150,17 +4150,6 @@ impl ProofSearchEngine {
             })?;
         }
 
-        // Inject stdlib-builtin axioms the translator accumulated
-        // during the formula lowering — currently
-        // "length/size/count constants are non-negative". These
-        // are universally-true invariants of the Verum stdlib and
-        // letting Z3 use them unblocks goals like
-        //  theorem t<T>(xs: List<T>) ensures len(xs) >= 0
-        // without the author having to restate the obvious.
-        for axiom in translator.drain_stdlib_axioms() {
-            solver.assert(&axiom);
-        }
-
         // Inject other user-registered facts. Translate each to Z3 here so
         // they're visible alongside the goal. Translation
         // failures emit a tracing::warn! so the user sees which
@@ -4195,6 +4184,48 @@ impl ProofSearchEngine {
             }
         }
 
+        // Module facts can introduce more stdlib facts during translation.
+        let builtins = translator.drain_stdlib_axioms();
+        let has_background = !self.reflection_registry.is_empty()
+            || !self.module_axioms.is_empty()
+            || !self.local_distinct.is_empty()
+            || !builtins.is_empty();
+        for axiom in builtins {
+            solver.assert(&axiom);
+        }
+
+        // All solver queries in this discharge share one time allowance.
+        // Z3 interprets a zero-millisecond limit as unlimited.
+        let start = Instant::now();
+        let remaining = || -> Result<Maybe<Duration>, SolverStop> {
+            let Some(limit) = context.config().timeout else {
+                return Ok(None);
+            };
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(SolverStop::Timeout);
+            }
+            Ok(Some(left))
+        };
+        if has_background {
+            // Check exactly the premises that will be used below. Local
+            // hypotheses stay inside the implication, including impossible
+            // cases of an otherwise consistent theorem. Neither an
+            // inconsistent background nor a solver stop is a countermodel.
+            let _ = remaining()?;
+            let result = context.check(&solver);
+            let _ = remaining()?;
+            match result {
+                z3::SatResult::Sat => {}
+                z3::SatResult::Unsat => {
+                    return Err(SolverStop::Unknown("inconsistent SMT background".into()).into());
+                }
+                z3::SatResult::Unknown => {
+                    return Err(SolverStop::from_z3(solver.get_reason_unknown().as_deref()).into());
+                }
+            }
+        }
+
         // Validity check: a proposition `F` is valid iff `¬F` is
         // unsatisfiable. We assert the NEGATION of the formula and
         // read Z3's verdict:
@@ -4210,7 +4241,18 @@ impl ProofSearchEngine {
         solver.assert(z3_bool.not());
         crate::solver_diagnostics::dump_smt_query("ast-goal", &solver.to_smt2());
 
-        match solver.check() {
+        if let Some(left) = remaining()? {
+            let mut params = z3::Params::new();
+            params.set_u32("timeout", left.as_millis().clamp(1, u128::from(u32::MAX)) as u32);
+            solver.set_params(&params).map_err(|error| {
+                ProofError::TacticFailed(format!("Z3 parameters: {error}").into())
+            })?;
+        }
+        // The backend's timeout has only millisecond precision. Check
+        // elapsed time before accepting a result or starting another solver.
+        let result = context.check(&solver);
+        let _ = remaining()?;
+        match result {
             z3::SatResult::Unsat => {
                 // No counterexample to `F` — goal is valid.
                 let proof_term = ProofTerm::SmtProof {
@@ -4229,7 +4271,9 @@ impl ProofSearchEngine {
                 if !matches!(stop, SolverStop::Unknown(_)) {
                     return Err(stop.into());
                 }
-                self.try_cvc5_discharge(&formula, goal, stop, context.config().timeout)
+                let result = self.try_cvc5_discharge(&formula, goal, stop, remaining()?)?;
+                let _ = remaining()?;
+                Ok(result)
             }
         }
     }
