@@ -40,15 +40,35 @@ impl VbcCodegen {
         // selected body has been emitted. Do not grow beyond the input graph.
         let bound = self.declared_callable_descriptors.len();
         let mut visited = Set::new();
+        // Type slots can be the sole reference to a mounted implementation.
+        // Seed them once from the selected declaration graph, in the original
+        // ID space shared with the bytecode. The same checked source lookup
+        // and visited bound apply to both kinds of edge.
+        let mut requested = List::new();
+        {
+            let emitted: Set<_> = self.functions.iter().map(|f| f.descriptor.id).collect();
+            for ty in &self.types {
+                let methods = ty.protocols.iter().chain(&ty.blanket_implementations)
+                    .flat_map(|row| row.methods.iter().copied());
+                for slot in [ty.drop_fn, ty.clone_fn].into_iter().flatten().chain(methods) {
+                    let id = crate::module::FunctionId(slot);
+                    if slot != u32::MAX && !emitted.contains(&id)
+                        && self.declared_callable_descriptors.contains_key(&id)
+                    {
+                        requested.push(id);
+                    }
+                }
+            }
+        }
         loop {
             self.check_source_declaration_error()?;
             self.compile_pending_constants()?;
             self.compile_pending_tls_inits()?;
-            let mut requested = List::new();
             self.emit_missing_stub_descriptors_with_callm(true, Some(&mut requested))?;
             requested.as_mut_slice().sort_unstable_by_key(|id| id.0);
+            requested.dedup();
             let mut progress = false;
-            for id in requested {
+            for id in requested.drain(..) {
                 let Some(declaration) = self.declared_callable_descriptors.get(&id) else { continue };
                 // Bodyless declarations and any unresolved targets remain
                 // subject to the normal, strict forward contract in finalize.

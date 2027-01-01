@@ -709,3 +709,58 @@ fn linked_qualified_call_retains_a_transitive_borrow_without_a_new_bare_binding(
     }
     assert!(compile("other(&message);").is_err(), "an absolute dependency must not import a sibling");
 }
+
+#[test]
+fn mounted_type_slots_request_their_bodies_without_a_method_call() {
+    use verum_vbc::{FunctionId, cache_prune::prune_for_interpreter_cache_with_stats};
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    f.write("core/base/protocols.vr", r#"
+        module core.base.protocols;
+        public type Clone is protocol { fn clone(&self) -> Self; };
+    "#);
+    f.write("core/api/parcel.vr", r#"
+        module core.api.parcel;
+        mount core.base.protocols.Clone;
+        public type Parcel is { value: Int };
+        public type Inspect is protocol { fn inspect(&self) -> Int; };
+        implement Clone for Parcel {
+            fn clone(&self) -> Parcel { Parcel { value: self.value } }
+        }
+        implement Inspect for Parcel { fn inspect(&self) -> Int { self.value } }
+        public fn unrelated() -> Int { 0 }
+    "#);
+    let source = r#"
+        module core.entry;
+        mount core.api.parcel.Parcel;
+        public fn main() -> Int { let p = Parcel { value: 42 }; p.value }
+        fn unused() -> Int { 5 }
+    "#;
+    let path = f.0.join("core/entry.vr");
+    f.write("core/entry.vr", source);
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.entry").with_strict_codegen());
+    let mut module = cg.compile_mounted_program(
+        &Parser::new(source).parse_module().unwrap(),
+        path.to_str().unwrap(), f.0.join("core").to_str().unwrap(),
+        |_, _| Ok(()), |_, _, _| Ok(()),
+    ).unwrap();
+    assert!(module.find_function_by_name("core.api.parcel.unrelated").is_none());
+    let check = |m: &verum_vbc::VbcModule| {
+        let parcel = m.types.iter().find(|ty| ty.source_declaration.as_ref()
+            .is_some_and(|decl| decl.name.as_str() == "Parcel")).unwrap();
+        let id = parcel.clone_fn.expect("canonical Clone slot");
+        let body = m.get_function(FunctionId(id)).expect("local lifecycle body");
+        assert!(body.has_source_body && body.bytecode_length > 0);
+        assert_eq!(body.origin_module.and_then(|s| m.get_string(s)), Some("core.api.parcel"));
+        assert!(parcel.protocols.iter().any(|row| row.methods.contains(&id)));
+    };
+    check(&module);
+    verum_vbc::validate::validate_module(&module).unwrap();
+    module.typed_facts = verum_vbc::typed_facts::TypedExecutionFacts::derive_for_module(&module);
+    let (pruned, _) = prune_for_interpreter_cache_with_stats(&module, 0).unwrap();
+    check(&pruned);
+    let entry = pruned.find_function_by_name("core.entry.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(pruned)).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
+}
