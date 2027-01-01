@@ -110,11 +110,168 @@ fn only_closed_untargeted_native_gaps_can_be_lowered_to_stubs() {
     ] {
         assert!(OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).is_some());
     }
+    // The ordinary branch table does not include these entry points.
+    // A target at the header is valid. A target inside the gap is not.
+    let guard = |deopt_offset| I::Guard {
+        reg: Reg(0), expected_type: TypeId::INT.0, deopt_offset,
+    };
+    let switch = |default_offset, offset| I::Switch {
+        value: Reg(0), default_offset, cases: vec![(1, offset)],
+    };
+    for incoming in [guard(1), switch(1, 1)] {
+        code[2] = incoming;
+        assert_eq!(check(&code).len(), 1);
+    }
+    for incoming in [guard(3), switch(1, 4), switch(3, 1)] {
+        code[2] = incoming;
+        assert!(check(&code).is_empty());
+    }
+    code[2] = I::Nop;
     code[6] = I::Jmp { offset: 3 }; // dead edge to a live external exit
     assert!(check(&code).is_empty());
     code[6] = I::Jmp { offset: 1 };
     code[2] = I::Jmp { offset: 3 }; // entry into the gap from the preheader
     assert!(check(&code).is_empty());
+}
+
+#[test]
+fn osr_checked_read_stops_at_the_first_unpaid_loan() {
+    let mut code = [
+        I::LoadI { dst: Reg(0), value: 0 },
+        I::LoadI { dst: Reg(1), value: 2 },
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(0), b: Reg(1), offset: 7 },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(0), b: Reg(1), offset: 4 },
+        I::Ref { dst: Reg(2), src: Reg(0) },
+        I::ChkRef { ref_reg: Reg(2) },
+        I::Deref { dst: Reg(3), ref_reg: Reg(2) },
+        I::Jmp { offset: -6 },
+        I::Ret { value: Reg(0) },
+    ];
+    let check = |code: &[I]| regions(VbcModule::new("checked_load".into()), code);
+    let loops = check(&code);
+    assert_eq!(loops.len(), 1);
+    let osr = &loops[0];
+    let site = &osr.region.instructions[3];
+    assert!(site.deopt_to_tier0 && matches!(site.instr, I::Ref { .. }));
+    if host_supports_native_jit() {
+        let emitted = emit_host_region(&osr.region, true).unwrap();
+        let mut arena = ExecCodeArena::new();
+        let entry = arena.allocate(emitted.code.as_slice()).unwrap().as_ptr() as usize;
+        let mut slots = [0, 2, -1, -2];
+        let mut retired = 0;
+        let exit = run_native_window(
+            entry, &mut slots, NativeViews::Fixed(&[]), 4, &mut retired,
+        ).unwrap();
+        assert_eq!((exit.status, exit.vbc_pc), (STATUS_DEOPT_TO_TIER0, site.pc));
+        // Four operations on the bypass and three on the second trip.
+        assert_eq!(retired, 7);
+        assert_eq!(slots, [2, 2, -1, -2]);
+    }
+    for offset in [5, 6] {
+        code[1] = I::Jmp { offset }; // external entry at ChkRef or Deref
+        assert!(check(&code).is_empty());
+    }
+    code[1] = I::LoadI { dst: Reg(1), value: 2 };
+    code[4] = I::Nop; // no remaining backedge without the checked read
+    assert!(check(&code).is_empty());
+}
+
+#[test]
+fn checked_read_distinguishes_reborrow_and_both_generation_guards() {
+    use crate::instruction::CbgrSubOpcode;
+    use crate::interpreter::{CbgrViolationKind, dispatch_loop_table};
+
+    // A prior data dereference survives overwriting its destination. The
+    // same three opcodes must then read the allocation instead of the slot.
+    let code = [
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::AllocateUser as u8,
+            operands: vec![4, 6, 7],
+        },
+        I::Deref { dst: Reg(0), ref_reg: Reg(5) },
+        I::LoadI { dst: Reg(0), value: 41 },
+        I::Ref { dst: Reg(1), src: Reg(0) },
+        I::ChkRef { ref_reg: Reg(1) },
+        I::Deref { dst: Reg(2), ref_reg: Reg(1) },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::DeallocUser as u8,
+            operands: vec![3, 4],
+        },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut m = VbcModule::new("checked_loan".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("loan"));
+    f.id = FunctionId(0);
+    f.register_count = 8;
+    let pcs = code.map(|op| {
+        let pc = m.bytecode.len() as u32;
+        crate::bytecode::encode_instruction(&op, &mut m.bytecode);
+        pc
+    });
+    f.bytecode_length = m.bytecode.len() as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let s = &mut InterpreterState::new(Arc::new(m));
+    s.config.count_instructions = true;
+    s.config.cbgr_enabled = true;
+    s.config.timeout_ms = 0;
+    s.call_stack.push_frame(id, 8, 0, Reg(0)).unwrap();
+    s.registers.push_frame(8);
+    s.set_reg(Reg(6), Value::from_i64(8));
+    s.set_reg(Reg(7), Value::from_i64(8));
+    let until = |s: &mut InterpreterState, steps: u64, boundary: usize| {
+        let max = s.global_instruction_count + steps;
+        s.config.max_instructions = max;
+        assert!(matches!(dispatch_loop_table(s),
+            Err(InterpreterError::InstructionLimitExceeded { count, limit })
+                if limit == max && count == max + 1));
+        assert_eq!(s.pc(), pcs[boundary]);
+    };
+    until(s, 1, 1);
+    let addr = s.get_reg(Reg(4)).try_as_i64().unwrap() as usize;
+    assert_ne!(addr, 0);
+    let pointer = Value::from_ptr(addr as *mut u8);
+    s.set_reg(Reg(5), pointer);
+    s.cbgr_mutable_ptrs.insert(addr);
+    until(s, 2, 3);
+    assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(41));
+    assert_eq!(s.cbgr_deref_source, Some((0, addr)));
+    until(s, 1, 4);
+    assert_eq!(s.get_reg(Reg(1)).bits(), pointer.bits());
+    assert!(!s.cbgr_mutable_ptrs.contains(&addr));
+    assert_eq!(s.cbgr_ref_creation_epoch.get(&addr), Some(&s.heap.epoch()));
+    assert_eq!(s.cbgr_deref_source, None);
+    until(s, 1, 5);
+    until(s, 1, 6);
+    assert_eq!(s.get_reg(Reg(2)).bits(), 0); // zero-initialized CBGR payload
+    assert_eq!(s.cbgr_deref_source, Some((2, addr)));
+
+    // A different pending source must be consumed but cannot redirect Ref.
+    s.set_pc(pcs[3]);
+    until(s, 1, 4);
+    assert!(s.get_reg(Reg(1)).is_cbgr_regref());
+    assert_eq!(s.cbgr_deref_source, None);
+    until(s, 2, 6);
+    assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(41));
+    assert_eq!(s.stats.cbgr_stats.tier0_refs, 2);
+    assert_eq!(s.stats.cbgr_stats.cbgr_checks, 2);
+    assert_eq!(s.stats.cbgr_stats.tier0_derefs, 3);
+    until(s, 1, 7); // release the allocation once, before the failure probes
+    for paid in [1_u64, 2] {
+        s.set_pc(pcs[3]);
+        s.set_reg(Reg(2), Value::unit());
+        until(s, paid, 3 + paid as usize);
+        s.registers.bump_generation(0);
+        let before = s.global_instruction_count;
+        s.config.max_instructions = before + 1;
+        assert!(matches!(dispatch_loop_table(s),
+            Err(InterpreterError::CbgrPanic { failure, .. })
+                if failure.kind == CbgrViolationKind::GenerationMismatch));
+        assert_eq!(s.global_instruction_count, before + 1);
+        assert!(s.get_reg(Reg(2)).is_unit());
+    }
 }
 
 // A branch bypasses the last operation on all but the last trip. A native

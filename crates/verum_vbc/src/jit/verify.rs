@@ -4587,22 +4587,24 @@ fn verify_loop_regions(
         return results;
     }
 
-    // Collect every CFG join / handler target so straight-line `RefLocal -> CallM`
-    // receivers can be distinguished from implicit value-slot borrows.
+    // A linear reference proof or a skipped gap must exclude every
+    // interior entry, including switch cases and recovery edges. Use
+    // the wire relocation inventory in place without cloning case lists.
     let mut is_cfg_target = vec![false; total_instrs];
-    for &(_, next_pc, ref instr) in &decoded {
-        if let Some(target) = branch_target(instr, next_pc)
-            && let Ok(tpc) = u32::try_from(target)
-            && let Some(&ti) = pc_to_full_idx.get(&tpc)
-        {
-            is_cfg_target[ti] = true;
-        }
-        if let Instruction::TryBegin { handler_offset } = instr
-            && let Ok(hpc) = u32::try_from(i64::from(next_pc) + i64::from(*handler_offset))
-            && let Some(&hi) = pc_to_full_idx.get(&hpc)
-        {
-            is_cfg_target[hi] = true;
-        }
+    let mut complete_targets = true;
+    for (_, next_pc, instr) in decoded.iter_mut() {
+        crate::bytecode::map_control_offsets(instr, |offset| {
+            let target = i64::from(*next_pc) + i64::from(offset);
+            if let Some(&idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) {
+                is_cfg_target[idx] = true;
+            } else {
+                complete_targets = false;
+            }
+            offset
+        });
+    }
+    if !complete_targets {
+        is_cfg_target.fill(true);
     }
     let mut address_taken = RegisterSet::default();
     for (idx, &(_, _, ref instr)) in decoded.iter().enumerate() {
