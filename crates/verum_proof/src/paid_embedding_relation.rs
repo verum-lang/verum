@@ -4,6 +4,7 @@
 //! pattern consistency and any later execution are separate obligations.
 use crate::{paid_embedding as path, paid_embedding_scope as scope, paid_embedding_slots::Slot};
 use path::Cell;
+use scope::WIDTH;
 
 pub const PROFILE: &str = "verum-ascii-embedding-relation/1";
 
@@ -27,8 +28,6 @@ pub struct Relation {
     pub columns: usize,
     pub cells: Box<[Cell]>,
 }
-
-const WIDTH: usize = 128;
 
 struct Site {
     // Shared groups use the index in the left inventory. A missing group
@@ -63,28 +62,16 @@ impl Matrix {
 }
 
 fn sites(
-    words: &[path::Word<'_>],
+    positions: &[(u8, bool)],
     scope: scope::Scope<'_>,
     shared: &[Option<u8>; WIDTH],
-    side: usize,
-) -> Result<Box<[Site]>, Error> {
-    // The scope inventory is exact, complete, and sorted by first occurrence.
-    // Its totals include unselected words. Membership stays position-specific.
-    let mut mask = scope.mask.iter().copied().peekable();
-    words
+) -> Box<[Site]> {
+    positions
         .iter()
-        .enumerate()
-        .map(|(i, word)| {
-            let group = scope
-                .counts
-                .iter()
-                .position(|c| c.word == word.text)
-                .ok_or(Error::Scope(scope::Error::Inventory(side)))?;
-            Ok(Site {
-                shared: shared[group],
-                selected: mask.next_if_eq(&i).is_some(),
-                total: scope.counts[group].total,
-            })
+        .map(|&(group, selected)| Site {
+            shared: shared[usize::from(group)],
+            selected,
+            total: scope.counts[usize::from(group)].total,
         })
         .collect()
 }
@@ -122,7 +109,13 @@ fn bounds(axes: [path::Sequence<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Resul
 }
 
 fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<Matrix, Error> {
-    scope::check_axes(axes, scopes).map_err(Error::Scope)?;
+    // Local to this call. A repeated spelling shares its dictionary index
+    // but never the membership bit of another physical occurrence.
+    let mut positions = [[(0u8, false); WIDTH]; 2];
+    scope::check_axes(axes, scopes, |side, i, group, selected| {
+        positions[side][i] = (group, selected);
+    })
+    .map_err(Error::Scope)?;
     let [a, b] = axes.each_ref().map(|axis| axis.words());
     // The scope checks establish both subtractions are defined.
     if scopes[0].mask.is_empty()
@@ -142,8 +135,8 @@ fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<M
         }
     }
     Ok(Matrix {
-        left: sites(a, scopes[0], &shared[0], 0)?,
-        right: sites(b, scopes[1], &shared[1], 1)?,
+        left: sites(&positions[0][..a.len()], scopes[0], &shared[0]),
+        right: sites(&positions[1][..b.len()], scopes[1], &shared[1]),
     })
 }
 

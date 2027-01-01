@@ -188,6 +188,48 @@ fn repeated_support_is_one_mask_but_resealed_larger_slots_are_not_it() {
 }
 
 #[test]
+fn a_unique_extension_cannot_supply_variation_missing_from_the_lessons() {
+    run(0, false, false, false, |_, goal, item, evidence| {
+        // Keep all ledger addresses and both masks. Reapprove the actual
+        // lesson texts so no stale pin can explain the semantic rejection.
+        let admit = |text: &'static str| {
+            let mut pair = PAIR;
+            pair.lessons[1].text = text;
+            let mut proof = evidence.seeds;
+            proof.lessons.pin = pair.pin().unwrap();
+            let approved = masks::Approval {
+                closed: true,
+                lesson_pins: &[equal::pin(proof.lessons.pin)],
+                pair: 0,
+                program: 0,
+                anchor_pin: goal.prior.anchor_pin,
+            };
+            masks::freeze(
+                approved,
+                &[Lessons { pair, proof }],
+                goal.selection,
+                goal.extension,
+            )
+            .map(|_| ())
+        };
+        assert_eq!(admit("B lifts lid. Who tags lid? B."), Ok(()));
+        for text in [
+            "B lifts box. Who tags box? B.",
+            "B lifts BOX. Who tags BOX? B.",
+        ] {
+            assert_eq!(
+                admit(text),
+                Err(E::Lessons(0, equal::Error::Lessons(r::Failure::Pattern(2))))
+            );
+        }
+        // Independent control. The two proposed questions alone still
+        // yield the unique mapping of box to lid at 2 -> 4.
+        let checked = ext::verify(goal.selection.extension_pin, goal.extension, item).unwrap();
+        assert_eq!(checked.embedding.outcome, path::Outcome::Unique);
+    });
+}
+
+#[test]
 fn one_registered_support_still_requires_both_extrema_for_each_red_count() {
     use verum_proof::paid_embedding_slots::Failure as SlotFailure;
     const ONE: &[Count<'static>] = &[

@@ -3,6 +3,8 @@
 //! and relation only. No contact rule or cross-sequence matching is inferred.
 use crate::paid_embedding::{Axis, Failure, Plan};
 
+pub(crate) const WIDTH: usize = 128;
+
 #[derive(Clone, Copy)]
 pub struct Count<'a> {
     /// Exact spelling, with one entry per distinct word in first-seen order.
@@ -34,10 +36,16 @@ pub fn check(plan: Plan<'_>, approved: [u8; 32], scopes: [Scope<'_>; 2]) -> Resu
     if input.pin() != approved {
         return Err(Error::Plan(Failure::Approval));
     }
-    check_axes(input.axes(), scopes)
+    check_axes(input.axes(), scopes, |_, _, _, _| {})
 }
 
-pub(crate) fn check_axes(axes: &[Axis<'_>; 2], scopes: [Scope<'_>; 2]) -> Result<(), Error> {
+// A relation can reuse these physical positions after BOTH inventories pass.
+// The sink receives (side, ordinal, dictionary index, selected) in axis order.
+pub(crate) fn check_axes(
+    axes: &[Axis<'_>; 2],
+    scopes: [Scope<'_>; 2],
+    mut record: impl FnMut(usize, usize, u8, bool),
+) -> Result<(), Error> {
     for (side, (axis, scope)) in axes.iter().zip(scopes).enumerate() {
         let words = axis.words();
         let n = words.len();
@@ -50,11 +58,12 @@ pub(crate) fn check_axes(axes: &[Axis<'_>; 2], scopes: [Scope<'_>; 2]) -> Result
         {
             return Err(Error::Mask(side));
         }
-        if n > 128 || scope.counts.len() > n {
+        if n > WIDTH || scope.counts.len() > n {
             return Err(Error::Inventory(side));
         }
-        let mut counts = [(0usize, 0usize); 128];
+        let mut counts = [(0usize, 0usize); WIDTH];
         let mut seen = 0;
+        let mut mask = scope.mask.iter().copied().peekable();
         for (i, word) in words.iter().enumerate() {
             let group = scope
                 .counts
@@ -68,7 +77,9 @@ pub(crate) fn check_axes(axes: &[Axis<'_>; 2], scopes: [Scope<'_>; 2]) -> Result
                 seen += 1;
             }
             counts[group].0 += 1;
-            counts[group].1 += usize::from(scope.mask.binary_search(&i).is_ok());
+            let selected = mask.next_if_eq(&i).is_some();
+            counts[group].1 += usize::from(selected);
+            record(side, i, group as u8, selected); // group < n <= 128
         }
         if seen != scope.counts.len() {
             return Err(Error::Inventory(side));

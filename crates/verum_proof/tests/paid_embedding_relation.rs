@@ -368,6 +368,32 @@ fn repeated_positions_keep_their_own_mask_bits_and_freshness_is_global() {
 }
 
 #[test]
+fn partial_dictionary_indices_cannot_bypass_inventory_or_reorder_failures() {
+    let axis = words("Who tags red red lid?");
+    let p = plan(axis, &DOUBLE);
+    let good = [SHORT, TWO];
+    let mut wrong_slot = slot([0; 32], good);
+    wrong_slot.masks[1] = &[1, 2, 4];
+    // The last total is false only after indexing all words of both axes.
+    let bad = [
+        SHORT,
+        Scope {
+            counts: &[WHO, TAG, count("red", 2, 2), count("lid", 2, 1)],
+            ..TWO
+        },
+    ];
+    let why = Error::Scope(scope::Error::Multiplicity { side: 1, group: 3 });
+    assert_eq!(derive(axis, bad).unwrap_err(), why);
+    assert_eq!(check(wrong_slot, p, bad).unwrap_err(), why);
+    assert_eq!(
+        check(wrong_slot, plan(axis, &DOUBLE[..14]), bad),
+        Err(Error::Plan(path::Failure::Incomplete))
+    );
+    assert_eq!(check(wrong_slot, p, good), Err(Error::Mask(1)));
+    check(slot(p.pin().unwrap(), good), p, good).unwrap();
+}
+
+#[test]
 fn largest_relation_checks_the_unvisited_tail_and_keeps_budget_and_error_order() {
     const N: usize = 128;
     // All 127 left classes are present on the right. The new final class
