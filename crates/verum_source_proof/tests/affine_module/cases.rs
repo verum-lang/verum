@@ -602,3 +602,122 @@ fn a_mixed_file_binds_the_same_source_to_distinct_if_profiles() {
     assert_eq!(error["first_missing"]["address"]["arm"], "5:else");
     assert!(error.get("functions").is_none());
 }
+
+#[test]
+fn detailed_path_gaps_distinguish_identical_then_leaves_at_different_depths() {
+    let source = r"// x ≤ y
+@verify(formal)
+fn lesser(x: Int, y: Int) -> Int
+    ensures result <= x && result <= y
+{ if x < y { x } else { if x <= y { x } else { y } } }";
+    let file = FilePlan::prepare(source, Scope::WholeFile).unwrap();
+    let whole = pin(&file);
+    let plan = &file.plans()[0];
+    let leaves = &plan.ensures[0].conjuncts;
+
+    // Independently pin all six goals before producing evidence. The outer
+    // then and inner then both return x, respectively on x < y and x = y.
+    let row = |a: i64, b: i64, c: i64| json!({"coefficients":[a,b,0],"constant":c});
+    let (x, y, zero) = (row(1, 0, 0), row(0, 1, 0), row(0, 0, 0));
+    let (lt, ge, le, gt) = (row(1, -1, 1), row(-1, 1, 0), row(1, -1, 0), row(-1, 1, 1));
+    let names = ["10:then", "10:else/9:then", "10:else/9:else"];
+    let right = json!({"select":10,"arm":"else","guard":ge});
+    let arms = json!([
+        {"name":names[0],"steps":[{"select":10,"arm":"then","guard":lt}],"definition":x},
+        {"name":names[1],"steps":[right,{"select":9,"arm":"then","guard":le}],"definition":x},
+        {"name":names[2],"steps":[right,{"select":9,"arm":"else","guard":gt}],"definition":y}
+    ]);
+    let premises = [json!([lt]), json!([ge, le]), json!([ge, gt])];
+    let targets = [[&zero, &zero, &ge], [&le, &le, &zero]];
+    let goals: [Value; 6] = std::array::from_fn(|i| {
+        let (c, p) = (i / 3, i % 3);
+        json!({"arm":names[p],"slot":0,"component":c,"id":leaves[c].id,
+            "premises":premises[p],"targets":[targets[c][p]]})
+    });
+    let profile = branches::PATH_PROFILE;
+    let statement = pin(&json!({"profile":profile,"plan_sha256":pin(plan),
+        "arithmetic":"mathematical_int","machine_arithmetic":"not_checked",
+        "parameters":[["x","Int"],["y","Int"]],"domain":[],"arms":arms,"goals":goals}));
+    let (_, approval) = no_io(
+        &["--approve", &whole, "lesser", profile, &statement],
+        source,
+    )
+    .unwrap();
+    let approved = sha256(&approval);
+    let replay = |records: &Value| {
+        let packet = json!({"statement_sha256":statement,"domain_inputs":[0,0],"records":records});
+        let bytes = serde_json::to_vec(&packet).unwrap();
+        run(
+            &[
+                "--replay-detailed",
+                &whole,
+                &approved,
+                "lesser",
+                profile,
+                &statement,
+                "paths",
+            ],
+            source,
+            |_| Ok(bytes.len() as u64),
+            |_| Ok(bytes.as_slice()),
+        )
+    };
+    let proofs = json!([[0], [0, 0], [0, 1], [1], [0, 1], [0, 0]]);
+    let records: [Value; 6] = std::array::from_fn(|i| {
+        let inputs = [[1, 2], [2, 2], [2, 1]][i % 3];
+        json!({"id":leaves[i/3].id,"arm":names[i%3],
+            "proof":{"kind":"prove","inputs":inputs,"weights":[proofs[i]]}})
+    });
+    assert_eq!(replay(&json!(records)).unwrap().0, 0);
+
+    let check_gap = |short: &Value, ordinal: usize| {
+        let component = ordinal / 3;
+        let formula = ["result <= x", "result <= y"][component];
+        let start = source.find(formula).unwrap();
+        let error = replay(short).unwrap_err();
+        assert_eq!(error["outcome"], "unknown");
+        assert_eq!(error["code"], "coverage");
+        assert!(error.get("functions").is_none());
+        assert_eq!(
+            error["first_missing"]["address"],
+            json!({
+                "function":0,"ordinal":ordinal,"slot":0,"component":component,"id":leaves[component].id,
+                "arm":names[ordinal%3],
+                "span":{"start":start,"end":start+formula.len(),"sha256":sha256(formula.as_bytes())}
+            })
+        );
+    };
+
+    // Same three paths, in order, in every packet. Only component IDs
+    // locate the gap. At either endpoint an entire component is absent.
+    for split in 0..=3 {
+        let kept = [0usize, 1, 2].map(|p| &records[if p < split { p } else { p + 3 }]);
+        check_gap(&json!(kept), split);
+    }
+    // The same three paths cease to form a subsequence when their IDs
+    // switch back to the first component, even without duplicate selectors.
+    let crossed = json!([records[0], records[4], records[2]]);
+    let error = replay(&crossed).unwrap_err();
+    assert_eq!(error["code"], "coverage");
+    assert!(error.get("first_missing").is_none());
+
+    for ordinal in [3usize, 4] {
+        let mut short = json!(records);
+        short.as_array_mut().unwrap().remove(ordinal);
+        check_gap(&short, ordinal);
+
+        // A plausible gap followed by a broken parent chain is not a subsequence.
+        short[4]["arm"] = json!("10:then/9:else");
+        let error = replay(&short).unwrap_err();
+        assert_eq!(error["code"], "coverage");
+        assert!(error.get("first_missing").is_none());
+    }
+    // The outer witness satisfies the inner comparison x <= y, but not
+    // the required prefix y <= x. This is a row failure, not a missing path.
+    let mut crossed = json!(records);
+    crossed[4]["proof"]["inputs"] = json!([1, 2]);
+    let error = replay(&crossed).unwrap_err();
+    assert_eq!(error["code"], "outside_premises");
+    assert_eq!(error["address"]["record"], 4);
+    assert!(error.get("first_missing").is_none());
+}
