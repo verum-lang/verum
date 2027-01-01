@@ -131,6 +131,49 @@ fn all_components_and_arms_are_checked_even_after_refutation() {
 }
 
 #[test]
+fn a_nested_minimum_cannot_borrow_the_two_arm_target_even_on_ties() {
+    use verum_source_proof::guard_intent::plan::{IntOp, Op};
+
+    let src = r"@verify(formal)
+fn lesser(x: Int, y: Int) -> Int
+    requires x >= 0
+    ensures result <= x && result <= y
+    ensures result == x || result == y
+{ if x < y { x } else { y } }";
+    let file = FilePlan::prepare(src, Scope::WholeFile).unwrap();
+    let target = pin(&branches::statement(one(&file)).unwrap());
+    let expected = [Required {
+        declaration: "lesser",
+        profile: branches::PROFILE,
+        statement_sha256: target.as_str(),
+    }];
+    let approved = Approved::whole(src, pin(&file).as_str()).unwrap();
+    approved.prepare_entailment(&expected).unwrap();
+
+    // Only the else/else leaf distinguishes these bodies. At x = y = 0
+    // it returns 0 or 1. The latter violates all three components.
+    for tie in ["y", "y + 1"] {
+        let body = format!("else {{ if y < x {{ y }} else {{ {tie} }} }}");
+        let nested = src.replace("else { y }", &body);
+        let full = FilePlan::prepare(&nested, Scope::WholeFile).unwrap();
+        let plan = one(&full).plan();
+        assert_eq!(plan.input_domain, one(&file).plan().input_domain);
+        let ops = &plan.context.result_equals.postfix;
+        assert_eq!(
+            ops.iter()
+                .filter(|&&op| op == Op::Integer(IntOp::Select))
+                .count(),
+            2
+        );
+        let approved = Approved::whole(&nested, pin(&full).as_str()).unwrap();
+        assert_eq!(
+            approved.prepare_entailment(&expected).err().unwrap(),
+            Rejection::Projection(0, Refusal("unsupported"))
+        );
+    }
+}
+
+#[test]
 fn only_the_exact_file_and_external_target_order_are_eligible() {
     let src = format!("{SCORE}\n{FLOOR}");
     let selected = FilePlan::prepare(&src, Scope::Only(&["score", "floor_at_zero"])).unwrap();
@@ -469,6 +512,94 @@ fn choices_and_contradictions_keep_their_own_checked_addresses() {
             ordinal: 0,
             cause: Refusal("invalid_contradiction")
         }
+    );
+}
+
+#[test]
+fn equal_values_in_two_declarations_cannot_exchange_choice_proofs() {
+    let source = r"@verify(formal)
+fn clamp_left(x: Int) -> Int
+    ensures result == 0 || result == x
+{ if x < 0 { 0 } else { x } }
+
+@verify(formal)
+fn clamp_right(x: Int) -> Int
+    ensures result == x || result == 0
+{ if x < 0 { 0 } else { x } }";
+    let file = FilePlan::prepare(source, Scope::WholeFile).unwrap();
+    let owner = Approved::whole(source, pin(&file).as_str()).unwrap();
+    let pins: List<_> = file
+        .selections()
+        .map(|s| pin(&branches::statement(s).unwrap()))
+        .collect();
+    let targets = [0usize, 1].map(|i| Required {
+        declaration: ["clamp_left", "clamp_right"][i],
+        profile: branches::PROFILE,
+        statement_sha256: pins[i].as_str(),
+    });
+    let review = owner.prepare_entailment(&targets).unwrap();
+    let [left, right] = [0usize, 1].map(|i| {
+        let id = &file.plans()[i].ensures[0].conjuncts[0].id;
+        let choose = |x: i64, alternative: usize| {
+            json!({
+                "kind":"choose", "inputs":[x], "alternative":alternative, "weights":[[0],[0]]
+            })
+        };
+        json!({"statement_sha256":pins[i],"domain_inputs":[0],"records":[
+            {"id":id,"arm":"then","proof":choose(-1, i)},
+            {"id":id,"arm":"else","proof":choose(0, 1-i)}
+        ]})
+    });
+    let replay = |tail: &Value| {
+        let bytes = [&left, tail].map(|packet| serde_json::to_vec(packet).unwrap());
+        review.replay_detailed(&[0usize, 1].map(|i| Submission {
+            target_sha256: &pins[i],
+            evidence: Some(&bytes[i]),
+        }))
+    };
+    let result = replay(&right).unwrap();
+    assert_eq!(result.outcome, Outcome::Proved);
+    let [a, b] = [0usize, 1].map(|i| &result.functions[i].receipt["records"]);
+    for j in 0usize..2 {
+        assert_ne!(a[j]["id"], b[j]["id"]);
+        assert_eq!(a[j]["result_decimal"], "0");
+        assert_eq!(a[j]["result_decimal"], b[j]["result_decimal"]);
+        assert_eq!(a[j]["alternative"], j);
+        assert_eq!(b[j]["alternative"], 1 - j);
+    }
+
+    // First replace the packet, then restore just the receiver's statement.
+    let reject = |tail: &Value, cause: Rejection| {
+        let error = replay(tail).unwrap_err();
+        assert_eq!(error.rejection, cause);
+        assert_eq!(error.first_missing, None);
+    };
+    reject(&left, Rejection::Coverage(Failure::Target(1)));
+    let mut moved = left.clone();
+    moved["statement_sha256"] = right["statement_sha256"].clone();
+    reject(
+        &moved,
+        Rejection::Selector {
+            function: 1,
+            ordinal: 0,
+        },
+    );
+
+    // With both IDs restored, the wrong equality still holds at the supplied
+    // x = 0. It fails elsewhere on the same arm, for example at x = 1.
+    let mut wrong = right.clone();
+    wrong["records"][1]["proof"] = left["records"][1]["proof"].clone();
+    reject(
+        &wrong,
+        Rejection::Record {
+            function: 1,
+            ordinal: 1,
+            cause: Refusal("invalid_combination"),
+        },
+    );
+    assert_eq!(
+        serde_json::to_value(replay(&right).unwrap()).unwrap(),
+        serde_json::to_value(result).unwrap()
     );
 }
 
