@@ -273,7 +273,7 @@ fn positional_result_demands_require_the_selected_owner_and_unique_type() {
         let ExprKind::Block(block) = &expression.kind else {
             panic!("expected block")
         };
-        cg.result_binding_statements(block, ResultDemand::CallableReturn)
+        cg.result_binding_statements(block, ResultDemand::CallableReturn, cg.block_tail(block))
             .unwrap_or_default()
     };
     let result = demands("{ let mut x = make(); let y = make(); Packet.Pair(x,y) }");

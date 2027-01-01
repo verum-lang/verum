@@ -892,6 +892,15 @@ impl<'a> MountedSourceFiles<'a> {
     }
 }
 
+/// The last active producer after target filtering. A semicolon prevents
+/// value transfer but preserves the exit of a diverging expression.
+#[derive(Clone, Copy)]
+struct BlockTail<'a> {
+    statement: Option<usize>,
+    value: Option<&'a verum_ast::Expr>,
+    discarded: Option<&'a verum_ast::Expr>,
+}
+
 /// Whether the enclosing syntax consumes this expression's value. This is
 /// evaluation demand, not an ownership classification of its runtime bits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21365,18 +21374,34 @@ impl VbcCodegen {
         self.in_constant_scope(block, |cg| cg.compile_block_contents(block, demand, None))
     }
 
+    fn block_tail<'a>(&self, block: &'a Block) -> BlockTail<'a> {
+        // Only a filtered statement can be skipped. An enabled statement
+        // with no value must not expose a previous statement's register.
+        let statement = if block.expr.is_none() {
+            block.stmts.iter().rposition(|stmt| self.should_compile_stmt(stmt))
+        } else {
+            None
+        };
+        let (value, discarded) = match statement.map(|i| &block.stmts[i].kind) {
+            Some(StmtKind::Expr { expr, has_semi: false }) => (Some(expr), None),
+            Some(StmtKind::Expr { expr, has_semi: true }) => (None, Some(expr)),
+            _ => (block.expr.as_deref(), None),
+        };
+        BlockTail { statement, value, discarded }
+    }
+
     /// Carry the result declaration back to the bindings actually returned.
     /// A shadow consumes its name even when its initializer needs no context.
-    fn result_binding_statements(&self, block: &Block, demand: ResultDemand) -> Option<verum_common::Map<usize, TypeRef>> {
+    fn result_binding_statements(
+        &self,
+        block: &Block,
+        demand: ResultDemand,
+        tail: BlockTail<'_>,
+    ) -> Option<verum_common::Map<usize, TypeRef>> {
         use verum_ast::{ExprKind, PatternKind, StmtKind};
-        let tail = block.expr.as_deref().or_else(|| {
-            let stmt = block.stmts.iter().rev().find(|stmt| self.should_compile_stmt(stmt))?;
-            match &stmt.kind {
-                StmtKind::Expr { expr, has_semi }
-                    if !has_semi || matches!(Self::normalized_place(expr).kind, ExprKind::Return(_)) => Some(expr),
-                _ => None,
-            }
-        })?;
+        let tail = tail.value.or_else(|| tail.discarded.filter(|expr| {
+            matches!(Self::normalized_place(expr).kind, ExprKind::Return(_))
+        }))?;
         let (value, expected) = match &Self::normalized_place(tail).kind {
             ExprKind::Return(Some(value)) => (value.as_ref(), self.ctx.function_return_declaration.as_ref()?),
             _ if self.ctx.expected_value_span == Some(block.span) => (tail, self.ctx.expected_value_type.as_ref()?),
@@ -21423,17 +21448,15 @@ impl VbcCodegen {
             unwind
         });
         let block_start = self.ctx.instructions.len();
-        let result_bindings = self.result_binding_statements(block, demand);
+        let tail = self.block_tail(block);
+        let result_bindings = self.result_binding_statements(block, demand, tail);
         let argument_demands = self.initializer_binding_demands(block);
         let scalar_captures = scalar_capture::CaptureScan::in_block(block);
 
-        // Compile statements.
-        // Only update result when a statement produces a value (Some).
-        // This handles @cfg filtered statements that return None - they should
-        // not overwrite the result from a previous statement that did compile.
         for (index, stmt) in block.stmts.iter().enumerate() {
             let declaration_start = self.ctx.registers.scope_declaration_count();
-            let statement_demand = if block.expr.is_none() && index + 1 == block.stmts.len() {
+            let is_tail = Some(index) == tail.statement;
+            let statement_demand = if is_tail {
                 demand
             } else {
                 ResultDemand::Discarded
@@ -21445,8 +21468,10 @@ impl VbcCodegen {
                 .then_some(statements::InitializerContext { returned, argument });
             let statement_result = self.with_borrowed_callables(value_uses::BorrowedCallableScan::statement(stmt), |cg|
                 cg.compile_stmt_with_demand(stmt, statement_demand, binding_result))?;
-            if let Some(reg) = statement_result {
-                result = Some(reg);
+            if is_tail {
+                result = statement_result;
+            } else if let Some(reg) = statement_result {
+                self.ctx.free_temp(reg);
             }
             if self.ctx.registers.scope_declaration_count() > declaration_start {
                 // First resolve any open constructor against this exact binding.
@@ -21492,15 +21517,15 @@ impl VbcCodegen {
         // Re-reading a tail name later can see a shadow or a sibling local.
         if block.span.start < block.span.end {
             let semantic_result = self.declared_block_result(
-                block, result, block_start, self.ctx.instructions.len(),
+                tail, result, block_start, self.ctx.instructions.len(),
             );
             if semantic_result.is_none()
-                && let Some(storage) = block.expr.as_ref().and_then(|expr| self.expr_refined_storage(expr))
+                && let Some(storage) = tail.value.and_then(|expr| self.expr_refined_storage(expr))
             {
                 self.ctx.refined_storage_results.insert(block.span, storage);
             }
             self.ctx.declared_result_types.insert(block.span, semantic_result);
-            let result_type = block.expr.as_ref().and_then(|expr| {
+            let result_type = tail.value.and_then(|expr| {
                 self.extract_expr_type_name(expr)
                     .or_else(|| self.infer_expr_type_name(expr))
             });
@@ -21545,7 +21570,7 @@ impl VbcCodegen {
         // its defers and destructors, including when a child reports failure.
         if let Some(scope) = nursery_join {
             self.ctx.emit(Instruction::NurseryAwaitAll { nursery: scope.handle, success: scope.success });
-            if let (Some(reg), Some(expr)) = (result, &block.expr)
+            if let (Some(reg), Some(expr)) = (result, tail.value)
                 && demand.is_used()
                 && (self.observation_owns_temporary(expr, reg) || self.ctx.registers.scope_declarations_after(0)
                     .any(|(_, binding)| binding.reg == reg && binding.scope_level == self.ctx.registers.scope_level()
@@ -21558,7 +21583,7 @@ impl VbcCodegen {
                 self.ctx.define_label(&keep);
             }
         }
-        let transferred = result.filter(|_| demand.is_used() && block.expr.is_some());
+        let transferred = result.filter(|_| demand.is_used() && tail.value.is_some());
         self.finish_value_scope(transferred, local_unwind, |cg, name| {
             if let Some(outer) = &outer_type_names {
                 if let Some(ty) = outer.get(name) {

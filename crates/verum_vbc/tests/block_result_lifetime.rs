@@ -62,6 +62,44 @@ fn probe() -> Int {
 }
 
 #[test]
+fn active_statement_transfers_its_local_owner() {
+    assert_eq!(
+        run(r#"
+fn make(counter: &mut Count) -> Watch {
+    let value = Watch { counter, digit: 1 };
+    @cfg(all()) value
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    { let value = make(&mut counter); if counter.value != 0 { return 99; } }
+    counter.value
+}
+"#),
+        1
+    );
+}
+
+#[test]
+fn filtered_statement_does_not_hide_the_active_owner_transfer() {
+    assert_eq!(
+        run(r#"
+fn make(counter: &mut Count, flag: Bool) -> Watch {
+    if flag { let value = Watch { counter, digit: 1 }; value }
+    else { let value = Watch { counter, digit: 2 }; value }
+    @cfg(feature = "disabled_tail") return Watch { counter, digit: 9 };
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    { let value = make(&mut counter, true); if counter.value != 0 { return 99; } }
+    { let value = make(&mut counter, false); if counter.value != 1 { return 98; } }
+    counter.value
+}
+"#),
+        12
+    );
+}
+
+#[test]
 fn nested_block_tails_remain_live_until_the_receiving_scope_ends() {
     assert_eq!(
         run(r#"
@@ -204,6 +242,32 @@ fn probe() -> Int {{
 "#
         );
         assert_eq!(run(&source), 1, "used {expression}");
+    }
+}
+
+#[test]
+fn discarded_break_evaluates_unit_operand_before_retiring_locals() {
+    for (operand, iterations) in [
+        ("while i < 2 { i += 1; }", 2),
+        ("while i is 0 { i += 1; }", 1),
+        ("for n in 0..2 { i += 1; }", 2),
+        ("(i += 1)", 1),
+    ] {
+        let source = format!(
+            r#"
+fn probe() -> Int {{
+    let mut counter = Count {{ value: 0 }};
+    let mut i = 0;
+    loop {{
+        if i != 0 {{ return -1; }}
+        let value = Watch {{ counter: &mut counter, digit: 7 }};
+        break {operand};
+    }};
+    i * 100 + counter.value
+}}
+"#
+        );
+        assert_eq!(run(&source), iterations * 100 + 7, "{operand}");
     }
 }
 

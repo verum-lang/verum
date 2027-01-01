@@ -419,3 +419,124 @@ fn repeated_array_for(n: Int) -> Float {
         "expected O(1) retired live objects after 200 iterations, got {live_200}"
     );
 }
+
+#[test]
+fn unit_loop_exits_materialize_only_live_results() {
+    let module = Arc::new(compile_source(
+        r#"
+fn count(n: Int) -> Int {
+    let mut out = 0;
+    while out < n {
+        out = out + 1;
+    }
+    for i in 0..n {
+        out = out + i;
+    }
+    out
+}
+type Countdown is More(Int) | Done(Int);
+fn tick(n: Int) -> Countdown {
+    if n > 0 { Countdown.More(n - 1) } else { Countdown.Done(n) }
+}
+fn count_while_let(n: Int) -> Int {
+    let mut remaining = n;
+    let mut hits = 0;
+    while let Countdown.More(next) = tick(remaining) {
+        remaining = next;
+        hits = hits + 1;
+    }
+    hits
+}
+fn live_while_let(n: Int) -> Unit {
+    let mut remaining = n;
+    let value = while let Countdown.More(next) = tick(remaining) {
+        remaining = next;
+    };
+    value
+}
+fn live_while(n: Int) -> Unit {
+    let value = while n > 0 { break; };
+    value
+}
+fn live_for(n: Int) -> Unit {
+    let value = for i in 0..n { break; };
+    value
+}
+fn live_break(n: Int) -> Int {
+    loop { break n + 1; }
+}
+"#,
+        "loop_results",
+    ));
+    let mut vm = Interpreter::new(module.clone());
+    for (name, expected_units) in [
+        ("count", 0),
+        ("count_while_let", 0),
+        ("live_while_let", 1),
+        ("live_while", 1),
+        ("live_for", 1),
+    ] {
+        let id = find_fn(&module, "loop_results", name);
+        let code = decode_fn_body(&module, id);
+        assert_eq!(
+            code.iter()
+                .filter(|op| matches!(op, Instruction::LoadUnit { .. }))
+                .count(),
+            expected_units,
+            "{name}: {code:?}"
+        );
+        for n in [0, 4] {
+            let value = vm
+                .execute_function_with_args(id, &[verum_vbc::Value::from_i64(n)])
+                .unwrap();
+            match name {
+                "count" => assert_eq!(value.as_i64(), n * (n + 1) / 2),
+                "count_while_let" => assert_eq!(value.as_i64(), n),
+                _ => assert!(value.is_unit()),
+            }
+        }
+    }
+    let id = find_fn(&module, "loop_results", "live_break");
+    let value = vm
+        .execute_function_with_args(id, &[verum_vbc::Value::from_i64(10)])
+        .unwrap();
+    assert_eq!(value.as_i64(), 11);
+}
+
+#[test]
+fn only_the_last_enabled_statement_can_supply_a_block_result() {
+    let module = Arc::new(compile_source(
+        r#"
+fn stale(flag: Bool) -> Unit {
+    if flag { 41 } else { 42 }
+    while false {}
+    0;
+}
+fn filtered(flag: Bool) -> Int {
+    if flag { 41 } else { 42 }
+    @cfg(feature = "disabled_tail") let ignored = 0;
+}
+fn filtered_loop(flag: Bool) -> Unit {
+    if flag { 41 } else { 42 }
+    while false {}
+    @cfg(feature = "disabled_tail") let ignored = 0;
+}
+"#,
+        "enabled_tail",
+    ));
+    let mut vm = Interpreter::new(module.clone());
+    for name in ["stale", "filtered", "filtered_loop"] {
+        let id = find_fn(&module, "enabled_tail", name);
+        let code = decode_fn_body(&module, id);
+        for flag in [true, false] {
+            let value = vm
+                .execute_function_with_args(id, &[verum_vbc::Value::from_bool(flag)])
+                .unwrap();
+            if name == "filtered" {
+                assert_eq!(value.as_i64(), if flag { 41 } else { 42 });
+            } else {
+                assert!(value.is_unit(), "{name}: {value:?}, {code:?}");
+            }
+        }
+    }
+}

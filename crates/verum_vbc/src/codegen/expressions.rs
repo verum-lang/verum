@@ -1868,14 +1868,20 @@ impl VbcCodegen {
                 condition,
                 body,
                 ..
-            } => self.compile_while(label.as_ref().map(|l| l.as_str()), condition, body),
+            } => {
+                self.compile_while(label.as_ref().map(|l| l.as_str()), condition, body)?;
+                Ok(self.unit_result(demand))
+            }
             ExprKind::For {
                 label,
                 pattern,
                 iter,
                 body,
                 ..
-            } => self.compile_for(label.as_ref().map(|l| l.as_str()), pattern, iter, body),
+            } => {
+                self.compile_for(label.as_ref().map(|l| l.as_str()), pattern, iter, body)?;
+                Ok(self.unit_result(demand))
+            }
 
             // === Block ===
             ExprKind::Block(block) => self.with_forwarded_result(expr.span, block.span, |cg|
@@ -4893,6 +4899,12 @@ impl VbcCodegen {
         if let Some(reg) = stored {
             self.ctx.free_temp(reg);
         }
+        self.unit_result(demand)
+    }
+
+    /// Stores and unit-valued loops must perform all their work even when
+    /// the caller discards the result. Only a live Unit needs a destination.
+    fn unit_result(&mut self, demand: ResultDemand) -> Option<Reg> {
         demand.is_used().then(|| {
             let dst = self.ctx.alloc_temp();
             self.ctx.emit(Instruction::LoadUnit { dst });
@@ -20481,12 +20493,12 @@ impl VbcCodegen {
                 let demand = if loop_ctx.break_value_reg.is_some() { ResultDemand::Used } else { ResultDemand::Discarded };
                 self.compile_expr_with_demand(expr, demand)?
             };
-            let val_reg = reg.or_internal("break value has no value")?;
             if loop_ctx.result_expression.is_some() {
                 declared = self.declared_expression_result(expr, reg, start, self.ctx.instructions.len());
             }
 
             if let Some(break_reg) = loop_ctx.break_value_reg {
+                let val_reg = reg.or_internal("break value has no value")?;
                 returned = Some(val_reg);
                 if self.observation_owns_temporary(expr, val_reg) {
                     temporary = self.declared_expression_result(expr, reg, start, self.ctx.instructions.len())
@@ -20497,7 +20509,9 @@ impl VbcCodegen {
                     src: val_reg,
                 });
             }
-            self.ctx.free_temp(val_reg);
+            if let Some(reg) = reg {
+                self.ctx.free_temp(reg);
+            }
         }
         if let Some((span, _)) = loop_ctx.result_expression {
             let joined = self.ctx.declared_result_types.entry(span).or_default();
@@ -20548,7 +20562,7 @@ impl VbcCodegen {
         demand: ResultDemand,
         span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
-        let result = self.ctx.alloc_temp();
+        let result = demand.is_used().then(|| self.ctx.alloc_temp());
         // A break can target an outer labeled loop. Keep that loop's exact
         // destination while the body and each nested loop compile their operands.
         let boundary = (demand.is_used() && span.start < span.end).then(|| {
@@ -20557,7 +20571,7 @@ impl VbcCodegen {
         });
         let loop_ctx = self.ctx.enter_loop_with_result(
             label.map(|s| s.to_string()),
-            demand.is_used().then_some(result),
+            result,
             boundary,
         );
 
@@ -20577,7 +20591,7 @@ impl VbcCodegen {
         self.ctx.define_label(&loop_ctx.break_label);
         self.ctx.exit_loop();
 
-        Ok(Some(result))
+        Ok(result)
     }
 
     /// Pre-wrap mutable variables captured by closures inside a loop body.
@@ -20695,7 +20709,7 @@ impl VbcCodegen {
         label: Option<&str>,
         condition: &Expr,
         body: &Block,
-    ) -> CodegenResult<Option<Reg>> {
+    ) -> CodegenResult<()> {
         // Check if this is a 'while let' pattern (parsed as Is expression)
         if let ExprKind::Is {
             expr: scrutinee_expr,
@@ -20742,10 +20756,7 @@ impl VbcCodegen {
         self.ctx.define_label(&loop_ctx.break_label);
         self.ctx.exit_loop();
 
-        // While always returns unit
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadUnit { dst: result });
-        Ok(Some(result))
+        Ok(())
     }
 
     /// Compiles a 'while let' expression (pattern binding loop).
@@ -20755,7 +20766,7 @@ impl VbcCodegen {
         scrutinee_expr: &Expr,
         pattern: &verum_ast::Pattern,
         body: &Block,
-    ) -> CodegenResult<Option<Reg>> {
+    ) -> CodegenResult<()> {
         let loop_ctx = self.ctx.enter_loop(label.map(|s| s.to_string()), None);
 
         // Loop start
@@ -20796,10 +20807,7 @@ impl VbcCodegen {
         self.ctx.define_label(&loop_ctx.break_label);
         self.ctx.exit_loop();
 
-        // While always returns unit
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadUnit { dst: result });
-        Ok(Some(result))
+        Ok(())
     }
 
     /// Check if the iterator expression is a custom type (not a built-in collection).
@@ -21258,13 +21266,10 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         iter: &Expr,
         body: &Block,
-    ) -> CodegenResult<Option<Reg>> {
+    ) -> CodegenResult<()> {
         let iteration = self.begin_iteration(label, pattern, iter)?;
         self.compile_block_with_demand(body, ResultDemand::Discarded)?;
-        self.finish_iteration(iteration)?;
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadUnit { dst: result });
-        Ok(Some(result))
+        self.finish_iteration(iteration)
     }
 
     fn begin_int_range_iteration(

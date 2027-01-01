@@ -194,18 +194,17 @@ fn discarded_stores_emit_no_unit_inside_the_loop() {
         }",
         |result, code| {
             assert_eq!(result.try_as_i64(), Some(13));
-            let back = code
-                .iter()
-                .position(|op| matches!(op, Instruction::Jmp { offset } if *offset < 0))
-                .unwrap();
             assert!(
-                !code[..back]
+                code.iter()
+                    .any(|op| matches!(op, Instruction::Jmp { offset } if *offset < 0))
+            );
+            assert!(
+                !code
                     .iter()
                     .any(|op| matches!(op, Instruction::LoadUnit { .. })),
                 "{code:?}"
             );
-            // The baseline includes the loop's own Unit after the back edge.
-            assert!(code.len() <= 18, "{code:?}");
+            assert!(code.len() <= 17, "{code:?}");
         },
     );
 }

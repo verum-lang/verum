@@ -63,14 +63,14 @@ impl VbcCodegen {
     }
 
     pub(super) fn declared_block_result(
-        &self, block: &verum_ast::Block, reg: Maybe<Reg>, start: usize, end: usize,
+        &self, tail: super::BlockTail<'_>, reg: Maybe<Reg>, start: usize, end: usize,
     ) -> Maybe<TypeRef> {
-        if let Some(expr) = &block.expr {
+        if let Some(expr) = tail.value {
             return self.declared_expression_result(expr, reg, start, end);
         }
         // A semicolon discards a value but cannot make a diverging edge return.
         let never = TypeRef::Concrete(crate::types::TypeId::NEVER);
-        if let Some(verum_ast::Stmt { kind: verum_ast::StmtKind::Expr { expr, .. }, .. }) = block.stmts.last()
+        if let Some(expr) = tail.discarded
             && self.declared_expression_result(expr, reg, start, end) == Some(never.clone()) {
             return Some(never);
         }
