@@ -285,6 +285,109 @@ fn split_locals_use_typed_cleanup_before_return_and_preserve_copied_text() {
 }
 
 #[test]
+fn split_and_trim_owners_retire_on_nested_unwind_and_normal_return() {
+    use verum_vbc::{TypeId, TypeRef, Value};
+
+    // Both owners are still required after the nested call succeeds.
+    // A throw must consume them in the middle frame, before recovery.
+    let module = Arc::new(compile_and_roundtrip(
+        r#"
+        fn decide(score: Int, fail: Bool) -> Int {
+            if fail { throw score; }
+            7
+        }
+        fn parse_row(line: &Text, column: Int, fail: Bool) -> Int {
+            let fields = line.split("猫");
+            let word: Text = fields[column].trim();
+            let score: Int = fields.len() * 100 + word.len();
+            let extra: Int = decide(score, fail);
+            fields.len() * 100 + word.len() + extra
+        }
+        fn read_row(line: &Text, column: Int, fail: Bool) -> Int {
+            try { parse_row(line, column, fail) } recover |code| { 0 - code }
+        }
+    "#,
+    ));
+    let read = find_fn(&module, "read_row");
+    let parse = find_fn(&module, "parse_row");
+    let decide = find_fn(&module, "decide");
+    let body = |id| {
+        let f = module.get_function(id).unwrap();
+        let at = f.bytecode_offset as usize;
+        decode_instructions(&module.bytecode[at..at + f.bytecode_length as usize]).unwrap()
+    };
+    assert!(body(read).iter().any(|op| matches!(op,
+        Instruction::Call { func_id, .. } if *func_id == parse.0)));
+    let ops = body(parse);
+    let call = ops
+        .iter()
+        .position(|op| {
+            matches!(op,
+        Instruction::Call { func_id, .. } if *func_id == decide.0)
+        })
+        .unwrap();
+    for op in [TextSubOpcode::Split, TextSubOpcode::Trim] {
+        assert!(ops[..call].iter().any(|i| matches!(i,
+            Instruction::TextExtended { sub_op, .. } if *sub_op == op as u8)));
+    }
+    let exits = &ops[call + 1..];
+    assert!(
+        exits
+            .iter()
+            .any(|op| matches!(op, Instruction::RethrowException))
+    );
+    for ty in [
+        TypeRef::Concrete(TypeId::TEXT),
+        TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+        },
+    ] {
+        assert!(
+            exits.iter().any(|op| matches!(op,
+            Instruction::DropTyped { type_ref, .. } if *type_ref == ty)),
+            "{ty:?}: {ops:?}"
+        );
+    }
+
+    let mut vm = Interpreter::try_new_validated(module).unwrap();
+    let source = "猫 a 猫猫  independent field  猫x\0y猫";
+    let line = vm.alloc_string(source).unwrap();
+    let live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    // Empty, inline, adjacent, heap, NUL-bearing and trailing fields.
+    for (column, len) in [0, 1, 0, 17, 3, 0].into_iter().enumerate() {
+        let score = 600 + len;
+        for fail in [true, false] {
+            let args = [line, Value::from_i64(column as i64), Value::from_bool(fail)];
+            for turn in 0..8 {
+                let before = vm.state.heap.stats().clone();
+                let actual = vm.execute_function_with_args(read, &args).unwrap();
+                assert_eq!(
+                    actual.try_as_i64(),
+                    Some(if fail { -score } else { score + 7 })
+                );
+                assert_eq!(vm.state.call_stack.depth(), 0);
+                assert!(vm.state.exception_handlers.is_empty());
+                assert!(vm.state.current_exception.is_none());
+                assert_eq!(vm.read_text(line).as_deref(), Some(source));
+                let after = vm.state.heap.stats();
+                assert!(after.total_allocs > before.total_allocs);
+                assert_eq!(
+                    after.total_allocs - before.total_allocs,
+                    after.total_frees - before.total_frees,
+                    "column={column} fail={fail} turn={turn}"
+                );
+                assert_eq!(
+                    (vm.state.heap.object_count(), vm.state.heap.allocated()),
+                    live,
+                    "column={column} fail={fail} turn={turn}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn vbc_below_2_164_rejects_split_and_fxhash_sub_opcodes() {
     let source = r#"
 @intrinsic("text_split_checked")
