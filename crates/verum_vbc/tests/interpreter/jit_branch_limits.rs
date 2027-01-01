@@ -542,6 +542,187 @@ fn metered_reentry_keeps_calls_separate_and_retires_only_completed_steps() {
 }
 
 #[test]
+fn runtime_child_is_never_linkable_even_after_standalone_compilation() {
+    use crate::{
+        format::LIST_FILL_VERSION,
+        instruction::MemSubOpcode,
+        jit::{JitCache, host_supports_native_jit},
+        types::{CbgrTier, Mutability},
+    };
+    use std::sync::Arc;
+
+    let mut m = VbcModule::new("runtime_child".into());
+    m.header.version_minor = LIST_FILL_VERSION;
+    let mut f = FunctionDescriptor::new(m.intern_string("fill"));
+    f.id = LEAF;
+    f.register_count = 4;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    f.params.push(ParamDescriptor {
+        type_ref: TypeRef::Reference {
+            inner: Box::new(TypeRef::Instantiated {
+                base: TypeId::LIST,
+                args: [TypeRef::Concrete(TypeId::INT)].into(),
+            }),
+            mutability: Mutability::Mutable,
+            tier: CbgrTier::Tier0,
+        },
+        is_mut: true,
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        f.params.push(ParamDescriptor {
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    let body = [
+        I::MemExtended {
+            sub_op: MemSubOpcode::ListFill.to_byte(),
+            operands: [0, 1, 2].into(),
+        },
+        I::Len {
+            dst: Reg(3),
+            arr: Reg(0),
+            type_hint: 1,
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let verified = crate::jit::verify::verify_scalar_region(&m, LEAF, &m.typed_facts).unwrap();
+    assert!(verified.has_runtime_ops);
+    assert!(verified.view_params[0].writable);
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = Arc::new(m);
+    for warm in [false, true] {
+        let mut cache = JitCache::new(&m, 1);
+        cache.select_metering(false);
+        if warm {
+            assert!(cache.get_or_compile(&m, LEAF).unwrap().has_runtime_ops());
+        }
+        for depth in [1, 2] {
+            assert!(matches!(
+                cache.compile_callee(&m, LEAF, depth),
+                CalleeResolution::Unavailable
+            ));
+            let entry = cache.get_or_compile(&m, LEAF).unwrap();
+            assert!(entry.has_runtime_ops());
+            assert!(!entry.can_link_read_only());
+        }
+    }
+}
+
+#[test]
+fn precompiled_child_must_pass_both_whole_frame_and_osr_link_checks() {
+    use crate::{
+        instruction::{CompareOp, UnaryIntOp},
+        jit::{JitCache, JitSlot, host_supports_native_jit},
+    };
+    use std::sync::Arc;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // NewList keeps the whole frame in Tier 0. Every native backedge
+    // requires the same child as FORWARD, so no call-free OSR is possible.
+    let mut m = nested_image();
+    let mut f = FunctionDescriptor::new(m.intern_string("osr_parent"));
+    f.id = FunctionId(3);
+    f.params = m.get_function(LEAF).unwrap().params.clone();
+    f.register_count = 5;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    let body = [
+        I::NewList {
+            dst: Reg(4),
+            capacity_hint: 0,
+        },
+        I::LoadSmallI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: Reg(2),
+            b: Reg(0),
+            offset: 4,
+        },
+        I::Call {
+            dst: Reg(3),
+            func_id: LEAF.0,
+            args: RegRange::new(Reg(0), 2),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(2),
+            src: Reg(2),
+        },
+        I::Jmp { offset: -3 },
+        I::Ret { value: Reg(2) },
+    ];
+    f.bytecode_offset = m.bytecode.len() as u32;
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let osr = m.add_function(f);
+    m.header.function_table_count = 4;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let m = Arc::new(m);
+    let header = pcs(&m, osr)[2];
+    let mut cache = JitCache::new(&m, 4);
+    for (metered, runtime) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, false),
+        (false, false),
+    ] {
+        cache.select_metering(metered);
+        assert!(cache.loop_groups.is_empty());
+        assert!(
+            cache
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, JitSlot::Unseen))
+        );
+        let child = cache.get_or_compile(&m, LEAF).unwrap();
+        assert!(child.has_backedge());
+        assert!(!child.has_runtime_ops());
+        assert!(!child.has_deopt_ops());
+        assert!(child.view_params().is_empty());
+        if runtime {
+            // Isolate the runtime bit: a real ListFill also has writable
+            // views and deopt ops. No modified descriptor is ever entered.
+            let JitSlot::Compiled(child) = &mut cache.slots[LEAF.0 as usize] else {
+                panic!("missing cached leaf");
+            };
+            child.has_runtime_ops = true;
+            assert!(matches!(
+                cache.compile_callee(&m, LEAF, 1),
+                CalleeResolution::Unavailable
+            ));
+        }
+        let admitted = !metered && !runtime;
+        for _ in 0..2 {
+            let frames = cache
+                .get_or_compile(&m, FORWARD)
+                .map(|entry| entry.nested_frames);
+            assert_eq!(frames, admitted.then_some(1));
+            let frames = cache
+                .get_or_compile(&m, DRIVER)
+                .map(|entry| entry.nested_frames);
+            assert_eq!(frames, admitted.then_some(2));
+            assert!(cache.get_or_compile(&m, osr).is_none());
+            let frames = cache
+                .get_or_compile_osr_loop(&m, osr, header)
+                .map(|entry| entry.nested_frames);
+            assert_eq!(frames, admitted.then_some(1));
+        }
+    }
+}
+
+#[test]
 fn external_callee_frame_must_fit_its_descriptor_and_abi() {
     let nc = nomination();
     let m = image(1, nc.callee_reg_count);
