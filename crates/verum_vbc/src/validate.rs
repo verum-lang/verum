@@ -912,10 +912,17 @@ impl<'a> Validator<'a> {
         // Never reserve memory from an unvalidated function length.
         let mut instr_starts = List::new();
         let mut pending_jumps = List::new();
+        let mut handler_edges = verum_common::Set::new();
+        let mut dispositions = verum_common::Set::new();
+        let mut cleanup_prefixes = verum_common::List::new();
+        let mut handler_targets = verum_common::Set::new();
         for func_desc in &self.module.functions {
             let before = self.errors.len();
             instr_starts.clear();
             pending_jumps.clear();
+            handler_edges.clear();
+            dispositions.clear();
+            cleanup_prefixes.clear();
             self.validate_function_bytecode(
                 func_desc,
                 function_count,
@@ -923,6 +930,10 @@ impl<'a> Validator<'a> {
                 string_count,
                 &mut instr_starts,
                 &mut pending_jumps,
+                &mut handler_edges,
+                &mut dispositions,
+                &mut cleanup_prefixes,
+                &mut handler_targets,
             );
             // The wire body is always checked first. Compiler modules may
             // also have a structured projection used by both backends.
@@ -952,6 +963,10 @@ impl<'a> Validator<'a> {
         string_count: u32,
         instr_starts: &mut List<u32>,
         pending_jumps: &mut List<(u32, u32)>,
+        handler_edges: &mut verum_common::Set<(u32, u32)>,
+        dispositions: &mut verum_common::Set<u32>,
+        cleanup_prefixes: &mut verum_common::List<(u32, u32)>,
+        handler_targets: &mut verum_common::Set<u32>,
     ) {
         let func_start = func.bytecode_offset as usize;
 
@@ -967,9 +982,6 @@ impl<'a> Validator<'a> {
         }
 
         let max_reg = func.register_count;
-        let mut handler_edges = verum_common::Set::new();
-        let mut dispositions = verum_common::Set::new();
-        let mut cleanup_prefixes = verum_common::List::new();
         enum CleanupPrefix {
             Locals(u32),
             Nursery { start: u32, handle: crate::instruction::Reg, success: crate::instruction::Reg, exited: bool },
@@ -1139,10 +1151,10 @@ impl<'a> Validator<'a> {
         }
 
         if !dispositions.is_empty() {
-            let destinations: verum_common::Set<_> =
-                handler_edges.iter().map(|(_, target)| *target).collect();
-            for &site in &dispositions {
-                if !destinations.contains(&site) {
+            handler_targets.clear();
+            handler_targets.extend(handler_edges.iter().map(|(_, target)| *target));
+            for &site in dispositions.iter() {
+                if !handler_targets.contains(&site) {
                     self.errors.push(VbcError::InvalidInstructionEncoding {
                         offset: site as usize,
                         reason: "exception disposition requires a handler entry".into(),

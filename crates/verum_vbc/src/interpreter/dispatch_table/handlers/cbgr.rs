@@ -1444,6 +1444,18 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
                 retire_typed_slot(state, src);
                 return Ok(DispatchResult::Continue);
             }
+            Action::RetireArray { length } if state.config.typed_copy_limits.max_work != 0 => {
+                state.set_pc(next);
+                let value = state.get_reg(src);
+                retire_typed_slot(state, src);
+                if value.is_regular_ptr() {
+                    state
+                        .transient
+                        .local_lists
+                        .dropped(state.call_stack.depth(), src, value, length);
+                }
+                return Ok(DispatchResult::Continue);
+            }
             Action::Text => {
                 state.set_pc(next);
                 return drop_typed_text(state, src);
@@ -1513,6 +1525,23 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
             ),
         }
     })?;
+    if matches!(plan, crate::drop_plan::DropPlan::Ignore) {
+        if let Some(site) = site {
+            let action = match &ty {
+                crate::types::TypeRef::Array { length, .. } => {
+                    Action::RetireArray { length: *length }
+                }
+                _ => Action::Retire { reference: false },
+            };
+            site.link(state, src, action);
+        }
+        let prepared = Prepared {
+            ty,
+            plan,
+            flat: None,
+        };
+        return apply_typed_drop(state, src, &prepared);
+    }
     if matches!(plan, crate::drop_plan::DropPlan::Text) {
         if let Some(site) = site {
             site.link(state, src, Action::Text);

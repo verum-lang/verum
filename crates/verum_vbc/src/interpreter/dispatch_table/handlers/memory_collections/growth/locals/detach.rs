@@ -1259,24 +1259,115 @@ impl Locals {
         })
     }
 
-    /// Remove any matching non-loan detach reservation for a canonical `List`
-    /// retired directly by `take_owned_elements` without invoking Glue.
+    /// Read-only check returning an exclusively releasable push-grown backing
+    /// buffer tracked in `local_lists.detach` or `local_lists.append.entry`
+    /// (with zero state mutations before element validation completes).
+    pub(in crate::interpreter) fn peek_fast_drop_detach_buffer(
+        state: &InterpreterState,
+        src: Reg,
+        value: Value,
+        storage_data: *mut u8,
+        storage_capacity: usize,
+        list_len: usize,
+    ) -> Maybe<Object> {
+        if state.current_exception.is_some() || !value.is_regular_ptr() {
+            return None;
+        }
+        let frame = state.call_stack.current()?;
+        let depth = state.call_stack.depth();
+        let owner_addr = value.as_ptr::<u8>().addr();
+        let check_grant = |g: &Grant| -> Maybe<Object> {
+            if g.phase != Phase::Caller
+                || g.pending != Pending::None
+                || g.publication.is_some()
+                || g.loan.is_some()
+                || g.depth != depth
+                || g.caller != frame.function
+                || g.base != frame.reg_base
+                || g.owner.address != owner_addr
+                || g.capacity != storage_capacity
+                || g.buffer.address.checked_add(OBJECT_HEADER_SIZE)? != storage_data.addr()
+                || !g.slots.contains(src)
+                || g.slots.witnessed_unary.is_some()
+                || !eligible(state, g.caller)
+            {
+                return None;
+            }
+            if depth == 1 {
+                if frame.reg_base != 0
+                    || state.transient.local_lists.text_origin() != Some(g.caller)
+                    || (0..frame.reg_count).any(|i| {
+                        g.slots.contains(Reg(i))
+                            && state.call_stack.current_receiver_may_be_borrowed(Reg(i))
+                            && !(g.slots.constructor == Some(Reg(i))
+                                && i < 64
+                                && state.transient.local_lists.receivers.by_value & (1 << i) != 0)
+                    })
+                {
+                    return None;
+                }
+            }
+            g.header(state, value, list_len)?;
+            let buf = g.intact(state)?;
+            let owner_hdr = state.heap.get_live_header(owner_addr)?;
+            // SAFETY: exact live membership checked above under the same heap borrow.
+            let owner = unsafe { owner_hdr.as_ref() };
+            if buf.type_id() != crate::types::TypeId::UNIT
+                || !buf.header().has_unit_slots()
+                || !buf.header().is_plain_storage()
+                || buf.refcount() != 1
+                || owner.refcount != 1
+                || !owner.is_plain_storage()
+                || state.source_heap_slots.contains_key(&buf.as_ptr().addr())
+            {
+                return None;
+            }
+            Some(buf)
+        };
+        let detach = &state.transient.local_lists.detach;
+        if let Some(g) = detach.grant.as_ref()
+            && let Some(buf) = check_grant(g)
+        {
+            return Some(buf);
+        }
+        for g in &detach.entries {
+            if g.owner.address == owner_addr
+                && let Some(buf) = check_grant(g)
+            {
+                return Some(buf);
+            }
+        }
+        if depth == 1
+            && detach.grant.is_none()
+            && let Some(last) = Self::peek_last_buffer(state, src, value)
+            && let Some(g) = last.transfer(state, value)
+            && let Some(buf) = check_grant(&g)
+        {
+            return Some(buf);
+        }
+        None
+    }
+
+    /// Remove any matching non-loan detach or append-entry reservation for a
+    /// canonical `List` retired directly without invoking Glue.
     #[inline]
     pub(in crate::interpreter) fn retire_fast_dropped_list(
         state: &mut InterpreterState,
         owner_addr: usize,
     ) {
-        let detach = &mut state.transient.local_lists.detach;
-        if detach
+        let locals = &mut state.transient.local_lists;
+        if locals
+            .detach
             .grant
             .as_ref()
             .is_some_and(|g| g.owner.address == owner_addr)
         {
-            detach.grant = None;
+            locals.detach.grant = None;
         }
-        if !detach.entries.is_empty() {
-            detach.entries.retain(|g| g.owner.address != owner_addr);
+        if !locals.detach.entries.is_empty() {
+            locals.detach.entries.retain(|g| g.owner.address != owner_addr);
         }
+        locals.clear_append_entry_for_owner(owner_addr);
     }
 
     pub(in crate::interpreter) fn checked_list_cleanup(

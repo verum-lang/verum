@@ -777,6 +777,7 @@ impl PendingBuffer {
 /// detach/reader loan, or lacks an exclusively releasable backing.
 fn canonical_list_fast_drop_private_buffer(
     state: &InterpreterState,
+    src: Option<crate::instruction::Reg>,
     plan: &crate::drop_plan::DropPlan,
     value: Value,
     list: &OwnedElements<'_, '_>,
@@ -835,6 +836,18 @@ fn canonical_list_fast_drop_private_buffer(
     if let Some(buf) = private_list_buffer(state, &list.storage) {
         return Some(Some(buf));
     }
+    if let Some(src_reg) = src
+        && let Some(buf) = super::memory_collections::Locals::peek_fast_drop_detach_buffer(
+            state,
+            src_reg,
+            value,
+            list.storage.data,
+            list.storage.capacity,
+            list.len,
+        )
+    {
+        return Some(Some(buf));
+    }
     if state
         .cbgr_bridge_extents
         .contains_key(&(list.storage.data as usize))
@@ -855,7 +868,7 @@ pub(super) fn canonical_list_fast_drop_eligible(
     list: &OwnedElements<'_, '_>,
     budget: usize,
 ) -> bool {
-    canonical_list_fast_drop_private_buffer(state, plan, value, list, budget).is_some()
+    canonical_list_fast_drop_private_buffer(state, None, plan, value, list, budget).is_some()
 }
 
 /// Single-pass failure-atomic root destruction for a verified pure canonical
@@ -890,13 +903,21 @@ pub(super) fn try_fast_drop_canonical_list_root(
         let Ok(Some(list)) = OwnedElements::resolve(state, value, plan) else {
             return Ok(None);
         };
-        let Some(private_buf) =
-            canonical_list_fast_drop_private_buffer(state, plan, value, &list, budget_after_root)
-        else {
+        let Some(private_buf) = canonical_list_fast_drop_private_buffer(
+            state,
+            Some(src),
+            plan,
+            value,
+            &list,
+            budget_after_root,
+        ) else {
             return Ok(None);
         };
         let mut staged = smallvec::SmallVec::<[super::text_storage::TextStorage; 8]>::new();
         if matches!(cleanup, crate::drop_plan::CanonicalListCleanup::Text) {
+            if list.len > 8 {
+                let _ = staged.try_reserve(list.len.min(1024));
+            }
             let mut seen_large: Option<heap::AddrSet> = None;
             for word in list.values().rev() {
                 if word.is_unit() || word.is_small_string() {

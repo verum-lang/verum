@@ -24,6 +24,7 @@ use crate::{
 };
 pub(in crate::interpreter) use locals::Locals;
 
+#[derive(Clone, Copy)]
 struct Allocation {
     address: usize,
     generation: u32,

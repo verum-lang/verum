@@ -265,6 +265,58 @@ impl Locals {
         Some(())
     }
 
+    /// Read-only verification mirroring [`Self::take_last_buffer`] without
+    /// mutating `append.entry`, used by failure-atomic canonical `List` fast
+    /// drop before committing deallocation.
+    pub(in super::super) fn peek_last_buffer(
+        state: &InterpreterState,
+        src: Reg,
+        owner: Value,
+    ) -> Maybe<LastBuffer> {
+        if !state.transient.local_lists.observing_buffer() {
+            return None;
+        }
+        let e = state.transient.local_lists.append.entry.as_ref()?;
+        let reader = e.reader.as_ref()?;
+        if e.ticket.binding != src
+            || reader.drop_pc != state.pc()
+            || e.awaiting
+            || e.suspended
+            || e.ticket.pending.is_some()
+            || state.current_exception.is_some()
+            || state.transient.local_lists.text_origin() != Some(e.caller)
+            || !e.same_local(state, reader.root, owner)
+            || !private_slots(state, e.protected, e.receivers & !(1u64 << src.0))
+            || state.heap.projection_export_stamp()? != reader.exports
+        {
+            return None;
+        }
+        let b = &e.ticket;
+        Some(LastBuffer {
+            caller: e.caller,
+            output: src,
+            generation: b.binding_slot,
+            slots: reader.slots,
+            owner: b.owner,
+            buffer: b.buffer,
+            capacity: b.capacity,
+            count: b.count,
+            exports: Some(reader.exports),
+        })
+    }
+
+    #[inline]
+    pub(in super::super) fn clear_append_entry_for_owner(&mut self, owner_addr: usize) {
+        if self
+            .append
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.ticket.owner.address == owner_addr)
+        {
+            self.append.entry = None;
+        }
+    }
+
     pub(in super::super) fn take_last_buffer(
         state: &mut InterpreterState,
         src: Reg,
@@ -290,7 +342,7 @@ impl Locals {
         {
             return None;
         }
-        let b = e.ticket;
+        let b = &e.ticket;
         Some(LastBuffer {
             caller: e.caller,
             output: src,

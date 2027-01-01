@@ -177,4 +177,38 @@ impl BoundCache {
         }
         self.prefixes[key.slot()] = Some((key, plan));
     }
+
+    /// Monomorphic site-level lookup for generic `BindMethodReceiver { Generic(pid) } + CallM`
+    /// where the caller's live frame witness maps `pid` to a concrete `TypeId`.
+    #[inline]
+    pub(in crate::interpreter) fn generic_prefix(
+        &self,
+        module: &Arc<VbcModule>,
+        key: Site,
+        resolve_concrete: impl FnOnce(crate::types::TypeParamId) -> Maybe<crate::types::TypeId>,
+    ) -> Maybe<Plan> {
+        if self.owner.as_ptr() != Arc::as_ptr(module) {
+            return None;
+        }
+        let (site, pid, cid, plan) = self.generic_prefixes.get(key.slot())?.as_ref()?;
+        if *site != key {
+            return None;
+        }
+        (resolve_concrete(*pid) == Some(*cid)).then(|| plan.clone())
+    }
+
+    pub(in crate::interpreter) fn record_generic_prefix(
+        &mut self,
+        module: &Arc<VbcModule>,
+        key: Site,
+        pid: crate::types::TypeParamId,
+        cid: crate::types::TypeId,
+        plan: Plan,
+    ) {
+        self.prepare(module);
+        if self.generic_prefixes.is_empty() {
+            self.generic_prefixes.resize(SLOTS, None);
+        }
+        self.generic_prefixes[key.slot()] = Some((key, pid, cid, plan));
+    }
 }

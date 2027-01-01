@@ -198,6 +198,7 @@ impl Plans {
 fn direct_key(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Concrete(_) => true,
+        TypeRef::Array { element, .. } => matches!(element.as_ref(), TypeRef::Concrete(_)),
         TypeRef::Instantiated {
             base: TypeId::ARRAY,
             args,
@@ -224,6 +225,7 @@ pub(super) fn simple(ty: &TypeRef) -> bool {
         let children = match current {
             TypeRef::Concrete(_) => &[][..],
             TypeRef::Reference { inner, .. } => std::slice::from_ref(inner.as_ref()),
+            TypeRef::Array { element, .. } => std::slice::from_ref(element.as_ref()),
             TypeRef::Instantiated {
                 base: TypeId::ARRAY,
                 ..
@@ -253,6 +255,7 @@ pub(super) fn simple_generic_template(ty: &TypeRef) -> bool {
         let children = match current {
             TypeRef::Concrete(_) | TypeRef::Generic(_) => &[][..],
             TypeRef::Reference { inner, .. } => std::slice::from_ref(inner.as_ref()),
+            TypeRef::Array { element, .. } => std::slice::from_ref(element.as_ref()),
             TypeRef::Instantiated {
                 base: TypeId::ARRAY,
                 ..

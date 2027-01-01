@@ -973,7 +973,7 @@ pub(in super::super) fn handle_call_method(
         state.transient.local_lists.deferred.unresolved_call(state.call_stack.depth());
     }
     state.transient.local_lists.begin_method(state.call_stack.depth(), plain);
-    let result = read_method_call(state, None, None, site);
+    let result = read_method_call(state, None, None, site, None);
     state.transient.local_lists.end_method();
     result
 }
@@ -1017,6 +1017,35 @@ mod numeric_method_plan;
 
 /// Decode the binding and its adjacent CallM as one dispatch. A cached plan
 /// resumes at the same PC as a complete decode, even on a later frame error.
+#[inline]
+fn frame_concrete_type_arg(
+    state: &InterpreterState,
+    param_id: crate::types::TypeParamId,
+) -> Option<TypeId> {
+    let args = state.call_stack.current_generic_witnesses()?;
+    if args.len() as u64 > u64::from(u16::MAX) + 1 {
+        return None;
+    }
+    let function = state
+        .call_stack
+        .current()
+        .and_then(|frame| state.get_function(frame.function))?;
+    let ty = if args.len() > function.type_params.len() {
+        args.get(usize::from(param_id.0))
+    } else {
+        function
+            .type_params
+            .iter()
+            .zip(args)
+            .rev()
+            .find_map(|(p, arg)| (p.id == param_id).then_some(arg))
+    }?;
+    match ty {
+        crate::types::TypeRef::Concrete(cid) => Some(*cid),
+        _ => None,
+    }
+}
+
 pub(super) fn handle_bound_method(
     state: &mut InterpreterState,
     protocol_binding: bool,
@@ -1041,9 +1070,32 @@ pub(super) fn handle_bound_method(
         let receiver = state.get_reg(plan.receiver);
         return enter_planned_method(state, receiver, plan);
     }
+    if !protocol_binding
+        && let Some(key) = site
+        && let Some(plan) = state
+            .bound_cache
+            .generic_prefix(&state.module, key, |pid| frame_concrete_type_arg(state, pid))
+    {
+        state.set_pc(plan.resume);
+        let receiver = state.get_reg(plan.receiver);
+        return enter_planned_method(state, receiver, plan);
+    }
     let ty = read_type_ref(state)?;
+    let generic_site = if !protocol_binding
+        && let Some(key) = site
+        && let crate::types::TypeRef::Generic(pid) = ty
+        && let Some(cid) = frame_concrete_type_arg(state, pid)
+    {
+        Some((key, pid, cid))
+    } else {
+        None
+    };
     site = site.filter(|_| Site::accepts(&ty));
-    let receiver = state.resolve_generic_witness(&ty)?;
+    let receiver = if let Some((_, _, cid)) = generic_site {
+        crate::types::TypeRef::Concrete(cid)
+    } else {
+        state.resolve_generic_witness(&ty)?
+    };
     let protocol = if protocol_binding {
         let application = read_type_ref(state)?;
         site = site.filter(|_| Site::accepts(&application));
@@ -1056,7 +1108,7 @@ pub(super) fn handle_bound_method(
             message: "receiver declaration must immediately precede a method call".into(),
         });
     }
-    read_method_call(state, Some(receiver), protocol, site)
+    read_method_call(state, Some(receiver), protocol, site, generic_site)
 }
 
 struct MethodOperands {
@@ -1077,6 +1129,7 @@ fn read_method_call(
     declared_receiver: Option<crate::types::TypeRef>,
     declared_protocol: Option<crate::types::TypeRef>,
     site: Option<Site>,
+    generic_site: Option<(Site, crate::types::TypeParamId, TypeId)>,
 ) -> InterpreterResult<DispatchResult> {
     // Where this INSTRUCTION begins — one byte back, because the
     // dispatch loop has already consumed the opcode byte. The Deref
@@ -1100,10 +1153,10 @@ fn read_method_call(
     })?;
     if state.method_profile.is_some() {
         return state.profile_method_dispatch(instruction_pc, StringId(call.method_id), |state| {
-            execute_method_call(state, declared_receiver, declared_protocol, call, None)
+            execute_method_call(state, declared_receiver, declared_protocol, call, None, None)
         });
     }
-    execute_method_call(state, declared_receiver, declared_protocol, call, site)
+    execute_method_call(state, declared_receiver, declared_protocol, call, site, generic_site)
 }
 
 /// Pass an existing place through, or borrow the actual caller slot holding
@@ -1243,6 +1296,7 @@ fn execute_method_call(
     declared_protocol: Option<crate::types::TypeRef>,
     call: MethodOperands,
     mut site: Option<Site>,
+    mut generic_site: Option<(Site, crate::types::TypeParamId, TypeId)>,
 ) -> InterpreterResult<DispatchResult> {
     let MethodOperands { instruction_pc, dst, receiver_reg, method_id, args } = call;
     state.transient.local_lists.issuing_detach(state.call_stack.depth(), receiver_reg, args);
@@ -1287,6 +1341,7 @@ fn execute_method_call(
         if let Some(object) = declared_receiver.as_ref().and_then(|ty| state.module.object_method_receiver(ty, StringId(method_id))) {
             // The same site can open a different runtime object next time.
             site = None;
+            generic_site = None;
             let invalid = |message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message };
             let protocol = state.module.object_member_application(object, StringId(method_id), declared_protocol.as_ref())
                 .map_err(invalid)?;
@@ -1324,6 +1379,26 @@ fn execute_method_call(
                 };
                 let result = enter_planned_method(state, receiver, plan.clone())?;
                 state.bound_cache.record_prefix(&state.module, key, plan);
+                return Ok(result);
+            }
+            if let Some((gkey, gpid, gcid)) = generic_site
+                && Plan::accepts(&arguments)
+            {
+                let (registers, shape, unary) = method_layout(state, target)?;
+                let plan = Plan {
+                    target,
+                    entry: Entry::Bound { shape, unary },
+                    registers,
+                    resume: state.pc(),
+                    receiver: receiver_reg,
+                    args,
+                    dst,
+                    witnesses: (!arguments.is_empty()).then(|| arguments.into()),
+                };
+                let result = enter_planned_method(state, receiver, plan.clone())?;
+                state
+                    .bound_cache
+                    .record_generic_prefix(&state.module, gkey, gpid, gcid, plan);
                 return Ok(result);
             }
             return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,

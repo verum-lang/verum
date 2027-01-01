@@ -395,6 +395,31 @@ macro_rules! define_narrow_bitwise_op {
                         state.set_reg(dst, Value::from_i64(result));
                         return DispatchStatus::Continue;
                     }
+                    return match Value::try_from_i64(result) {
+                        Ok(v) => {
+                            state.set_reg(dst, v);
+                            DispatchStatus::Continue
+                        }
+                        Err(err) => state.dispatch_return.record(Err(err.into())),
+                    };
+                }
+                if raw_a.is_int()
+                    && raw_b.is_int()
+                    && !raw_a.is_boxed_i128()
+                    && !raw_b.is_boxed_i128()
+                {
+                    let result: i64 = ($op)(raw_a.as_i64(), raw_b.as_i64());
+                    if (result << 16) >> 16 == result {
+                        state.set_reg(dst, Value::from_i64(result));
+                        return DispatchStatus::Continue;
+                    }
+                    return match Value::try_from_i64(result) {
+                        Ok(v) => {
+                            state.set_reg(dst, v);
+                            DispatchStatus::Continue
+                        }
+                        Err(err) => state.dispatch_return.record(Err(err.into())),
+                    };
                 }
                 let prev = state.pc().wrapping_sub(3);
                 state.call_stack.set_pc(prev);

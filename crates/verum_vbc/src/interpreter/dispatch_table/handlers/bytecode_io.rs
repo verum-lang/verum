@@ -419,6 +419,58 @@ pub(super) fn read_witness_count(state: &mut InterpreterState) -> InterpreterRes
     })
 }
 
+/// Cached `SetCallWitness` reader: closed concrete witness lists (e.g.
+/// `[Text, Int]` for `Map.get`/`Map.insert`) are linked in `typed_sites` on
+/// first visit so subsequent visits clone the shared `Arc<[TypeRef]>` in O(1)
+/// with zero bytecode decoding or `List<TypeRef>` heap allocation.
+pub(super) fn read_set_call_witnesses(
+    state: &mut InterpreterState,
+) -> InterpreterResult<crate::interpreter::WitnessTable> {
+    use super::typed_sites::{Action, Site};
+    use crate::interpreter::{WitnessTable, bound_cache::prefix::Site as BoundSite};
+    use crate::types::{TypeId, TypeRef};
+
+    let site = Site::current(state);
+    if let Some((next, _, Action::CallWitness(table))) = site.and_then(|s| s.lookup(state)) {
+        state.set_pc(next);
+        return Ok(WitnessTable::Shared(table));
+    }
+
+    let count = read_witness_count(state)?;
+    let is_cacheable = |ty: &TypeRef| {
+        BoundSite::accepts(ty) && !matches!(ty, TypeRef::Instantiated { base: TypeId::ARRAY, .. })
+    };
+    if count == 1 {
+        let ty = read_type_ref(state)?;
+        if let Some(table) = forwarded_witness(state, &ty) {
+            return Ok(table);
+        }
+        let cacheable = is_cacheable(&ty);
+        let resolved = state.resolve_generic_witness(&ty)?;
+        if cacheable && let Some(site) = site {
+            let arc: std::sync::Arc<[TypeRef]> = std::sync::Arc::from([resolved]);
+            site.link(state, Reg(0), Action::CallWitness(arc.clone()));
+            return Ok(WitnessTable::Shared(arc));
+        }
+        return Ok([resolved].into());
+    }
+    let mut resolved = List::with_capacity(count.min(16));
+    let mut all_cacheable = count <= 8 && site.is_some();
+    for _ in 0..count {
+        let ty = read_type_ref(state)?;
+        if all_cacheable && !is_cacheable(&ty) {
+            all_cacheable = false;
+        }
+        resolved.push(state.resolve_generic_witness(&ty)?);
+    }
+    if all_cacheable && let Some(site) = site {
+        let arc: std::sync::Arc<[TypeRef]> = std::sync::Arc::from(resolved.into_boxed_slice());
+        site.link(state, Reg(0), Action::CallWitness(arc.clone()));
+        return Ok(WitnessTable::Shared(arc));
+    }
+    Ok(WitnessTable::Owned(resolved.into_boxed_slice()))
+}
+
 /// Resolve CallG and SetCallWitness in the caller. Sharing only applies to
 /// an exact forwarding of the whole live argument table, never a cached type
 /// from another instantiation. The ordinary decoder still owns all PC changes.

@@ -27,12 +27,14 @@ pub(super) struct Site {
 #[derive(Clone)]
 pub(super) enum Action {
     Retire { reference: bool },
+    RetireArray { length: u64 },
     Text,
     Destroy(Shared<Prepared>),
     GenericDrop(Shared<crate::types::TypeRef>),
     CopyText { dst: Reg },
     Copy { dst: Reg, plan: Shared<CopyPlan> },
     GenericCopy { dst: Reg, template: Shared<crate::types::TypeRef> },
+    CallWitness(std::sync::Arc<[crate::types::TypeRef]>),
 }
 
 struct Entry {

@@ -870,7 +870,7 @@ pub(in super::super) fn handle_extended(
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::SetCallWitness) => {
-            state.pending_call_witness = Some(read_call_witnesses(state)?);
+            state.pending_call_witness = Some(read_set_call_witnesses(state)?);
             Ok(DispatchResult::Continue)
         }
         // FIELD-ACCESS-BYNAME-1 (task #42, phase 1): runtime-resolved

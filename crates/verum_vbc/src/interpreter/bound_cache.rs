@@ -120,6 +120,7 @@ pub(super) struct BoundCache {
     #[cfg(test)]
     witness_scans: usize,
     prefixes: List<Maybe<(prefix::Site, prefix::Plan)>>,
+    generic_prefixes: List<Maybe<(prefix::Site, crate::types::TypeParamId, TypeId, prefix::Plan)>>,
     plain_heap: List<Maybe<PlainHeapCall>>,
     layouts: List<Maybe<layout::Answer>>,
     #[cfg(test)]
@@ -151,6 +152,7 @@ impl BoundCache {
             self.instances.clear();
             self.witnessed.clear();
             self.prefixes.clear();
+            self.generic_prefixes.clear();
             self.plain_heap.clear();
             self.layouts.clear();
             self.owner = Arc::downgrade(module);

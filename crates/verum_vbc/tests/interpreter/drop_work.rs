@@ -1423,3 +1423,324 @@ fn single_pass_canonical_list_text_root_drop_preserves_atomicity_and_literals() 
             if message.contains("live record allocation")
     ));
 }
+
+#[test]
+fn wave5a_array_retire_and_set_call_witness_site_cache_preserve_budgets_and_generic_isolation() {
+    use crate::bytecode::encode_instructions;
+    use crate::instruction::{BinaryIntOp, Instruction as I, Reg, RegRange};
+    use crate::interpreter::{Interpreter, InterpreterConfig, InterpreterImage};
+    use crate::module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule};
+    use crate::serialize::serialize_interpreter_cache;
+    use crate::types::{FieldDescriptor, TypeDescriptor, TypeId, TypeKind, TypeParamDescriptor, TypeParamId, TypeRef, Variance};
+
+    let arr49 = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+        length: 49,
+    };
+    let mut m = VbcModule::new("wave5a_sites".to_string());
+    let dummy_tid = TypeId(TypeId::FIRST_USER);
+    let dummy_name = m.intern_string("Dummy");
+    let field_x = m.intern_string("x");
+    let mut dummy_desc = TypeDescriptor {
+        id: dummy_tid,
+        name: dummy_name,
+        kind: TypeKind::Record,
+        size: 8,
+        alignment: 8,
+        ..Default::default()
+    };
+    dummy_desc.fields.push(FieldDescriptor {
+        name: field_x,
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        offset: 0,
+        ..Default::default()
+    });
+    m.types.push(dummy_desc);
+
+    let m_one = m.intern_string("size_one");
+    let m_two = m.intern_string("size_two");
+    let self_name = m.intern_string("self");
+    let tp = |m: &mut VbcModule, name: &str, id: u16| TypeParamDescriptor {
+        name: m.intern_string(name),
+        id: TypeParamId(id),
+        bounds: Default::default(),
+        default: None,
+        variance: Variance::Invariant,
+        type_bounds: Default::default(),
+    };
+    let self_param = ParamDescriptor {
+        name: self_name,
+        type_ref: TypeRef::Concrete(dummy_tid),
+        ..Default::default()
+    };
+
+    // fn 0: drops `[Float; 49]` in r0 across a loop, exercising `Action::RetireArray`.
+    let f0_ops = vec![
+        I::LoadSmallI { dst: Reg(1), value: 0 },
+        I::LoadSmallI { dst: Reg(2), value: 3 },
+        I::CmpI { op: crate::instruction::CompareOp::Lt, dst: Reg(3), a: Reg(1), b: Reg(2) },
+        I::JmpNot { cond: Reg(3), offset: 5 },
+        I::DropTyped { src: Reg(0), type_ref: arr49 },
+        I::LoadSmallI { dst: Reg(4), value: 1 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(1), a: Reg(1), b: Reg(4) },
+        I::Jmp { offset: -5 },
+        I::Ret { value: Reg(1) },
+    ];
+    let f0_off = m.bytecode.len() as u32;
+    let f0_len = crate::bytecode::encode_instructions_with_fixup(&f0_ops, &mut m.bytecode) as u32;
+    let mut f0 = FunctionDescriptor::new(m.intern_string("drop_arr49"));
+    f0.id = FunctionId(0);
+    f0.register_count = 5;
+    f0.bytecode_offset = f0_off;
+    f0.bytecode_length = f0_len;
+    m.add_function(f0);
+
+    // fn 1: `Dummy.size_one<T>(self) -> Int` returning `size_of::<T>()`.
+    let f1_ops = vec![
+        I::TypeLayout {
+            dst: Reg(1),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+            property: crate::instruction::LayoutProperty::Size,
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let f1_off = m.bytecode.len() as u32;
+    let f1_len = encode_instructions(&f1_ops, &mut m.bytecode) as u32;
+    let mut f1 = FunctionDescriptor::new(m.intern_string("Dummy.size_one"));
+    f1.id = FunctionId(1);
+    f1.parent_type = Some(dummy_tid);
+    f1.params.push(self_param.clone());
+    f1.return_type = TypeRef::Concrete(TypeId::INT);
+    f1.register_count = 2;
+    f1.type_params.push(tp(&mut m, "T", 0));
+    f1.bytecode_offset = f1_off;
+    f1.bytecode_length = f1_len;
+    m.add_function(f1);
+
+    // fn 2: `Dummy.size_two<A, B>(self) -> Int` returning `size_of::<A>() + size_of::<B>()`.
+    let f2_ops = vec![
+        I::TypeLayout {
+            dst: Reg(1),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+            property: crate::instruction::LayoutProperty::Size,
+        },
+        I::TypeLayout {
+            dst: Reg(2),
+            type_ref: TypeRef::Generic(TypeParamId(1)),
+            property: crate::instruction::LayoutProperty::Size,
+        },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(1), a: Reg(1), b: Reg(2) },
+        I::Ret { value: Reg(1) },
+    ];
+    let f2_off = m.bytecode.len() as u32;
+    let f2_len = encode_instructions(&f2_ops, &mut m.bytecode) as u32;
+    let mut f2 = FunctionDescriptor::new(m.intern_string("Dummy.size_two"));
+    f2.id = FunctionId(2);
+    f2.parent_type = Some(dummy_tid);
+    f2.params.push(self_param);
+    f2.return_type = TypeRef::Concrete(TypeId::INT);
+    f2.register_count = 3;
+    f2.type_params.push(tp(&mut m, "A", 0));
+    f2.type_params.push(tp(&mut m, "B", 1));
+    f2.bytecode_offset = f2_off;
+    f2.bytecode_length = f2_len;
+    m.add_function(f2);
+
+    // fn 3: concrete caller executing 2-arg `SetCallWitness [Text, Int]` -> `CallM(size_two)`.
+    let f3_ops = vec![
+        I::New { dst: Reg(0), type_id: dummy_tid.0, field_count: 1 },
+        I::SetCallWitness {
+            type_args: vec![TypeRef::Concrete(TypeId::TEXT), TypeRef::Concrete(TypeId::INT)],
+        },
+        I::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: m_two.0,
+            args: RegRange { start: Reg(0), count: 0 },
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let f3_off = m.bytecode.len() as u32;
+    let f3_len = encode_instructions(&f3_ops, &mut m.bytecode) as u32;
+    let mut f3 = FunctionDescriptor::new(m.intern_string("concrete_witness_two"));
+    f3.id = FunctionId(3);
+    f3.return_type = TypeRef::Concrete(TypeId::INT);
+    f3.register_count = 2;
+    f3.bytecode_offset = f3_off;
+    f3.bytecode_length = f3_len;
+    m.add_function(f3);
+
+    // fn 4: generic `<T>` executing `SetCallWitness [Generic(0)]` -> `CallM(size_one)`.
+    let f4_ops = vec![
+        I::New { dst: Reg(0), type_id: dummy_tid.0, field_count: 1 },
+        I::SetCallWitness {
+            type_args: vec![TypeRef::Generic(TypeParamId(0))],
+        },
+        I::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: m_one.0,
+            args: RegRange { start: Reg(0), count: 0 },
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let f4_off = m.bytecode.len() as u32;
+    let f4_len = encode_instructions(&f4_ops, &mut m.bytecode) as u32;
+    let mut f4 = FunctionDescriptor::new(m.intern_string("generic_witness_one"));
+    f4.id = FunctionId(4);
+    f4.return_type = TypeRef::Concrete(TypeId::INT);
+    f4.register_count = 2;
+    f4.type_params.push(tp(&mut m, "T", 0));
+    f4.bytecode_offset = f4_off;
+    f4.bytecode_length = f4_len;
+    m.add_function(f4);
+
+    // fn 5..7: concrete callers invoking generic `f4` with distinct witnesses via `CallG`.
+    let cases = [
+        (TypeRef::Concrete(TypeId::BOOL), 1i64),
+        (TypeRef::Concrete(TypeId::INT), 8i64),
+        (TypeRef::Concrete(TypeId::TEXT), 24i64),
+    ];
+    for (idx, (ty_arg, _)) in cases.iter().enumerate() {
+        let ops = vec![
+            I::CallG {
+                dst: Reg(0),
+                func_id: 4,
+                type_args: vec![ty_arg.clone()],
+                args: RegRange { start: Reg(0), count: 0 },
+            },
+            I::Ret { value: Reg(0) },
+        ];
+        let off = m.bytecode.len() as u32;
+        let len = encode_instructions(&ops, &mut m.bytecode) as u32;
+        let mut fc = FunctionDescriptor::new(m.intern_string(&format!("call_generic_{idx}")));
+        fc.id = FunctionId(5 + idx as u32);
+        fc.return_type = TypeRef::Concrete(TypeId::INT);
+        fc.register_count = 2;
+        fc.bytecode_offset = off;
+        fc.bytecode_length = len;
+        m.add_function(fc);
+    }
+
+    let bytes = serialize_interpreter_cache(&mut m).expect("serialize VEX1");
+    let mut image = InterpreterImage::decode_cache(&bytes).expect("decode VEX1");
+    image.prepare_dispatch();
+    let mut vm: Interpreter = image.instantiate(InterpreterConfig::default()).expect("vm");
+
+    // 1. Repeated `[Float; 49]` drop populates `typed_sites` (`Action::RetireArray`)
+    //    and succeeds across repeated calls without resetting the VM.
+    for _ in 0..4 {
+        let out = vm.execute_function(FunctionId(0)).expect("drop_arr49");
+        assert_eq!(out, Value::from_i64(3));
+    }
+
+    // 2. Negative control: `max_work == 0` MUST reject even after `Action::RetireArray`
+    //    has been linked into `typed_sites`!
+    vm.state.config.typed_copy_limits.max_work = 0;
+    assert!(
+        vm.execute_function(FunctionId(0)).is_err(),
+        "max_work == 0 must still reject cached Action::RetireArray"
+    );
+    vm.state.config.typed_copy_limits.max_work = 1024;
+
+    // 3. Concrete 2-arg `SetCallWitness [Text, Int]` hits `Action::CallWitness`
+    //    cache on repeat invocations and delivers `24 + 8 = 32` to `Dummy.size_two`.
+    for _ in 0..4 {
+        let out = vm.execute_function(FunctionId(3)).expect("concrete_witness_two");
+        assert_eq!(out, Value::from_i64(32));
+    }
+
+    // 4. Negative control: generic `SetCallWitness [Generic(0)]` MUST resolve
+    //    to the caller frame's active witness every time (never aliasing Bool/Int/Text).
+    for (idx, (_, expected_size)) in cases.iter().enumerate() {
+        let out = vm
+            .execute_function(FunctionId(5 + idx as u32))
+            .expect("call_generic");
+        assert_eq!(
+            out,
+            Value::from_i64(*expected_size),
+            "generic SetCallWitness must never reuse a stale concrete witness"
+        );
+    }
+}
+
+#[test]
+fn wave5a_narrow_bitwise_handles_boxed_i64_and_preserves_i128_fallback() {
+    use crate::instruction::{BitwiseOp, Instruction as I, Reg};
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+    use crate::module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule};
+    use crate::serialize::serialize_interpreter_cache;
+    use crate::types::{TypeId, TypeRef};
+
+    let mut m = VbcModule::new("wave5a_bitwise".to_string());
+    for (idx, op) in [
+        BitwiseOp::And,
+        BitwiseOp::Or,
+        BitwiseOp::Xor,
+        BitwiseOp::Shl,
+        BitwiseOp::Shr,
+        BitwiseOp::Ushr,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ops = vec![
+            I::Bitwise { op, dst: Reg(2), a: Reg(0), b: Reg(1) },
+            I::Ret { value: Reg(2) },
+        ];
+        let off = m.bytecode.len() as u32;
+        let len = crate::bytecode::encode_instructions(&ops, &mut m.bytecode) as u32;
+        let mut f = FunctionDescriptor::new(m.intern_string(&format!("bw_{idx}")));
+        f.id = FunctionId(idx as u32);
+        for name in ["a", "b"] {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(name),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.register_count = 3;
+        f.bytecode_offset = off;
+        f.bytecode_length = len;
+        m.add_function(f);
+    }
+
+    let bytes = serialize_interpreter_cache(&mut m).expect("serialize VEX1");
+    let mut image = InterpreterImage::decode_cache(&bytes).expect("decode VEX1");
+    image.prepare_dispatch();
+    let mut vm = image.instantiate(InterpreterConfig::default()).expect("vm");
+
+    let a_val: i64 = -0x1234_5678_9ABC_DEF1_i64; // boxed 64-bit Int
+    let b_val: i64 = i64::MAX;                   // boxed 64-bit Int (Map hash mask!)
+    let a = Value::from_i64(a_val);
+    let b = Value::from_i64(b_val);
+    assert!(!a.is_inline_int() && !b.is_inline_int(), "must exercise boxed i64 path");
+
+    assert_eq!(vm.execute_function_with_args(FunctionId(0), &[a, b]).unwrap().as_i64(), a_val & b_val);
+    assert_eq!(vm.execute_function_with_args(FunctionId(1), &[a, b]).unwrap().as_i64(), a_val | b_val);
+    assert_eq!(vm.execute_function_with_args(FunctionId(2), &[a, b]).unwrap().as_i64(), a_val ^ b_val);
+    // Inline int shift that overflows 48-bit inline range into boxed i64
+    let shl_out = vm
+        .execute_function_with_args(FunctionId(3), &[Value::from_i64(1), Value::from_i64(50)])
+        .unwrap();
+    assert_eq!(shl_out.as_i64(), 1i64 << 50);
+    assert_eq!(
+        vm.execute_function_with_args(FunctionId(4), &[a, Value::from_i64(8)]).unwrap().as_i64(),
+        a_val.wrapping_shr(8)
+    );
+    assert_eq!(
+        vm.execute_function_with_args(FunctionId(5), &[a, Value::from_i64(8)]).unwrap().as_i64(),
+        ((a_val as u64).wrapping_shr(8)) as i64
+    );
+
+    // Negative control: 128-bit operand MUST fall back cleanly to full-width i128 path.
+    let big = Value::from_i128(i128::MAX);
+    let mask = Value::from_i128(0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF_i128);
+    let res128 = vm
+        .execute_function_with_args(FunctionId(0), &[big, mask])
+        .unwrap();
+    assert!(res128.is_boxed_i128());
+    assert_eq!(res128.as_i128_raw(), (i128::MAX as u128) & (0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF_u128));
+}
+
