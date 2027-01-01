@@ -27,6 +27,8 @@ mod filled_resume;
 mod overwritten;
 #[path = "array_owner_observations/returned_reads.rs"]
 mod returned_reads;
+#[path = "array_owner_observations/seed_pair.rs"]
+mod seed_pair;
 #[path = "array_owner_observations/seed_plans.rs"]
 mod seed_plans;
 

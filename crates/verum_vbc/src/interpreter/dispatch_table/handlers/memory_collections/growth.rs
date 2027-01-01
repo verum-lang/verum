@@ -77,10 +77,19 @@ struct Visit {
 }
 
 struct Repeat {
-    period: u64,
+    period: u32,
     final_len: usize,
     // Present only for an empty prefix and one invariant scalar seed.
-    fill_counter: Maybe<Reg>,
+    exit: Maybe<CountedExit>,
+}
+
+// Immutable operands already validated by schedule. No extra scan of the
+// backedge or entry to the scalar dispatcher after the last paid push.
+#[derive(Clone, Copy)]
+struct CountedExit {
+    counter: Reg,
+    flag: Reg,
+    target: u32,
 }
 
 pub(in crate::interpreter) struct Growth {
@@ -304,7 +313,7 @@ fn schedule(
                 };
                 let exit = pc.checked_add_signed(offset as isize)?;
                 let mut op = next(code, &mut pc)?;
-                let mut period = 5u64;
+                let mut period = 5u32;
                 let mut copied = None;
                 if let I::CloneTyped { dst, src, .. } = op {
                     if !plain(dst) || [counter, limit].contains(&dst) || !scalar(src) {
@@ -341,7 +350,9 @@ fn schedule(
                 }
                 // Until the requested push, the exit edge is unreachable.
                 // An error exits via cancel, including a copy budget failure.
-                let steps = period.checked_mul((cap - len) as u64 + 1)?.checked_sub(2)?;
+                let steps = u64::from(period)
+                    .checked_mul((cap - len) as u64 + 1)?
+                    .checked_sub(2)?;
                 // A counter-dependent clone is fine for retirement, but
                 // its first value cannot stand for all future iterations.
                 let invariant = match copied {
@@ -366,7 +377,11 @@ fn schedule(
                     repeat: Some(Repeat {
                         period,
                         final_len,
-                        fill_counter: (len == 0 && invariant).then_some(counter),
+                        exit: (len == 0 && invariant).then_some(CountedExit {
+                            counter,
+                            flag,
+                            target: exit.try_into().ok()?,
+                        }),
                     }),
                 });
             }
@@ -384,19 +399,28 @@ struct Fill {
     counter: Reg,
     len: usize,
     end: u64,
+    exit: Maybe<(Reg, u32)>,
 }
 
 impl Fill {
     fn publish(&self, state: &mut InterpreterState, after_push: u32) {
-        state.set_reg(self.counter, Value::from_i64((self.len - 1) as i64));
-        state.set_pc(after_push);
+        if let Some((flag, target)) = self.exit {
+            // Inc and the final strict comparison both use inline integers.
+            // The comparison may overwrite the final cloned scalar.
+            state.set_reg(self.counter, Value::from_i64(self.len as i64));
+            state.set_reg(flag, Value::from_bool(false));
+            state.set_pc(target);
+        } else {
+            state.set_reg(self.counter, Value::from_i64((self.len - 1) as i64));
+            state.set_pc(after_push);
+        }
         state.global_instruction_count = self.end;
     }
 }
 
 impl Visit {
     // The first replacement is due one period per slot after the first
-    // push. Both construction and ordinary dispatch end at the last push.
+    // push. Ordinary dispatch always retains its final visit to the header.
     fn window(
         &self,
         state: &InterpreterState,
@@ -405,13 +429,16 @@ impl Visit {
         at_push: bool,
     ) -> Maybe<Fill> {
         let repeat = self.repeat.as_ref()?;
-        let counter = repeat.fill_counter?;
+        let CountedExit {
+            counter,
+            flag,
+            target,
+        } = repeat.exit?;
+        let period = u64::from(repeat.period);
         let len = repeat.final_len;
         let start = state.global_instruction_count;
-        let first = self
-            .due
-            .checked_sub(repeat.period.checked_mul(capacity as u64)?)?;
-        let end = first.checked_add(repeat.period.checked_mul(len.checked_sub(1)? as u64)?)?;
+        let first = self.due.checked_sub(period.checked_mul(capacity as u64)?)?;
+        let end = first.checked_add(period.checked_mul(len.checked_sub(1)? as u64)?)?;
         if state.config.count_instructions
             || state.config.typed_copy_limits.max_work == 0
             || !(value.is_inline_int() || value.is_float())
@@ -421,7 +448,19 @@ impl Visit {
         {
             return None;
         }
-        Some(Fill { counter, len, end })
+        // Only a complete seed at NewList excludes a live poll and a possible
+        // OSR visit to this header. No guest callback can intervene. Keep the
+        // last push as the fallback even when fuel runs out inside the exit.
+        let limit = state.config.max_instructions;
+        let complete = end.checked_add(4).filter(|&next| {
+            !at_push && !state.transient.observes_branch() && (limit == 0 || next <= limit)
+        });
+        Some(Fill {
+            counter,
+            len,
+            end: complete.unwrap_or(end),
+            exit: complete.map(|_| (flag, target)),
+        })
     }
 }
 
@@ -572,7 +611,7 @@ impl Growth {
             self.visit.due = self
                 .visit
                 .due
-                .checked_add(repeat.period.checked_mul(cap as u64)?)?;
+                .checked_add(u64::from(repeat.period).checked_mul(cap as u64)?)?;
         } else {
             self.visit = schedule(state, list, len + 1, next_cap, None)?;
         }

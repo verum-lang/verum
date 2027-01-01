@@ -6,7 +6,7 @@ use crate::{
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
-use super::{Repeat, Visit};
+use super::{CountedExit, Repeat, Visit};
 use verum_common::List;
 
 // The verified image owns these straight-line writes. No backing address,
@@ -21,9 +21,9 @@ pub(super) struct Plan {
     head: u32,
     limit: Reg,
     after_push: u32,
-    period: u64,
+    period: u32,
     first_growth: u64,
-    counter: Reg,
+    exit: CountedExit,
     literals: List<u32>,
     writes: List<(Reg, Value)>,
     value: Value,
@@ -144,7 +144,7 @@ impl Seed {
                     repeat: Some(Repeat {
                         period: plan.period,
                         final_len,
-                        fill_counter: Some(plan.counter),
+                        exit: Some(plan.exit),
                     }),
                 });
             }
@@ -167,9 +167,9 @@ impl Seed {
             && let Some((head, limit)) = decoded.header
             && let Some(value) = self.value
             && let Some(repeat) = &visit.repeat
-            && let Some(counter) = repeat.fill_counter
+            && let Some(exit) = repeat.exit
         {
-            decoded.keep_final_writes(counter);
+            decoded.keep_final_writes(exit.counter);
             plans.insert(
                 at,
                 (
@@ -180,7 +180,7 @@ impl Seed {
                         after_push: visit.after_push,
                         period: repeat.period,
                         first_growth: visit.due - state.global_instruction_count,
-                        counter,
+                        exit,
                         literals: List::from(&literals.ids[..literals.len]),
                         writes: List::from(&decoded.writes[..decoded.count]),
                         value,
@@ -365,8 +365,8 @@ impl Growth {
             };
             if let Some((capacity, fill)) = complete {
                 // All fallible work preceded publication. These are the
-                // exact final registers at the last push, including the
-                // comparison flag even when the copy overwrites that flag.
+                // exact registers at the last push. A fully paid exit
+                // replaces the comparison flag and advances the counter.
                 let seed = seed
                     .as_ref()
                     .expect("a committed fill requires an exact seed");

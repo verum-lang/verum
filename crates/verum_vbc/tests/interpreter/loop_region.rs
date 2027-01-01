@@ -1514,8 +1514,10 @@ fn indexed_header_text_query_uses_the_post_retirement_generation_inside_try() {
 }
 
 #[test]
-fn exact_seed_at_new_list_reaches_the_same_last_push_as_individual_steps() {
-    for overwritten_flag in [false, true] {
+fn exact_seed_at_new_list_reaches_the_same_paid_boundary_as_individual_steps() {
+    for (overwritten_flag, spare) in
+        [false, true].into_iter().flat_map(|flag| (0..=4).map(move |n| (flag, n)))
+    {
         let mut seq = append_body(2, 8);
         let copy = if overwritten_flag { Reg(5) } else { Reg(4) };
         seq[5] = I::CloneTyped {
@@ -1540,10 +1542,11 @@ fn exact_seed_at_new_list_reaches_the_same_last_push_as_individual_steps() {
         let oracle = &mut reference.state;
         s.config.timeout_ms = 0;
         oracle.config.count_instructions = true;
-        // Stop immediately after dispatching NewList. The committed endpoint
-        // must be the last push, before the final increment and exit branch.
+        // The final push is at 51. Only a fully funded exit can advance
+        // past that point within NewList, even when the copy targets flag.
+        s.config.max_instructions = 51 + spare;
         ordinary(s, 2);
-        ordinary(oracle, 8 + 7 * 6);
+        ordinary(oracle, 8 + 7 * 6 + if spare == 4 { 4 } else { 0 });
         compare_lists(s, oracle);
         assert!(s.transient.growth.is_none());
         let actual = s.heap.stats();

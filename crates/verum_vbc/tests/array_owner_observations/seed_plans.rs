@@ -307,7 +307,7 @@ fn a_full_width_seed_rechecks_the_first_and_last_literal_after_each_call() {
 
 #[cfg(feature = "dispatch_samples")]
 #[test]
-fn a_fitting_seed_reaches_the_last_push_from_the_constructor() {
+fn a_counted_seed_reaches_the_loop_exit_from_the_constructor() {
     use verum_vbc::interpreter::samples;
 
     for mut vm in module_machines(body(73)).into_iter().skip(1) {
@@ -320,19 +320,18 @@ fn a_fitting_seed_reaches_the_last_push_from_the_constructor() {
             if n == 49 {
                 assert_contents(&vm, data, 64, 49);
                 assert_eq!(vm.state.heap.stats().elided_allocs - before, 2);
-                continue;
+            } else {
+                assert_eq!(vm.state.heap.stats().elided_allocs, before);
+                assert_eq!(
+                    vm.state.heap.get_object(data).unwrap().type_id(),
+                    TypeId::LIST
+                );
+                assert_contents(&vm, data, 16, n as usize);
             }
-            assert_eq!(vm.state.heap.stats().elided_allocs, before);
-            assert_eq!(
-                vm.state.heap.get_object(data).unwrap().type_id(),
-                TypeId::LIST
-            );
-            assert_contents(&vm, data, 16, n as usize);
             if n > 0 {
-                // One constructor through the final push, then at most
-                // Inc, Jmp, comparison, exit branch, GetF and Ret.
+                // One constructor including the exit edge, then GetF and Ret.
                 let report = serde_json::to_value(report).unwrap();
-                assert!(report["physical_steps"].as_u64().unwrap() <= 7);
+                assert!(report["physical_steps"].as_u64().unwrap() <= 3);
             }
         }
     }
@@ -356,7 +355,11 @@ fn a_warm_fill_preserves_copied_versions_and_slot_generations_at_the_last_push()
         src: Reg(2),
         type_ref: TypeRef::Concrete(TypeId::FLOAT),
     };
-    for (fuel, capacity_hint) in [(295, 0), (296, 0), (297, 0), (297, 49)] {
+    // Push 49 is paid at 297. Inc, Jmp, final comparison and exit cost
+    // one step apiece. Repeat with only the u64 counter limiting progress.
+    for (fuel, capacity_hint, overflow) in
+        (295u64..=301).flat_map(|n| [(n, 0, false), (n, 49, false), (n, 0, true)])
+    {
         ops[1] = I::NewList {
             dst: ARRAY,
             capacity_hint,
@@ -369,22 +372,27 @@ fn a_warm_fill_preserves_copied_versions_and_slot_generations_at_the_last_push()
             vm.state.config.max_instructions = 0;
             vm.execute_function(ID).unwrap();
             let before = vm.state.heap.stats().elided_allocs;
-            let limit = vm.state.global_instruction_count + fuel;
-            vm.state.config.max_instructions = limit;
+            let stop_count = if overflow {
+                vm.state.global_instruction_count = u64::MAX - fuel;
+                u64::MAX
+            } else {
+                vm.state.config.max_instructions = vm.state.global_instruction_count + fuel;
+                vm.state.config.max_instructions + 1
+            };
             assert!(matches!(
                 vm.execute_function(ID),
-                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == stop_count
             ));
-            assert_eq!(vm.state.global_instruction_count, limit + 1);
+            assert_eq!(vm.state.global_instruction_count, stop_count);
             assert_eq!(
                 vm.state.heap.stats().elided_allocs - before,
-                if !counted && fuel == 297 && capacity_hint == 0 {
+                if !counted && fuel >= 297 && capacity_hint == 0 {
                     2
                 } else {
                     0
                 }
             );
-            let len = if fuel == 297 { 49 } else { 48 };
+            let len = if fuel >= 297 { 49 } else { 48 };
             let data = observe_backing(vm, len);
             let buffer = vm.state.heap.get_object(data).unwrap();
             let neg = Value::from_f64(-0.0).to_bits();
@@ -395,11 +403,12 @@ fn a_warm_fill_preserves_copied_versions_and_slot_generations_at_the_last_push()
             );
             let s = &vm.state;
             assert_eq!(s.get_reg(Reg(2)).to_bits(), neg);
-            assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(48));
-            let result = if fuel == 295 {
-                Value::from_bool(true).to_bits()
-            } else {
-                neg
+            let counter = if fuel >= 298 { 49 } else { 48 };
+            assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(counter));
+            let result = match fuel {
+                295 => Value::from_bool(true).to_bits(),
+                296..=299 => neg,
+                _ => Value::from_bool(false).to_bits(),
             };
             assert_eq!(s.get_reg(Reg(4)).to_bits(), result);
             (
