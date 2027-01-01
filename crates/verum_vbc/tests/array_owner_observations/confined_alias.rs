@@ -285,7 +285,11 @@ fn fuel_stop_before_the_last_gete_exposes_the_last_pair() {
 
 #[test]
 fn a_second_slot_can_return_the_first_reader_after_two_handoffs() {
-    for mut vm in variants(Use::Capture) {
+    check_handoffs(variants(Use::Capture), |_, pair, _| pair);
+}
+
+fn check_handoffs(machines: [Interpreter; 3], extract: impl Fn(&Interpreter, Value, i64) -> Value) {
+    for mut vm in machines {
         vm.state.config.jit_policy = JitPolicy::Disabled;
         vm.state.config.cbgr_enabled = true;
         vm.state.config.timeout_ms = 0;
@@ -302,7 +306,8 @@ fn a_second_slot_can_return_the_first_reader_after_two_handoffs() {
         // Capture on turn zero survives a second return into the same
         // output and a third return after the reader itself was replaced.
         for (x, selected) in [(5, 2), (41, 0), (-8, 1), (99, 0)] {
-            let pair = run(&mut vm, x, selected);
+            let result = run(&mut vm, x, selected);
+            let pair = extract(&vm, result, x);
             escaped.push((pair, identities(&vm, pair), x + selected));
             for &(old, expected, first) in &escaped {
                 assert_eq!(identities(&vm, old), expected);
@@ -313,4 +318,69 @@ fn a_second_slot_can_return_the_first_reader_after_two_handoffs() {
             }
         }
     }
+}
+
+// Both arms feed one Ret at the same Call site. Only the producer publishes
+// the selected pair. The caller replaces its read-only slot on every turn.
+#[test]
+#[rustfmt::skip]
+fn a_pair_returned_through_a_container_survives_later_direct_returns() {
+    let mut m = VbcModule::new("branched_return".into());
+    let mut define = |id: FunctionId, name: &str, params: usize, result: TypeRef, code: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = id;
+        for arg in ["x", "selected", "turn", "outer"].into_iter().take(params) {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(arg),
+                type_ref: TypeRef::Concrete(if arg == "outer" { TypeId::LIST } else { TypeId::INT }),
+                ..Default::default()
+            });
+        }
+        f.register_count = 11;
+        f.return_type = result;
+        f.bytecode_offset = m.bytecode.len() as u32;
+        encode_instructions_with_fixup(code, &mut m.bytecode);
+        f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+        assert_eq!(m.add_function(f), id);
+    };
+    let outer = Reg(3);
+    define(ID, "read", 2, TypeRef::Concrete(TypeId::LIST), &[
+        I::LoadI { dst: Reg(2), value: 0 },
+        I::NewList { dst: outer, capacity_hint: 2 },
+        I::LoadI { dst: Reg(7), value: 0 },
+        I::LoadI { dst: Reg(8), value: 0 },
+        I::LoadI { dst: Reg(9), value: 3 },
+        I::Call { dst: Reg(4), func_id: 1, args: RegRange::new(Reg(0), 4) },
+        I::Mov { dst: Reg(5), src: Reg(4) },
+        I::Mov { dst: SAVED, src: Reg(5) },
+        I::DropTyped { src: Reg(5), type_ref: array_type() },
+        I::GetE { dst: Reg(6), arr: SAVED, idx: Reg(7) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(8), a: Reg(8), b: Reg(6) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(6), a: Reg(2), b: Reg(9) },
+        I::JmpIf { cond: Reg(6), offset: -9 },
+        I::ListPush { list: outer, val: Reg(8) },
+        I::Ret { value: outer },
+    ]);
+    define(FunctionId(1), "make", 4, array_type(), &[
+        I::LoadI { dst: Reg(5), value: 19 },
+        I::LoadI { dst: Reg(7), value: 0 },
+        I::NewList { dst: Reg(4), capacity_hint: 2 },
+        I::ListPush { list: Reg(4), val: Reg(0) },
+        I::ListPush { list: Reg(4), val: Reg(5) },
+        I::CmpI { op: CompareOp::Eq, dst: Reg(6), a: Reg(2), b: Reg(1) },
+        I::JmpIf { cond: Reg(6), offset: 3 },
+        I::Mov { dst: Reg(8), src: Reg(4) },
+        I::Jmp { offset: 3 },
+        I::ListPush { list: outer, val: Reg(4) },
+        I::GetE { dst: Reg(8), arr: outer, idx: Reg(7) },
+        I::Ret { value: Reg(8) },
+    ]);
+    check_handoffs(module_machines(m), |vm, result, x| {
+        let elements = vm.state.list_elements(result).unwrap();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[1].try_as_i64(), Some(3 * x + 3));
+        elements[0]
+    });
 }
