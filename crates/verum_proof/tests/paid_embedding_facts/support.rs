@@ -186,3 +186,158 @@ fn repeated_support_is_one_mask_but_resealed_larger_slots_are_not_it() {
         );
     });
 }
+
+#[test]
+fn one_registered_support_still_requires_both_extrema_for_each_red_count() {
+    use verum_proof::paid_embedding_slots::Failure as SlotFailure;
+    const ONE: &[Count<'static>] = &[
+        count("Who", 1, 0),
+        count("tags", 1, 1),
+        count("red", 1, 1),
+        count("lid", 1, 1),
+    ];
+    const LO: &[Image] = &[
+        PATH[0],
+        PATH[1],
+        Image {
+            left: s(9, 12),
+            right: s(9, 12),
+        },
+    ];
+    const HI: &[Image] = &[
+        PATH[0],
+        PATH[1],
+        Image {
+            left: s(9, 12),
+            right: s(13, 16),
+        },
+    ];
+
+    run(0, false, false, false, |_, goal, original, prior| {
+        let pins = [equal::pin(PAIR.pin().unwrap())];
+        let entries = [Lessons {
+            pair: PAIR,
+            proof: prior.seeds,
+        }];
+        for two in [true, false] {
+            let mut item = original;
+            let mut x = goal.extension;
+            // Independent right-hand counts, full matrix and proposed latest
+            // image. In the single-red case box may also map to red.
+            if two {
+                item.plan.right.text = "Who tags red red lid?";
+                item.scope_bytes = b"1,2\n1,2,3,4\n";
+            } else {
+                item.plan.right.text = "Who tags red lid?";
+                item.plan.relation = &[A, F, F, F, F, A, F, F, F, F, A, A];
+                item.scopes[1] = Scope {
+                    mask: &[1, 2, 3],
+                    counts: ONE,
+                    closed: true,
+                };
+                item.scope_bytes = b"1,2\n1,2,3\n";
+                x.slot.masks[1] = item.scopes[1].mask;
+                x.embedding = &[0, 1, 3];
+                x.projected = &[1, 3];
+                x.expanded = &[L("Who"), L("tags"), L("red"), V(3)];
+            }
+            assert_eq!(item.plan.left.text, "Who tags box?");
+            item.plan_bytes = if two {
+                b"Who tags box?\nWho tags red red lid?\n"
+            } else {
+                b"Who tags box?\nWho tags red lid?\n"
+            };
+            x.slot.root = item.plan.pin().unwrap();
+            x.slot.ppin = blake3::hash(item.plan_bytes).into();
+            x.slot.spin = blake3::hash(item.scope_bytes).into();
+            x.slot.budget = if two { 10 } else { 7 };
+            let admit = |extension: ext::Approval<'_>| {
+                let selection = anchor::Approval {
+                    extension_pin: extension.pin().unwrap(),
+                    ..goal.selection
+                };
+                let approved = masks::Approval {
+                    closed: true,
+                    lesson_pins: &pins,
+                    pair: 0,
+                    program: 0,
+                    anchor_pin: selection.pin().unwrap(),
+                };
+                (selection, approved)
+            };
+            let (selection, approved) = admit(x);
+            let mut cut = x;
+            cut.slot.masks[1] = if two { &[1, 2, 3] } else { &[1, 2] };
+            assert_eq!(
+                masks::freeze(approved, &entries, selection, cut).err(),
+                Some(E::Approval)
+            );
+            let (other, changed) = admit(cut);
+            assert_eq!(
+                masks::freeze(changed, &entries, other, cut).err(),
+                Some(E::UnsupportedChoice)
+            );
+
+            let freeze = || masks::freeze(approved, &entries, selection, x).unwrap();
+            let frozen = freeze();
+            let (lo, hi) = if two { (PATH, PATH) } else { (LO, HI) };
+            item.evidence = path::Evidence {
+                pin: x.slot.root,
+                earliest: Witness::Full(lo),
+                latest: Witness::Full(hi),
+            };
+            let binding = anchor::Binding {
+                positions: [2, x.embedding[2]],
+                mask_ranks: [1, if two { 3 } else { 2 }],
+                image: hi[2],
+            };
+            let proof = anchor::Evidence {
+                pin: approved.anchor_pin,
+                bindings: &[binding],
+            };
+            let checked = frozen.verify(item, proof);
+            let failure = |why| {
+                Err(anchor::Error::Extension(ext::Error::Replay(
+                    SlotFailure::Replay(0, why),
+                )))
+            };
+            if two {
+                let got = checked.unwrap();
+                assert_eq!(got.pivot, BINDINGS[0]);
+                assert_eq!(got.extension.embedding.steps, 10);
+                assert_eq!(&*got.extension.inserted, &[2, 3]);
+            } else {
+                assert_eq!(
+                    checked,
+                    Err(anchor::Error::Extension(ext::Error::Ambiguous))
+                );
+                let mut forged = item;
+                forged.evidence.earliest = Witness::Full(hi);
+                assert_eq!(
+                    freeze().verify(forged, proof),
+                    failure(path::Failure::Mismatch(path::Direction::Earliest))
+                );
+            }
+            let mut partial = item;
+            partial.evidence.latest = Witness::Missing;
+            assert_eq!(
+                freeze().verify(partial, proof),
+                failure(path::Failure::Incomplete)
+            );
+            let mut low = x;
+            low.slot.budget -= 1;
+            let (selection, approved) = admit(low);
+            let frozen = masks::freeze(approved, &entries, selection, low).unwrap();
+            assert_eq!(
+                frozen.verify(
+                    item,
+                    anchor::Evidence {
+                        pin: approved.anchor_pin,
+                        ..proof
+                    }
+                ),
+                failure(path::Failure::Budget)
+            );
+        }
+    });
+}
