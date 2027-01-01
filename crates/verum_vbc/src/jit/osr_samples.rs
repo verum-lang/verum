@@ -31,12 +31,30 @@ pub struct OsrSample {
     pub exits: OsrExits,
 }
 
+/// One compile decision for the current image. A pending OSR check may
+/// still succeed after a rejected body. Cache hits and live guards do not
+/// count as attempts. A missing PC means the decision had no address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionSample {
+    pub function_id: FunctionId,
+    /// Some(0) is the root, Some(n) a nested callee and None an OSR scan.
+    pub depth: Maybe<usize>,
+    pub metered: bool,
+    pub outcome: &'static str,
+    pub pc: Maybe<u32>,
+    pub attempts: u64,
+}
+
+type AdmissionKey = (u32, Maybe<usize>, bool, &'static str, Maybe<u32>);
+
 /// Retain the first 4096 distinct sites. Later sites contribute to the
 /// unattributed counts without evicting or merging any retained site.
 #[derive(Default)]
 pub struct OsrSamples {
     sites: OrderedMap<(u32, u32, u32), OsrExits>,
     unattributed: OsrExits,
+    admissions: OrderedMap<AdmissionKey, u64>,
+    admission_losses: u64,
 }
 
 impl OsrSamples {
@@ -80,6 +98,71 @@ impl OsrSamples {
             sum.entry_guards = sum.entry_guards.saturating_add(row.exits.entry_guards);
             sum
         })
+    }
+}
+
+impl OsrSamples {
+    pub(super) fn record_admission(
+        &mut self,
+        id: FunctionId,
+        depth: Maybe<usize>,
+        metered: bool,
+        outcome: &'static str,
+        pc: Maybe<u32>,
+    ) {
+        let key = (id.0, depth, metered, outcome, pc);
+        let count = if self.admissions.len() < MAX_ROWS {
+            self.admissions.entry(key).or_default()
+        } else {
+            self.admissions
+                .get_mut(&key)
+                .unwrap_or(&mut self.admission_losses)
+        };
+        *count = count.saturating_add(1);
+    }
+
+    pub(super) fn reject_body(
+        &mut self,
+        id: FunctionId,
+        depth: usize,
+        metered: bool,
+        reason: &super::JitRejectReason,
+    ) {
+        use super::JitRejectReason as R;
+        let (code, pc) = match reason {
+            R::MissingTypedFacts(_) => ("missing_facts", None),
+            R::InvalidTypedFacts(_) => ("invalid_facts", None),
+            R::NotPureNoAlloc(_) => ("not_pure_no_alloc", None),
+            R::UnsupportedValueRep { .. } => ("unsupported_value", None),
+            R::RegisterWindowTooLarge { .. } => ("register_window", None),
+            R::EmptyOrMissingBody(_) => ("missing_body", None),
+            R::RegionTooLarge { .. } => ("region_limit", None),
+            R::DecodeFailed { pc, .. } => ("decode_failed", Some(*pc)),
+            R::UnsupportedInstruction { pc, .. } => ("unsupported_instruction", Some(*pc)),
+            R::RegisterOutOfBounds { pc, .. } => ("register_bounds", Some(*pc)),
+            R::InvalidBranchTarget { pc, .. } => ("branch_target", Some(*pc)),
+            R::CalleeDepthExceeded { pc, .. } => ("depth_deferred", Some(*pc)),
+        };
+        self.record_admission(id, Some(depth), metered, code, pc);
+    }
+
+    pub fn admissions(&self) -> impl Iterator<Item = AdmissionSample> + '_ {
+        self.admissions
+            .iter()
+            .map(
+                |(&(id, depth, metered, outcome, pc), &attempts)| AdmissionSample {
+                    function_id: FunctionId(id),
+                    depth,
+                    metered,
+                    outcome,
+                    pc,
+                    attempts,
+                },
+            )
+    }
+
+    pub fn admission_losses(&self) -> u64 {
+        self.admission_losses
     }
 }
 

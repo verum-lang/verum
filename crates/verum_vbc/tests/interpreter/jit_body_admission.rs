@@ -749,3 +749,41 @@ fn direct_entry_reserves_the_peak_of_all_elided_guest_windows() {
         assert_eq!(state.baseline_jit().unwrap().live_frame_exits().returned, 1);
     }
 }
+
+#[cfg(feature = "dispatch_samples")]
+#[test]
+fn admission_profile_separates_failed_bodies_osr_and_live_probes() {
+    let m = image(false);
+    let state = unmetered(&m);
+    let copy = Arc::new((*m).clone());
+    let mut cache = JitCache::new(&m, 1);
+    assert!(cache.get_or_compile(&copy, ENTRY).is_none());
+    assert_eq!(cache.osr_samples().admissions().count(), 0);
+    for metered in [false, true] {
+        cache.select_metering(metered);
+        for _ in 0..3 {
+            assert!(cache.get_or_compile(&m, ENTRY).is_none());
+            assert_eq!(cache.skip_direct_entry(&state, ENTRY), !metered);
+            assert!(cache.get_or_compile_osr_loop(&m, ENTRY, 0).is_none());
+        }
+        let row = |depth| {
+            cache
+                .osr_samples()
+                .admissions()
+                .find(|r| r.function_id == ENTRY && r.depth == depth && r.metered == metered)
+                .unwrap()
+        };
+        let refusal = row(Some(0));
+        assert_eq!(refusal.outcome, "not_pure_no_alloc");
+        assert_eq!(refusal.attempts, 1);
+        assert_eq!(refusal.pc, None);
+        let scan = row(None);
+        assert_eq!(scan.outcome, "osr_no_verified_loop");
+        assert_eq!(scan.attempts, 1);
+    }
+    let samples = cache.osr_samples();
+    assert_eq!(samples.admissions().count(), 4);
+    assert_eq!(samples.admission_losses(), 0);
+    assert_eq!(samples.rows().count(), 0);
+    assert_eq!(cache.live_frame_exits(), LiveFrameExits::default());
+}

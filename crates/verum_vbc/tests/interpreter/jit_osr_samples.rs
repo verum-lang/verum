@@ -221,3 +221,36 @@ mod live {
         assert_eq!(cache.live_frame_exits(), combined);
     }
 }
+
+#[test]
+fn bounded_admissions_keep_relative_pc_and_do_not_pollute_exits() {
+    let mut samples = OsrSamples::default();
+    for i in 0..=MAX_ROWS {
+        samples.reject_body(
+            FunctionId(i as u32),
+            1,
+            false,
+            &crate::jit::verify::JitRejectReason::CalleeDepthExceeded {
+                pc: 9,
+                callee: FunctionId(7),
+            },
+        );
+    }
+    samples.reject_body(
+        FunctionId(0),
+        1,
+        false,
+        &crate::jit::verify::JitRejectReason::CalleeDepthExceeded {
+            pc: 9,
+            callee: FunctionId(7),
+        },
+    );
+    assert_eq!(samples.admissions().count(), MAX_ROWS);
+    let first = samples.admissions().next().unwrap();
+    assert_eq!(first.function_id, FunctionId(0));
+    assert_eq!(first.outcome, "depth_deferred");
+    assert_eq!(first.pc, Some(9));
+    assert_eq!(first.attempts, 2);
+    assert_eq!(samples.admission_losses(), 1);
+    assert_eq!(samples.totals(), OsrExits::default());
+}

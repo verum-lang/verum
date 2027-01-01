@@ -388,15 +388,15 @@ impl JitCache {
 
     fn run_readers(
         &mut self,
-        state: &mut InterpreterState,
-        caller: FunctionId,
+        frame: ReaderFrame<'_>,
         pc: u32,
         route: BorrowedRoute,
     ) -> InterpreterResult<bool> {
+        let caller = frame.caller;
         let index = match route {
             BorrowedRoute::Native(index) => index,
             BorrowedRoute::Prepare | BorrowedRoute::Link => {
-                let Some(index) = self.resolve_readers(state, caller, pc, route) else {
+                let Some(index) = self.resolve_readers(frame.state, caller, pc, route) else {
                     return Ok(false);
                 };
                 index
@@ -410,7 +410,7 @@ impl JitCache {
         };
         let count = group.results.len() as u64;
         let mut returned = 0;
-        let result = group.invoke(state, caller, body, &mut returned);
+        let result = group.invoke(frame, body, &mut returned);
         if count > 1 && returned != 0 {
             self.borrowed_exits = self.borrowed_exits.saturating_add(1);
             self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
@@ -418,6 +418,26 @@ impl JitCache {
         // The first reader is final even on an error in the second entry.
         self.exits.returned = self.exits.returned.saturating_add(returned);
         result
+    }
+}
+
+/// One uninterrupted dispatch in a validated guest frame. The borrow
+/// ends before the cache returns to dispatch, even on a failed transfer.
+/// A fresh loan, room and fuel checks still belong to each reader.
+struct ReaderFrame<'a> {
+    state: &'a mut InterpreterState,
+    caller: FunctionId,
+}
+
+impl<'a> ReaderFrame<'a> {
+    #[inline]
+    fn open(state: &'a mut InterpreterState, caller: FunctionId) -> Option<Self> {
+        if live_allowance(state, state.config.max_instructions).is_some()
+            || !handlers::can_group_readers(state, caller)
+        {
+            return None;
+        }
+        Some(Self { state, caller })
     }
 }
 
@@ -487,11 +507,11 @@ impl Group {
     #[inline(never)]
     fn invoke(
         &self,
-        state: &mut InterpreterState,
-        caller: FunctionId,
+        frame: ReaderFrame<'_>,
         body: &super::borrowed_calls::Body,
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
+        let ReaderFrame { state, caller } = frame;
         let Some(first) = self.admit(state, caller, true) else {
             return Ok(false);
         };
@@ -533,9 +553,14 @@ impl Group {
         // Compare the two admission snapshots. The first precedes all
         // writes and the second follows the edge. Neither a matching slot
         // alone nor the pointer alone authorizes reusing a validated view.
+        // Group::accepts excludes runtime calls and writable views. The
+        // committed scalar edge requires direct registers and no watches,
+        // and can only publish scalar slots, their drops, the PC and steps.
+        // No dispatch, frame change or new native cell can intervene here.
+        debug_assert!(handlers::can_group_readers(state, caller));
         if state.reg_base() == base
+            && state.pc() == edge.next_pc
             && live_allowance(state, state.config.max_instructions).is_none()
-            && handlers::can_group_readers(state, caller)
             && let Some(second) = next.admit(state, caller, false)
             && first.loan.same_binding(&second.loan)
         {
@@ -652,15 +677,13 @@ pub(crate) fn execute(
     }) else {
         return Ok(false);
     };
-    if live_allowance(state, state.config.max_instructions).is_some()
-        || !handlers::can_group_readers(state, caller)
-    {
-        return Ok(false);
-    }
-    let Some(mut cache) = state.take_active_baseline_jit() else {
+    let Some(frame) = ReaderFrame::open(state, caller) else {
         return Ok(false);
     };
-    let result = cache.run_readers(state, caller, pc, route);
+    let Some(mut cache) = frame.state.take_active_baseline_jit() else {
+        return Ok(false);
+    };
+    let result = cache.run_readers(frame, pc, route);
     state.baseline_jit = Some(cache);
     result
 }

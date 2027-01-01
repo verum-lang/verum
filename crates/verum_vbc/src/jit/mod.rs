@@ -49,7 +49,7 @@ pub use backend::{
     host_native_arch, host_supports_native_jit, EmittedCode, NativeArch, PcMapEntry, X86CallingConv,
 };
 #[cfg(feature = "dispatch_samples")]
-pub use osr_samples::{OsrExits, OsrSample, OsrSamples};
+pub use osr_samples::{AdmissionSample, OsrExits, OsrSample, OsrSamples};
 pub use runtime_bridge::RuntimeBridgeStats;
 
 use crate::instruction::Reg;
@@ -1212,6 +1212,8 @@ impl JitCache {
                 }
             },
         );
+        #[cfg(feature = "dispatch_samples")]
+        let candidates = !verified_loops.is_empty() || !chains.is_empty();
         let compiled = Self::install_osr_group(
             &mut self.arena,
             verified_loops,
@@ -1219,6 +1221,20 @@ impl JitCache {
             metered,
             module,
             &self.slots,
+        );
+        #[cfg(feature = "dispatch_samples")]
+        self.osr_samples.record_admission(
+            FunctionId(idx as u32),
+            None,
+            metered,
+            if !compiled.is_empty() {
+                "osr_installed"
+            } else if candidates {
+                "osr_install_declined"
+            } else {
+                "osr_no_verified_loop"
+            },
+            None,
         );
         self.slots[idx] = if compiled.is_empty() {
             JitSlot::Interpreted
@@ -1520,6 +1536,10 @@ impl JitCache {
                 }
             },
         );
+        #[cfg(feature = "dispatch_samples")]
+        if let Err(reason) = &verified {
+            self.osr_samples.reject_body(func_id, depth, metered, reason);
+        }
         let fallback = || pending.map_or(JitSlot::Interpreted, JitSlot::CheckLoops);
         let mut region = match verified {
             Ok(r) => r,
@@ -1542,18 +1562,30 @@ impl JitCache {
 
         if !verify::expand_inline_leaves(&mut region) {
             self.slots[idx] = fallback();
+            #[cfg(feature = "dispatch_samples")]
+            self.osr_samples
+                .record_admission(func_id, Some(depth), metered, "inline_expansion", None);
             return CompileSlotOutcome::Rejected;
         }
         let Some(bounds) = segment_bounds(&region, module, &self.slots) else {
             self.slots[idx] = fallback();
+            #[cfg(feature = "dispatch_samples")]
+            self.osr_samples
+                .record_admission(func_id, Some(depth), metered, "segment_bounds", None);
             return CompileSlotOutcome::Rejected;
         };
         let Ok(emitted) = emit_host_region(&region, metered) else {
             self.slots[idx] = fallback();
+            #[cfg(feature = "dispatch_samples")]
+            self.osr_samples
+                .record_admission(func_id, Some(depth), metered, "emit_failed", None);
             return CompileSlotOutcome::Rejected;
         };
         let Ok(ptr) = self.arena.allocate(emitted.code.as_slice()) else {
             self.slots[idx] = fallback();
+            #[cfg(feature = "dispatch_samples")]
+            self.osr_samples
+                .record_admission(func_id, Some(depth), metered, "arena_failed", None);
             return CompileSlotOutcome::Rejected;
         };
         let deopt_slot_maps = take_deopt_rows(&mut region, &emitted.deopt_pcs);
@@ -1582,6 +1614,9 @@ impl JitCache {
             deopt_slot_maps,
         };
         self.slots[idx] = JitSlot::Compiled(Box::new(entry));
+        #[cfg(feature = "dispatch_samples")]
+        self.osr_samples
+            .record_admission(func_id, Some(depth), metered, "body_installed", None);
         CompileSlotOutcome::Compiled
     }
 }

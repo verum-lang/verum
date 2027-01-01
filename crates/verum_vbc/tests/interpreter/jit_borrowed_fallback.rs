@@ -1108,9 +1108,24 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
     };
     assert_eq!(attempts(&fast), 1);
     assert_eq!(hits(&fast), (0, 0));
+    // The two entries may share their caller checks only between the
+    // initial Ref and the committed edge. Re-enter the same site with
+    // observation enabled and with a layout-compatible foreign receiver.
+    for (counting, kind, expected) in [
+        (true, ROW, 1),
+        (false, OTHER, 1),
+        (false, ROW, 2),
+    ] {
+        fast.state.config.count_instructions = counting;
+        slow.state.config.count_instructions = counting;
+        let expected_value = run(&mut slow, kind, 7);
+        assert_eq!(expected_value, 2);
+        assert_eq!(run(&mut fast, kind, 7), expected_value);
+        assert_eq!(attempts(&fast), expected);
+    }
     fails(&mut slow);
     fails(&mut fast);
-    assert_eq!(attempts(&fast), 2);
+    assert_eq!(attempts(&fast), 3);
     assert_eq!(
         fast.state.call_stack.stack_trace(),
         slow.state.call_stack.stack_trace()
