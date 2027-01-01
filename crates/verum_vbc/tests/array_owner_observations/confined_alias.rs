@@ -288,29 +288,30 @@ fn a_second_slot_can_return_the_first_reader_after_two_handoffs() {
     check_handoffs(variants(Use::Capture), |_, pair, _| pair);
 }
 
+fn identities(vm: &Interpreter, array: Value, len: i64) -> [(*mut u8, u32, u16); 2] {
+    let owner = array.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+    let backing = backing_of(vm, array, len);
+    [owner, backing].map(|address| {
+        let live = vm.state.heap.get_object(address).unwrap();
+        (address, live.generation(), live.epoch())
+    })
+}
+
 fn check_handoffs(machines: [Interpreter; 3], extract: impl Fn(&Interpreter, Value, i64) -> Value) {
     for mut vm in machines {
         vm.state.config.jit_policy = JitPolicy::Disabled;
         vm.state.config.cbgr_enabled = true;
         vm.state.config.timeout_ms = 0;
         vm.state.config.max_instructions = 0;
-        let identities = |vm: &Interpreter, pair: Value| {
-            let owner = pair.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
-            let backing = backing_of(vm, pair, 2);
-            [owner, backing].map(|address| {
-                let live = vm.state.heap.get_object(address).unwrap();
-                (address, live.generation(), live.epoch())
-            })
-        };
         let mut escaped = List::new();
         // Capture on turn zero survives a second return into the same
         // output and a third return after the reader itself was replaced.
         for (x, selected) in [(5, 2), (41, 0), (-8, 1), (99, 0)] {
             let result = run(&mut vm, x, selected);
             let pair = extract(&vm, result, x);
-            escaped.push((pair, identities(&vm, pair), x + selected));
+            escaped.push((pair, identities(&vm, pair, 2), x + selected));
             for &(old, expected, first) in &escaped {
-                assert_eq!(identities(&vm, old), expected);
+                assert_eq!(identities(&vm, old, 2), expected);
                 assert_eq!(
                     vm.state.list_elements(old).unwrap().as_slice(),
                     &[Value::from_i64(first), Value::from_i64(19)]
@@ -322,9 +323,8 @@ fn check_handoffs(machines: [Interpreter; 3], extract: impl Fn(&Interpreter, Val
 
 // Both arms feed one Ret at the same Call site. Only the producer publishes
 // the selected pair. The caller replaces its read-only slot on every turn.
-#[test]
 #[rustfmt::skip]
-fn a_pair_returned_through_a_container_survives_later_direct_returns() {
+fn branched_returns() -> [Interpreter; 3] {
     let mut m = VbcModule::new("branched_return".into());
     let mut define = |id: FunctionId, name: &str, params: usize, result: TypeRef, code: &[I]| {
         let mut f = FunctionDescriptor::new(m.intern_string(name));
@@ -377,10 +377,128 @@ fn a_pair_returned_through_a_container_survives_later_direct_returns() {
         I::GetE { dst: Reg(8), arr: outer, idx: Reg(7) },
         I::Ret { value: Reg(8) },
     ]);
-    check_handoffs(module_machines(m), |vm, result, x| {
-        let elements = vm.state.list_elements(result).unwrap();
-        assert_eq!(elements.len(), 2);
-        assert_eq!(elements[1].try_as_i64(), Some(3 * x + 3));
-        elements[0]
-    });
+    module_machines(m)
+}
+
+fn selected_pair(vm: &Interpreter, result: Value, x: i64) -> Value {
+    let elements = vm.state.list_elements(result).unwrap();
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[1].try_as_i64(), Some(3 * x + 3));
+    elements[0]
+}
+
+#[test]
+fn a_pair_returned_through_a_container_survives_later_direct_returns() {
+    check_handoffs(branched_returns(), selected_pair);
+}
+
+#[test]
+fn a_published_pair_survives_budget_stops_and_caller_reentry() {
+    use verum_vbc::bytecode::decode_instruction;
+
+    let pending = |vm: &Interpreter, id| {
+        let frame = vm.state.call_stack.current().unwrap();
+        assert_eq!(frame.function, id);
+        let f = vm.state.module.get_function(id).unwrap();
+        let mut pc = (f.bytecode_offset + frame.pc) as usize;
+        decode_instruction(&vm.state.module.bytecode, &mut pc).unwrap()
+    };
+    for mut vm in branched_returns() {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.cbgr_enabled = true;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        run(&mut vm, 5, 2);
+        let start = vm.state.global_instruction_count;
+        let x = 41;
+        // Five setup instructions, three turns of ten caller and ten
+        // producer instructions, then ListPush and Ret. Each failed charge
+        // advances the counter once and leaves the current PC unpaid.
+        let stopped = |err, paid: u64| {
+            assert!(
+                matches!(err, InterpreterError::InstructionLimitExceeded { count, limit }
+                if (count, limit) == (start + paid + 1, start + paid))
+            );
+        };
+        vm.state.config.max_instructions = start + 14;
+        let args = [Value::from_i64(x), Value::from_i64(0)];
+        stopped(vm.execute_function_with_args(ID, &args).unwrap_err(), 14);
+        assert!(matches!(
+            pending(&vm, FunctionId(1)),
+            I::GetE {
+                dst: Reg(8),
+                arr: Reg(3),
+                idx: Reg(7)
+            }
+        ));
+        let outer = vm.state.get_reg(Reg(3));
+        let old = vm.state.get_reg(Reg(4));
+        let expected = identities(&vm, old, 2);
+        let outer_ids = identities(&vm, outer, 1);
+        let slot = vm.state.reg_base() + 4;
+        let (generation, epoch) = vm.state.registers.get_generation_epoch(slot);
+        let check = |vm: &Interpreter, len| {
+            assert_eq!(identities(vm, outer, len), outer_ids);
+            assert_eq!(vm.state.list_elements(outer).unwrap()[0], old);
+            assert_eq!(identities(vm, old, 2), expected);
+            assert_eq!(
+                vm.state.list_elements(old).unwrap().as_slice(),
+                &[Value::from_i64(x), Value::from_i64(19)]
+            );
+        };
+        check(&vm, 1);
+
+        // The second producer has reused r4 and is returning directly.
+        vm.state.config.max_instructions = start + 35 + 1;
+        stopped(dispatch_loop_table(&mut vm.state).unwrap_err(), 36);
+        assert!(matches!(
+            pending(&vm, FunctionId(1)),
+            I::Ret { value: Reg(8) }
+        ));
+        assert_eq!(vm.state.reg_base() + 4, slot);
+        assert!(!vm.state.registers.validate_ref(slot, generation, epoch));
+        let direct = vm.state.get_reg(Reg(8));
+        assert_eq!(direct, vm.state.get_reg(Reg(4)));
+        assert_ne!(direct, old);
+        let direct_ids = identities(&vm, direct, 2);
+        check(&vm, 1);
+
+        // Both ordinary aliases have been replaced. The container alone
+        // preserves the original pair in the guest at this point.
+        vm.state.config.max_instructions = start + 39 + 2;
+        stopped(dispatch_loop_table(&mut vm.state).unwrap_err(), 41);
+        assert!(matches!(
+            pending(&vm, ID),
+            I::GetE {
+                dst: Reg(6),
+                arr: SAVED,
+                idx: Reg(7)
+            }
+        ));
+        assert_eq!(vm.state.get_reg(SAVED), direct);
+        assert!(vm.state.get_reg(Reg(5)).is_unit());
+        assert_eq!(vm.state.get_reg(Reg(8)).try_as_i64(), Some(x));
+        check(&vm, 1);
+
+        vm.state.config.max_instructions = start + 67 + 3;
+        let result = dispatch_loop_table(&mut vm.state).unwrap();
+        assert_eq!(vm.state.global_instruction_count, start + 70);
+        assert_eq!(result, outer);
+        check(&vm, 2);
+        assert_eq!(selected_pair(&vm, result, x), old);
+
+        vm.state.config.max_instructions = 0;
+        let next = run(&mut vm, -8, 1);
+        let fresh = selected_pair(&vm, next, -8);
+        assert_eq!(
+            vm.state.list_elements(fresh).unwrap()[0].try_as_i64(),
+            Some(-7)
+        );
+        check(&vm, 2);
+        assert_eq!(identities(&vm, direct, 2), direct_ids);
+        assert_eq!(
+            vm.state.list_elements(direct).unwrap().as_slice(),
+            &[Value::from_i64(x + 1), Value::from_i64(19)]
+        );
+    }
 }
