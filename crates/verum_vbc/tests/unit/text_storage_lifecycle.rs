@@ -779,10 +779,10 @@ fn trim_drop_after_gete_cannot_consume_the_list_element() {
     assert_eq!(vm.state.list_elements(list).unwrap()[0].to_bits(), first.to_bits());
 }
 
-fn structural_eq_vm() -> (Interpreter, crate::FunctionId) {
+fn generic_comparison_vm(eq: bool) -> (Interpreter, crate::FunctionId) {
     use crate::{Instruction, Reg};
     string_vm(Instruction::CmpG {
-        eq: true,
+        eq,
         dst: Reg(0),
         a: Reg(0),
         b: Reg(1),
@@ -792,7 +792,7 @@ fn structural_eq_vm() -> (Interpreter, crate::FunctionId) {
 
 #[test]
 fn structural_equality_borrows_split_and_trim_results_across_calls() {
-    let (mut vm, id) = structural_eq_vm();
+    let (mut vm, id) = generic_comparison_vm(true);
     let input = vm
         .alloc_string("one/two/   longer name /longer name/a\0b")
         .unwrap();
@@ -845,7 +845,7 @@ fn structural_equality_borrows_split_and_trim_results_across_calls() {
 
 #[test]
 fn structural_equality_preserves_non_text_and_malformed_rendering() {
-    let (mut vm, id) = structural_eq_vm();
+    let (mut vm, id) = generic_comparison_vm(true);
     let malformed = owned(&mut vm, b"\xff", 1);
     let another = owned(&mut vm, b"\xff", 1);
     let replacement = Value::from_small_string("\u{fffd}").unwrap();
@@ -866,11 +866,68 @@ fn structural_equality_preserves_non_text_and_malformed_rendering() {
 }
 
 #[test]
+fn generic_order_borrows_utf8_split_and_trim_fields_and_keeps_rendered_order() {
+    let (mut vm, id) = generic_comparison_vm(false);
+    let input = vm.alloc_string("a/aa/猫猫/  longer name  /longer name/a\0b/").unwrap();
+    let sep = Value::from_small_string("/").unwrap();
+    let list = split_checked(&mut vm.state, input, sep).unwrap();
+    let fields = vm.state.list_elements(list).unwrap();
+    let [a, aa, cats, padded, long, nul, empty] = fields.as_slice() else {
+        panic!()
+    };
+    let (a, aa, cats, padded, long, nul, empty) = (*a, *aa, *cats, *padded, *long, *nul, *empty);
+    let trimmed = trim_checked(&mut vm.state, padded, Value::from_i64(0)).unwrap();
+    let on_heap = owned(&mut vm, "猫猫".as_bytes(), 8);
+    let before = vm.state.heap.stats().total_allocs;
+    for (left, right, sign) in [
+        (empty, a, -1_i64),
+        (a, aa, -1),
+        (a, nul, -1),
+        (aa, nul, 1),
+        (cats, on_heap, 0),
+        (cats, long, 1),
+        (long, trimmed, 0),
+        (padded, long, -1),
+    ] {
+        for (l, r, expected) in [(left, right, sign), (right, left, -sign)] {
+            assert_eq!(
+                with_direct_utf8(&vm.state, l, r, str::cmp).unwrap(),
+                Some(expected.cmp(&0))
+            );
+            let result = vm.execute_function_with_args(id, &[l, r]).unwrap();
+            assert_eq!(result.try_as_i64(), Some(expected));
+        }
+    }
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    assert_eq!(vm.state.list_elements(list).unwrap()[4].to_bits(), long.to_bits());
+
+    // Generic order uses replacement characters for malformed UTF-8.
+    // Byte-exact comparison would order 0xff after the replacement.
+    let malformed = owned(&mut vm, b"\xff", 1);
+    let view = Value::from_ptr(vm.state.heap.alloc_byte_literal(b"\xff").unwrap().as_ptr());
+    let replacement = Value::from_small_string("\u{fffd}").unwrap();
+    for left in [malformed, view] {
+        assert_eq!(with_direct_utf8(&vm.state, left, replacement, str::cmp).unwrap(), None);
+        let result = vm.execute_function_with_args(id, &[left, replacement]).unwrap();
+        assert_eq!(result.try_as_i64(), Some(0));
+    }
+}
+
+#[test]
 fn structural_equality_rechecks_both_read_grants_after_success() {
+    recheck_comparison_grants(true);
+}
+
+#[test]
+fn generic_order_rechecks_both_read_grants_after_success() {
+    recheck_comparison_grants(false);
+}
+
+fn recheck_comparison_grants(eq: bool) {
     use crate::Reg;
     for reverse in [false, true] {
         for buffer in [false, true] {
-            let (mut vm, id) = structural_eq_vm();
+            let (mut vm, id) = generic_comparison_vm(eq);
             let subject = owned(&mut vm, b"value", 10);
             let peer = Value::from_small_string("value").unwrap();
             let args = if reverse {
@@ -878,7 +935,12 @@ fn structural_equality_rechecks_both_read_grants_after_success() {
             } else {
                 [subject, peer]
             };
-            assert!(vm.execute_function_with_args(id, &args).unwrap().as_bool());
+            let result = vm.execute_function_with_args(id, &args).unwrap();
+            if eq {
+                assert!(result.as_bool());
+            } else {
+                assert_eq!(result.try_as_i64(), Some(0));
+            }
             let storage = TextStorage::checked(&vm.state, subject).unwrap();
             let caps = storage.object.header().capabilities;
             if buffer {

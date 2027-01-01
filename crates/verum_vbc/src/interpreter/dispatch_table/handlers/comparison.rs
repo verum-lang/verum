@@ -557,7 +557,7 @@ fn runtime_type_name_for_eq(v: &Value, state: &InterpreterState) -> Option<Strin
     resolved.map(|(_, name)| name)
 }
 
-/// CmpG (0x3D) - Generic comparison via Ord protocol.
+/// CmpG (0x4D) - Generic comparison via Ord protocol.
 ///
 /// Encoding: opcode + dst:reg + a:reg + b:reg + protocol_id:varint
 /// Effect: Sets `dst` to ordering value (-1 for Less, 0 for Equal, 1 for Greater).
@@ -619,10 +619,12 @@ pub(in super::super) fn handle_cmpg(
             0
         }
     } else if va.is_small_string() || vb.is_small_string() || (va.is_ptr() && vb.is_ptr()) {
-        // String comparison
-        let str_a = extract_string(&va, state);
-        let str_b = extract_string(&vb, state);
-        match str_a.cmp(&str_b) {
+        // Borrow both live Text values for the duration of this read.
+        // Byte views and malformed UTF-8 retain the original rendered order.
+        // A denied read must propagate before fallback or publication.
+        let order = super::text_storage::with_direct_utf8(state, va, vb, str::cmp)?
+            .unwrap_or_else(|| extract_string(&va, state).cmp(&extract_string(&vb, state)));
+        match order {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Greater => 1,
             std::cmp::Ordering::Equal => 0,
