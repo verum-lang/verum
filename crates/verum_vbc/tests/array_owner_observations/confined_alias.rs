@@ -7,12 +7,14 @@ use verum_vbc::{instruction::BinaryIntOp, jit::JitPolicy};
 enum Use {
     Read,
     Replace,
+    Capture,
     Return,
     Store,
 }
 
 const SAVED: Reg = Reg(10);
 const BOXED: Reg = Reg(14);
+const CAPTURED: Reg = Reg(14);
 
 // Keep the loop and the conditional copy visible as one instruction per line.
 #[rustfmt::skip]
@@ -39,6 +41,9 @@ fn variants(usage: Use) -> [Interpreter; 3] {
         else { I::LoadI { dst: Reg(8), value: 3 } },
         I::LoadI { dst: Reg(12), value: 0 },
     ]);
+    if usage == Use::Capture {
+        ops.push(I::LoadUnit { dst: CAPTURED });
+    }
     if usage == Use::Store {
         ops.push(I::NewList { dst: BOXED, capacity_hint: 1 });
     }
@@ -50,13 +55,24 @@ fn variants(usage: Use) -> [Interpreter; 3] {
         I::GetE { dst: Reg(5), arr: Reg(4), idx: Reg(13) },
         I::GetE { dst: Reg(6), arr: Reg(4), idx: Reg(2) },
     ]);
+    if usage == Use::Capture {
+        // SAVED is overwritten every turn, including after the capture.
+        ops.extend([
+            I::Mov { dst: SAVED, src: Reg(4) },
+            I::GetE { dst: Reg(11), arr: SAVED, idx: Reg(13) },
+        ]);
+    }
     if usage != Use::Replace {
         ops.extend([
             I::CmpI { op: CompareOp::Eq, dst: Reg(9), a: Reg(12), b: Reg(1) },
             I::JmpNot { cond: Reg(9), offset: if usage == Use::Store { 4 } else { 2 } },
         ]);
     }
-    ops.push(I::Mov { dst: SAVED, src: Reg(4) });
+    ops.push(if usage == Use::Capture {
+        I::Mov { dst: CAPTURED, src: SAVED }
+    } else {
+        I::Mov { dst: SAVED, src: Reg(4) }
+    });
     if usage == Use::Store {
         // The list is now the only witness to the escape beyond the drop.
         ops.extend([
@@ -83,8 +99,9 @@ fn variants(usage: Use) -> [Interpreter; 3] {
             ]);
             TypeRef::Concrete(TypeId::INT)
         }
-        Use::Return => {
-            ops.push(I::Ret { value: SAVED });
+        Use::Return | Use::Capture => {
+            let value = if usage == Use::Capture { CAPTURED } else { SAVED };
+            ops.push(I::Ret { value });
             array_type()
         }
         Use::Store => {
@@ -263,5 +280,37 @@ fn fuel_stop_before_the_last_gete_exposes_the_last_pair() {
         // The host observed the owner at the stop. Resuming must not
         // reinstate the revoked permission to retire it.
         check(&vm);
+    }
+}
+
+#[test]
+fn a_second_slot_can_return_the_first_reader_after_two_handoffs() {
+    for mut vm in variants(Use::Capture) {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.cbgr_enabled = true;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        let identities = |vm: &Interpreter, pair: Value| {
+            let owner = pair.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+            let backing = backing_of(vm, pair, 2);
+            [owner, backing].map(|address| {
+                let live = vm.state.heap.get_object(address).unwrap();
+                (address, live.generation(), live.epoch())
+            })
+        };
+        let mut escaped = List::new();
+        // Capture on turn zero survives a second return into the same
+        // output and a third return after the reader itself was replaced.
+        for (x, selected) in [(5, 2), (41, 0), (-8, 1), (99, 0)] {
+            let pair = run(&mut vm, x, selected);
+            escaped.push((pair, identities(&vm, pair), x + selected));
+            for &(old, expected, first) in &escaped {
+                assert_eq!(identities(&vm, old), expected);
+                assert_eq!(
+                    vm.state.list_elements(old).unwrap().as_slice(),
+                    &[Value::from_i64(first), Value::from_i64(19)]
+                );
+            }
+        }
     }
 }
