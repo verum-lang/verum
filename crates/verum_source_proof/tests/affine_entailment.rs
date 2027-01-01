@@ -3,6 +3,8 @@
 mod branches;
 #[path = "affine_entailment/module.rs"]
 mod module;
+#[path = "affine_entailment/paths.rs"]
+mod paths;
 
 use serde_json::{Value, json};
 use verum_source_proof::{

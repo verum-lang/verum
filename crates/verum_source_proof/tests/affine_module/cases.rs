@@ -552,3 +552,53 @@ fn aggregate_limit_is_checked_before_reading_any_evidence() {
     assert_eq!(error["code"], "byte_limit");
     assert_eq!(error["address"]["function"], 16);
 }
+
+#[test]
+fn a_mixed_file_binds_the_same_source_to_distinct_if_profiles() {
+    let mut case = Case::new(false);
+    let file = FilePlan::prepare(&case.src, Scope::WholeFile).unwrap();
+    let target = branches::path_statement(file.selections().nth(1).unwrap()).unwrap();
+    let s = pin(&target);
+    let mut args = case.args();
+    args[8] = branches::PATH_PROFILE;
+    assert_eq!(
+        no_io(&args, &case.src).unwrap_err()["code"],
+        "statement_mismatch"
+    );
+    args[9] = &s;
+    assert_eq!(
+        no_io(&args, &case.src).unwrap_err()["code"],
+        "approval_mismatch"
+    );
+    let (_, bytes) = no_io(
+        &[
+            "--approve",
+            &case.whole,
+            "keep",
+            direct::PROFILE,
+            &case.targets[0],
+            "floor_at_zero",
+            branches::PATH_PROFILE,
+            &s,
+        ],
+        &case.src,
+    )
+    .unwrap();
+    case.approval = sha256(&bytes).into();
+    case.targets[1] = s;
+    case.packets[1]["statement_sha256"] = json!(case.targets[1]);
+    let run_paths = |case: &Case| {
+        let mut args = case.args();
+        args[0] = "--replay-detailed";
+        args[8] = branches::PATH_PROFILE;
+        case.execute(&args)
+    };
+    assert_eq!(run_paths(&case).unwrap_err()["code"], "selector_mismatch");
+    case.packets[1]["records"][0]["arm"] = json!("5:then");
+    case.packets[1]["records"][1]["arm"] = json!("5:else");
+    assert_eq!(run_paths(&case).unwrap().0, 0);
+    case.packets[1]["records"].as_array_mut().unwrap().pop();
+    let error = run_paths(&case).unwrap_err();
+    assert_eq!(error["first_missing"]["address"]["arm"], "5:else");
+    assert!(error.get("functions").is_none());
+}

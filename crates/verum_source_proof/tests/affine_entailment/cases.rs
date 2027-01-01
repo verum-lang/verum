@@ -93,3 +93,36 @@ fn the_conditional_mode_and_both_pins_precede_loading_any_proof() {
         assert_eq!(error.response()["code"], cause);
     }
 }
+
+#[test]
+fn only_the_final_path_is_active_and_the_paths_cli_checks_its_pin_first() {
+    // Both earlier leaves contradict x >= 0. The last one must supply the
+    // component witness even when the first pair has been discharged.
+    let source = r"@verify(formal)
+fn pick(x: Int) -> Int
+    requires x >= 0
+    ensures result >= 0
+{ if x < 0 { 0 } else { if x < 0 { 1 } else { x } } }";
+    let plan = build_integer(source, "pick").unwrap();
+    let p = sha256(line(&plan).unwrap().as_slice());
+    let (_, statement) = run(&["--statement-paths", "pick", &p], source, unopened).unwrap();
+    let s = sha256(statement.as_slice());
+    let args = ["--replay-paths", "pick", &p, &s, "packet"];
+    let mut wrong = args;
+    wrong[3] = "wrong";
+    assert_eq!(
+        run(&wrong, source, unopened).unwrap_err().response()["code"],
+        "statement_mismatch"
+    );
+    let id = &plan.ensures[0].conjuncts[0].id;
+    let data = json!({"statement_sha256":s,"domain_inputs":[0],"records":[
+        {"id":id,"arm":"10:then","proof":{"kind":"unreachable","weights":[1,1]}},
+        {"id":id,"arm":"10:else/9:then","proof":{"kind":"unreachable","weights":[1,0,1]}},
+        {"id":id,"arm":"10:else/9:else","proof":{"kind":"prove","inputs":[0],"weights":[[0,0,1]]}}
+    ]});
+    let (code, bytes) = run(&args, source, |_| line(&data)).unwrap();
+    assert_eq!(code, 0);
+    let out: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(out["profile"], entailment::branches::PATH_PROFILE);
+    assert_eq!(out["records"][2]["outcome"], "proved");
+}

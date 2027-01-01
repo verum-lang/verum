@@ -1,6 +1,6 @@
 //! Whole-file affine entailment over mathematical Int. The receiver pins
-//! int_plan --whole-file and every ordered --statement-all / --statement-if
-//! output (including its final LF) before accepting any evidence.
+//! int_plan --whole-file and every ordered --statement-all, --statement-if or
+//! --statement-paths output (including its final LF) before accepting any evidence.
 //! Only a complete replay returns a receipt. A rejected tail invalidates
 //! the aggregate even if an earlier function has a real counterexample.
 use super::{
@@ -284,6 +284,10 @@ impl Approved {
                 branches::PROFILE => (
                     branches::statement(selection),
                     branches::replay_indexed as Replay,
+                ),
+                branches::PATH_PROFILE => (
+                    branches::path_statement(selection),
+                    branches::replay_paths_indexed as Replay,
                 ),
                 _ => return Err(Failure::Projection.into()),
             };

@@ -5,7 +5,8 @@
 //! affine-module --replay WHOLE A NAME PROFILE S FILE [NAME PROFILE S FILE ...]
 //! affine-module --replay-detailed WHOLE A NAME PROFILE S FILE [NAME PROFILE S FILE ...]
 //!
-//! WHOLE pins int_plan --whole-file. S pins --statement-all or --statement-if.
+//! WHOLE pins int_plan --whole-file. S pins the exact statement line,
+//! obtained via --statement-all, --statement-if or --statement-paths.
 //! A pins the --approve output. Hash each entire compact JSON line with LF.
 //! Exit 0 for targets only or proved, 1 for complete refutations, 2 for gaps.
 //! Function and record are zero-based. The record is the ordered statement
@@ -168,7 +169,10 @@ fn run<R: Read>(
     let mut targets = List::new();
     for (i, group) in tail.chunks_exact(width).enumerate() {
         let (declaration, profile, statement_sha256) = (group[0], group[1], group[2]);
-        if !matches!(profile, direct::PROFILE | branches::PROFILE) {
+        if !matches!(
+            profile,
+            direct::PROFILE | branches::PROFILE | branches::PATH_PROFILE
+        ) {
             return Err(at("unsupported_profile", Some(i)));
         }
         targets.push(Target {

@@ -1,4 +1,4 @@
-//! Two exhaustive arms of one affine integer comparison. Each component has
+//! Exhaustive paths through affine integer comparisons. Each component has
 //! a separate proof on each arm. Inactivity needs a checked contradiction,
 //! and at least one arm must exhibit an input for that component.
 //! A conjunction in the consequent needs every row. A flat disjunction
@@ -11,39 +11,51 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write;
+use verum_common::Text;
 
 pub const PROFILE: &str = "verum-int-affine-entailment-if/1";
 
+/// Explicit opt-in. Even a two-leaf statement has different addresses and pin.
+pub const PATH_PROFILE: &str = "verum-int-affine-entailment-if/2";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Single,
+    Paths,
+}
+
 #[derive(Serialize)]
-struct Arm {
-    name: &'static str,
+struct Step {
+    select: usize,
+    arm: &'static str,
     guard: Linear,
+}
+
+struct Arm {
+    name: Text,
+    steps: List<Step>,
     definition: Linear,
 }
 
 #[derive(Serialize)]
 struct Obligation<'a> {
-    arm: &'static str,
+    arm: Text,
     #[serde(flatten)]
     goal: Goal<'a>,
 }
 
 struct Review<'a> {
+    profile: &'static str,
     plan: &'a Plan,
     domain: List<Linear>,
-    arms: [Arm; 2],
+    arms: List<Arm>,
     goals: List<Obligation<'a>>,
 }
 
-fn arms(mut rest: &[Op], n: usize) -> Result<[Arm; 2]> {
-    let Some((&Op::Integer(IntOp::Select), prefix)) = rest.split_last() else {
-        return Err(Refusal("unsupported_body"));
-    };
-    rest = prefix;
-    let no = Linear::read(&mut rest, n, false)?;
-    let yes = Linear::read(&mut rest, n, false)?;
-    let (op, difference) = Linear::comparison(&mut rest, n, false)?;
-    if !rest.is_empty() || !matches!(op, IntOp::Le | IntOp::Lt | IntOp::Ge | IntOp::Gt) {
+fn guards(rest: &mut &[Op], n: usize, root: bool) -> Result<[Linear; 2]> {
+    let (op, difference) = Linear::comparison(rest, n, false)?;
+    if (root && !rest.is_empty()) || !matches!(op, IntOp::Le | IntOp::Lt | IntOp::Ge | IntOp::Gt) {
         return Err(Refusal("unsupported_guard"));
     }
     let mut normalized = List::new();
@@ -56,52 +68,132 @@ fn arms(mut rest: &[Op], n: usize) -> Result<[Arm; 2]> {
         .constant
         .checked_add(1)
         .ok_or(Refusal("arithmetic_range"))?;
-    Ok([
-        Arm {
-            name: "then",
-            guard: positive,
-            definition: yes,
-        },
-        Arm {
-            name: "else",
-            guard: negative,
-            definition: no,
-        },
-    ])
+    Ok([positive, negative])
+}
+
+// A Select may only be the root of a body or sub-body. Reading postfix
+// backwards visits else, then, guard. Join restores source order without
+// merging equal definitions or making assumptions about reachability.
+fn arms(mut rest: &[Op], n: usize, mode: Mode) -> Result<List<Arm>> {
+    const MAX_PATHS: usize = 32;
+    const MAX_STEPS: usize = 8;
+    enum Visit {
+        Body(usize),
+        Join(usize),
+    }
+    let select = Op::Integer(IntOp::Select);
+    if rest.last() != Some(&select) {
+        return Err(Refusal("unsupported_body"));
+    }
+    let mut count = 1;
+    let mut work = rest.len();
+    let mut pending = List::from_single(Visit::Body(0));
+    let mut done = List::<List<Arm>>::new();
+    while let Some(task) = pending.pop() {
+        match task {
+            Visit::Body(depth)
+                if (depth == 0 || mode == Mode::Paths) && rest.last() == Some(&select) =>
+            {
+                if depth == MAX_STEPS || count == MAX_PATHS {
+                    return Err(Refusal("resource_exhausted"));
+                }
+                count += 1;
+                rest = &rest[..rest.len() - 1];
+                pending.push(Visit::Join(rest.len()));
+                pending.push(Visit::Body(depth + 1));
+                pending.push(Visit::Body(depth + 1));
+            }
+            Visit::Body(_) => done.push(List::from_single(Arm {
+                name: Text::new(),
+                steps: List::new(),
+                definition: Linear::read(&mut rest, n, false)?,
+            })),
+            Visit::Join(select) => {
+                let mut yes = done.pop().ok_or(Refusal("coverage"))?;
+                let mut no = done.pop().ok_or(Refusal("coverage"))?;
+                let [positive, negative] = guards(&mut rest, n, pending.is_empty())?;
+                if mode == Mode::Paths {
+                    // Charge all copies of the two guard rows before expanding.
+                    work += yes.len() + no.len();
+                    super::budget(work, n)?;
+                }
+                for (leaves, arm, guard) in
+                    [(&mut yes, "then", positive), (&mut no, "else", negative)]
+                {
+                    for leaf in leaves {
+                        leaf.steps.push(Step {
+                            select,
+                            arm,
+                            guard: guard.clone(),
+                        });
+                    }
+                }
+                yes.extend(no);
+                done.push(yes);
+            }
+        }
+    }
+    let mut leaves = done.pop().ok_or(Refusal("coverage"))?;
+    if !rest.is_empty() || !done.is_empty() || leaves.len() != count {
+        return Err(Refusal("coverage"));
+    }
+    for leaf in &mut leaves {
+        leaf.steps.reverse();
+        for step in &leaf.steps {
+            if mode == Mode::Paths {
+                if !leaf.name.is_empty() {
+                    leaf.name.push('/');
+                }
+                write!(leaf.name, "{}:", step.select).map_err(|_| Refusal("encoding"))?;
+            }
+            leaf.name.push_str(step.arm);
+        }
+    }
+    Ok(leaves)
 }
 
 impl<'a> Review<'a> {
-    fn prepare(selection: Selection<'a>) -> Result<Self> {
+    fn prepare(selection: Selection<'a>, mode: Mode) -> Result<Self> {
         let plan = selection.plan();
-        let (arms, domain, mut work) = lower(plan, Refusal("unsupported_domain"), arms)?;
-        let mut branch = |arm: &Arm| {
+        let (arms, domain, mut work) = lower(plan, Refusal("unsupported_domain"), |rest, n| {
+            arms(rest, n, mode)
+        })?;
+        if mode == Mode::Paths {
+            work += arms.iter().map(|arm| arm.steps.len()).sum::<usize>();
+            super::budget(work, plan.context.parameters.len())?;
+        }
+        let mut columns = List::new();
+        for arm in &arms {
             let mut premises = domain.clone();
-            premises.push(arm.guard.clone());
-            specialize(
+            premises.extend(arm.steps.iter().map(|step| step.guard.clone()));
+            let column = specialize(
                 plan,
                 &arm.definition,
                 &premises,
                 &mut work,
                 Consequent::ComparisonChain,
-            )
-        };
-        let yes = branch(&arms[0])?;
-        let no = branch(&arms[1])?;
-        if yes.len() != no.len() {
+            )?;
+            columns.push(column.into_iter());
+        }
+        // One contiguous group of all paths per source component.
+        let height = columns.first().ok_or(Refusal("coverage"))?.len();
+        if columns.iter().any(|column| column.len() != height) {
             return Err(Refusal("coverage"));
         }
         let mut goals = List::new();
-        for (left, right) in yes.into_iter().zip(no) {
-            goals.push(Obligation {
-                arm: arms[0].name,
-                goal: left,
-            });
-            goals.push(Obligation {
-                arm: arms[1].name,
-                goal: right,
-            });
+        for _ in 0..height {
+            for (arm, column) in arms.iter().zip(&mut columns) {
+                goals.push(Obligation {
+                    arm: arm.name.clone(),
+                    goal: column.next().ok_or(Refusal("coverage"))?,
+                });
+            }
         }
         Ok(Self {
+            profile: match mode {
+                Mode::Single => PROFILE,
+                Mode::Paths => PATH_PROFILE,
+            },
             plan,
             domain,
             arms,
@@ -110,17 +202,31 @@ impl<'a> Review<'a> {
     }
 
     fn render(&self) -> Result<Value> {
+        let arms: List<_> = self.arms.iter().map(|arm| {
+            if self.profile == PROFILE {
+                json!({"name":arm.name, "guard":arm.steps[0].guard, "definition":arm.definition})
+            } else {
+                json!({"name":arm.name, "steps":arm.steps, "definition":arm.definition})
+            }
+        }).collect();
         bounded(json!({
-            "profile": PROFILE, "plan_sha256": line_pin(self.plan)?,
+            "profile": self.profile, "plan_sha256": line_pin(self.plan)?,
             "arithmetic":"mathematical_int", "machine_arithmetic":"not_checked",
             "parameters":self.plan.context.parameters, "domain":self.domain,
-            "arms":self.arms, "goals":self.goals
+            "arms":arms, "goals":self.goals
         }))
     }
 }
 
 pub fn statement(selection: Selection<'_>) -> Result<Value> {
-    Review::prepare(selection)?.render()
+    Review::prepare(selection, Mode::Single)?.render()
+}
+
+/// Derive every target before accepting evidence. The address of each
+/// path lists zero-based Select offsets in the body postfix expression
+/// and their outcomes in root-to-leaf order, e.g. "10:then/8:else".
+pub fn path_statement(selection: Selection<'_>) -> Result<Value> {
+    Review::prepare(selection, Mode::Paths)?.render()
 }
 
 #[derive(Deserialize)]
@@ -166,7 +272,19 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
 }
 
 pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Checked {
-    let review = Review::prepare(selection)?;
+    check(Review::prepare(selection, Mode::Single)?, evidence)
+}
+
+/// Replay the path profile against this source-derived selection only.
+pub fn replay_paths(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
+    replay_paths_indexed(selection, evidence).map_err(ReplayError::cause)
+}
+
+pub(crate) fn replay_paths_indexed(selection: Selection<'_>, evidence: &[u8]) -> Checked {
+    check(Review::prepare(selection, Mode::Paths)?, evidence)
+}
+
+fn check(review: Review<'_>, evidence: &[u8]) -> Checked {
     let pin = line_pin(&review.render()?)?;
     let packet: Packet = decode(evidence, Value::is_object)?;
     if packet.statement_sha256.as_ref() != pin.as_str() {
@@ -180,7 +298,8 @@ pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Check
 
     // A nonnegative combination deriving 1 <= 0 rules out this arm's
     // premises. It says nothing about any other component or branch.
-    let mut impossible = review.arms[0].guard.clone();
+    let width = review.arms.len();
+    let mut impossible = review.arms[0].definition.clone();
     impossible.scale(0).map_err(Refusal::from)?;
     impossible.constant = 1;
     let mut records = List::new();
@@ -188,8 +307,8 @@ pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Check
     let mut inhabited = false;
     for (index, (item, row)) in review.goals.iter().zip(packet.records.iter()).enumerate() {
         let goal = &item.goal;
-        let arm = &review.arms[index % 2];
-        if goal.id != row.id.as_ref() || item.arm != row.arm.as_ref() {
+        let arm = &review.arms[index % width];
+        if goal.id != row.id.as_ref() || item.arm.as_str() != row.arm.as_ref() {
             return Err(Refusal("selector_mismatch").into());
         }
         let here = |cause| ReplayError::Record(index, cause);
@@ -242,7 +361,7 @@ pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Check
             record["outcome"] = json!("unreachable");
         }
         records.push(record);
-        if index % 2 == 1 {
+        if (index + 1) % width == 0 {
             if !inhabited {
                 return Err(Refusal("empty_antecedent").into());
             }
@@ -250,7 +369,7 @@ pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Check
         }
     }
     Ok(json!({
-        "profile": PROFILE, "statement_sha256":pin, "evidence_sha256":sha256(evidence),
+        "profile": review.profile, "statement_sha256":pin, "evidence_sha256":sha256(evidence),
         "arithmetic":"mathematical_int", "machine_arithmetic":"not_checked",
         "outcome":if refuted { "refuted" } else { "proved" },
         "domain_inputs":packet.domain_inputs, "records":records

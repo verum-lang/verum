@@ -4,9 +4,13 @@
 //! affine-entailment --replay-all NAME P S FILE
 //! affine-entailment --statement-if NAME P
 //! affine-entailment --replay-if NAME P S FILE
+//! affine-entailment --statement-paths NAME P
+//! affine-entailment --replay-paths NAME P S FILE
 //!
 //! The explicit if profile checks both arms of a single comparison for every
-//! component. Its evidence cannot be imported into the direct profile.
+//! component. The paths profile accepts nested selections, up to eight
+//! comparisons per path and 32 leaves. Each path needs a proof or model
+//! for every component. Domain and path conditions come from the source.
 //!
 //! P pins the complete output of int_plan NAME. Approve the statement before
 //! obtaining evidence. S pins that statement. Both pins are lowercase SHA-256
@@ -75,10 +79,18 @@ fn run(
     load: impl FnOnce(&str) -> Result<List<u8>>,
 ) -> Result<(u8, List<u8>)> {
     let (name, pin, evidence) = match args {
-        ["--statement-all" | "--statement-if", name, pin] => (*name, *pin, None),
-        ["--replay-all" | "--replay-if", name, pin, expected, path] if !path.is_empty() => {
-            (*name, *pin, Some((*expected, *path)))
-        }
+        [
+            "--statement-all" | "--statement-if" | "--statement-paths",
+            name,
+            pin,
+        ] => (*name, *pin, None),
+        [
+            "--replay-all" | "--replay-if" | "--replay-paths",
+            name,
+            pin,
+            expected,
+            path,
+        ] if !path.is_empty() => (*name, *pin, Some((*expected, *path))),
         _ => return Err(invalid("invalid_arguments")),
     };
     if name.is_empty() || name.starts_with('-') {
@@ -100,11 +112,10 @@ fn run(
     if sha256(line(plan)?.as_slice()) != pin {
         return Err(invalid("plan_mismatch"));
     }
-    let conditional = matches!(args[0], "--statement-if" | "--replay-if");
-    let goal = if conditional {
-        entailment::branches::statement(selection)
-    } else {
-        entailment::statement(selection)
+    let goal = match args[0] {
+        "--statement-if" | "--replay-if" => entailment::branches::statement(selection),
+        "--statement-paths" | "--replay-paths" => entailment::branches::path_statement(selection),
+        _ => entailment::statement(selection),
     }
     .map_err(refusal)?;
     if goal.get("plan_sha256").and_then(Value::as_str) != Some(pin) {
@@ -118,10 +129,10 @@ fn run(
         return Err(invalid("statement_mismatch"));
     }
     let input = load(path)?;
-    let result = if conditional {
-        entailment::branches::replay(selection, input.as_slice())
-    } else {
-        entailment::replay(selection, input.as_slice())
+    let result = match args[0] {
+        "--replay-if" => entailment::branches::replay(selection, input.as_slice()),
+        "--replay-paths" => entailment::branches::replay_paths(selection, input.as_slice()),
+        _ => entailment::replay(selection, input.as_slice()),
     }
     .map_err(refusal)?;
     let code = match result.get("outcome").and_then(Value::as_str) {
