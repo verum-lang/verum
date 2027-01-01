@@ -2539,21 +2539,28 @@ fn chain_views_disjoint(params: &[VerifiedArrayViewParam], views: &[JitArrayView
     true
 }
 
-/// Attempt mid-function on-stack replacement (OSR) for a verified pure
-/// numeric/array loop header at `(func_id, entry_pc)`.
+/// Attempt OSR at the charged header of the current frame. A preceding
+/// region can suggest a site, but cannot supply the next site's identity,
+/// registers or live views across a constructor or other VM operation.
 pub(crate) fn try_execute_live_osr_loop(
     state: &mut InterpreterState,
-    func_id: FunctionId,
-    entry_pc: u32,
     max_instructions: u64,
     timeout_deadline: Option<Instant>,
 ) -> InterpreterResult<LiveJitStep> {
     let Some(frame) = state.call_stack.current() else {
         return Ok(LiveJitStep::Skipped);
     };
-    if frame.operand_end != u32::MAX || state.pending_call_witness.is_some() {
+    if !frame.parameter_convention_checked
+        || frame.operand_end != u32::MAX
+        || state.pending_call_witness.is_some()
+        || state.call_stack.current_generic_witnesses().is_some()
+        || (frame.reg_base as usize).checked_add(usize::from(frame.reg_count))
+            != Some(state.registers.top())
+    {
         return Ok(LiveJitStep::Skipped);
     }
+    let func_id = frame.function;
+    let entry_pc = frame.pc;
     if state.scalar_recording.is_some()
         || state.hessian_input.is_some()
         || !state.grad_reg_nodes.is_empty()

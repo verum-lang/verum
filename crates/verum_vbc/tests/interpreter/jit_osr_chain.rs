@@ -2384,4 +2384,116 @@ fn two_fresh_receivers_resume_between_stores_after_an_osr_exit() {
         observations
     };
     assert_eq!(run(JitPolicy::Disabled), run(JitPolicy::AllowNative));
+
+    // Warm both windows in the same metering mode. Stop a fresh execution
+    // after the two constructions, before the first tail instruction.
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut vm = InterpreterImage::from_linked(module)
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            max_instructions: 256,
+            count_instructions: false,
+            timeout_ms: 0,
+            cancel_flag: None,
+            cbgr_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let two = Value::from_i64(2);
+    let old = vm.alloc_list(&[1, 2].map(Value::from_i64)).unwrap();
+    let first = vm.execute_function_with_args(ENTRY, &[two, old]).unwrap();
+    let prior = vm.state.list_elements(first).unwrap();
+    let input = vm.alloc_list(&[3, 19].map(Value::from_i64)).unwrap();
+    let base = vm.state.global_instruction_count;
+    vm.state.config.max_instructions = base + 27;
+    assert!(matches!(
+        vm.execute_function_with_args(ENTRY, &[two, input]),
+        Err(InterpreterError::InstructionLimitExceeded { count, limit })
+            if count == base + 28 && limit == base + 27
+    ));
+    let s = &mut vm.state;
+    assert_eq!((s.call_stack.depth(), s.pc()), (1, pc[20]));
+    let cache = s.baseline_jit().unwrap();
+    assert!(cache.may_have_osr_at(&s.module, ENTRY, pc[20]));
+    let exits = cache.live_frame_exits();
+    #[cfg(feature = "dispatch_samples")]
+    let returns = cache.native_window_returns();
+    let [a, b] = [A, B].map(|r| s.get_reg(r));
+    assert_ne!(a.bits(), b.bits());
+    assert_eq!(s.get_reg(BUILD).bits(), b.bits());
+    for owner in &prior {
+        assert_ne!(a.bits(), owner.bits());
+        assert_ne!(b.bits(), owner.bits());
+    }
+    let values = |s: &InterpreterState, list| {
+        let cells = s.list_elements(list).unwrap();
+        assert_eq!(cells.len(), 2);
+        [0, 1].map(|i| cells[i].try_as_i64().unwrap())
+    };
+    let snapshot = |s: &InterpreterState| {
+        [LIMIT, INPUT, INDEX, T, BUILD, A, B].map(|r| {
+            let slot = s.reg_base() + u32::from(r.0);
+            (s.get_reg(r).bits(), s.registers.get_generation_epoch(slot))
+        })
+    };
+    // Probe refusal only. The failed dispatch attempt remains counted.
+    // The public dispatcher must charge a new attempt on the actual resume.
+    let reject = |s: &mut InterpreterState, limit| {
+        s.config.max_instructions = limit;
+        let before = snapshot(s);
+        assert_eq!(try_execute_live_osr_loop(s, limit, None).unwrap(), LiveJitStep::Skipped);
+        assert_eq!(snapshot(s), before);
+        assert_eq!((s.pc(), s.global_instruction_count), (pc[20], base + 28));
+        assert_eq!(values(s, input), [4, 20]);
+        assert_eq!(values(s, a), [71, 71]);
+        assert_eq!(values(s, b), [87, 87]);
+        let cache = s.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits(), exits);
+        #[cfg(feature = "dispatch_samples")]
+        assert_eq!(cache.native_window_returns(), returns);
+    };
+    reject(s, base + 28); // a single charged instruction cannot fund the segment
+    let full = base + 256;
+    s.call_stack.current_mut().unwrap().parameter_convention_checked = false;
+    reject(s, full);
+    s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+    s.call_stack
+        .set_generic_witnesses(Box::new([TypeRef::Concrete(TypeId::INT)]));
+    reject(s, full);
+    s.call_stack.clear_current_generic_witnesses();
+    let extra = s.registers.push_frame(1);
+    reject(s, full);
+    s.registers.pop_frame(extra);
+
+    // Both loans still name the very same second allocation. One lacks
+    // write authority, the other has a stale generation. Neither permits
+    // even the earlier store through the correctly bound first view.
+    let slot = s.reg_base() + u32::from(BUILD.0);
+    let generation = s.registers.get_generation(slot);
+    for loan in [
+        Value::cbgr_regref(slot, generation, false),
+        Value::cbgr_regref(slot, generation.wrapping_sub(1), true),
+    ] {
+        s.set_reg(B, loan);
+        reject(s, full);
+    }
+    s.set_reg(B, b);
+    let pair = dispatch_loop_table(s).unwrap();
+    assert_eq!(s.global_instruction_count, base + 28 + 17 + 4);
+    assert_eq!(s.call_stack.depth(), 0);
+    let cache = s.baseline_jit().unwrap();
+    assert_eq!(cache.live_frame_exits().returned, exits.returned + 1);
+    assert_eq!(cache.live_frame_exits().deoptimized, exits.deoptimized);
+    #[cfg(feature = "dispatch_samples")]
+    assert_eq!(cache.native_window_returns().osr, returns.osr + 1);
+    let live = s.list_elements(pair).unwrap();
+    assert_eq!(live.len(), 2);
+    assert_eq!([live[0].bits(), live[1].bits()], [a.bits(), b.bits()]);
+    assert_eq!(values(s, a), [5, 21]);
+    assert_eq!(values(s, b), [6, 22]);
+    assert_eq!(values(s, prior[0]), [3, 4]);
+    assert_eq!(values(s, prior[1]), [4, 5]);
 }

@@ -329,6 +329,7 @@ fn recheck_extra_input_owner_and_work_before_crossing_each_time() {
         assert_eq!(s.registers.top(), 0);
         s.call_stack.push_frame(ENTRY, 9, 0, Reg(0)).unwrap();
         s.registers.push_frame(9);
+        s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
         let mut check = |gate, work, cells, budget, expected_pc: usize, sum: f64, steps: u64| {
             s.config.max_instructions = budget;
             s.config.typed_copy_limits.max_work = work;
@@ -344,7 +345,7 @@ fn recheck_extra_input_owner_and_work_before_crossing_each_time() {
             let joined = s.baseline_jit().unwrap().joined_osr_exits();
             #[cfg(feature = "dispatch_samples")]
             let physical = s.baseline_jit().unwrap().native_window_returns();
-            let step = try_execute_live_osr_loop(s, ENTRY, pc[2], budget, None).unwrap();
+            let step = try_execute_live_osr_loop(s, budget, None).unwrap();
             #[cfg(feature = "dispatch_samples")]
             {
                 // The original head, a side exit and the entire chain all
@@ -577,6 +578,7 @@ fn guarded_side_exit_revalidates_the_new_owner_at_the_tail() {
         let s = &mut vm.state;
         let base = s.call_stack.push_frame(ENTRY, 9, 0, Reg(0)).unwrap();
         assert_eq!(s.registers.push_frame(9), base);
+        s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
         s.set_pc(pc[2]);
         s.set_reg(N, args[0]);
         s.set_reg(SUM, args[2]);
@@ -584,7 +586,8 @@ fn guarded_side_exit_revalidates_the_new_owner_at_the_tail() {
         s.global_instruction_count = 1;
         let joined = s.baseline_jit().unwrap().joined_osr_exits();
         let at = |s: &mut InterpreterState, index: usize| {
-            try_execute_live_osr_loop(s, ENTRY, pc[index], budget, None).unwrap()
+            assert_eq!(s.pc(), pc[index]);
+            try_execute_live_osr_loop(s, budget, None).unwrap()
         };
         // A valid loan is sufficient for the short head only. It must
         // fall through before the private drop, even on the taken path.

@@ -1227,7 +1227,7 @@ fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
         }
         s.set_pc(0);
         s.global_instruction_count = 1;
-        let step = try_execute_live_osr_loop(s, id, 0, 1000, None).unwrap();
+        let step = try_execute_live_osr_loop(s, 1000, None).unwrap();
         assert_eq!(s.call_stack.depth(), 1);
         if bad.is_some() {
             assert_eq!(step, LiveJitStep::Skipped);
@@ -1483,7 +1483,7 @@ fn osr_preheader_uses_the_current_slot_and_preserves_a_mistagged_frame() {
         }
         s.set_pc(header);
         s.global_instruction_count = 1;
-        let step = try_execute_live_osr_loop(s, id, header, 1000, None).unwrap();
+        let step = try_execute_live_osr_loop(s, 1000, None).unwrap();
         if let Some(n) = value.try_as_i64() {
             assert_eq!(step, LiveJitStep::Deopted, "slot {n} at {header}");
             // Two four-op trips (3 -> 4 -> 5) and the final header.

@@ -218,7 +218,7 @@ fn portable_waits_for_osr_and_a_skipped_segment_keeps_the_charge() {
     // to the executor must leave the pending decision intact on revocation.
     s.config.jit_policy = JitPolicy::Disabled;
     assert!(matches!(
-        try_execute_live_osr_loop(s, ID, header, paid, None).unwrap(),
+        try_execute_live_osr_loop(s, paid, None).unwrap(),
         LiveJitStep::Skipped
     ));
     assert_eq!(snapshot(s), before);
@@ -231,7 +231,7 @@ fn portable_waits_for_osr_and_a_skipped_segment_keeps_the_charge() {
     // No full native segment fits a single paid step. Skipped does not
     // turn an emitted loop into a rejected one.
     assert!(matches!(
-        try_execute_live_osr_loop(s, ID, header, paid, None).unwrap(),
+        try_execute_live_osr_loop(s, paid, None).unwrap(),
         LiveJitStep::Skipped
     ));
     let cache = s.baseline_jit().unwrap();
