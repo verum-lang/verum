@@ -383,3 +383,104 @@ fn one_registered_support_still_requires_both_extrema_for_each_red_count() {
         }
     });
 }
+
+#[test]
+fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
+    // Both variables genuinely change in the lessons. In the new questions
+    // only position 2 changes (box -> lid), while tags stays at position 1.
+    const WIDE: Pair<'static> = Pair {
+        lessons: [
+            Lesson {
+                text: "J who read pan. Who read pan? J.",
+                ..OTHER.lessons[0]
+            },
+            Lesson {
+                text: "K sees cup. Who sees cup? K.",
+                ..OTHER.lessons[1]
+            },
+        ],
+        pattern: &[L("who"), V(1), V(2)],
+        ..OTHER
+    };
+    run(0, false, false, false, |_, goal, item, evidence| {
+        let records = ledger(0, "J who read pan.", "Who read pan?", 16, "j")
+            .chain(ledger(1, "K sees cup.", "Who sees cup?", 12, "k"))
+            .collect::<Box<[_]>>();
+        let proof = equal::Evidence {
+            closed: true,
+            lessons: r::Evidence {
+                pin: WIDE.pin().unwrap(),
+                closed: true,
+                records: &records,
+            },
+            words: &[
+                Image {
+                    left: s(16, 19),
+                    right: s(12, 15),
+                },
+                Image {
+                    left: s(20, 24),
+                    right: s(16, 20),
+                },
+                Image {
+                    left: s(25, 28),
+                    right: s(21, 24),
+                },
+            ],
+            pivots: &[equal::Pivot {
+                rank: 1,
+                position: 2,
+                mask_ranks: [2, 1],
+                anchors: [s(11, 14), s(7, 10)],
+                sources: [s(0, 1); 2],
+            }],
+        };
+        let entries = [
+            Lessons {
+                pair: goal.pair,
+                proof: evidence.seeds,
+            },
+            Lessons { pair: WIDE, proof },
+        ];
+        let pins = entries.map(|e| equal::pin(e.pair.pin().unwrap()));
+        assert!(equal::verify(pins[1], WIDE, proof).is_ok());
+        let approved = masks::Approval {
+            closed: true,
+            lesson_pins: &pins,
+            pair: 0,
+            program: 0,
+            anchor_pin: goal.selection.pin().unwrap(),
+        };
+        let token = masks::freeze(approved, &entries, goal.selection, goal.extension).unwrap();
+        let checked = token.verify(item, evidence.joint.facts.anchor).unwrap();
+        assert_eq!(checked.extension.embedding.outcome, path::Outcome::Unique);
+        assert_eq!(checked.pivot.positions, [2, 4]);
+
+        // Keep the same final pivot, but bind the other support and its rank.
+        let wide = anchor::Approval {
+            slots: WIDE.slots,
+            pivot: 1,
+            ..goal.selection
+        };
+        let other = masks::Approval {
+            pair: 1,
+            anchor_pin: wide.pin().unwrap(),
+            ..approved
+        };
+        assert_eq!(
+            masks::freeze(other, &entries, wide, goal.extension).err(),
+            Some(E::UnsupportedChoice)
+        );
+
+        // A fresh approval cannot turn the unchanged spelling into a change.
+        let forced = ext::Approval {
+            pattern: &[L("Who"), V(1), V(2)],
+            expanded: &[L("Who"), V(1), L("red"), L("red"), V(4)],
+            ..goal.extension
+        };
+        assert_eq!(
+            ext::verify(forced.pin().unwrap(), forced, item),
+            Err(ext::Error::Pattern(1))
+        );
+    });
+}
