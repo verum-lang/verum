@@ -402,3 +402,146 @@ fn check_guarded_pair(case: Case) {
         assert_eq!(result.unwrap().try_as_f64(), Some(14.0));
     }
 }
+
+#[test]
+fn repeated_views_share_one_attempt_per_binding_and_preserve_the_site_budget() {
+    use super::MAX_JIT_VIEWS;
+
+    // Exercise selection independently of the wire handoff proof above.
+    // The same producer supplies many distinct register lifetimes.
+    let m = image(Case::Valid);
+    let loops = verify_osr_loop_regions(&m, CALLER, &m.typed_facts);
+    let mut singles = List::new();
+    let mut chains = List::new();
+    let mut decoded = List::new();
+    let float = ArrayElemKind::Float;
+    let int = ArrayElemKind::Int;
+    let last = MAX_JIT_VIEWS as u16 + 1; // one register is globally blocked
+    for r in 1..=last + 1 {
+        let mut head = loops[0].clone();
+        let view = &mut head.region.view_params[0];
+        view.param_idx = r;
+        if r == 2 {
+            view.kind = ViewKind::DynamicArray { elem: int };
+        }
+        let mut other = head.clone();
+        if r == 4 {
+            other.region.view_params[0].writable = true;
+        }
+        if r == 5 {
+            other.region.view_params[0].kind = ViewKind::DynamicArray { elem: int };
+        }
+        singles.push(head);
+        chains.push(other);
+        for _ in 0..2 {
+            let pc = decoded.len() as u32;
+            decoded.extend([
+                (
+                    pc,
+                    pc + 1,
+                    I::Call {
+                        dst: Reg(0),
+                        func_id: MAKE.0,
+                        args: RegRange::default(),
+                    },
+                ),
+                (
+                    pc + 1,
+                    pc + 2,
+                    I::Mov {
+                        dst: Reg(r),
+                        src: Reg(0),
+                    },
+                ),
+            ]);
+        }
+    }
+    let mut attempts = List::new();
+    super::specialize_with(
+        &m,
+        CALLER,
+        &decoded,
+        &mut singles,
+        &mut chains,
+        |producer, resume, output| {
+            assert_eq!((producer, output, resume % 4), (MAKE, Reg(0), 1));
+            let r = (resume / 4 + 1) as u16;
+            attempts.push(r);
+            (r != 3).then_some(Reg(r))
+        },
+    );
+    // A mismatch costs a slot but never visits either body. A rejected
+    // proof is final. A writable alias disqualifies the entire binding.
+    let expected = List::from_iter((1..=last).filter(|r| !matches!(*r, 2 | 4)));
+    assert_eq!(attempts, expected);
+    for (is_chain, regions) in [(false, singles), (true, chains)] {
+        for osr in &regions {
+            let view = osr.region.view_params[0];
+            let r = view.param_idx;
+            let wrong_type = r == 2 || (r == 5 && is_chain);
+            let expected = if wrong_type {
+                ViewKind::DynamicArray { elem: int }
+            } else if r == 3 || r == 4 || r > last {
+                ViewKind::DynamicArray { elem: float }
+            } else {
+                ViewKind::FixedArray {
+                    elem: float,
+                    length: 2,
+                }
+            };
+            assert_eq!(view.kind, expected, "register {r}");
+        }
+    }
+}
+
+#[test]
+fn one_caller_body_keeps_the_handoff_proof_local_to_each_resume() {
+    use crate::interpreter::returned_array_bindings;
+    for alias in [false, true] {
+        let mut m = image(Case::Valid);
+        let array = m.get_function(MAKE).unwrap().return_type.clone();
+        let mut f = FunctionDescriptor::new(m.intern_string("pair"));
+        f.id = FunctionId(2);
+        f.register_count = 4;
+        f.bytecode_offset = m.bytecode.len() as u32;
+        let mut resumes = [0; 2];
+        for (i, dst) in [Reg(1), Reg(2)].into_iter().enumerate() {
+            encode_instructions_with_fixup(
+                &[I::Call {
+                    dst: Reg(0),
+                    func_id: MAKE.0,
+                    args: RegRange::default(),
+                }],
+                &mut m.bytecode,
+            );
+            resumes[i] = m.bytecode.len() as u32 - f.bytecode_offset;
+            encode_instructions_with_fixup(
+                &[
+                    I::Mov { dst, src: Reg(0) },
+                    if i == 1 && alias {
+                        I::Mov {
+                            dst: Reg(3),
+                            src: dst,
+                        }
+                    } else {
+                        I::Nop
+                    },
+                    I::DropTyped {
+                        src: dst,
+                        type_ref: array.clone(),
+                    },
+                ],
+                &mut m.bytecode,
+            );
+        }
+        encode_instructions_with_fixup(&[I::RetV], &mut m.bytecode);
+        f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+        let caller = m.add_function(f);
+        m.finalize_header();
+        let prove = returned_array_bindings(&m, caller);
+        assert_eq!(prove(MAKE, resumes[0], Reg(0)), Some(Reg(1)));
+        assert_eq!(prove(MAKE, resumes[1], Reg(0)), (!alias).then_some(Reg(2)));
+        assert_eq!(prove(MAKE, resumes[0], Reg(3)), None);
+        assert_eq!(prove(MAKE, resumes[0], Reg(0)), Some(Reg(1)));
+    }
+}

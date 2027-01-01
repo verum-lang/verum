@@ -305,15 +305,11 @@ use std::sync::Arc;
 /// Static OSR shape hint. This checks the confinement of the returned
 /// binding on the wire. Only a live ticket with both allocation identities
 /// and call guards can authorize retirement.
-pub(crate) fn returned_array_binding(
+pub(crate) fn returned_array_bindings(
     module: &VbcModule,
-    producer: FunctionId,
     caller: FunctionId,
-    resume: u32,
-    output: crate::instruction::Reg,
-) -> Option<crate::instruction::Reg> {
-    let plan = transient::ReturnPlan::prove_site(module, producer, None, caller, resume, output)?;
-    Some(plan.binding)
+) -> impl Fn(FunctionId, u32, crate::instruction::Reg) -> verum_common::Maybe<crate::instruction::Reg> + '_ {
+    transient::ReturnPlan::binding_prover(module, caller)
 }
 
 /// Main interpreter entry point.

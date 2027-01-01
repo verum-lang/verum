@@ -5,6 +5,8 @@ use super::{
     call_guard, decode_instruction, private_calls,
 };
 
+use std::cell::OnceCell;
+
 pub(in crate::interpreter) struct ReturnPlan {
     // Only an independent producer binding has a proved, restricted set
     // of uses. The caller's binding lives in a different register window.
@@ -38,19 +40,38 @@ impl ReturnPlan {
             caller,
             resume,
             output,
+            &OnceCell::new(),
         )
+    }
+
+    // One cold OSR scan borrows one immutable image and a fixed caller.
+    // Reuse only its validated ArrayOwner body (including decode failure).
+    // Every handoff still has its own producer, CFG walks and call guards.
+    pub(in crate::interpreter) fn binding_prover(
+        module: &VbcModule,
+        caller: FunctionId,
+    ) -> impl Fn(FunctionId, u32, Reg) -> Maybe<Reg> + '_ {
+        let owner = OnceCell::new();
+        move |producer, resume, output| {
+            if matches!(owner.get(), Some(None)) {
+                return None;
+            }
+            Self::prove_site(module, producer, None, caller, resume, output, &owner)
+                .map(|plan| plan.binding)
+        }
     }
 
     // A live allocation supplies its exact constructor. Cold OSR planning
     // has no allocation and therefore needs one unambiguous constructor
     // and coverage of every read of this register across all lifetimes.
-    pub(in crate::interpreter) fn prove_site(
-        module: &VbcModule,
+    fn prove_site<'a>(
+        module: &'a VbcModule,
         producer: FunctionId,
         site: Maybe<(Reg, u32)>,
         caller: FunctionId,
         resume: u32,
         output: Reg,
+        owner: &OnceCell<Maybe<Body<'a>>>,
     ) -> Maybe<Self> {
         let f = module.get_function(producer)?;
         let ty = &f.return_type;
@@ -85,7 +106,9 @@ impl ReturnPlan {
         };
         let (after_ret, producer_local) = produced(&make, root, after_new, ty)?;
         let parent = module.get_function(caller)?;
-        let consume = super::owner_body(module, parent)?;
+        let consume = owner
+            .get_or_init(|| super::owner_body(module, parent))
+            .as_ref()?;
         let start = consume.index(resume as usize)?;
         let call = consume.steps.get(start.checked_sub(1)?)?;
         let mut pc = call.pc;
@@ -154,7 +177,7 @@ impl ReturnPlan {
         })?;
         if site.is_none() {
             covers_return(&make, root, producer_local?)?;
-            covers_reads(&consume, start, binding, ty)?;
+            covers_reads(consume, start, binding, ty)?;
         }
         drop_seen.then_some(Self {
             producer_local,
@@ -166,8 +189,8 @@ impl ReturnPlan {
             caller_calls: call_guard(
                 module,
                 caller,
-                &consume,
-                &caller_history(&consume, start)?,
+                consume,
+                &caller_history(consume, start)?,
                 Some((call.pc + 1).try_into().ok()?),
             )?,
         })
