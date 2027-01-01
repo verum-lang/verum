@@ -2456,6 +2456,14 @@ pub(in crate::interpreter) use growth::{Growth, Locals};
 pub(in super::super) fn handle_new_list(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    new_list(state, None)
+}
+
+#[inline]
+pub(in super::super) fn new_list(
+    state: &mut InterpreterState,
+    poll: Maybe<&super::super::osr_construction::PostOsrPoll>,
+) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     // Wire format: opcode + dst + varint(capacity_hint).
     // capacity_hint == 0 → runtime default; non-zero → pre-allocate.
@@ -2463,7 +2471,7 @@ pub(in super::super) fn handle_new_list(
 
     // List layout: [len: Value, cap: Value, backing_ptr: Value]
     let cap = if capacity_hint == 0 { DEFAULT_CAP } else { capacity_hint };
-    Growth::construct(state, dst, cap)?;
+    Growth::construct(state, dst, cap, poll)?;
     Ok(DispatchResult::Continue)
 }
 

@@ -16,6 +16,28 @@ const MAX_ROUTES: usize = 24;
 
 type Outcome = (usize, u8, InterpreterResult<DispatchResult>);
 
+// Private to this continuation. A borrowed bound can accompany only
+// the current charged constructor, never a cached visit or later reentry.
+pub(super) struct PostOsrPoll(u64);
+
+impl PostOsrPoll {
+    fn capture(state: &InterpreterState, max: u64, deadline: Option<Instant>) -> Option<Self> {
+        if deadline.is_none()
+            || state.dispatch_deadline != deadline
+            || state.config.max_instructions != max
+            || state.config.cancel_flag.is_some()
+        {
+            return None;
+        }
+        let room = super::live_jit_poll_window(state)?;
+        state.global_instruction_count.checked_add(room).map(Self)
+    }
+
+    pub(super) fn covers(&self, end: u64) -> bool {
+        end < self.0
+    }
+}
+
 /// The caller owns the active, checked, non-suspending frame and pinned
 /// bytecode. Some returns the exact handler outcome to the existing outer
 /// error/return path. None requests ordinary dispatch on the published PC.
@@ -77,7 +99,12 @@ pub(super) fn advance(
         let charged = state.global_instruction_count;
         state.set_pc((pc + 1) as u32);
         state.record_instruction();
-        let status = NARROW_DISPATCH_TABLE[byte as usize](state);
+        let status = if constructor && let Some(poll) = PostOsrPoll::capture(state, max, deadline) {
+            let outcome = handlers::memory_collections::new_list(state, Some(&poll));
+            state.dispatch_return.record(outcome)
+        } else {
+            NARROW_DISPATCH_TABLE[byte as usize](state)
+        };
         if status != DispatchStatus::Continue {
             return Ok(Some((pc, byte, state.dispatch_return.take(status))));
         }

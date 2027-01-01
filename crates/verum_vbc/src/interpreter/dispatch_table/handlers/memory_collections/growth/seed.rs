@@ -2,11 +2,15 @@
 //! push. No second instruction matcher, witness lookup, arithmetic or allocation.
 use super::{Growth, InterpreterState, Locals, Maybe, Opcode, Reg, Value, WIDTH};
 use crate::{
-    interpreter::{dispatch_table::live_jit_poll_window, error::InterpreterResult, heap::Heap},
+    interpreter::{
+        dispatch_table::{live_jit_poll_window, osr_construction::PostOsrPoll},
+        error::InterpreterResult,
+        heap::Heap,
+    },
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
-use super::{CountedExit, Repeat, Visit};
+use super::{CountedExit, Fill, Repeat, Visit};
 use verum_common::List;
 
 // The verified image owns these straight-line writes. No backing address,
@@ -62,7 +66,13 @@ pub(super) struct Prefix {
 }
 
 impl Seed {
-    fn new(state: &InterpreterState, list: Reg, initial: usize, overlap: bool) -> Maybe<Self> {
+    fn new(
+        state: &InterpreterState,
+        list: Reg,
+        initial: usize,
+        overlap: bool,
+        poll: Maybe<&PostOsrPoll>,
+    ) -> Maybe<Self> {
         // Even an interrupt between NewList and the first push can expose
         // the original 16-slot (or hinted) backing. Keep those on the wire.
         // Installing the descriptor may clear the frame's last mapped
@@ -72,7 +82,7 @@ impl Seed {
             || state.pending_call_witness.is_some()
             || state.config.count_instructions
             || state.config.typed_copy_limits.max_work == 0
-            || live_jit_poll_window(state).is_some()
+            || (poll.is_none() && live_jit_poll_window(state).is_some())
         {
             return None;
         }
@@ -191,6 +201,17 @@ impl Seed {
         Some(visit)
     }
 
+    // An observer normally precludes a seed at NewList. Only a clean
+    // OSR continuation can prove that the whole loop, including its
+    // last jump, is paid before the next deadline poll.
+    #[inline]
+    fn may_publish(state: &InterpreterState, poll: Maybe<&PostOsrPoll>, fill: &Fill) -> bool {
+        match poll {
+            Some(poll) => fill.exit.is_some() && poll.covers(fill.end),
+            None => super::may_publish(state, state.global_instruction_count, fill.end),
+        }
+    }
+
     fn publish(&self, state: &mut InterpreterState) {
         // No nested guest dispatch, cache insertion or module rebinding is
         // possible from preparation through allocate_with and overwriting.
@@ -292,12 +313,13 @@ impl Growth {
         state: &mut InterpreterState,
         list: Reg,
         initial: usize,
+        poll: Maybe<&PostOsrPoll>,
     ) -> InterpreterResult<()> {
         let overlap = !state
             .transient
             .local_lists
             .independent_constructor(state.call_stack.depth());
-        let mut seed = Seed::new(state, list, initial, overlap);
+        let mut seed = Seed::new(state, list, initial, overlap, poll);
         let mut start = seed
             .as_mut()
             .and_then(|prefix| Self::prepare(state, list, initial, Some(prefix)));
@@ -316,7 +338,7 @@ impl Growth {
                 let visit = &start.as_ref()?.visit;
                 let value = seed.as_ref()?.value?;
                 let fill = visit.window(state, initial, value, false)?;
-                if !super::may_publish(state, state.global_instruction_count, fill.end) {
+                if !Seed::may_publish(state, poll, &fill) {
                     return None;
                 }
                 let len = fill.len;
@@ -390,7 +412,7 @@ impl Growth {
                 && fill.len <= initial
                 && super::slot_generation(state, start.base, list) == Some(start.slot)
                 && !state.transient.observes_branch()
-                && super::may_publish(state, state.global_instruction_count, fill.end)
+                && Seed::may_publish(state, poll, &fill)
             {
                 // SAFETY: allocate_with just returned a fresh three-slot LIST
                 // and its zeroed, Value-aligned initial-slot backing. Ownership

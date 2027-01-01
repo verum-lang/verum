@@ -5,11 +5,14 @@ use super::advance;
 use crate::{
     bytecode::{decode_instruction, encode_instructions_with_fixup},
     instruction::{CompareOp, Instruction as I, Reg, UnaryFloatOp, UnaryIntOp},
-    interpreter::{InterpreterConfig, InterpreterError, InterpreterImage, dispatch_loop_table},
+    interpreter::{
+        Interpreter, InterpreterConfig, InterpreterError, InterpreterImage, dispatch_loop_table,
+    },
     jit::{JitPolicy, LiveJitStep, host_supports_native_jit, try_execute_live_osr_loop},
     module::{FunctionDescriptor, FunctionId, VbcModule},
     typed_facts::TypedExecutionFacts,
     types::{TypeId, TypeRef},
+    value::Value,
 };
 use std::sync::Arc;
 use verum_common::List;
@@ -22,7 +25,7 @@ const SEED: Reg = Reg(3);
 const A: Reg = Reg(5);
 const B: Reg = Reg(6);
 
-fn two_fills() -> (Arc<VbcModule>, List<u32>) {
+fn two_fills(capacity_hint: u16) -> (Arc<VbcModule>, List<u32>) {
     let inc = || I::UnaryI {
         op: UnaryIntOp::Inc,
         dst: INDEX,
@@ -53,7 +56,7 @@ fn two_fills() -> (Arc<VbcModule>, List<u32>) {
             limit(),
             I::NewList {
                 dst: builder,
-                capacity_hint: 0,
+                capacity_hint,
             },
             I::LoadF { dst: TEMP, value },
             I::Mov {
@@ -134,28 +137,33 @@ fn two_fills() -> (Arc<VbcModule>, List<u32>) {
     (Arc::new(m), pc)
 }
 
+fn warmed(m: Arc<VbcModule>) -> (Interpreter, Value) {
+    let mut vm = InterpreterImage::from_linked(m)
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            cbgr_enabled: true,
+            max_instructions: 1024,
+            count_instructions: false,
+            timeout_ms: 0,
+            cancel_flag: None,
+            ..Default::default()
+        })
+        .unwrap();
+    let old = vm.execute_function(ENTRY).unwrap();
+    (vm, old)
+}
+
 #[test]
 fn a_clean_exit_runs_two_vm_fills_before_borrowing_the_new_owners() {
     if !host_supports_native_jit() {
         return;
     }
-    let (m, pc) = two_fills();
+    let (m, pc) = two_fills(0);
     // Head = 2 + 17*3 + 1. Each fill = 5 + 17*6 + 2 + 2.
     // Tail = 1 + 17*6 + 1, followed by one ordinary Ret.
     for remaining in [105, 228, 1024] {
-        let mut vm = InterpreterImage::from_linked(m.clone())
-            .unwrap()
-            .instantiate(InterpreterConfig {
-                jit_policy: JitPolicy::AllowNative,
-                cbgr_enabled: true,
-                max_instructions: 1024,
-                count_instructions: false,
-                timeout_ms: 0,
-                cancel_flag: None,
-                ..Default::default()
-            })
-            .unwrap();
-        let old = vm.execute_function(ENTRY).unwrap();
+        let (mut vm, old) = warmed(m.clone());
         let start = vm.state.global_instruction_count;
         assert_eq!(start, 381);
         // Stop with the first header already charged, just before OSR.
@@ -246,25 +254,13 @@ fn a_live_poll_stops_before_the_fifth_push_and_reentry_charges_it_once() {
     if !host_supports_native_jit() {
         return;
     }
-    let (module, pc) = two_fills();
+    let (module, pc) = two_fills(0);
     // 54 head steps + 5 setup + 4*6 complete iterations + 3 before
     // the fifth ListPush. Its attempted charge coincides with a poll.
     const PAID: u64 = 54 + 5 + 4 * 6 + 3;
     const START: u64 = 512 - PAID - 1;
     for (cancel, expired) in [(true, false), (false, true), (false, false)] {
-        let mut vm = InterpreterImage::from_linked(module.clone())
-            .unwrap()
-            .instantiate(InterpreterConfig {
-                jit_policy: JitPolicy::AllowNative,
-                cbgr_enabled: true,
-                max_instructions: 1024,
-                count_instructions: false,
-                timeout_ms: 0,
-                cancel_flag: None,
-                ..Default::default()
-            })
-            .unwrap();
-        let old = vm.execute_function(ENTRY).unwrap();
+        let (mut vm, old) = warmed(module.clone());
         assert_eq!(vm.state.global_instruction_count, 381);
         let native = vm.state.baseline_jit().unwrap().live_frame_exits().returned;
         let counted = !(cancel || expired);
@@ -283,7 +279,10 @@ fn a_live_poll_stops_before_the_fifth_push_and_reentry_charges_it_once() {
         let s = &mut vm.state;
         assert_eq!(s.pc(), pc[13]);
         assert_eq!(s.global_instruction_count, 512);
-        assert_eq!(s.stats.instructions - instructions, if counted { PAID } else { 0 });
+        assert_eq!(
+            s.stats.instructions - instructions,
+            if counted { PAID } else { 0 }
+        );
         let exits = s.baseline_jit().unwrap().live_frame_exits().returned;
         assert_eq!(exits > native, !counted);
         assert_eq!(s.get_reg(INDEX).try_as_i64(), Some(4));
@@ -296,12 +295,128 @@ fn a_live_poll_stops_before_the_fifth_push_and_reentry_charges_it_once() {
         s.dispatch_deadline = None;
         let result = dispatch_loop_table(s).unwrap();
         assert_eq!(s.global_instruction_count, START + 381 + 1);
-        assert_eq!(s.stats.instructions - instructions, if counted { 381 } else { 0 });
+        assert_eq!(
+            s.stats.instructions - instructions,
+            if counted { 381 } else { 0 }
+        );
         assert_ne!(old, result);
         for owner in [old, result] {
             let items = s.list_elements(owner).unwrap();
             assert_eq!(items.len(), 17);
             assert!(items.iter().all(|v| v.try_as_f64() == Some(-71.0)));
+        }
+    }
+}
+
+#[test]
+fn only_a_clean_osr_continuation_can_finish_a_fill_before_a_deadline_poll() {
+    use std::time::{Duration, Instant};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    const POLL: u64 = 768;
+    // Both the first replacement and an in-place reservation.
+    for capacity in [0, 17] {
+        let (m, pc) = two_fills(capacity);
+        // From the head exit: last push at +105, final JmpNot at +109.
+        // A partial budget cannot grant a deadline-protected seed.
+        for (distance, fuel, continuation) in [
+            (110, 109, true),
+            (110, 109, false),
+            (109, 109, true),
+            (110, 108, true),
+        ] {
+            let (mut vm, old) = warmed(m.clone());
+            let head = POLL - distance;
+            let start = head - 54;
+            vm.state.global_instruction_count = start;
+            vm.state.config.max_instructions = start + 2;
+            assert!(matches!(vm.execute_function(ENTRY),
+                Err(InterpreterError::InstructionLimitExceeded {count, ..}) if count == start + 3));
+            let s = &mut vm.state;
+            assert_eq!(s.pc(), pc[2]);
+            let module = s.module.clone();
+            assert!(!s.transient.enter(0, &module));
+            let budget = head + fuel;
+            s.config.max_instructions = budget;
+            assert_eq!(
+                try_execute_live_osr_loop(s, budget, None).unwrap(),
+                LiveJitStep::OsrNormal
+            );
+            assert_eq!(s.global_instruction_count, head);
+            assert_eq!(s.pc(), pc[5]);
+
+            // In the accepted case a deadline has elapsed since the last
+            // poll. Charge the next attempted DropTyped before reporting it.
+            // In the rejected cases even a future deadline cannot authorize
+            // crossing the poll or publishing only the final push.
+            let expired = distance == 110 && fuel == 109;
+            let accepted = continuation && expired;
+            let deadline = Some(if expired {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            });
+            s.config.timeout_ms = 60_000;
+            s.dispatch_deadline = deadline;
+            let slot = s.reg_base() + u32::from(SEED.0);
+            let generation = s.registers.get_generation(slot);
+            let outcome = if continuation {
+                advance(s, &module.bytecode, ENTRY, budget, deadline)
+            } else {
+                // Same warm site, OSR exit, budget and elapsed deadline.
+                // Entering through the ordinary table carries no grant.
+                for at in [pc[5], pc[6]] {
+                    assert_eq!(s.pc(), at);
+                    assert!(super::charge_step(s, budget, deadline).is_none());
+                    let op = module.bytecode[at as usize];
+                    s.set_pc(at + 1);
+                    s.record_instruction();
+                    assert!(matches!(
+                        super::NARROW_DISPATCH_TABLE[usize::from(op)](s),
+                        super::DispatchStatus::Continue
+                    ));
+                }
+                Ok(None)
+            };
+            if accepted {
+                assert!(matches!(
+                    outcome,
+                    Err(InterpreterError::InstructionLimitExceeded {
+                        count: POLL,
+                        limit: 0
+                    })
+                ));
+                assert_eq!(s.global_instruction_count, POLL);
+                assert_eq!(s.pc(), pc[16]);
+                assert_eq!(s.get_reg(INDEX).try_as_i64(), Some(17));
+                assert_eq!(s.get_reg(SEED).try_as_f64(), Some(71.0));
+                let items = s.list_elements(s.get_reg(Reg(4))).unwrap();
+                assert_eq!(items.len(), 17);
+                assert!(items.iter().all(|v| v.try_as_f64() == Some(71.0)));
+            } else {
+                assert!(outcome.unwrap().is_none());
+                assert_eq!(s.global_instruction_count, head + 2);
+                assert_eq!(s.pc(), pc[7]);
+                assert!(s.list_elements(s.get_reg(Reg(4))).unwrap().is_empty());
+            }
+            assert_eq!(s.registers.get_generation(slot), generation);
+            s.transient.leave(false);
+            s.dispatch_deadline = None;
+            s.config.timeout_ms = 0;
+            s.config.max_instructions = start + 1024;
+            let result = dispatch_loop_table(s).unwrap();
+            assert_eq!(
+                s.global_instruction_count,
+                start + 381 + u64::from(accepted)
+            );
+            assert_ne!(result, old);
+            for owner in [old, result] {
+                let items = s.list_elements(owner).unwrap();
+                assert_eq!(items.len(), 17);
+                assert!(items.iter().all(|v| v.try_as_f64() == Some(-71.0)));
+            }
         }
     }
 }
