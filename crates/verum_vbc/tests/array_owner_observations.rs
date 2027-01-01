@@ -21,6 +21,8 @@ const ARRAY: Reg = Reg(1);
 
 #[path = "array_owner_observations/confined_alias.rs"]
 mod confined_alias;
+#[path = "array_owner_observations/filled_resume.rs"]
+mod filled_resume;
 #[path = "array_owner_observations/overwritten.rs"]
 mod overwritten;
 #[path = "array_owner_observations/returned_reads.rs"]
