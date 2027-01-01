@@ -13990,30 +13990,59 @@ impl VbcCodegen {
         }
     }
 
-    /// A computed value has no binding to recover its scalar spelling from.
-    /// Preserve the checked member only if the declared receiver, physical
-    /// declaration and argument count agree with the linked implementation.
+    /// The checker can name the receiver Float while selecting an inherent
+    /// member on Float64. A source address identifies the body, including
+    /// when another spelling has the same primitive ID and member name.
     fn checked_scalar_member(
         &self, family: &str, (origin, span): &(verum_common::Text, verum_ast::Span),
         method: &str, argument_count: usize,
-    ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
-        let owner = Self::method_id_type_name(family)?;
-        let id = crate::types::TypeId::from_well_known_scalar_name(owner)?;
-        if !id.is_numeric() || family.rsplit('.').next() != Some(method) {
-            return None;
+    ) -> CodegenResult<Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)>> {
+        let Some(owner) = Self::method_id_type_name(family) else { return Ok(None); };
+        let Some(id) = crate::types::TypeId::from_well_known_scalar_name(owner)
+            .filter(|id| id.is_numeric()) else { return Ok(None); };
+        let invalid = || CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+            format!("no unique scalar implementation of {family} at the checked declaration in {origin}"),
+        ), *span);
+        let mut selected = None;
+        for candidate in self.scalar_method_sites.get(&(span.start, span.end)).into_iter().flatten() {
+            let Some(decl) = self.declared_callable_descriptors.get(candidate) else { continue; };
+            let Some(signature) = decl.source_signature.as_deref() else { continue; };
+            let module = decl.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize))
+                .map_or(self.config.module_name.as_str(), |name| name.as_str());
+            if module != origin.as_str() || signature.span.start != span.start || signature.span.end != span.end
+                || !signature.is_method() || signature.name.as_str() != method
+            {
+                continue;
+            }
+            if decl.parent_type != Some(id) || family.rsplit('.').next() != Some(method)
+                || selected.replace(decl).is_some()
+            {
+                return Err(invalid());
+            }
         }
-        let key = self.numeric_method_key(owner, method, argument_count)?;
-        let function = self.ctx.lookup_qualified_function(&key)?;
-        let declaration = self.declared_callable_descriptors.get(&function.id)?;
-        let module = self.ctx.strings.get(declaration.origin_module?.0 as usize)?;
-        let signature = declaration.source_signature.as_deref()?;
-        if module.as_str() != origin.as_str() || !signature.is_method() || signature.name.as_str() != method
-            || signature.span.start != span.start || signature.span.end != span.end
-            || !function.param_names.first().is_some_and(|p| p == "self")
+        let Some(decl) = selected else {
+            // Do not let a stale selection re-enter lookup by spelling and
+            // acquire a different body. A builtin-only operation has no body.
+            // The family in a checked call may be normalized even if there
+            // is no implementation under that spelling. Check the declaration
+            // family only on a miss, excluding unrelated same-named records.
+            let can_rebind = self.nominal_type_id_in_scope(owner, origin.as_str()) == Some(id)
+                && type_names::primitive_identity_spellings(owner).iter().any(|&spelling|
+                    crate::types::TypeId::from_well_known_scalar_name(spelling) == Some(id)
+                        && self.numeric_method_key(spelling, method, argument_count).is_some());
+            return if can_rebind {
+                Err(invalid())
+            } else { Ok(None) };
+        };
+        if !decl.has_source_body { return Ok(None); }
+        let function = self.ctx.lookup_function_by_id(decl.id).ok_or_else(invalid)?;
+        if !function.has_source_body || function.param_count != argument_count + 1
+            || function.variant_tag.is_some() || !function.param_names.first().is_some_and(|p| p == "self")
         {
-            return None;
+            return Err(invalid());
         }
-        Some((key.into(), function, crate::types::TypeRef::Concrete(id)))
+        let key = self.declared_callable_name(decl.id).ok_or_else(invalid)?;
+        Ok(Some((key, function, crate::types::TypeRef::Concrete(id))))
     }
 
     /// All result queries and instruction selection use the same checked
@@ -14021,13 +14050,19 @@ impl VbcCodegen {
     pub(super) fn scalar_operand_method(
         &self, receiver: &Expr, method: &str, argument_count: usize,
         checked: Option<(&str, &(verum_common::Text, verum_ast::Span))>,
+    ) -> CodegenResult<Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)>> {
+        if let Some((family, source)) = checked
+            && let Some(selected) = self.checked_scalar_member(family, source, method, argument_count)?
+        {
+            return Ok(Some(selected));
+        }
+        Ok(self.written_scalar_member(receiver, method, argument_count))
+    }
+
+    fn written_scalar_member(
+        &self, receiver: &Expr, method: &str, argument_count: usize,
     ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
         use crate::types::TypeRef;
-        if let Some((family, source)) = checked
-            && let Some(selected) = self.checked_scalar_member(family, source, method, argument_count)
-        {
-            return Some(selected);
-        }
         let receiver = Self::normalized_place(receiver);
         let (declared, ty) = match &receiver.kind {
             ExprKind::Cast { ty, .. } => {
@@ -17101,7 +17136,10 @@ impl VbcCodegen {
             Some(RedirectedMethod::Checked(site, key)) => Some((*key, *site)),
             _ => None,
         };
-        let scalar_operand = self.scalar_operand_method(receiver, method.name.as_str(), args.len(), checked_scalar);
+        let scalar_operand = self.scalar_operand_method(receiver, method.name.as_str(), args.len(), checked_scalar)?;
+        // Keep the selected declaration through emission. Re-resolving the
+        // spelling here can select another body with the same ABI and arity.
+        let scalar_function = scalar_operand.as_ref().map(|(_, function, _)| (*function).clone());
         let (scalar_owner_key, selected) = match scalar_operand {
             Some((key, function, owner)) => (Some(key),
                 Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
@@ -17940,12 +17978,13 @@ impl VbcCodegen {
         // SetCallWitness.
         let specialized = match applied_method {
             Some(function) => Some(function),
+            None if scalar_function.is_some() => None,
             None => self.receiver_specialization(&effective_method_name,
                 receiver_result_declaration.as_ref(), args.len() + 1, checked_source)?.cloned(),
         };
         let exact_receiver_target = specialized.as_ref().filter(|info| info.has_source_body)
             .map(|info| info.id.0);
-        let instance_method = specialized.or_else(|| {
+        let instance_method = scalar_function.or(specialized).or_else(|| {
             if !effective_method_name.contains('.') {
                 return None;
             }

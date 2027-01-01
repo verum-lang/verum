@@ -149,6 +149,15 @@ impl VbcCodegen {
             if !ids.contains(&descriptor.id) { ids.push(descriptor.id); }
         }
         let id = descriptor.id;
+        // Local and relocated IDs share this entry point. File IDs are local
+        // to each parse, so the caller must check the declaring module.
+        if descriptor.parent_type.is_some_and(TypeId::is_numeric)
+            && let Some(signature) = descriptor.source_signature.as_deref()
+            && signature.is_method() && !signature.span.is_empty()
+        {
+            let ids = self.scalar_method_sites.entry((signature.span.start, signature.span.end)).or_default();
+            if !ids.contains(&id) { ids.push(id); }
+        }
         self.declared_callable_descriptors.insert(id, descriptor);
         if let Some(span) = source_span {
             self.declared_callable_spans.entry(id).or_insert(span);

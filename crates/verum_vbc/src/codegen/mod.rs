@@ -1593,6 +1593,9 @@ pub struct VbcCodegen {
     collecting_declaration_interface: bool,
     /// Callable contracts retained from actual source or imported declarations.
     declared_callable_descriptors: Map<FunctionId, FunctionDescriptor>,
+    /// Byte ranges shortlist scalar members. Only the live declaration's
+    /// module, receiver and signature can establish a checked selection.
+    scalar_method_sites: Map<(u32, u32), smallvec::SmallVec<[FunctionId; 1]>>,
     /// Physical source spans for live declarations retained in `declared_callable_descriptors`.
     /// Never populated for imported archive descriptors (whose FileIds belong to another session).
     declared_callable_spans: Map<FunctionId, verum_ast::Span>,
@@ -2968,6 +2971,7 @@ impl VbcCodegen {
             static_cell_types: Default::default(),
             collecting_declaration_interface: false,
             declared_callable_descriptors: Map::new(),
+            scalar_method_sites: Map::new(),
             declared_callable_spans: Map::new(),
             source_files: Map::new(),
             declared_function_value_families: Map::new(),

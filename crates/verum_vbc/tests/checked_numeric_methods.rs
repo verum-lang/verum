@@ -43,10 +43,14 @@ impl IterativeCallbacks for Choices {
 }
 
 fn check_source(source: &str) -> verum_ast::Module {
+    check_source_in("choices", "choices", source)
+}
+
+fn check_source_in(cog: &str, module: &str, source: &str) -> verum_ast::Module {
     let mut ast = Parser::new(source).parse_module().unwrap();
     let mut checker = verum_types::TypeChecker::new();
-    checker.set_current_cog("choices");
-    checker.set_current_module_path("choices");
+    checker.set_current_cog(cog);
+    checker.set_current_module_path(module);
     checker.register_primitives();
     checker.register_builtins();
     let mut errors = checker.with_prepared_module(&ast, |c| {
@@ -161,5 +165,152 @@ fn checked_numeric_result_supplies_the_next_receivers_layout() {
                 .unwrap();
             assert_eq!(value.try_as_i64(), Some(1743));
         }
+    }
+}
+
+#[test]
+fn a_stale_numeric_selection_cannot_fall_back_to_the_same_spelling() {
+    use verum_ast::{FunctionBody, ItemKind};
+    let source = r#"
+        module choices;
+        implement Float64 { public fn keep(self) -> Float64 { self } }
+        public fn probe(x: Float64) -> Float64 { x.keep() }
+    "#;
+    let ast = check_source(source);
+    let compile = |ast: &verum_ast::Module| {
+        VbcCodegen::with_config(CodegenConfig::new("choices").with_strict_codegen())
+            .compile_module(ast)
+    };
+    compile(&ast).unwrap();
+    // Only Float64.keep exists. A stale selection must also be rejected
+    // when Float.keep itself is absent and the binding spells Float64.
+    for (change_module, normalized) in [(false, false), (true, false), (false, true)] {
+        let mut altered = ast.clone();
+        let ItemKind::Function(function) = &mut altered.items.last_mut().unwrap().kind else {
+            panic!("probe")
+        };
+        let Some(FunctionBody::Block(body)) = &mut function.body else {
+            panic!("probe body")
+        };
+        let call = body.expr.as_mut().unwrap();
+        let call_span = call.span;
+        let Some(ResolvedCallTarget::StaticCall {
+            qualified_name,
+            source_method: Some((owner, site)),
+            ..
+        }) = &mut call.resolved_call_target
+        else {
+            panic!("missing checked source")
+        };
+        assert_ne!(*site, call_span);
+        assert_eq!(owner.as_str(), "choices");
+        if normalized {
+            *qualified_name = "Float.keep".into();
+        }
+        if change_module {
+            *owner = "other".into();
+        } else {
+            *site = call_span;
+        }
+        let error =
+            compile(&altered).expect_err("stale checked source must not become a lookup by name");
+        assert!(
+            matches!(
+                error.kind,
+                verum_vbc::codegen::CodegenErrorKind::InvalidSourceSignature(_)
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_checked_numeric_declaration_without_a_body_keeps_the_primitive_operation() {
+    use verum_ast::{FunctionBody, ItemKind};
+    let source = r#"
+        module core.base.primitives;
+        implement Float { public fn abs(self) -> Float; }
+        public fn probe(x: Float) -> Float { x.abs() }
+    "#;
+    let ast = check_source_in("core", "core.base.primitives", source);
+    let ItemKind::Function(function) = &ast.items.last().unwrap().kind else {
+        panic!("probe")
+    };
+    let Some(FunctionBody::Block(body)) = &function.body else {
+        panic!("probe body")
+    };
+    let call = body.expr.as_ref().unwrap();
+    let Some(ResolvedCallTarget::StaticCall {
+        source_method: Some((owner, _)),
+        ..
+    }) = call.resolved_call_target()
+    else {
+        panic!(
+            "missing checked bodyless declaration: {:?}",
+            call.resolved_call_target()
+        )
+    };
+    assert_eq!(owner.as_str(), "core.base.primitives");
+    let module =
+        VbcCodegen::with_config(CodegenConfig::new("core.base.primitives").with_strict_codegen())
+            .compile_module(&ast)
+            .unwrap();
+    let restored = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, restored] {
+        let probe = image
+            .find_function_by_name("core.base.primitives.probe")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        for (input, expected) in [(-0.0, 0.0_f64), (-3.0, 3.0)] {
+            let value = vm
+                .execute_function_with_args(probe, &[Value::from_f64(input)])
+                .unwrap();
+            assert_eq!(value.as_f64().to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
+fn a_normalized_receiver_spelling_does_not_replace_the_selected_source() {
+    use verum_ast::{FunctionBody, ItemKind};
+    let source = r#"
+        module choices;
+        implement Float { public fn keep(self) -> Int { 17 } }
+        implement Float64 { public fn keep(self) -> Int { 43 } }
+        public fn probe(x: Float64) -> Int { (x + x).keep() }
+    "#;
+    let mut ast = check_source(source);
+    let ItemKind::Function(function) = &mut ast.items.last_mut().unwrap().kind else {
+        panic!("probe")
+    };
+    let Some(FunctionBody::Block(body)) = &mut function.body else {
+        panic!("probe body")
+    };
+    let call = body.expr.as_mut().unwrap();
+    let Some(ResolvedCallTarget::StaticCall {
+        qualified_name,
+        source_method: Some(_),
+        ..
+    }) = &mut call.resolved_call_target
+    else {
+        panic!("checked source")
+    };
+    // The fallback in the type checker can spell the family with the
+    // receiver's normalized name. Its declaration site is still authoritative.
+    assert_eq!(qualified_name.as_str(), "Float64.keep");
+    *qualified_name = "Float.keep".into();
+    let module = VbcCodegen::with_config(CodegenConfig::new("choices").with_strict_codegen())
+        .compile_module(&ast)
+        .unwrap();
+    let restored = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, restored] {
+        let id = image.find_function_by_name("choices.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(
+            vm.execute_function_with_args(id, &[Value::from_f64(1.0)])
+                .unwrap()
+                .try_as_i64(),
+            Some(43)
+        );
     }
 }
