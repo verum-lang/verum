@@ -10170,6 +10170,14 @@ fn dispatch_primitive_method(
         // Unbound CallM must observe the same byte bounds and whitespace
         // policy as the checked Text opcodes. Byte views have their own slice.
         match (method, args.count) {
+            ("char_len" | "hash_value", 0) => {
+                let value = if method == "char_len" {
+                    super::text_storage::char_len(state, *receiver)?
+                } else {
+                    super::text_storage::rendered_hash_value(state, *receiver)?
+                };
+                return Ok(Some(Value::from_i64(value)));
+            }
             ("starts_with" | "ends_with", 1) => {
                 let arg = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(args.start))?
                     .into_record(state)?.value;
@@ -10252,25 +10260,11 @@ fn dispatch_primitive_method(
             // An overload with different arity must resolve normally. In
             // particular a zero-length range does not authorize args.start.
             ("starts_with" | "ends_with" | "slice" | "substring" | "split" | "find" | "rfind" | "contains"
-                | "trim" | "trim_start" | "trim_end", _) => return Ok(None),
+                | "trim" | "trim_start" | "trim_end" | "char_len" | "hash_value", _) => return Ok(None),
             _ => {}
         }
         let text = extract_string(receiver, state);
         match method {
-            // Hash protocol — mirror `implement Hash for Text`
-            // (write the UTF-8 bytes into the hasher) composed with
-            // the `Hash.hash_value` protocol default body's
-            // DefaultHasher seed-and-finish.  Same architectural
-            // closure as the Int / Float / Bool arms — see
-            // `hash_value_i64`.  Critical for `Map<Text, V>` whose
-            // make_hash_val path runs the receiver's hash_value()
-            // first thing on every insert / get.
-            "hash_value" => {
-                return Ok(Some(Value::from_i64(fxhash_bytes(0, text.as_bytes()))));
-            }
-            "char_len" => {
-                return Ok(Some(Value::from_i64(text.chars().count() as i64)));
-            }
             // **Parser intercepts** — closes audit §B (parse_bool false-Err)
             // and the parse_int / parse_float family that depended on
             // `*self == "true"` Text-equality (broken under

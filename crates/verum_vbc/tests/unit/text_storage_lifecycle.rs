@@ -1083,6 +1083,150 @@ fn unbound_search_keeps_the_existing_lossy_renderer_for_malformed_heap_text() {
 }
 
 #[test]
+fn unbound_text_queries_preserve_unicode_and_rendered_hash_bits() {
+    // Independent byte recurrence, including the signed high bits of Int.
+    let hash = |input: &[u8]| {
+        input.iter().fold(0u64, |acc, &byte| {
+            (acc.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95)
+        }) as i64
+    };
+    for method in ["char_len", "hash_value"] {
+        let (mut vm, id) = unbound_text_vm(method, 0);
+        for (bytes, spelling, count) in [
+            (&b""[..], "", 0),
+            ("é😀".as_bytes(), "é😀", 2),
+            ("a\0e\u{301}😀".as_bytes(), "a\0e\u{301}😀", 5),
+            (&b"\xffx"[..], "\u{fffd}x", 2),
+        ] {
+            let expected = if method == "char_len" {
+                count
+            } else {
+                hash(spelling.as_bytes())
+            };
+            let source = Value::from_ptr(vm.state.heap.alloc_text(bytes).unwrap().as_ptr());
+            let storage = TextStorage::checked(&vm.state, source).unwrap();
+            let view = vm
+                .state
+                .heap
+                .alloc_byte_slice(storage.data.cast_mut(), storage.len as u64)
+                .unwrap();
+            let legacy = vm
+                .state
+                .heap
+                .alloc(TypeId::TEXT, heap::TEXT_RECORD_SIZE)
+                .unwrap();
+            // SAFETY: this complete record points at the immovable source
+            // above, which stays live for the entire sequence of queries.
+            unsafe {
+                legacy.data_ptr().cast::<[Value; 3]>().write([
+                    Value::from_ptr(storage.data.cast_mut()),
+                    Value::from_i64(storage.len as i64),
+                    Value::from_i64(0),
+                ]);
+            }
+            let legacy = Value::from_ptr(legacy.as_ptr());
+            assert!(
+                CheckedTextBytes::direct(&vm.state, legacy)
+                    .unwrap()
+                    .is_none()
+            );
+            // The exact-byte opcode must keep its own semantics on malformed input.
+            assert_eq!(fxhash_checked(&vm.state, source).unwrap(), hash(bytes));
+            let small = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(Value::from_small_string);
+            for input in [
+                Some(source),
+                Some(Value::from_ptr(view.as_ptr())),
+                Some(legacy),
+                small,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let before = vm.state.heap.stats().total_allocs;
+                let value = vm
+                    .execute_function_with_args(id, &[input, Value::unit()])
+                    .unwrap();
+                assert_eq!(value.try_as_i64(), Some(expected));
+                assert_eq!(vm.state.heap.stats().total_allocs, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn unbound_text_queries_reject_revoked_storage_and_extra_arguments() {
+    use super::super::ffi_extended::cbgr_user_invalidate;
+
+    for method in ["char_len", "hash_value"] {
+        for payload in [&b""[..], &b"readable"[..]] {
+            let (mut vm, id) = unbound_text_vm(method, 0);
+            vm.state.config.cbgr_enabled = true;
+            let input = owned(&mut vm, payload, 16);
+            let storage = TextStorage::checked(&vm.state, input).unwrap();
+            assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+            let before = vm.state.heap.stats().total_allocs;
+            let err = vm
+                .execute_function_with_args(id, &[input, Value::unit()])
+                .unwrap_err();
+            assert!(
+                matches!(err, InterpreterError::CbgrViolation { .. }),
+                "{err}"
+            );
+            assert_eq!(vm.state.heap.stats().total_allocs, before);
+            storage.destroy(&mut vm.state).unwrap();
+        }
+        let (mut vm, id) = unbound_text_vm(method, 1);
+        let input = Value::from_small_string("a").unwrap();
+        assert!(vm.execute_function_with_args(id, &[input, input]).is_err());
+    }
+}
+
+#[test]
+fn char_len_opcode_checks_the_borrow_on_every_visit() {
+    use super::super::ffi_extended::cbgr_user_invalidate;
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, bytecode::encode_instruction,
+        instruction::TextSubOpcode,
+    };
+
+    let mut module = VbcModule::new("borrowed_char_len".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("entry"));
+    entry.id = FunctionId(0);
+    entry.register_count = 3;
+    for op in [
+        I::Ref {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::TextExtended {
+            sub_op: TextSubOpcode::CharLen as u8,
+            operands: [2, 1].into(),
+        },
+        I::Ret { value: Reg(2) },
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+    let mut vm = Interpreter::new(module.into());
+    vm.state.config.cbgr_enabled = true;
+    let input = owned(&mut vm, "a\0e\u{301}😀".as_bytes(), 16);
+    let storage = TextStorage::checked(&vm.state, input).unwrap();
+    let value = vm.execute_function_with_args(id, &[input]).unwrap();
+    assert_eq!(value.try_as_i64(), Some(5));
+    assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+    let err = vm.execute_function_with_args(id, &[input]).unwrap_err();
+    assert!(
+        matches!(err, InterpreterError::CbgrViolation { .. }),
+        "{err}"
+    );
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
 fn split_preserves_checked_bytes_and_allocates_only_the_exact_result() {
     let mut vm = vm();
     // A storage receipt does not authenticate UTF-8. Neither operand may

@@ -390,12 +390,9 @@ fn text_extended_body(
             write_extent(state, query, dst, src)?;
         }
         Some(TextSubOpcode::CharLen) => {
-            // Get Text length in characters — canonical extraction, same
-            // small-string-only-stub history as ByteLen above.
             let text_reg = read_reg(state)?;
-            let text = state.get_reg(text_reg);
-            let s = super::string_helpers::extract_string(&text, state);
-            state.set_reg(dst, Value::from_i64(s.chars().count() as i64));
+            let len = super::text_storage::char_len(state, state.get_reg(text_reg))?;
+            state.set_reg(dst, Value::from_i64(len));
         }
         Some(TextSubOpcode::IsUtf8) => {
             // Text type is always valid UTF-8

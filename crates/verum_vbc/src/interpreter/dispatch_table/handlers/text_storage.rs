@@ -308,6 +308,35 @@ pub(super) fn display_value(state: &mut InterpreterState, value: Value) -> Inter
     super::string_helpers::alloc_string_value(state, &rendered)
 }
 
+/// Scalar queries consume the same UTF-8 spelling as extract_string.
+/// Resolve the original carrier exactly as that renderer does. A revoked
+/// read must fail before the compatibility path can inspect any bytes.
+fn reduce_rendered_utf8(
+    state: &InterpreterState,
+    original: Value,
+    reduce: impl FnOnce(&str) -> i64,
+) -> InterpreterResult<i64> {
+    let input = super::cbgr_helpers::resolve_receiver(state, original)?;
+    if let Some(bytes) = CheckedTextBytes::direct(state, input)?
+        && let Ok(text) = std::str::from_utf8(bytes.as_slice())
+    {
+        return Ok(reduce(text));
+    }
+    // Byte views, legacy records and ill-formed UTF-8 retain the existing
+    // renderer. Give it the original carrier to avoid peeling a slot twice.
+    Ok(reduce(&super::string_helpers::extract_string(&original, state)))
+}
+
+pub(super) fn char_len(state: &InterpreterState, text: Value) -> InterpreterResult<i64> {
+    reduce_rendered_utf8(state, text, |s| s.chars().count() as i64)
+}
+
+/// Unbound CallM hashes rendered text, while TextExtended.FxHash consumes
+/// exact bytes. The two agree on canonical UTF-8, including embedded NULs.
+pub(super) fn rendered_hash_value(state: &InterpreterState, text: Value) -> InterpreterResult<i64> {
+    reduce_rendered_utf8(state, text, |s| super::method_dispatch::fxhash_bytes(0, s.as_bytes()))
+}
+
 /// Check each direct Text even when its peer needs a different renderer.
 /// A revoked read cannot fall through to an unchecked conversion.
 fn direct_pair(
@@ -806,11 +835,7 @@ pub(super) fn fxhash_checked(
     text_val: Value,
 ) -> InterpreterResult<i64> {
     let source = CheckedTextBytes::resolve(state, text_val)?;
-    let mut hash: u64 = 0;
-    for &b in source.as_slice() {
-        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-    }
-    Ok(hash as i64)
+    Ok(super::method_dispatch::fxhash_bytes(0, source.as_slice()))
 }
 
 /// Byte-exact equality between two checked borrowed `Text` values without
