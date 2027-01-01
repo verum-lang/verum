@@ -3692,6 +3692,25 @@ fn compute_function_liveness(
     let mut handlers = List::new();
     let mut flow = super::liveness::Flow::new(total);
     let mut live = List::with_capacity(total);
+    // A complete fixed register envelope only observes the named frame
+    // slots. Keep even the old destination live, so this proof never relies
+    // on a successful store. Escaped slots still have address_taken guards.
+    fn fixed_reads<const N: usize>(
+        bytes: &[u8], n_regs: usize, read: &mut impl FnMut(usize),
+    ) -> bool {
+        let Ok(regs) = crate::encoding::decode_exact_registers::<N>(bytes, "OSR liveness")
+        else {
+            return false;
+        };
+        for reg in regs {
+            let r = usize::from(reg.0);
+            if r >= n_regs {
+                return false;
+            }
+            read(r);
+        }
+        true
+    }
     for (i, (_, next_pc, instr)) in decoded.iter().enumerate() {
         if let Instruction::TryBegin { handler_offset } = instr {
             let target = i64::from(*next_pc) + i64::from(*handler_offset);
@@ -3873,6 +3892,16 @@ fn compute_function_liveness(
                     read(usize::from(file.0));
                     read(usize::from(line.0));
                     read(usize::from(column.0));
+                }
+                Instruction::TextExtended { sub_op, operands }
+                    if *sub_op == crate::instruction::TextSubOpcode::AdoptOwned.to_byte() =>
+                {
+                    use_all = !fixed_reads::<4>(operands, n_regs, &mut read);
+                }
+                Instruction::MemExtended { sub_op, operands }
+                    if *sub_op == crate::instruction::MemSubOpcode::Replace.to_byte() =>
+                {
+                    use_all = !fixed_reads::<3>(operands, n_regs, &mut read);
                 }
                 Instruction::TextExtended { sub_op, operands }
                     if matches!(
@@ -5354,12 +5383,23 @@ fn verify_loop_regions(
             exit_pcs.push(fall_pc);
         }
         let mut live_backedge_found = false;
+        let mut has_cold_stubs = has_cold_deopt;
         for rel in 0..body_len {
             if !reachable_from_header[rel] {
-                // An unreachable instruction can be represented only as a
-                // cold stub. It has no slot in the live exit table below.
                 if !has_cold_deopt {
-                    continue 'interval;
+                    // A jump can skip a closed, untargeted gap even when
+                    // every opcode is supported. Never lower the skipped
+                    // operations or let them introduce an external exit.
+                    let idx = start_idx + rel;
+                    let (_, next, ref op) = decoded[idx];
+                    if allow_returns || joining || closed_concat || is_cfg_target[idx]
+                        || idx == end_idx
+                        || (branch_target(op, next).is_some()
+                            && !full_targets[idx].is_some_and(|t| (start_idx..=end_idx).contains(&t)))
+                    {
+                        continue 'interval;
+                    }
+                    has_cold_stubs = true;
                 }
                 continue;
             }
@@ -6408,7 +6448,7 @@ fn verify_loop_regions(
         for rel in 0..body_len {
             let full_idx = start_idx + rel;
             let (pc, next_pc, ref instr) = decoded[full_idx];
-            let is_deopt = loop_deopt[rel] || (has_cold_deopt && !reachable_from_header[rel]);
+            let is_deopt = loop_deopt[rel] || (has_cold_stubs && !reachable_from_header[rel]);
             let branch_target_mapped = if is_deopt {
                 None
             } else if let Some(tgt_full) = full_targets[full_idx] {
@@ -7315,9 +7355,8 @@ fn verify_loop_regions(
         }
         // The emitter lowers the entire body in bytecode order. A skipped
         // instruction has no verified inputs, even if its operands are in
-        // range. Only synthetic exits and unreachable code strictly shadowed
-        // by a cold deopt barrier (already lowered as deopt_to_tier0 stubs)
-        // may lack a reachable predecessor.
+        // range. Only synthetic exits and unreachable code already
+        // lowered to cold stubs may lack a reachable predecessor.
         let has_visited_backedge = (0..body_len).any(|rel| {
             visited[rel]
                 && !region_instrs[rel].deopt_to_tier0
@@ -7328,7 +7367,7 @@ fn verify_loop_regions(
         if !verify_ok
             || !has_visited_backedge
             || (0..body_len).any(|rel| {
-                !visited[rel] && (!has_cold_deopt || !region_instrs[rel].deopt_to_tier0)
+                !visited[rel] && (!has_cold_stubs || !region_instrs[rel].deopt_to_tier0)
             })
         {
             continue 'interval;

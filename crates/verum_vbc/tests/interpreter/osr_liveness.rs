@@ -321,3 +321,25 @@ fn pack_keeps_every_source_word_including_the_old_destination() {
         assert_eq!(live[0].contains(r), r != 0);
     }
 }
+
+#[test]
+fn fixed_ownership_envelopes_preserve_inputs_and_reject_incomplete_reads() {
+    use crate::instruction::{MemSubOpcode, TextSubOpcode};
+    let check = |op| {
+        let live = compute_function_liveness(&[(0, 1, op)], &Map::new(), &[None], 6);
+        std::array::from_fn::<_, 6, _>(|r| live[0].contains(r))
+    };
+    let adopt = |operands| I::TextExtended {
+        sub_op: TextSubOpcode::AdoptOwned.to_byte(),
+        operands,
+    };
+    let replace = |operands| I::MemExtended {
+        sub_op: MemSubOpcode::Replace.to_byte(),
+        operands,
+    };
+    assert_eq!(check(adopt(vec![4, 1, 5, 2])), [false, true, true, false, true, true]);
+    assert_eq!(check(replace(vec![3, 5, 1])), [false, true, false, true, false, true]);
+    assert_eq!(check(adopt(vec![4, 1, 5])), [true; 6]);
+    assert_eq!(check(replace(vec![3, 5, 1, 0])), [true; 6]);
+    assert_eq!(check(replace(vec![3, 6, 1])), [true; 6]);
+}

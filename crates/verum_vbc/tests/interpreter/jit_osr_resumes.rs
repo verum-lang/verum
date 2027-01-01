@@ -81,6 +81,42 @@ fn only_reachable_jumps_can_name_a_new_external_exit() {
     }
 }
 
+#[test]
+fn only_closed_untargeted_native_gaps_can_be_lowered_to_stubs() {
+    let mut code = [
+        I::LoadI { dst: Reg(0), value: 0 },
+        I::LoadI { dst: Reg(1), value: 4 },
+        I::Nop,
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(0), b: Reg(1), offset: 6 },
+        I::Jmp { offset: 3 },
+        I::LoadUnit { dst: Reg(2) },
+        I::Jmp { offset: 1 },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::Jmp { offset: -5 },
+        I::Ret { value: Reg(0) },
+    ];
+    let check = |code: &[I]| regions(VbcModule::new("gap".into()), code);
+    let loops = check(&code);
+    assert_eq!(loops.len(), 1);
+    let osr = &loops[0];
+    assert_eq!(osr.exit_pcs.len(), 1);
+    assert!(!osr.written_regs.contains(&2));
+    for op in &osr.region.instructions.as_slice()[2..=3] {
+        assert!(op.deopt_to_tier0 && op.branch_target.is_none());
+    }
+    for emitted in [
+        aarch64::emit_region(&osr.region, true).unwrap(),
+        x86_64::emit_region_for_abi(&osr.region, true, X86CallingConv::SysV),
+    ] {
+        assert!(OsrResumes::compile(&mut osr.clone(), &emitted.deopt_pcs).is_some());
+    }
+    code[6] = I::Jmp { offset: 3 }; // dead edge to a live external exit
+    assert!(check(&code).is_empty());
+    code[6] = I::Jmp { offset: 1 };
+    code[2] = I::Jmp { offset: 3 }; // entry into the gap from the preheader
+    assert!(check(&code).is_empty());
+}
+
 // A branch bypasses the last operation on all but the last trip. A native
 // backedge exists even when the operation must be handed back to Tier 0.
 fn check_bypass(module: VbcModule, setup: I, op: I, must_exit: bool) {
