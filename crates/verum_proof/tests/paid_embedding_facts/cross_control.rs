@@ -68,6 +68,20 @@ pub(super) fn checked_record<'a>(
     end: End,
     change: Change,
 ) -> Result<Record<'a>, ErrAt> {
+    with_record(context, raw, n, end, change, |approval, evidence, trace| {
+        let receipt = control::receipt(registration_pin, approval.trace_blake3);
+        frozen.observe(receipt, approval, evidence, trace)
+    })
+}
+
+pub(super) fn with_record<T>(
+    context: suffix::Context<'_>,
+    raw: Option<&str>,
+    n: usize,
+    end: End,
+    change: Change,
+    check: impl FnOnce(life::Approval<'_>, suffix::Evidence<'_>, life::Trace<'_>) -> T,
+) -> T {
     let start = context.question_start + context.question.len();
     let reply = Reply {
         pin: context.pin,
@@ -155,9 +169,7 @@ pub(super) fn checked_record<'a>(
     } else {
         life::trace_digest(approval, trace).unwrap()
     };
-    let receipt = control::receipt(registration_pin, trace_blake3);
-    frozen.observe(
-        receipt,
+    check(
         life::Approval {
             suffix: approval,
             trace_blake3,

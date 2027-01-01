@@ -610,29 +610,55 @@ fn approval(slots: &[coverage::Slot]) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn batch<'a>(
+    input: &Inputs<'a>,
+) -> (
+    Prefix<'a>,
+    Forecast<'a>,
+    coverage::Scene<'a>,
+    [coverage::Proof<'a>; 3],
+) {
+    use coverage::{Proof, Scene};
+    let [observed, offer, _, _] = PINS[0];
+    let prefix = Prefix {
+        plan: input.plan,
+        programs: input.programs,
+        first: input.first,
+        entry: Entry::Measured {
+            reply: "Note. D.",
+            observed,
+            signal: D,
+            survivors: &ACTIVE,
+        },
+    };
+    let second = Forecast {
+        session: SESSION,
+        pin: offer,
+        probe: "b",
+        cost: 2,
+        predictions: input.active,
+    };
+    let first = input.goals[0];
+    let scene = Scene {
+        pair: first.pair,
+        sources: first.prior.sources,
+        item: input.item,
+        extension: first.extension,
+        seeds: input.proofs[0].seeds,
+    };
+    let proofs = input.proofs.map(|e| Proof {
+        joint: e.joint,
+        ledger: e.ledger,
+    });
+    (prefix, second, scene, proofs)
+}
+
 #[test]
 fn all_live_worlds_require_their_own_proof_before_the_same_control() {
-    use coverage::{Error as E, Proof, Registry, Scene, freeze_all};
+    use coverage::{Error as E, Proof, Registry, freeze_all};
     with_inputs(|input| {
-        let [observed, offer, _, _] = PINS[0];
-        let prefix = Prefix {
-            plan: input.plan,
-            programs: input.programs,
-            first: input.first,
-            entry: Entry::Measured {
-                reply: "Note. D.",
-                observed,
-                signal: D,
-                survivors: &ACTIVE,
-            },
-        };
-        let second = Forecast {
-            session: SESSION,
-            pin: offer,
-            probe: "b",
-            cost: 2,
-            predictions: input.active,
-        };
+        let (prefix, second, scene, proofs) = batch(&input);
+        let offer = second.pin;
         let pins = slots(input.goals, offer);
         let registered = Registry {
             closed: true,
@@ -640,18 +666,6 @@ fn all_live_worlds_require_their_own_proof_before_the_same_control() {
         };
         let approved = approval(&pins);
         assert_eq!(registered.pin(), Ok(approved));
-        let first = input.goals[0];
-        let scene = Scene {
-            pair: first.pair,
-            sources: first.prior.sources,
-            item: input.item,
-            extension: first.extension,
-            seeds: input.proofs[0].seeds,
-        };
-        let proofs = input.proofs.map(|e| Proof {
-            joint: e.joint,
-            ledger: e.ledger,
-        });
         let all = freeze_all(prefix, second, approved, registered, scene, &proofs).unwrap();
         assert_eq!(all.remaining(), 2);
         let rows = all.into_rows();
@@ -813,5 +827,108 @@ fn all_live_worlds_require_their_own_proof_before_the_same_control() {
                 )))
             })
         );
+    });
+}
+
+#[test]
+fn one_journal_binds_every_control_and_the_ordered_survivors() {
+    use super::cross_control::with_record;
+    use coverage::{Comparison, ObservationError as Rejected, Registry};
+    use verum_proof::{paid_lifecycle as life, paid_suffix as suffix};
+    with_inputs(|input| {
+        let (prefix, second, scene, proofs) = batch(&input);
+        let pins = slots(input.goals, second.pin);
+        let before = approval(&pins);
+        let registry = Registry {
+            closed: true,
+            slots: &pins,
+        };
+        let context = Context {
+            pin: second.pin,
+            ..input.context
+        };
+        let run = |raw, n, end, change, survivors: &[usize], prior: Option<[u8; 32]>| {
+            let admitted =
+                coverage::freeze_all(prefix, second, before, registry, scene, &proofs).unwrap();
+            with_record(context, raw, n, end, change, |a, e, t| {
+                let mut bytes = [0u8; 64];
+                bytes[..32].copy_from_slice(&before);
+                bytes[32..].copy_from_slice(&a.trace_blake3);
+                let pin =
+                    blake3::derive_key("verum-ascii-cross-continuation-observation/1", &bytes);
+                assert_eq!(pin, coverage::observation_pin(before, a.trace_blake3));
+                (
+                    pin,
+                    admitted.observe(prior.unwrap_or(pin), a, e, t, survivors),
+                )
+            })
+        };
+        let b = Some(" B.");
+        let (old, got) = run(b, 4, End::Closed, Change::Nothing, &[1, 2], None);
+        let expected = [0usize, 1, 2].map(|i| Comparison {
+            original: ACTIVE[i],
+            target: (i != 0).then_some(input.targets[i]),
+        });
+        assert_eq!(got.unwrap().as_ref(), &expected);
+        for survivors in [&[1][..], &[1, 1], &[2, 1], &[2, 3]] {
+            assert_eq!(
+                run(b, 4, End::Closed, Change::Nothing, survivors, Some(old)).1,
+                Err(Rejected::Survivors)
+            );
+        }
+        // A different raw spelling has the very same projection and IDs.
+        let (new, result) = run(
+            Some(" b."),
+            4,
+            End::Closed,
+            Change::Nothing,
+            &[1, 2],
+            Some(old),
+        );
+        assert_ne!(old, new);
+        assert_eq!(result, Err(Rejected::History));
+        assert_eq!(
+            run(
+                Some(" b."),
+                4,
+                End::Closed,
+                Change::Nothing,
+                &[1, 2],
+                Some(new)
+            )
+            .1
+            .unwrap()
+            .as_ref(),
+            &expected
+        );
+        let (_, c) = run(Some(" C."), 4, End::Closed, Change::Nothing, &[0], None);
+        assert_eq!(
+            c.unwrap().as_ref(),
+            &[0usize, 1, 2].map(|i| Comparison {
+                original: ACTIVE[i],
+                target: (i == 0).then_some(input.targets[i])
+            })
+        );
+
+        // Re-approve each invalid journal. Digest equality cannot excuse
+        // an order error, a missing commit, a changed reply or a loss.
+        use control::Error::{NoSignal, Trace};
+        use life::Failure::{AfterRead, ChangedReply, Order};
+        for (raw, n, change, reason) in [
+            (b, 4, Change::Swap, Trace(Order(1))),
+            (b, 4, Change::ChangedRecord, Trace(ChangedReply)),
+            (None, 3, Change::Nothing, Trace(AfterRead)),
+            (
+                None,
+                4,
+                Change::Nothing,
+                NoSignal(life::Outcome::Recorded(suffix::Outcome::Loss)),
+            ),
+        ] {
+            assert_eq!(
+                run(raw, n, End::Closed, change, &[], None).1,
+                Err(Rejected::Control(reason))
+            );
+        }
     });
 }

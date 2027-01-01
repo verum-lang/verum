@@ -4,6 +4,7 @@ use super::{Failure, Prefix, Record, Submission, chain, control, cross, model};
 use crate::{
     paid_embedding_anchor as anchor, paid_embedding_equal as equal,
     paid_embedding_extension as ext, paid_embedding_facts as facts, paid_embedding_joint as joint,
+    paid_lifecycle as life, paid_suffix as suffix,
 };
 
 pub const PROFILE: &str = "verum-ascii-cross-continuation-coverage/1";
@@ -98,6 +99,7 @@ impl<'a> Covered<'a> {
 }
 
 pub struct Frozen<'a> {
+    approved: [u8; 32],
     remaining: u64,
     rows: Box<[Covered<'a>]>,
 }
@@ -186,7 +188,75 @@ pub fn freeze_all<'a>(
         .collect::<Result<Box<[_]>, Error>>()?;
     super::programs(prefix, &checked, live).map_err(Error::Prefix)?;
     Ok(Frozen {
+        approved,
         remaining: checked.remaining,
         rows,
     })
+}
+
+/// Bind the independently witnessed journal to the entire pre-read approval.
+/// Keep the individual RPIN and receipt formats unchanged.
+pub fn observation_pin(registry: [u8; 32], trace: [u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("verum-ascii-cross-continuation-observation/1");
+    h.update(&registry);
+    h.update(&trace);
+    h.finalize().into()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ObservationError {
+    History,
+    Control(control::Error),
+    Survivors,
+}
+
+/// One row in original publication order. None means that the authenticated
+/// projected word differs from this specific control. Incomplete histories,
+/// missing measurements and losses never produce a comparison.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Comparison<'a> {
+    pub original: usize,
+    pub target: Option<Record<'a>>,
+}
+
+impl<'a> Frozen<'a> {
+    /// One trace, one observed source and one precommitted population.
+    /// The supplied survivors are LOCAL indices in second-publication order.
+    /// Only release targets after every control and the whole list agree.
+    pub fn observe(
+        self,
+        approved: [u8; 32],
+        approval: life::Approval<'_>,
+        evidence: suffix::Evidence<'_>,
+        trace: life::Trace<'_>,
+        survivors: &[usize],
+    ) -> Result<Box<[Comparison<'a>]>, ObservationError> {
+        if observation_pin(self.approved, approval.trace_blake3) != approved {
+            return Err(ObservationError::History);
+        }
+        let rows = IntoIterator::into_iter(self.rows)
+            .map(|row| {
+                // Both inputs to each local receipt are fixed by the single
+                // external approval. Never accept per-world replacements.
+                let receipt = control::receipt(row.slot.rpin, approval.trace_blake3);
+                let target = match row.token.observe(receipt, approval, evidence, trace) {
+                    Ok(target) => Some(target),
+                    Err(control::Error::ControlMismatch) => None,
+                    Err(e) => return Err(ObservationError::Control(e)),
+                };
+                Ok(Comparison {
+                    original: row.slot.original,
+                    target,
+                })
+            })
+            .collect::<Result<Box<[_]>, _>>()?;
+        let actual = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.target.is_some().then_some(i));
+        if !actual.eq(survivors.iter().copied()) {
+            return Err(ObservationError::Survivors);
+        }
+        Ok(rows)
+    }
 }
