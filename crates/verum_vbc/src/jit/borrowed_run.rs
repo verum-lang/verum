@@ -216,6 +216,9 @@ pub(super) struct Group {
     frames: usize,
     room: usize,
     window: ReaderWindow,
+    // Maximum initialized prefixes needed by any reachable window.
+    scratch_words: u16,
+    scratch_views: u16,
     segments: u64,
     loops: bool,
     // Includes a possible outgoing loan. That call has no native result.
@@ -242,7 +245,7 @@ impl JitCache {
 
     /// Additional native reader windows committed before returning to
     /// dispatch. A multi-call window counts once in the return ledger and
-    /// adds no transfer. A declined or faulting second window adds none.
+    /// adds no transfer. A declined or faulting window adds none.
     #[cfg(feature = "dispatch_samples")]
     pub fn borrowed_window_transfers(&self) -> u64 {
         self.borrowed_window_transfers
@@ -267,6 +270,8 @@ impl JitCache {
             frames: 0,
             room: 0,
             window: ReaderWindow(1),
+            scratch_words: 0,
+            scratch_views: 0,
             segments: 0,
             loops: false,
             loans: 0,
@@ -344,6 +349,8 @@ impl JitCache {
         }
         group.loans = u8::try_from(refs).ok()?;
         group.views = ViewPlan::pack(&layouts[..readers.len()], readers.as_mut_slice())?;
+        group.scratch_words = u16::try_from(group.window.slots(group.results.len())).ok()?;
+        group.scratch_views = u16::try_from(group.views.slots).ok()?;
         for (i, binding) in bindings.iter().enumerate() {
             if let Some(id) = binding {
                 group.writes.push((Reg(i as u16), *id));
@@ -430,7 +437,7 @@ impl JitCache {
             self.borrowed_exits = self.borrowed_exits.saturating_add(1);
             self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
         }
-        // The first reader is final even on an error in the second entry.
+        // Every published result is final even if a later reader fails.
         self.exits.returned = self.exits.returned.saturating_add(returned);
         result
     }
@@ -461,6 +468,20 @@ struct Admission {
     charged: u64,
 }
 
+// Never allocate a box for a speculative return, even when the next
+// instruction overwrites it. Replay wide values at their guest boundary.
+#[inline]
+fn scalar_result(rep: ValueRep, raw: i64) -> Option<Value> {
+    match rep {
+        ValueRep::UnboxedI64 if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&raw) => {
+            Some(Value::from_i64(raw))
+        }
+        ValueRep::UnboxedBool => Some(Value::from_bool(raw != 0)),
+        ValueRep::UnboxedF64 => Some(Value::from_f64(f64::from_bits(raw as u64))),
+        _ => None,
+    }
+}
+
 impl Group {
     // Check the complete static layout at the one transition to a
     // ready pair. Retain neither the neighboring address nor a live view.
@@ -488,6 +509,17 @@ impl Group {
                 boundary,
             );
         }
+    }
+
+    #[cold]
+    pub(super) fn reserve_successor(&mut self, next: &Self) -> bool {
+        if self.edge.is_none() {
+            return false;
+        }
+        let before = (self.scratch_words, self.scratch_views);
+        self.scratch_words = self.scratch_words.max(next.scratch_words);
+        self.scratch_views = self.scratch_views.max(next.scratch_views);
+        before != (self.scratch_words, self.scratch_views)
     }
 
     #[inline]
@@ -520,10 +552,10 @@ impl Group {
     }
 
     #[inline(never)]
-    fn invoke(
-        &self,
+    fn invoke<'body>(
+        &'body self,
         frame: ReaderFrame<'_>,
-        body: &super::borrowed_calls::Body,
+        body: &'body super::borrowed_calls::Body,
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
         let ReaderFrame { state, caller } = frame;
@@ -538,67 +570,97 @@ impl Group {
             len: 0,
         }; MAX_VIEWS];
         let mut storage = [std::mem::MaybeUninit::uninit(); MAX_VIEWS];
-        // Shape only. Do not access any field belonging to the second
-        // reader until its branch has committed and it has a fresh loan.
-        let transfer = self.edge.as_deref().and_then(|edge| {
-            let next = body.native_at(edge.next_pc, edge.next_index)?;
-            Some((edge, next))
-        });
-        let slots = self.views.slots;
-        let width = transfer.map_or(slots, |(_, next)| slots.max(next.views.slots));
+        // The cold linker propagates sizes, never values. Only the first
+        // window may resolve fields before a scalar edge is committed.
+        let width = usize::from(self.scratch_views);
         let views = storage[..width].write_copy_of_slice(&EMPTY[..width]);
-        if !self.views.resolve(state, reference, &mut views[..slots])
-            || !self.invoke_window(state, caller, &first, &views[..slots], returned)?
-        {
+        let slots = self.views.slots;
+        if !self.views.resolve(state, reference, &mut views[..slots]) {
             return Ok(false);
         }
-        let Some((edge, next)) = transfer else {
-            return Ok(true);
-        };
-        // A view table can survive only this one uninterrupted, closed
-        // scalar edge. No resolution, linking or dispatch in the middle.
-        let base = state.reg_base();
-        if edge
-            .commit(state, caller, self.receiver, reference)
-            .is_none()
-        {
-            return Ok(true);
+        const LIMIT: usize = STACK_REG_WINDOW + MAX_READERS;
+        let mut words = [std::mem::MaybeUninit::<i64>::uninit(); LIMIT];
+        let len = self.window.slots(self.results.len());
+        let width = usize::from(self.scratch_words);
+        let scratch = words[..width].write_copy_of_slice(&[0; LIMIT][..width]);
+        if !self.invoke_window(
+            state,
+            caller,
+            &first,
+            &views[..slots],
+            &mut scratch[..len],
+            returned,
+        )? {
+            return Ok(false);
         }
-        // From here on any declined second call resumes at its unpaid Ref.
-        // Compare the two admission snapshots. The first precedes all
-        // writes and the second follows the edge. Neither a matching slot
-        // alone nor the pointer alone authorizes reusing a validated view.
-        // Group::accepts excludes runtime calls and writable views. The
-        // committed scalar edge requires direct registers and no watches,
-        // and can only publish scalar slots, their drops, the PC and steps.
-        // No dispatch, frame change or new native cell can intervene here.
-        debug_assert!(handlers::can_group_readers(state, caller));
-        if state.reg_base() == base
-            && state.pc() == edge.next_pc
-            && live_allowance(state, state.config.max_instructions).is_none()
-            && let Some(second) = next.admit(state, caller, false)
-            && first.loan.same_binding(&second.loan)
-        {
-            let views = &mut views[..next.views.slots];
-            if slots < next.views.slots {
-                // link_edge admitted a complete, unshifted window with
-                // exactly the same descriptors up to the end of our table.
+        // Only forward edges between installed unary readers can be
+        // linked. Respect the same bound as a fused group, with no commit
+        // of the trailing edge once the last window has completed.
+        let base = state.reg_base();
+        let mut current = self;
+        for _ in 1..MAX_READERS {
+            let Some(edge) = current.edge.as_deref() else {
+                break;
+            };
+            let Some(next) = body.native_at(edge.next_pc, edge.next_index) else {
+                break;
+            };
+            if edge
+                .commit(state, caller, self.receiver, reference)
+                .is_none()
+            {
+                break;
+            }
+            // A committed edge leaves the next Ref unpaid. No dispatch,
+            // frame change, native cell or writable view can intervene.
+            debug_assert!(handlers::can_group_readers(state, caller));
+            if state.reg_base() != base
+                || state.pc() != edge.next_pc
+                || live_allowance(state, state.config.max_instructions).is_some()
+            {
+                break;
+            }
+            let Some(admission) = next.admit(state, caller, false) else {
+                break;
+            };
+            if !first.loan.same_binding(&admission.loan) {
+                break;
+            }
+            let window_views = &mut views[..next.views.slots];
+            // Compare to the immediate predecessor. A shorter view may
+            // separate longer layouts with entirely different suffixes.
+            let prefix = current.views.slots;
+            if prefix < next.views.slots {
                 let checks = next.views.windows[0].checks.as_slice();
                 if !handlers::jit_views::resolve_reader_views(
                     state,
                     base,
-                    Some(second.loan.reference),
+                    Some(admission.loan.reference),
                     0,
-                    &checks[slots..],
-                    views,
+                    &checks[prefix..],
+                    window_views,
                 ) {
-                    return Ok(true);
+                    break;
                 }
             }
             #[cfg(test)]
-            self.transfer_attempts
+            current
+                .transfer_attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            next.invoke_window(state, caller, &second, views, returned)?;
+            // The view placeholder is the sole incoming register. All other
+            // slots are defined before use, as in both native group emitters.
+            scratch[0] = 0;
+            if !next.invoke_window(
+                state,
+                caller,
+                &admission,
+                window_views,
+                &mut scratch[..next.window.registers()],
+                returned,
+            )? {
+                break;
+            }
+            current = next;
         }
         Ok(true)
     }
@@ -609,14 +671,12 @@ impl Group {
         _caller: FunctionId,
         admission: &Admission,
         views: &[JitArrayView],
+        window: &mut [i64],
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
         let reference = admission.loan.reference;
         let charged = admission.charged;
-        const LIMIT: usize = STACK_REG_WINDOW + MAX_READERS;
-        let mut storage = [std::mem::MaybeUninit::<i64>::uninit(); LIMIT];
-        let len = self.window.slots(self.results.len());
-        let window = storage[..len].write_copy_of_slice(&[0; LIMIT][..len]);
+        debug_assert_eq!(window.len(), self.window.slots(self.results.len()));
         let exit = run_native_window(
             self.entry,
             window,
@@ -627,25 +687,28 @@ impl Group {
         if exit.status != STATUS_NORMAL_RETURN {
             return Ok(false);
         }
-        // Wide integer boxing may allocate or fail. Never speculate such a
-        // conversion, even for an overwritten result. Replay it in wire order.
-        let mut values = [Value::unit(); MAX_READERS + 1];
-        values[0] = reference;
-        let results = if self.results.len() == 1 {
-            std::slice::from_ref(&exit.value)
-        } else {
-            &window[self.window.registers()..]
-        };
-        for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
-            values[i + 1] = match rep {
-                ValueRep::UnboxedI64 if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&raw) => {
-                    Value::from_i64(raw)
-                }
-                ValueRep::UnboxedBool => Value::from_bool(raw != 0),
-                ValueRep::UnboxedF64 => Value::from_f64(f64::from_bits(raw as u64)),
-                _ => return Ok(false),
+        // A unary entry returns directly, including both sides of a linked
+        // edge. Only a multi-result group needs an atomic staging array.
+        let single;
+        let mut group;
+        let values: &[Value] = if let [rep] = self.results.as_slice() {
+            let Some(result) = scalar_result(*rep, exit.value) else {
+                return Ok(false);
             };
-        }
+            single = [reference, result];
+            &single
+        } else {
+            group = [Value::unit(); MAX_READERS + 1];
+            group[0] = reference;
+            let results = &window[self.window.registers()..];
+            for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
+                let Some(value) = scalar_result(rep, raw) else {
+                    return Ok(false);
+                };
+                group[i + 1] = value;
+            }
+            &group
+        };
         // No observation, suspension, native cells, or autodiff is active.
         // Normal register writes cannot advance a slot generation here.
         let base = state.reg_base();

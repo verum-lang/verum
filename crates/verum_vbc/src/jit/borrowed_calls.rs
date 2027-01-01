@@ -465,6 +465,25 @@ impl Body {
         {
             let pc = self.steps[usize::from(b.begin)].pc;
             first.link_edge(module, caller, second, (pc, next));
+        } else {
+            return;
+        }
+        // Installing an interior window can join two already-linked runs.
+        // Propagate sizes only to entries that could reach this edge within
+        // the dispatch bound. Older overestimates are safe. No address, loan
+        // or live field is cached here.
+        for end in (i.saturating_sub(MAX_READERS - 1) + 1..=i).rev() {
+            let [prev, next] = &mut self.groups.as_mut_slice()[end - 1..=end] else {
+                break;
+            };
+            let (Some(Ready::Native(left)), Some(Ready::Native(right))) =
+                (prev.ready.as_deref_mut(), next.ready.as_deref())
+            else {
+                break;
+            };
+            if !left.reserve_successor(right) {
+                break;
+            }
         }
     }
 

@@ -50,3 +50,15 @@ fn a_retired_cleanup_requires_live_owners_at_every_handler_depth() {
     stack.push_frame(caller, 6, 0, Reg(0)).unwrap();
     assert!(!handlers.excludes_target(&stack, 3, 42));
 }
+
+impl super::InterpreterState {
+    // A direct unit invocation of the JIT skips the outer dispatcher's
+    // verified operand scope. Recreate it without relaxing any live checks.
+    pub(crate) fn in_test_dispatch<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.transient.enter(0, &self.module);
+        assert!(!saved);
+        let result = run(self);
+        self.transient.leave(saved);
+        result
+    }
+}
