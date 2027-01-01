@@ -228,6 +228,32 @@ guards, runtime errors and fuel exhaustion use the original PC map.
 The [resume tests](../../crates/verum_vbc/tests/interpreter/jit_osr_resumes.rs)
 exercise these cases with the bound rows removed from the map.
 
+### Re-entering the VM after a stop
+
+An explicit host call can start while an older register window is still
+observable. Its final return goes directly to the host. The destination
+is a private register number outside the VBC encoding. This also works
+after a tail transfer. Returning leaves the older PC and registers alone,
+including any intentional writes through references to those registers.
+When an older handler or exception packet is live, the call is synchronous.
+Its failure unwinds only its own frames, preserves the charge for instructions
+already executed and restores the older exception context for resumption.
+
+A completed unhandled throw leaves its frame observable. A fresh host call
+can retire a returned fixed array above this frame if the producer and
+consumer are both strictly newer, their register slots are unborrowed and
+the ordinary ownership proof covers both the binding and the temporary.
+The recorded boundary identifies the frame by depth, function, PC, register
+extent, generation and epoch. Nested callbacks park this permission. A
+budget stop cannot create it. Reset invalidates it even for the same module.
+No scan or collection of older objects is involved.
+
+The regression cases in `interrupted_prefix`, `host_reentry` and
+`jit_returned_extent` check the stopped frame, aliasing and heap lifetime
+on subsequent calls. Keeping two allocations per *failed* call is observable
+in these cases. Successful calls must release their own proven pairs without
+altering either allocation from the earlier failure.
+
 ### Measuring native execution
 
 Run the same CLI and standard library with both baseline policies using

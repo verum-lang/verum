@@ -760,6 +760,12 @@ fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
         let mut held = List::new();
         let mut trace = List::new();
         let mut drops_at_depth = 0u32;
+        let native = policy == JitPolicy::AllowNative && crate::jit::host_supports_native_jit();
+        let clean_exits = |vm: &Interpreter| {
+            vm.state
+                .baseline_jit()
+                .map_or(0, |cache| cache.live_frame_exits().returned)
+        };
         for (first, fail) in [
             (1.0, false),
             (6.0, false),
@@ -768,9 +774,10 @@ fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
             (-3.0, true),
             (2.0, false),
         ] {
-            // A host reentry above a failed frame is nested. Transient::enter
-            // suspends new grants there, even on an ordinary return.
-            let nested = vm.state.call_stack.depth() != 0;
+            // Failure keeps the old windows visible, but none of them
+            // provides a return register or a continuation for this entry.
+            let retained = vm.state.call_stack.stack_trace();
+            let previous_exits = clean_exits(&vm);
             let before = vm.state.heap.stats().clone();
             let live = vm.state.heap.object_count();
             let refs = vm.state.stats.cbgr_stats.tier0_refs;
@@ -790,11 +797,11 @@ fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
             let after = vm.state.heap.stats();
             let allocated = after.total_allocs - before.total_allocs;
             let freed = after.total_frees - before.total_frees;
-            if fail || nested {
+            if fail {
                 assert_eq!((allocated, freed), (2, 0));
                 assert_eq!(vm.state.heap.object_count(), live + 2);
             } else {
-                assert_eq!(allocated, freed);
+                assert_eq!((allocated, freed), (2, 2));
                 assert_eq!(vm.state.heap.object_count(), live);
             }
             drops_at_depth += 1;
@@ -833,7 +840,21 @@ fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
                 assert_eq!(result.unwrap().try_as_f64(), Some(expected));
             }
             assert_eq!(vm.state.call_stack.depth(), held.len());
+            assert!(vm.state.call_stack.stack_trace().ends_with(&retained));
+            if native && !retained.is_empty() {
+                // Only the reductions have loops. Require a new clean exit
+                // on reentry, even if this invocation subsequently throws.
+                assert!(clean_exits(&vm) > previous_exits);
+            }
             for (base, value, identity, words) in &held {
+                assert_eq!(vm.state.registers.get(*base, Reg(0)), source);
+                let loan = vm.state.registers.get(*base, Reg(3));
+                assert!(loan.is_cbgr_regref());
+                assert_eq!(loan.cbgr_regref_abs(), *base);
+                assert_eq!(
+                    loan.cbgr_regref_generation(),
+                    vm.state.registers.get_generation(*base)
+                );
                 assert_eq!(
                     vm.state.registers.get(*base, Reg(4)).to_bits(),
                     value.to_bits()
@@ -848,11 +869,6 @@ fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
                 vm.state.global_instruction_count - start,
                 vm.state.heap.allocated(),
             ));
-        }
-        if policy == JitPolicy::AllowNative && crate::jit::host_supports_native_jit() {
-            let exits = vm.state.baseline_jit().unwrap().live_frame_exits();
-            // Only the two reductions contain a loop. They may run joined.
-            assert!(exits.returned > 0, "{exits:?}");
         }
         if let Some(old) = &reference {
             assert_eq!(&trace, old);

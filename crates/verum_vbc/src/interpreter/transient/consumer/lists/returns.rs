@@ -25,7 +25,9 @@ pub(in crate::interpreter) struct ReturnPlan {
 
 impl ReturnPlan {
     pub fn permitted(&self, state: &InterpreterState) -> bool {
-        self.caller_calls.permitted(state) && self.producer_calls.permitted(state)
+        use crate::interpreter::transient::verified_return;
+        self.caller_calls.permitted_with(state, verified_return)
+            && self.producer_calls.permitted_with(state, verified_return)
     }
 
     pub fn prove(

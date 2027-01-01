@@ -41,7 +41,15 @@ pub(super) struct ReaderGuard {
 
 impl ReaderGuard {
     pub(super) fn permitted(&self, state: &InterpreterState) -> bool {
-        self.highest.is_some_and(|id| verified_entry(state, id))
+        self.permitted_with(state, verified_entry)
+    }
+
+    pub(super) fn permitted_with(
+        &self,
+        state: &InterpreterState,
+        checked: impl Fn(&InterpreterState, FunctionId) -> bool,
+    ) -> bool {
+        self.highest.is_some_and(|id| checked(state, id))
             && state.pending_call_witness.is_none()
             && !env_flags::is_set(Flag::TraceCalls)
             && !env_flags::is_set(Flag::TraceProcess)

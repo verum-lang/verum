@@ -10,6 +10,8 @@ use super::heap::census::VariantRefusal as Refusal;
 mod choice;
 mod consumer;
 mod deferred;
+mod host;
+pub(super) use host::Host;
 mod observers;
 pub(super) use consumer::appends::AppendPlan;
 pub(super) use consumer::byte_views::{ViewPlan, executable as view_program};
@@ -291,6 +293,7 @@ pub(super) struct Sites {
     module: Weak<VbcModule>,
     verified: usize,
     active: bool,
+    pub(super) host: Host,
     cache: ProofSlots<Site, Plan, 256>,
     // One bit per u8 proof slot. Negative entries retain the phase that
     // declined the proof without rerunning analysis on a cache hit.
@@ -413,6 +416,18 @@ impl Sites {
 
 pub(super) fn verified_entry(state: &InterpreterState, function: FunctionId) -> bool {
     state.transient.active && verified_operands(state, function)
+}
+
+/// Only the returned-array mechanism may issue fresh tickets above a
+/// retained host frame. General transient entry remains disabled there.
+pub(super) fn verified_return(state: &InterpreterState, function: FunctionId) -> bool {
+    (state.transient.active
+        || (state.transient.host.floor().is_some()
+            && state.config.cbgr_enabled
+            && state.pending_drops.is_empty()
+            && state.pending_deref_receiver.is_none()
+            && state.pending_call_witness.is_none()))
+        && verified_operands(state, function)
 }
 
 /// A nested dispatcher may read immutable declaration facts even while

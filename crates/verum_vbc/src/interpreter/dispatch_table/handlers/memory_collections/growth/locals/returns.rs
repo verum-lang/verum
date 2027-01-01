@@ -3,7 +3,7 @@
 //! the original pair until both have ended, even across loop iterations.
 use super::{
     Allocation, ArrayAccess, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value,
-    eligible, live_array, live_array_storage, slot_generation,
+    live_array, live_array_storage, slot_generation,
 };
 use crate::interpreter::registers::after_typed_drop;
 use crate::{
@@ -65,6 +65,11 @@ pub(super) struct Returns {
     awaiting: bool,
 }
 
+fn eligible(state: &InterpreterState, function: FunctionId) -> bool {
+    crate::interpreter::transient::verified_return(state, function)
+        && super::super::ordinary_execution(state)
+}
+
 impl Locals {
     pub(in crate::interpreter) fn return_candidate(
         state: &mut InterpreterState,
@@ -109,6 +114,12 @@ impl Locals {
         {
             return None;
         }
+        if let Some(floor) = state.transient.host.floor()
+            && (depth - 1 <= floor
+                || !state.registers.no_slot_refs(frame.reg_base, [root]))
+        {
+            return None;
+        }
         let active = &mut state.transient.local_lists.returned;
         if active.pending.is_some() || active.awaiting || active.depth > depth - 1 {
             return None;
@@ -127,6 +138,13 @@ impl Locals {
         })?;
         let (saved, plan) = state.transient.local_lists.returned.cache.selected(index)?;
         if *saved != site || plan.binding.0 >= parent.reg_count || !plan.permitted(state) {
+            return None;
+        }
+        if state.transient.host.floor().is_some()
+            && (!state.registers.no_slot_refs(parent.reg_base, [site.output, plan.binding])
+                || plan.producer_local.is_some_and(|local| !state.registers.no_slot_refs(frame.reg_base, [local]))
+                || plan.reader.is_some_and(|reader| !state.registers.no_slot_refs(parent.reg_base, [reader])))
+        {
             return None;
         }
         // Do not let a different return site replace either alias. Only
@@ -482,6 +500,11 @@ impl Ticket {
         leaving: bool,
     ) -> Maybe<()> {
         let frame = state.call_stack.at(depth - 1)?;
+        if let Some(floor) = state.transient.host.floor()
+            && (depth <= floor || !state.registers.no_slot_refs(self.base, [self.site.output, self.binding]))
+        {
+            return None;
+        }
         if self.lifetime == Lifetime::Binding
             || !eligible(state, self.site.caller)
             || frame.function != self.site.caller

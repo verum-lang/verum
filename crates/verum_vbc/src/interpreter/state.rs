@@ -4016,6 +4016,7 @@ impl InterpreterState {
     /// address registration alone does not transfer allocator ownership.
     pub fn reset(&mut self) {
         self.dispatch_return.clear();
+        self.transient.host = Default::default();
         // A host may assign module before reset. Invalidate the old link
         // set before publishing the new identity with its static storage.
         if self.cache_image.as_ptr() != Arc::as_ptr(&self.module) {

@@ -269,6 +269,7 @@ pub fn execute_table_with_args(
             state.registers.set(base, Reg(i as u16), *arg);
         }
     };
+    let host = !protected && transient::Host::accepts(state, entry_depth);
     if !protected {
         let target = if entry_depth == 0 { Reg(0) } else { dispatch_table::HOST_RESULT };
         let base = state.call_stack.push_frame(func_id, reg_count, 0, target)?;
@@ -287,7 +288,7 @@ pub fn execute_table_with_args(
     let result = if protected {
         dispatch_table::run_suspended_host(state, func_id, reg_count, initialize)
     } else {
-        dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth)
+        dispatch_table::dispatch_entry(state, entry_depth, host)
     };
     if entry_depth == 0 {
         state::SuspendedCall::default().restore(state);

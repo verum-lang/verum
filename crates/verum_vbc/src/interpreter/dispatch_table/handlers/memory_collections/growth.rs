@@ -95,8 +95,11 @@ pub(in crate::interpreter) struct Growth {
 }
 
 fn eligible(state: &InterpreterState, function: FunctionId) -> bool {
-    transient::verified_entry(state, function)
-        && !state.task_may_suspend
+    transient::verified_entry(state, function) && ordinary_execution(state)
+}
+
+fn ordinary_execution(state: &InterpreterState) -> bool {
+    !state.task_may_suspend
         && !state.turn_yielded
         && !state.config.trace_enabled
         && state.hessian_input.is_none()

@@ -837,6 +837,7 @@ enum DispatchExit {
 /// the exception policy of the call.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DispatchBoundary {
+    Host,
     Ordinary,
     SuspendedHost,
     Synchronous,
@@ -1388,7 +1389,16 @@ pub fn dispatch_loop_table_with_entry_depth(
     state: &mut InterpreterState,
     entry_depth: usize,
 ) -> InterpreterResult<Value> {
-    match dispatch_loop_outcome(state, entry_depth, DispatchBoundary::Ordinary)? {
+    dispatch_entry(state, entry_depth, false)
+}
+
+pub(super) fn dispatch_entry(
+    state: &mut InterpreterState,
+    entry_depth: usize,
+    host: bool,
+) -> InterpreterResult<Value> {
+    let boundary = if host { DispatchBoundary::Host } else { DispatchBoundary::Ordinary };
+    match dispatch_loop_outcome(state, entry_depth, boundary)? {
         DispatchExit::Returned(value) => Ok(value),
         DispatchExit::UnhandledThrow(value) => {
             Err(handlers::exceptions::unhandled_throw_error(state, value))
@@ -1421,6 +1431,7 @@ fn dispatch_loop_outcome(
     }
     #[cfg(feature = "heap_census")]
     let origin = state.heap.census_origin.take();
+    let parent = state.transient.host.enter(entry_depth, boundary == DispatchBoundary::Host);
     let result = dispatch_until_return_inner(
         state,
         entry_depth,
@@ -1442,6 +1453,7 @@ fn dispatch_loop_outcome(
         state.transient.local_lists.finish_entry_boundary();
     }
     state.task_may_suspend = may_suspend;
+    super::transient::Host::leave(state, parent, matches!(result, Ok(DispatchExit::Returned(_))));
     state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.
     // Release its unread packet before the host or synchronous caller restores
@@ -1729,6 +1741,12 @@ fn take_jit_runtime_error(state: &mut InterpreterState, pc: u32) -> InterpreterE
     }
 }
 
+fn propagate_unhandled(state: &mut InterpreterState) -> InterpreterResult<DispatchExit> {
+    let error = handlers::exceptions::take_unhandled_error(state)?;
+    state.transient.host.rethrown();
+    Err(error)
+}
+
 fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
@@ -1948,7 +1966,7 @@ fn dispatch_until_return_inner(
                                     Err(error) => Err(error),
                                 };
                             }
-                            return Err(handlers::exceptions::take_unhandled_error(state)?);
+                            return propagate_unhandled(state);
                         }
                     }
                 }
@@ -2128,7 +2146,7 @@ fn dispatch_until_return_inner(
                             Err(error) => Err(error),
                         };
                     }
-                    return Err(handlers::exceptions::take_unhandled_error(state)?);
+                    return propagate_unhandled(state);
                 }
                 DispatchResult::Yield(value) => {
                     return Ok(DispatchExit::Returned(value));
