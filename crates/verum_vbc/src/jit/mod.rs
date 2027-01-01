@@ -1211,7 +1211,9 @@ impl JitCache {
                 *slot = JitSlot::Unseen;
             }
             self.loop_groups.clear();
-            self.borrowed_plans.clear();
+            // Metered code cannot reuse any reader plan or negative entry.
+            // Drop the caller table as well as the bodies it owns.
+            self.borrowed_plans = borrowed_calls::Plans::default();
             self.arena = ExecCodeArena::new();
         }
     }

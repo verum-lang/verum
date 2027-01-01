@@ -224,12 +224,52 @@ pub(super) type Plans = Map<FunctionId, Option<Box<Body>>>;
 struct Flow {
     receiver: Reg,
     active: Reg,
-    begin: u16,
-    borrowing: bool,
+    // A pending loan has no slot in the installed plan. The interval
+    // following its first instruction can contain only proven moves.
+    pending: Option<Wire>,
+}
+
+impl Wire {
+    /// Commit only the prefix of a verified call. A bare Ref or staged
+    /// Mov is already complete. One forwarding move is still in the scanner.
+    /// For longer prefixes replay just the accepted, disjoint Mov operands
+    /// from the same immutable bytes. A rejected prefix costs constant space.
+    fn commit_prefix(
+        self,
+        steps: &mut List<Wire>,
+        body: &[u8],
+        call_pc: u32,
+        last_move: Option<(u32, Reg, Reg)>,
+    ) -> Option<()> {
+        let start = self.next_pc;
+        steps.push(self);
+        if start == call_pc {
+            return Some(());
+        }
+        let (last, dst, src) = last_move?;
+        let mut cursor = start as usize;
+        while cursor < last as usize {
+            let pc = cursor as u32;
+            let Instruction::Mov { dst, src } = decode_instruction(body, &mut cursor).ok()? else {
+                return None;
+            };
+            steps.push(Wire {
+                pc,
+                next_pc: cursor as u32,
+                dst,
+                op: Op::Mov(src),
+            });
+        }
+        if cursor != last as usize || last >= call_pc {
+            return None;
+        }
+        steps.push(Wire { pc: last, next_pc: call_pc, dst, op: Op::Mov(src) });
+        Some(())
+    }
 }
 
 impl Body {
-    // Decode from the physical beginning exactly once, including negative
+    // Classify from the physical beginning in one pass, including negative
     // PCs. Suffix entries share their instructions with the first entry.
     #[cold]
     fn read(module: &VbcModule, caller: FunctionId) -> Option<Box<Self>> {
@@ -250,7 +290,6 @@ impl Body {
         let body = module.bytecode.get(start..end)?;
         let mut plan = Self::default();
         let mut cursor = 0;
-        let mut complete = 0;
         let mut flow = None;
         let mut last_move = None;
         for _ in 0..MAX_JIT_INSTRUCTIONS {
@@ -262,37 +301,29 @@ impl Body {
             let next_pc = cursor as u32;
             // A direct Call may follow a single receiver move with no guest
             // Ref. Never reinterpret a loan move or a previous scalar result.
-            let previous = last_move.take();
+            let previous_move = last_move.take();
             if let Instruction::Mov { dst, src } = op {
                 last_move = Some((pc, dst, src));
             }
             if flow.is_none()
-                && let Some((start, dst, src)) = previous
+                && let Some((start, dst, src)) = previous_move
                 && let Instruction::Call { args, .. } = op
                 && args.count == 1 && args.start == dst
                 && src != dst && src.0 < desc.register_count && dst.0 < desc.register_count
             {
-                plan.steps.truncate(complete);
                 flow = Some(Flow {
-                    receiver: src, active: dst, begin: complete as u16, borrowing: true,
+                    receiver: src,
+                    active: dst,
+                    pending: Some(Wire { pc: start, next_pc: pc, dst, op: Op::Mov(src) }),
                 });
-                plan.steps.push(Wire { pc: start, next_pc: pc, dst, op: Op::Mov(src) });
             }
             if let Instruction::Ref { dst, src } = op {
-                plan.steps.truncate(complete);
                 flow = None;
                 if src.0 < desc.register_count && dst.0 < desc.register_count && dst != src {
                     flow = Some(Flow {
                         receiver: src,
                         active: dst,
-                        begin: complete as u16,
-                        borrowing: true,
-                    });
-                    plan.steps.push(Wire {
-                        pc,
-                        next_pc,
-                        dst,
-                        op: Op::Ref,
+                        pending: Some(Wire { pc, next_pc, dst, op: Op::Ref }),
                     });
                 }
                 continue;
@@ -309,7 +340,7 @@ impl Body {
                     (dst, Op::Mov(src))
                 }
                 Instruction::Call { dst, func_id, args }
-                    if chain.borrowing
+                    if chain.pending.is_some()
                         && writable(dst)
                         && args.count == 1
                         && args.start == chain.active
@@ -340,7 +371,9 @@ impl Body {
                     if root.writable {
                         continue;
                     }
-                    let staged = matches!(plan.steps[usize::from(chain.begin)].op, Op::Mov(_));
+                    let prefix = chain.pending.take()?;
+                    let begin = u16::try_from(plan.steps.len()).ok()?;
+                    let staged = matches!(prefix.op, Op::Mov(_));
                     if staged {
                         // Keep the exact semantic Tier-0 borrow. The ABI may
                         // retain it or erase only this outer reference, as in
@@ -369,20 +402,20 @@ impl Body {
                         // its moves. Keep that prefix on physical fallthrough
                         // from the same reader. A gap or a changed root leaves
                         // the next Ref to dispatch. No callee effects move.
-                        let first = usize::from(chain.begin);
                         if let Some(previous) = plan.groups.last_mut()
                             && !previous.staged
-                            && previous.end == chain.begin
+                            && previous.end == begin
                             && previous.receiver == chain.receiver
                             && previous.required() == root.kind
-                            && plan.steps[first.checked_sub(1)?].next_pc == plan.steps[first].pc
+                            && plan.steps.last()?.next_pc == prefix.pc
                         {
-                            complete = plan.steps.len();
-                            previous.end = u16::try_from(complete).ok()?;
+                            prefix.commit_prefix(&mut plan.steps, body, pc, previous_move)?;
+                            previous.end = u16::try_from(plan.steps.len()).ok()?;
                             previous.prepares_call = true;
                         }
                         continue;
                     }
+                    prefix.commit_prefix(&mut plan.steps, body, pc, previous_move)?;
                     let index = plan.groups.len() as u16;
                     plan.groups.push(Group {
                         receiver: chain.receiver,
@@ -391,35 +424,27 @@ impl Body {
                         callee,
                         prepares_call: false,
                         staged,
-                        begin: chain.begin,
+                        begin,
                         end: 0,
                         linked: index,
                         limit: index + 1,
                         unary: false,
                         ready: None,
                     });
-                    chain.borrowing = false;
                     (dst, Op::Call(args.start, callee))
                 }
                 _ => continue,
             };
-            plan.steps.push(Wire {
-                pc,
-                next_pc,
-                dst,
-                op,
-            });
             chain.active = dst;
-            if !chain.borrowing {
-                complete = plan.steps.len();
-                plan.groups.last_mut()?.end = complete as u16;
+            if chain.pending.is_none() {
+                plan.steps.push(Wire { pc, next_pc, dst, op });
+                plan.groups.last_mut()?.end = u16::try_from(plan.steps.len()).ok()?;
             }
             flow = Some(chain);
         }
         if cursor != body.len() || plan.groups.is_empty() {
             return None;
         }
-        plan.steps.truncate(complete);
         // A lone reader has no native route. Keep its precise wire slice
         // for preparation, without allocating a one-entry hash table.
         if plan.groups.len() > 1 {
@@ -843,3 +868,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/interpreter/jit_borrowed_fallback.rs"]
 mod fallback;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_lifetime.rs"]
+mod lifetime;
