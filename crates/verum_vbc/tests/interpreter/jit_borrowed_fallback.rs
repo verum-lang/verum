@@ -922,3 +922,35 @@ fn writable_deopt_separates_the_native_window_limit_from_guest_capacity() {
         }
     }
 }
+
+#[test]
+fn inline_writable_exit_has_the_same_fault_pc_in_all_abis() {
+    use crate::jit::{
+        X86CallingConv, aarch64, x86_64,
+        verify::{
+            CalleeResolution, MAX_JIT_REGISTERS, classify_inline_leaf,
+            verify_scalar_region_with_callees,
+        },
+    };
+
+    for width in [4, MAX_JIT_REGISTERS - 2] {
+        let (bytes, _, div) = writable_increment_image(width);
+        let mut image = InterpreterImage::decode_cache(&bytes).unwrap();
+        image.prepare_dispatch();
+        let m = image.module();
+        let region =
+            verify_scalar_region_with_callees(m, WRAPPER, &m.typed_facts, false, &mut |id| {
+                CalleeResolution::InlineLeaf(classify_inline_leaf(m, id, &m.typed_facts).unwrap())
+            })
+            .unwrap();
+        assert_eq!((region.frame_reg_count, region.register_count), (width, width + 2));
+        for metered in [false, true] {
+            let arm = aarch64::emit_region(&region, metered).unwrap();
+            assert!(arm.deopt_pcs.contains(&div));
+            for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
+                let x86 = x86_64::emit_region_for_abi(&region, metered, abi);
+                assert_eq!(x86.deopt_pcs, arm.deopt_pcs);
+            }
+        }
+    }
+}
