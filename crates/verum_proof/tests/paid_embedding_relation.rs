@@ -231,3 +231,133 @@ fn same_root_and_totals_cannot_reassign_a_repeated_word() {
         Err(Error::Mask(1))
     );
 }
+
+#[test]
+fn repeated_positions_keep_their_own_mask_bits_and_freshness_is_global() {
+    let axes = axes("A x x L c", "c R x B x y");
+    let scopes = [
+        Scope {
+            mask: &[1, 3, 4],
+            counts: &[
+                count("A", 1, 0),
+                count("x", 2, 1),
+                count("L", 1, 1),
+                count("c", 1, 1),
+            ],
+            closed: true,
+        },
+        Scope {
+            mask: &[0, 2, 3, 5],
+            counts: &[
+                count("c", 1, 1),
+                count("R", 1, 0),
+                count("x", 2, 1),
+                count("B", 1, 1),
+                count("y", 1, 1),
+            ],
+            closed: true,
+        },
+    ];
+    // Unselected fresh A/R cannot pair. Only L may rename to B or y.
+    // Shared c maps across different dictionary ranks. Both x sites remain.
+    let expected: [_; 30] = std::array::from_fn(|k| match (k / 6, k % 6) {
+        (1, 2) | (2, 4) | (3, 3 | 5) | (4, 0) => A,
+        _ => F,
+    });
+    let r = derive(axes, scopes).unwrap();
+    assert_eq!(&*r.cells, &expected);
+    let p = plan(axes, &expected);
+    assert_eq!(p.pin().unwrap(), r.root);
+    check(slot(r.root, scopes), p, scopes).unwrap();
+}
+
+#[test]
+fn largest_relation_checks_the_unvisited_tail_and_keeps_budget_and_error_order() {
+    const N: usize = 128;
+    // All 127 left classes are present on the right. The new final class
+    // cannot pair with any of them. The only image is the physical diagonal.
+    let names = std::array::from_fn::<_, N, _>(|i| {
+        format!(
+            "{}{}",
+            char::from(b'a' + (i / 26) as u8),
+            char::from(b'a' + (i % 26) as u8)
+        )
+    });
+    let counts = names.each_ref().map(|w| Count {
+        word: w.as_str(),
+        total: 1,
+        selected: 1,
+    });
+    let positions = std::array::from_fn::<_, N, _>(|i| i);
+    let scopes = [N - 1, N].map(|n| Scope {
+        mask: &positions[..n],
+        counts: &counts[..n],
+        closed: true,
+    });
+    let left = names[..N - 1].join(" ");
+    let right = names.join(" ");
+    let axis = axes(&left, &right);
+    let r = derive(axis, scopes).unwrap();
+    assert_eq!(r.cells.len(), (N - 1) * N);
+    for (k, &cell) in r.cells.iter().enumerate() {
+        assert_eq!(cell, if k / N == k % N { A } else { F });
+    }
+    let p = plan(axis, &r.cells);
+    let registration = slot(r.root, scopes);
+    check(registration, p, scopes).unwrap();
+    let diagonal = std::array::from_fn::<_, { N - 1 }, _>(|i| {
+        let s = Span {
+            start: 3 * i,
+            end: 3 * i + 2,
+        };
+        Image { left: s, right: s }
+    });
+    let e = path::Evidence {
+        pin: r.root,
+        earliest: path::Witness::Full(&diagonal),
+        latest: path::Witness::Full(&diagonal),
+    };
+    assert_eq!(path::verify(p, r.root, e, 254), Err(path::Failure::Budget));
+    let checked = path::verify(p, r.root, e, 255).unwrap();
+    assert_eq!(
+        (checked.outcome, checked.steps),
+        (path::Outcome::Unique, 255)
+    );
+
+    // Last row, immediately before its match: skipped by both extrema.
+    let mut cells = r.cells.clone();
+    let bad = (N - 2) * N + N - 3;
+    cells[bad] = A;
+    let q = plan(axis, &cells);
+    assert_eq!(
+        check(registration, q, scopes),
+        Err(Error::Plan(path::Failure::Approval))
+    );
+    assert_eq!(
+        check(slot(q.pin().unwrap(), scopes), q, scopes),
+        Err(Error::Pair {
+            left: N - 2,
+            right: N - 3,
+            expected: F
+        })
+    );
+    cells[1] = A;
+    let q = plan(axis, &cells);
+    assert_eq!(
+        check(slot(q.pin().unwrap(), scopes), q, scopes),
+        Err(Error::Pair {
+            left: 0,
+            right: 1,
+            expected: F
+        })
+    );
+    *cells.last_mut().unwrap() = Unknown;
+    assert_eq!(
+        check(registration, plan(axis, &cells), scopes),
+        Err(Error::Plan(path::Failure::Incomplete))
+    );
+    assert_eq!(
+        derive(axes(&left, &format!("{right} zz")), scopes),
+        Err(Error::Plan(path::Failure::Limit))
+    );
+}

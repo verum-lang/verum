@@ -28,26 +28,63 @@ pub struct Relation {
     pub cells: Box<[Cell]>,
 }
 
-struct Site<'a> {
-    word: &'a str,
+const WIDTH: usize = 128;
+
+struct Site {
+    // Shared groups use the index in the left inventory. A missing group
+    // means this spelling is absent from the entire opposite axis.
+    shared: Option<u8>,
     selected: bool,
     total: usize,
-    fresh: bool,
 }
 
-fn sites<'a>(
-    words: &[path::Word<'a>],
-    other: &[path::Word<'_>],
-    mask: &[usize],
-) -> Box<[Site<'a>]> {
+struct Matrix {
+    left: Box<[Site]>,
+    right: Box<[Site]>,
+}
+
+impl Matrix {
+    fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        let right = self.right.as_ref();
+        self.left.iter().flat_map(move |x| {
+            right.iter().map(move |y| {
+                if x.selected == y.selected
+                    && x.total == y.total
+                    && x.shared == y.shared
+                    && (x.shared.is_some() || x.selected)
+                {
+                    Cell::Allowed
+                } else {
+                    Cell::Forbidden
+                }
+            })
+        })
+    }
+}
+
+fn sites(
+    words: &[path::Word<'_>],
+    scope: scope::Scope<'_>,
+    shared: &[Option<u8>; WIDTH],
+    side: usize,
+) -> Result<Box<[Site]>, Error> {
+    // The scope inventory is exact, complete, and sorted by first occurrence.
+    // Its totals include unselected words. Membership stays position-specific.
+    let mut mask = scope.mask.iter().copied().peekable();
     words
         .iter()
         .enumerate()
-        .map(|(i, word)| Site {
-            word: word.text,
-            selected: mask.contains(&i),
-            total: words.iter().filter(|w| w.text == word.text).count(),
-            fresh: !other.iter().any(|w| w.text == word.text),
+        .map(|(i, word)| {
+            let group = scope
+                .counts
+                .iter()
+                .position(|c| c.word == word.text)
+                .ok_or(Error::Scope(scope::Error::Inventory(side)))?;
+            Ok(Site {
+                shared: shared[group],
+                selected: mask.next_if_eq(&i).is_some(),
+                total: scope.counts[group].total,
+            })
         })
         .collect()
 }
@@ -60,7 +97,7 @@ pub fn derive(
 ) -> Result<Relation, Error> {
     bounds(axes, scopes)?;
     let axes = path::Axis::for_relation(axes).map_err(Error::Plan)?;
-    let cells = matrix(&axes, scopes)?;
+    let cells: Box<[_]> = matrix(&axes, scopes)?.cells().collect();
     let root = path::plan_pin(&axes, &cells, true).map_err(Error::Plan)?;
     Ok(Relation {
         root,
@@ -75,8 +112,8 @@ fn bounds(axes: [path::Sequence<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Resul
             return Err(Error::Plan(path::Failure::Incomplete));
         }
         if axes[side].text.len() > 4096
-            || scopes[side].mask.len() > 128
-            || scopes[side].counts.len() > 128
+            || scopes[side].mask.len() > WIDTH
+            || scopes[side].counts.len() > WIDTH
         {
             return Err(Error::Plan(path::Failure::Limit));
         }
@@ -84,7 +121,7 @@ fn bounds(axes: [path::Sequence<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Resul
     Ok(())
 }
 
-fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<Box<[Cell]>, Error> {
+fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<Matrix, Error> {
     scope::check_axes(axes, scopes).map_err(Error::Scope)?;
     let [a, b] = axes.each_ref().map(|axis| axis.words());
     // The scope checks establish both subtractions are defined.
@@ -94,24 +131,20 @@ fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<B
     {
         return Err(Error::Shape);
     }
-    let left = sites(a, b, scopes[0].mask);
-    let right = sites(b, a, scopes[1].mask);
-    let cells: Box<[Cell]> = left
-        .iter()
-        .flat_map(|x| {
-            right.iter().map(move |y| {
-                if x.selected == y.selected
-                    && x.total == y.total
-                    && (x.word == y.word || (x.selected && x.fresh && y.fresh))
-                {
-                    Cell::Allowed
-                } else {
-                    Cell::Forbidden
-                }
-            })
-        })
-        .collect();
-    Ok(cells)
+    // Compare each distinct spelling against the other inventory once.
+    // Both inventories are bounded by WIDTH before this point.
+    let mut shared = [[None; WIDTH]; 2];
+    for (i, x) in scopes[0].counts.iter().enumerate() {
+        if let Some(j) = scopes[1].counts.iter().position(|y| x.word == y.word) {
+            let class = Some(i as u8);
+            shared[0][i] = class;
+            shared[1][j] = class;
+        }
+    }
+    Ok(Matrix {
+        left: sites(a, scopes[0], &shared[0], 0)?,
+        right: sites(b, scopes[1], &shared[1], 1)?,
+    })
 }
 
 /// Match one typed submission against the independently registered slot.
@@ -140,15 +173,21 @@ pub(crate) fn checked_input<'a>(
     if input.pin() != slot.root {
         return Err(Error::Plan(path::Failure::Approval));
     }
-    // Both complete matrices have the same nonempty axes. Check every
-    // coordinate, including cells never visited by either path scan.
-    if let Some(k) = expected.iter().zip(plan.relation).position(|(x, y)| x != y) {
-        let columns = input.axes()[1].words().len();
-        return Err(Error::Pair {
-            left: k / columns,
-            right: k % columns,
-            expected: expected[k],
-        });
+    // plan.input() checked the product and rejected Unknown. Compare every
+    // coordinate, including unvisited cells. Keep the first row-major error.
+    let columns = expected.right.len();
+    let mut mismatch = None;
+    for (k, (required, &given)) in expected.cells().zip(plan.relation).enumerate() {
+        if required != given && mismatch.is_none() {
+            mismatch = Some(Error::Pair {
+                left: k / columns,
+                right: k % columns,
+                expected: required,
+            });
+        }
+    }
+    if let Some(error) = mismatch {
+        return Err(error);
     }
     Ok(input)
 }
