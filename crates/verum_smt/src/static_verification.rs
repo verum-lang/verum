@@ -45,7 +45,6 @@
 //! fall back to runtime CBGR checks. ThinRef is 16 bytes (ptr + generation + epoch),
 //! FatRef is 24 bytes (ptr + generation + epoch + len).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -122,7 +121,7 @@ impl Default for StaticVerificationConfig {
 // ==================== Core Types ====================
 
 /// Safety constraint for static verification
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SafetyConstraint {
     /// Unique identifier for the constraint
     pub id: Text,
@@ -139,7 +138,7 @@ pub struct SafetyConstraint {
 }
 
 /// Constraint formula in a structured format
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConstraintFormula {
     /// Reference safety: ptr is valid and in bounds
     ReferenceValid {
@@ -178,7 +177,7 @@ pub enum ConstraintFormula {
 }
 
 /// Arithmetic operation types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArithOp {
     Add,
     Sub,
@@ -211,7 +210,7 @@ pub enum ConstraintCategory {
 }
 
 /// Source location for diagnostics
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceLocation {
     pub file: Text,
     pub line: u32,
@@ -227,7 +226,7 @@ impl std::fmt::Display for SourceLocation {
 }
 
 /// Variable information for counterexample extraction
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VariableInfo {
     pub name: Text,
     pub var_type: VariableType,
@@ -235,7 +234,7 @@ pub struct VariableInfo {
 }
 
 /// Variable types for Z3 translation
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VariableType {
     Int,
     Bool,
@@ -374,8 +373,10 @@ pub struct VerificationContext {
 
 /// Proof cache for repeated constraints
 struct ProofCache {
-    /// Cache: constraint hash -> result
-    entries: HashMap<u64, CachedResult>,
+    // A lookup compares the entire typed obligation, including its diagnostic
+    // provenance. All entries belong to the current context. Mutating the
+    // assumptions or restoring an enclosing context invalidates the table.
+    entries: Map<SafetyConstraint, VerificationResult>,
     /// Maximum size
     max_size: usize,
     /// Hit count
@@ -387,37 +388,60 @@ struct ProofCache {
 impl ProofCache {
     fn new(max_size: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: Map::new(),
             max_size,
             hits: 0,
             misses: 0,
         }
     }
 
-    fn get(&mut self, hash: u64) -> Option<&CachedResult> {
-        if let Some(result) = self.entries.get(&hash) {
+    fn get(&mut self, goal: &SafetyConstraint) -> Maybe<VerificationResult> {
+        if let Some(result) = self.entries.get(goal) {
             self.hits += 1;
-            Some(result)
+            Some(result.clone())
         } else {
             self.misses += 1;
             None
         }
     }
 
-    fn insert(&mut self, hash: u64, result: CachedResult) {
-        if self.entries.len() >= self.max_size {
-            // Simple eviction: clear oldest entries
-            let to_remove: List<u64> = self
-                .entries
-                .keys()
-                .take(self.max_size / 4)
-                .cloned()
-                .collect();
-            for key in to_remove {
-                self.entries.remove(&key);
-            }
+    fn insert(&mut self, goal: &SafetyConstraint, result: &VerificationResult) {
+        // Never persist resource failures, unavailable translations or
+        // solver-dependent models as proof of a subsequent obligation.
+        let VerificationResult::Proved {
+            proof_time,
+            witness,
+            ..
+        } = result
+        else {
+            return;
+        };
+        if self.max_size == 0 {
+            return;
         }
-        self.entries.insert(hash, result);
+        if self.entries.len() >= self.max_size {
+            // Another reader may have proved the same goal during this query.
+            if self.entries.contains_key(goal) {
+                return;
+            }
+            // Amortize eviction without cloning potentially large keys.
+            let mut remaining = (self.max_size / 4).max(1);
+            self.entries.retain(|_, _| {
+                if remaining == 0 {
+                    return true;
+                }
+                remaining -= 1;
+                false
+            });
+        }
+        self.entries.insert(
+            goal.clone(),
+            VerificationResult::Proved {
+                proof_time: *proof_time,
+                witness: witness.clone(),
+                cached: true,
+            },
+        );
     }
 
     fn hit_rate(&self) -> f64 {
@@ -428,11 +452,6 @@ impl ProofCache {
             self.hits as f64 / total as f64
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct CachedResult {
-    result: VerificationResult,
 }
 
 /// Verification statistics
@@ -530,6 +549,7 @@ impl StaticVerifier {
     pub fn pop_context(&mut self) {
         if self.context_stack.len() > 1 {
             self.context_stack.pop();
+            self.clear_cache();
         }
     }
 
@@ -537,6 +557,7 @@ impl StaticVerifier {
     pub fn add_assumption(&mut self, constraint: SafetyConstraint) {
         if let Some(ctx) = self.context_stack.last_mut() {
             ctx.assumptions.push(constraint);
+            self.clear_cache();
         }
     }
 
@@ -544,6 +565,7 @@ impl StaticVerifier {
     pub fn add_precondition(&mut self, constraint: SafetyConstraint) {
         if let Some(ctx) = self.context_stack.last_mut() {
             ctx.preconditions.push(constraint);
+            self.clear_cache();
         }
     }
 
@@ -554,33 +576,20 @@ impl StaticVerifier {
     pub fn verify(&self, constraint: &SafetyConstraint) -> VerificationResult {
         let start = Instant::now();
 
-        // Check cache first
-        if self.config.enable_caching {
-            let hash = self.hash_constraint(constraint);
-            if let Some(cached) = self.cache.write().get(hash) {
-                self.update_stats_cached();
-                return cached.result.clone();
-            }
+        let cacheable = self.config.enable_caching && self.config.max_cache_size > 0;
+        if cacheable && let Some(proved) = self.cache.write().get(constraint) {
+            return proved;
         }
 
-        // Get current context
-        let context = self.context_stack.last().cloned().unwrap_or_default();
-
-        // Perform verification with timeout
-        let result = self.verify_with_timeout(constraint, &context);
-
-        // Update statistics
+        // The root scope is created with the verifier and cannot be popped.
+        let context = self
+            .context_stack
+            .last()
+            .expect("root verification context");
+        let result = self.verify_with_timeout(constraint, context);
         self.update_stats(&result, start.elapsed());
-
-        // Cache result
-        if self.config.enable_caching {
-            let hash = self.hash_constraint(constraint);
-            self.cache.write().insert(
-                hash,
-                CachedResult {
-                    result: result.clone(),
-                },
-            );
+        if cacheable {
+            self.cache.write().insert(constraint, &result);
         }
 
         result
@@ -632,6 +641,15 @@ impl StaticVerifier {
         let start = Instant::now();
         let timeout = Duration::from_millis(self.config.constraint_timeout_ms);
 
+        if timeout.is_zero() {
+            // A zero timeout means unlimited time to Z3.
+            return VerificationResult::Timeout {
+                elapsed: start.elapsed(),
+                reason: Text::from("Constraint verification has no time budget"),
+                partial: Maybe::None,
+            };
+        }
+
         // Create Z3 configuration with timeout
         let mut cfg = Config::new();
         cfg.set_timeout_msec(self.config.constraint_timeout_ms);
@@ -654,7 +672,7 @@ impl StaticVerifier {
 
         // Execute verification in Z3 context
         let result = z3::with_z3_config(&cfg, || {
-            self.verify_in_context(constraint, context, timeout)
+            self.verify_in_context(constraint, context, start, timeout)
         });
 
         // Check for timeout
@@ -674,6 +692,7 @@ impl StaticVerifier {
         &self,
         constraint: &SafetyConstraint,
         context: &VerificationContext,
+        start: Instant,
         timeout: Duration,
     ) -> VerificationResult {
         // Create solver with appropriate tactic
@@ -683,45 +702,41 @@ impl StaticVerifier {
             Solver::new()
         };
 
-        // Set solver parameters
-        let mut params = Params::new();
-        params.set_u32("timeout", self.config.constraint_timeout_ms as u32);
-        // Wire `minimize_cores`: Z3's `smt.core.minimize` controls
-        // whether the solver runs additional minimization on the
-        // unsat core before returning it. Pre-fix the field
-        // defaulted to `true` (and `MinimalUnsatCore.is_minimal`
-        // stamped that flag onto the result) but never reached
-        // Z3 — every returned core was whatever non-minimized set
-        // the solver produced in passing. Mirrors z3_backend.rs's
-        // global_param wiring at the per-solver-params layer.
-        params.set_bool("smt.core.minimize", self.config.minimize_cores);
-        if let Err(error) = solver.set_params(&params) {
-            return VerificationResult::Error {
-                message: format!("Z3 parameters: {error}").into(),
-                recoverable: false,
-            };
-        }
-
-        // Track assertions for unsat core
-        let mut tracked_assertions: List<(Text, Bool)> = List::new();
-
-        // Add context assumptions
-        for (idx, assumption) in context.assumptions.iter().enumerate() {
-            if let Some(z3_formula) = self.translate_constraint(&assumption.formula) {
-                let track_id = format!("assumption_{}", idx);
-                let track_lit = Bool::new_const(track_id.as_str());
-                solver.assert_and_track(&z3_formula, &track_lit);
-                tracked_assertions.push((Text::from(track_id), track_lit));
+        // Both checks share the original deadline, including setup time.
+        // Never round a sub-millisecond remainder to Z3's unlimited timeout.
+        let configure = || {
+            let elapsed = start.elapsed();
+            let remaining = timeout.saturating_sub(elapsed).as_millis();
+            if remaining == 0 {
+                return Some(VerificationResult::Timeout {
+                    elapsed,
+                    reason: Text::from("Constraint verification exceeded timeout"),
+                    partial: Maybe::None,
+                });
             }
-        }
+            let mut params = Params::new();
+            params.set_u32("timeout", u32::try_from(remaining).unwrap_or(u32::MAX));
+            solver
+                .set_params(&params)
+                .err()
+                .map(|error| VerificationResult::Error {
+                    message: format!("Z3 parameters: {error}").into(),
+                    recoverable: false,
+                })
+        };
 
-        // Add preconditions
-        for (idx, pre) in context.preconditions.iter().enumerate() {
-            if let Some(z3_formula) = self.translate_constraint(&pre.formula) {
-                let track_id = format!("precondition_{}", idx);
-                let track_lit = Bool::new_const(track_id.as_str());
-                solver.assert_and_track(&z3_formula, &track_lit);
-                tracked_assertions.push((Text::from(track_id), track_lit));
+        for (kind, premises) in [
+            ("assumption", &context.assumptions),
+            ("precondition", &context.preconditions),
+        ] {
+            for (index, premise) in premises.iter().enumerate() {
+                let Some(formula) = self.translate_constraint(&premise.formula) else {
+                    return VerificationResult::Error {
+                        message: format!("Failed to translate {kind}_{index} to Z3").into(),
+                        recoverable: true,
+                    };
+                };
+                solver.assert(&formula);
             }
         }
 
@@ -736,17 +751,39 @@ impl StaticVerifier {
             }
         };
 
-        // To prove the constraint, we check if NOT(constraint) is UNSAT
-        // If UNSAT, the constraint is always true (proved)
-        // If SAT, we have a counterexample
-        let negated = main_formula.not();
-        let track_id = "main_constraint";
-        let track_lit = Bool::new_const(track_id);
-        solver.assert_and_track(&negated, &track_lit);
-        tracked_assertions.push((Text::from(track_id), track_lit));
-
-        // Check satisfiability
+        // An inconsistent scope entails every goal. Require a model of all
+        // translated premises alone before a proof can authorize elimination.
+        // With no premises the empty interpretation suffices.
         let check_start = Instant::now();
+        if !context.assumptions.is_empty() || !context.preconditions.is_empty() {
+            if let Some(failure) = configure() {
+                return failure;
+            }
+            match solver.check() {
+                SatResult::Sat => {}
+                SatResult::Unsat => {
+                    return VerificationResult::Error {
+                        message: Text::from("Inconsistent verification hypotheses"),
+                        recoverable: true,
+                    };
+                }
+                SatResult::Unknown => {
+                    let reason = solver.get_reason_unknown().unwrap_or_default();
+                    return VerificationResult::Timeout {
+                        elapsed: start.elapsed(),
+                        reason: format!("Could not establish consistent hypotheses: {reason}")
+                            .into(),
+                        partial: Maybe::None,
+                    };
+                }
+            }
+        }
+
+        solver.assert(main_formula.not());
+
+        if let Some(failure) = configure() {
+            return failure;
+        }
         let sat_result = solver.check();
         let proof_time = check_start.elapsed();
 
@@ -767,14 +804,9 @@ impl StaticVerifier {
             }
             SatResult::Sat => {
                 // Found counterexample - constraint may be violated
-                let counterexample =
-                    self.extract_counterexample(&solver, constraint, &tracked_assertions);
-
-                let unsat_core = if self.config.enable_unsat_cores {
-                    self.extract_minimal_core(&solver, &tracked_assertions)
-                } else {
-                    Maybe::None
-                };
+                let counterexample = self.extract_counterexample(&solver, constraint);
+                // A countermodel is a SAT result. It cannot carry an UNSAT core.
+                let unsat_core = Maybe::None;
 
                 let suggestions = self.generate_suggestions(constraint, &counterexample);
 
@@ -968,7 +1000,6 @@ impl StaticVerifier {
         &self,
         solver: &Solver,
         constraint: &SafetyConstraint,
-        _tracked: &[(Text, Bool)],
     ) -> EnhancedCounterExample {
         let model = solver.get_model();
 
@@ -1005,44 +1036,6 @@ impl StaticVerifier {
         enhanced.confidence = 1.0;
 
         enhanced
-    }
-
-    /// Extract minimal unsat core
-    fn extract_minimal_core(
-        &self,
-        solver: &Solver,
-        tracked: &[(Text, Bool)],
-    ) -> Maybe<MinimalUnsatCore> {
-        let core_asts = solver.get_unsat_core();
-        if core_asts.is_empty() {
-            return Maybe::None;
-        }
-
-        let mut core_ids = Set::new();
-        for (id, track_lit) in tracked {
-            for core_ast in &core_asts {
-                // Compare by string representation
-                if format!("{}", track_lit) == format!("{}", core_ast) {
-                    core_ids.insert(id.clone());
-                    break;
-                }
-            }
-        }
-
-        let total = tracked.len();
-        let core_size = core_ids.len();
-        let reduction = if total > 0 {
-            (1.0 - (core_size as f64 / total as f64)) * 100.0
-        } else {
-            0.0
-        };
-
-        Maybe::Some(MinimalUnsatCore {
-            constraint_ids: core_ids.iter().cloned().collect(),
-            explanation: Text::from("Minimal set of constraints causing unsatisfiability"),
-            reduction_percent: reduction,
-            is_minimal: self.config.minimize_cores,
-        })
     }
 
     /// Generate fix suggestions based on counterexample
@@ -1106,17 +1099,6 @@ impl StaticVerifier {
         suggestions
     }
 
-    /// Hash constraint for caching
-    fn hash_constraint(&self, constraint: &SafetyConstraint) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        constraint.id.hash(&mut hasher);
-        constraint.description.hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// Update statistics after verification
     fn update_stats(&self, result: &VerificationResult, elapsed: Duration) {
         let mut stats = self.stats.write();
@@ -1134,17 +1116,14 @@ impl StaticVerifier {
         if stats.total_verified > 0 {
             stats.avg_time_ms = stats.total_time_ms as f64 / stats.total_verified as f64;
             stats.elimination_rate = stats.proved_safe as f64 / stats.total_verified as f64;
-            stats.cache_hit_rate = self.cache.read().hit_rate();
         }
     }
 
-    fn update_stats_cached(&self) {
-        // Just update cache hit - no need to update other stats
-    }
-
-    /// Get current statistics
+    /// Get current statistics, including hits since the last solver call.
     pub fn stats(&self) -> VerificationStats {
-        self.stats.read().clone()
+        let mut stats = self.stats.read().clone();
+        stats.cache_hit_rate = self.cache.read().hit_rate();
+        stats
     }
 
     /// Get CBGR check elimination rate
