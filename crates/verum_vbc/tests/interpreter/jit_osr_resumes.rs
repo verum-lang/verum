@@ -481,6 +481,138 @@ fn repeated_guards_share_a_row_and_no_live_writes_differs_from_no_row() {
 }
 
 #[test]
+fn guarded_exits_bind_both_intervals_without_reclassifying_faults_or_guards() {
+    let mut osr = verified();
+    let head = osr.entry_pc;
+    let side = osr.region.instructions[2].pc;
+    let normal = osr.exit_pcs[0];
+    let mut resumes = OsrResumes::compile(&mut osr, &[head, side, normal]).unwrap();
+    let edge = verify::guarded_join::Contract {
+        normal,
+        side,
+        prefix_steps: 1,
+        joined_steps: 3,
+        retired: Some(Reg(MAX_JIT_REGISTERS - 1)),
+    };
+    let rows = GuardedRows::bind(edge, &resumes).unwrap();
+    let exits = OsrNormalExits::Guarded(Box::new(rows));
+    assert_eq!(exits.pcs(), &[normal]);
+    let active = exits.for_status(STATUS_DEOPT_TO_TIER0);
+    let mut state = InterpreterState::new(division_image(Reg(MAX_JIT_REGISTERS - 1)));
+    state.registers.push_frame(MAX_JIT_REGISTERS);
+    let buf = [0, 31, 0, 2];
+
+    // An earlier guard still needs the emitted map. Only the normal and
+    // side PCs can resolve without it, and only normal is a clean transfer.
+    assert!(
+        !resumes
+            .restore(head, active, &mut state, 0, &buf, &[])
+            .unwrap()
+    );
+    resumes.rows.clear();
+    state.registers.set(0, Reg(3), Value::from_i64(17));
+    assert!(
+        resumes
+            .restore(normal, active, &mut state, 0, &buf, &[])
+            .unwrap()
+    );
+    assert_eq!(state.registers.get(0, Reg(3)).try_as_i64(), Some(17));
+    assert!(
+        !resumes
+            .restore(side, active, &mut state, 0, &buf, &[])
+            .unwrap()
+    );
+    assert_eq!(state.registers.get(0, Reg(3)).try_as_i64(), Some(2));
+    assert!(
+        resumes
+            .restore(head, active, &mut state, 0, &buf, &[])
+            .is_err()
+    );
+    for status in [
+        STATUS_RUNTIME_ERROR,
+        STATUS_DIVISION_BY_ZERO,
+        STATUS_FUEL_EXHAUSTED,
+    ] {
+        for pc in [side, normal] {
+            assert!(
+                resumes
+                    .restore(pc, exits.for_status(status), &mut state, 0, &buf, &[])
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn guarded_binding_rejects_stale_sources_and_writes_on_every_post_split_exit() {
+    let mut osr = verified();
+    let head = osr.entry_pc;
+    let side = osr.region.instructions[2].pc;
+    let guard = osr.region.instructions[3].pc;
+    let normal = osr.exit_pcs[0];
+    let mut resumes = OsrResumes::compile(&mut osr, &[head, side, normal]).unwrap();
+    let slot = Reg(3);
+    let edge = verify::guarded_join::Contract {
+        normal,
+        side,
+        prefix_steps: 1,
+        joined_steps: 3,
+        retired: Some(slot),
+    };
+    // Only head may use the old value. A present empty row is legitimate.
+    resumes.rows.insert(side, 0..0);
+    assert!(GuardedRows::bind(edge, &resumes).is_some());
+    assert!(
+        GuardedRows::bind(
+            verify::guarded_join::Contract {
+                side: normal,
+                ..edge
+            },
+            &resumes
+        )
+        .is_none()
+    );
+    resumes.rows.remove(&side);
+    assert!(GuardedRows::bind(edge, &resumes).is_none());
+    resumes.rows.insert(side, 0..u32::MAX);
+    assert!(GuardedRows::bind(edge, &resumes).is_none());
+
+    for pc in [side, guard, normal] {
+        resumes.rows.insert(side, 0..0);
+        resumes.rows.insert(normal, 0..0);
+        resumes.rows.remove(&guard);
+        resumes.rows.insert(pc, 0..1);
+        for write in [
+            OsrWrite::Int(slot),
+            OsrWrite::Field {
+                dst: slot,
+                owner: 0,
+                index: 0,
+            },
+            OsrWrite::Alias {
+                dst: Reg(1),
+                src: slot,
+            },
+            OsrWrite::Alias {
+                dst: slot,
+                src: Reg(1),
+            },
+        ] {
+            resumes.writes[0] = write;
+            assert!(
+                GuardedRows::bind(edge, &resumes).is_none(),
+                "{pc}: {write:?}"
+            );
+        }
+        resumes.writes[0] = OsrWrite::Alias {
+            dst: Reg(1),
+            src: Reg(2),
+        };
+        assert!(GuardedRows::bind(edge, &resumes).is_some());
+    }
+}
+
+#[test]
 fn an_unemitted_normal_exit_cannot_borrow_another_resume_row() {
     let mut osr = verified();
     let head = osr.entry_pc;

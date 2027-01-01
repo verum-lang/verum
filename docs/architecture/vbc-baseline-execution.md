@@ -182,6 +182,17 @@ The shorter entry stays available when a new scalar input, owner check
 or budget rules out the longer path. Tests cover [both branches, register
 bounds and backedge accounting](../../crates/verum_vbc/tests/interpreter/jit_osr_guarded_join.rs).
 
+After code generation the cache binds both exits to intervals in the
+same immutable register write table. The branch to the second loop can
+finish with a clean return. The fallthrough still resumes dispatch at
+its own PC. Only the table offsets survive between invocations. Each
+entry validates the current owners and restores values from its own
+register window. If the prefix retires a slot, installation rejects any
+later row that writes that slot or reads it as an alias source. Earlier
+guards, runtime errors and fuel exhaustion use the original PC map.
+The [resume tests](../../crates/verum_vbc/tests/interpreter/jit_osr_resumes.rs)
+exercise these cases with the bound rows removed from the map.
+
 ### Measuring native execution
 
 Run the same CLI and standard library with both baseline policies using

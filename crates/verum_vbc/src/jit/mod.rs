@@ -695,6 +695,57 @@ impl OsrWrite {
     }
 }
 
+// The two branch exits use the same immutable write tape as other guards.
+// Bind offsets only after the backend has selected every resume PC. No
+// address, reference or heap-owner identity is retained between invocations.
+struct GuardedRows {
+    branch: verify::guarded_join::Contract,
+    normal: std::ops::Range<u32>,
+    side: std::ops::Range<u32>,
+}
+
+impl GuardedRows {
+    fn bind(branch: verify::guarded_join::Contract, resumes: &OsrResumes) -> Option<Self> {
+        if branch.side >= branch.normal {
+            return None;
+        }
+        // The prefix retires its slot before writeback. No transfer beyond
+        // the split may resurrect it or use the retired slot as a view.
+        if let Some(slot) = branch.retired {
+            for (&pc, row) in &resumes.rows {
+                if pc < branch.side {
+                    continue;
+                }
+                for &write in resumes.interval(row)? {
+                    let dst = match write {
+                        OsrWrite::Int(dst)
+                        | OsrWrite::Float(dst)
+                        | OsrWrite::Bool(dst)
+                        | OsrWrite::Unit(dst)
+                        | OsrWrite::TaggedValue(dst)
+                        | OsrWrite::Field { dst, .. } => dst,
+                        OsrWrite::Alias { src, .. } if src == slot => return None,
+                        OsrWrite::Alias { dst, .. } => dst,
+                    };
+                    if dst == slot {
+                        return None;
+                    }
+                }
+            }
+        }
+        let row = |pc| {
+            let range = resumes.rows.get(&pc)?;
+            resumes.interval(range)?;
+            Some(range.clone())
+        };
+        Some(Self {
+            normal: row(branch.normal)?,
+            side: row(branch.side)?,
+            branch,
+        })
+    }
+}
+
 // Keep the single normal PC and its exact interval in place of the
 // retained PC list. Faults and other exits still use the emitted map.
 // Put the short row length next to the tag to fit three words even on
@@ -703,7 +754,7 @@ impl OsrWrite {
 enum OsrNormalExits {
     Single { len: u16, pc: u32, start: u32 },
     Other(Box<[u32]>),
-    Guarded(Box<verify::guarded_join::Contract>),
+    Guarded(Box<GuardedRows>),
 }
 
 const _: () = assert!(size_of::<OsrNormalExits>() <= size_of::<List<u32>>());
@@ -728,7 +779,7 @@ impl OsrNormalExits {
         match self {
             Self::Single { pc, .. } => std::slice::from_ref(pc),
             Self::Other(pcs) => pcs,
-            Self::Guarded(gap) => std::slice::from_ref(&gap.normal),
+            Self::Guarded(gap) => std::slice::from_ref(&gap.branch.normal),
         }
     }
 
@@ -788,7 +839,11 @@ impl OsrResumes {
 
     #[inline]
     fn at(&self, pc: u32) -> Option<&[OsrWrite]> {
-        let row = self.rows.get(&pc)?;
+        self.interval(self.rows.get(&pc)?)
+    }
+
+    #[inline]
+    fn interval(&self, row: &std::ops::Range<u32>) -> Option<&[OsrWrite]> {
         self.writes.get(row.start as usize..row.end as usize)
     }
 
@@ -815,9 +870,13 @@ impl OsrResumes {
                     .and_then(|tail| tail.get(..usize::from(*len)));
                 (row, true)
             }
-            Some(other @ (OsrNormalExits::Other(_) | OsrNormalExits::Guarded(_))) => {
-                (self.at(pc), other.pcs().contains(&pc))
+            Some(OsrNormalExits::Guarded(gap)) if pc == gap.branch.normal => {
+                (self.interval(&gap.normal), true)
             }
+            Some(OsrNormalExits::Guarded(gap)) if pc == gap.branch.side => {
+                (self.interval(&gap.side), false)
+            }
+            Some(OsrNormalExits::Other(pcs)) => (self.at(pc), pcs.contains(&pc)),
             _ => (self.at(pc), false),
         };
         let row = row.ok_or_else(|| InterpreterError::InvalidBytecode {
@@ -1386,14 +1445,12 @@ impl JitCache {
                 None
             };
             if let Some(p) = prepare(long) {
-                if let Some(c) = contract {
+                let contract = if let Some(c) = contract {
                     let short = &installed[head];
                     if p.window_words < short.window_words
                         || p.osr.region.frame_reg_count != short.frame_reg_count
                         || p.osr.region.view_params != short.view_params
                         || !p.osr.live_in_scalars.starts_with(&short.live_in_scalars)
-                        || p.resumes.at(c.side).is_none()
-                        || p.resumes.at(c.normal).is_none()
                         || short.resumes.rows.keys().any(|&pc| {
                             pc < c.side
                                 && !short.exits.pcs().contains(&pc)
@@ -1406,7 +1463,13 @@ impl JitCache {
                     {
                         continue;
                     }
-                }
+                    let Some(rows) = GuardedRows::bind(c, &p.resumes) else {
+                        continue;
+                    };
+                    Some(rows)
+                } else {
+                    None
+                };
                 targets.push((head, joined, contract, p));
             }
         }
@@ -2453,7 +2516,7 @@ pub(crate) fn try_execute_live_osr_loop(
                 // Only a direct owner can survive the suppressed boundary.
                 // The head has already checked its complete heap layout.
                 return !state.config.count_instructions
-                    && (gap.retired.is_none() || state.config.typed_copy_limits.max_work != 0)
+                    && (gap.branch.retired.is_none() || state.config.typed_copy_limits.max_work != 0)
                     && jit_views::stable_osr_owners(state, reg_base, params);
             }
             let views = &mut stack_views[..params.len()];
@@ -2549,7 +2612,8 @@ pub(crate) fn try_execute_live_osr_loop(
         }
 
         let mut resumes = &loop_entry.resumes;
-        if let OsrNormalExits::Guarded(gap) = &loop_entry.exits {
+        if let OsrNormalExits::Guarded(rows) = &loop_entry.exits {
+            let gap = &rows.branch;
             if vbc_pc < gap.side {
                 // Prior bailouts use exactly the original write set.
                 resumes = &short.resumes;
