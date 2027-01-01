@@ -1,6 +1,117 @@
 use super::storage_operands;
 
 #[test]
+fn a_cold_edge_bypassing_try_end_blocks_the_last_buffer_proof() {
+    use super::{DetachedSlots, FunctionId, I, Reg, RegRange, VbcModule, decode_instruction};
+    use crate::{
+        TypeId, TypeRef, bytecode::encode_instructions_with_fixup,
+        deserialize::deserialize_module_validated, module::FunctionDescriptor,
+        serialize::serialize_module,
+    };
+
+    // Both branches reach NewList with exactly one handler installed. The
+    // cold edge alone can preserve the cleanup for the previous owner of r0.
+    for bypass in [false, true] {
+        let mut m = VbcModule::new("reader_scope".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("run"));
+        f.has_source_body = true;
+        f.register_count = 8;
+        f.id = FunctionId(0);
+        let push = m.intern_string("push").0;
+        let read = m.intern_string("probe").0;
+        let args = RegRange::new(Reg(3), 1);
+        let int = TypeRef::Concrete(TypeId::INT);
+        let ops = [
+            I::LoadI {
+                dst: Reg(0),
+                value: 42,
+            },
+            I::LoadFalse { dst: Reg(7) },
+            I::TryBegin { handler_offset: 5 },
+            I::JmpIf {
+                cond: Reg(7),
+                offset: if bypass { 3 } else { 1 },
+            },
+            I::TryEnd,
+            I::TryBegin { handler_offset: 4 },
+            I::Jmp { offset: 4 },
+            I::DropTyped {
+                src: Reg(0),
+                type_ref: int.clone(),
+            },
+            I::RethrowException,
+            I::RethrowException,
+            I::NewList {
+                dst: Reg(0),
+                capacity_hint: 4,
+            },
+            I::Mov {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::LoadI {
+                dst: Reg(3),
+                value: 7,
+            },
+            I::RefLocal {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            I::CallM {
+                dst: Reg(4),
+                receiver: Reg(2),
+                method_id: push,
+                args,
+            },
+            I::LoadUnit { dst: Reg(2) },
+            I::CallM {
+                dst: Reg(5),
+                receiver: Reg(1),
+                method_id: read,
+                args,
+            },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: vec![int],
+                },
+            },
+            I::TryEnd,
+            I::RetV,
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+        m.add_function(f);
+        m.header.function_table_count = 1;
+        let m = deserialize_module_validated(&serialize_module(&m).unwrap()).unwrap();
+        let mut pc = 0;
+        let mut calls = [0u32; 2];
+        let mut n = 0;
+        while pc < m.bytecode.len() {
+            if matches!(
+                decode_instruction(&m.bytecode, &mut pc).unwrap(),
+                I::CallM { .. }
+            ) {
+                calls[n] = pc as u32;
+                n += 1;
+            }
+        }
+        assert_eq!(n, 2);
+        let result = DetachedSlots::after_append(
+            &m,
+            FunctionId(0),
+            calls[0],
+            calls[1],
+            Reg(0),
+            Reg(1),
+            0b111,
+            Some(args),
+        );
+        assert_eq!(result.is_some(), !bypass, "bypass={bypass}");
+    }
+}
+
+#[test]
 fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     use super::{
         Allocation, Detach, DetachedSlots, FunctionId, Grant, Pending, Phase, ReaderSlots, Reg, Value,

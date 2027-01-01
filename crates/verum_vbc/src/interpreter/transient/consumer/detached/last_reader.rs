@@ -8,6 +8,49 @@ use super::{
 };
 use crate::encoding::{ElementProjectionAccess, decode_element_projection};
 
+// A cleanup for a previous occupant of a reused slot cannot observe the
+// append if every path to it popped that handler, and no path from it can
+// install the handler again. Both walks share the caller's proof budget.
+// All exceptional targets are checked separately to clean up and rethrow.
+fn disjoint_cleanup(body: &Body<'_>, handler: usize, start: usize, budget: &mut usize) -> Maybe<()> {
+    // Depth zero walks the normal continuation of the last append. Positive
+    // depths follow the handler's active range, including nested try blocks.
+    let mut pending = List::from(vec![(start, 0usize), (handler + 1, 1)]);
+    let mut seen = vec![None; body.steps.len()];
+    while let Some((i, depth)) = pending.pop() {
+        *budget = budget.checked_sub(1)?;
+        if i == handler {
+            return None;
+        }
+        if let Some(previous) = seen.get_mut(i)?.replace(depth) {
+            if previous != depth {
+                return None;
+            }
+            continue;
+        }
+        let step = &body.steps[i];
+        let next = if depth == 0 {
+            0
+        } else if step.handler {
+            depth + 1
+        } else if body.wire[step.pc] == crate::instruction::Opcode::TryEnd as u8 {
+            if depth == 1 {
+                continue;
+            }
+            depth - 1
+        } else {
+            depth
+        };
+        if let Some(target) = step.target.filter(|_| !step.handler) {
+            pending.push((target, next));
+        }
+        if step.fallthrough {
+            pending.push((i + 1, next));
+        }
+    }
+    Some(())
+}
+
 impl DetachedSlots {
     pub(in crate::interpreter) fn reader(m: &VbcModule, id: FunctionId) -> Maybe<()> {
         let f = m.get_function(id)?;
@@ -122,19 +165,22 @@ impl DetachedSlots {
         // Handler entry may occur from anywhere in the protected interval.
         // It must never rejoin the consumer or export a surviving operand.
         let mut budget = 2048usize;
-        for s in steps.iter().filter(|s| s.handler) {
+        for (installer, s) in steps.iter().enumerate().filter(|(_, s)| s.handler) {
             let mut j = s.target?;
+            let mut conflict = false;
             loop {
                 budget = budget.checked_sub(1)?;
                 match op(j)? {
                     I::RethrowException => break,
-                    I::DropTyped { src, .. }
-                        if src == binding || protected & (1u64 << src.0) == 0 =>
-                    {
+                    I::DropTyped { src, .. } => {
+                        conflict |= src != binding && protected & (1u64 << src.0) != 0;
                         j += 1
                     }
                     _ => return None,
                 }
+            }
+            if conflict {
+                disjoint_cleanup(&body, installer, start, &mut budget)?;
             }
         }
         let mut marks = List::from(vec![0u64; steps.len()]);

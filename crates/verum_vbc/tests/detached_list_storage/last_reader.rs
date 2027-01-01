@@ -5,6 +5,8 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Case {
     Private,
+    EndedCleanup,
+    LiveCleanup,
     Shared,
     SharedCursor,
     ColdCursor { src: u16, dst: u16 },
@@ -29,6 +31,27 @@ pub(super) enum Case {
 
 pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &TypeRef, case: Case) {
     let mut ops = List::from(vec![I::Nop; 18]);
+    if matches!(case, Case::EndedCleanup | Case::LiveCleanup) {
+        // The constructor reuses r0. Only the outer handler can touch it.
+        // Popping the nested handler alone does not end that obligation.
+        ops[0] = I::LoadI {
+            dst: Reg(0),
+            value: 7,
+        };
+        ops[1] = I::TryBegin { handler_offset: 5 };
+        ops[2] = I::TryBegin { handler_offset: 6 };
+        ops[3] = I::TryEnd;
+        if matches!(case, Case::EndedCleanup) {
+            ops[4] = I::TryEnd;
+        }
+        ops[5] = I::Jmp { offset: 4 };
+        ops[6] = I::DropTyped {
+            src: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        };
+        ops[7] = I::RethrowException;
+        ops[8] = I::RethrowException;
+    }
     ops.extend([
         I::NewList {
             dst: Reg(0),
@@ -86,6 +109,9 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
         },
         I::Ret { value: Reg(5) },
     ]);
+    if matches!(case, Case::LiveCleanup) {
+        ops.insert(ops.len() - 1, I::TryEnd);
+    }
     append(m, caller, &ops);
     let mut method = FunctionDescriptor::new(m.intern_string("List.probe"));
     let receiver = TypeRef::Reference {
@@ -396,6 +422,7 @@ pub(super) fn install_numeric(m: &mut VbcModule) {
 fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
     for case in [
         Case::Private,
+        Case::EndedCleanup,
         Case::Shared,
         Case::SharedCursor,
         Case::Numeric,
@@ -427,6 +454,7 @@ fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
 #[test]
 fn ambiguous_last_readers_and_incomplete_ownership_transfers_keep_the_backing() {
     for case in [
+        Case::LiveCleanup,
         Case::CopyLoan,
         Case::HiddenArgument,
         Case::ColdMutable,
