@@ -340,6 +340,79 @@ fn a_fitting_seed_reaches_the_last_push_from_the_constructor() {
 }
 
 #[test]
+fn a_warm_fill_preserves_copied_versions_and_slot_generations_at_the_last_push() {
+    let mut ops = repeat_ops(49, 0);
+    // R3 supplies R2 before becoming the counter. The clone replaces
+    // the comparison in R4. Neither earlier value may leak at the push.
+    ops[2] = I::LoadF {
+        dst: Reg(3),
+        value: -0.0,
+    };
+    ops[3] = I::Mov {
+        dst: Reg(2),
+        src: Reg(3),
+    };
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    for (fuel, capacity_hint) in [(295, 0), (296, 0), (297, 0), (297, 49)] {
+        ops[1] = I::NewList {
+            dst: ARRAY,
+            capacity_hint,
+        };
+        let [_, mut fast, mut stepped] = machines(&ops, TypeId::INT);
+        let stop = |vm: &mut Interpreter, counted| {
+            vm.state.config.jit_policy = JitPolicy::Disabled;
+            vm.state.config.count_instructions = counted;
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            vm.execute_function(ID).unwrap();
+            let before = vm.state.heap.stats().elided_allocs;
+            let limit = vm.state.global_instruction_count + fuel;
+            vm.state.config.max_instructions = limit;
+            assert!(matches!(
+                vm.execute_function(ID),
+                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+            ));
+            assert_eq!(vm.state.global_instruction_count, limit + 1);
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs - before,
+                if !counted && fuel == 297 && capacity_hint == 0 {
+                    2
+                } else {
+                    0
+                }
+            );
+            let len = if fuel == 297 { 49 } else { 48 };
+            let data = observe_backing(vm, len);
+            let buffer = vm.state.heap.get_object(data).unwrap();
+            let neg = Value::from_f64(-0.0).to_bits();
+            assert!(
+                buffer.data_slice()[..len as usize * size_of::<Value>()]
+                    .chunks_exact(8)
+                    .all(|word| word == neg.to_ne_bytes())
+            );
+            let s = &vm.state;
+            assert_eq!(s.get_reg(Reg(2)).to_bits(), neg);
+            assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(48));
+            let result = if fuel == 295 {
+                Value::from_bool(true).to_bits()
+            } else {
+                neg
+            };
+            assert_eq!(s.get_reg(Reg(4)).to_bits(), result);
+            (
+                s.pc(),
+                [2, 3, 4].map(|r| s.registers.get_generation_epoch(r)),
+            )
+        };
+        assert_eq!(stop(&mut fast, false), stop(&mut stepped, true));
+    }
+}
+
+#[test]
 fn an_interrupted_reserved_fill_exposes_only_the_paid_prefix() {
     // First push at step 8, seventh at 44. A failed CloneTyped precedes both.
     for (fuel, work, steps, length) in [(43, 1, 44, 6), (44, 1, 45, 7), (0, 0, 7, 0)] {

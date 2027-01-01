@@ -169,6 +169,7 @@ impl Seed {
             && let Some(repeat) = &visit.repeat
             && let Some(counter) = repeat.fill_counter
         {
+            decoded.keep_final_writes(counter);
             plans.insert(
                 at,
                 (
@@ -193,7 +194,9 @@ impl Seed {
     fn publish(&self, state: &mut InterpreterState) {
         // No nested guest dispatch, cache insertion or module rebinding is
         // possible from preparation through allocate_with and overwriting.
-        // Borrow only after these fallible operations, then write in order.
+        // Borrow only after these fallible operations. Direct scalar stores
+        // neither retire slots nor advance their CBGR generations.
+        debug_assert!(state.registers.direct_access());
         let writes = if let Some(index) = self.cached {
             state.transient.local_lists.fills[index].1.writes.as_slice()
         } else {
@@ -225,6 +228,23 @@ impl Prefix {
         {
             self.record(dst, value);
         }
+    }
+
+    // Only on insertion, after finish has resolved every copy and source
+    // version. Keep the last store per slot in wire order. Fill::publish
+    // writes the live final counter immediately after the scalar stores.
+    // The unexamined suffix of the bounded prefix stays untouched.
+    fn keep_final_writes(&mut self, counter: Reg) {
+        let mut kept = 0;
+        for i in 0..self.count {
+            let (dst, word) = self.writes[i];
+            let later = &self.writes[i + 1..self.count];
+            if dst != counter && !later.iter().any(|&(r, _)| r == dst) {
+                self.writes[kept] = (dst, word);
+                kept += 1;
+            }
+        }
+        self.count = kept;
     }
 
     fn read(&self, src: Reg) -> Maybe<Value> {
