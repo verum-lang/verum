@@ -1,12 +1,16 @@
 //! Bind a cross-width control to one second publication, before its reply.
 //! The verifier of the first observation supplies an authenticated Prefix.
 //! This is a typed chain composition, not a single-contact paid_admission.
-//! Only the selected prediction has a cross-width proof. The registrar owns
-//! cue interpretation, target decisions and the authenticity of both stages.
+//! freeze covers one selection. coverage::freeze_all checks the entire
+//! second publication. The registrar owns cue interpretation, target
+//! decisions and the authenticity of both stages.
+pub mod coverage;
 use crate::{
-    paid_chain as chain, paid_continuation::Prefix, paid_embedding_cross as cross,
-    paid_embedding_cross_control as control, paid_embedding_slots::Submission,
-    paid_provenance::renaming::Record,
+    paid_chain as chain,
+    paid_continuation::Prefix,
+    paid_embedding_cross as cross, paid_embedding_cross_control as control,
+    paid_embedding_slots::Submission,
+    paid_provenance::renaming::{self as model, Record},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,18 +62,45 @@ pub fn freeze<'a>(
     item: Submission<'a>,
     evidence: cross::Evidence<'a>,
 ) -> Result<Frozen<'a>, Failure> {
-    let checked = chain::verify(
+    let checked = history(prefix, publication)?;
+    if registered.offer != publication.pin || registered.probe != publication.probe {
+        return Err(Failure::Publication);
+    }
+    let live = goal.pair.programs;
+    shape(prefix, &checked, live)?;
+    let token =
+        control::freeze(approved, registered, goal, item, evidence).map_err(Failure::Control)?;
+    programs(prefix, &checked, live)?;
+    let local = goal.program;
+    let original = *checked.first_active.get(local).ok_or(Failure::Roster)?;
+    prediction(publication, local, original, evidence.ledger)?;
+    Ok(Frozen {
+        original: checked.first_active,
+        selected: original,
+        remaining: checked.remaining,
+        token,
+    })
+}
+
+fn history(
+    prefix: Prefix<'_>,
+    publication: chain::Forecast<'_>,
+) -> Result<chain::Transition, Failure> {
+    chain::verify(
         prefix.plan,
         prefix.first,
         prefix.entry,
         publication,
         chain::Entry::Interrupted,
     )
-    .map_err(Failure::Chain)?;
-    if registered.offer != publication.pin || registered.probe != publication.probe {
-        return Err(Failure::Publication);
-    }
-    let live = goal.pair.programs;
+    .map_err(Failure::Chain)
+}
+
+fn shape(
+    prefix: Prefix<'_>,
+    checked: &chain::Transition,
+    live: &[model::Program<'_>],
+) -> Result<(), Failure> {
     if prefix.programs.len() != prefix.plan.worlds.len()
         || !prefix
             .programs
@@ -80,33 +111,43 @@ pub fn freeze<'a>(
     {
         return Err(Failure::Roster);
     }
-    let token =
-        control::freeze(approved, registered, goal, item, evidence).map_err(Failure::Control)?;
+    Ok(())
+}
+
+fn programs(
+    prefix: Prefix<'_>,
+    checked: &chain::Transition,
+    live: &[model::Program<'_>],
+) -> Result<(), Failure> {
     for (local, &original) in checked.first_active.iter().enumerate() {
         let p = prefix.programs[original];
         if live[local].id != p.id || live[local].rule_json != p.rule_json {
             return Err(Failure::Program { local, original });
         }
     }
+    Ok(())
+}
+
+fn prediction<'a>(
+    publication: chain::Forecast<'_>,
+    local: usize,
+    original: usize,
+    ledger: model::Evidence<'a>,
+) -> Result<Record<'a>, Failure> {
     // Only after full admission: cross::verify guarantees exactly one Copy
     // per side, in short-then-long order. Later rows need not contain a Copy.
-    let local = goal.program;
-    let original = *checked.first_active.get(local).ok_or(Failure::Roster)?;
     let declared = publication.predictions[local].observation;
     let word = declared
         .strip_prefix("[\"")
         .and_then(|s| s.strip_suffix("\"]"));
-    let verified = evidence.ledger.records.iter().rev().find_map(|r| match r {
-        Record::Copy { value, .. } => Some(*value),
-        _ => None,
-    });
-    if verified.is_none() || word != verified {
-        return Err(Failure::Prediction { local, original });
+    let copy = ledger
+        .records
+        .iter()
+        .rev()
+        .copied()
+        .find(|r| matches!(r, Record::Copy { .. }));
+    match copy {
+        Some(r @ Record::Copy { value, .. }) if Some(value) == word => Ok(r),
+        _ => Err(Failure::Prediction { local, original }),
     }
-    Ok(Frozen {
-        original: checked.first_active,
-        selected: original,
-        remaining: checked.remaining,
-        token,
-    })
 }

@@ -8,7 +8,7 @@ use verum_proof::{
     paid_chain::{self as chain, Entry, Forecast, Plan, Probe, Published, World},
     paid_continuation::Prefix,
     paid_embedding_cross as cross,
-    paid_embedding_cross_continuation::{Failure, freeze},
+    paid_embedding_cross_continuation::{Failure, coverage, freeze},
     paid_embedding_cross_control as control, paid_embedding_equal as equal,
     paid_embedding_joint as joint,
     paid_lifecycle::End,
@@ -83,8 +83,19 @@ fn contact(slot: usize, query: usize, anchor: usize, n: usize) -> Record<'static
     }
 }
 
-#[test]
-fn two_worlds_with_one_reading_retain_both_registered_sites() {
+struct Inputs<'a> {
+    programs: &'a [Program<'a>],
+    plan: Plan<'a>,
+    first: Forecast<'a>,
+    active: &'a [Published<'a>],
+    context: Context<'a>,
+    item: Submission<'a>,
+    goals: [cross::Goal<'a>; 3],
+    proofs: [cross::Evidence<'a>; 3],
+    targets: [Record<'a>; 3],
+}
+
+fn with_inputs(check: impl FnOnce(Inputs<'_>)) {
     let programs = [0, 1, 2, 3].map(|i| Program {
         id: ID[i],
         cue: r#"["?","who",2]"#,
@@ -298,7 +309,8 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
         cost: 1,
         predictions: &initial,
     };
-    for (local, original) in ACTIVE.into_iter().enumerate() {
+    let paths = [0usize, 1, 2].map(|local| {
+        let original = ACTIVE[local];
         selection.pivot = pivots[local].rank;
         let prior = Approval {
             anchor_pin: selection.pin().unwrap(),
@@ -358,16 +370,59 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
             .chain(contacts[3..].iter().copied().map(as_contact))
             .chain([src])
             .collect::<Box<[_]>>();
+        (goal, joint, tgt, records)
+    });
+    let proofs = [0usize, 1, 2].map(|local| {
+        let (_, joint, _, ref records) = paths[local];
         let choice = cross::choice(equal::pin(pp), local);
-        let e = cross::Evidence {
+        cross::Evidence {
             seeds,
             joint,
             ledger: r::Evidence {
                 closed: true,
                 pin: cross::pin(choice, joint.pin),
-                records: &records,
+                records,
             },
-        };
+        }
+    });
+    check(Inputs {
+        programs: &programs,
+        plan,
+        first,
+        active: &active,
+        context,
+        item,
+        goals: paths.each_ref().map(|p| p.0),
+        proofs,
+        targets: paths.each_ref().map(|p| p.2),
+    });
+}
+
+#[test]
+fn two_worlds_with_one_reading_retain_both_registered_sites() {
+    with_inputs(individual)
+}
+
+fn individual(input: Inputs<'_>) {
+    let Inputs {
+        programs,
+        plan,
+        first,
+        active,
+        context,
+        item,
+        goals,
+        proofs,
+        targets,
+    } = input;
+    let initial = first.predictions;
+    let live = goals[0].pair.programs;
+    for (local, original) in ACTIVE.into_iter().enumerate() {
+        let goal = goals[local];
+        let e = proofs[local];
+        let tgt = targets[local];
+        let choice = cross::choice(equal::pin(e.seeds.lessons.pin), local);
+        let joint = e.joint;
         let mut previous = None;
         for (case, [observed, offer, b_pin, c_pin]) in PINS.into_iter().enumerate() {
             let entry = Entry::Measured {
@@ -378,7 +433,7 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
             };
             let prefix = Prefix {
                 plan,
-                programs: &programs,
+                programs,
                 first,
                 entry,
             };
@@ -387,7 +442,7 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
                 pin: offer,
                 probe: "b",
                 cost: 2,
-                predictions: &active,
+                predictions: active,
             };
             let reg = control::Registration {
                 choice,
@@ -461,7 +516,7 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
             }
             previous = Some(rp);
             if local != 0 {
-                let mut bad = records.clone();
+                let mut bad = Box::<[_]>::from(e.ledger.records);
                 let Record::Copy { source, .. } = bad.last_mut().unwrap() else {
                     panic!()
                 };
@@ -525,4 +580,238 @@ fn two_worlds_with_one_reading_retain_both_registered_sites() {
             }
         }
     }
+}
+
+// Compute the independent approval from the declared goals and original
+// publication, before considering the physical ledgers or a control reply.
+fn slots(goals: [cross::Goal<'_>; 3], offer: &str) -> [coverage::Slot; 3] {
+    [0usize, 1, 2].map(|local| {
+        let goal = goals[local];
+        let registration = control::Registration {
+            choice: cross::choice(equal::pin(goal.pair.pin().unwrap()), local),
+            joint: joint::pin(goal.prior.pin().unwrap()),
+            offer,
+            probe: "b",
+        };
+        coverage::Slot {
+            original: ACTIVE[local],
+            rpin: registration.pin().unwrap(),
+        }
+    })
+}
+
+fn approval(slots: &[coverage::Slot]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("verum-ascii-cross-continuation-coverage/1");
+    h.update(&(slots.len() as u64).to_le_bytes());
+    for slot in slots {
+        h.update(&(slot.original as u64).to_le_bytes());
+        h.update(&slot.rpin);
+    }
+    h.finalize().into()
+}
+
+#[test]
+fn all_live_worlds_require_their_own_proof_before_the_same_control() {
+    use coverage::{Error as E, Proof, Registry, Scene, freeze_all};
+    with_inputs(|input| {
+        let [observed, offer, _, _] = PINS[0];
+        let prefix = Prefix {
+            plan: input.plan,
+            programs: input.programs,
+            first: input.first,
+            entry: Entry::Measured {
+                reply: "Note. D.",
+                observed,
+                signal: D,
+                survivors: &ACTIVE,
+            },
+        };
+        let second = Forecast {
+            session: SESSION,
+            pin: offer,
+            probe: "b",
+            cost: 2,
+            predictions: input.active,
+        };
+        let pins = slots(input.goals, offer);
+        let registered = Registry {
+            closed: true,
+            slots: &pins,
+        };
+        let approved = approval(&pins);
+        assert_eq!(registered.pin(), Ok(approved));
+        let first = input.goals[0];
+        let scene = Scene {
+            pair: first.pair,
+            sources: first.prior.sources,
+            item: input.item,
+            extension: first.extension,
+            seeds: input.proofs[0].seeds,
+        };
+        let proofs = input.proofs.map(|e| Proof {
+            joint: e.joint,
+            ledger: e.ledger,
+        });
+        let all = freeze_all(prefix, second, approved, registered, scene, &proofs).unwrap();
+        assert_eq!(all.remaining(), 2);
+        let rows = all.into_rows();
+        assert_eq!(rows.len(), 3);
+        let expected = [
+            copy(0, 5, 21, 29, 23, "c"),
+            copy(2, 4, 17, 19, 0, "b"),
+            copy(3, 4, 17, 19, 15, "b"),
+        ];
+        for (i, row) in IntoIterator::into_iter(rows).enumerate() {
+            assert_eq!(row.slot().original, ACTIVE[i]);
+            assert_eq!(row.slot().rpin, pins[i].rpin);
+            assert_eq!(row.long_copy(), expected[i]);
+            // One identical external B response is compared locally against
+            // all three controls. The C prediction must not receive a target.
+            let result = checked_record(
+                row.into_control(),
+                pins[i].rpin,
+                Context {
+                    pin: offer,
+                    ..input.context
+                },
+                Some(" B."),
+                4,
+                End::Closed,
+                Change::Nothing,
+            );
+            if i == 0 {
+                assert_eq!(result, Err(control::Error::ControlMismatch));
+            } else {
+                assert_eq!(result, Ok(input.targets[i]));
+            }
+        }
+
+        let rejected = |pin, registry, items: &[Proof<'_>]| {
+            freeze_all(prefix, second, pin, registry, scene, items).err()
+        };
+        assert_eq!(
+            rejected(
+                approved,
+                Registry {
+                    closed: false,
+                    ..registered
+                },
+                &proofs
+            ),
+            Some(E::Open)
+        );
+        assert_eq!(rejected(approved, registered, &proofs[..2]), Some(E::Count));
+        // Even with a fresh approval for a shortened register, the original
+        // publication still requires the last B. Local indices are not IDs.
+        let short = Registry {
+            closed: true,
+            slots: &pins[..2],
+        };
+        assert_eq!(
+            rejected(approval(short.slots), short, &proofs[..2]),
+            Some(E::Roster)
+        );
+        let mut renumbered = pins;
+        renumbered[1].original = 1;
+        let wrong = Registry {
+            closed: true,
+            slots: &renumbered,
+        };
+        assert_eq!(
+            rejected(approval(&renumbered), wrong, &proofs),
+            Some(E::Roster)
+        );
+        let mut duplicate = pins;
+        duplicate[2] = pins[1];
+        assert_eq!(
+            rejected(
+                approval(&duplicate),
+                Registry {
+                    closed: true,
+                    slots: &duplicate
+                },
+                &proofs
+            ),
+            Some(E::Order(2))
+        );
+
+        let mut exchanged = pins;
+        exchanged[1].rpin = pins[2].rpin;
+        exchanged[2].rpin = pins[1].rpin;
+        let swapped = Registry {
+            closed: true,
+            slots: &exchanged,
+        };
+        assert_eq!(rejected(approved, swapped, &proofs), Some(E::Approval));
+        assert_eq!(
+            rejected(approval(&exchanged), swapped, &proofs),
+            Some(E::Row {
+                local: 1,
+                cause: Failure::Control(control::Error::Approval)
+            })
+        );
+
+        // Different first raw reply with identical signal, valid new offer,
+        // stale full registry. It must not authorize the old controls.
+        let changed = Prefix {
+            entry: Entry::Measured {
+                reply: "Note. d.",
+                observed: PINS[1][0],
+                signal: D,
+                survivors: &ACTIVE,
+            },
+            ..prefix
+        };
+        let new = Forecast {
+            pin: PINS[1][1],
+            ..second
+        };
+        assert_eq!(
+            freeze_all(changed, new, approved, registered, scene, &proofs).err(),
+            Some(E::Row {
+                local: 0,
+                cause: Failure::Control(control::Error::Approval)
+            })
+        );
+        let fresh = slots(input.goals, new.pin);
+        assert!(
+            freeze_all(
+                changed,
+                new,
+                approval(&fresh),
+                Registry {
+                    closed: true,
+                    slots: &fresh
+                },
+                scene,
+                &proofs
+            )
+            .is_ok()
+        );
+
+        let mut replaced = proofs;
+        replaced[2] = proofs[1];
+        assert_eq!(
+            rejected(approved, registered, &replaced),
+            Some(E::Row {
+                local: 2,
+                cause: Failure::Control(control::Error::Cross(cross::Error::Approval))
+            })
+        );
+        // Keep the published rule ID and all pins. Move only its final
+        // address to the other B. No partial controls may escape on failure.
+        let mut altered = Box::<[_]>::from(proofs[2].ledger.records);
+        altered[13] = copy(3, 4, 17, 19, 0, "b");
+        let mut wrong_site = proofs;
+        wrong_site[2].ledger.records = &altered;
+        assert_eq!(
+            rejected(approved, registered, &wrong_site),
+            Some(E::Row {
+                local: 2,
+                cause: Failure::Control(control::Error::Cross(cross::Error::Ledger(
+                    r::Failure::Mismatch(13)
+                )))
+            })
+        );
+    });
 }
