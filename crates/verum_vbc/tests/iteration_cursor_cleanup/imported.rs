@@ -145,13 +145,34 @@ fn imported_cursor_retires_only_the_transferred_shell_and_preserves_edges() {
 
 #[test]
 fn wire_only_archive_recovers_ownership_at_final_link() {
+    check_wire_archive(false);
+}
+
+#[test]
+fn wire_only_archive_borrows_the_alias_before_the_next_step() {
+    check_wire_archive(true);
+}
+
+fn check_wire_archive(observe: bool) {
     use crate::bytecode::{decode_relocatable, encode_instructions_with_fixup};
     use verum_common::Map;
     let (_, mut archive, index) = consumer();
     // The archive owns a single bytecode view. No private allocator or
     // CursorSites object survives crossing this boundary.
     let caller = &mut archive.functions[index];
-    let code = caller.instructions.take().unwrap();
+    let mut code = caller.instructions.take().unwrap();
+    // Borrow the projected slot in both views. The only mutation replaces
+    // the projection with the owner. A general observer would disqualify
+    // even the valid view, since it can read the entire register window.
+    let alias_pc = if observe {
+        code[13] = I::RefLocal {
+            dst: Reg(6),
+            src: Reg(7),
+        };
+        12
+    } else {
+        13
+    };
     let start = archive.bytecode.len();
     caller.bytecode_offset = start as u32;
     caller.bytecode_length = encode_instructions_with_fixup(&code, &mut archive.bytecode) as u32;
@@ -175,10 +196,11 @@ fn wire_only_archive_recovers_ownership_at_final_link() {
     let end = start + f.bytecode_length as usize;
     let linked = decode_relocatable(&module.bytecode[start..end]).unwrap();
     assert_eq!(linked.as_slice(), f.instructions.as_deref().unwrap());
-    assert!(matches!(linked[4], I::LoadUnit { dst: Reg(4) }));
+    assert!(matches!(linked[4], I::LoadUnit { dst: Reg(4) }), "{linked:?}");
     assert!(matches!(linked[5], I::Call { dst: Reg(3), args, .. } if args.start == Reg(3)));
     assert!(matches!(linked[15], I::DropTyped { src: Reg(5), .. }));
     assert_eq!(linked[15], linked[18]);
+    assert_eq!(&linked[12..15], &code[12..15]);
     assert_eq!(
         module.bytecode,
         client.finalize_module_from_state().unwrap().bytecode
@@ -188,7 +210,7 @@ fn wire_only_archive_recovers_ownership_at_final_link() {
     // Same declaration and ID map, but the actual bytes publish an alias.
     // A stale, admissible decoded view must never authorize the rewrite.
     let mut aliased = code.clone();
-    aliased[13] = I::Mov {
+    aliased[alias_pc] = I::Mov {
         dst: Reg(7),
         src: Reg(5),
     };
@@ -205,10 +227,46 @@ fn wire_only_archive_recovers_ownership_at_final_link() {
     let start = f.bytecode_offset as usize;
     let end = start + f.bytecode_length as usize;
     let rejected = decode_relocatable(&image.bytecode[start..end]).unwrap();
-    assert_eq!(rejected[13], aliased[13]);
-    assert_eq!(rejected[4], aliased[4]);
-    assert!(matches!(rejected[5], I::Call { args, .. } if args.start == Reg(4)));
-    assert_eq!(rejected[15], aliased[15]);
+    // The rejected handoff still goes through ordinary move coalescing.
+    // The factory writes directly to R4, eliminating the staging Mov at 4.
+    // Conversion must consume R4, never the private R3 used on acceptance.
+    assert_eq!(f.instructions.as_deref(), Some(rejected.as_slice()));
+    assert_eq!(rejected.len() + 1, aliased.len());
+    let I::Call {
+        func_id: factory,
+        args,
+        ..
+    } = linked[3]
+    else {
+        panic!("factory")
+    };
+    let I::Call {
+        func_id: convert, ..
+    } = linked[5]
+    else {
+        panic!("conversion")
+    };
+    assert_eq!(
+        rejected[3],
+        I::Call {
+            dst: Reg(4),
+            func_id: factory,
+            args
+        }
+    );
+    assert_eq!(
+        rejected[4],
+        I::Call {
+            dst: Reg(3),
+            func_id: convert,
+            args: RegRange {
+                start: Reg(4),
+                count: 1
+            },
+        }
+    );
+    assert_eq!(rejected[5], aliased[6]);
+    assert_eq!(&rejected[11..15], &aliased[12..16]);
 }
 
 #[test]
