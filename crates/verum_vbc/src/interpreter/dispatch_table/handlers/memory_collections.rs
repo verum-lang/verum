@@ -2679,9 +2679,22 @@ fn managed_object_header(v: Value, state: &InterpreterState) -> Option<&heap::Ob
     Some(unsafe { &*ptr })
 }
 
-fn key_is_heap_text(v: Value, state: &InterpreterState) -> bool {
-    managed_object_header(v, state).is_some()
-        && super::string_helpers::is_heap_string(&v)
+/// Keep each value paired with its exact live header for one structural
+/// key visit. No lookup survives a mutation or crosses a recursion edge.
+#[derive(Clone, Copy)]
+struct ManagedKey<'a> {
+    value: Value,
+    header: &'a heap::ObjectHeader,
+}
+
+#[inline]
+fn managed_key(value: Value, state: &InterpreterState) -> Maybe<ManagedKey<'_>> {
+    let header = managed_object_header(value, state)?;
+    Some(ManagedKey { value, header })
+}
+
+fn key_is_heap_text(key: Maybe<ManagedKey<'_>>) -> bool {
+    key.is_some_and(|key| super::string_helpers::is_heap_string(&key.value))
 }
 
 /// Detect whether a value is a heap-allocated variant object.
@@ -2696,9 +2709,9 @@ fn key_is_heap_text(v: Value, state: &InterpreterState) -> bool {
 /// semantically-equal variants like `Some(1)` allocated separately)
 /// to tag+payload-recursive hashing/equality.
 #[inline]
-fn variant_layout(v: &Value, state: &InterpreterState) -> Option<(*const u8, u32, u32)> {
-    let header = managed_object_header(*v, state)?;
-    let ptr = v.as_ptr::<u8>();
+fn variant_layout(key: Maybe<ManagedKey<'_>>) -> Option<(*const u8, u32, u32)> {
+    let ManagedKey { value, header } = key?;
+    let ptr = value.as_ptr::<u8>();
     let type_id = header.type_id.0;
     let is_well_known = type_id == crate::types::TypeId::MAYBE.0
         || type_id == crate::types::TypeId::RESULT.0
@@ -2725,8 +2738,11 @@ fn variant_layout(v: &Value, state: &InterpreterState) -> Option<(*const u8, u32
 /// A plain record is established by a tracked allocation and its declared
 /// TypeKind, never by the numeric shape of an address or a type-id range.
 /// General equality shares the semantic field-count authority with this path.
-fn record_layout(v: Value, state: &InterpreterState) -> Option<(*const u8, u32, usize, u32)> {
-    let header = managed_object_header(v, state)?;
+fn record_layout(
+    key: Maybe<ManagedKey<'_>>,
+    state: &InterpreterState,
+) -> Option<(*const u8, u32, usize, u32)> {
+    let ManagedKey { value, header } = key?;
     // These canonical runtime bands carry native representations. A stdlib
     // declaration may describe the same type without describing that storage
     // (for example Shared's native [refcount, value] carrier). The same band
@@ -2734,7 +2750,7 @@ fn record_layout(v: Value, state: &InterpreterState) -> Option<(*const u8, u32, 
     if header.type_id.is_semantic_type() || header.type_id.is_meta_type() {
         return None;
     }
-    let ptr = v.as_ptr::<u8>();
+    let ptr = value.as_ptr::<u8>();
     let fields = super::string_helpers::record_field_count(state, header)?;
     Some((ptr, header.type_id.0, fields, header.size))
 }
@@ -2790,7 +2806,8 @@ fn value_hash_depth(v: Value, state: &InterpreterState, depth: usize) -> usize {
     // payload), so the value-hash MUST be structural too —
     // otherwise the (hash, eq) pair violates the equivalence
     // contract that Map/Set's bucket walk depends on.
-    if let Some((ptr, tag, field_count)) = variant_layout(&v, state) {
+    let key = managed_key(v, state);
+    if let Some((ptr, tag, field_count)) = variant_layout(key) {
         let mut hash = FNV_OFFSET;
         // Mix in a variant discriminator so variants don't collide
         // with integers / strings.
@@ -2821,7 +2838,7 @@ fn value_hash_depth(v: Value, state: &InterpreterState, depth: usize) -> usize {
         return hash as usize;
     }
 
-    if key_is_heap_text(v, state) {
+    if key_is_heap_text(key) {
         let (ptr, len) = text_value_bytes_and_len(&v);
         let len = if ptr.is_null() { 0 } else { len };
         // SAFETY: the tracked Text or byte view supplies len initialized
@@ -2845,7 +2862,7 @@ fn value_hash_depth(v: Value, state: &InterpreterState, depth: usize) -> usize {
         return hash as usize;
     }
 
-    if let Some((ptr, type_id, field_count, _)) = record_layout(v, state) {
+    if let Some((ptr, type_id, field_count, _)) = record_layout(key, state) {
         let mut hash = FNV_OFFSET;
         for byte in [0xCD].into_iter().chain(type_id.to_le_bytes())
             .chain((field_count as u64).to_le_bytes())
@@ -2913,8 +2930,10 @@ fn value_eq_depth(a: Value, b: Value, state: &InterpreterState, depth: usize) ->
         // is discarded, so distinct payloads always have distinct bytes.
         return false;
     }
-    let a_is_text = a_inline || key_is_heap_text(a, state);
-    let b_is_text = b_inline || key_is_heap_text(b, state);
+    let a_key = managed_key(a, state);
+    let b_key = managed_key(b, state);
+    let a_is_text = a_inline || key_is_heap_text(a_key);
+    let b_is_text = b_inline || key_is_heap_text(b_key);
     if a_is_text && b_is_text {
         return text_content_eq(&a, &b);
     }
@@ -2925,8 +2944,8 @@ fn value_eq_depth(a: Value, b: Value, state: &InterpreterState, depth: usize) ->
     // fast-path).  Two heap variants compare equal iff their type
     // ids, tags, field counts AND each payload Value all compare
     // equal recursively.
-    let a_v = variant_layout(&a, state);
-    let b_v = variant_layout(&b, state);
+    let a_v = variant_layout(a_key);
+    let b_v = variant_layout(b_key);
     if let (Some((a_ptr, a_tag, a_fc)), Some((b_ptr, b_tag, b_fc))) = (a_v, b_v) {
         // Require type-id parity so e.g. Maybe.None (tag=0) doesn't
         // accidentally compare equal to Result.Ok (tag=0) — both
@@ -2950,7 +2969,7 @@ fn value_eq_depth(a: Value, b: Value, state: &InterpreterState, depth: usize) ->
     }
 
     if let (Some((a_ptr, a_type, a_fields, a_size)), Some((b_ptr, b_type, b_fields, b_size))) =
-        (record_layout(a, state), record_layout(b, state))
+        (record_layout(a_key, state), record_layout(b_key, state))
     {
         if a_type != b_type || a_fields != b_fields || a_size != b_size {
             return false;
