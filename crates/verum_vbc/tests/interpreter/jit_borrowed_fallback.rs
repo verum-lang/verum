@@ -1819,13 +1819,8 @@ fn encode_extra_reader<const N: usize>(
     )
 }
 
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn later_float_pair_propagates_a_wider_third_reader_to_the_first_entry() {
-    use crate::{TypeRef, instruction::CompareOp, jit::borrowed_run::execute, module::Constant};
-    if !host_supports_native_jit() {
-        return;
-    }
+fn warm_late_float_chain() -> (Interpreter, [u32; 22]) {
+    use crate::{TypeRef, instruction::CompareOp, module::Constant};
     // A and B each need three registers. C needs 48, with the same view.
     // Install A -> B first by taking B's early return while warming the pair.
     let mut ops = three_reader_ops(EXTRA_READER, EXTRA_READER);
@@ -1866,6 +1861,7 @@ fn later_float_pair_propagates_a_wider_third_reader_to_the_first_entry() {
         assert_eq!(out.as_f64(), x as f64);
         if x == 3 {
             let cache = vm.state.baseline_jit().unwrap();
+            #[cfg(target_arch = "aarch64")]
             assert!(
                 cache
                     .borrowed_group(ROOT, pcs[1])
@@ -1873,9 +1869,28 @@ fn later_float_pair_propagates_a_wider_third_reader_to_the_first_entry() {
                     .paired_attempts()
                     > 0
             );
+            assert!(cache.borrowed_group(ROOT, pcs[9]).is_some());
             assert!(cache.borrowed_group(ROOT, pcs[17]).is_none());
         }
     }
+    assert!(
+        vm.state
+            .baseline_jit()
+            .unwrap()
+            .borrowed_group(ROOT, pcs[17])
+            .is_some()
+    );
+    (vm, pcs)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn later_float_pair_propagates_a_wider_third_reader_to_the_first_entry() {
+    use crate::jit::borrowed_run::execute;
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (mut vm, pcs) = warm_late_float_chain();
     let input = row(&mut vm, ROW, 11);
     let s = &mut vm.state;
     let width = s.module.get_function(ROOT).unwrap().register_count;
@@ -1894,6 +1909,97 @@ fn later_float_pair_propagates_a_wider_third_reader_to_the_first_entry() {
     assert_eq!(s.global_instruction_count, count + 17);
     assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 3);
     assert_eq!(s.get_reg(Reg(8)).as_f64(), 11.);
+}
+
+#[test]
+fn late_reader_conflict_preserves_both_returns_and_stops_before_the_third_ref() {
+    use crate::jit::borrowed_run::execute;
+    use std::sync::atomic::Ordering;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (mut vm, pcs) = warm_late_float_chain();
+    let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+    let base = vm
+        .state
+        .call_stack
+        .push_frame(ROOT, width, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(width);
+    vm.state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+
+    // R8 belongs only to C. R11 is disjoint from the entire chain.
+    // Change the receiver on each entry so old returns cannot satisfy the check.
+    for (x, slot) in [(11, 11), (12, 8), (13, 11)] {
+        let input = row(&mut vm, ROW, x);
+        let s = &mut vm.state;
+        s.set_reg(Reg(0), input);
+        for reg in (4..=11).map(Reg).chain([super::tests::TEMP, ARG]) {
+            s.set_reg(reg, Value::unit());
+        }
+        s.set_pc(pcs[1]);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let cache = s.baseline_jit().unwrap();
+        let returned = cache.live_frame_exits().returned;
+        let transfers = |cache: &crate::jit::JitCache| {
+            cache
+                .borrowed_group(ROOT, pcs[9])
+                .unwrap()
+                .transfer_attempts
+                .load(Ordering::Relaxed)
+        };
+        let before = transfers(cache);
+        #[cfg(target_arch = "aarch64")]
+        let pairs = cache.borrowed_group(ROOT, pcs[1]).unwrap().paired_attempts();
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(slot), |s| {
+                assert!(execute(s, ROOT, pcs[1]).unwrap());
+            })
+        });
+        // Dispatch already charged Ref A. A, its edge, B and its edge cost
+        // 3 + 3 + 4 + 3. No charge or transfer to C on a sealed conflict.
+        let third = u64::from(slot != 8);
+        assert_eq!(s.pc(), pcs[if slot == 8 { 17 } else { 21 }]);
+        assert_eq!(s.global_instruction_count - count, 13 + 4 * third);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 2 + third);
+        let cache = s.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits().returned - returned, 2 + third);
+        assert_eq!(transfers(cache) - before, third);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            cache.borrowed_group(ROOT, pcs[1]).unwrap().paired_attempts(),
+            pairs + 1
+        );
+        assert_eq!(s.get_reg(Reg(0)).bits(), input.bits());
+        let loan = s.get_reg(ARG);
+        assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+        assert_eq!(loan.cbgr_regref_abs(), base);
+        assert_eq!(
+            loan.cbgr_regref_generation(),
+            s.registers.get_generation(base)
+        );
+        for reg in [Reg(4), Reg(5), super::tests::TEMP] {
+            assert_eq!(s.get_reg(reg).as_f64(), x as f64);
+        }
+        for (constant, test, expected) in [(6, 7, 0.), (9, 10, 4.)] {
+            assert_eq!(
+                s.get_reg(Reg(constant)).bits(),
+                Value::from_f64(expected).bits()
+            );
+            assert_eq!(s.get_reg(Reg(test)).bits(), Value::from_bool(true).bits());
+        }
+        if slot != 8 {
+            assert_eq!(s.get_reg(Reg(8)).as_f64(), x as f64);
+        }
+    }
+    vm.state.call_stack.pop_frame().unwrap();
+    vm.state.registers.pop_frame(base);
 }
 
 #[test]
