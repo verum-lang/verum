@@ -597,7 +597,7 @@ impl Grant {
         Some(buf)
     }
 
-    fn header(&self, state: &InterpreterState, v: Value, count: usize) -> Maybe<()> {
+    fn checked_buffer(&self, state: &InterpreterState, v: Value, count: usize) -> Maybe<Object> {
         if !v.is_regular_ptr() || v.as_ptr::<u8>().addr() != self.owner.address {
             return None;
         }
@@ -616,8 +616,7 @@ impl Grant {
         {
             return None;
         }
-        self.intact(state)?;
-        Some(())
+        self.intact(state)
     }
 }
 
@@ -725,7 +724,7 @@ impl Locals {
             publication,
             split_drop: None,
         };
-        grant.header(state, result, count)?;
+        grant.checked_buffer(state, result, count)?;
         if slots.requires_entry {
             state.transient.local_lists.detach.reserve(grant)?;
         } else {
@@ -991,7 +990,7 @@ impl Locals {
                     })
                     && slot_generation(state, entry.base, entry.output) == Some(entry.generation)
                     && entry
-                        .header(state, state.get_reg(entry.output), entry.count)
+                        .checked_buffer(state, state.get_reg(entry.output), entry.count)
                         .is_some()
                 {
                     // Like a disjoint direct call, typed glue gets exactly one
@@ -1038,7 +1037,7 @@ impl Locals {
             && g.slots.contains(src)
             && state.get_reg(g.output).to_bits() == value.to_bits()
             && slot_generation(state, g.base, g.output) == Some(g.generation)
-            && g.header(state, value, g.count).is_some()
+            && g.checked_buffer(state, value, g.count).is_some()
             && let Ok(Some(element)) = plan.list_element(&state.module)
             && g.split_drop.is_none_or(|(binding, resume, generation)| {
                 src == binding
@@ -1152,7 +1151,7 @@ impl Locals {
             && state.call_stack.depth() > g.depth
             && g.capacity == capacity
             && data.addr() == g.buffer.address + OBJECT_HEADER_SIZE
-            && g.header(state, owner, 0).is_some()
+            && g.checked_buffer(state, owner, 0).is_some()
         {
             g.phase = Phase::Detached;
             state.transient.local_lists.detach.grant = Some(g);
@@ -1308,17 +1307,11 @@ impl Locals {
                     return None;
                 }
             }
-            g.header(state, value, list_len)?;
-            let buf = g.intact(state)?;
-            let owner_hdr = state.heap.get_live_header(owner_addr)?;
-            // SAFETY: exact live membership checked above under the same heap borrow.
-            let owner = unsafe { owner_hdr.as_ref() };
-            if buf.type_id() != crate::types::TypeId::UNIT
-                || !buf.header().has_unit_slots()
-                || !buf.header().is_plain_storage()
-                || buf.refcount() != 1
-                || owner.refcount != 1
-                || !owner.is_plain_storage()
+            // Both allocations were checked by Allocation::live during
+            // this immutable inspection, including plain layout and sole
+            // ownership. The backing still needs the UNIT slot receipt.
+            let buf = g.checked_buffer(state, value, list_len)?;
+            if !buf.header().has_unit_slots()
                 || state.source_heap_slots.contains_key(&buf.as_ptr().addr())
             {
                 return None;
@@ -1476,7 +1469,7 @@ impl Locals {
         let mut g = last.transfer(state, value)?;
         g.split_drop = Some((binding, resume, slot_generation(state, 0, binding)?));
         g.exports = Some(state.heap.projection_export_stamp()?);
-        g.header(state, value, g.count)?;
+        g.checked_buffer(state, value, g.count)?;
         state.transient.local_lists.detach.reserve(g)
     }
 
@@ -1486,7 +1479,7 @@ impl Locals {
         last: LastBuffer,
     ) -> Maybe<()> {
         let g = last.transfer(state, owner)?;
-        g.header(state, owner, g.count)?;
+        g.checked_buffer(state, owner, g.count)?;
         state.transient.local_lists.detach.reserve(g)
     }
 }

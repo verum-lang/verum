@@ -1260,8 +1260,19 @@ fn short_prefix() -> List<I> {
 
 #[test]
 fn a_cleanup_for_an_unrelated_vacant_binding_does_not_consume_its_former_array() {
+    assert_partial_transfer(true);
+}
+
+#[test]
+fn partial_transfer_preserves_the_unrelated_live_bindings_cleanup() {
+    assert_partial_transfer(false);
+}
+
+fn assert_partial_transfer(vacant: bool) {
     let mut ops = short_prefix();
-    ops.push(I::LoadUnit { dst: Reg(7) });
+    if vacant {
+        ops.push(I::LoadUnit { dst: Reg(7) });
+    }
     ops.extend(packet_ops(ReturnArray::LastUse));
     let before_ret = ops.len() - 1;
     ops.insert(
@@ -1279,17 +1290,23 @@ fn a_cleanup_for_an_unrelated_vacant_binding_does_not_consume_its_former_array()
         let result = vm.execute_function(ID).unwrap();
         check_packet(&vm, result);
         let after = vm.state.heap.stats();
-        // The first array's old buffer was replaced, but the vacant
-        // binding did not establish ownership of its current buffer.
+        // The first array is absent from the record's field list. Only
+        // its own drop through a live binding can release the final pair.
         assert_eq!(
             after.total_frees - before.total_frees,
-            if index == 0 { 0 } else { 5 }
+            if index == 0 {
+                0
+            } else if vacant {
+                5
+            } else {
+                7
+            }
         );
         assert_eq!(
             after.elided_allocs - before.elided_allocs,
             if index == 0 { 0 } else { 3 }
         );
-        assert_eq!(vm.state.global_instruction_count, 420);
+        assert_eq!(vm.state.global_instruction_count, 419 + u64::from(vacant));
     }
 }
 
@@ -1424,6 +1441,81 @@ fn transfer_preserves_field_order_across_reversed_sources_and_cleanups() {
                 );
                 assert_eq!(vm.state.global_instruction_count - start, 421);
             }
+        }
+    }
+}
+
+#[test]
+fn reversed_record_transfer_reserves_the_whole_protected_return() {
+    let (mut ops, short, long) = two_field_ops(false);
+    let end = ops.len();
+    ops.swap(end - 8, end - 6);
+    ops.swap(end - 3, end - 2);
+    // The normal edge closes the handler, then jumps over the rethrow.
+    ops.insert(end - 9, I::TryBegin { handler_offset: 11 });
+    let ret = ops.pop().unwrap();
+    ops.extend([I::TryEnd, I::Jmp { offset: 2 }, I::RethrowException, ret]);
+    let fields = [("long", long), ("short", short)];
+    let check = |vm: &Interpreter, packet| {
+        let long = backing_of(vm, packet_field(vm, packet, 0), 49);
+        let short = backing_of(vm, packet_field(vm, packet, 1), 17);
+        assert_ne!(short, long);
+        assert_contents(vm, long, 64, 49);
+        assert_contents(vm, short, 32, 17);
+        [long, short]
+    };
+    for (index, mut vm) in record_machines(&ops, &fields, 8).into_iter().enumerate() {
+        // Warm the plan and retain the record returned by the first call.
+        let before = vm.state.heap.stats().elided_allocs;
+        let previous = vm.execute_function(ID).unwrap();
+        let retained = check(&vm, previous);
+        let transferred = if index == 0 { 0 } else { 5 };
+        assert_eq!(vm.state.heap.stats().elided_allocs - before, transferred);
+
+        // The two fills and Movs cost 412 steps. TryBegin, New, two
+        // copies/stores, Mov and two drops leave TryEnd/Jmp/Ret at 422..424.
+        for fuel in 420..=423 {
+            let start = vm.state.global_instruction_count;
+            let before = vm.state.heap.stats().elided_allocs;
+            vm.state.config.max_instructions = start + fuel;
+            assert!(matches!(
+                vm.execute_function(ID),
+                Err(InterpreterError::InstructionLimitExceeded { count, .. })
+                    if count == start + fuel + 1
+            ));
+            assert_eq!(vm.state.exception_handlers.is_empty(), fuel >= 422);
+            assert!(vm.state.get_reg(Reg(5)).is_unit());
+            assert_eq!(vm.state.get_reg(Reg(7)).is_unit(), fuel >= 421);
+            let roots = [
+                observe_backing(&vm, 49),
+                backing_of(&vm, vm.state.get_reg(Reg(6)), 17),
+            ];
+            let fields = check(&vm, vm.state.get_reg(Reg(4)));
+            for ptr in fields {
+                assert!(!roots.contains(&ptr) && !retained.contains(&ptr));
+            }
+            assert_eq!(vm.state.heap.stats().elided_allocs - before, u64::from(index != 0));
+
+            vm.state.global_instruction_count = start + fuel;
+            vm.state.config.max_instructions = 0;
+            let resumed = dispatch_loop_table(&mut vm.state).unwrap();
+            assert_eq!(vm.state.global_instruction_count, start + 424);
+            assert_eq!(check(&vm, resumed), fields);
+            assert!(vm.state.exception_handlers.is_empty());
+
+            // A fresh, exactly funded transfer cannot use either exposed
+            // root or the evidence from the interrupted activation.
+            let before = vm.state.heap.stats().elided_allocs;
+            vm.state.config.max_instructions = start + 848;
+            let current = vm.execute_function(ID).unwrap();
+            assert_eq!(vm.state.global_instruction_count, start + 848);
+            assert_eq!(vm.state.heap.stats().elided_allocs - before, transferred);
+            for ptr in check(&vm, current) {
+                assert!(!roots.contains(&ptr) && !fields.contains(&ptr) && !retained.contains(&ptr));
+            }
+            assert_eq!(check(&vm, previous), retained);
+            assert_contents(&vm, roots[0], 64, 49);
+            assert_contents(&vm, roots[1], 32, 17);
         }
     }
 }

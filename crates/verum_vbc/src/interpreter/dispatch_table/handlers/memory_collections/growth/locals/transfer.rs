@@ -279,6 +279,11 @@ impl Locals {
         if state.config.max_instructions != 0 && end > state.config.max_instructions {
             return None;
         }
+        // Eligibility was checked before the plan lookup. The only possible
+        // change since then was inserting a wire plan into this site's cache.
+        let frame = super::LocalFrame::inspect(state)?;
+        let parent = state.get_reg(dst);
+        let epoch = state.heap.current_epoch();
         let locals = &state.transient.local_lists;
         let mut pairs = [const { None }; MAX_FIELDS];
         let mut total = 0;
@@ -294,8 +299,8 @@ impl Locals {
                 rest.iter().find(|l| l.binding == field.source)?
             };
             let producer = &local.producer;
-            if producer.owner.epoch != state.heap.current_epoch()
-                || producer.backing.epoch != state.heap.current_epoch()
+            if producer.owner.epoch != epoch
+                || producer.backing.epoch != epoch
                 || local.dropped
                 || local.len != usize::from(field.length)
                 || producer.list == plan.output
@@ -307,7 +312,7 @@ impl Locals {
             {
                 return None;
             }
-            let (owner, backing) = local.storage(state, state.get_reg(dst), ArrayAccess::Direct)?;
+            let (owner, backing) = local.storage(&frame, parent, ArrayAccess::Direct)?;
             let pair = ScannedField {
                 owner,
                 backing,
@@ -321,10 +326,9 @@ impl Locals {
             *slot = Some((pair, producer.list));
         }
 
-        // An exhausted slice proves a bijection in field order. A drop
-        // then has at most one active recipient. Keep the general hook
-        // whenever a loan or returned ticket can observe the same slot.
-        let exclusive = candidates.is_empty() && !locals.has_active_cleanup_for(depth);
+        // The plan requires distinct sources, each matched to a local with
+        // that binding. Equal cardinality proves a bijection in any order.
+        let exclusive = count == locals.active.len() && !locals.has_active_cleanup_for(depth);
 
         // All source/backing identities come from distinct private NewList
         // grants. Reissue them in copy order, matching the ordinary backing
@@ -361,21 +365,22 @@ impl Locals {
             next += 2;
         }
         state.set_reg(plan.output, state.get_reg(dst));
-        let mut next_binding = 0;
+        if exclusive {
+            // Every grant now describes a retired generation. Consume them
+            // here instead of marking them for a futile release at Ret.
+            // The record ticket below owns the new identities separately.
+            let locals = &mut state.transient.local_lists;
+            locals.active.clear();
+            locals.depth = 0;
+        }
         for &(reg, length) in &plan.drops[..plan.count] {
-            let value = state.get_reg(reg);
-            if let Some(len) = length
-                && value.is_regular_ptr()
-            {
-                let locals = &mut state.transient.local_lists;
-                if exclusive
-                    && let Some(local) = locals.active.get_mut(next_binding)
-                    && local.binding == reg
-                {
-                    local.mark_drop(reg, value, u64::from(len));
-                    next_binding += 1;
-                } else {
-                    locals.dropped(depth, reg, value, u64::from(len));
+            if !exclusive && let Some(len) = length {
+                let value = state.get_reg(reg);
+                if value.is_regular_ptr() {
+                    state
+                        .transient
+                        .local_lists
+                        .dropped(depth, reg, value, u64::from(len));
                 }
             }
             cbgr::retire_typed_slot(state, reg);

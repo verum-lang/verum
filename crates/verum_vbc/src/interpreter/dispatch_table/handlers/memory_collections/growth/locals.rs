@@ -63,25 +63,33 @@ struct Borrowed {
     after_cleanup: Maybe<u32>,
 }
 
-fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
-    let (Some(frame), Some(function)) = (
-        state.call_stack.current(),
-        state.module.get_function(p.function),
-    ) else {
-        return false;
-    };
-    frame.function == p.function
-        && frame.reg_base == p.base
-        && frame.parameter_convention_checked
-        && frame.operand_end == u32::MAX
-        && frame.reg_count == function.register_count
-        && p.list.0 < frame.reg_count
-        && binding.0 < frame.reg_count
-        && frame
-            .reg_base
-            .checked_add(u32::from(frame.reg_count))
-            .map(|n| n as usize)
-            == Some(state.registers.top())
+// One immutable inspection of a frame. It cannot span a dispatch, a
+// register write or a heap mutation. Constructor tracking needs only the
+// shape, while transfer and release also require execution eligibility.
+struct LocalFrame<'a> {
+    state: &'a InterpreterState,
+    frame: &'a crate::interpreter::CallFrame,
+}
+
+impl<'a> LocalFrame<'a> {
+    #[inline]
+    fn inspect(state: &'a InterpreterState) -> Maybe<Self> {
+        let frame = state.call_stack.current()?;
+        (frame.parameter_convention_checked
+            && frame.operand_end == u32::MAX
+            && frame.reg_count == state.module.get_function(frame.function)?.register_count
+            && frame.reg_base.checked_add(u32::from(frame.reg_count))? as usize
+                == state.registers.top())
+        .then_some(Self { state, frame })
+    }
+
+    #[inline]
+    fn covers(&self, p: &Growth, binding: Reg) -> bool {
+        self.frame.function == p.function
+            && self.frame.reg_base == p.base
+            && p.list.0 < self.frame.reg_count
+            && binding.0 < self.frame.reg_count
+    }
 }
 
 #[derive(Default)]
@@ -257,7 +265,7 @@ impl Locals {
             }
             None => return,
         };
-        if !matches_frame(state, &producer, plan.binding)
+        if !LocalFrame::inspect(state).is_some_and(|f| f.covers(&producer, plan.binding))
             || !plan.permitted(state, producer.function, len)
         {
             return;
@@ -605,8 +613,9 @@ impl Local {
 
     fn release(&self, state: &mut InterpreterState, result: Value) {
         if self.dropped
-            && state.get_reg(self.binding).is_unit()
-            && let Some((owner, backing)) = self.storage(state, result, ArrayAccess::LocalDrop)
+            && eligible(state, self.producer.function)
+            && let Some(frame) = LocalFrame::inspect(state)
+            && let Some((owner, backing)) = self.storage(&frame, result, ArrayAccess::LocalDrop)
         {
             state.set_reg(self.producer.list, Value::unit());
             // SAFETY: both live identities still belong to the private
@@ -623,12 +632,15 @@ impl Local {
     #[inline]
     fn storage(
         &self,
-        state: &InterpreterState,
+        frame: &LocalFrame<'_>,
         result: Value,
         access: ArrayAccess,
     ) -> Maybe<(Object, Object)> {
         let p = &self.producer;
-        if !eligible(state, p.function) || !matches_frame(state, p, self.binding) {
+        let state = frame.state;
+        if !frame.covers(p, self.binding)
+            || matches!(access, ArrayAccess::LocalDrop) && !state.get_reg(self.binding).is_unit()
+        {
             return None;
         }
         let value = state.get_reg(p.list);

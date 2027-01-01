@@ -280,8 +280,45 @@ impl super::InterpreterState {
         let [entry] = self.transient.local_lists.detach.entries.as_slice() else {
             panic!("expected the sealed entry to survive")
         };
-        assert!(entry.header(self, value, 0).is_some());
+        assert!(entry.checked_buffer(self, value, 0).is_some());
     }
+}
+
+#[test]
+fn a_checked_buffer_is_exact_and_cannot_outlive_its_inspection() {
+    use super::{FunctionId, InterpreterState, Reg, VbcModule};
+
+    let mut state = InterpreterState::new(VbcModule::new("sealed".into()).into());
+    let output = Reg(0);
+    state.call_stack.push_frame(FunctionId(0), 1, 0, output).unwrap();
+    state.registers.push_frame(1);
+    state.with_sealed_test_list(output, |state| {
+        let value = state.get_reg(output);
+        let inspect = |s: &InterpreterState, count| {
+            s.transient.local_lists.detach.entries[0].checked_buffer(s, value, count)
+        };
+        let grant = &state.transient.local_lists.detach.entries[0];
+        let expected = grant.buffer.address;
+        let backing = inspect(state, 0).unwrap();
+        assert_eq!(backing.as_ptr().addr(), expected);
+        assert!(inspect(state, 1).is_none());
+
+        let data = backing.data_ptr().addr();
+        state.cbgr_mutable_ptrs.insert(data);
+        assert!(inspect(state, 0).is_none());
+        state.cbgr_mutable_ptrs.remove(&data);
+        for owner in [false, true] {
+            let invalidate = |s: &mut InterpreterState| {
+                let g = &mut s.transient.local_lists.detach.entries[0];
+                let stamp = if owner { &mut g.owner } else { &mut g.buffer };
+                stamp.generation ^= 1;
+            };
+            invalidate(state);
+            assert!(inspect(state, 0).is_none());
+            invalidate(state);
+            assert_eq!(inspect(state, 0).unwrap().as_ptr().addr(), expected);
+        }
+    });
 }
 
 #[test]
