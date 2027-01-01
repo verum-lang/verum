@@ -7,6 +7,9 @@
 //! WHOLE pins int_plan --whole-file. S pins --statement-all or --statement-if.
 //! A pins the --approve output. Hash each entire compact JSON line with LF.
 //! Exit 0 for targets only or proved, 1 for complete refutations, 2 for gaps.
+//! Function and record are zero-based. The record is the ordered statement
+//! position for a selector mismatch or a failed row check. Packet errors
+//! (including domain_inputs) and cross-row checks leave it null.
 //! Run under external process limits. This does not attest machine arithmetic.
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -55,6 +58,12 @@ fn at(code: &'static str, function: Maybe<usize>) -> Value {
     error
 }
 
+fn at_record(code: &'static str, function: usize, ordinal: usize) -> Value {
+    let mut error = at(code, Some(function));
+    error["address"]["record"] = json!(ordinal);
+    error
+}
+
 fn reject(error: Rejection) -> Value {
     match error {
         Rejection::Coverage(cause) => at(
@@ -83,10 +92,13 @@ fn reject(error: Rejection) -> Value {
         Rejection::BranchCount(i) => at("coverage", Some(i)),
         Rejection::Receipt(i) => at("receipt_mismatch", Some(i)),
         Rejection::Selector { function, ordinal } => {
-            let mut error = at("selector_mismatch", Some(function));
-            error["address"]["record"] = json!(ordinal);
-            error
+            at_record("selector_mismatch", function, ordinal)
         }
+        Rejection::Record {
+            function,
+            ordinal,
+            cause: Refusal(code),
+        } => at_record(code, function, ordinal),
     }
 }
 

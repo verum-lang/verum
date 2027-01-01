@@ -167,7 +167,11 @@ fn complete_address_preflight_precedes_the_first_witness() {
     case.packets[0]["records"][0]["inputs"] = json!([0]);
     assert_eq!(
         case.replay().unwrap_err(),
-        Rejection::Replay(0, Refusal("outside_premises"))
+        Rejection::Record {
+            function: 0,
+            ordinal: 0,
+            cause: Refusal("outside_premises")
+        }
     );
     let rows = case.packets[1]["records"].as_array_mut().unwrap();
     rows.swap(0, 1);
@@ -191,6 +195,69 @@ fn complete_address_preflight_precedes_the_first_witness() {
 }
 
 #[test]
+fn the_record_is_derived_from_checked_order_only() {
+    for refuted in [false, true] {
+        let mut case = Case::new(refuted);
+        // An invalid domain witness belongs to the entire function. A bad
+        // model on the last branch has the same code but a precise address.
+        case.packets[1]["domain_inputs"] = json!([-1]);
+        case.packets[1]["records"][1]["proof"] = json!({"kind":"refute","inputs":[-1]});
+        assert_eq!(
+            case.replay().unwrap_err(),
+            Rejection::Replay(1, Refusal("outside_premises"))
+        );
+        case.packets[1]["domain_inputs"] = json!([0]);
+        assert_eq!(
+            case.replay().unwrap_err(),
+            Rejection::Record {
+                function: 1,
+                ordinal: 1,
+                cause: Refusal("outside_premises")
+            }
+        );
+        // Both a proof and a claimed counterexample in the direct profile
+        // must fail at their own model before entering the next function.
+        case.packets[0]["records"][1]["inputs"] = json!([0]);
+        assert_eq!(
+            case.replay().unwrap_err(),
+            Rejection::Record {
+                function: 0,
+                ordinal: 1,
+                cause: Refusal("outside_premises")
+            }
+        );
+    }
+}
+
+#[test]
+fn choices_and_contradictions_keep_their_own_checked_addresses() {
+    let floor = FLOOR.replace("result >= 0", "result == 0 || result == x");
+    let mut case = Case::with_floor(false, &floor);
+    case.packets[1]["records"][1]["proof"] = json!({
+        "kind":"choose","inputs":[0],"alternative":1,"weights":[[0,0],[0,0]]
+    });
+    assert_eq!(case.replay().unwrap().outcome, Outcome::Proved);
+    case.packets[1]["records"][1]["proof"]["inputs"] = json!([-1]);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Record {
+            function: 1,
+            ordinal: 1,
+            cause: Refusal("outside_premises")
+        }
+    );
+    case.packets[1]["records"][0]["proof"]["weights"] = json!([0, 0]);
+    assert_eq!(
+        case.replay().unwrap_err(),
+        Rejection::Record {
+            function: 1,
+            ordinal: 0,
+            cause: Refusal("invalid_contradiction")
+        }
+    );
+}
+
+#[test]
 fn partial_mixed_or_failed_packets_never_issue_a_file_result() {
     let mut case = Case::new(true);
     let other = Case::new(false);
@@ -204,7 +271,11 @@ fn partial_mixed_or_failed_packets_never_issue_a_file_result() {
     case.packets[1]["records"][1]["proof"]["inputs"] = json!([-1]);
     assert_eq!(
         case.replay().unwrap_err(),
-        Rejection::Replay(1, Refusal("outside_premises"))
+        Rejection::Record {
+            function: 1,
+            ordinal: 1,
+            cause: Refusal("outside_premises")
+        }
     );
     let review = case.approved.prepare_entailment(&case.targets()).unwrap();
     let first = serde_json::to_vec(&case.packets[0]).unwrap();
@@ -263,7 +334,11 @@ fn positional_headers_and_addresses_never_reach_arithmetic() {
     case.packets[0]["records"][0]["proof"] = json!([[0]]);
     assert_eq!(
         case.replay().unwrap_err(),
-        Rejection::Replay(0, Refusal("invalid_combination"))
+        Rejection::Record {
+            function: 0,
+            ordinal: 0,
+            cause: Refusal("invalid_combination")
+        }
     );
     let tail = case.packets[1].clone();
     // Exact field order and valid selectors would pass a positional

@@ -9,7 +9,7 @@ use super::{
 use crate::guard_intent::plan::{
     difference::{
         ARITHMETIC,
-        affine::entailment::{self as direct, Refusal, branches},
+        affine::entailment::{self as direct, Refusal, ReplayError, branches},
     },
     file::Selection,
 };
@@ -37,7 +37,17 @@ pub enum Rejection {
     Missing(usize),
     Malformed(usize),
     BranchCount(usize),
-    Selector { function: usize, ordinal: usize },
+    Selector {
+        function: usize,
+        ordinal: usize,
+    },
+    /// The selector matched. The supplied proof or model failed on this row.
+    Record {
+        function: usize,
+        ordinal: usize,
+        cause: Refusal,
+    },
+    /// No single verified selector owns this error, e.g. the domain witness.
     Replay(usize, Refusal),
     Receipt(usize),
 }
@@ -134,7 +144,7 @@ struct Header {
     records: Box<[Object<Address>]>,
 }
 
-type Replay = fn(Selection<'_>, &[u8]) -> Result<Value, Refusal>;
+type Replay = fn(Selection<'_>, &[u8]) -> direct::Checked;
 
 struct Job<'a> {
     selection: Selection<'a>,
@@ -206,8 +216,14 @@ impl Approved {
                 return Err(Failure::DeclarationOrder.into());
             }
             let (statement, replay) = match required.profile {
-                direct::PROFILE => (direct::statement(selection), direct::replay as Replay),
-                branches::PROFILE => (branches::statement(selection), branches::replay as Replay),
+                direct::PROFILE => (
+                    direct::statement(selection),
+                    direct::replay_indexed as Replay,
+                ),
+                branches::PROFILE => (
+                    branches::statement(selection),
+                    branches::replay_indexed as Replay,
+                ),
                 _ => return Err(Failure::Projection.into()),
             };
             let statement = statement.map_err(|e| Rejection::Projection(i, e))?;
@@ -286,8 +302,14 @@ impl<'a> Review<'a> {
         let mut outcome = Outcome::Proved;
         let mut output = TOTAL;
         for (i, (job, bytes)) in self.jobs.iter().zip(streams).enumerate() {
-            let receipt =
-                (job.replay)(job.selection, bytes).map_err(|e| Rejection::Replay(i, e))?;
+            let receipt = (job.replay)(job.selection, bytes).map_err(|e| match e {
+                ReplayError::Packet(cause) => Rejection::Replay(i, cause),
+                ReplayError::Record(ordinal, cause) => Rejection::Record {
+                    function: i,
+                    ordinal,
+                    cause,
+                },
+            })?;
             if job
                 .checked_outcome(&receipt, bytes)
                 .ok_or(Rejection::Receipt(i))?

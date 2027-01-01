@@ -18,6 +18,30 @@ pub const PROFILE: &str = "verum-int-affine-entailment/1";
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Refusal(pub &'static str);
 type Result<T> = std::result::Result<T, Refusal>;
+
+/// Only the typed replay loop can attribute an error to a checked selector.
+/// Do not infer positions from the refusal code or the input packet.
+pub(crate) enum ReplayError {
+    Packet(Refusal),
+    Record(usize, Refusal),
+}
+
+impl From<Refusal> for ReplayError {
+    fn from(cause: Refusal) -> Self {
+        Self::Packet(cause)
+    }
+}
+
+impl ReplayError {
+    fn cause(self) -> Refusal {
+        match self {
+            Self::Packet(cause) | Self::Record(_, cause) => cause,
+        }
+    }
+}
+
+pub(crate) type Checked = std::result::Result<Value, ReplayError>;
+
 impl From<Failure> for Refusal {
     fn from(e: Failure) -> Self {
         match e {
@@ -393,21 +417,26 @@ fn active(
 
 /// Even after a counterexample all remaining records must check.
 pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
+    replay_indexed(selection, evidence).map_err(ReplayError::cause)
+}
+
+pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Checked {
     let review = Direct::prepare(selection)?;
     let pin = line_pin(&review.render()?)?;
     let packet: Packet = decode(evidence, |proof| proof.is_null() || proof.is_array())?;
     if packet.statement_sha256.as_ref() != pin.as_str() {
-        return Err(Refusal("statement_mismatch"));
+        return Err(Refusal("statement_mismatch").into());
     }
     if packet.records.len() != review.goals.len() {
-        return Err(Refusal("coverage"));
+        return Err(Refusal("coverage").into());
     }
     let mut refuted = false;
     let mut records = List::new();
-    for (goal, row) in review.goals.iter().zip(packet.records.iter()) {
+    for (index, (goal, row)) in review.goals.iter().zip(packet.records.iter()).enumerate() {
         if goal.id != row.id.as_ref() {
-            return Err(Refusal("selector_mismatch"));
+            return Err(Refusal("selector_mismatch").into());
         }
+        let here = |cause| ReplayError::Record(index, cause);
         let proof = match &row.proof {
             Evidence::Weights(matrix) => Some(matrix.as_ref()),
             Evidence::Counterexample(()) => None,
@@ -417,9 +446,13 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
             review.plan.context.parameters.len(),
             &row.inputs,
             proof,
-        )?;
+        )
+        .map_err(here)?;
         refuted |= outcome == "refuted";
-        let value = review.definition.evaluate(&row.inputs)?;
+        let value = review
+            .definition
+            .evaluate(&row.inputs)
+            .map_err(|e| here(e.into()))?;
         records.push(
             json!({"slot":goal.slot, "component":goal.component, "id":goal.id,
             "outcome":outcome, "inputs":row.inputs, "result_decimal":value.to_string()}),

@@ -5,8 +5,9 @@
 //! needs one complete comparison on the whole arm, or a single model
 //! refuting all of them. No disjunctive premises or expansion to DNF.
 use super::{
-    Consequent, Goal, IntOp, Linear, List, Op, Plan, Refusal, Result, Selection, active, bounded,
-    cover, decode, line_pin, lower, proves, rows, sha256, specialize, witness,
+    Checked, Consequent, Goal, IntOp, Linear, List, Op, Plan, Refusal, ReplayError, Result,
+    Selection, active, bounded, cover, decode, line_pin, lower, proves, rows, sha256, specialize,
+    witness,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -161,14 +162,18 @@ enum Proof {
 /// No asserted reachability flags. Derive the whole partition and all targets
 /// before reading a single record. A refutation never excuses missing siblings.
 pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
+    replay_indexed(selection, evidence).map_err(ReplayError::cause)
+}
+
+pub(crate) fn replay_indexed(selection: Selection<'_>, evidence: &[u8]) -> Checked {
     let review = Review::prepare(selection)?;
     let pin = line_pin(&review.render()?)?;
     let packet: Packet = decode(evidence, Value::is_object)?;
     if packet.statement_sha256.as_ref() != pin.as_str() {
-        return Err(Refusal("statement_mismatch"));
+        return Err(Refusal("statement_mismatch").into());
     }
     if packet.records.len() != review.goals.len() {
-        return Err(Refusal("coverage"));
+        return Err(Refusal("coverage").into());
     }
     let n = review.plan.context.parameters.len();
     witness(n, review.domain.as_slice(), &packet.domain_inputs)?;
@@ -176,7 +181,7 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
     // A nonnegative combination deriving 1 <= 0 rules out this arm's
     // premises. It says nothing about any other component or branch.
     let mut impossible = review.arms[0].guard.clone();
-    impossible.scale(0)?;
+    impossible.scale(0).map_err(Refusal::from)?;
     impossible.constant = 1;
     let mut records = List::new();
     let mut refuted = false;
@@ -185,16 +190,20 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
         let goal = &item.goal;
         let arm = &review.arms[index % 2];
         if goal.id != row.id.as_ref() || item.arm != row.arm.as_ref() {
-            return Err(Refusal("selector_mismatch"));
+            return Err(Refusal("selector_mismatch").into());
         }
+        let here = |cause| ReplayError::Record(index, cause);
         let mut record = json!({
             "id":goal.id, "slot":goal.slot, "component":goal.component, "arm":item.arm
         });
         let activation = match &row.proof {
-            Proof::Prove { inputs, weights } => {
-                Some((inputs, active(goal, n, inputs, Some(weights))?))
+            Proof::Prove { inputs, weights } => Some((
+                inputs,
+                active(goal, n, inputs, Some(weights)).map_err(here)?,
+            )),
+            Proof::Refute { inputs } => {
+                Some((inputs, active(goal, n, inputs, None).map_err(here)?))
             }
-            Proof::Refute { inputs } => Some((inputs, active(goal, n, inputs, None)?)),
             Proof::Choose {
                 inputs,
                 alternative,
@@ -203,19 +212,19 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
                 let targets = goal
                     .alternatives
                     .get(*alternative)
-                    .ok_or(Refusal("invalid_alternative"))?;
-                witness(n, goal.premises.as_slice(), inputs)?;
-                cover(goal.premises.as_slice(), targets.as_slice(), weights)?;
+                    .ok_or_else(|| here(Refusal("invalid_alternative")))?;
+                witness(n, goal.premises.as_slice(), inputs).map_err(here)?;
+                cover(goal.premises.as_slice(), targets.as_slice(), weights).map_err(here)?;
                 record["alternative"] = json!(alternative);
                 Some((inputs, "proved"))
             }
             Proof::Unreachable { weights } => {
-                proves(goal.premises.as_slice(), weights, &impossible).map_err(
-                    |err| match err {
+                proves(goal.premises.as_slice(), weights, &impossible).map_err(|err| {
+                    here(match err {
                         Refusal("invalid_combination") => Refusal("invalid_contradiction"),
                         _ => err,
-                    },
-                )?;
+                    })
+                })?;
                 None
             }
         };
@@ -224,14 +233,18 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
             refuted |= outcome == "refuted";
             record["outcome"] = json!(outcome);
             record["inputs"] = json!(inputs);
-            record["result_decimal"] = json!(arm.definition.evaluate(inputs)?.to_string());
+            let value = arm
+                .definition
+                .evaluate(inputs)
+                .map_err(|e| here(e.into()))?;
+            record["result_decimal"] = json!(value.to_string());
         } else {
             record["outcome"] = json!("unreachable");
         }
         records.push(record);
         if index % 2 == 1 {
             if !inhabited {
-                return Err(Refusal("empty_antecedent"));
+                return Err(Refusal("empty_antecedent").into());
             }
             inhabited = false;
         }

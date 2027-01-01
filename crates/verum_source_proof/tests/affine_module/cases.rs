@@ -172,7 +172,7 @@ fn counterexample_requires_a_fully_verified_tail() {
         assert_eq!(err["outcome"], "unknown");
         assert_eq!(err["code"], "outside_premises");
         assert_eq!(err["address"]["function"], 1);
-        assert!(err["address"]["record"].is_null());
+        assert_eq!(err["address"]["record"], 1);
         assert!(err.get("functions").is_none());
         c.packets[1]["records"][1]["arm"] = json!("then");
         let err = c.execute(&c.args()).unwrap_err();
@@ -180,6 +180,83 @@ fn counterexample_requires_a_fully_verified_tail() {
         assert_eq!(err["address"]["function"], 1);
         assert_eq!(err["address"]["record"], 1);
     }
+}
+
+#[test]
+fn evidence_addresses_distinguish_models_from_packet_errors() {
+    for bad in [false, true] {
+        let mut c = Case::new(bad);
+        c.packets[0]["records"][0]["inputs"] = json!([-1]);
+        let err = c.execute(&c.args()).unwrap_err();
+        assert_eq!(err["code"], "outside_premises");
+        assert_eq!(err["outcome"], "unknown");
+        assert_eq!(err["address"]["function"], 0);
+        assert_eq!(err["address"]["record"], 0);
+        // A producer cannot supply its own ordinal, even on a failing model.
+        c.packets[0]["records"][0]["record"] = json!(77);
+        let err = c.execute(&c.args()).unwrap_err();
+        assert_eq!(err["code"], "malformed");
+        assert_eq!(err["address"]["function"], 0);
+        assert!(err["address"]["record"].is_null());
+        c.packets[0]["records"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("record");
+        // Typed decoding and the function-level witness precede row checking.
+        c.packets[0]["records"][0]["inputs"] = json!([1]);
+        c.packets[1]["domain_inputs"] = json!([]);
+        c.packets[1]["records"][1]["proof"]["inputs"] = json!([]);
+        let err = c.execute(&c.args()).unwrap_err();
+        assert_eq!(err["code"], "model_width");
+        assert_eq!(err["address"]["function"], 1);
+        assert!(err["address"]["record"].is_null());
+        c.packets[1]["domain_inputs"] = json!([0]);
+        let err = c.execute(&c.args()).unwrap_err();
+        assert_eq!(err["code"], "model_width");
+        assert_eq!(err["address"]["function"], 1);
+        assert_eq!(err["address"]["record"], 1);
+    }
+}
+
+#[test]
+fn shared_local_zero_requires_the_correct_function_and_complete_tail() {
+    let mut c = Case::new(false);
+    let (code, bytes) = c.execute(&c.args()).unwrap();
+    assert_eq!(code, 0);
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    let first = &report["functions"][0]["receipt"]["records"][0];
+    let second = &report["functions"][1]["receipt"]["records"][0];
+    for row in [first, second] {
+        assert_eq!(row["slot"], 0);
+        assert_eq!(row["component"], 0);
+    }
+    assert_ne!(first["id"], second["id"]);
+
+    let reject = |case: &Case, cause: &str, record: Value| {
+        let error = case.execute(&case.args()).unwrap_err();
+        assert_eq!(error["outcome"], "unknown");
+        assert_eq!(error["code"], cause);
+        assert_eq!(error["address"]["function"], 1);
+        assert_eq!(error["address"].get("record"), Some(&record));
+        assert!(error.get("functions").is_none());
+    };
+    // Only the proof changes. Zero is in the domain but outside the then arm.
+    c.packets[1]["records"][0]["proof"]["inputs"] = json!([0]);
+    reject(&c, "outside_premises", json!(0));
+    let mut reordered = c.args();
+    reordered[3..].rotate_left(4);
+    let error = no_io(&reordered, &c.src).unwrap_err();
+    assert_eq!(error["code"], "declaration_order");
+    c.packets[1]["records"].as_array_mut().unwrap().swap(0, 1);
+    reject(&c, "selector_mismatch", json!(0));
+    c.packets[1]["records"].as_array_mut().unwrap().swap(0, 1);
+
+    // Keep the invalid witness in place. The later selector and then the
+    // missing suffix must each take precedence over its arithmetic error.
+    c.packets[1]["records"][1]["id"] = first["id"].clone();
+    reject(&c, "selector_mismatch", json!(1));
+    c.packets[1]["records"].as_array_mut().unwrap().pop();
+    reject(&c, "coverage", Value::Null);
 }
 
 #[test]
