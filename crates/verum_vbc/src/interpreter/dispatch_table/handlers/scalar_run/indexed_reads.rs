@@ -25,6 +25,7 @@ use verum_common::{Heap, List, Maybe};
 mod carry;
 mod graph;
 mod scope;
+pub(crate) use graph::ReaderEdge;
 pub(in crate::interpreter) use carry::TurnValues;
 use carry::{Backedge, Turn};
 pub(in crate::interpreter) use graph::{ObserverImage, run_observers};

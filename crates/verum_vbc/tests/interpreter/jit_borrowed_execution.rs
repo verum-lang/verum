@@ -532,6 +532,7 @@ fn ordinary_return_then_conditional_readers_preserve_both_loans_and_unwind() {
     for (round, (a, b, stop, answer, loans)) in [
         (0, 1, false, 4.5, 3),
         (0, 1, false, 4.5, 3),
+        (0, 1, false, 4.5, 3),
         (1, 0, true, 8.0, 2),
         (1, 0, false, 4.5, 3),
         (1, 1, false, 8.0, 3),
@@ -552,6 +553,13 @@ fn ordinary_return_then_conditional_readers_preserve_both_loans_and_unwind() {
             for &pc in &refs.as_slice()[1..] {
                 assert!(cache.borrowed_group(ENTRY, pc).is_some());
             }
+            let first = cache.borrowed_group(ENTRY, refs[1]).unwrap();
+            assert_eq!(
+                first.transfer_attempts.load(std::sync::atomic::Ordering::Relaxed),
+                [0, 0, 1, 1, 1, 1, 2][round],
+                "attempts from committed branch only, round {round}"
+            );
+            assert_eq!(hits(&jit), (0, 0));
         }
     }
 }

@@ -537,6 +537,29 @@ impl JitCache {
             .selected(self.slots.as_slice(), caller, pc)
     }
 
+    /// Return an image-local ordinal, never the address of a live view.
+    /// Either site may warm first. The second must still be Ready::Native
+    /// at transfer time, with the same exact Ref boundary.
+    #[cold]
+    pub(super) fn reader_neighbor(&self, caller: FunctionId, pc: u32) -> Option<(u32, u16)> {
+        let body = self.borrowed_plans.get(&caller)?.as_deref()?;
+        let &index = body.by_pc.get(&pc)?;
+        let next = index.checked_add(1)?;
+        let a = body.groups.get(usize::from(index))?;
+        let b = body.groups.get(usize::from(next))?;
+        if !a.unary
+            || !b.unary
+            || a.prepares_call
+            || b.prepares_call
+            || a.limit != next
+            || b.limit != next.checked_add(1)?
+            || !a.same_root(b)
+        {
+            return None;
+        }
+        Some((body.steps.get(usize::from(b.begin))?.pc, next))
+    }
+
     fn ready_borrowed_plan(&self, caller: FunctionId, pc: u32) -> Option<&Ready> {
         let body = self.borrowed_plans.get(&caller)?.as_deref()?;
         let index = usize::from(*body.by_pc.get(&pc)?);

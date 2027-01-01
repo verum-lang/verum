@@ -1727,3 +1727,109 @@ fn integer_versions_stay_private_until_an_observable_exit() {
     );
     assert_eq!(super::arithmetic(Opcode::DivI, 1, 0), None);
 }
+
+#[test]
+fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
+    use super::ReaderEdge;
+    use crate::instruction::CompareOp;
+    use crate::interpreter::dispatch_table::handlers::borrowed_receiver;
+    let sequence = [
+        I::LoadI {
+            dst: Reg(12),
+            value: 1,
+        },
+        I::CmpI {
+            op: CompareOp::Eq,
+            dst: Reg(9),
+            a: Reg(2),
+            b: Reg(12),
+        },
+        I::DropTyped {
+            src: Reg(12),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::JmpIf {
+            cond: Reg(9),
+            offset: 2,
+        },
+        I::Ret { value: Reg(2) },
+        I::LoadUnit { dst: Reg(13) },
+        I::LoadI {
+            dst: Reg(14),
+            value: 7,
+        },
+        I::Mov {
+            dst: Reg(15),
+            src: Reg(14),
+        },
+        I::Ref {
+            dst: Reg(17),
+            src: Reg(0),
+        },
+        I::Ret { value: Reg(15) },
+    ];
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    s.config.max_instructions = 0;
+    let mut next = 0;
+    for _ in 0..8 {
+        decode_instruction(&s.module.bytecode, &mut next).unwrap();
+    }
+    let target = (next as u32, 1);
+    let link = |owner, writes: &[(Reg, u8)]| {
+        ReaderEdge::link(&s.module, ID, 0, Reg(owner), writes, target)
+    };
+    let writes = [(Reg(2), 1), (Reg(8), 0)];
+    assert!(link(12, &writes).is_none()); // overwritten then retired
+    assert!(link(13, &writes).is_none()); // assigned only in the arm
+    assert!(link(0, &[(Reg(2), 0), (Reg(8), 1)]).is_none());
+    assert!(link(0, &[(Reg(2), 1), (Reg(14), 0)]).is_none());
+    assert!(link(0, &[(Reg(8), 1)]).is_none());
+    let edge = link(0, &writes).unwrap();
+    let reference = borrowed_receiver(s, Reg(0)).unwrap();
+    s.set_reg(Reg(8), reference);
+    s.set_reg(Reg(13), Value::from_i64(55));
+    let generation = s.registers.get_generation_epoch(12);
+    let reject = |s: &mut InterpreterState| {
+        let before = slots(s);
+        let count = s.global_instruction_count;
+        assert!(edge.commit(s, ID, Reg(0), reference).is_none());
+        assert_eq!((s.pc(), s.global_instruction_count), (0, count));
+        assert_eq!(s.registers.get_generation_epoch(12), generation);
+        assert_slots(s, &before);
+    };
+    s.set_reg(Reg(2), Value::from_i64(0));
+    reject(s); // other branch
+    s.set_reg(Reg(2), Value::from_bool(true));
+    reject(s); // same truth value, wrong arithmetic input
+    s.set_reg(Reg(2), Value::from_i64(1));
+    s.global_instruction_count = u64::MAX - 6;
+    reject(s); // full prefix fits, last assignment does not
+    s.global_instruction_count = 11;
+    s.config.max_instructions = 100;
+    reject(s);
+    s.config.max_instructions = 0;
+    let initial = slots(s);
+    for _ in 0..7 {
+        ordinary(s).unwrap();
+    }
+    let expected = slots(s);
+    let expected_pc = s.pc();
+    let retired = s.registers.get_generation_epoch(12);
+    assert_ne!(retired, generation);
+    assert_eq!(expected_pc, target.0);
+    // A second execution consumes the same scalar inputs and another
+    // retirement. No references to either retired version are imported.
+    for (reg, &value) in initial.iter().enumerate() {
+        s.set_reg(Reg(reg as u16), value);
+    }
+    s.set_pc(0);
+    let count = s.global_instruction_count;
+    edge.commit(s, ID, Reg(0), reference).unwrap();
+    assert_eq!(
+        (s.pc(), s.global_instruction_count),
+        (expected_pc, count + 7)
+    );
+    assert_eq!(s.registers.get_generation(12), retired.0 + 1);
+    assert_slots(s, &expected);
+}

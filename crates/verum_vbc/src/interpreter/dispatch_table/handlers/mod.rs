@@ -30,6 +30,7 @@ pub(crate) mod net_runtime;
 // Data movement and type conversions (0x00-0x0F)
 pub(super) mod data_movement;
 pub(in crate::interpreter) mod scalar_run;
+pub(crate) use scalar_run::ReaderEdge;
 pub(in crate::interpreter) mod iteration;
 pub(in crate::interpreter) mod scalar_leaf;
 

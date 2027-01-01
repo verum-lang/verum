@@ -84,6 +84,10 @@ fn fails(vm: &mut Interpreter) {
 }
 
 fn image() -> verum_common::List<u8> {
+    image_for(&wire())
+}
+
+fn image_for(ops: &[I]) -> verum_common::List<u8> {
     // The first child's nonzero result must already be visible at the
     // fault. The second reader divides by the field minus one.
     let divide = [
@@ -109,7 +113,7 @@ fn image() -> verum_common::List<u8> {
         },
         I::Ret { value: Reg(3) },
     ];
-    let mut m = module(&wire(), Mutability::Immutable, &divide, 4);
+    let mut m = module(ops, Mutability::Immutable, &divide, 4);
     let mut other = m.types[0].clone();
     other.id = OTHER;
     other.name = m.intern_string("OtherRow");
@@ -953,4 +957,64 @@ fn inline_writable_exit_has_the_same_fault_pc_in_all_abis() {
             }
         }
     }
+}
+
+#[test]
+fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
+    use crate::instruction::CompareOp;
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut ops = wire();
+    let first = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
+    // No literal tail. The second site overwrites the first loan after
+    // the transfer, and must charge its own Ref exactly once on a miss.
+    for (index, op) in [
+        I::LoadI {
+            dst: Reg(6),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Ne,
+            dst: Reg(7),
+            a: Reg(4),
+            b: Reg(6),
+        },
+        I::JmpIf {
+            cond: Reg(7),
+            offset: 2,
+        },
+        I::Ret { value: Reg(4) },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ops.insert(5 + index, op);
+    }
+    let bytes = image_for(&ops);
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+    let mut fast = machine(&bytes, JitPolicy::AllowNative);
+    for value in [3, 4, 5] {
+        succeeds(&mut slow, value);
+        succeeds(&mut fast, value);
+    }
+    let attempts = |vm: &Interpreter| {
+        vm.state
+            .baseline_jit()
+            .unwrap()
+            .borrowed_group(ROOT, first)
+            .unwrap()
+            .transfer_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(attempts(&fast), 1);
+    assert_eq!(hits(&fast), (0, 0));
+    fails(&mut slow);
+    fails(&mut fast);
+    assert_eq!(attempts(&fast), 2);
+    assert_eq!(
+        fast.state.call_stack.stack_trace(),
+        slow.state.call_stack.stack_trace()
+    );
+    assert_eq!(hits(&fast), (0, 0));
 }

@@ -4,6 +4,8 @@
 use super::super::{cbgr, direct_call, may_publish, method_call};
 mod closed;
 mod observers;
+mod readers;
+pub(crate) use readers::ReaderEdge;
 use super::{
     DirectStores, ExtendedSubOpcode, I, Id, InterpreterState, Maybe, Opcode, Plan, Reg,
     RepeatedReads, STEPS, VALUES, Value, ValueDef, decode_instruction, transient,
@@ -16,6 +18,15 @@ use verum_common::List;
 #[cfg(feature = "heap_census")]
 pub(super) type TerminalCalls =
     [Maybe<(u32, crate::module::FunctionId, &'static str, u64)>; closed::BLOCKS];
+
+// Both graph-local block indices and physical wire exits use false / true order.
+fn branch_arms<T>(op: Opcode, fallthrough: T, target: T) -> [T; 2] {
+    if op == Opcode::JmpNot {
+        [target, fallthrough]
+    } else {
+        [fallthrough, target]
+    }
+}
 
 enum Exit {
     Next(u8),
@@ -134,6 +145,26 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         _ => return None,
     }
     Some((op, decode_instruction(code, pc).ok()?))
+}
+
+impl Plan {
+    fn publish_frame(
+        &self,
+        registers: &mut crate::interpreter::RegisterFile,
+        base: u32,
+        drops: &[Retirement],
+        values: &[Value; VALUES],
+    ) {
+        // A trivial retirement changes the generation even if a later
+        // write replaces Unit. No references to this frame can be followed
+        // by a block. Only the final versions are visible at its exit.
+        for &Retirement { reg, .. } in drops {
+            cbgr::retire_register(registers, base, reg);
+        }
+        for &(dst, id) in &self.outputs {
+            registers.set(base, dst, values[usize::from(id)]);
+        }
+    }
 }
 
 impl Block {
@@ -420,10 +451,7 @@ impl Flow {
                             return None;
                         }
                         branches += 1;
-                        let mut arms = [successor(pc)?, successor(target)?];
-                        if op == Opcode::JmpNot {
-                            arms.swap(0, 1);
-                        }
+                        let arms = branch_arms(op, successor(pc)?, successor(target)?);
                         plan.steps += 1;
                         break Exit::Branch { test, arms };
                     }
@@ -578,15 +606,7 @@ pub(super) fn run(
         }
         let flow = &state.transient.indexed_reads.graphs[index];
         let block = &flow.blocks[at];
-        // A trivial retirement changes the generation even if a later
-        // write replaces Unit. No references to this frame can be followed
-        // by a block. Only the final versions are visible at its exit.
-        for &Retirement { reg, .. } in &block.drops {
-            cbgr::retire_register(&mut state.registers, base, reg);
-        }
-        for &(dst, id) in &block.plan.outputs {
-            state.registers.set(base, dst, values[usize::from(id)]);
-        }
+        block.plan.publish_frame(&mut state.registers, base, &block.drops, &values);
         state.global_instruction_count = due;
         #[cfg(any(feature = "heap_census", feature = "dispatch_samples"))]
         if block.plan.stores != 0 {

@@ -121,6 +121,29 @@ impl ViewPlan {
         Some(plan)
     }
 
+    /// One unshifted window, each descriptor checked in place. Include
+    /// the record type, field ordinal, representation and length in equality.
+    fn checked_suffix<'a>(&'a self, previous: &Self) -> Option<&'a [VerifiedArrayViewParam]> {
+        let direct = |p: &Self, w: &ViewWindow| {
+            p.copies.is_empty()
+                && p.slots != 0
+                && w.start == 0
+                && usize::from(w.len) == p.slots
+                && w.checks.len() == p.slots
+        };
+        let ([a], [b]) = (previous.windows.as_slice(), self.windows.as_slice()) else {
+            return None;
+        };
+        if !direct(previous, a) || !direct(self, b) {
+            return None;
+        }
+        let prefix = previous.slots.min(self.slots);
+        if a.checks.as_slice()[..prefix] != b.checks.as_slice()[..prefix] {
+            return None;
+        }
+        Some(&b.checks.as_slice()[prefix..])
+    }
+
     #[inline]
     fn resolve(
         &self,
@@ -176,6 +199,9 @@ pub(super) struct Group {
     results: List<ValueRep>,
     // 0 = shared loan, 1.. = one-based result in native order.
     writes: List<(Reg, u8)>,
+    edge: Option<verum_common::Heap<handlers::ReaderEdge>>,
+    #[cfg(test)]
+    pub(super) transfer_attempts: std::sync::atomic::AtomicU64,
 }
 
 impl JitCache {
@@ -213,6 +239,9 @@ impl JitCache {
             views: ViewPlan::default(),
             results: List::new(),
             writes: List::new(),
+            edge: None,
+            #[cfg(test)]
+            transfer_attempts: Default::default(),
         };
         let mut readers = List::new();
         let mut layouts: [&[VerifiedArrayViewParam]; MAX_READERS] = [&[]; MAX_READERS];
@@ -292,6 +321,18 @@ impl JitCache {
                 return None;
             }
             group.entry = reader.entry_ptr;
+            if group.loans == 1
+                && let Some(next) = self.reader_neighbor(caller, pc)
+            {
+                group.edge = handlers::ReaderEdge::link(
+                    &state.module,
+                    caller,
+                    group.resume,
+                    group.receiver,
+                    &group.writes,
+                    next,
+                );
+            }
             self.install_borrowed_group(caller, pc, group);
             return Some(());
         }
@@ -326,66 +367,73 @@ impl JitCache {
         }
         let selected = match route {
             BorrowedRoute::Native(index) => self.borrowed_group_at(caller, pc, index),
-            BorrowedRoute::Prepare | BorrowedRoute::Link => {
-                self.link_readers(state, caller, pc)
-                    .and_then(|()| self.borrowed_group(caller, pc))
-            }
+            BorrowedRoute::Prepare | BorrowedRoute::Link => self
+                .link_readers(state, caller, pc)
+                .and_then(|()| self.borrowed_group(caller, pc)),
         };
         let Some(group) = selected else {
             return Ok(false);
         };
         let count = group.results.len() as u64;
-        if !group.invoke(state, caller)? {
-            return Ok(false);
-        }
-        #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
-        if count == 1 {
-            state.heap.census_direct_exit(
-                Some(caller),
-                group.resume,
-                group.callee,
-                "jit_reader_return",
-            );
-        } else {
-            state
-                .heap
-                .census_direct_exit(Some(caller), group.resume, caller, "jit_shared_readers");
-        }
-        if count > 1 {
+        let mut returned = 0;
+        let result = group.invoke(state, caller, self, &mut returned);
+        if count > 1 && returned != 0 {
             self.borrowed_exits = self.borrowed_exits.saturating_add(1);
             self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
         }
-        self.exits.returned = self.exits.returned.saturating_add(1);
-        Ok(true)
+        // The first reader is final even on an error in the second entry.
+        self.exits.returned = self.exits.returned.saturating_add(returned);
+        result
     }
 }
 
+struct Admission {
+    reference: Value,
+    charged: u64,
+}
+
 impl Group {
-    #[inline(never)]
-    fn invoke(&self, state: &mut InterpreterState, caller: FunctionId) -> InterpreterResult<bool> {
+    #[inline]
+    fn admit(
+        &self,
+        state: &InterpreterState,
+        caller: FunctionId,
+        ref_charged: bool,
+    ) -> Option<Admission> {
+        let operations = self.operations.checked_sub(u32::from(ref_charged))?;
         let charged = state
             .global_instruction_count
-            .saturating_add(u64::from(self.operations - 1));
+            .checked_add(u64::from(operations))?;
         if !state.call_stack.can_push_frames(self.frames)
             || self.room > state.registers.frame_room()
-            // A later Call can require exact accounting even if the first Ref did not.
             || super::needs_exact_counter(charged)
             || !fits_unmetered(charged, self.segments, self.loops)
         {
-            return Ok(false);
+            return None;
         }
-        let Some(reference) = handlers::borrowed_receiver(state, self.receiver) else {
-            return Ok(false);
-        };
-        if !handlers::can_commit_readers(
+        let reference = handlers::borrowed_receiver(state, self.receiver)?;
+        handlers::can_commit_readers(
             state,
             caller,
             self.receiver,
             self.writes.as_slice(),
             reference,
-        ) {
+        )
+        .then_some(Admission { reference, charged })
+    }
+
+    #[inline(never)]
+    fn invoke(
+        &self,
+        state: &mut InterpreterState,
+        caller: FunctionId,
+        cache: &JitCache,
+        returned: &mut u64,
+    ) -> InterpreterResult<bool> {
+        let Some(first) = self.admit(state, caller, true) else {
             return Ok(false);
-        }
+        };
+        let reference = first.reference;
         // Most readers share a single layout. Initialize only the live
         // layout windows. Their offsets match those used by the emitter.
         const EMPTY: [JitArrayView; MAX_VIEWS] = [JitArrayView {
@@ -393,11 +441,75 @@ impl Group {
             len: 0,
         }; MAX_VIEWS];
         let mut storage = [std::mem::MaybeUninit::uninit(); MAX_VIEWS];
+        // Shape only. Do not access any field belonging to the second
+        // reader until its branch has committed and it has a fresh loan.
+        let transfer = self.edge.as_deref().and_then(|edge| {
+            let next = cache.borrowed_group_at(caller, edge.next_pc, edge.next_index)?;
+            if next.receiver != self.receiver || next.loans != 1 || next.results.len() != 1 {
+                return None;
+            }
+            Some((edge, next, next.views.checked_suffix(&self.views)?))
+        });
         let slots = self.views.slots;
-        let views = storage[..slots].write_copy_of_slice(&EMPTY[..slots]);
-        if !self.views.resolve(state, reference, views) {
+        let width = transfer.map_or(slots, |(_, next, _)| slots.max(next.views.slots));
+        let views = storage[..width].write_copy_of_slice(&EMPTY[..width]);
+        if !self.views.resolve(state, reference, &mut views[..slots])
+            || !self.invoke_window(state, caller, first, &views[..slots], returned)?
+        {
             return Ok(false);
         }
+        let Some((edge, next, suffix)) = transfer else {
+            return Ok(true);
+        };
+        // A view table can survive only this one uninterrupted, closed
+        // scalar edge. No resolution, linking or dispatch in the middle.
+        let base = state.reg_base();
+        let owner = state.get_reg(self.receiver);
+        if edge
+            .commit(state, caller, self.receiver, reference)
+            .is_none()
+        {
+            return Ok(true);
+        }
+        // From here on any declined second call resumes at its unpaid Ref.
+        // Even the same CBGR address and generation need not imply the same
+        // owner after a Mov, so guard the owner as well as the fresh loan.
+        if state.reg_base() == base
+            && state.get_reg(self.receiver).bits() == owner.bits()
+            && live_allowance(state, state.config.max_instructions).is_none()
+            && handlers::can_group_readers(state, caller)
+            && let Some(second) = next.admit(state, caller, false)
+            && second.reference.bits() == reference.bits()
+        {
+            let views = &mut views[..next.views.slots];
+            if !suffix.is_empty()
+                && !handlers::jit_views::resolve_reader_views(
+                    state,
+                    base,
+                    Some(second.reference),
+                    0,
+                    suffix,
+                    views,
+                )
+            {
+                return Ok(true);
+            }
+            #[cfg(test)]
+            self.transfer_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            next.invoke_window(state, caller, second, views, returned)?;
+        }
+        Ok(true)
+    }
+
+    fn invoke_window(
+        &self,
+        state: &mut InterpreterState,
+        _caller: FunctionId,
+        Admission { reference, charged }: Admission,
+        views: &[JitArrayView],
+        returned: &mut u64,
+    ) -> InterpreterResult<bool> {
         let mut window = [0i64; STACK_REG_WINDOW + MAX_READERS];
         let exit = run_native_window(
             self.entry,
@@ -439,6 +551,23 @@ impl Group {
         *refs = refs.wrapping_add(u64::from(self.loans));
         state.global_instruction_count = charged + exit.consumed(NATIVE_FUEL);
         state.call_stack.set_pc(self.resume);
+        *returned += 1;
+        #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+        if self.results.len() == 1 {
+            state.heap.census_direct_exit(
+                Some(_caller),
+                self.resume,
+                self.callee,
+                "jit_reader_return",
+            );
+        } else {
+            state.heap.census_direct_exit(
+                Some(_caller),
+                self.resume,
+                _caller,
+                "jit_shared_readers",
+            );
+        }
         Ok(true)
     }
 }

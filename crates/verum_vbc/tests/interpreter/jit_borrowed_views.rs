@@ -250,3 +250,64 @@ fn invalid_projection_cannot_reuse_a_valid_slot() {
         assert!(ViewPlan::pack(&[&[ROOT, valid], &[ROOT, bad]], calls.as_mut_slice()).is_none());
     }
 }
+
+#[test]
+fn reader_edge_resolves_only_the_missing_suffix_at_the_second_ref() {
+    let pack = |layout: &[Param]| ViewPlan::pack(&[layout], readers(1).as_mut_slice()).unwrap();
+    let one = [ROOT, field(1, 0, None)];
+    let two = [ROOT, one[1], field(2, 1, None)];
+    let a = pack(&one);
+    let b = pack(&two);
+    assert!(a.checked_suffix(&a).unwrap().is_empty());
+    assert!(a.checked_suffix(&b).unwrap().is_empty());
+    let tail = b.checked_suffix(&a).unwrap();
+    assert_eq!(tail, &two[2..]);
+    assert!(
+        pack(&[ROOT, field(1, 1, None)])
+            .checked_suffix(&a)
+            .is_none()
+    );
+    assert!(
+        pack(&[ROOT, field(1, 0, Some(3))])
+            .checked_suffix(&a)
+            .is_none()
+    );
+
+    let mut vm = Interpreter::new(VbcModule::new("extended_views".into()).into());
+    vm.state
+        .call_stack
+        .push_frame(FunctionId(0), 2, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(2);
+    let first = vm.alloc_list(&[Value::from_i64(3)]).unwrap();
+    let second = vm.alloc_list(&[5, 7].map(Value::from_i64)).unwrap();
+    vm.state.set_reg(Reg(1), second);
+    let indirect = handlers::borrowed_receiver(&vm.state, Reg(1)).unwrap();
+    for field in [second, indirect] {
+        let owner = row_with_fields(&mut vm, [first, field, first]);
+        vm.state.set_reg(Reg(0), owner);
+        let loan = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let mut views = [JitArrayView::default(); 3];
+        assert!(a.resolve(&vm.state, loan, &mut views[..2]));
+        assert!(views[2].data.is_null());
+        let prefix = views.map(|v| (v.data, v.len));
+        let extended = handlers::jit_views::resolve_reader_views(
+            &vm.state,
+            0,
+            Some(loan),
+            0,
+            tail,
+            &mut views,
+        );
+        let mut full = [JitArrayView::default(); 3];
+        assert_eq!(extended, b.resolve(&vm.state, loan, &mut full));
+        assert_eq!(extended, field.bits() == second.bits());
+        assert_eq!(views.map(|v| (v.data, v.len))[..2], prefix[..2]);
+        if extended {
+            assert_eq!(
+                views.map(|v| (v.data, v.len)),
+                full.map(|v| (v.data, v.len))
+            );
+        }
+    }
+}

@@ -17,6 +17,7 @@ use verum_common::{Heap, List, Maybe};
 mod direct_call;
 mod float_region;
 mod indexed_reads;
+pub(crate) use indexed_reads::ReaderEdge;
 mod integer_region;
 mod loop_region;
 mod method_call;
