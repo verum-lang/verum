@@ -18,6 +18,7 @@ use verum_proof::proof_checker::{Certificate, DataConstructor, Level, Term};
 
 pub mod coverage;
 pub mod diagnostic;
+pub mod formal_bool;
 pub mod implication;
 mod obligations;
 pub mod proof;
@@ -77,7 +78,14 @@ struct Function {
 }
 type Emit<'a> = dyn FnMut(&[Term], Term, &ObligationBinding) -> Result<()> + 'a;
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Finite,
+    FormalBool,
+}
+
 struct Elab<'a> {
+    surface: Surface,
     source: &'a str,
     source_hash: String,
     items: BTreeMap<String, &'a Item>,
@@ -310,11 +318,14 @@ impl Elab<'_> {
             || decl.generic_where_clause.is_some()
             || decl.meta_where_clause.is_some()
             || !decl.decreases.is_empty()
-            || !decl.attributes.is_empty()
+            || (matches!(self.surface, Surface::Finite) && !decl.attributes.is_empty())
         {
             return Err(unsupported(
                 "function modifiers, contexts, attributes and constraints need explicit semantics",
             ));
+        }
+        if matches!(self.surface, Surface::FormalBool) {
+            formal_bool::validate(self.source, decl)?;
         }
         let mut env = Vec::new();
         let mut names = BTreeSet::new();
@@ -801,12 +812,22 @@ impl Elab<'_> {
 }
 
 pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifact> {
+    elaborate_for(source, module, selected, Surface::Finite)
+}
+
+fn elaborate_for(
+    source: &str,
+    module: &Module,
+    selected: &str,
+    surface: Surface,
+) -> Result<Artifact> {
     let mut remaining_cases = MAX_TOTAL_CASES;
     let mut candidates = Vec::new();
     let (source, implementation, precondition) = collect(
         source,
         module,
         selected,
+        surface,
         &mut |domains, predicate, binding| {
             let count = input_cases(domains)?;
             if count > remaining_cases || count > proof::MAX_LEAVES {
@@ -851,6 +872,7 @@ fn collect(
     source: &str,
     module: &Module,
     selected: &str,
+    surface: Surface,
     emit: &mut Emit<'_>,
 ) -> Result<(
     SourceBinding,
@@ -876,6 +898,7 @@ fn collect(
         }
     }
     let mut e = Elab {
+        surface,
         source,
         source_hash: sha256(source.as_bytes()),
         items,
@@ -913,7 +936,11 @@ fn collect(
     Ok((
         e.binding(selected)?,
         ImplementationBinding {
-            semantics: PROFILE.into(),
+            semantics: match surface {
+                Surface::Finite => PROFILE,
+                Surface::FormalBool => formal_bool::PROFILE,
+            }
+            .into(),
             function: f.term,
             function_type,
             dependencies,

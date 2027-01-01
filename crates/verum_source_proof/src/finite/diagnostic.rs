@@ -82,6 +82,25 @@ fn label(argument: &Term) -> Maybe<Text> {
     Some(format!("{}[{constructor}]", name.rsplit(':').next()?).into())
 }
 
+/// Apply the exact closed predicate to a complete tuple in source order.
+/// Both search and receiver-selected counterexamples use this same root.
+pub(super) fn false_statement(predicate: Term, arguments: impl IntoIterator<Item = Term>) -> Term {
+    let lhs = Term::Let {
+        value: Box::new(predicate),
+        body: Box::new(arguments.into_iter().fold(Term::var(0), Term::app)),
+    };
+    Term::id_ty(boolean(), lhs, truth(false))
+}
+
+/// A proposal only. It fails if the predicate holds at this point.
+pub(super) fn false_candidate(statement: Term) -> Certificate {
+    Certificate {
+        claimed_type: statement,
+        term: Term::refl(truth(false)),
+        metadata: Default::default(),
+    }
+}
+
 impl Counterexample {
     pub(crate) fn prove(binding: &ObligationBinding, statement: &Term) -> Maybe<Self> {
         // Exactly the failed candidate, including guards and all lexical lets.
@@ -104,16 +123,8 @@ impl Counterexample {
         };
         let tuple = predicate.find(count, false).ok()??;
         let arguments = tuple.iter().map(label).collect::<Maybe<List<_>>>()?;
-        let lhs = Term::Let {
-            value: Box::new(predicate.predicate),
-            body: Box::new(tuple.into_iter().fold(Term::var(0), Term::app)),
-        };
-        let (judgment, native, judgment_sha256) = admit(Certificate {
-            claimed_type: Term::id_ty(boolean(), lhs, truth(false)),
-            term: Term::refl(truth(false)),
-            metadata: Default::default(),
-        })
-        .ok()?;
+        let point = false_statement(predicate.predicate, tuple);
+        let (judgment, native, judgment_sha256) = admit(false_candidate(point)).ok()?;
         Some(Self {
             obligation: binding.clone(),
             arguments,

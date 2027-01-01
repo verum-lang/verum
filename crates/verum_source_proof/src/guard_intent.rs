@@ -149,7 +149,7 @@ fn check_surface(source: &str, f: &FunctionDecl, attr: Span, ret: Span) -> Resul
     Ok(())
 }
 
-fn signature(source: &str, f: &FunctionDecl) -> Result<(Params, Primitive)> {
+pub(crate) fn signature(source: &str, f: &FunctionDecl) -> Result<(Params, Primitive)> {
     if f.is_async
         || f.is_meta
         || f.stage_level != 0
@@ -487,7 +487,7 @@ fn visit_functions(
     Ok(())
 }
 
-fn body_expression(f: &FunctionDecl) -> Result<&Expr> {
+pub(crate) fn body_expression(f: &FunctionDecl) -> Result<&Expr> {
     let body = match &f.body {
         Some(FunctionBody::Block(block)) if block.stmts.is_empty() => {
             block.expr.as_deref().ok_or(Error::Unsupported)?

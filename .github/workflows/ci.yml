@@ -326,6 +326,7 @@ jobs:
           export VERUM_NATIVE_WORKER="${CARGO_TARGET_DIR:-$PWD/target}/debug/verum-proof"
           test -x "$VERUM_NATIVE_WORKER"
           cargo test --locked -p verum_source_proof
+          cargo test --locked -p verum_source_proof --example formal-bool
 
       - name: Proof replay identity and finite support diagnostics
         timeout-minutes: 2

@@ -71,6 +71,58 @@ identity, outcome and installed limits, and repeat for every required
 auxiliary judgment. The source receipt alone cannot establish independent
 native replay, theorem equivalence across systems or executable behavior.
 
+## Formal Bool example
+
+The separate Cargo example `formal-bool` accepts `verum-source-formal-bool/1`.
+Use one `@verify(formal)` function with Bool parameters and result, no
+`requires`, and one `ensures result == E` (either operand order). The body
+and E support parameters, Bool literals, parentheses, `!`, `&&` and `||`.
+Universal proofs cover every input by constructor induction, up to 4096
+tuples subject to admission and process limits. The claim concerns the
+elaborated predicate. Execution of compiled code is outside its scope.
+
+```sh
+cargo build --locked -p verum_source_proof --example formal-bool
+cargo build --locked -p verum_proof --features process --bin verum-proof
+```
+
+```text
+formal-bool MODE NAME S GOAL T [ARGS] [WORKER W PACKET] < request.json
+```
+
+Send a JSON object with exactly three strings on stdin, `profile`,
+`declaration` and `source`. Before reading evidence, independently pin
+both executables, their elaborator and checker identities, NAME, the
+source and the exact closed universal type (`Term` JSON in GOAL). S, T
+and W are lowercase SHA-256 digests of the decoded UTF-8 source, the
+entire GOAL file and the `verum-proof` executable WORKER respectively.
+The request and GOAL each have a 1 MiB limit. ARGS allows up to 512
+bytes. Bound the host running the example separately from its worker.
+
+| MODE | Output on success |
+| --- | --- |
+| `prepare`, `prepare-false` | Binding header |
+| `emit`, `emit-false` | Candidate packet with two LF-terminated JSON objects, the header and one native judgment |
+| `replay`, `replay-exact` | Receipt for the universal proof |
+| `replay-false`, `replay-false-exact` | Receipt proving a violation at the specified input |
+
+Only modes containing `-false` take ARGS. Supply one receiver-selected JSON
+array of Booleans in declaration order (including `[]` for zero parameters).
+The header adds `false_at.arguments` and `false_at.statement_sha256` to
+the universal binding. Only replay takes WORKER, W and the packet file
+PACKET. It reconstructs the target before reading PACKET and submits
+a matching judgment to a separate worker.
+
+Require replay exit 0, a complete receipt matching the mode, binding,
+digests and worker policy, and `native.outcome` equal to `accepted`.
+Exit 1 rejects the submitted judgment. A rejected proof alone establishes
+no counterexample. Exit 2 gives no conclusion. Inspect stderr for early
+failures or the native receipt for unsupported, inconclusive or exhausted
+checks. Ordinary replay reports the installed OS ceilings. Exact modes
+require all requested ceilings for acceptance and can return
+`exact_os_limits_unavailable`. Rerun replay before trusting saved evidence.
+See the [worked example and negative controls](examples/formal_bool/README.ru.md).
+
 ## Closed replay for GST and Noesis
 
 Use the Rust API in `verum_source_proof::supervised` with a trusted, immutable

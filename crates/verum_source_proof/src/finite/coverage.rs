@@ -219,6 +219,7 @@ impl Coverage {
             &request.source,
             &module,
             &request.declaration,
+            super::Surface::Finite,
             &mut |domains, predicate, _| plan.append(domains, predicate),
         )?;
         Ok(Self {
