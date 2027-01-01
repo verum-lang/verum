@@ -4396,7 +4396,7 @@ pub fn emit_region_for_abi(
                         .in_slot_kinds
                         .get(usize::from(src.0))
                         .copied()
-                        == Some(ScalarSlotKind::TaggedValue)
+                        == Some(ScalarSlotKind::TextList)
                 {
                     debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                     let rv = cache.read_int(&mut asm, RBX, src.0, R10);
@@ -4797,6 +4797,7 @@ pub fn emit_region_for_abi(
                     if matches!(
                         kind,
                         ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::TaggedValue
+                            | ScalarSlotKind::TextList
                     ) {
                         if let Some(cval) = cache.known_const_val(src.0)
                             && !need_mem
@@ -5780,7 +5781,7 @@ pub fn emit_region_for_abi(
                 }
             }
             Instruction::Len { dst, arr, .. } => {
-                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TextList {
                     debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                     let ra = cache.read_int(&mut asm, RBX, arr.0, R10);
                     if ra != R10 {
@@ -5897,7 +5898,7 @@ pub fn emit_region_for_abi(
                 arr,
                 idx: idx_reg,
             } => {
-                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TextList {
                     debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                     let ra = cache.read_int(&mut asm, RBX, arr.0, R10);
                     if ra != R10 {

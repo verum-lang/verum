@@ -680,7 +680,7 @@ impl OsrWrite {
             K::Float => Some(Self::Float(dst)),
             K::Bool => Some(Self::Bool(dst)),
             K::Unit => Some(Self::Unit(dst)),
-            K::TaggedValue => Some(Self::TaggedValue(dst)),
+            K::TaggedValue | K::TextList => Some(Self::TaggedValue(dst)),
             K::ArrayView {
                 source_field: Some((owner, index)),
                 ..
@@ -1728,6 +1728,7 @@ pub(crate) enum LiveJitStep {
 const _: () = assert!(size_of::<LiveJitStep>() <= 2 * size_of::<usize>());
 
 fn load_parameters(
+    state: &InterpreterState,
     regs: &mut [i64],
     reps: &[ValueRep],
     view_params: &[VerifiedArrayViewParam],
@@ -1748,8 +1749,11 @@ fn load_parameters(
         } else if rep == ValueRep::TaggedValue
             && !view_params.iter().any(|vp| usize::from(vp.param_idx) == idx)
         {
+            // A direct identity return can reach Ret without any text opcode.
+            // Validate the input here, including its current backing allocation.
+            use crate::interpreter::dispatch_table::handlers::text_storage::TextStorage;
             let val = read(idx);
-            if val.is_cbgr_regref() {
+            if !val.is_small_string() && TextStorage::checked(state, val).is_err() {
                 return false;
             }
             *slot = val.to_bits() as i64;
@@ -1762,7 +1766,7 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     match kind {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
-        ScalarSlotKind::TaggedValue => Ok(Value::from_bits(raw as u64)),
+        ScalarSlotKind::TaggedValue | ScalarSlotKind::TextList => Ok(Value::from_bits(raw as u64)),
         ScalarSlotKind::Unit
         | ScalarSlotKind::ArrayView { .. }
         | ScalarSlotKind::RecordView { .. } => Ok(Value::unit()),
@@ -1906,7 +1910,7 @@ pub(crate) fn try_execute_direct_call(
         let mut storage = EMPTY_WINDOW;
         let reg_count = entry.register_count();
         let regs = register_window(&mut storage, reg_count)?;
-        if !load_parameters(regs, param_reps, view_params, |idx| {
+        if !load_parameters(state, regs, param_reps, view_params, |idx| {
             read_arg(&state.registers, idx)
         }) {
             return Ok(DirectOutcome::Fallback);
@@ -2092,7 +2096,7 @@ fn execute_live_frame(
 
         let mut storage = EMPTY_WINDOW;
         let regs = register_window(&mut storage, entry.register_count)?;
-        if !load_parameters(regs, param_reps, view_params, |idx| {
+        if !load_parameters(state, regs, param_reps, view_params, |idx| {
             state.registers.get(reg_base, Reg(idx as u16))
         }) {
             return Ok(LiveJitStep::Skipped);

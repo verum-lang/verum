@@ -272,7 +272,7 @@ impl VerifiedInstruction {
                 Instruction::LoadK { .. } => self.const_bits.is_none(),
                 Instruction::Len { arr, .. } => {
                     self.in_slot_kinds.get(usize::from(arr.0)).copied()
-                        == Some(ScalarSlotKind::TaggedValue)
+                        == Some(ScalarSlotKind::TextList)
                 }
                 Instruction::DropTyped { type_ref, .. } => {
                     matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
@@ -330,6 +330,9 @@ pub enum ScalarSlotKind {
     Unit,
     /// Opaque 64-bit NaN-boxed `Value` bits carried verbatim (e.g. `Text` / `SmallString`, T6978).
     TaggedValue,
+    /// Owned `List<Text>` produced by `Split`. The carrier is a tagged Value,
+    /// but joins, method inputs and returns must retain the list domain.
+    TextList,
     /// Declaration-verified borrowed `&List<T>` / `&[T; N]` parameter, a
     /// derived record-field array/list (`source_field = Some((owner_view_idx, field_idx))`),
     /// or an exact `Mov` alias of one.
@@ -368,7 +371,7 @@ impl ScalarSlotKind {
     pub fn is_live_value(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Float | Self::Bool | Self::Unit | Self::TaggedValue
+            Self::Int | Self::Float | Self::Bool | Self::Unit | Self::TaggedValue | Self::TextList
         )
     }
 
@@ -2525,7 +2528,9 @@ pub(super) fn verify_resolved_region(
                         expected: ScalarSlotKind|
      -> Result<(), JitRejectReason> {
         let cur = st[usize::from(r.0)];
-        if cur == expected {
+        // An unmapped representation and an unassigned argument are both
+        // Unknown. Their equality cannot justify a native read.
+        if cur == expected && expected.is_live_value() {
             Ok(())
         } else {
             Err(JitRejectReason::UnsupportedInstruction {
@@ -2561,16 +2566,31 @@ pub(super) fn verify_resolved_region(
                 {
                     check_not_view_param(pc, *src)?;
                     let sk = out[usize::from(src.0)];
-                    if !matches!(sk, ScalarSlotKind::TaggedValue | ScalarSlotKind::Unit) {
+                    let expected = if matches!(type_ref, TypeRef::Concrete(TypeId::TEXT)) {
+                        ScalarSlotKind::TaggedValue
+                    } else {
+                        ScalarSlotKind::TextList
+                    };
+                    if sk != expected && sk != ScalarSlotKind::Unit {
                         return Err(JitRejectReason::UnsupportedInstruction {
                             pc,
                             detail: format!(
-                                "DropTyped on non-TaggedValue/Unit slot r{}: {:?}",
+                                "DropTyped expects {expected:?} or Unit in r{}, got {:?}",
                                 src.0, sk
                             )
                             .into(),
                         });
                     }
+                    // Both backends publish Unit when the owner is retired.
+                    out[usize::from(src.0)] = ScalarSlotKind::Unit;
+                } else if matches!(
+                    out[usize::from(src.0)],
+                    ScalarSlotKind::TaggedValue | ScalarSlotKind::TextList
+                ) {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: "scalar DropTyped cannot retire an owned text value".into(),
+                    });
                 }
             }
             Instruction::Mov { dst, src } => {
@@ -2588,7 +2608,10 @@ pub(super) fn verify_resolved_region(
                 check_not_view_param(pc, *dst)?;
                 let src_kind = out[usize::from(src.0)];
                 let is_text = matches!(type_ref, TypeRef::Concrete(TypeId::TEXT));
-                if !src_kind.is_live_value() || is_text != (src_kind == ScalarSlotKind::TaggedValue) {
+                if !src_kind.is_live_value()
+                    || src_kind == ScalarSlotKind::TextList
+                    || is_text != (src_kind == ScalarSlotKind::TaggedValue)
+                {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
                         detail: format!(
@@ -2642,7 +2665,7 @@ pub(super) fn verify_resolved_region(
                         check_not_view_param(pc, dst)?;
                         require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
                         require_read(pc, &out, sep, ScalarSlotKind::TaggedValue)?;
-                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                        out[usize::from(dst.0)] = ScalarSlotKind::TextList;
                     }
                     super::backend::RuntimeTextOp::IntToText { dst, src } => {
                         check_not_view_param(pc, dst)?;
@@ -2660,7 +2683,7 @@ pub(super) fn verify_resolved_region(
                 check_not_view_param(pc, *dst)?;
                 match out[usize::from(arr.0)] {
                     ScalarSlotKind::ArrayView { .. } => {}
-                    ScalarSlotKind::TaggedValue if has_text_bridge_io => {
+                    ScalarSlotKind::TextList if has_text_bridge_io => {
                         has_runtime_ops = true;
                     }
                     _ => {
@@ -2683,7 +2706,7 @@ pub(super) fn verify_resolved_region(
                             ArrayElemKind::TaggedValue => ScalarSlotKind::TaggedValue,
                         };
                     }
-                    ScalarSlotKind::TaggedValue if has_text_bridge_io => {
+                    ScalarSlotKind::TextList if has_text_bridge_io => {
                         has_runtime_ops = true;
                         out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
                     }

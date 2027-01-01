@@ -188,17 +188,14 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::LoadK { .. } => item.const_bits.is_none(),
         Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => true,
         Instruction::DropTyped { src, type_ref } => {
+            let kind = item.in_slot_kinds.get(usize::from(src.0));
             (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
-                || runtime_list_text_drop_base(type_ref).is_some())
-                && item
-                    .in_slot_kinds
-                    .get(usize::from(src.0))
-                    .copied()
-                    == Some(ScalarSlotKind::TaggedValue)
+                && kind == Some(&ScalarSlotKind::TaggedValue))
+                || (runtime_list_text_drop_base(type_ref).is_some()
+                    && kind == Some(&ScalarSlotKind::TextList))
         }
         Instruction::Len { arr, .. } | Instruction::GetE { arr, .. } => {
-            item.in_slot_kinds.get(usize::from(arr.0)).copied()
-                == Some(ScalarSlotKind::TaggedValue)
+            item.in_slot_kinds.get(usize::from(arr.0)) == Some(&ScalarSlotKind::TextList)
         }
         Instruction::TryBegin { .. } | Instruction::TryEnd => true,
         _ => false,
@@ -980,6 +977,7 @@ pub(crate) fn compute_loop_reg_plan(
                 ScalarSlotKind::Int | ScalarSlotKind::Bool => float_ok[r] = false,
                 ScalarSlotKind::Unit
                 | ScalarSlotKind::TaggedValue
+                | ScalarSlotKind::TextList
                 | ScalarSlotKind::ArrayView { .. }
                 | ScalarSlotKind::RecordView { .. } => {
                     int_ok[r] = false;

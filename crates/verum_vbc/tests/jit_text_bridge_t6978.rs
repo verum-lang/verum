@@ -1518,3 +1518,228 @@ fn whole_function_route_negative_controls_oob_unwind_cancel_and_cbgr_param() {
     );
 }
 
+
+#[test]
+fn whole_text_result_must_not_accept_a_list_even_after_mov() {
+    use verum_vbc::jit::verify::{CalleeResolution, verify_scalar_region_with_callees};
+
+    // The register representation of these results is identical. The value
+    // returned across the function boundary must agree with the declaration.
+    for returns_list in [false, true] {
+        let mut m = VbcModule::new("tagged_return".into());
+        let separator = add_str_const(&mut m, "/");
+        let mut body = vec![
+            I::LoadK {
+                dst: Reg(1),
+                const_id: separator,
+            },
+            text_ternary(TextSubOpcode::Split, Reg(2), Reg(0), Reg(1)),
+            I::Mov {
+                dst: Reg(3),
+                src: if returns_list { Reg(2) } else { Reg(1) },
+            },
+        ];
+        if !returns_list {
+            body.push(I::DropTyped {
+                src: Reg(2),
+                type_ref: TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: vec![TypeRef::Concrete(TypeId::TEXT)],
+                },
+            });
+        }
+        body.push(I::Ret { value: Reg(3) });
+        let mut d = FunctionDescriptor::new(m.intern_string("forward"));
+        d.id = FunctionId(0);
+        d.params.push(ParamDescriptor {
+            name: m.intern_string("input"),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+            type_name: m.intern_string(""),
+            is_mut: false,
+            default: None,
+        });
+        d.return_type = TypeRef::Concrete(TypeId::TEXT);
+        d.register_count = 4;
+        d.bytecode_offset = 0;
+        d.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        m.add_function(d);
+        m.header.function_table_count = 1;
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        let region = verify_scalar_region_with_callees(
+            &m,
+            FunctionId(0),
+            &m.typed_facts,
+            false,
+            &mut |_| CalleeResolution::Unavailable,
+        );
+        if returns_list {
+            assert!(
+                region.is_err(),
+                "Split produced List<Text> for a Text return"
+            );
+        } else {
+            assert!(region.unwrap().returns_tagged_value);
+        }
+    }
+}
+
+// Check admission alone. Invalid images must never be executed as tests.
+fn whole_tagged_case(label: &str, tail: &[I], admit: bool) {
+    use verum_vbc::jit::verify::{CalleeResolution, verify_scalar_region_with_callees};
+    let mut m = VbcModule::new("tagged_domains".into());
+    let sep = add_str_const(&mut m, "/");
+    let mut body = vec![
+        I::LoadK {
+            dst: Reg(1),
+            const_id: sep,
+        },
+        text_ternary(TextSubOpcode::Split, Reg(2), Reg(0), Reg(1)),
+        I::LoadSmallI {
+            dst: Reg(3),
+            value: 0,
+        },
+    ];
+    body.extend_from_slice(tail);
+    let mut d = FunctionDescriptor::new(m.intern_string("consume"));
+    d.id = FunctionId(0);
+    d.params.push(ParamDescriptor {
+        name: m.intern_string("input"),
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+        type_name: m.intern_string(""),
+        is_mut: false,
+        default: None,
+    });
+    d.return_type = TypeRef::Concrete(TypeId::TEXT);
+    d.register_count = 8;
+    d.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    m.add_function(d);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let region =
+        verify_scalar_region_with_callees(&m, FunctionId(0), &m.typed_facts, false, &mut |_| {
+            CalleeResolution::Unavailable
+        });
+    if admit {
+        assert!(
+            region
+                .unwrap_or_else(|err| panic!("{label}: {err:?}"))
+                .returns_tagged_value
+        );
+    } else {
+        assert!(
+            region.is_err(),
+            "{label}: incompatible carrier reached native admission"
+        );
+    }
+}
+
+fn release_split(src: Reg) -> I {
+    I::DropTyped {
+        src,
+        type_ref: TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: vec![TypeRef::Concrete(TypeId::TEXT)],
+        },
+    }
+}
+
+#[test]
+fn whole_tagged_len_gete_require_list_receiver_before_and_after_mov() {
+    for via_mov in [false, true] {
+        for get in [false, true] {
+            for valid in [true, false] {
+                let original = if valid { Reg(2) } else { Reg(0) };
+                let mut tail = vec![];
+                let arr = if via_mov {
+                    tail.push(I::Mov {
+                        dst: Reg(4),
+                        src: original,
+                    });
+                    Reg(4)
+                } else {
+                    original
+                };
+                if get {
+                    tail.push(I::GetE {
+                        dst: Reg(5),
+                        arr,
+                        idx: Reg(3),
+                    });
+                    // Reading a member restores the Text domain.
+                    tail.push(text_ternary(TextSubOpcode::Eq, Reg(6), Reg(5), Reg(1)));
+                } else {
+                    tail.push(I::Len {
+                        dst: Reg(5),
+                        arr,
+                        type_hint: 1,
+                    });
+                }
+                tail.push(release_split(Reg(2)));
+                tail.push(I::Ret { value: Reg(1) });
+                whole_tagged_case(
+                    &format!("mov={via_mov}, get={get}, valid={valid}"),
+                    &tail,
+                    valid,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_tagged_join_distinguishes_text_and_list_in_both_predecessor_orders() {
+    // The two Text values may differ. Only their domains must agree.
+    for (left, right, valid) in [(0, 1, true), (2, 1, false), (0, 2, false)] {
+        whole_tagged_case(
+            &format!("join r{left}/r{right}"),
+            &[
+                text_ternary(TextSubOpcode::Eq, Reg(4), Reg(0), Reg(1)),
+                I::JmpNot {
+                    cond: Reg(4),
+                    offset: 3,
+                },
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(left),
+                },
+                I::Jmp { offset: 2 },
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(right),
+                },
+                I::Mov {
+                    dst: Reg(6),
+                    src: Reg(5),
+                },
+                text_ternary(TextSubOpcode::Eq, Reg(7), Reg(6), Reg(1)),
+                release_split(Reg(2)),
+                I::Ret { value: Reg(1) },
+            ],
+            valid,
+        );
+    }
+}
+
+#[test]
+fn whole_tagged_drop_requires_the_matching_declared_owner() {
+    let drop_text = |src| I::DropTyped {
+        src,
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+    };
+    whole_tagged_case(
+        "Text as Text",
+        &[
+            release_split(Reg(2)),
+            drop_text(Reg(0)),
+            I::Ret { value: Reg(1) },
+        ],
+        true,
+    );
+    for (label, drop, valid) in [
+        ("list as list", release_split(Reg(2)), true),
+        ("list as Text", drop_text(Reg(2)), false),
+        ("Text as list", release_split(Reg(0)), false),
+    ] {
+        whole_tagged_case(label, &[drop, I::Ret { value: Reg(1) }], valid);
+    }
+}

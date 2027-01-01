@@ -875,3 +875,24 @@ fn osr_scan_distinguishes_header_barrier_call_and_reachable_bypass() {
         assert_eq!(cache.osr_samples().admission_losses(), 0);
     }
 }
+
+#[test]
+fn tagged_text_input_checks_the_live_value_before_an_identity_return() {
+    let mut vm = crate::interpreter::Interpreter::new(image(false));
+    let small = Value::from_small_string("abc").unwrap();
+    let text = Value::from_ptr(vm.state.heap.alloc_text(b"heap text").unwrap().as_ptr());
+    let list = vm.alloc_list(&[small]).unwrap();
+    let sentinel = -42;
+    for (value, accepted) in [
+        (small, true),
+        (text, true),
+        (list, false),
+        (Value::unit(), false),
+        (Value::from_i64(42), false),
+    ] {
+        let mut regs = [sentinel];
+        let ok = load_parameters(&vm.state, &mut regs, &[ValueRep::TaggedValue], &[], |_| value);
+        assert_eq!(ok, accepted);
+        assert_eq!(regs[0], if accepted { value.to_bits() as i64 } else { sentinel });
+    }
+}
