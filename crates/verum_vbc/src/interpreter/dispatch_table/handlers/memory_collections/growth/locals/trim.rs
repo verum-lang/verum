@@ -89,7 +89,7 @@ impl Locals {
     pub(in crate::interpreter) fn execute_trim(
         state: &mut InterpreterState,
     ) -> InterpreterResult<bool> {
-        let Some(result) = prepare(state) else {
+        let Some(ref result) = prepare(state) else {
             return Ok(false);
         };
         result.commit(state, materialize_trim)
@@ -98,7 +98,7 @@ impl Locals {
 
 impl Commit {
     fn commit(
-        self,
+        &self,
         state: &mut InterpreterState,
         materialize: impl FnOnce(
             &mut InterpreterState,
@@ -106,6 +106,11 @@ impl Commit {
             std::ops::Range<usize>,
         ) -> InterpreterResult<Value>,
     ) -> InterpreterResult<bool> {
+        // Borrow the evaluated register image through validation and publication.
+        // A denied commit must not reserve storage or change any guest state.
+        if validate(state, self).is_none() {
+            return Ok(false);
+        }
         let word = match self.finish {
             Finish::Inline(word) => word,
             Finish::Retire(len) => {
@@ -120,11 +125,11 @@ impl Commit {
                 state.record_allocation();
                 retired
             }
-            Finish::Materialize { source, bounds } => {
+            Finish::Materialize { source, ref bounds } => {
                 // Trim is charged but no prefix write or TryBegin has taken
                 // effect. On allocation failure propagate once at Trim's end.
                 let receiver = state.get_reg(source);
-                with_envelope(state, |state, _| materialize(state, receiver, bounds))?
+                with_envelope(state, |state, _| materialize(state, receiver, bounds.clone()))?
             }
         };
         if let Some(pc) = self.handler {
@@ -186,7 +191,11 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
         .trims
         .as_ref()?
         .selected(slot, frame.pc)?;
-    let output = evaluate(state, program)?;
+    evaluate(state, program)
+}
+
+fn validate(state: &InterpreterState, output: &Commit) -> Maybe<()> {
+    let frame = state.call_stack.current()?;
     // Verified operands lie in the current contiguous frame. Assignments
     // do not alter the slot generation. Only typed retirements can roll it.
     for r in registers(output.dirty) {
@@ -237,7 +246,7 @@ fn prepare(state: &mut InterpreterState) -> Maybe<Commit> {
     {
         return None;
     }
-    may_publish(state, count, end).then_some(output)
+    may_publish(state, count, end).then_some(())
 }
 
 fn evaluate(state: &InterpreterState, p: &Program) -> Maybe<Commit> {
