@@ -6,6 +6,8 @@ mod canonical_drop;
 #[allow(dead_code)]
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 
 use verum_common::{List, Set, Shared, Text, well_known_types::WellKnownType};
 use verum_fast_parser::Parser;
@@ -94,6 +96,10 @@ fn images(source: VbcModule) -> Images {
 }
 
 fn compile_resources(units: &[(&str, &str)], client: Option<&str>) -> CodegenResult<VbcModule> {
+    compile_selected(&selected_modules(units, client))
+}
+
+fn selected_modules(units: &[(&str, &str)], client: Option<&str>) -> List<verum_ast::Module> {
     let mut modules: List<_> = units.iter().enumerate()
         .map(|(i, (path, selected))| selected_stdlib::source_unit(path, selected, i))
         .collect();
@@ -102,6 +108,10 @@ fn compile_resources(units: &[(&str, &str)], client: Option<&str>) -> CodegenRes
         modules.push(verum_fast_parser::FastParser::new()
             .parse_module_str(client, id).expect("client grammar"));
     }
+    modules
+}
+
+fn compile_selected(modules: &[verum_ast::Module]) -> CodegenResult<VbcModule> {
     let inputs: List<_> = modules.iter().collect();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
     codegen.initialize();
@@ -1072,20 +1082,24 @@ fn probe() -> Int {
             }
             assert_eq!(detached, [0, 1].into_iter().collect(), "{route} {name}: {ops:?}");
         }
-        // T6610: `insert_internal` replaces the value slot in-place via
-        // `MemSubOpcode::Replace` without decomposing or allocating a `Slot`.
+        // The canonical VBC 2.167 exchange must address the value at byte
+        // eight of a four-word Slot. A generic pointer replace cannot
+        // check the bucket extent or identify the value field.
         {
+            use verum_vbc::instruction::MemSubOpcode;
             let f = method("insert_internal");
             let start = f.bytecode_offset as usize;
             let ops = decode_instructions(&m.bytecode[start..start + f.bytecode_length as usize]).unwrap();
-            assert!(
-                ops.iter().any(|op| matches!(
-                    op,
-                    Instruction::MemExtended { sub_op, .. }
-                        if *sub_op == verum_vbc::instruction::MemSubOpcode::Replace as u8
-                )),
-                "{route} insert_internal: expected in-place MemExtended(Replace): {ops:?}"
-            );
+            let mut exchanges = 0;
+            for op in &ops {
+                let Instruction::MemExtended { sub_op, operands } = op else { continue };
+                assert_ne!(*sub_op, MemSubOpcode::Replace as u8, "{route}: untyped replace");
+                if *sub_op == MemSubOpcode::MapReplaceValue as u8 {
+                    assert!(operands.ends_with(&[32, 8]), "{route}: wrong slot layout {op:?}");
+                    exchanges += 1;
+                }
+            }
+            assert_eq!(exchanges, 1, "{route}: expected one checked Map value exchange");
         }
         #[cfg(feature = "heap_census")]
         let (slot, take) = (*base, producer.id);
@@ -1110,6 +1124,69 @@ fn probe() -> Int {
             }
             assert!(issued > 0, "{route}: replacement bypassed the source Slot producer");
             assert!(census.rows.iter().all(|row| row.type_id != slot), "{route}: live Slot");
+        }
+    }
+}
+
+#[test]
+fn equal_heap_text_owners_survive_map_reentry() {
+    let client = [CLIENT, r#"
+fn read(values: &Map<Text, Int>, name: Text) -> Int {
+    let found: Maybe<Int> = values.get(name);
+    match found { Maybe.Some(value) => value, Maybe.None => -1 }
+}
+fn seed(name: Text) -> Map<Text, Int> {
+    let mut values: Map<Text, Int> = Map.new();
+    values.insert(name, 11);
+    values
+}
+fn rotate(mut values: Map<Text, Int>, lookup: Text, replacement: Text) -> Map<Text, Int> {
+    let prior = read(&values, lookup);
+    values.remove(lookup);
+    if values.len() == 0 { values.insert(replacement, prior + 31); }
+    values
+}
+fn probe(mut values: Map<Text, Int>, name: Text, absent: Text) -> Int {
+    if values.len() != 1 || read(&values, absent) != -1 { return -2; }
+    let found = read(&values, name);
+    values.remove(name);
+    if values.len() != 0 || read(&values, name) != -1 { return -3; }
+    found
+}
+"#].concat();
+    // The final call consumes the owner. Its drop needs the real Map
+    // declaration, and the hash and equality calls need the Text witnesses.
+    let mut units = List::from(RESOURCE_UNITS);
+    let (_, methods) = units.iter_mut().find(|(p, _)| *p == "collections/map.vr").unwrap();
+    let selection = format!(
+        "{methods} Map<K,V>.len Map<K,V>.remove Map<K,V>.remove_value_at Map<K,V>.remove_slot Map<K,V>.compact"
+    );
+    *methods = &selection;
+    units.push(("intrinsics/runtime/text.vr", "text_as_bytes text_fxhash text_eq_checked"));
+    units.push(("text/text.vr", concat!(
+        "Text Text.as_bytes PartialEq@Text.eq Eq@Text Hash@Text.hash Hash@Text.hash_value ",
+        "mount:text_as_bytes mount:text_fxhash mount:text_eq_checked",
+    )));
+    let mut modules = selected_modules(&units, Some(&client));
+    checked_stdlib::check_pure_declarations(&mut modules);
+    for (_, module) in images(compile_selected(&modules).unwrap()) {
+        let [seed, rotate, probe] = ["explicit_copy.seed", "explicit_copy.rotate", "explicit_copy.probe"]
+            .map(|name| module.find_function_by_name(name).unwrap());
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let (a, b) = ("@acme/tool-A", "@acme/tool-B");
+        for (name, absent) in [(a, b), (b, a), (a, b)] {
+            // Allocate all owners up front so pointer reuse cannot fake a hit.
+            let keys = [name; 4].map(|s| vm.alloc_string(s).unwrap());
+            for (i, key) in keys.iter().enumerate() {
+                assert!(key.is_regular_ptr());
+                assert!(keys[..i].iter().all(|prior| prior.to_bits() != key.to_bits()));
+            }
+            let wrong = vm.alloc_string(absent).unwrap();
+            let map = vm.execute_function_with_args(seed, &[keys[0]]).unwrap();
+            let map = vm.execute_function_with_args(rotate, &[map, keys[1], keys[2]]).unwrap();
+            let result = vm.execute_function_with_args(probe, &[map, keys[3], wrong]).unwrap();
+            assert_eq!(result.try_as_i64(), Some(42));
         }
     }
 }
