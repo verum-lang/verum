@@ -96,6 +96,85 @@ fn stores_in_tail_and_argument_position_return_unit() {
 }
 
 #[test]
+fn fixed_array_assignment_respects_reference_access_under_both_jit_policies() {
+    use verum_vbc::{
+        interpreter::{InterpreterConfig, InterpreterImage},
+        jit::JitPolicy,
+        serialize::serialize_interpreter_cache,
+        typed_facts::TypedExecutionFacts,
+    };
+
+    let source = r#"
+        module pipes;
+        fn change(values: &mut [Int; 3], i: Int) { values[i] = values[i] + 5; }
+        fn read(values: &[Int; 3]) -> Int {
+            values[0] * 10000 + values[1] * 100 + values[2]
+        }
+        fn run() -> Int {
+            let mut data: [Int; 3] = [11, 37, 99];
+            change(&mut data, 1);
+            read(&data)
+        }
+    "#;
+    let ast = inspect(source, |found| assert!(found.is_empty(), "{found:?}"));
+    // Change both the parameter and the caller's borrow so the store itself is refused.
+    inspect(&source.replace("&mut ", "&"), |found| {
+        assert!(
+            found
+                .iter()
+                .any(|e| matches!(e, TypeError::SharedReferenceWrite { .. })),
+            "{found:?}"
+        );
+    });
+
+    let mut module = VbcCodegen::with_config(CodegenConfig::new("pipes").with_strict_codegen())
+        .compile_module(&ast)
+        .unwrap();
+    let body = |name| {
+        let id = module.find_function_by_name(name).unwrap();
+        let desc = module.get_function(id).unwrap();
+        let start = desc.bytecode_offset as usize;
+        decode_instructions(&module.bytecode[start..start + desc.bytecode_length as usize]).unwrap()
+    };
+    let change = body("pipes.change");
+    let read = body("pipes.read");
+    assert!(
+        change
+            .iter()
+            .any(|op| matches!(op, Instruction::GetE { .. }))
+    );
+    assert!(
+        change
+            .iter()
+            .any(|op| matches!(op, Instruction::SetE { .. }))
+    );
+    assert!(read.iter().any(|op| matches!(op, Instruction::GetE { .. })));
+
+    let id = module.find_function_by_name("pipes.run").unwrap();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let wire = serialize_interpreter_cache(&mut module).unwrap();
+    for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut image = InterpreterImage::decode_cache(wire.as_slice()).unwrap();
+        image.prepare_dispatch();
+        let mut vm = image
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                timeout_ms: 0,
+                max_instructions: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        // Cache installation checks policy. Cold calls can still take the interpreter path.
+        assert_eq!(
+            vm.state.baseline_jit().is_some(),
+            jit_policy == JitPolicy::AllowNative
+        );
+        let result = vm.execute_function(id).unwrap();
+        assert_eq!(result.try_as_i64(), Some(114_299), "{jit_policy:?}");
+    }
+}
+
+#[test]
 fn following_argument_observes_exactly_one_update() {
     run(
         "module pipes; fn observe(x: (), y: Int) -> Int { y }
