@@ -890,11 +890,55 @@ fn tagged_text_input_checks_the_live_value_before_an_identity_return() {
         (Value::unit(), false),
         (Value::from_i64(42), false),
     ] {
-        let mut regs = [sentinel];
-        let ok = load_parameters(&vm.state, &mut regs, &[ValueRep::TaggedValue], &[], |_| value);
-        assert_eq!(ok, accepted);
-        assert_eq!(regs[0], if accepted { value.to_bits() as i64 } else { sentinel });
+        let mut regs = [MaybeUninit::new(sentinel)];
+        let loaded = load_parameters(&vm.state, &mut regs, &[ValueRep::TaggedValue], &[], |_| value);
+        assert_eq!(loaded.is_some(), accepted);
+        // SAFETY: the initial sentinel is valid even when this argument is rejected.
+        let word = unsafe { regs[0].assume_init() };
+        assert_eq!(word, if accepted { value.to_bits() as i64 } else { sentinel });
     }
+}
+
+#[test]
+fn dense_parameters_fully_initialize_the_window_only_after_admission() {
+    let state = unmetered(&image(false));
+    let mut storage = [MaybeUninit::new(-42); STACK_REG_WINDOW];
+    let view = VerifiedArrayViewParam {
+        param_idx: 1,
+        view_idx: 0,
+        kind: verify::ViewKind::List { elem: verify::ArrayElemKind::Int },
+        writable: false,
+    };
+    let reps = [
+        ValueRep::UnboxedI64,
+        ValueRep::TaggedValue,
+        ValueRep::UnboxedF64,
+        ValueRep::UnboxedBool,
+    ];
+    let read = |i| match i {
+        0 => Value::from_i64(17),
+        2 => Value::from_f64(-0.0),
+        3 => Value::from_bool(true),
+        _ => panic!("a view uses its separate validated descriptor"),
+    };
+    let prefix = register_prefix(&mut storage, 3).unwrap();
+    assert!(load_parameters(&state, prefix, &reps, &[view], |_| panic!()).is_none());
+    let prefix = register_prefix(&mut storage, 7).unwrap();
+    assert!(load_parameters(&state, prefix, &reps, &[view], |i| {
+        if i == 3 { Value::unit() } else { read(i) }
+    }).is_none());
+    // Reuse a partially written window. Include negative zero and a view
+    // followed by two unboxed scalars, with and without private temporaries.
+    for count in [4, 7, verify::MAX_JIT_REGISTERS] {
+        let prefix = register_prefix(&mut storage, count).unwrap();
+        let loaded = load_parameters(&state, prefix, &reps, &[view], read).unwrap();
+        assert_eq!(&loaded[..4], &[17, 0, (-0.0f64).to_bits() as i64, 1]);
+        assert!(loaded[4..].iter().all(|&r| r == 0));
+        loaded.fill(-42);
+    }
+    let prefix = register_prefix(&mut storage, 0).unwrap();
+    assert_eq!(load_parameters(&state, prefix, &[], &[], |_| panic!()).unwrap(), &[0]);
+    assert!(register_prefix(&mut storage, verify::MAX_JIT_REGISTERS + 1).is_err());
 }
 
 #[test]

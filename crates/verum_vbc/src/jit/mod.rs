@@ -62,6 +62,7 @@ use backend::{
     STATUS_RUNTIME_ERROR,
 };
 use exec_mem::{ExecCodeArena, ExecCodeBuffer, ExecMemError};
+use std::mem::MaybeUninit;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use verify::{
@@ -77,13 +78,15 @@ const MAX_CALLEE_COMPILE_DEPTH: usize = 4;
 /// Inline stack window for zero-allocation native execution (`<= MAX_JIT_REGISTERS`).
 const STACK_REG_WINDOW: usize = verify::MAX_JIT_REGISTERS as usize;
 
-type RegisterWindow = [std::mem::MaybeUninit<i64>; STACK_REG_WINDOW];
-const EMPTY_WINDOW: RegisterWindow = [std::mem::MaybeUninit::uninit(); STACK_REG_WINDOW];
+type RegisterWindow = [MaybeUninit<i64>; STACK_REG_WINDOW];
+const EMPTY_WINDOW: RegisterWindow = [MaybeUninit::uninit(); STACK_REG_WINDOW];
 
-/// Only initialize the verified prefix. Native code and every materializer
-/// share this slice, including on guard failure or an exhausted backedge.
+/// Bound shared storage before selecting the dense or sparse initializer.
 #[inline]
-fn register_window(storage: &mut RegisterWindow, count: u16) -> InterpreterResult<&mut [i64]> {
+fn register_prefix(
+    storage: &mut RegisterWindow,
+    count: u16,
+) -> InterpreterResult<&mut [MaybeUninit<i64>]> {
     let len = usize::from(count).max(1);
     let Some(prefix) = storage.get_mut(..len) else {
         return Err(InterpreterError::InvalidBytecode {
@@ -91,7 +94,14 @@ fn register_window(storage: &mut RegisterWindow, count: u16) -> InterpreterResul
             message: format!("JIT register count {count} exceeds {STACK_REG_WINDOW}"),
         });
     };
-    Ok(prefix.write_copy_of_slice(&[0; STACK_REG_WINDOW][..len]))
+    Ok(prefix)
+}
+
+/// Sparse OSR live-ins and the explicit snapshot API keep a zeroed window.
+#[inline]
+fn register_window(storage: &mut RegisterWindow, count: u16) -> InterpreterResult<&mut [i64]> {
+    let prefix = register_prefix(storage, count)?;
+    Ok(prefix.write_copy_of_slice(&[0; STACK_REG_WINDOW][..prefix.len()]))
 }
 
 /// Execution policy controlling whether native JIT compilation is permitted.
@@ -1813,25 +1823,23 @@ pub(crate) enum LiveJitStep {
 
 const _: () = assert!(size_of::<LiveJitStep>() <= 2 * size_of::<usize>());
 
-fn load_parameters(
+/// Live body entries define a dense prefix. Load it directly into the
+/// final window before clearing its remaining locals and inline scratch.
+fn load_parameters<'a>(
     state: &InterpreterState,
-    regs: &mut [i64],
+    regs: &'a mut [MaybeUninit<i64>],
     reps: &[ValueRep],
     view_params: &[VerifiedArrayViewParam],
     read: impl Fn(usize) -> Value,
-) -> bool {
-    let Some(params) = regs.get_mut(..reps.len()) else {
-        return false;
-    };
+) -> Option<&'a mut [i64]> {
+    let (params, locals) = regs.split_at_mut_checked(reps.len())?;
     // The verifier classifies every non-scalar parameter as either a borrowed
     // view or a concrete `TaggedValue` (`Text`). A view's zero register is a
     // placeholder, never a raw guest pointer.
-    for (idx, (slot, &rep)) in params.iter_mut().zip(reps).enumerate() {
-        if verify::is_scalar_rep(rep) {
-            let Some(raw) = unbox_slot_kind(read(idx), verify::rep_to_slot_kind(rep)) else {
-                return false;
-            };
-            *slot = raw;
+    for (idx, slot) in params.iter_mut().enumerate() {
+        let rep = reps[idx];
+        let word = if verify::is_scalar_rep(rep) {
+            unbox_slot_kind(read(idx), verify::rep_to_slot_kind(rep))?
         } else if rep == ValueRep::TaggedValue
             && !view_params.iter().any(|vp| usize::from(vp.param_idx) == idx)
         {
@@ -1840,12 +1848,19 @@ fn load_parameters(
             use crate::interpreter::dispatch_table::handlers::text_storage::TextStorage;
             let val = read(idx);
             if !val.is_small_string() && TextStorage::checked(state, val).is_err() {
-                return false;
+                return None;
             }
-            *slot = val.to_bits() as i64;
-        }
+            val.to_bits() as i64
+        } else {
+            0
+        };
+        slot.write(word);
     }
-    true
+    locals.fill(MaybeUninit::new(0));
+    // SAFETY: split_at_mut_checked partitions the whole slice. Each parameter
+    // was written once, including every view placeholder. An invalid argument
+    // returns before this point. All remaining slots were initialized above.
+    Some(unsafe { regs.assume_init_mut() })
 }
 
 fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
@@ -1997,12 +2012,12 @@ pub(crate) fn try_execute_direct_call(
         let active_views = &stack_views[..view_params.len()];
         let mut storage = EMPTY_WINDOW;
         let reg_count = entry.register_count();
-        let regs = register_window(&mut storage, reg_count)?;
-        if !load_parameters(state, regs, param_reps, view_params, |idx| {
+        let regs = register_prefix(&mut storage, reg_count)?;
+        let Some(regs) = load_parameters(state, regs, param_reps, view_params, |idx| {
             read_arg(&state.registers, idx)
-        }) {
+        }) else {
             return Ok(DirectOutcome::Fallback);
-        }
+        };
 
         let exit = run_counted_window(
             entry.entry_ptr,
@@ -2191,12 +2206,12 @@ fn execute_live_frame(
         }
 
         let mut storage = EMPTY_WINDOW;
-        let regs = register_window(&mut storage, entry.register_count)?;
-        if !load_parameters(state, regs, param_reps, view_params, |idx| {
+        let regs = register_prefix(&mut storage, entry.register_count)?;
+        let Some(regs) = load_parameters(state, regs, param_reps, view_params, |idx| {
             state.registers.get(reg_base, Reg(idx as u16))
-        }) {
+        }) else {
             return Ok(LiveJitStep::Skipped);
-        }
+        };
         let view_len = view_params.len();
         let mut retired = 0;
         let active_views = &mut stack_views[..view_len];
