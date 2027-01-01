@@ -10,8 +10,8 @@
 
 use verum_ast::ty::PathSegment;
 use verum_ast::{Ident, Literal, Path, Pattern, PatternKind, pattern::*};
-use verum_common::{Heap, List, Maybe, Text};
-use verum_lexer::{Token, TokenKind};
+use verum_common::{Heap, List, Maybe, Text, span::Span};
+use verum_lexer::{IntegerLiteral, Token, TokenKind};
 
 use crate::error::ParseError;
 use crate::parser::{ParseResult, RecursiveParser};
@@ -52,6 +52,18 @@ fn is_reserved_keyword_token(kind: &TokenKind) -> bool {
 
 fn reserved_keyword_name(kind: &TokenKind) -> String {
     kind.to_ident_string().as_str().to_string()
+}
+
+// Pattern literals store the signed value directly. Only a leading minus
+// permits magnitude 2^127, which cannot first pass through a positive i128.
+fn pattern_integer(token: &IntegerLiteral, span: Span, negative: bool) -> ParseResult<i128> {
+    let invalid = || ParseError::invalid_number("integer pattern outside the i128 range", span);
+    let magnitude = token.as_u128().ok_or_else(invalid)?;
+    if negative && magnitude == i128::MIN.unsigned_abs() {
+        return Ok(i128::MIN);
+    }
+    let value = i128::try_from(magnitude).map_err(|_| invalid())?;
+    Ok(if negative { -value } else { value })
 }
 
 impl<'a> RecursiveParser<'a> {
@@ -1352,7 +1364,7 @@ impl<'a> RecursiveParser<'a> {
 
         let lit = match &token.kind {
             TokenKind::Integer(val) => {
-                let lit = Literal::int(val.as_i128().unwrap_or(0), token.span);
+                let lit = Literal::int(pattern_integer(val, token.span, false)?, token.span);
                 self.stream.advance();
                 lit
             }
@@ -1420,7 +1432,7 @@ impl<'a> RecursiveParser<'a> {
         // Parse the start literal (integer, negative integer, or char for ranges)
         let start_lit = match &token_kind {
             TokenKind::Integer(val) => {
-                let lit = Literal::int(val.as_i128().unwrap_or(0), token_span);
+                let lit = Literal::int(pattern_integer(val, token_span, false)?, token_span);
                 self.stream.advance();
                 Some(lit)
             }
@@ -1438,10 +1450,10 @@ impl<'a> RecursiveParser<'a> {
                 // Negative integer literal: -42
                 let neg_val = if let Some(Token {
                     kind: TokenKind::Integer(val),
-                    ..
+                    span,
                 }) = self.stream.peek_nth(1)
                 {
-                    Some(-(val.as_i128().unwrap_or(0)))
+                    Some(pattern_integer(val, *span, true)?)
                 } else {
                     None
                 };
@@ -1484,7 +1496,8 @@ impl<'a> RecursiveParser<'a> {
             let end_lit = if let Some(end_token) = self.stream.peek() {
                 match &end_token.kind {
                     TokenKind::Integer(val) => {
-                        let lit = Literal::int(val.as_i128().unwrap_or(0), end_token.span);
+                        let value = pattern_integer(val, end_token.span, false)?;
+                        let lit = Literal::int(value, end_token.span);
                         self.stream.advance();
                         Some(lit)
                     }
@@ -1503,10 +1516,10 @@ impl<'a> RecursiveParser<'a> {
                         let end_pos = self.stream.position();
                         let neg_val = if let Some(Token {
                             kind: TokenKind::Integer(val),
-                            ..
+                            span,
                         }) = self.stream.peek_nth(1)
                         {
-                            Some(-(val.as_i128().unwrap_or(0)))
+                            Some(pattern_integer(val, *span, true)?)
                         } else {
                             None
                         };
