@@ -1544,6 +1544,47 @@ fn both_fields_need_distinct_private_storage_even_when_the_same_source_is_copied
 }
 
 #[test]
+fn a_non_scalar_store_to_the_last_slot_blocks_both_record_transfers() {
+    let (mut ops, short, long) = two_field_ops(false);
+    let at = ops.len() - 9;
+    // The original counted fill wrote Int in every slot. Its final
+    // length and backing are unchanged after this erased overwrite.
+    ops.insert(at, I::LoadI { dst: Reg(0), value: 48 });
+    ops.insert(at + 1, I::LoadUnit { dst: Reg(4) });
+    ops.insert(
+        at + 2,
+        I::SetE {
+            arr: Reg(5),
+            idx: Reg(0),
+            value: Reg(4),
+        },
+    );
+    let fields = [("first", short), ("second", long)];
+    for (index, mut vm) in record_machines(&ops, &fields, 8).into_iter().enumerate() {
+        for _ in 0..2 {
+            let start = vm.state.global_instruction_count;
+            let before = vm.state.heap.stats().elided_allocs;
+            let value = vm.execute_function(ID).unwrap();
+            let first = backing_of(&vm, packet_field(&vm, value, 0), 17);
+            let second = backing_of(&vm, packet_field(&vm, value, 1), 49);
+            assert_contents(&vm, first, 32, 17);
+            assert_contents(&vm, second, 64, 48);
+            let storage = vm.state.heap.get_object(second).unwrap();
+            assert_eq!(
+                &storage.data_slice()[48 * 8..49 * 8],
+                &Value::unit().to_bits().to_ne_bytes()
+            );
+            // Only the intermediate 32-slot backing can be skipped.
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs - before,
+                u64::from(index != 0)
+            );
+            assert_eq!(vm.state.global_instruction_count - start, 424);
+        }
+    }
+}
+
+#[test]
 fn second_field_budget_failure_preserves_the_first_copy_and_both_live_sources() {
     for (index, mut vm) in two_field_machines(false).into_iter().enumerate() {
         let old = vm.execute_function(ID).unwrap();

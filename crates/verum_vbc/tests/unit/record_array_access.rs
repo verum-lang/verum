@@ -417,3 +417,53 @@ fn constructor_and_reissued_storage_recheck_words_after_an_erased_store() {
         }
     }
 }
+
+#[test]
+fn scalar_prefix_checks_every_lane_and_only_the_live_extent() {
+    use super::super::scalar_prefix;
+    use crate::interpreter::dispatch_table::exact_f64;
+
+    let mut state = InterpreterState::new(VbcModule::new("scalar_words".into()).into());
+    let (other, _) = array(&mut state, TypeId::LIST);
+    let boxed = exact_f64(0x7ff8_0000_0000_0001, "LoadF").unwrap();
+    let signaling = Value::from_bits(f64::INFINITY.to_bits() | 1);
+    for (word, valid) in [
+        (Value::from_f64(-0.0), true),
+        (Value::from_f64(f64::INFINITY), true),
+        (Value::from_f64(f64::NEG_INFINITY), true),
+        (signaling, true),
+        (Value::from_i64(-7), true),
+        (Value::from_i64(i64::MAX), true),
+        (Value::from_i128(i128::MIN), true),
+        (Value::from_bool(false), true),
+        (boxed, false),
+        (Value::unit(), false),
+        (Value::from_small_string("x").unwrap(), false),
+        (Value::cbgr_regref(0, 1, false), false),
+        (Value::from_ptr(other.as_ptr()), false),
+    ] {
+        // Two complete groups and a final slot. A tagged word at either
+        // group boundary must reach the same predicate as the last slot.
+        for i in 0..17 {
+            let mut cells = [Value::from_f64(2.0); 17];
+            cells[i] = word;
+            let backing = state
+                .heap
+                .alloc_with_init(TypeId::LIST, size_of_val(&cells), |bytes| {
+                    for (slot, value) in bytes.chunks_exact_mut(8).zip(cells) {
+                        slot.copy_from_slice(&value.to_bits().to_ne_bytes());
+                    }
+                })
+                .unwrap();
+            assert!(scalar_prefix(&backing, i).is_some());
+            for len in [i + 1, 17] {
+                assert_eq!(
+                    scalar_prefix(&backing, len).is_some(),
+                    valid,
+                    "i={i}, len={len}"
+                );
+            }
+            assert!(scalar_prefix(&backing, 18).is_none());
+        }
+    }
+}

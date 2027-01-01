@@ -736,13 +736,29 @@ fn checked_array_storage(
 
 #[inline]
 fn scalar_prefix(backing: &Object, len: usize) -> Maybe<()> {
-    // A nominal element declaration alone does not describe erased writes.
-    for slot in backing
-        .data_slice()
-        .chunks_exact(size_of::<Value>())
-        .take(len)
-    {
-        let value = Value::from_bits(u64::from_ne_bytes(slot.try_into().ok()?));
+    use crate::value::nanbox::NAN_BITS;
+
+    // Erased SetE writes can change these words without changing either
+    // allocation. Check each live word, including a partial final group.
+    let (slots, _) = backing.data_slice().as_chunks::<{ size_of::<Value>() }>();
+    let mut prefix = slots.get(..len)?;
+    while let Some((group, tail)) = prefix.split_first_chunk::<8>() {
+        // The first disjunct of Value::is_float admits all untagged
+        // words, including infinities. Reduce independent integer masks
+        // without interpreting a possible NaN payload as a float.
+        let mut tagged = false;
+        for &slot in group {
+            tagged |= u64::from_ne_bytes(slot) & NAN_BITS == NAN_BITS;
+        }
+        if tagged {
+            // Recheck this whole group and the remaining suffix once.
+            // Homogeneous Int inputs need only one unsuccessful probe.
+            break;
+        }
+        prefix = tail;
+    }
+    for &slot in prefix {
+        let value = Value::from_bits(u64::from_ne_bytes(slot));
         if !(value.is_float() || value.is_int() || value.is_bool()) {
             return None;
         }
