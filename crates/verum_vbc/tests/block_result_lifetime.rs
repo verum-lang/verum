@@ -20,12 +20,17 @@ implement Drop for Watch {
 "#;
 
 fn run(source: &str) -> i64 {
+    run_inspecting(source, |_| {})
+}
+
+fn run_inspecting(source: &str, inspect: impl FnOnce(&verum_vbc::VbcModule)) -> i64 {
     let ast = Parser::new(&format!("{DECLARATIONS}\n{source}"))
         .parse_module()
         .expect("parse");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("block_lifetime"));
     canonical_drop::initialize(&mut codegen);
     let module = codegen.compile_additional_module(&ast).expect("compile");
+    inspect(&module);
     let probe = module
         .functions
         .iter()
@@ -40,6 +45,74 @@ fn run(source: &str) -> i64 {
         .execute_function(probe)
         .expect("execute")
         .as_i64()
+}
+
+#[test]
+fn outer_owner_copy_and_direct_handoff_agree_across_cfg_filtering() {
+    use verum_vbc::{Instruction, bytecode::decode_instructions};
+
+    // Only make owns the original locals. Mutating the received digit
+    // distinguishes the caller's drop from each source's lexical drop.
+    let observe = |body: &str, flag: bool| {
+        let source = format!(
+            r#"
+fn make(counter: &mut Count, flag: Bool) -> Watch {{
+    {body}
+}}
+fn probe() -> Int {{
+    let mut counter = Count {{ value: 0 }};
+    let mut before = 0;
+    {{
+        let mut received = make(&mut counter, {flag});
+        before = counter.value;
+        received.digit = received.digit + 5;
+    }}
+    before * 1000 + counter.value
+}}
+"#
+        );
+        let mut copied = false;
+        let trace = run_inspecting(&source, |module| {
+            let make = module
+                .functions
+                .iter()
+                .find(|f| {
+                    module
+                        .get_string(f.name)
+                        .is_some_and(|name| name.ends_with(".make"))
+                })
+                .expect("make");
+            let start = make.bytecode_offset as usize;
+            let code =
+                decode_instructions(&module.bytecode[start..start + make.bytecode_length as usize])
+                    .expect("make bytecode");
+            copied = code.iter().any(|op| {
+                matches!(op, Instruction::CloneTyped { type_ref, .. } if type_ref == &make.return_type)
+            });
+        });
+        (trace / 1000, trace % 1000, copied)
+    };
+
+    const FIRST: &str = "let a = Watch { counter, digit: 1 };";
+    const SECOND: &str = "let b = Watch { counter, digit: 2 };";
+    const FILTERED: &str = r#"@cfg(feature = "disabled_tail") return Watch { counter, digit: 9 };"#;
+
+    for flag in [true, false] {
+        let direct = observe(&format!("{FIRST} a"), flag);
+        assert_eq!(direct, (0, 6, false));
+        assert_eq!(observe(&format!("{FIRST} @cfg(all()) a"), flag), direct);
+
+        for (locals, other, expected) in [
+            ("", "a", (1, 16, true)),
+            (SECOND, "b", (21, if flag { 216 } else { 217 }, true)),
+        ] {
+            let body = format!("{FIRST} {locals} if flag {{ a }} else {{ {other} }}");
+            let plain = observe(&body, flag);
+            let filtered = observe(&format!("{body}\n{FILTERED}"), flag);
+            assert_eq!(filtered, plain, "filtered tail, flag={flag}, {body}");
+            assert_eq!(plain, expected, "branch copy, flag={flag}, {body}");
+        }
+    }
 }
 
 #[test]
