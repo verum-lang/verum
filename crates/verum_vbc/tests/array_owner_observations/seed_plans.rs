@@ -5,8 +5,20 @@ use verum_vbc::{jit::JitPolicy, typed_facts::TypedExecutionFacts};
 
 fn body(word: i64) -> VbcModule {
     let mut m = VbcModule::new("seed".into());
-    let mut f = FunctionDescriptor::new(m.intern_string("fill"));
-    f.id = ID;
+    let literal = I::LoadI {
+        dst: Reg(4),
+        value: word,
+    };
+    assert_eq!(append_fill(&mut m, "fill", literal), ID);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    m
+}
+
+fn append_fill(m: &mut VbcModule, name: &str, literal: I) -> FunctionId {
+    let mut f = FunctionDescriptor::new(m.intern_string(name));
+    f.id = FunctionId(m.functions.len() as u32);
+    f.bytecode_offset = m.bytecode.len() as u32;
     f.register_count = 6;
     f.params.push(ParamDescriptor {
         name: m.intern_string("limit"),
@@ -15,10 +27,7 @@ fn body(word: i64) -> VbcModule {
     });
     f.return_type = TypeRef::Concrete(TypeId::INT);
     let mut ops = repeat_ops(49, 0);
-    ops[2] = I::LoadI {
-        dst: Reg(4),
-        value: word,
-    };
+    ops[2] = literal;
     // r5 changes on the first iteration, before the next read of r0.
     ops[7] = I::CloneTyped {
         dst: Reg(5),
@@ -30,10 +39,7 @@ fn body(word: i64) -> VbcModule {
         val: Reg(5),
     };
     f.bytecode_length = encode_instructions_with_fixup(&ops.as_slice()[1..], &mut m.bytecode) as u32;
-    m.add_function(f);
-    m.header.function_table_count = 1;
-    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
-    m
+    m.add_function(f)
 }
 
 fn call(vm: &mut Interpreter, n: i64) -> *mut u8 {
@@ -303,6 +309,94 @@ fn filling_in_place_preserves_only_proven_return_tickets() {
                 assert_eq!(after.total_allocs - before.total_allocs, 6);
                 assert_eq!(after.total_frees - before.total_frees, frees);
                 assert_eq!(after.elided_allocs, before.elided_allocs);
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_seed_pcs_follow_function_identity_across_sorted_insertions_and_overflow() {
+    use verum_vbc::module::Constant;
+
+    // All sites start with the same NewList r1, hint 0. Only the function
+    // distinguishes them at the PC after the constructor. Build one image.
+    const HIGH: u32 = 129;
+    let mut module = VbcModule::new("many_seed_sites".into());
+    let literal = |id: u32| 700 + i64::from(id);
+    for id in 0..=HIGH {
+        let const_id = module.add_constant(Constant::Int(literal(id))).0;
+        assert_eq!(const_id, id);
+        let load = I::LoadK { dst: Reg(4), const_id };
+        let added = append_fill(&mut module, &format!("fill_{id}"), load);
+        assert_eq!(added, FunctionId(id));
+    }
+    module.header.function_table_count = HIGH + 1;
+    module.header.constant_pool_count = HIGH + 1;
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    for mut vm in module_machines(module).into_iter().skip(1) {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.max_instructions = 0;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.cbgr_enabled = true;
+        let mut exports = List::new();
+        let mut previous = None;
+        // Inserting 0 shifts HIGH. Every following insertion is between
+        // them. After 128 distinct visits, sites 2 and 1 are cold misses.
+        let warm = [(HIGH, 49, None), (0, 7, None), (HIGH, 3, None), (0, 17, None)];
+        let pressure = (1..HIGH).rev().map(|id| (id, 2, None));
+        let revisit = [
+            (2, 49, None),
+            (1, 17, None),
+            (0, 33, Some(HIGH)),
+            (HIGH, 9, Some(HIGH)),
+            (1, 5, Some(1)),
+            (HIGH, 65, None),
+            (0, 11, None),
+            (2, 7, None),
+        ];
+        for (id, n, changed) in warm.into_iter().chain(pressure).chain(revisit) {
+            // A live override of this very literal forces ordinary dispatch.
+            // Overriding a sibling must leave the current plan usable.
+            vm.state.literal_cache.clear();
+            if let Some(index) = changed {
+                vm.state.literal_cache.resize(index as usize + 1, None);
+                vm.state.literal_cache[index as usize] = Some(Value::from_i64(-91));
+            }
+            let word = if changed == Some(id) { -91 } else { literal(id) };
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.object_count();
+            let steps = vm.state.global_instruction_count;
+            let result = vm
+                .execute_function_with_args(FunctionId(id), &[Value::from_i64(n)])
+                .unwrap();
+            let data = result.try_as_i64().unwrap() as *mut u8;
+            let capacity = (n as usize).max(16).next_power_of_two();
+            let growth = u64::from((capacity / 16).trailing_zeros());
+            let after = vm.state.heap.stats();
+            assert_eq!(vm.state.global_instruction_count - steps, 8 + 6 * n as u64);
+            assert_eq!(vm.state.heap.object_count() - live, 2);
+            assert_eq!(after.total_allocs - before.total_allocs, growth + 2);
+            assert_eq!(after.total_frees - before.total_frees, growth);
+            assert_eq!(after.elided_allocs - before.elided_allocs, growth);
+            let buffer = vm.state.heap.get_object(data).unwrap();
+            let generation = buffer.generation();
+            if let Some(last) = previous {
+                assert_eq!(generation, last + 2 + growth as u32);
+            }
+            previous = Some(generation);
+            exports.push((data, generation, buffer.epoch(), n as usize, capacity, word));
+        }
+
+        // Every earlier observation remains valid after cold insertions,
+        // fallback, and repeated warm hits on a single VM.
+        for (data, generation, epoch, n, capacity, word) in exports {
+            let buffer = vm.state.heap.get_object(data).unwrap();
+            vm.state.heap.validate_reference(&buffer, generation, epoch).unwrap();
+            assert_eq!(buffer.size() as usize, capacity * size_of::<Value>());
+            let expected = Value::from_i64(word).to_bits().to_ne_bytes();
+            for (i, slot) in buffer.data_slice().chunks_exact(size_of::<Value>()).enumerate() {
+                assert_eq!(slot, if i < n { expected } else { [0; 8] });
             }
         }
     }

@@ -164,7 +164,7 @@ fn schedule(
     list: Reg,
     mut len: usize,
     cap: usize,
-    capture: Maybe<(&mut seed::Seed, &mut seed::Literals)>,
+    capture: Maybe<(&mut seed::Prefix, &mut seed::Literals)>,
 ) -> Maybe<Visit> {
     let (mut seed, mut literals) = capture.unzip();
     let frame = state.call_stack.current()?;

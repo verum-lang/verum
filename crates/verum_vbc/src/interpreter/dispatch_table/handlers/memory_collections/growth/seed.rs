@@ -6,13 +6,15 @@ use crate::{
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
-use super::{FunctionId, Repeat, Visit};
-use verum_common::{List, Map};
+use super::{Repeat, Visit};
+use verum_common::List;
 
 // The verified image owns these straight-line writes. No backing address,
 // slot generation, dynamic loop bound or publication right survives a call.
-type Site = (FunctionId, u32, Reg, usize);
-pub(super) type Plans = Map<Site, Plan>;
+// Sorted on the cold insertion path. The key is the entire site, including
+// destination and reservation. The index lives only until this NewList commits.
+type Site = (u32, u32, u16, usize);
+pub(super) type Plans = List<(Site, Plan)>;
 const MAX_PLANS: usize = 128;
 
 pub(super) struct Plan {
@@ -43,7 +45,15 @@ impl Literals {
     }
 }
 
+// A hit borrows the decoded writes at publication. Only a miss materializes
+// scratch, including when the bounded cache can no longer retain new plans.
 pub(super) struct Seed {
+    cached: Maybe<usize>,
+    decoded: Maybe<Prefix>,
+    value: Maybe<Value>,
+}
+
+pub(super) struct Prefix {
     // One scalar definition per prefix instruction, comparison and optional copy.
     writes: [(Reg, Value); WIDTH + 2],
     count: usize,
@@ -87,10 +97,9 @@ impl Seed {
             return None;
         }
         Some(Self {
-            writes: [(Reg(0), Value::unit()); WIDTH + 2],
-            count: 0,
+            cached: None,
+            decoded: None,
             value: None,
-            header: None,
         })
     }
 
@@ -101,78 +110,104 @@ impl Seed {
         capacity: usize,
     ) -> Maybe<Visit> {
         let frame = state.call_stack.current()?;
-        let site = (frame.function, frame.pc, list, capacity);
+        let site = (frame.function.0, frame.pc, list.0, capacity);
         // Seed::new excluded linked or mismatched frames. Growth::prepare
         // rechecks the active module, register window and CBGR slot per visit.
-        if let Some(plan) = state.transient.local_lists.fills.get(&site) {
-            let bound = state.get_reg(plan.limit);
-            if !bound.is_inline_int()
-                || plan
-                    .literals
-                    .iter()
-                    .any(|&id| matches!(state.literal_cache.get(id as usize), Some(Some(_))))
-            {
-                return None;
+        let plans = &state.transient.local_lists.fills;
+        let at = match plans.as_slice().binary_search_by_key(&site, |p| p.0) {
+            Ok(index) => {
+                let plan = &plans[index].1;
+                let bound = state.get_reg(plan.limit);
+                if !bound.is_inline_int()
+                    || plan
+                        .literals
+                        .iter()
+                        .any(|&id| matches!(state.literal_cache.get(id as usize), Some(Some(_))))
+                {
+                    return None;
+                }
+                let final_len = usize::try_from(bound.try_as_i64()?).ok()?;
+                if final_len == 0 {
+                    return None;
+                }
+                let due = state
+                    .global_instruction_count
+                    .checked_add(plan.first_growth)?;
+                // Even a warm fill must yield to a newly eligible OSR header.
+                if !state.baseline_jit_may_osr(frame.function, plan.head) {
+                    self.cached = Some(index);
+                    self.value = Some(plan.value);
+                }
+                return Some(Visit {
+                    after_push: plan.after_push,
+                    due,
+                    repeat: Some(Repeat {
+                        period: plan.period,
+                        final_len,
+                        fill_counter: Some(plan.counter),
+                    }),
+                });
             }
-            let final_len = usize::try_from(bound.try_as_i64()?).ok()?;
-            if final_len == 0 {
-                return None;
-            }
-            let due = state
-                .global_instruction_count
-                .checked_add(plan.first_growth)?;
-            // Even a warm fill must yield to a newly eligible OSR header.
-            if !state.baseline_jit_may_osr(frame.function, plan.head) {
-                self.count = plan.writes.len();
-                self.writes[..self.count].copy_from_slice(plan.writes.as_slice());
-                self.value = Some(plan.value);
-            }
-            return Some(Visit {
-                after_push: plan.after_push,
-                due,
-                repeat: Some(Repeat {
-                    period: plan.period,
-                    final_len,
-                    fill_counter: Some(plan.counter),
-                }),
-            });
-        }
+            Err(at) => at,
+        };
 
         let mut literals = Literals::default();
-        let visit = super::schedule(state, list, 0, capacity, Some((&mut *self, &mut literals)))?;
+        let decoded = self.decoded.insert(Prefix {
+            writes: [(Reg(0), Value::unit()); WIDTH + 2],
+            count: 0,
+            value: None,
+            header: None,
+        });
+        let visit = super::schedule(state, list, 0, capacity, Some((decoded, &mut literals)))?;
+        self.value = decoded.value;
         let plans = &mut state.transient.local_lists.fills;
         // finish requires every prefix write to be a literal or a copy of
         // an earlier prefix write. The sole ambient input is the live limit.
         if plans.len() < MAX_PLANS
-            && let Some((head, limit)) = self.header
+            && let Some((head, limit)) = decoded.header
             && let Some(value) = self.value
             && let Some(repeat) = &visit.repeat
             && let Some(counter) = repeat.fill_counter
         {
             plans.insert(
-                site,
-                Plan {
-                    head,
-                    limit,
-                    after_push: visit.after_push,
-                    period: repeat.period,
-                    first_growth: visit.due - state.global_instruction_count,
-                    counter,
-                    literals: List::from(&literals.ids[..literals.len]),
-                    writes: List::from_iter(self.writes[..self.count].iter().copied()),
-                    value,
-                },
+                at,
+                (
+                    site,
+                    Plan {
+                        head,
+                        limit,
+                        after_push: visit.after_push,
+                        period: repeat.period,
+                        first_growth: visit.due - state.global_instruction_count,
+                        counter,
+                        literals: List::from(&literals.ids[..literals.len]),
+                        writes: List::from(&decoded.writes[..decoded.count]),
+                        value,
+                    },
+                ),
             );
         }
         Some(visit)
     }
 
     fn publish(&self, state: &mut InterpreterState) {
-        for &(dst, word) in &self.writes[..self.count] {
-            state.set_reg(dst, word);
+        // No nested guest dispatch, cache insertion or module rebinding is
+        // possible from preparation through allocate_with and overwriting.
+        // Borrow only after these fallible operations, then write in order.
+        let writes = if let Some(index) = self.cached {
+            state.transient.local_lists.fills[index].1.writes.as_slice()
+        } else {
+            let decoded = self.decoded.as_ref().expect("committed fill has a prefix");
+            &decoded.writes[..decoded.count]
+        };
+        let base = state.reg_base();
+        for &(dst, word) in writes {
+            state.registers.set(base, dst, word);
         }
     }
+}
 
+impl Prefix {
     fn record(&mut self, dst: Reg, value: Value) {
         self.writes[self.count] = (dst, value);
         self.count += 1;
