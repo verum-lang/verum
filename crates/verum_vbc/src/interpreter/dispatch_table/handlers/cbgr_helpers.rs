@@ -192,8 +192,9 @@ fn reference_value_slot(
     if value.is_regular_ptr() && !value.is_nil() {
         let address = value.as_ptr::<u8>() as usize;
         if address % std::mem::align_of::<Value>() == 0
-            && super::cbgr::bridge_extent_room(state, address).is_none()
+            && !state.cbgr_mutable_ptrs.is_empty()
             && state.cbgr_mutable_ptrs.contains(&address)
+            && super::cbgr::bridge_extent_room(state, address).is_none()
         {
             return Ok(Some(address as *mut Value));
         }
@@ -580,7 +581,8 @@ pub(super) fn resolve_receiver_place(
     // references. Its sole possible hop in reference_value_slot requires
     // interior tracking. This grants no permission to read the address.
     if receiver.is_regular_ptr()
-        && !state.cbgr_mutable_ptrs.contains(&(receiver.as_ptr::<u8>() as usize))
+        && (state.cbgr_mutable_ptrs.is_empty()
+            || !state.cbgr_mutable_ptrs.contains(&(receiver.as_ptr::<u8>() as usize)))
     {
         return Ok(ReceiverPlace {
             value: receiver,
@@ -725,7 +727,7 @@ pub(in crate::interpreter) fn resolve_comparison_operand(
     // Register-ref chains peel to a fixpoint: a reference forwarded
     // through nested frames can name another reference.
     let v = resolve_register_chain(state, val, false)?;
-    if v.is_ptr() && !v.is_nil() {
+    if v.is_ptr() && !v.is_nil() && !state.cbgr_mutable_ptrs.is_empty() {
         let addr = v.as_ptr::<u8>() as usize;
         if state.cbgr_mutable_ptrs.contains(&addr)
             && addr.is_multiple_of(std::mem::align_of::<Value>())

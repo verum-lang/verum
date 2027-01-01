@@ -462,6 +462,7 @@ fn deep_value_eq_depth(va: &Value, vb: &Value, state: &InterpreterState, depth: 
     let unwrap_mut_ptr = |v: &Value| -> Option<Value> {
         if v.is_regular_ptr()
             && !v.is_nil()
+            && !state.cbgr_mutable_ptrs.is_empty()
             && state.cbgr_mutable_ptrs.contains(&(v.as_ptr::<u8>() as usize))
             && (v.as_ptr::<u8>() as usize).is_multiple_of(std::mem::align_of::<Value>())
         {

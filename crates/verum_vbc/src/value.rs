@@ -1754,17 +1754,16 @@ impl Value {
             self.tag()
         );
         let payload = self.0 & PAYLOAD_MASK;
-        // Extract all six bytes. Inline strings contain no NUL, so the last
-        // nonzero byte identifies their length; remaining bytes are padding.
-        let mut bytes = [0u8; 6];
-        let mut len = 0;
-        for (i, byte_slot) in bytes.iter_mut().enumerate() {
-            let byte = ((payload >> (i * 8)) & 0xFF) as u8;
-            *byte_slot = byte;
-            if byte != 0 {
-                len = i + 1;
-            }
-        }
+        // Extract all six bytes directly from little-endian representation.
+        // Inline strings contain no NUL, so the highest nonzero byte position
+        // equals `(64 - leading_zeros).div_ceil(8)`.
+        let le = payload.to_le_bytes();
+        let bytes = [le[0], le[1], le[2], le[3], le[4], le[5]];
+        let len = if payload == 0 {
+            0
+        } else {
+            (64 - payload.leading_zeros() as usize).div_ceil(8)
+        };
         SmallString { bytes, len }
     }
 

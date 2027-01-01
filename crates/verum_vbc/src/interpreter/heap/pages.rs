@@ -50,6 +50,63 @@ const _: () = assert!(MIN_ALIGNMENT.is_multiple_of(ObjectHeader::ALIGN));
 const _: () = assert!(PAGE_BYTES.is_multiple_of(ObjectHeader::ALIGN));
 const _: () = assert!(OBJECT_HEADER_SIZE.is_multiple_of(ObjectHeader::ALIGN));
 
+/// Precomputed division-free stride metadata for one of the 21 slab classes.
+///
+/// For every `offset < PAGE_BYTES` (14-bit) and `stride >= 32`, the ceiling
+/// reciprocal `inv_mul = ceil(2^32 / stride)` satisfies:
+/// `((offset as u64 * inv_mul) >> 32) as usize == offset / stride` identically,
+/// eliminating all hardware `UDIV`/`MOD` instructions on `Page::locate`,
+/// `Page::capacity`, `Objects::exact_header`, `Objects::backing`, and `byte_owner`.
+#[derive(Clone, Copy)]
+struct StrideMeta {
+    inv_mul: u64,
+    stride: u16,
+    capacity: u16,
+}
+
+const fn stride_meta(bytes: usize) -> StrideMeta {
+    let payload = if bytes < MIN_ALIGNMENT {
+        MIN_ALIGNMENT
+    } else {
+        bytes
+    };
+    let stride = OBJECT_HEADER_SIZE + payload;
+    let inv_mul = ((1u64 << 32) + (stride as u64) - 1) / (stride as u64);
+    StrideMeta {
+        inv_mul,
+        stride: stride as u16,
+        capacity: (PAGE_BYTES / stride) as u16,
+    }
+}
+
+const CLASS_BYTES: [usize; CLASSES] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+];
+
+const STRIDE_TABLE: [StrideMeta; CLASSES] = {
+    let mut table = [stride_meta(0); CLASSES];
+    let mut i = 0;
+    while i < CLASSES {
+        table[i] = stride_meta(CLASS_BYTES[i]);
+        i += 1;
+    }
+    table
+};
+
+// Compile-time exactness check for all 21 classes at key boundary offsets.
+const _: () = {
+    let mut i = 0;
+    while i < CLASSES {
+        let m = STRIDE_TABLE[i];
+        let s = m.stride as usize;
+        assert!(((0u64 * m.inv_mul) >> 32) as usize == 0);
+        assert!((((s - 1) as u64 * m.inv_mul) >> 32) as usize == 0);
+        assert!(((s as u64 * m.inv_mul) >> 32) as usize == 1);
+        assert!((((PAGE_BYTES - 1) as u64 * m.inv_mul) >> 32) as usize == (PAGE_BYTES - 1) / s);
+        i += 1;
+    }
+};
+
 /// Dense rounded slab class. `bytes` is the rounded physical payload slot
 /// capacity; each occupied slot records its exact logical payload size via
 /// `Page::slack` so rounding slack is never exposed as guest capacity.
@@ -86,9 +143,19 @@ impl SizeClass {
     }
 
     #[inline]
+    fn meta(self) -> StrideMeta {
+        STRIDE_TABLE[self.index as usize]
+    }
+
+    #[inline]
     fn stride(self) -> usize {
         // A zero-length payload must not alias the following header.
-        OBJECT_HEADER_SIZE + self.bytes().max(MIN_ALIGNMENT)
+        usize::from(self.meta().stride)
+    }
+
+    #[inline]
+    fn capacity(self) -> usize {
+        usize::from(self.meta().capacity)
     }
 
     #[inline]
@@ -155,7 +222,7 @@ impl Page {
 
     #[inline]
     fn capacity(&self) -> usize {
-        PAGE_BYTES / self.stride()
+        self.class.capacity()
     }
 
     #[inline]
@@ -174,19 +241,36 @@ impl Page {
         word * 64 + self.live[word].trailing_ones() as usize
     }
 
+    #[inline]
     fn pointer(&self, slot: usize) -> NonNull<ObjectHeader> {
         debug_assert!(slot < self.capacity());
         // SAFETY: the complete aligned slot lies in the original page.
         unsafe { self.storage.base.add(slot * self.stride()).cast() }
     }
 
+    #[inline]
+    fn locate_offset(&self, offset: usize) -> Option<usize> {
+        debug_assert!(offset < PAGE_BYTES);
+        let meta = self.class.meta();
+        let slot = ((offset as u64 * meta.inv_mul) >> 32) as usize;
+        (slot * usize::from(meta.stride) == offset
+            && slot < usize::from(meta.capacity)
+            && self.live[slot >> 6] & (1u64 << (slot & 63)) != 0)
+            .then_some(slot)
+    }
+
+    #[inline]
     fn locate(&self, address: usize) -> Option<usize> {
-        let offset = address % PAGE_BYTES;
-        let stride = self.stride();
-        let slot = offset / stride;
-        (offset.is_multiple_of(stride)
-            && slot < self.capacity()
-            && self.live[slot / 64] & (1 << (slot % 64)) != 0)
+        self.locate_offset(address & (PAGE_BYTES - 1))
+    }
+
+    #[inline]
+    fn locate_containing(&self, address: usize) -> Option<usize> {
+        let offset = address & (PAGE_BYTES - 1);
+        let meta = self.class.meta();
+        let slot = ((offset as u64 * meta.inv_mul) >> 32) as usize;
+        (slot < usize::from(meta.capacity)
+            && self.live[slot >> 6] & (1u64 << (slot & 63)) != 0)
             .then_some(slot)
     }
 
@@ -295,8 +379,7 @@ impl Objects {
         let tracing = trace.is_some();
         let (base, bytes) = if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
-            let start = address - address % PAGE_BYTES % page.stride();
-            let slot = page.locate(start)?;
+            let slot = page.locate_containing(address)?;
             (page.pointer(slot), page.slot_bytes(slot))
         } else {
             let owner = match self.byte_ends.range(address..).next() {
@@ -646,11 +729,11 @@ impl Objects {
         }
         if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
-            let slot = page.locate(address).or_else(|| {
-                // locate uses a page-relative offset. Do not wrap a candidate
+            let offset = address & (PAGE_BYTES - 1);
+            let slot = page.locate_offset(offset).or_else(|| {
+                // locate_offset uses a page-relative offset. Do not wrap a candidate
                 // from before this page into one of its last live slots.
-                let offset = (address % PAGE_BYTES).checked_sub(OBJECT_HEADER_SIZE)?;
-                page.locate(offset)
+                page.locate_offset(offset.checked_sub(OBJECT_HEADER_SIZE)?)
             })?;
             return Some((page.pointer(slot), page.slot_bytes(slot)));
         }

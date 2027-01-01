@@ -240,7 +240,7 @@ impl CheckedTextBytes {
             return Ok(None);
         }
         let ptr = v.as_ptr::<u8>();
-        if state.cbgr_mutable_ptrs.contains(&ptr.addr()) {
+        if !state.cbgr_mutable_ptrs.is_empty() && state.cbgr_mutable_ptrs.contains(&ptr.addr()) {
             return Ok(None);
         }
         let Some(object) = state.heap.get_object(ptr.wrapping_add(heap::OBJECT_HEADER_SIZE)) else {
@@ -254,7 +254,12 @@ impl CheckedTextBytes {
             super::byte_span::require(object.header().capabilities, Capabilities::READ)?;
             return Ok(None);
         }
-        CheckedTextBytes::resolve(state, v).map(Some)
+        let storage = TextStorage::checked(state, v)?;
+        storage.read_extent(state)?;
+        Ok(Some(CheckedTextBytes::Heap {
+            ptr: storage.data,
+            len: storage.len,
+        }))
     }
 }
 
@@ -825,7 +830,8 @@ impl TextStorage {
         let flags = self.object.header().flags;
         let stale = self.object.epoch() != epoch;
         if (stale && !flags.contains(heap::ObjectFlags::MODULE_LITERAL))
-            || state.cbgr_mutable_ptrs.contains(&self.data.addr())
+            || (!state.cbgr_mutable_ptrs.is_empty()
+                && state.cbgr_mutable_ptrs.contains(&self.data.addr()))
         {
             return false;
         }
@@ -860,7 +866,8 @@ impl TextStorage {
             || self.len.checked_add(heap::TEXT_RECORD_SIZE) != Some(header.size as usize)
             || self.data != self.object.data_ptr().wrapping_add(heap::TEXT_RECORD_SIZE).cast_const()
             || state.heap.has_projections(owner)
-            || state.cbgr_mutable_ptrs.contains(&owner)
+            || (!state.cbgr_mutable_ptrs.is_empty()
+                && state.cbgr_mutable_ptrs.contains(&owner))
         {
             return false;
         }
