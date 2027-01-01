@@ -1,7 +1,12 @@
-//! One direct affine declaration over mathematical integers. Read source on stdin.
+//! One affine declaration over mathematical integers. Read source on stdin.
 //!
 //! affine-entailment --statement-all NAME P
 //! affine-entailment --replay-all NAME P S FILE
+//! affine-entailment --statement-if NAME P
+//! affine-entailment --replay-if NAME P S FILE
+//!
+//! The explicit if profile checks both arms of a single comparison for every
+//! component. Its evidence cannot be imported into the direct profile.
 //!
 //! P pins the complete output of int_plan NAME. Approve the statement before
 //! obtaining evidence. S pins that statement. Both pins are lowercase SHA-256
@@ -70,8 +75,8 @@ fn run(
     load: impl FnOnce(&str) -> Result<List<u8>>,
 ) -> Result<(u8, List<u8>)> {
     let (name, pin, evidence) = match args {
-        ["--statement-all", name, pin] => (*name, *pin, None),
-        ["--replay-all", name, pin, expected, path] if !path.is_empty() => {
+        ["--statement-all" | "--statement-if", name, pin] => (*name, *pin, None),
+        ["--replay-all" | "--replay-if", name, pin, expected, path] if !path.is_empty() => {
             (*name, *pin, Some((*expected, *path)))
         }
         _ => return Err(invalid("invalid_arguments")),
@@ -95,7 +100,13 @@ fn run(
     if sha256(line(plan)?.as_slice()) != pin {
         return Err(invalid("plan_mismatch"));
     }
-    let goal = entailment::statement(selection).map_err(refusal)?;
+    let conditional = matches!(args[0], "--statement-if" | "--replay-if");
+    let goal = if conditional {
+        entailment::branches::statement(selection)
+    } else {
+        entailment::statement(selection)
+    }
+    .map_err(refusal)?;
     if goal.get("plan_sha256").and_then(Value::as_str) != Some(pin) {
         return Err(invalid("plan_mismatch"));
     }
@@ -107,7 +118,12 @@ fn run(
         return Err(invalid("statement_mismatch"));
     }
     let input = load(path)?;
-    let result = entailment::replay(selection, input.as_slice()).map_err(refusal)?;
+    let result = if conditional {
+        entailment::branches::replay(selection, input.as_slice())
+    } else {
+        entailment::replay(selection, input.as_slice())
+    }
+    .map_err(refusal)?;
     let code = match result.get("outcome").and_then(Value::as_str) {
         Some("proved") => 0,
         Some("refuted") => 1,

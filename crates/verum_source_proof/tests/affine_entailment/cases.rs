@@ -40,7 +40,13 @@ fn each_pin_covers_the_trailing_lf_and_precedes_evidence() {
         assert_eq!(err["outcome"], "unknown");
         assert_eq!(err["code"], cause);
     }
-    let args = ["--replay-all", NAME, pin.as_str(), approved.as_str(), "fixture"];
+    let args = [
+        "--replay-all",
+        NAME,
+        pin.as_str(),
+        approved.as_str(),
+        "fixture",
+    ];
     let err = run(&args, SOURCE, |path| {
         assert_eq!(path, "fixture");
         Err(invalid("opened_fixture"))
@@ -60,5 +66,30 @@ fn malformed_modes_and_extra_arguments_cannot_open_evidence() {
     ] {
         let err = run(args, SOURCE, unopened).unwrap_err();
         assert_eq!(err.response()["code"], "invalid_arguments");
+    }
+}
+
+#[test]
+fn the_conditional_mode_and_both_pins_precede_loading_any_proof() {
+    let source = SOURCE.replace("84 - 196 * p", "if p > 0 { 84 - 196 * p } else { 84 }");
+    let pin = sha256(
+        line(&build_integer(&source, NAME).unwrap())
+            .unwrap()
+            .as_slice(),
+    );
+    let (_, statement) = run(&["--statement-if", NAME, &pin], &source, unopened).unwrap();
+    let approved = sha256(statement.as_slice());
+    for (mode, p, s, cause) in [
+        ("--replay-if", "other", approved.as_str(), "plan_mismatch"),
+        ("--replay-if", pin.as_str(), "other", "statement_mismatch"),
+        (
+            "--replay-all",
+            pin.as_str(),
+            approved.as_str(),
+            "unsupported",
+        ),
+    ] {
+        let error = run(&[mode, NAME, p, s, "never"], &source, unopened).unwrap_err();
+        assert_eq!(error.response()["code"], cause);
     }
 }

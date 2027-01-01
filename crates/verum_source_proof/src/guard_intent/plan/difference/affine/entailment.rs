@@ -1,13 +1,18 @@
-//! Whole-domain replay for direct, mathematical Int expressions.
+//! Whole-domain replay for mathematical Int expressions. The direct and
+//! conditional profiles have separate entry points and evidence formats.
 //! The consumer derives every row. Each implication needs an input witness.
 //! A nonnegative sum of the premises must imply each target. Failure of this
 //! sufficient rule is inconclusive and cannot provide a counterexample.
+use super::super::integer_domain;
 use super::{
-    Definition, Failure, IntOp, Linear, MAX_BYTES, Op, Selection, Serialize, budget, sha256,
+    Failure, IntOp, Linear, MAX_BYTES, Op, Plan, Primitive, Selection, Serialize, budget, sha256,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use verum_common::List;
+use verum_common::{List, Maybe, Text};
+
+pub mod branches;
+
 pub const PROFILE: &str = "verum-int-affine-entailment/1";
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -29,7 +34,16 @@ struct Goal<'a> {
     component: usize,
     id: &'a str,
     premises: List<Linear>,
+    #[serde(skip_serializing_if = "List::is_empty")]
     targets: List<Linear>,
+    #[serde(skip_serializing_if = "List::is_empty")]
+    alternatives: List<List<Linear>>,
+}
+
+#[derive(Clone, Copy)]
+enum Consequent {
+    Comparison,
+    ComparisonChain,
 }
 
 // Each row denotes a*x + constant <= 0. Strict comparisons are discrete.
@@ -53,48 +67,166 @@ fn rows(op: IntOp, mut form: Linear, dst: &mut List<Linear>) -> Result<()> {
     Ok(())
 }
 
-fn goals<'a>(def: &Definition<'a>) -> Result<List<Goal<'a>>> {
-    let common = &def.0;
-    let n = common.variables.len();
-    let mut shared = List::new();
-    for row in &common.steps {
-        rows(row.comparison, row.reduced.clone(), &mut shared)?;
+// Consume one postfix comparison or homogeneous chain. The stack reads
+// right-to-left. Restore source order here, before Eq expands to two rows.
+// A single comparison does not require a temporary collection.
+fn comparisons(
+    rest: &mut &[Op],
+    n: usize,
+    body: Maybe<&Linear>,
+    join: Maybe<Op>,
+    mut emit: impl FnMut(IntOp, Linear) -> Result<()>,
+) -> Result<()> {
+    let mut needed = 1;
+    let mut conditions = List::new();
+    while needed != 0 {
+        if join.is_some() && rest.last().copied() == join {
+            let source = *rest;
+            *rest = &source[..source.len() - 1];
+            needed += 1;
+            continue;
+        }
+        let (op, form) = Linear::comparison(rest, n, body.is_some())?;
+        let reduced = match body {
+            Some(body) => form.substitute(body)?,
+            None => form,
+        };
+        if conditions.is_empty() && needed == 1 {
+            return emit(op, reduced);
+        }
+        conditions.push((op, reduced));
+        needed -= 1;
     }
-    let mut work = common.work;
+    for (op, form) in conditions.into_iter().rev() {
+        emit(op, form)?;
+    }
+    Ok(())
+}
+
+// A local hypothesis may itself mention result, so it must be specialized
+// to the very same body as the target.
+fn conjunction(
+    mut rest: &[Op],
+    n: usize,
+    body: Maybe<&Linear>,
+    premises: &mut List<Linear>,
+) -> Result<()> {
+    comparisons(&mut rest, n, body, Some(Op::And), |op, form| {
+        rows(op, form, premises)
+    })?;
+    if !rest.is_empty() {
+        return Err(Refusal("unsupported_expression"));
+    }
+    Ok(())
+}
+
+// Both entailment profiles consume affine rows directly. A precondition
+// with more than two nonzero coefficients is not a difference-logic atom.
+fn lower<T>(
+    plan: &Plan,
+    invalid_domain: Refusal,
+    read_body: impl FnOnce(&[Op], usize) -> Result<T>,
+) -> Result<(T, List<Linear>, usize)> {
+    let n = usize::from(integer_domain(plan).map_err(|_| invalid_domain)?);
+    let ctx = &plan.context;
+    if n == 0 || ctx.parameters.iter().any(|(_, ty)| *ty != Primitive::Int) {
+        return Err(invalid_domain);
+    }
+    let mut work = ctx.result_equals.postfix.len();
+    for clause in &ctx.requires {
+        work = work.saturating_add(clause.postfix.len());
+    }
+    budget(work, n)?;
+    let body = read_body(ctx.result_equals.postfix.as_slice(), n)?;
+    let mut domain = List::new();
+    for clause in &ctx.requires {
+        conjunction(clause.postfix.as_slice(), n, None, &mut domain)?;
+    }
+    Ok((body, domain, work))
+}
+
+struct Direct<'a> {
+    plan: &'a Plan,
+    definition: Linear,
+    goals: List<Goal<'a>>,
+}
+
+impl<'a> Direct<'a> {
+    fn prepare(selection: Selection<'a>) -> Result<Self> {
+        let plan = selection.plan();
+        let (definition, domain, mut work) = lower(plan, Refusal("unsupported"), |mut rest, n| {
+            let body = Linear::read(&mut rest, n, false)?;
+            if !rest.is_empty() {
+                return Err(Refusal("unsupported"));
+            }
+            Ok(body)
+        })?;
+        let goals = specialize(
+            plan,
+            &definition,
+            &domain,
+            &mut work,
+            Consequent::Comparison,
+        )?;
+        Ok(Self {
+            plan,
+            definition,
+            goals,
+        })
+    }
+
+    fn render(&self) -> Result<Value> {
+        bounded(json!({
+            "profile": PROFILE, "plan_sha256": line_pin(self.plan)?,
+            "arithmetic": "mathematical_int", "machine_arithmetic": "not_checked",
+            "parameters": self.plan.context.parameters, "definition": self.definition,
+            "goals": self.goals
+        }))
+    }
+}
+
+fn specialize<'a>(
+    plan: &'a Plan,
+    body: &Linear,
+    shared: &List<Linear>,
+    work: &mut usize,
+    shape: Consequent,
+) -> Result<List<Goal<'a>>> {
+    let n = plan.context.parameters.len();
     let mut result = List::new();
-    for (slot, clause) in common.plan.ensures.iter().enumerate() {
+    for (slot, clause) in plan.ensures.iter().enumerate() {
         if clause.conjuncts.is_empty() {
             return Err(Refusal("empty_clause"));
         }
         for (component, leaf) in clause.conjuncts.iter().enumerate() {
             let mut rest = leaf.formula.postfix.as_slice();
-            work = work.saturating_add(rest.len()).saturating_add(shared.len());
-            budget(work, n)?;
+            *work = work.saturating_add(rest.len()).saturating_add(shared.len());
+            budget(*work, n)?;
             let mut premises = shared.clone();
             let implication = rest.last() == Some(&Op::Implies);
             if implication {
                 rest = &rest[..rest.len() - 1];
             }
-            let (op, form) = Linear::comparison(&mut rest, n, true)?;
             let mut targets = List::new();
-            rows(op, form.substitute(&common.definition)?, &mut targets)?;
+            let mut alternatives = List::new();
+            let join = match (shape, rest.last().copied()) {
+                (Consequent::ComparisonChain, op @ Some(Op::And | Op::Or)) => op,
+                _ => None,
+            };
+            comparisons(&mut rest, n, Some(body), join, |op, form| {
+                if join == Some(Op::Or) {
+                    // The two inequalities of one equality must stay together.
+                    let mut group = List::new();
+                    rows(op, form, &mut group)?;
+                    alternatives.push(group);
+                    Ok(())
+                } else {
+                    rows(op, form, &mut targets)
+                }
+            })?;
             if implication {
-                let mut needed = 1;
-                let mut conditions = List::new();
-                while needed != 0 {
-                    if rest.last() == Some(&Op::And) {
-                        rest = &rest[..rest.len() - 1];
-                        needed += 1;
-                    } else {
-                        conditions.push(Linear::comparison(&mut rest, n, true)?);
-                        needed -= 1;
-                    }
-                }
-                for (op, form) in conditions.into_iter().rev() {
-                    rows(op, form.substitute(&common.definition)?, &mut premises)?;
-                }
-            }
-            if !rest.is_empty() {
+                conjunction(rest, n, Some(body), &mut premises)?;
+            } else if !rest.is_empty() {
                 return Err(Refusal("unsupported_expression"));
             }
             result.push(Goal {
@@ -103,6 +235,7 @@ fn goals<'a>(def: &Definition<'a>) -> Result<List<Goal<'a>>> {
                 id: leaf.id.as_str(),
                 premises,
                 targets,
+                alternatives,
             });
         }
     }
@@ -112,13 +245,7 @@ fn goals<'a>(def: &Definition<'a>) -> Result<List<Goal<'a>>> {
     Ok(result)
 }
 
-fn render(def: &Definition<'_>, goals: &[Goal<'_>]) -> Result<Value> {
-    let value = json!({
-        "profile": PROFILE, "plan_sha256": def.plan_sha256(),
-        "arithmetic": "mathematical_int", "machine_arithmetic": "not_checked",
-        "parameters": def.0.plan.context.parameters, "definition": def.0.definition,
-        "goals": goals
-    });
+fn bounded(value: Value) -> Result<Value> {
     if serde_json::to_vec(&value)
         .map_err(|_| Refusal("encoding"))?
         .len()
@@ -129,9 +256,14 @@ fn render(def: &Definition<'_>, goals: &[Goal<'_>]) -> Result<Value> {
     Ok(value)
 }
 
+fn line_pin(value: &impl Serialize) -> Result<Text> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| Refusal("encoding"))?;
+    bytes.push(b'\n');
+    Ok(sha256(&bytes).into())
+}
+
 pub fn statement(selection: Selection<'_>) -> Result<Value> {
-    let def = Definition::from_affine_selection(selection)?;
-    render(&def, goals(&def)?.as_slice())
+    Direct::prepare(selection)?.render()
 }
 
 #[derive(Deserialize)]
@@ -177,14 +309,7 @@ fn proves(premises: &[Linear], weights: &[u64], target: &Linear) -> Result<()> {
     Ok(())
 }
 
-/// Even after a counterexample all remaining records must check.
-pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
-    let def = Definition::from_affine_selection(selection)?;
-    let goals = goals(&def)?;
-    let mut approved =
-        serde_json::to_vec(&render(&def, goals.as_slice())?).map_err(|_| Refusal("encoding"))?;
-    approved.push(b'\n');
-    let pin = sha256(&approved);
+fn decode<T: DeserializeOwned>(evidence: &[u8], proof_shape: impl Fn(&Value) -> bool) -> Result<T> {
     if evidence.len() > MAX_BYTES {
         return Err(Refusal("resource_exhausted"));
     }
@@ -197,54 +322,104 @@ pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
             .get("records")
             .and_then(Value::as_array)
             .ok_or(Refusal("malformed"))?;
-        if records.iter().any(|r| r.get("proof").is_none()) {
+        if records
+            .iter()
+            .any(|r| !r.get("proof").is_some_and(&proof_shape))
+        {
             return Err(Refusal("malformed"));
         }
     }
-    let packet: Packet = serde_json::from_slice(evidence).map_err(|_| Refusal("malformed"))?;
+    serde_json::from_slice(evidence).map_err(|_| Refusal("malformed"))
+}
+
+fn witness(n: usize, premises: &[Linear], inputs: &[i64]) -> Result<()> {
+    if inputs.len() != n {
+        return Err(Refusal("model_width"));
+    }
+    for p in premises {
+        if p.evaluate(inputs)? > 0 {
+            return Err(Refusal("outside_premises"));
+        }
+    }
+    Ok(())
+}
+
+fn cover(premises: &[Linear], targets: &[Linear], matrix: &[Box<[u64]>]) -> Result<()> {
+    if targets.is_empty() || matrix.len() != targets.len() {
+        return Err(Refusal("target_count"));
+    }
+    for (target, weights) in targets.iter().zip(matrix) {
+        proves(premises, weights, target)?;
+    }
+    Ok(())
+}
+
+fn violated(targets: &[Linear], inputs: &[i64]) -> Result<bool> {
+    let mut failed = false;
+    for target in targets {
+        failed |= target.evaluate(inputs)? > 0;
+    }
+    Ok(failed)
+}
+
+fn active(
+    goal: &Goal<'_>,
+    n: usize,
+    inputs: &[i64],
+    proof: Maybe<&[Box<[u64]>]>,
+) -> Result<&'static str> {
+    witness(n, goal.premises.as_slice(), inputs)?;
+    if let Some(matrix) = proof {
+        if !goal.alternatives.is_empty() {
+            return Err(Refusal("missing_alternative"));
+        }
+        cover(goal.premises.as_slice(), goal.targets.as_slice(), matrix)?;
+        return Ok("proved");
+    }
+    if goal.alternatives.is_empty() {
+        if !violated(goal.targets.as_slice(), inputs)? {
+            return Err(Refusal("not_a_counterexample"));
+        }
+    } else {
+        // One assignment must falsify every disjunct.
+        for group in &goal.alternatives {
+            if !violated(group.as_slice(), inputs)? {
+                return Err(Refusal("not_a_counterexample"));
+            }
+        }
+    }
+    Ok("refuted")
+}
+
+/// Even after a counterexample all remaining records must check.
+pub fn replay(selection: Selection<'_>, evidence: &[u8]) -> Result<Value> {
+    let review = Direct::prepare(selection)?;
+    let pin = line_pin(&review.render()?)?;
+    let packet: Packet = decode(evidence, |proof| proof.is_null() || proof.is_array())?;
     if packet.statement_sha256.as_ref() != pin.as_str() {
         return Err(Refusal("statement_mismatch"));
     }
-    if packet.records.len() != goals.len() {
+    if packet.records.len() != review.goals.len() {
         return Err(Refusal("coverage"));
     }
     let mut refuted = false;
     let mut records = List::new();
-    for (goal, row) in goals.iter().zip(packet.records.iter()) {
+    for (goal, row) in review.goals.iter().zip(packet.records.iter()) {
         if goal.id != row.id.as_ref() {
             return Err(Refusal("selector_mismatch"));
         }
-        if row.inputs.len() != def.0.variables.len() {
-            return Err(Refusal("model_width"));
-        }
-        for p in &goal.premises {
-            if p.evaluate(&row.inputs)? > 0 {
-                return Err(Refusal("outside_premises"));
-            }
-        }
-        let outcome = match &row.proof {
-            Evidence::Weights(matrix) => {
-                if matrix.len() != goal.targets.len() {
-                    return Err(Refusal("target_count"));
-                }
-                for (target, weights) in goal.targets.iter().zip(matrix.iter()) {
-                    proves(goal.premises.as_slice(), weights, target)?;
-                }
-                "proved"
-            }
-            Evidence::Counterexample(()) => {
-                let mut violated = false;
-                for target in &goal.targets {
-                    violated |= target.evaluate(&row.inputs)? > 0;
-                }
-                if !violated {
-                    return Err(Refusal("not_a_counterexample"));
-                }
-                refuted = true;
-                "refuted"
-            }
+        let proof = match &row.proof {
+            Evidence::Weights(matrix) => Some(matrix.as_ref()),
+            Evidence::Counterexample(()) => None,
         };
-        let value = def.0.definition.evaluate(&row.inputs)?;
+        let outcome = active(
+            goal,
+            review.plan.context.parameters.len(),
+            &row.inputs,
+            proof,
+        )?;
+        refuted |= outcome == "refuted";
+        let value = review.definition.evaluate(&row.inputs)?;
         records.push(
             json!({"slot":goal.slot, "component":goal.component, "id":goal.id,
             "outcome":outcome, "inputs":row.inputs, "result_decimal":value.to_string()}),

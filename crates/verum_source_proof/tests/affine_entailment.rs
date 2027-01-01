@@ -1,4 +1,7 @@
 //! Whole-domain entailment is checked separately from plan construction.
+#[path = "affine_entailment/branches.rs"]
+mod branches;
+
 use serde_json::{Value, json};
 use verum_source_proof::{
     guard_intent::plan::{
@@ -175,4 +178,57 @@ fn positional_arrays_cannot_stand_in_for_an_object_with_explicit_proof() {
     let entry = &p["records"][0];
     changed["records"][0] = json!([entry["id"], entry["inputs"], entry["proof"]]);
     assert_eq!(check(&file, &changed), Err(Refusal("malformed")));
+}
+
+#[test]
+fn direct_affine_premises_preserve_argument_and_weight_order() {
+    let source = r"@verify(formal)
+    fn score(a: Int, b: Int, c: Int, d: Int) -> Int
+        requires d >= 0 && d <= 2 * c
+        requires 2 * c - d <= a - b
+        ensures result >= 0 && result <= a - b
+    { (a - 2 * c) - (b - d) }";
+    let file = selected(source);
+    let goal = statement(one(&file)).unwrap();
+    let row = |a: [i64; 5]| json!({"coefficients":a,"constant":0});
+    let domain = json!([
+        row([0, 0, 0, -1, 0]),
+        row([0, 0, -2, 1, 0]),
+        row([-1, 1, 2, -1, 0])
+    ]);
+    assert_eq!(goal["definition"], row([1, -1, -2, 1, 0]));
+    for i in 0usize..2 {
+        assert_eq!(goal["goals"][i]["premises"], domain);
+        assert_eq!(goal["goals"][i]["targets"], json!([domain[2 - i]]));
+    }
+    let ids = &one(&file).plan().ensures[0].conjuncts;
+    let mut line = serde_json::to_vec(&goal).unwrap();
+    line.push(b'\n');
+    let packet = json!({"statement_sha256":sha256(&line),"records":[
+        {"id":ids[0].id,"inputs":[3,0,1,0],"proof":[[0,0,1]]},
+        {"id":ids[1].id,"inputs":[3,0,2,1],"proof":[[0,1,0]]}
+    ]});
+    let result = check(&file, &packet).unwrap();
+    assert_eq!(result["outcome"], "proved");
+    assert_eq!(result["records"][0]["result_decimal"], "1");
+    assert_eq!(result["records"][1]["result_decimal"], "0");
+    for (path, value, code) in [
+        ("/records/0/inputs", json!([3, 0, 1]), "model_width"),
+        ("/records/0/inputs", json!([3, 0, 1, 0, 1]), "model_width"),
+        ("/records/0/inputs", json!([3, 0, 0, 1]), "outside_premises"),
+        ("/records/1/inputs", json!([3, 0, 2, 0]), "outside_premises"),
+        (
+            "/records/0/proof/0",
+            json!([0, 1, 0]),
+            "invalid_combination",
+        ),
+        ("/records/1/proof/0", json!([0, 1]), "weight_count"),
+        ("/records/1/proof/0", json!([0, 1, 0, 0]), "weight_count"),
+    ] {
+        let mut changed = packet.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert_eq!(check(&file, &changed), Err(Refusal(code)), "{path}");
+    }
+    let nonlinear = selected(&source.replace("2 * c - d", "a * c - d"));
+    assert_eq!(statement(one(&nonlinear)), Err(Refusal("unsupported")));
 }
