@@ -165,6 +165,10 @@ pub struct InlineLeafInstr {
     pub const_bits: Option<i64>,
     /// Strictly forward internal branch target index (`> idx`), if any.
     pub target_idx: Option<usize>,
+    /// Exact flow-sensitive leaf-local register slot kinds on entry to this
+    /// instruction (length == `InlineLeafBody::register_count`). Preserves
+    /// free-list register reuse across `Bool`/`Int`/`Float` lifetimes.
+    pub in_slot_kinds: List<ScalarSlotKind>,
 }
 
 impl PartialEq for InlineLeafInstr {
@@ -172,6 +176,7 @@ impl PartialEq for InlineLeafInstr {
         // Compare the encoded constant, including signed zero and NaN payloads.
         self.const_bits == other.const_bits
             && self.target_idx == other.target_idx
+            && self.in_slot_kinds == other.in_slot_kinds
             && match (&self.instr, &other.instr) {
                 (
                     Instruction::LoadF { dst: a, value: x },
@@ -919,7 +924,9 @@ pub(crate) fn classify_inline_leaf(
     let mut saw_ret = false;
     for idx in 0..n {
         if !visited[idx] {
-            return None;
+            // Unreachable trailing block (e.g. codegen epilogue after an
+            // if/else that returns in both arms): neutralize to Nop.
+            continue;
         }
         for r in 0..n_regs {
             summary[r] = ScalarSlotKind::join(summary[r], states[idx][r]);
@@ -1093,16 +1100,22 @@ pub(crate) fn classify_inline_leaf(
         }
     }
 
-    if !saw_ret || summary.iter().any(|&k| k == ScalarSlotKind::Dead) {
+    if !saw_ret {
         return None;
     }
 
     let mut leaf_instrs = List::with_capacity(n);
     for (idx, (_, _, instr, const_bits)) in raw.into_iter().enumerate() {
+        let (final_instr, final_const, final_target) = if visited[idx] {
+            (instr, const_bits, targets[idx])
+        } else {
+            (Instruction::Nop, None, None)
+        };
         leaf_instrs.push(InlineLeafInstr {
-            instr,
-            const_bits,
-            target_idx: targets[idx],
+            instr: final_instr,
+            const_bits: final_const,
+            target_idx: final_target,
+            in_slot_kinds: List::from_iter(states[idx].iter().copied()),
         });
     }
 
@@ -1244,14 +1257,15 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
 
     let frame_regs = region.frame_reg_count;
     let mut scratch_kinds: Vec<ScalarSlotKind> = Vec::new();
-    let mut site_bases: Vec<Option<u16>> = vec![None; region.instructions.len()];
     let mut max_leaf_regs: u32 = 0;
 
-    // Pass A: assign reusable conflict-free scratch register bases and compute
-    // exact output instruction indices for branch remapping.
+    // Pass A: compute shared scratch register count (`base = frame_regs` for
+    // every inline leaf, since leaf scratch slots are dead across leaf call
+    // boundaries and every expanded leaf instruction carries exact
+    // flow-sensitive `in_slot_kinds`) and output instruction indices.
     let mut old_to_new_start: Vec<usize> = Vec::with_capacity(region.instructions.len() + 1);
     let mut new_len = 0usize;
-    for (idx, item) in region.instructions.iter().enumerate() {
+    for item in region.instructions.iter() {
         old_to_new_start.push(new_len);
         let Some(leaf) = item.inline_leaf.as_deref() else {
             new_len += 1;
@@ -1262,36 +1276,15 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
         };
         let leaf_regs = usize::from(leaf.register_count);
         max_leaf_regs = max_leaf_regs.max(u32::from(leaf.register_count));
-
-        // Find lowest scratch offset whose existing slot kinds never conflict.
-        let mut chosen_off = None;
-        let max_off = usize::from(MAX_JIT_REGISTERS).saturating_sub(usize::from(frame_regs) + leaf_regs);
-        for off in 0..=max_off {
-            let compatible = (0..leaf_regs).all(|r| {
-                let lk = leaf.slot_kinds[r];
-                match scratch_kinds.get(off + r).copied() {
-                    None | Some(ScalarSlotKind::Unknown) => true,
-                    Some(_) if lk == ScalarSlotKind::Unknown => true,
-                    Some(existing) => existing == lk,
-                }
-            });
-            if compatible {
-                chosen_off = Some(off);
-                break;
-            }
-        }
-        let Some(off) = chosen_off else {
+        if usize::from(frame_regs) + leaf_regs > usize::from(MAX_JIT_REGISTERS) {
             return false;
-        };
-        if scratch_kinds.len() < off + leaf_regs {
-            scratch_kinds.resize(off + leaf_regs, ScalarSlotKind::Unknown);
+        }
+        if scratch_kinds.len() < leaf_regs {
+            scratch_kinds.resize(leaf_regs, ScalarSlotKind::Unknown);
         }
         for r in 0..leaf_regs {
-            if leaf.slot_kinds[r] != ScalarSlotKind::Unknown {
-                scratch_kinds[off + r] = leaf.slot_kinds[r];
-            }
+            scratch_kinds[r] = ScalarSlotKind::join(scratch_kinds[r], leaf.slot_kinds[r]);
         }
-        site_bases[idx] = Some(frame_regs + off as u16);
 
         let body_n = leaf.instructions.len();
         let mut expanded = usize::from(args.count);
@@ -1343,7 +1336,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
         let Instruction::Call { dst, args, .. } = item.instr else {
             return false;
         };
-        let base = site_bases[old_idx].expect("assigned scratch base");
+        let base = frame_regs;
         let after_idx = old_to_new_start[old_idx + 1];
         let after_pc = if old_idx + 1 < old_to_new_start.len() - 1 {
             item.next_pc
@@ -1351,14 +1344,16 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
             0x8000_0000u32
         };
 
-        let mut caller_in_kinds = std::mem::take(&mut item.in_slot_kinds);
-        if !caller_in_kinds.is_empty() && caller_in_kinds.len() < usize::from(new_reg_count) {
-            caller_in_kinds.resize(usize::from(new_reg_count), ScalarSlotKind::Unknown);
+        let mut base_caller_kinds = std::mem::take(&mut item.in_slot_kinds);
+        if base_caller_kinds.len() < usize::from(new_reg_count) {
+            base_caller_kinds.resize(usize::from(new_reg_count), ScalarSlotKind::Unknown);
         }
+        let ret_slot_kind = rep_to_slot_kind(leaf.return_rep);
         let mut first = true;
         let caller_pc = item.pc;
 
-        // 1. Copy scalar arguments into scratch parameter slots.
+        // 1. Copy scalar arguments into scratch parameter slots, preserving
+        //    exact flow-sensitive `in_slot_kinds` on every `Mov`.
         for p in 0..u16::from(args.count) {
             let pc = if first {
                 first = false;
@@ -1366,11 +1361,10 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
             } else {
                 next_synth_pc()
             };
-            let in_kinds = if pc == caller_pc {
-                std::mem::take(&mut caller_in_kinds)
-            } else {
-                List::new()
-            };
+            let mut in_kinds = base_caller_kinds.clone();
+            for prev_p in 0..usize::from(p) {
+                in_kinds[usize::from(base) + prev_p] = rep_to_slot_kind(leaf.param_reps[prev_p]);
+            }
             expanded.push(VerifiedInstruction {
                 pc,
                 next_pc: pc,
@@ -1410,14 +1404,14 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
             };
         }
 
-        // 3. Emit remapped leaf instructions.
+        // 3. Emit remapped leaf instructions with exact per-instruction
+        //    `in_slot_kinds` (combining caller live kinds + leaf flow state).
         for (k, li) in leaf.instructions.iter().enumerate() {
             let pc = leaf_out_pc[k];
-            let in_kinds = if pc == caller_pc {
-                std::mem::take(&mut caller_in_kinds)
-            } else {
-                List::new()
-            };
+            let mut in_kinds = base_caller_kinds.clone();
+            for (r, &lk) in li.in_slot_kinds.iter().enumerate() {
+                in_kinds[usize::from(base) + r] = lk;
+            }
             if let Instruction::Ret { value } = li.instr {
                 expanded.push(VerifiedInstruction {
                     pc,
@@ -1437,6 +1431,8 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                 });
                 if k + 1 < body_n {
                     let jmp_pc = next_synth_pc();
+                    let mut post_ret_kinds = base_caller_kinds.clone();
+                    post_ret_kinds[usize::from(dst.0)] = ret_slot_kind;
                     expanded.push(VerifiedInstruction {
                         pc: jmp_pc,
                         next_pc: jmp_pc,
@@ -1448,7 +1444,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                         inline_leaf: None,
                         call_view_map: None,
                         resolved_field_kind: None,
-                        in_slot_kinds: List::new(),
+                        in_slot_kinds: post_ret_kinds,
                     });
                 }
             } else {
