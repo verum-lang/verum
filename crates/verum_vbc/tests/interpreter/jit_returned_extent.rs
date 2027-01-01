@@ -605,3 +605,258 @@ fn equal_resume_offsets_keep_distinct_caller_bodies() {
         assert_eq!(escaped(MAKE, resume, Reg(0)), None);
     }
 }
+
+/// One typed call site constructs a fresh array from a borrowed input.
+/// Both passes finish before either normal or exceptional typed cleanup.
+#[rustfmt::skip]
+fn returned_transform() -> VbcModule {
+    use crate::{
+        instruction::UnaryFloatOp,
+        module::ParamDescriptor,
+        types::{CbgrTier, Mutability},
+    };
+    let mut m = VbcModule::new("returned_transform".into());
+    let float = TypeRef::Concrete(TypeId::FLOAT);
+    let array = TypeRef::Array { element: Heap::new(float.clone()), length: 7 };
+    let mut caller = FunctionDescriptor::new(m.intern_string("reduce"));
+    caller.id = CALLER;
+    caller.register_count = 11;
+    caller.return_type = float.clone();
+    for (name, type_ref) in [
+        ("input", array.clone()), ("replace", float), ("fail", TypeRef::Concrete(TypeId::BOOL))
+    ] {
+        caller.params.push(ParamDescriptor { name: m.intern_string(name), type_ref, ..Default::default() });
+    }
+    let drop_binding = || I::DropTyped { src: Reg(5), type_ref: array.clone() };
+    let mut code = List::from_iter([
+        I::LoadUnit { dst: Reg(5) },
+        I::TryBegin { handler_offset: 0 },
+        I::LoadI { dst: Reg(8), value: 0 },
+        I::SetE { arr: Reg(0), idx: Reg(8), value: Reg(1) },
+        I::Ref { dst: Reg(3), src: Reg(0) },
+        I::Call { dst: Reg(4), func_id: MAKE.0, args: RegRange::new(Reg(3), 1) },
+        I::Mov { dst: Reg(5), src: Reg(4) },
+        I::LoadF { dst: Reg(6), value: 0.0 },
+        I::LoadI { dst: Reg(7), value: 7 },
+    ]);
+    for _ in 0..2 {
+        code.extend([
+            I::LoadI { dst: Reg(8), value: 0 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(9), a: Reg(8), b: Reg(7) },
+            I::JmpNot { cond: Reg(9), offset: 5 },
+            I::GetE { dst: Reg(10), arr: Reg(5), idx: Reg(8) },
+            I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(6), a: Reg(6), b: Reg(10) },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(8), src: Reg(8) },
+            I::Jmp { offset: -5 },
+        ]);
+    }
+    code.extend([
+        I::JmpNot { cond: Reg(2), offset: 2 },
+        I::Throw { error: Reg(7) },
+        drop_binding(),
+        I::TryEnd,
+        I::Ret { value: Reg(6) },
+    ]);
+    let handler_offset = code.len() as i32 - 1;
+    code[1] = I::TryBegin { handler_offset };
+    code.extend([drop_binding(), I::RethrowException]);
+    caller.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    assert_eq!(m.add_function(caller), CALLER);
+
+    let mut make = FunctionDescriptor::new(m.intern_string("negate"));
+    make.id = MAKE;
+    make.params.push(ParamDescriptor {
+        name: m.intern_string("input"),
+        type_ref: TypeRef::reference(array.clone(), Mutability::Immutable, CbgrTier::Tier0),
+        ..Default::default()
+    });
+    make.register_count = 6;
+    make.return_type = array;
+    let mut code = List::from_iter([
+        I::NewList { dst: Reg(1), capacity_hint: 7 },
+        I::LoadF { dst: Reg(2), value: 0.0 },
+    ]);
+    code.extend((0..7).map(|_| I::ListPush { list: Reg(1), val: Reg(2) }));
+    code.push(I::Mov { dst: Reg(3), src: Reg(1) });
+    for i in 0..7 {
+        code.extend([
+            I::LoadI { dst: Reg(2), value: i },
+            I::GetE { dst: Reg(4), arr: Reg(0), idx: Reg(2) },
+            I::UnaryF { op: UnaryFloatOp::Neg, dst: Reg(4), src: Reg(4) },
+            I::SetE { arr: Reg(3), idx: Reg(2), value: Reg(4) },
+        ]);
+    }
+    code.extend([I::Mov { dst: Reg(5), src: Reg(3) }, I::Ret { value: Reg(5) }]);
+    make.bytecode_offset = m.bytecode.len() as u32;
+    encode_instructions_with_fixup(&code, &mut m.bytecode);
+    make.bytecode_length = m.bytecode.len() as u32 - make.bytecode_offset;
+    assert_eq!(m.add_function(make), MAKE);
+    m.finalize_header();
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    m
+}
+
+#[test]
+fn repeated_reads_of_a_borrowed_transform_keep_the_failed_frames_result() {
+    use crate::{
+        interpreter::{
+            InterpreterConfig, InterpreterError, InterpreterImage, OBJECT_HEADER_SIZE,
+            returned_array_bindings,
+        },
+        jit::JitPolicy,
+    };
+    let m = returned_transform();
+    let resume = make_resume(&m, CALLER);
+    assert_eq!(
+        returned_array_bindings(&m, CALLER)(MAKE, resume, Reg(4)),
+        Some(Reg(5))
+    );
+    let loops =
+        LoopCandidate(CALLER).verify(&m, &mut List::new(), &mut |_| CalleeResolution::Unavailable);
+    assert_eq!(loops.len(), 2);
+    for osr in loops {
+        let [view] = osr.region.view_params.as_slice() else {
+            panic!("one read-only input")
+        };
+        assert_eq!(view.param_idx, 5);
+        assert!(!view.writable);
+        assert_eq!(
+            view.kind,
+            ViewKind::FixedArray {
+                elem: ArrayElemKind::Float,
+                length: 7
+            }
+        );
+    }
+
+    let pair = |vm: &Interpreter, array: Value| {
+        let object = |word: Value| {
+            let data = word.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+            vm.state.heap.get_object(data).expect("live allocation")
+        };
+        let owner = object(array);
+        let bytes = owner.data_slice();
+        let backing = object(Value::from_bits(u64::from_ne_bytes(
+            bytes[16..24].try_into().unwrap(),
+        )));
+        [owner, backing].map(|o| (o.as_ptr(), o.generation(), o.epoch()))
+    };
+    let mut reference = None;
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let mut vm = InterpreterImage::from_linked(m.clone().into())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: policy,
+                timeout_ms: 0,
+                max_instructions: 10_000,
+                count_instructions: false,
+                cbgr_enabled: true,
+                ..InterpreterConfig::default()
+            })
+            .unwrap();
+        let mut input = [0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let source = vm.alloc_list(&input.map(Value::from_f64)).unwrap();
+        let original = pair(&vm, source);
+        let mut held = List::new();
+        let mut trace = List::new();
+        let mut drops_at_depth = 0u32;
+        for (first, fail) in [
+            (1.0, false),
+            (6.0, false),
+            (9.0, true),
+            (4.0, false),
+            (-3.0, true),
+            (2.0, false),
+        ] {
+            // A host reentry above a failed frame is nested. Transient::enter
+            // suspends new grants there, even on an ordinary return.
+            let nested = vm.state.call_stack.depth() != 0;
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.object_count();
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            let start = vm.state.global_instruction_count;
+            let result = vm.execute_function_with_args(
+                CALLER,
+                &[source, Value::from_f64(first), Value::from_bool(fail)],
+            );
+            input[0] = first;
+            let expected = -2.0 * (first + 27.0);
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, refs + 1);
+            assert_eq!(pair(&vm, source), original);
+            assert_eq!(
+                vm.state.list_elements(source).unwrap().as_slice(),
+                &input.map(Value::from_f64)
+            );
+            let after = vm.state.heap.stats();
+            let allocated = after.total_allocs - before.total_allocs;
+            let freed = after.total_frees - before.total_frees;
+            if fail || nested {
+                assert_eq!((allocated, freed), (2, 0));
+                assert_eq!(vm.state.heap.object_count(), live + 2);
+            } else {
+                assert_eq!(allocated, freed);
+                assert_eq!(vm.state.heap.object_count(), live);
+            }
+            drops_at_depth += 1;
+            if fail {
+                assert!(
+                    matches!(result, Err(InterpreterError::Panic { message }) if message == "unhandled exception: 7")
+                );
+                // The handler consumed the binding. The outstanding Call result
+                // remains observable in the failed host frame after rethrow.
+                let s = &vm.state;
+                assert!(s.get_reg(Reg(5)).is_unit());
+                // Slots 4 and 5 have identical frame lifetimes. Only slot
+                // 5 has an extra generation step per normal or caught drop.
+                let generation = |reg: u32| s.registers.get_generation(s.reg_base() + reg);
+                assert_eq!(generation(5), generation(4) + drops_at_depth);
+                drops_at_depth = 0;
+                assert_eq!(s.get_reg(Reg(6)).try_as_f64(), Some(expected));
+                let loan = s.get_reg(Reg(3));
+                assert!(loan.is_cbgr_regref());
+                assert_eq!(loan.cbgr_regref_abs(), s.reg_base());
+                assert_eq!(
+                    loan.cbgr_regref_generation(),
+                    s.registers.get_generation(s.reg_base())
+                );
+                let value = s.get_reg(Reg(4));
+                let identity = pair(&vm, value);
+                assert_ne!(identity[0], original[0]);
+                assert_ne!(identity[1], original[1]);
+                held.push((
+                    s.reg_base(),
+                    value,
+                    identity,
+                    input.map(|x| Value::from_f64(-x)),
+                ));
+            } else {
+                assert_eq!(result.unwrap().try_as_f64(), Some(expected));
+            }
+            assert_eq!(vm.state.call_stack.depth(), held.len());
+            for (base, value, identity, words) in &held {
+                assert_eq!(
+                    vm.state.registers.get(*base, Reg(4)).to_bits(),
+                    value.to_bits()
+                );
+                assert_eq!(pair(&vm, *value), *identity);
+                assert_eq!(vm.state.list_elements(*value).unwrap().as_slice(), words);
+            }
+            // Nine caller instructions, forty in the producer, two
+            // passes of 1 + 7 * 6 + 2, then four on either terminal edge.
+            assert_eq!(vm.state.global_instruction_count - start, 143);
+            trace.push((
+                vm.state.global_instruction_count - start,
+                vm.state.heap.allocated(),
+            ));
+        }
+        if policy == JitPolicy::AllowNative && crate::jit::host_supports_native_jit() {
+            let exits = vm.state.baseline_jit().unwrap().live_frame_exits();
+            // Only the two reductions contain a loop. They may run joined.
+            assert!(exits.returned > 0, "{exits:?}");
+        }
+        if let Some(old) = &reference {
+            assert_eq!(&trace, old);
+        }
+        reference = Some(trace);
+    }
+}
