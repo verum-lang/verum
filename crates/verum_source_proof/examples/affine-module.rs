@@ -3,6 +3,7 @@
 //!
 //! affine-module --approve WHOLE NAME PROFILE S [NAME PROFILE S ...]
 //! affine-module --replay WHOLE A NAME PROFILE S FILE [NAME PROFILE S FILE ...]
+//! affine-module --replay-detailed WHOLE A NAME PROFILE S FILE [NAME PROFILE S FILE ...]
 //!
 //! WHOLE pins int_plan --whole-file. S pins --statement-all or --statement-if.
 //! A pins the --approve output. Hash each entire compact JSON line with LF.
@@ -10,6 +11,10 @@
 //! Function and record are zero-based. The record is the ordered statement
 //! position for a selector mismatch or a failed row check. Packet errors
 //! (including domain_inputs) and cross-row checks leave it null.
+//! --replay-detailed adds first_missing only on unknown/coverage when the
+//! packet's selectors form a strict ordered subsequence of the approved goals.
+//! Its address refers to the expected row. The packet digest covers the exact
+//! bytes read. This preflight diagnostic attests no arithmetic or later rows.
 //! Run under external process limits. This does not attest machine arithmetic.
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -152,7 +157,7 @@ fn run<R: Read>(
 ) -> Result<(u8, List<u8>)> {
     let (whole, pin, width, tail) = match args {
         ["--approve", w, tail @ ..] => (*w, None, 3, tail),
-        ["--replay", w, a, tail @ ..] => (*w, Some(*a), 4, tail),
+        ["--replay" | "--replay-detailed", w, a, tail @ ..] => (*w, Some(*a), 4, tail),
         _ => return Err(at("invalid_arguments", None)),
     };
     if tail.is_empty() || tail.len() % width != 0 || tail.len() / width > MAX_NODES {
@@ -180,16 +185,14 @@ fn run<R: Read>(
     let review = owner
         .prepare_entailment(required.as_slice())
         .map_err(reject)?;
-    let proposal = line(
-        &Approval {
-            profile: PROFILE,
-            stage: "targets_only",
-            source_sha256: sha256(source.as_bytes()).into(),
-            file_plan_sha256: whole,
-            targets,
-        },
-        MAX_BYTES,
-    )?;
+    let approval = Approval {
+        profile: PROFILE,
+        stage: "targets_only",
+        source_sha256: sha256(source.as_bytes()).into(),
+        file_plan_sha256: whole,
+        targets,
+    };
+    let proposal = line(&approval, MAX_BYTES)?;
     let Some(pin) = pin else {
         return Ok((0, proposal));
     };
@@ -233,7 +236,29 @@ fn run<R: Read>(
             evidence: Some(bytes.as_slice()),
         })
         .collect();
-    let receipt = review.replay(submitted.as_slice()).map_err(reject)?;
+    let receipt = if args[0] == "--replay-detailed" {
+        review
+            .replay_detailed(submitted.as_slice())
+            .map_err(|err| {
+                let mut error = reject(err.rejection);
+                if let Some(gap) = err.first_missing {
+                    // Only the kernel selects the missing row and its owning packet.
+                    // Never derive coordinates from the submitted records.
+                    error["first_missing"] = json!({
+                        "profile": "verum-int-affine-missing-record/1",
+                        "source_sha256": approval.source_sha256,
+                        "file_plan_sha256": approval.file_plan_sha256,
+                        "approval_sha256": pin,
+                        "target": approval.targets[gap.function],
+                        "evidence_sha256": sha256(packets[gap.function].as_slice()),
+                        "address": gap,
+                    });
+                }
+                error
+            })?
+    } else {
+        review.replay(submitted.as_slice()).map_err(reject)?
+    };
     let code = match receipt.outcome {
         Outcome::Proved => 0,
         Outcome::Refuted => 1,

@@ -37,10 +37,14 @@ struct Case {
 
 impl Case {
     fn new(bad: bool) -> Self {
+        Self::from_source(SOURCE, bad)
+    }
+
+    fn from_source(source: &str, bad: bool) -> Self {
         let src: Text = if bad {
-            SOURCE.replacen("{ x }", "{ 0 }", 1).into()
+            source.replacen("{ x }", "{ 0 }", 1).into()
         } else {
-            SOURCE.into()
+            source.into()
         };
         let whole = FilePlan::prepare(&src, Scope::WholeFile).unwrap();
         let mut selections = whole.selections();
@@ -103,6 +107,12 @@ impl Case {
         ]
     }
 
+    fn detailed(&self) -> Result<(u8, List<u8>)> {
+        let mut args = self.args();
+        args[0] = "--replay-detailed";
+        self.execute(&args)
+    }
+
     fn execute(&self, args: &[&str]) -> Result<(u8, List<u8>)> {
         let files = self
             .packets
@@ -132,6 +142,8 @@ fn every_receiver_pin_precedes_stat_and_open() {
         let mut args = c.args();
         args[index] = bad;
         let error = no_io(&args, &c.src).unwrap_err();
+        args[0] = "--replay-detailed";
+        assert_eq!(no_io(&args, &c.src).unwrap_err(), error);
         assert_eq!(error["code"], code);
         if index == 9 {
             assert_eq!(error["address"]["function"], 1);
@@ -153,7 +165,9 @@ fn every_receiver_pin_precedes_stat_and_open() {
 fn counterexample_requires_a_fully_verified_tail() {
     for bad in [false, true] {
         let mut c = Case::new(bad);
-        let (code, out) = c.execute(&c.args()).unwrap();
+        let ordinary = c.execute(&c.args()).unwrap();
+        assert_eq!(c.detailed().unwrap(), ordinary);
+        let (code, out) = ordinary;
         assert_eq!(code, u8::from(bad));
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["outcome"], if bad { "refuted" } else { "proved" });
@@ -242,6 +256,31 @@ fn missing_first_or_last_goal_keeps_both_cli_outcomes_unknown() {
             assert_eq!(cli["code"], "coverage");
             assert!(cli.get("functions").is_none());
 
+            let mut detailed = c.detailed().unwrap_err();
+            let missing = detailed
+                .as_object_mut()
+                .unwrap()
+                .remove("first_missing")
+                .unwrap();
+            assert_eq!(detailed, cli);
+            let args = c.args();
+            assert_eq!(
+                missing,
+                json!({
+                    "profile": "verum-int-affine-missing-record/1",
+                    "source_sha256": sha256(c.src.as_bytes()),
+                    "file_plan_sha256": c.whole,
+                    "approval_sha256": c.approval,
+                    "target": {
+                        "declaration": args[3 + 4 * i],
+                        "profile": args[4 + 4 * i],
+                        "statement_sha256": c.targets[i]
+                    },
+                    "evidence_sha256": sha256(&serde_json::to_vec(&c.packets[i]).unwrap()),
+                    "address": gap,
+                })
+            );
+
             // A real statement for the other file takes precedence over
             // the tempting gap, even when the second function is unchanged.
             assert_ne!(c.targets[i], other.targets[i]);
@@ -251,12 +290,106 @@ fn missing_first_or_last_goal_keeps_both_cli_outcomes_unknown() {
             assert_eq!(mismatch.first_missing, None);
             let cli = c.execute(&c.args()).unwrap_err();
             assert_eq!(cli, reject(mismatch.rejection));
+            assert_eq!(c.detailed().unwrap_err(), cli);
             assert_eq!(cli["outcome"], "unknown");
             assert_eq!(cli["code"], "statement_mismatch");
             assert!(cli.get("functions").is_none());
             c.packets[i] = saved;
         }
     }
+}
+
+#[test]
+fn only_a_strict_ordered_subset_can_name_a_repeated_component() {
+    let formula = "result >= 0";
+    let source = SOURCE.replace(formula, "result >= 0 && result >= 0");
+    let mut c = Case::from_source(&source, false);
+    let file = FilePlan::prepare(&source, Scope::WholeFile).unwrap();
+    let second = &file.plans()[1].ensures[0].conjuncts[1];
+    let rows = c.packets[1]["records"].as_array_mut().unwrap();
+    rows.extend_from_within(..);
+    for row in &mut rows[2..] {
+        row["id"] = json!(second.id);
+    }
+    let rows = rows.clone();
+    assert_eq!(c.detailed().unwrap().0, 0);
+
+    // Both occurrences have identical arithmetic. Omit the second then arm
+    // while preserving the final else arm, including its original selector.
+    c.packets[1]["records"] = json!([rows[0], rows[1], rows[3]]);
+    let error = c.detailed().unwrap_err();
+    assert_eq!(error["outcome"], "unknown");
+    assert_eq!(error["code"], "coverage");
+    assert!(error.get("functions").is_none());
+    let start = source.rfind(formula).unwrap();
+    assert_eq!(
+        error["first_missing"]["address"],
+        json!({
+            "function":1, "ordinal":2, "slot":0, "component":1, "arm":"then", "id":second.id,
+            "span":{"start":start,"end":start+formula.len(),"sha256":sha256(formula.as_bytes())}
+        })
+    );
+
+    let mut foreign = rows[3].clone();
+    foreign["id"] = c.packets[0]["records"][0]["id"].clone();
+    let altered = [
+        (json!([rows[0], rows[2], rows[2]]), "coverage"),
+        (json!([rows[0], rows[3], rows[2]]), "coverage"),
+        (json!([rows[0], rows[1], foreign]), "coverage"),
+        (
+            json!([rows[0], rows[1], rows[3], rows[2]]),
+            "selector_mismatch",
+        ),
+    ];
+    for (input, code) in altered {
+        c.packets[1]["records"] = input;
+        let failure = c.detailed().unwrap_err();
+        assert_eq!(failure, c.execute(&c.args()).unwrap_err());
+        assert_eq!(failure["outcome"], "unknown");
+        assert_eq!(failure["code"], code);
+        assert!(failure.get("first_missing").is_none());
+        assert!(failure.get("functions").is_none());
+    }
+}
+
+#[test]
+fn first_missing_binds_the_exact_failing_stream_without_normalizing_json() {
+    let mut c = Case::new(false);
+    c.packets[1]["records"].as_array_mut().unwrap().remove(0);
+    let mut expected = c.detailed().unwrap_err();
+    let first = serde_json::to_vec(&c.packets[0]).unwrap();
+    let raw = c.packets[1].to_string();
+    let inspect = |tail: &[u8]| {
+        let mut args = c.args();
+        args[0] = "--replay-detailed";
+        let file = |name: &str| {
+            if name == "first" {
+                first.as_slice()
+            } else {
+                tail
+            }
+        };
+        run(&args, &c.src, |n| Ok(file(n).len() as u64), |n| Ok(file(n))).unwrap_err()
+    };
+    let padded = format!("{raw}\n");
+    let digest = sha256(padded.as_bytes());
+    assert_ne!(
+        expected["first_missing"]["evidence_sha256"],
+        digest.as_str()
+    );
+    expected["first_missing"]["evidence_sha256"] = json!(digest);
+    assert_eq!(inspect(padded.as_bytes()), expected);
+
+    // A last-wins decoder would see the same remaining selector.
+    let duplicate = raw.replacen("\"arm\":", r#""a\u0072m":"then","arm":"#, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&duplicate).unwrap(),
+        c.packets[1]
+    );
+    let error = inspect(duplicate.as_bytes());
+    assert_eq!(error["outcome"], "unknown");
+    assert_eq!(error["code"], "malformed");
+    assert!(error.get("first_missing").is_none());
 }
 
 #[test]
