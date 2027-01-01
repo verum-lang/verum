@@ -55,6 +55,13 @@ pub(super) enum SequenceInit<'a> {
     Packed(i64),
 }
 
+/// Managed flat tables always contain a complete pair in every bucket,
+/// including a distinct sentinel and Unit in newly vacant buckets.
+pub(super) enum BucketInit<'a> {
+    Vacant(usize),
+    Copy(&'a [[Value; 2]]),
+}
+
 /// Scratch owned by one shadow traversal of an immutably borrowed heap.
 /// Never persist it in the heap or reuse it after a mutation.
 #[derive(Default)]
@@ -1614,13 +1621,35 @@ impl Heap {
     /// Unit key is ordinary data and must remain distinguishable from vacancy.
     #[cfg_attr(feature = "heap_census", track_caller)]
     pub(crate) fn alloc_hash_buckets(&mut self, capacity: usize) -> InterpreterResult<Object> {
+        self.alloc_bucket_table(BucketInit::Vacant(capacity))
+    }
+
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(super) fn alloc_bucket_table(&mut self, init: BucketInit<'_>) -> InterpreterResult<Object> {
+        let capacity = match init {
+            BucketInit::Vacant(count) => count,
+            BucketInit::Copy(entries) => entries.len(),
+        };
         let bytes = capacity.checked_mul(std::mem::size_of::<[Value; 2]>())
             .ok_or(InterpreterError::AllocationTooLarge { requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE })?;
-        let mut object = self.alloc_with_init(TypeId::UNIT, bytes, |data| {
-            // SAFETY: object data is Value-aligned; the checked extent is exactly capacity pairs.
-            let buckets = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<[Value; 2]>(), capacity) };
-            buckets.fill([Value::VACANT_HASH_KEY, Value::unit()]);
-        })?;
+        // SAFETY: the fresh payload is Value-aligned and holds exactly
+        // capacity pairs. Both paths initialize every word before publication.
+        // Allocation cannot move or retire a live source, even on the same page.
+        let mut object = unsafe {
+            self.alloc_initialized(TypeId::UNIT, bytes, false, |data| {
+                let dst = data.cast::<[Value; 2]>();
+                match init {
+                    BucketInit::Vacant(_) => {
+                        for i in 0..capacity {
+                            dst.add(i).write([Value::VACANT_HASH_KEY, Value::unit()]);
+                        }
+                    }
+                    BucketInit::Copy(entries) => {
+                        std::ptr::copy_nonoverlapping(entries.as_ptr(), dst, capacity);
+                    }
+                }
+            })?
+        };
         // SAFETY: sole fresh owner of the initialized bucket array above.
         unsafe { object.header_mut() }.flags.insert(ObjectFlags::HASH_BUCKETS);
         Ok(object)

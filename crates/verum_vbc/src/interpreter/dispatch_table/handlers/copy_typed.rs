@@ -803,6 +803,15 @@ fn preflight_sources(
             budget.step()?;
             let (operation, children, allocations, owning) =
                 inspect(state, source, plan, node, &mut budget)?;
+            // Object, List and Backed initialize every live child slot from
+            // its source bytes. Keep root results, but skip a redundant child
+            // write after inspection has validated and charged the operation.
+            if !matches!(destination, Destination::Root)
+                && matches!(operation, Operation::Identity(_))
+            {
+                debug_assert!(!owning && allocations == 0 && matches!(children, Children::None));
+                continue;
+            }
             let owner = owning.then_some(source);
             if let Some(owner) = owner {
                 active
@@ -1111,28 +1120,28 @@ impl Transaction {
                 let mut output = self.object(state, *object)?;
                 if *extent != 0 {
                     let (value, target) = match backing {
-                        Backing::Raw => self.raw(state, *extent)?,
-                        Backing::HashBuckets { capacity } => {
-                            self.room()?;
-                            let allocation = state
-                                .heap
-                                .alloc_hash_buckets(*capacity)
-                                .map_err(allocation_error)?;
-                            state.record_allocation();
-                            let pair = (
-                                Value::from_ptr(allocation.as_ptr().cast::<u8>()),
-                                allocation.data_ptr(),
-                            );
-                            self.entries.push(Entry::Managed(allocation));
+                        Backing::Raw => {
+                            let pair = self.raw(state, *extent)?;
+                            // SAFETY: the complete raw backing was checked. Only
+                            // occupied slots are interpreted as typed values.
+                            unsafe { std::ptr::copy_nonoverlapping(*source, pair.1, *extent) };
                             pair
                         }
+                        Backing::HashBuckets { capacity } => {
+                            // SAFETY: inspection proved the exact initialized
+                            // HASH_BUCKETS payload and count. The owner stays
+                            // live and unchanged until preparation completes.
+                            let entries = unsafe {
+                                std::slice::from_raw_parts(source.cast::<[Value; 2]>(), *capacity)
+                            };
+                            let table = self.managed_with(state, |heap| {
+                                heap.alloc_bucket_table(heap::BucketInit::Copy(entries))
+                            })?;
+                            (table.value, table.fields.cast())
+                        }
                     };
-                    // SAFETY: both complete backing extents were established;
-                    // only occupied slots are later interpreted as values.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(*source, target, *extent);
-                        output.fields.add(*field).write(value);
-                    }
+                    // SAFETY: the checked header is private to this transaction.
+                    unsafe { output.fields.add(*field).write(value) };
                     output.elements = target.cast();
                 }
                 Ok(output)

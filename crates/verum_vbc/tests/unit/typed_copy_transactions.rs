@@ -1021,3 +1021,99 @@ fn t6962_single_alloc_text_clone_covers_empty_utf8_slabs_forgery_projections_and
     assert_eq!(vm.state.heap.object_count(), 0);
     assert!(vm.state.cbgr_bridge_extents.is_empty());
 }
+
+#[test]
+fn repeated_map_copies_schedule_only_roots_and_changed_values() {
+    use super::super::{flat_map, text_storage::TextStorage};
+    let mut vm = Interpreter::new(VbcModule::new("map_copy".into()).into());
+    let map = record(&mut vm, TypeId::MAP, &[Value::from_i64(0); 3]);
+    let short = Value::from_small_string("ok").unwrap();
+    for i in 0..24 {
+        flat_map::insert(&mut vm.state, map, Value::from_i64(i), short, false).unwrap();
+    }
+    let table = field(map, 2);
+    let capacity = field(map, 1).as_i64() as usize;
+    let plan = CopyPlan {
+        nodes: List::from_iter([
+            CopyNode::Map { owner: TypeId::MAP, key: NodeId(1), value: NodeId(2) },
+            CopyNode::Identity,
+            CopyNode::Text,
+        ]),
+    };
+    let scalar = Value::from_f64(-0.0);
+    let roots = [(scalar, NodeId(1)), (map, NodeId(0))];
+    let long =
+        Value::from_ptr(vm.state.heap.alloc_text(b"heap text").unwrap().as_ptr().cast::<u8>());
+    let live = (vm.state.heap.allocated(), vm.state.heap.object_count());
+    let key = Value::from_i64(7);
+    for deep in [false, true, false, true] {
+        let value = if deep { long } else { short };
+        flat_map::insert(&mut vm.state, map, key, value, true).unwrap();
+        // Two roots, one bucket check and two child charges per bucket,
+        // including vacancies. A refused traversal must allocate no VM data.
+        let mut limits =
+            CopyLimits { max_work: 2 + 3 * capacity, ..copy_plan::DEFAULT_COPY_LIMITS };
+        limits.max_work -= 1;
+        let before = vm.state.heap.stats().total_allocs;
+        let err = preflight_sources(&mut vm.state, roots, &plan, limits).err().unwrap();
+        assert!(err.to_string().contains(CopyFailure::WorkLimit.message()));
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+        limits.max_work += 1;
+        let work = preflight_sources(&mut vm.state, roots, &plan, limits).unwrap();
+        assert_eq!(work.steps.len(), 2 + usize::from(deep));
+        assert_eq!(work.allocations, 2 + usize::from(deep));
+        let copied = execute_schedule(&mut vm.state, work).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].bits(), scalar.bits());
+        let target = field(copied[1], 2);
+        assert_ne!(target.bits(), table.bits());
+        for i in 0..capacity * 2 {
+            let src = field(table, i);
+            let dst = field(target, i);
+            if src.bits() == long.bits() {
+                assert_ne!(dst.bits(), src.bits());
+                assert_eq!(vm.read_text(dst).as_deref(), Some("heap text"));
+                TextStorage::checked(&vm.state, dst).unwrap().destroy(&mut vm.state).unwrap();
+            } else {
+                assert_eq!(dst.bits(), src.bits());
+            }
+        }
+        free(&mut vm, target);
+        free(&mut vm, copied[1]);
+        assert_eq!((vm.state.heap.allocated(), vm.state.heap.object_count()), live);
+    }
+    free(&mut vm, table);
+    free(&mut vm, map);
+    TextStorage::checked(&vm.state, long).unwrap().destroy(&mut vm.state).unwrap();
+}
+
+#[test]
+fn fresh_hash_buckets_reset_both_words_after_an_occupied_table() {
+    let mut vm = Interpreter::new(VbcModule::new("bucket_init".into()).into());
+    let pairs = [[Value::unit(), Value::from_i64(-4)]; 32];
+    let baseline = vm.state.heap.allocated();
+    for capacity in [0, 1, 4, pairs.len()] {
+        let table =
+            vm.state.heap.alloc_bucket_table(heap::BucketInit::Copy(&pairs[..capacity])).unwrap();
+        assert!(table.header().flags.contains(heap::ObjectFlags::HASH_BUCKETS));
+        let value = Value::from_ptr(table.as_ptr().cast::<u8>());
+        for i in 0..capacity {
+            assert_eq!(field(value, 2 * i), Value::unit());
+            assert_eq!(field(value, 2 * i + 1).as_i64(), -4);
+        }
+        free(&mut vm, value);
+        let table = vm.state.heap.alloc_hash_buckets(capacity).unwrap();
+        assert!(table.header().flags.contains(heap::ObjectFlags::HASH_BUCKETS));
+        let value = Value::from_ptr(table.as_ptr().cast::<u8>());
+        for i in 0..capacity {
+            assert!(field(value, 2 * i).is_vacant_hash_key());
+            assert_eq!(field(value, 2 * i + 1), Value::unit());
+        }
+        free(&mut vm, value);
+    }
+    assert!(matches!(
+        vm.state.heap.alloc_hash_buckets(usize::MAX),
+        Err(InterpreterError::AllocationTooLarge { .. })
+    ));
+    assert_eq!(vm.state.heap.allocated(), baseline);
+}
