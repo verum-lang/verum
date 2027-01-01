@@ -1193,6 +1193,264 @@ fn a_resizing_bridge_splits_a_chain_without_losing_its_two_resumes() {
 }
 
 #[test]
+fn scalar_call_fault_replays_at_call_without_repeating_the_store() {
+    use crate::instruction::{BinaryIntOp, RegRange};
+
+    const CHILD: FunctionId = FunctionId(1);
+    const CELLS: Reg = Reg(3);
+    const SAVED: Reg = Reg(4);
+    const INPUT: Reg = Reg(5);
+    const FLOOR: Reg = Reg(6);
+    const OFFSET: Reg = Reg(7);
+    const RESULT: Reg = Reg(8);
+
+    // Advance the induction variable before the three-argument call. A
+    // store on each side distinguishes the original Call from the loop
+    // header and the successful successor. Repeating the first increment
+    // would remove the division fault, and skipping it would leave a 7.
+    let ops = [
+        I::NewList {
+            dst: Reg(9),
+            capacity_hint: 0,
+        },
+        I::LoadI {
+            dst: INDEX,
+            value: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: LIMIT,
+            offset: 11,
+        },
+        I::Mov {
+            dst: SAVED,
+            src: INDEX,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: INDEX,
+            src: INDEX,
+        },
+        I::GetE {
+            dst: INPUT,
+            arr: CELLS,
+            idx: SAVED,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: INPUT,
+            src: INPUT,
+        },
+        I::SetE {
+            arr: CELLS,
+            idx: SAVED,
+            value: INPUT,
+        },
+        I::LoadI {
+            dst: FLOOR,
+            value: 8,
+        },
+        I::LoadI {
+            dst: OFFSET,
+            value: 2,
+        },
+        I::Call {
+            dst: RESULT,
+            func_id: CHILD.0,
+            args: RegRange::new(INPUT, 3),
+        },
+        I::SetE {
+            arr: CELLS,
+            idx: SAVED,
+            value: RESULT,
+        },
+        I::Jmp { offset: -10 },
+        I::Ret { value: ACC },
+    ];
+    let leaf = [
+        I::BinaryI {
+            op: BinaryIntOp::Sub,
+            dst: Reg(3),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Div,
+            dst: Reg(3),
+            a: Reg(0),
+            b: Reg(3),
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(3),
+            a: Reg(3),
+            b: Reg(2),
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    let mut module = VbcModule::new("scalar_call_replay".into());
+    for (id, name, width, count, body) in [
+        (ENTRY, "caller", 10, 4, ops.as_slice()),
+        (CHILD, "quotient", 4, 3, leaf.as_slice()),
+    ] {
+        let mut f = FunctionDescriptor::new(module.intern_string(name));
+        f.id = id;
+        f.register_count = width;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        for (i, name) in ["n", "seed", "index", "cells"]
+            .into_iter()
+            .take(count)
+            .enumerate()
+        {
+            f.params.push(ParamDescriptor {
+                name: module.intern_string(name),
+                type_ref: TypeRef::Concrete(if i == 3 { TypeId::LIST } else { TypeId::INT }),
+                ..Default::default()
+            });
+        }
+        f.bytecode_offset = module.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(body, &mut module.bytecode) as u32;
+        assert_eq!(module.add_function(f), id);
+    }
+    module.finalize_header();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let fact = module.typed_facts.get(CHILD).unwrap();
+    assert!(fact.pure_no_alloc && fact.may_throw);
+    let mut next = 0;
+    let (header, call, after) = {
+        let mut header = None;
+        loop {
+            let pc = next as u32;
+            match crate::bytecode::decode_instruction(&module.bytecode, &mut next).unwrap() {
+                I::JmpCmp { .. } => header = Some(pc),
+                I::Call { .. } => break (header.unwrap(), pc, next as u32),
+                _ => {}
+            }
+        }
+    };
+    let m = Arc::new(module);
+    // Two setup operations, one full iteration including four leaf steps,
+    // then eight operations through the loads before the second Call.
+    let before_call = 2 + (11 + 4) + 8;
+    let run = |jit_policy, limit: u64| {
+        let mut vm = InterpreterImage::from_linked(m.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                max_stack_depth: 2,
+                timeout_ms: 0,
+                max_instructions: limit,
+                count_instructions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let cells = vm.alloc_list(&[9, 7, 5].map(Value::from_i64)).unwrap();
+        let result = vm.execute_function_with_args(
+            ENTRY,
+            &[
+                Value::from_i64(3),
+                Value::from_i64(73),
+                Value::from_i64(0),
+                cells,
+            ],
+        );
+        let top = vm.state.call_stack.current().unwrap();
+        if limit == 0 {
+            assert!(matches!(result, Err(InterpreterError::DivisionByZero)));
+            assert_eq!(top.function, CHILD);
+        } else {
+            assert!(
+                matches!(result, Err(InterpreterError::InstructionLimitExceeded {
+                count, limit: cap
+            }) if cap == limit && count == limit + 1)
+            );
+            assert_eq!(vm.state.global_instruction_count, limit + 1);
+            assert_eq!(
+                top.function,
+                if limit > before_call { CHILD } else { ENTRY }
+            );
+            if limit == before_call {
+                assert_eq!(top.pc, call);
+            }
+        }
+        if top.function == CHILD {
+            let arg = |r| vm.state.registers.get(top.reg_base, Reg(r)).try_as_i64();
+            assert_eq!([arg(0), arg(1), arg(2)], [Some(8), Some(8), Some(2)]);
+            let caller = vm.state.call_stack.parent().unwrap();
+            assert_eq!(caller.pc, after);
+            assert_eq!(
+                vm.state.registers.get(caller.reg_base, INDEX).try_as_i64(),
+                Some(2)
+            );
+            assert_eq!(
+                vm.state.registers.get(caller.reg_base, SAVED).try_as_i64(),
+                Some(1)
+            );
+        }
+        let saved = vm
+            .state
+            .list_elements(cells)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.try_as_i64().unwrap())
+            .collect::<List<_>>();
+        let second = if limit == before_call - 3 { 7 } else { 8 };
+        assert_eq!(saved.as_slice(), &[7, second, 5]);
+        if host_supports_native_jit() && jit_policy == JitPolicy::AllowNative && limit == 0 {
+            let cache = vm.state.baseline_jit().unwrap();
+            let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
+                panic!("expected an executable OSR head");
+            };
+            let head = cache.loop_groups[group]
+                .iter()
+                .find(|e| e.entry_pc == header)
+                .unwrap();
+            assert_eq!((head.nested_frames, head.nested_registers), (1, 4));
+            assert_eq!(
+                head.resumes.at(call).unwrap(),
+                &[
+                    OsrWrite::Int(INDEX),
+                    OsrWrite::Int(SAVED),
+                    OsrWrite::Int(INPUT),
+                    OsrWrite::Int(FLOOR),
+                    OsrWrite::Int(OFFSET),
+                ]
+            );
+            assert!(cache.live_frame_exits().deoptimized > 0);
+            #[cfg(feature = "dispatch_samples")]
+            assert_eq!(
+                cache
+                    .osr_samples()
+                    .rows()
+                    .filter(|row| {
+                        row.function_id == ENTRY && row.entry_pc == header && row.exit_pc == call
+                    })
+                    .map(|row| row.exits.deoptimized)
+                    .sum::<u64>(),
+                1
+            );
+        }
+        vm.state.call_stack.stack_trace()
+    };
+    for limit in [
+        0,
+        before_call - 3,
+        before_call - 2,
+        before_call,
+        before_call + 1,
+        before_call + 2,
+    ] {
+        let expected = run(JitPolicy::Disabled, limit);
+        assert_eq!(
+            run(JitPolicy::AllowNative, limit),
+            expected,
+            "limit={limit}"
+        );
+    }
+}
+
+#[test]
 fn two_children_preserve_the_first_store_and_stop_inside_the_wide_call() {
     let m = image(Case::TwoCalls);
     let quotient = m.typed_facts.get(FunctionId(2)).unwrap();
