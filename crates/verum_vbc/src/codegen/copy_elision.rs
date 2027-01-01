@@ -308,14 +308,21 @@ pub(super) fn elide_copies_and_moves(
     // Stage 4: Compute borrow/escape facts and RODATA literal reaching defs.
     let mut ever_addr_taken = RegBits::empty();
     let mut escaped_borrow = RegBits::empty();
-    let mut local_imm_borrows: Vec<(Reg, Reg)> = Vec::new(); // (referent, ref_reg)
+    // A Mov copy can outlive the original reference register. Keep the union
+    // per owner, allocated only on the first local borrow (at most 32 KiB).
+    let mut local_imm_borrows = List::<RegBits>::new();
     for (pc, f) in facts.iter().enumerate() {
         ever_addr_taken.union_with(&f.hard_addr_taken);
         escaped_borrow.union_with(&f.hard_addr_taken);
         if let Some((ref_reg, referent)) = f.imm_borrow {
             ever_addr_taken.insert(referent);
-            if ref_is_strictly_local(body, &facts, &cfg, pc, ref_reg) {
-                local_imm_borrows.push((referent, ref_reg));
+            if let Some(aliases) = local_ref_aliases(body, &facts, &cfg, pc, ref_reg, reg_count) {
+                if local_imm_borrows.is_empty() {
+                    local_imm_borrows.resize(reg_count, RegBits::empty());
+                }
+                local_imm_borrows
+                    .get_mut(usize::from(referent.0))?
+                    .union_with(&aliases);
             } else {
                 escaped_borrow.insert(referent);
             }
@@ -360,8 +367,8 @@ pub(super) fn elide_copies_and_moves(
             continue;
         }
         if local_imm_borrows
-            .iter()
-            .any(|&(referent, ref_reg)| referent == *src && live_out[pc].contains(ref_reg))
+            .get(usize::from(src.0))
+            .is_some_and(|aliases| !bits_intersect(aliases, &live_out[pc]).is_empty())
         {
             continue;
         }
@@ -885,16 +892,19 @@ fn compute_may_be_literal(
 #[path = "../../tests/codegen/trim_literal_flow.rs"]
 mod trim_literal_flow;
 
-/// Proves that `ref_reg` created by an immutable `Ref` at `def_pc` is strictly local:
-/// every use of `ref_reg` (and any `Mov` copy of `ref_reg`) is ONLY `ChkRef`, `Deref`,
-/// `DropRef`, or `DropTyped(Reference)`, never stored, passed to a call, or returned.
-fn ref_is_strictly_local(
+/// Return the reference and all reachable Mov copies only if every use
+/// is local and read-only. Liveness at each clone decides when they expire.
+fn local_ref_aliases(
     body: &[Instruction],
     facts: &[InstrFacts],
     cfg: &Cfg,
     def_pc: usize,
     ref_reg: Reg,
-) -> bool {
+    reg_count: usize,
+) -> Option<RegBits> {
+    if usize::from(ref_reg.0) >= reg_count {
+        return None;
+    }
     let n = body.len();
     let mut tracked = RegBits::empty();
     tracked.insert(ref_reg);
@@ -920,7 +930,10 @@ fn ref_is_strictly_local(
                 Instruction::TextExtended { sub_op, .. }
                     if is_readonly_text_sub_op(*sub_op) => {}
                 Instruction::Mov { dst, src } if tracked.contains(*src) => {
-                    // Track alias too; restart check cleanly if a new alias appears.
+                    // Every restart must add a representable register to tracked.
+                    if usize::from(dst.0) >= reg_count {
+                        return None;
+                    }
                     if !tracked.contains(*dst) {
                         tracked.insert(*dst);
                         visited.fill(false);
@@ -931,7 +944,7 @@ fn ref_is_strictly_local(
                         continue;
                     }
                 }
-                _ => return false,
+                _ => return None,
             }
         }
         if facts[pc].is_drop_typed
@@ -939,7 +952,7 @@ fn ref_is_strictly_local(
             && tracked.contains(*src)
             && !matches!(type_ref, TypeRef::Reference { .. })
         {
-            return false;
+            return None;
         }
         // If this instruction redefines `ref_reg` (and no other tracked aliases exist), stop along this edge.
         if tracked == single_bit(ref_reg) && facts[pc].defs.contains(ref_reg) {
@@ -951,7 +964,7 @@ fn ref_is_strictly_local(
             }
         }
     }
-    true
+    Some(tracked)
 }
 
 #[inline]

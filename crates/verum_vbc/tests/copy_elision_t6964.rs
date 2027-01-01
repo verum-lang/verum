@@ -659,3 +659,71 @@ fn outline_and_routes_shapes_elide_dead_text_copies_with_flat_heap() {
         }
     }
 }
+
+#[test]
+fn live_local_reference_survives_consuming_text_call() {
+    let source = r#"
+        fn make_text(tag: Int) -> Text {
+            if tag > 0 { "alpha-segment-" + "beta-payload" }
+            else { "gamma-segment-" + "delta-payload" }
+        }
+        fn sink_text(s: Text) -> Int { s.len() }
+        fn driver() -> Int {
+            let s = make_text(1);
+            let r = &s;
+            let n = sink_text(s);
+            n + (*r).len()
+        }
+    "#;
+    let (mem, wire) = compile_roundtrip(source, false);
+    for module in [mem, wire] {
+        let ops = decode_fn(&module, "driver");
+        let owner = ops
+            .iter()
+            .find_map(|op| match op {
+                Instruction::Ref { src, .. } => Some(*src),
+                _ => None,
+            })
+            .expect("driver borrows its Text");
+        assert!(
+            ops.iter().any(|op| matches!(op,
+                Instruction::CloneTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT), .. }
+                if *src == owner)),
+            "a live reference still reads the source after the call: {ops:?}"
+        );
+        let driver = find_fn(&module, "driver");
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).expect("create VM");
+        vm.run_global_ctors().expect("ctors");
+        use verum_vbc::interpreter::{OBJECT_HEADER_SIZE, ObjectFlags};
+        use verum_vbc::module::Constant;
+
+        // LoadK retains just the two immutable module literals. Account for
+        // them from entry one, without absorbing a first-call leak into a warm baseline.
+        for _ in 0..8 {
+            assert_eq!(
+                vm.execute_function(driver)
+                    .expect("read after call")
+                    .try_as_i64(),
+                Some(52)
+            );
+            let mut retained = 0;
+            for literal in ["alpha-segment-", "beta-payload"] {
+                let index = vm.state.module.constants.iter().position(|constant| {
+                    matches!(constant, Constant::String(id) if vm.state.module.get_string(*id) == Some(literal))
+                }).expect("literal constant");
+                let value = vm.state.literal_cache[index].expect("cached literal");
+                assert!(value.is_regular_ptr());
+                let payload = value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+                let object = vm.state.heap.get_object(payload).expect("live literal");
+                assert_eq!(object.type_id(), TypeId::TEXT);
+                assert!(object.header().flags.contains(ObjectFlags::MODULE_LITERAL));
+                assert_eq!(vm.state.read_text(value).as_deref(), Some(literal));
+                retained += OBJECT_HEADER_SIZE + object.size() as usize;
+            }
+            assert_eq!(
+                (vm.state.heap.object_count(), vm.state.heap.allocated()),
+                (2, retained)
+            );
+        }
+    }
+}
