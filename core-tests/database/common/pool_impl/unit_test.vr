@@ -2,20 +2,74 @@
 // core-tests/database/common/pool_impl/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.database.common.pool_impl`: `PoolConfig`
-// defaults and fluent configuration builders (`with_min`, `with_max`,
-// `with_acquire_timeout_ms`).
+// validation, `ConnectionPool.launch`, `acquire`, `release_healthy` arena
+// recycling, `release_discard` slot eviction, `stats`, and `drain`.
 // =============================================================================
 
 mount core.prelude.*;
-mount core.database.common.error.AdapterId;
-mount core.database.common.pool_impl.PoolConfig;
+mount core.database.common.error.{AdapterId, DbError, PoolErrorKind};
+mount core.database.common.pool_impl.{PoolConfig, ConnectionPool, ReleaseKind};
+
+fn open_test_conn() -> Result<Int, DbError> {
+    Result.Ok(42)
+}
 
 @test
-fn test_pool_config_defaults_and_builders() {
-    let cfg = PoolConfig.default(AdapterId.AdPostgres)
-        .with_min(2)
-        .with_max(16)
-        .with_acquire_timeout_ms(5000);
-    let _ = cfg;
-    assert(true);
+fn test_pool_config_validation_and_release_kind() {
+    let bad_max = PoolConfig.default(AdapterId.AdPostgres)
+        .with_min(0)
+        .with_max(0);
+    assert(ConnectionPool.launch(bad_max, open_test_conn) is Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekConfigInvalid(_) }));
+
+    let bad_min = PoolConfig.default(AdapterId.AdPostgres)
+        .with_min(5)
+        .with_max(2);
+    assert(ConnectionPool.launch(bad_min, open_test_conn) is Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekConfigInvalid(_) }));
+
+    let r_ok = ReleaseKind.Healthy;
+    let r_bad = ReleaseKind.Discard("broken pipe");
+    assert(r_ok is ReleaseKind.Healthy);
+    assert(r_bad is ReleaseKind.Discard(_));
+}
+
+@test
+fn test_connection_pool_launch_acquire_release_and_drain() {
+    let cfg = PoolConfig.default(AdapterId.AdSqlite)
+        .with_min(1)
+        .with_max(2)
+        .with_acquire_timeout_ms(100);
+    let pool = ConnectionPool.launch(cfg, open_test_conn).unwrap();
+
+    let s0 = pool.stats();
+    assert_eq(s0.idle, 1);
+    assert_eq(s0.in_use, 0);
+    assert_eq(s0.total, 1);
+    assert_eq(s0.total_acquired, 0);
+    assert_eq(s0.total_arena_resets, 0);
+
+    // Checkout warmed slot, inspect payload, and recycle via release_healthy.
+    let conn1 = pool.acquire().unwrap();
+    assert_eq(*conn1.conn_ref(), 42);
+    assert(conn1.id() > 0);
+    let s1 = pool.stats();
+    assert_eq(s1.idle, 0);
+    assert_eq(s1.in_use, 1);
+    assert_eq(s1.total_acquired, 1);
+
+    conn1.release_healthy();
+    let s2 = pool.stats();
+    assert_eq(s2.idle, 1);
+    assert_eq(s2.in_use, 0);
+    assert_eq(s2.total_arena_resets, 1);
+
+    // Checkout again and discard slot; idle drops to 0.
+    let conn2 = pool.acquire().unwrap();
+    conn2.release_discard("simulated disconnect");
+    let s3 = pool.stats();
+    assert_eq(s3.idle, 0);
+    assert_eq(s3.in_use, 0);
+    assert_eq(s3.total, 0);
+    assert_eq(s3.total_acquired, 2);
+
+    assert(pool.drain(100).is_ok());
 }

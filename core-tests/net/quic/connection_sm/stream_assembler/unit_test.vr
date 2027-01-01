@@ -2,21 +2,67 @@
 // core-tests/net/quic/connection_sm/stream_assembler/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.quic.connection_sm.stream_assembler`:
-// `AssemblyBudget.from_caps` clamping across congestion window and flow control.
+// `AssemblyBudget.from_caps` clamping, `assemble_stream_frames` round-robin
+// STREAM frame emission & flow-control credit consumption, and
+// `maybe_emit_flow_control_updates`.
 // =============================================================================
 
 mount core.prelude.*;
+mount core.collections.list.List;
+mount core.net.quic.frame.QuicFrame;
 mount core.net.quic.recovery.cc.CongestionCtrl;
 mount core.net.quic.recovery.cc.new_reno.NewReno;
-mount core.net.quic.stream_sm.flow_control.ConnFlowControl;
-mount core.net.quic.connection_sm.stream_assembler.AssemblyBudget;
+mount core.net.quic.stream_sm.{SendStream, RecvStream, ConnFlowControl};
+mount core.net.quic.connection_sm.stream_assembler.{
+    AssemblyBudget, assemble_stream_frames, maybe_emit_flow_control_updates,
+};
 
 @test
-fn test_assembly_budget_clamping() {
+fn test_assembly_budget_clamping_and_empty_streams() {
     let cc = NewReno.new();
-    let fc = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let mut fc1 = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let budget = AssemblyBudget.from_caps(1200, &cc as &dyn CongestionCtrl, &fc1);
+    let mut empty1: List<(UInt64, SendStream)> = List.new();
+    let (frames0, next0) = assemble_stream_frames(&mut empty1, &mut fc1, budget, 3_u64);
+    assert_eq(frames0.len(), 0);
+    assert_eq(next0, 3_u64);
+
+    let mut fc2 = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let zero_budget = AssemblyBudget.from_caps(-10, &cc as &dyn CongestionCtrl, &fc2);
+    let mut empty2: List<(UInt64, SendStream)> = List.new();
+    let (frames1, next1) = assemble_stream_frames(&mut empty2, &mut fc2, zero_budget, 0_u64);
+    assert_eq(frames1.len(), 0);
+    assert_eq(next1, 0_u64);
+}
+
+@test
+fn test_assemble_stream_frames_round_robin() {
+    let cc = NewReno.new();
+    let mut fc = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+
+    let mut s0 = SendStream.new(0_u64, 4096_u64);
+    let mut s4 = SendStream.new(4_u64, 4096_u64);
+    let p0: [Byte; 5] = [0x61_u8, 0x62_u8, 0x63_u8, 0x64_u8, 0x65_u8];
+    let p4: [Byte; 4] = [0x78_u8, 0x79_u8, 0x7A_u8, 0x21_u8];
+    assert_eq(s0.write(&p0[..], 8192_u64).unwrap(), 5);
+    assert_eq(s4.write(&p4[..], 8192_u64).unwrap(), 4);
+
+    let mut streams: List<(UInt64, SendStream)> = [(0_u64, s0), (4_u64, s4)];
     let budget = AssemblyBudget.from_caps(1200, &cc as &dyn CongestionCtrl, &fc);
-    let zero_budget = AssemblyBudget.from_caps(-10, &cc as &dyn CongestionCtrl, &fc);
-    let _ = (budget, zero_budget);
-    assert(true);
+    let (frames, next_cursor) = assemble_stream_frames(&mut streams, &mut fc, budget, 0_u64);
+
+    assert_eq(frames.len(), 2);
+    assert(frames[0] is QuicFrame.StreamFrame { .. });
+    assert(frames[1] is QuicFrame.StreamFrame { .. });
+    assert_eq(next_cursor, 0_u64);
+    // 9 application bytes sent out of 8192 initial connection flow credit.
+    assert_eq(fc.send_budget(), 8192_u64 - 9_u64);
+}
+
+@test
+fn test_maybe_emit_flow_control_updates_idle() {
+    let mut fc = ConnFlowControl.new(8192_u64, 8192_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let mut recv_streams: List<(UInt64, RecvStream)> = List.new();
+    let updates = maybe_emit_flow_control_updates(&mut recv_streams, &mut fc, 8192_u64);
+    assert_eq(updates.len(), 0);
 }

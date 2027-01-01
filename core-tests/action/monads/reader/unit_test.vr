@@ -1,13 +1,22 @@
 // =============================================================================
-// core-tests/action/monads/reader/unit_test.vr — Reader monad combinators
+// core-tests/action/monads/reader/unit_test.vr
+// =============================================================================
+// Conformance tests for core.action.monads.reader — Reader combinators
+// (unit, ask, strength, local, run) and ReaderAffine monad laws (left/right
+// identity, associativity, and tensor commutativity).
 // =============================================================================
 
 mount core.action.monads.reader.{
-    reader_unit, reader_ask, reader_strength, reader_run,
+    reader_unit, reader_ask, reader_strength, reader_run, reader_local,
+    reader_affine_unit, reader_affine_run, reader_affine_bind,
 };
 
+fn double_env(x: Int) -> Int {
+    x * 2
+}
+
 @test
-fn test_action_reader_unit_ask_strength() {
+fn test_action_reader_unit_ask_strength_and_local() {
     let m_unit = reader_unit<Int, Int>(42);
     assert_eq(reader_run(m_unit, 99), 42);
 
@@ -18,4 +27,53 @@ fn test_action_reader_unit_ask_strength() {
     let (label, env_val) = reader_run(m_str, 7);
     assert_eq(label, "env");
     assert_eq(env_val, 7);
+
+    let m_loc = reader_local<Int, Int>(double_env, reader_ask<Int>());
+    assert_eq(reader_run(m_loc, 21), 42);
+}
+
+@test
+fn test_action_reader_affine_monad_and_commutativity_laws() {
+    let env: Int = 7;
+
+    // Left identity: bind(unit(a), f) == f(a)
+    let lhs_left = reader_affine_run(
+        reader_affine_bind(reader_affine_unit(5), 3, 2, 11),
+        env,
+    );
+    assert_eq(lhs_left, 3 * env + 2 * 5 + 11);
+
+    // Construct m = 4*env - 9 via public unit+bind (fields are private).
+    let m = reader_affine_bind(reader_affine_unit(0), 4, 1, -9);
+    assert_eq(reader_affine_run(m, env), 4 * env - 9);
+
+    // Right identity: bind(m, unit) == m
+    let m_copy = reader_affine_bind(reader_affine_unit(0), 4, 1, -9);
+    assert_eq(
+        reader_affine_run(reader_affine_bind(m_copy, 0, 1, 0), env),
+        4 * env - 9,
+    );
+
+    // Associativity: bind(bind(m, f), g) == bind(m, |x| bind(f(x), g))
+    let fe: Int = 2; let fa: Int = 3; let fb: Int = 1;
+    let ge: Int = -5; let ga: Int = 4; let gb: Int = 6;
+    let m_a = reader_affine_bind(reader_affine_unit(0), 4, 1, -9);
+    let m_b = reader_affine_bind(reader_affine_unit(0), 4, 1, -9);
+    let lhs_assoc = reader_affine_run(
+        reader_affine_bind(reader_affine_bind(m_a, fe, fa, fb), ge, ga, gb),
+        env,
+    );
+    let rhs_assoc = reader_affine_run(
+        reader_affine_bind(m_b, ge + ga * fe, ga * fa, ga * fb + gb),
+        env,
+    );
+    assert_eq(lhs_assoc, rhs_assoc);
+
+    // Commutativity: independent environment reads commute
+    let m1 = reader_affine_bind(reader_affine_unit(0), 3, 1, 2);
+    let m2 = reader_affine_bind(reader_affine_unit(0), -4, 1, 10);
+    assert_eq(
+        reader_affine_run(reader_affine_bind(m1, -4, 1, 10), env),
+        reader_affine_run(reader_affine_bind(m2, 3, 1, 2), env),
+    );
 }

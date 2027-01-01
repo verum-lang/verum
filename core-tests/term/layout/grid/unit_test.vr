@@ -2,7 +2,8 @@
 // core-tests/term/layout/grid/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.layout.grid`: `GridLayout` 2D track sizing
-// (`Fixed`, `Fr`, `Auto`) and cell geometry.
+// (`Fixed`, `Fr`, `MinMax`, `Auto`), column/row/uniform gaps, negative gap
+// clamping, and weighted fractional distribution.
 // =============================================================================
 
 mount core.prelude.*;
@@ -22,5 +23,36 @@ fn test_grid_layout_2x2_compute() {
     assert_eq(cells[0][0].width(), 20);
     assert_eq(cells[0][0].height(), 4);
     assert_eq(cells[0][1].width(), 58);
+    assert_eq(cells[0][1].left(), 22);
+    assert_eq(cells[1][0].top(), 6);
     assert_eq(cells[1][0].height(), 18);
+}
+
+@test
+fn test_grid_layout_weighted_fr_minmax_and_gap_clamping() {
+    let area = Rect.new(0, 0, 92, 10);
+    // 1:2 fractional split across 90 remaining cols (2-col gap) -> 30 and 60.
+    let cols: List<GridTrack> = [GridTrack.Fr(1.0), GridTrack.Fr(2.0)];
+    let rows: List<GridTrack> = [GridTrack.MinMax(3, 6), GridTrack.Fr(1.0)];
+    let cells = GridLayout.new(cols, rows).column_gap(2).row_gap(-5).compute(&area);
+    assert_eq(cells.len(), 2);
+    assert_eq(cells[0][0].width(), 30);
+    assert_eq(cells[0][1].width(), 60);
+    assert(cells[0][0].height() >= 3 && cells[0][0].height() <= 6);
+    // Negative row_gap clamps to 0, so row 1 starts immediately below row 0.
+    assert_eq(cells[1][0].top(), cells[0][0].height());
+}
+
+@test
+fn test_grid_layout_uniform_gap() {
+    let area = Rect.new(0, 0, 21, 11);
+    let cols: List<GridTrack> = [GridTrack.Fr(1.0), GridTrack.Fr(1.0)];
+    let rows: List<GridTrack> = [GridTrack.Fr(1.0), GridTrack.Fr(1.0)];
+    let cells = GridLayout.new(cols, rows).gap(1).compute(&area);
+    assert_eq(cells[0][0].width(), 10);
+    assert_eq(cells[0][1].left(), 11);
+    assert_eq(cells[0][1].width(), 10);
+    assert_eq(cells[0][0].height(), 5);
+    assert_eq(cells[1][0].top(), 6);
+    assert_eq(cells[1][0].height(), 5);
 }

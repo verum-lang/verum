@@ -1,22 +1,44 @@
 // =============================================================================
-// core-tests/database/mysql/stmt_cache/unit_test.vr — MysqlStmtCache basics
+// core-tests/database/mysql/stmt_cache/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.mysql.stmt_cache — cap defaults and
+// clamping, empty lookup/invalidate/drain, metrics hit-ratio fixed-point
+// arithmetic, and SQL fingerprint determinism.
 // =============================================================================
 
 mount core.database.mysql.stmt_cache.{
-    DEFAULT_MYSQL_STMT_CACHE_CAP, MysqlStmtCache,
+    DEFAULT_MYSQL_STMT_CACHE_CAP, MysqlStmtCache, fingerprint,
 };
 
 @test
-fn test_mysql_stmt_cache_defaults_and_empty_lookup() {
+fn test_mysql_stmt_cache_defaults_clamping_and_empty_ops() {
     assert_eq(DEFAULT_MYSQL_STMT_CACHE_CAP, 128);
 
     let mut def_cache = MysqlStmtCache.new();
     assert_eq(def_cache.cap(), 128);
     assert_eq(def_cache.len(), 0);
     assert(def_cache.lookup(&"SELECT 1").is_none());
+    assert(def_cache.invalidate(&"SELECT 1").is_none());
+    assert_eq(def_cache.drain().len(), 0);
+
+    let m = def_cache.metrics();
+    assert_eq(m.hit_ratio_per_mille(), 0);
 
     // Zero or negative cap clamps safely to 1.
-    let min_cache = MysqlStmtCache.with_cap(0);
-    assert_eq(min_cache.cap(), 1);
-    assert_eq(min_cache.len(), 0);
+    let zero_cap = MysqlStmtCache.with_cap(0);
+    assert_eq(zero_cap.cap(), 1);
+    assert_eq(zero_cap.len(), 0);
+
+    let neg_cap = MysqlStmtCache.with_cap(-17);
+    assert_eq(neg_cap.cap(), 1);
+    assert_eq(neg_cap.len(), 0);
+}
+
+@test
+fn test_mysql_stmt_cache_fingerprint_determinism() {
+    let h1 = fingerprint(&"SELECT id, name FROM users WHERE id = ?");
+    let h2 = fingerprint(&"SELECT id, name FROM users WHERE id = ?");
+    let h3 = fingerprint(&"SELECT id, email FROM users WHERE id = ?");
+    assert_eq(h1, h2);
+    assert(h1 != h3);
 }

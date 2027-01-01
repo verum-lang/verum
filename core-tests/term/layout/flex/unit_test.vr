@@ -2,12 +2,15 @@
 // core-tests/term/layout/flex/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.layout.flex`: `FlexLayout` row/column sizing,
-// `FlexItem` fixed/grow/percentage builders, and gap spacing.
+// `JustifyContent`, `AlignItems`, `FlexItem` fixed/percentage/grow/min/max
+// builders, gap spacing, and multi-line `FlexWrap.Wrap`.
 // =============================================================================
 
 mount core.prelude.*;
 mount core.term.layout.rect.Rect;
-mount core.term.layout.flex.{FlexLayout, FlexItem, JustifyContent, AlignItems};
+mount core.term.layout.flex.{
+    FlexLayout, FlexItem, FlexWrap, JustifyContent, AlignItems,
+};
 
 @test
 fn test_flex_row_and_column_layout_compute() {
@@ -35,4 +38,49 @@ fn test_flex_row_and_column_layout_compute() {
     assert_eq(col_rects.len(), 2);
     assert_eq(col_rects[0].height(), 4);
     assert_eq(col_rects[1].height(), 16);
+}
+
+@test
+fn test_flex_justify_space_between_center_and_end() {
+    let area = Rect.new(0, 0, 100, 10);
+    let items: List<FlexItem> = [
+        FlexItem.new().fixed(20),
+        FlexItem.new().fixed(20),
+    ];
+
+    let sb = FlexLayout.row().justify(JustifyContent.SpaceBetween).compute(area, &items);
+    assert_eq(sb[0].left(), 0);
+    assert_eq(sb[1].left(), 80);
+
+    let centered = FlexLayout.row().justify(JustifyContent.Center).compute(area, &items);
+    assert_eq(centered[0].left(), 30);
+    assert_eq(centered[1].left(), 50);
+
+    let end = FlexLayout.row().justify(JustifyContent.FlexEnd).compute(area, &items);
+    assert_eq(end[0].left(), 60);
+    assert_eq(end[1].left(), 80);
+}
+
+@test
+fn test_flex_percentage_min_max_and_wrap() {
+    let area = Rect.new(0, 0, 100, 20);
+    let bounded: List<FlexItem> = [
+        FlexItem.new().percentage(50).max(30),
+        FlexItem.new().grow(1.0).min(10),
+    ];
+    let rects = FlexLayout.row().compute(area, &bounded);
+    assert_eq(rects.len(), 2);
+    assert_eq(rects[0].width(), 30);
+    assert_eq(rects[1].width(), 70);
+
+    // Three 40-wide items in a 100-wide container wrap the third item to row 2.
+    let cards: List<FlexItem> = [
+        FlexItem.new().fixed(40),
+        FlexItem.new().fixed(40),
+        FlexItem.new().fixed(40),
+    ];
+    let wrapped = FlexLayout.row().wrap(FlexWrap.Wrap).compute(area, &cards);
+    assert_eq(wrapped.len(), 3);
+    assert_eq(wrapped[0].top(), wrapped[1].top());
+    assert(wrapped[2].top() > wrapped[0].top());
 }
