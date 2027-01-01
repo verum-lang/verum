@@ -112,6 +112,47 @@ fn repeated_insertions_exclude_a_singleton_but_one_copy_competes() {
                 }
             }
         );
+        // Neither red can replace lid in the longer question. In the shorter
+        // variant either real path alone would hide the other possible image.
+        for j in [2, 3] {
+            let forced = [lo[0], lo[1], image(2, j)];
+            let claim = path::Evidence {
+                earliest: path::Witness::Full(&forced),
+                latest: path::Witness::Full(&forced),
+                ..evidence
+            };
+            let side = if j == first {
+                path::Direction::Latest
+            } else {
+                path::Direction::Earliest
+            };
+            assert_eq!(
+                path::verify(p, approved.root, claim, approved.budget),
+                Err(path::Failure::Mismatch(side))
+            );
+        }
+    }
+}
+
+#[test]
+fn omitting_either_red_cannot_turn_a_double_into_a_single() {
+    let axes = words("Who tags red red lid?");
+    let p = plan(axes, &DOUBLE);
+    let approved = slot(p.pin().unwrap(), [SHORT, TWO]);
+    for mask in [&[1, 2, 4][..], &[1, 3, 4]] {
+        let mut partial = Scope { mask, ..TWO };
+        assert_eq!(
+            check(approved, p, [SHORT, partial]),
+            Err(Error::Scope(scope::Error::Multiplicity {
+                side: 1,
+                group: 2
+            }))
+        );
+        // Recounting the remaining selected words still leaves two unselected
+        // positions on the right against only one on the left.
+        let counts = [WHO, TAG, count("red", 2, 1), count("lid", 1, 1)];
+        partial.counts = &counts;
+        assert_eq!(check(approved, p, [SHORT, partial]), Err(Error::Shape));
     }
 }
 
